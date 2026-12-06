@@ -197,6 +197,10 @@ pub fn joint_matrix(inverse_bind: &Mat4, world: &Mat4) -> Mat4 {
 /// [`rest_world`] or [`pose_world`]): the weighted places, the way a renderer
 /// skins them. A vertex weighted to no joint stays where the file put it.
 pub fn skinned(skin: &Skin, world: &[Mat4]) -> Vec<[f32; 3]> {
+    let palette_len = world.len().min(skin.inverse_bind.len());
+    let palette: Vec<Mat4> = (0..palette_len)
+        .map(|j| joint_matrix(&skin.inverse_bind[j], &world[j]))
+        .collect();
     let mut out = Vec::with_capacity(skin.positions.len());
     for (i, place) in skin.positions.iter().enumerate() {
         let point = [place[0], place[1], place[2], 1.0];
@@ -207,10 +211,10 @@ pub fn skinned(skin: &Skin, world: &[Mat4]) -> Vec<[f32; 3]> {
                 continue;
             }
             let joint = skin.bones[i][slot] as usize;
-            let (Some(w), Some(ib)) = (world.get(joint), skin.inverse_bind.get(joint)) else {
+            let Some(jm) = palette.get(joint) else {
                 continue;
             };
-            let moved = moved_by(&joint_matrix(ib, w), point);
+            let moved = moved_by(jm, point);
             for k in 0..3 {
                 sum[k] += weight * moved[k];
             }

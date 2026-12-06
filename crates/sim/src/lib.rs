@@ -808,13 +808,16 @@ impl World {
         let target = self.check_aim(who, ability, aim)?;
         let def = self.ability(ability).unwrap().clone();
         // A rest (a channel that restores health) waits for the fight to end.
-        if def.regen > 0
-            && self
-                .units
-                .iter()
-                .any(|u| u.alive() && u.target == Some(who) && self.unit(who).is_some_and(|me| me.opposes(u)))
-        {
-            return Err(Refusal::Busy);
+        if def.regen > 0 {
+            let me_hostile = self.unit(who).map(|me| me.hostile);
+            if let Some(me_hostile) = me_hostile
+                && self
+                    .units
+                    .iter()
+                    .any(|u| u.alive() && u.target == Some(who) && u.hostile != me_hostile)
+            {
+                return Err(Refusal::Busy);
+            }
         }
         let idx = slot(self, ability).unwrap();
         let now = self.now;

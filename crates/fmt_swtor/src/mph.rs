@@ -151,21 +151,31 @@ impl Network {
     pub fn bones_for(&self, clip: &str) -> Option<&[String]> {
         // The network holds the name without the clip's extension, and a
         // caller may pass it either way.
-        let wanted = clip.trim().to_ascii_lowercase();
-        let wanted = wanted.strip_suffix(".jba").unwrap_or(&wanted);
+        let trimmed = clip.trim();
+        let wanted = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba")
+        {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
         self.clips
             .iter()
-            .find(|clip| clip.name.to_ascii_lowercase() == wanted)
+            .find(|clip| clip.name.eq_ignore_ascii_case(wanted))
             .map(|clip| clip.bones.as_slice())
     }
 
     /// The events a clip fires, by its name with or without `.jba`.
     pub fn events_for(&self, clip: &str) -> Option<&[ClipEvent]> {
-        let wanted = clip.trim().to_ascii_lowercase();
-        let wanted = wanted.strip_suffix(".jba").unwrap_or(&wanted);
+        let trimmed = clip.trim();
+        let wanted = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba")
+        {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
         self.clips
             .iter()
-            .find(|clip| clip.name.to_ascii_lowercase() == wanted)
+            .find(|clip| clip.name.eq_ignore_ascii_case(wanted))
             .map(|clip| clip.events.as_slice())
     }
 
@@ -324,6 +334,9 @@ fn parse_network_def_strings(
     states: &mut Vec<String>,
     control_parameters: &mut Vec<String>,
 ) {
+    let mut seen_params: std::collections::HashSet<String> =
+        control_parameters.iter().cloned().collect();
+    let mut seen_states: std::collections::HashSet<String> = states.iter().cloned().collect();
     let mut cur = Vec::new();
     for &b in data.iter().chain(std::iter::once(&0u8)) {
         if (0x20..0x7f).contains(&b) {
@@ -333,10 +346,10 @@ fn parse_network_def_strings(
         if cur.len() >= 4 && cur.contains(&b'|') {
             if let Ok(s) = std::str::from_utf8(&cur) {
                 if let Some(param) = s.strip_prefix("ControlParameters|") {
-                    if is_morpheme_ident(param) && !control_parameters.iter().any(|p| p == param) {
+                    if is_morpheme_ident(param) && seen_params.insert(param.to_string()) {
                         control_parameters.push(param.to_string());
                     }
-                } else if is_morpheme_path(s) && !states.iter().any(|p| p == s) {
+                } else if is_morpheme_path(s) && seen_states.insert(s.to_string()) {
                     states.push(s.to_string());
                 }
             }

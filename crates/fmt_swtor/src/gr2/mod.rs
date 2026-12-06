@@ -381,22 +381,31 @@ impl R<'_> {
     }
 }
 
-/// An IEEE half float.
+/// An IEEE half float, decoded via IEEE-754 bit manipulation.
+#[inline]
 pub fn half(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = (h >> 10) & 0x1F;
-    let frac = (h & 0x3FF) as f32;
-    sign * match exp {
-        0 => frac * 2f32.powi(-24),
-        31 => {
-            if frac == 0.0 {
-                f32::INFINITY
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let frac = (h & 0x3FF) as u32;
+    let bits = match exp {
+        0 => {
+            if frac == 0 {
+                sign
             } else {
-                f32::NAN
+                // Subnormal half -> normal f32.
+                let mut f = frac;
+                let mut e: u32 = 127 - 14;
+                while (f & 0x400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((f & 0x3FF) << 13)
             }
         }
-        e => (1.0 + frac / 1024.0) * 2f32.powi(e as i32 - 15),
-    }
+        31 => sign | 0x7F80_0000 | (frac << 13),
+        e => sign | ((e + 112) << 23) | (frac << 13),
+    };
+    f32::from_bits(bits)
 }
 
 /// A packed byte, 0..255, as -1..1.

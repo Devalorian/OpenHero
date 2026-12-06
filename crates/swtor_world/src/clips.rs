@@ -768,7 +768,7 @@ pub fn library_clip(install: &Install, folder: &str, wanted: &str) -> Option<Str
     library_matches(&names, wanted).into_iter().find_map(|name| {
         let file = if name.ends_with(".jba") { name.to_string() } else { format!("{name}.jba") };
         let path = format!("{}/{file}", folder.trim_end_matches('/'));
-        matches!(install.read_prefix(&path, 4), Some(Ok(_))).then_some(path)
+        install.locate(&path).is_some().then_some(path)
     })
 }
 

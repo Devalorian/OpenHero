@@ -725,8 +725,18 @@ impl Buffs {
 
     /// Drops what has run out by `now`, and says which.
     pub fn advance(&mut self, now: Ms) -> Vec<Buff> {
-        let (ended, kept): (Vec<_>, Vec<_>) = self.running.iter().partition(|b| b.ends <= now);
-        self.running = kept;
+        if !self.running.iter().any(|b| b.ends <= now) {
+            return Vec::new();
+        }
+        let mut ended = Vec::new();
+        self.running.retain(|b| {
+            if b.ends <= now {
+                ended.push(*b);
+                false
+            } else {
+                true
+            }
+        });
         ended
     }
 

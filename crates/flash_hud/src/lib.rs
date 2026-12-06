@@ -1282,6 +1282,9 @@ pub struct FlashHud {
     gpu_blitter: Option<gpu_blit::GpuBlitter>,
     width: u32,
     height: u32,
+    /// Remaining ticks to run panel-window reveal and stretched-text fixups
+    /// after entering `Stage::Ready`, opening a panel, or resizing.
+    panel_fixup_ticks: u8,
 }
 
 impl FlashHud {
@@ -1410,6 +1413,7 @@ impl FlashHud {
             gpu_blitter,
             width,
             height,
+            panel_fixup_ticks: 0,
         })
     }
 
@@ -1468,17 +1472,21 @@ impl FlashHud {
                     }
                 }
                 self.game.clear_startup_caches();
+                self.panel_fixup_ticks = 4;
                 Stage::Ready
             }
             Stage::Settling(n) => Stage::Settling(n + 1),
             other => other,
         };
         if self.stage == Stage::Ready {
-            if let Ok(mut player) = self.player.lock() {
-                player.mutate_with_update_context(|context| {
-                    ruffle_core::external::reveal_loaded_panel_windows(context);
-                    ruffle_core::external::fix_stretched_edit_texts(context);
-                });
+            if self.panel_fixup_ticks > 0 {
+                self.panel_fixup_ticks -= 1;
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|context| {
+                        ruffle_core::external::reveal_loaded_panel_windows(context);
+                        ruffle_core::external::fix_stretched_edit_texts(context);
+                    });
+                }
             }
             let pending_opts: Vec<_> = self
                 .bridge
@@ -2041,10 +2049,25 @@ impl FlashHud {
     }
 
     fn dispatch(&mut self, name: &str, args: Vec<Value>) {
-        if let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
-            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+        static FLASH_CALLS_FILTER: std::sync::OnceLock<Option<String>> =
+            std::sync::OnceLock::new();
+        if let Some(want) = FLASH_CALLS_FILTER
+            .get_or_init(|| {
+                std::env::var("OPENHERO_FLASH_CALLS")
+                    .ok()
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .as_deref()
+            && name.to_ascii_lowercase().contains(want)
         {
             eprintln!("flash invoke: {name} {args:?}");
+        }
+        if name.ends_with("Enabled")
+            || name.contains("Window")
+            || name.contains("Panel")
+            || name.contains("Dialog")
+        {
+            self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
         }
         self.call(
             INVOKES,
@@ -2096,6 +2119,7 @@ impl FlashHud {
         }
         self.width = width;
         self.height = height;
+        self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
         if let Ok(mut player) = self.player.lock() {
             player.set_viewport_dimensions(ViewportDimensions {
                 width,

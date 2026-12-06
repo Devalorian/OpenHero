@@ -71,26 +71,35 @@ const CLASS_STRING_TABLES: &[&str] = &[
     "gui.tooltips",
 ];
 
-fn load_string_tables(install: &Install, lang: &str) -> Vec<Vec<u8>> {
-    CLASS_STRING_TABLES
-        .iter()
-        .filter_map(|t| install.read(&stb::path(lang, t))?.ok().map(|b| b.into_owned()))
-        .collect()
-}
-
-fn lookup_name(tables: &[Vec<u8>], id: Option<i64>) -> Option<String> {
-    let id = u64::try_from(id?).ok()?;
-    for bytes in tables {
-        let Ok(entries) = stb::read(bytes) else {
+fn load_string_tables(install: &Install, lang: &str) -> HashMap<u64, String> {
+    let mut map = HashMap::new();
+    for t in CLASS_STRING_TABLES {
+        let Some(Ok(bytes)) = install.read(&stb::path(lang, t)) else {
             continue;
         };
-        if let Some(entry) = stb::lookup(&entries, id).first()
-            && !entry.text.trim().is_empty()
-        {
-            return Some(entry.text.to_string());
+        let Ok(entries) = stb::read(&bytes) else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.text.trim().is_empty() {
+                map.entry(entry.id).or_insert_with(|| entry.text.to_string());
+                // Also index by base id (low 32 bits cleared) if not already set.
+                let base = entry.id & !0xffff_ffff;
+                if base != entry.id {
+                    map.entry(base).or_insert_with(|| entry.text.to_string());
+                }
+            }
         }
     }
-    None
+    map
+}
+
+fn lookup_name(tables: &HashMap<u64, String>, id: Option<i64>) -> Option<String> {
+    let id = u64::try_from(id?).ok()?;
+    tables
+        .get(&id)
+        .or_else(|| tables.get(&(id & !0xffff_ffff)))
+        .cloned()
 }
 
 fn fallback_title(key: &str) -> String {

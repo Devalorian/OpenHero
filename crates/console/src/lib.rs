@@ -250,17 +250,20 @@ impl Plugin for ConsolePlugin {
 }
 
 fn count_pipelines(cache: Res<PipelineCache>, pipelines: Res<Pipelines>) {
-    let failed = cache
-        .pipelines()
-        .filter(|pipeline| matches!(pipeline.state, CachedPipelineState::Err(_)))
-        .count();
-    pipelines
-        .waiting
-        .store(cache.waiting_pipelines().count(), Ordering::Release);
+    let mut total = 0usize;
+    let mut failed = 0usize;
+    let mut waiting = 0usize;
+    for pipeline in cache.pipelines() {
+        total += 1;
+        match pipeline.state {
+            CachedPipelineState::Err(_) => failed += 1,
+            CachedPipelineState::Queued | CachedPipelineState::Creating(_) => waiting += 1,
+            CachedPipelineState::Ok(_) => {}
+        }
+    }
+    pipelines.waiting.store(waiting, Ordering::Release);
     pipelines.failed.store(failed, Ordering::Release);
-    pipelines
-        .total
-        .store(cache.pipelines().count(), Ordering::Release);
+    pipelines.total.store(total, Ordering::Release);
 }
 
 #[derive(Resource)]

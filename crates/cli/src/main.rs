@@ -3165,18 +3165,14 @@ fn gom(
     // Field id -> the schema's type byte, to check decoded fields against.
     let mut field_types: HashMap<u64, u8> = HashMap::new();
     let schema_bytes = i.read("/resources/systemgenerated/client.gom");
-    if let Some(Ok(bytes)) = &schema_bytes
-        && let Ok(recs) = schema::read(bytes)
-    {
-        for r in &recs {
-            if let Some(t) = schema::field_type(r) {
-                field_types.insert(r.id, t);
-            }
-        }
-    }
     if let Some(Ok(bytes)) = schema_bytes {
         match schema::read(&bytes) {
             Ok(recs) => {
+                for r in &recs {
+                    if let Some(t) = schema::field_type(r) {
+                        field_types.insert(r.id, t);
+                    }
+                }
                 let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
                 let (mut enums_ok, mut enums_bad) = (0, 0);
                 for r in &recs {

@@ -723,9 +723,17 @@ impl SkeletonSpace {
         V3::new(p.x, p.z, -p.y) * (1.0 / Self::SCALE)
     }
 
+    #[inline]
     pub fn rotation(q: Quat) -> Quat {
-        let turn = Quat::from_axis_degrees(V3::X, 90.0);
-        (turn.inverse() * q * turn).normalized()
+        // Equivalent to `(turn.inverse() * q * turn).normalized()` where
+        // `turn = Quat::from_axis_degrees(V3::X, 90.0)`, without per-bone `sin_cos`.
+        Quat {
+            x: q.x,
+            y: q.z,
+            z: -q.y,
+            w: q.w,
+        }
+        .normalized()
     }
 }
 
@@ -734,9 +742,20 @@ impl Jba {
     /// and offset from its parent, as the `.gr2` skeleton holds its rest
     /// pose.
     pub fn skeleton_pose_at(&self, seconds: f32) -> Vec<(Quat, V3)> {
-        self.pose_at(seconds)
-            .into_iter()
-            .map(|(q, t)| (SkeletonSpace::rotation(q), SkeletonSpace::point(t)))
+        let at = (seconds.max(0.0) * self.fps).min((self.frames.saturating_sub(1)) as f32);
+        let i = at.floor() as usize;
+        let j = (i + 1).min(self.frames.saturating_sub(1));
+        let t = at - i as f32;
+        self.bones
+            .iter()
+            .map(|bone| {
+                let rotation = bone.rotations[i].slerp(bone.rotations[j], t);
+                let translation = bone.translations[i].lerp(bone.translations[j], t);
+                (
+                    SkeletonSpace::rotation(rotation),
+                    SkeletonSpace::point(translation),
+                )
+            })
             .collect()
     }
 }

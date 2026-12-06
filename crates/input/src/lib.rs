@@ -569,11 +569,73 @@ impl Profile {
     }
 }
 
+/// Compact zero-allocation bitset of held [`Action`]s (`Copy`, 16 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeldActions(u128);
+
+impl HeldActions {
+    fn bit(action: Action) -> Option<u128> {
+        let idx = match action {
+            Action::Slot { bar, slot } if bar < 4 && slot < 12 => (bar as u32) * 12 + slot as u32,
+            Action::Slot { .. } => return None,
+            Action::Rotation => 48,
+            Action::Attack => 49,
+            Action::LockTarget => 50,
+            Action::Block => 51,
+            Action::Jump => 52,
+            Action::Dodge => 53,
+            Action::Interact => 54,
+            Action::Sprint => 55,
+            Action::TargetNext => 56,
+            Action::TargetPrevious => 57,
+            Action::TargetNearest => 58,
+            Action::ClearTarget => 59,
+            Action::ToggleActionCamera => 60,
+            Action::ShowCursor => 61,
+            Action::Menu => 62,
+            Action::Map => 63,
+            Action::Inventory => 64,
+            Action::Walk => 65,
+        };
+        Some(1u128 << idx)
+    }
+
+    pub fn insert(&mut self, action: Action) -> bool {
+        let Some(b) = Self::bit(action) else {
+            return false;
+        };
+        let was_absent = (self.0 & b) == 0;
+        self.0 |= b;
+        was_absent
+    }
+
+    pub fn remove(&mut self, action: &Action) -> bool {
+        let Some(b) = Self::bit(*action) else {
+            return false;
+        };
+        let was_present = (self.0 & b) != 0;
+        self.0 &= !b;
+        was_present
+    }
+
+    pub fn contains(&self, action: &Action) -> bool {
+        Self::bit(*action).is_some_and(|b| (self.0 & b) != 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.count_ones() as usize
+    }
+}
+
 /// One frame of input, as actions.
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     pub pressed: Vec<Action>,
-    pub held: HashSet<Action>,
+    pub held: HeldActions,
     pub released: Vec<Action>,
     /// Movement, x right / y forward, length at most 1.
     pub movement: (f32, f32),
@@ -759,7 +821,7 @@ impl Mapper {
         self.mouse = (0.0, 0.0);
         self.frame.modifiers = self.modifiers();
         let next = Frame {
-            held: self.frame.held.clone(),
+            held: self.frame.held,
             last_device: self.frame.last_device,
             ..Default::default()
         };

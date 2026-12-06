@@ -216,11 +216,22 @@ pub(crate) fn world_transform(
     let start = *objects.get(&id)?;
     let mut at = V3::from_array(start.position().unwrap_or([0.0; 3]));
     let mut turn = placement_turn(start.rotation().unwrap_or([0.0; 3]));
-    let mut seen = std::collections::HashSet::from([id]);
     let mut next = start.parent();
+    if next.is_none_or(|p| p == 0 || p == id) {
+        return Some((at, turn));
+    }
+    let mut seen: Option<std::collections::HashSet<u64>> = None;
+    let mut depth = 0u32;
     while let Some(parent_id) = next {
-        if parent_id == 0 || !seen.insert(parent_id) {
+        if parent_id == 0 || parent_id == id {
             break;
+        }
+        depth += 1;
+        if depth > 4 {
+            let set = seen.get_or_insert_with(|| std::collections::HashSet::from([id]));
+            if !set.insert(parent_id) {
+                break;
+            }
         }
         let parent = *objects.get(&parent_id)?;
         let parent_turn = placement_turn(parent.rotation().unwrap_or([0.0; 3]));

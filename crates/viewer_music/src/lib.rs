@@ -37,6 +37,17 @@ pub struct MusicTrackPlayer {
     pub fading_out: bool,
 }
 
+enum PendingMusicResult {
+    Cutscene {
+        cue: String,
+        source_id: u32,
+        ogg: Result<Vec<u8>, String>,
+    },
+    Zone {
+        result: Option<(usize, u32, Vec<u8>)>,
+    },
+}
+
 /// Manages zone background music playlists and cutscene `Play Music` cues,
 /// with smooth crossfades and dialogue ducking.
 #[derive(Resource, Default)]
@@ -50,6 +61,7 @@ pub struct MusicPlayer {
     pub pending_cue: Option<String>,
     pub resume_zone: bool,
     pub cache: std::collections::HashMap<u32, Handle<AudioSource>>,
+    pending_decode: Option<bevy::tasks::Task<PendingMusicResult>>,
 }
 
 pub fn music_enabled() -> bool {
@@ -98,6 +110,87 @@ pub fn step_music(
     };
     let fade_rate = base_vol.max(0.05) / tune.fade_seconds.max(0.01);
 
+    // 0. Poll any background WEM->Ogg decode task in flight.
+    if let Some(mut task) = music.pending_decode.take() {
+        if let Some(decoded) =
+            bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(&mut task))
+        {
+            match decoded {
+                PendingMusicResult::Cutscene {
+                    cue,
+                    source_id,
+                    ogg,
+                } => match ogg {
+                    Ok(bytes) => {
+                        let handle = sources.add(AudioSource {
+                            bytes: bytes.into(),
+                        });
+                        if music.cache.len() >= 16 {
+                            music.cache.clear();
+                        }
+                        music.cache.insert(source_id, handle.clone());
+                        if let Some(prev) = music.active.take()
+                            && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
+                        {
+                            tp.fading_out = true;
+                        }
+                        let entity = commands
+                            .spawn((
+                                AudioPlayer(handle),
+                                PlaybackSettings::ONCE
+                                    .with_volume(bevy::audio::Volume::Linear(0.0)),
+                                MusicTrackPlayer {
+                                    volume: 0.0,
+                                    fading_out: false,
+                                },
+                            ))
+                            .id();
+                        music.active = Some(entity);
+                        music.in_cutscene_cue = true;
+                        music.resume_zone = false;
+                        let msg = format!("cutscene music: {cue} (wem {source_id})");
+                        println!("{msg}");
+                        game.log.push(msg);
+                    }
+                    Err(e) => {
+                        game.log.push(format!("cutscene music {cue}: {e}"));
+                    }
+                },
+                PendingMusicResult::Zone { result } => {
+                    if let Some((idx, src_id, bytes)) = result {
+                        let handle = sources.add(AudioSource {
+                            bytes: bytes.into(),
+                        });
+                        if music.cache.len() >= 16 {
+                            music.cache.clear();
+                        }
+                        music.cache.insert(src_id, handle.clone());
+                        music.zone_index = idx;
+                        if let Some(prev) = music.active.take()
+                            && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
+                        {
+                            tp.fading_out = true;
+                        }
+                        let entity = commands
+                            .spawn((
+                                AudioPlayer(handle),
+                                PlaybackSettings::ONCE
+                                    .with_volume(bevy::audio::Volume::Linear(0.0)),
+                                MusicTrackPlayer {
+                                    volume: 0.0,
+                                    fading_out: false,
+                                },
+                            ))
+                            .id();
+                        music.active = Some(entity);
+                    }
+                }
+            }
+        } else {
+            music.pending_decode = Some(task);
+        }
+    }
+
     // 1. Start a pending cutscene `Play Music` cue if one arrived.
     if let Some(cue) = music.pending_cue.take()
         && let Some(area) = area.as_deref()
@@ -105,25 +198,7 @@ pub fn step_music(
     {
         let resolved = bank.resolve_cue(&cue);
         if let Some(source) = resolved.first().copied() {
-            let handle = if let Some(cached) = music.cache.get(&source.source_id) {
-                Some(cached.clone())
-            } else {
-                match swtor_world::music::read_track_ogg(&area.install, source) {
-                    Ok(ogg) => {
-                        let h = sources.add(AudioSource { bytes: ogg.into() });
-                        if music.cache.len() >= 16 {
-                            music.cache.clear();
-                        }
-                        music.cache.insert(source.source_id, h.clone());
-                        Some(h)
-                    }
-                    Err(e) => {
-                        game.log.push(format!("cutscene music {cue}: {e}"));
-                        None
-                    }
-                }
-            };
-            if let Some(handle) = handle {
+            if let Some(handle) = music.cache.get(&source.source_id).cloned() {
                 if let Some(prev) = music.active.take()
                     && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
                 {
@@ -145,6 +220,18 @@ pub fn step_music(
                 let msg = format!("cutscene music: {cue} (wem {})", source.source_id);
                 println!("{msg}");
                 game.log.push(msg);
+            } else {
+                let install = std::sync::Arc::clone(&area.install);
+                music.pending_decode = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(
+                    async move {
+                        let ogg = swtor_world::music::read_track_ogg(&install, source);
+                        PendingMusicResult::Cutscene {
+                            cue,
+                            source_id: source.source_id,
+                            ogg,
+                        }
+                    },
+                ));
             }
         } else {
             game.log
@@ -191,28 +278,16 @@ pub fn step_music(
 
     // 3. Start or resume the area's zone music playlist when requested.
     if music.resume_zone
+        && music.pending_decode.is_none()
         && !music.zone_tracks.is_empty()
         && let Some(area) = area.as_deref()
     {
         music.resume_zone = false;
         let count = music.zone_tracks.len();
-        let mut started = None;
-        for step in 0..count {
-            let idx = (music.zone_index + step) % count;
-            let src = music.zone_tracks[idx];
-            if let Some(cached) = music.cache.get(&src.source_id) {
-                started = Some((idx, src.source_id, cached.clone()));
-                break;
-            }
-            if let Ok(ogg) = swtor_world::music::read_track_ogg(&area.install, src) {
-                let h = sources.add(AudioSource { bytes: ogg.into() });
-                music.cache.insert(src.source_id, h.clone());
-                started = Some((idx, src.source_id, h));
-                break;
-            }
-        }
-        if let Some((idx, _src_id, handle)) = started {
-            music.zone_index = idx;
+        let first_idx = music.zone_index % count;
+        let first_src = music.zone_tracks[first_idx];
+        if let Some(handle) = music.cache.get(&first_src.source_id).cloned() {
+            music.zone_index = first_idx;
             if let Some(prev) = music.active.take()
                 && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
             {
@@ -229,6 +304,25 @@ pub fn step_music(
                 ))
                 .id();
             music.active = Some(entity);
+        } else {
+            let install = std::sync::Arc::clone(&area.install);
+            let zone_tracks = music.zone_tracks.clone();
+            let start_idx = music.zone_index;
+            music.pending_decode = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(
+                async move {
+                    let count = zone_tracks.len();
+                    let mut result = None;
+                    for step in 0..count {
+                        let idx = (start_idx + step) % count;
+                        let src = zone_tracks[idx];
+                        if let Ok(ogg) = swtor_world::music::read_track_ogg(&install, src) {
+                            result = Some((idx, src.source_id, ogg));
+                            break;
+                        }
+                    }
+                    PendingMusicResult::Zone { result }
+                },
+            ));
         }
     }
 }

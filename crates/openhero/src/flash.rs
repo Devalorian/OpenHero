@@ -202,10 +202,20 @@ pub(crate) struct Overlay {
     frame_size: (u32, u32),
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
+    /// Zero-alloc fingerprint of `build_options` inputs.
+    last_options_hash: Option<u64>,
     /// Last conversation state pushed to `HudThread`.
     last_dialog: flash_hud::dialog::DialogState,
+    /// Whether the last synced dialog state had an active conversation.
+    last_dialog_active: bool,
     /// Last quickbar hotkey hashes sent to `Quickslot1`..`Quickslot24`.
     last_hotkeys: [String; 24],
+    /// Whether `last_hotkeys` still needs an initial sync.
+    hotkeys_dirty: bool,
+    /// Zero-alloc fingerprint of active missions / untracked set / quest index.
+    last_missions_hash: Option<u64>,
+    /// Zero-alloc scalar key for `CharacterSheetInfo` formatting.
+    last_char_sheet_key: Option<(u32, String, String, i64, i64, i64, i64, i64, i64)>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     drag_source: Option<(u32, u32)>,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.
@@ -484,6 +494,35 @@ fn build_dialog(g: &crate::Game) -> flash_hud::dialog::DialogState {
         subtitle_bg_color: "000000".to_string(),
         subtitle_bg_alpha,
     }
+}
+
+fn options_fingerprint(g: &crate::Game) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let kb = &g.mapper.profiles[input::options::KEYBOARD];
+    let pad = &g.mapper.profiles[input::options::PAD];
+    g.menu.hud_layout_name().hash(&mut h);
+    g.menu.hud_scale_value().to_bits().hash(&mut h);
+    g.menu.action_style.hash(&mut h);
+    g.menu.gameplay.loadout_name().hash(&mut h);
+    g.menu.gameplay.discipline_label().hash(&mut h);
+    g.menu.player.hash(&mut h);
+    g.menu.players.len().hash(&mut h);
+    g.menu.gameplay.god_mode.hash(&mut h);
+    g.menu.gameplay.autoplay.hash(&mut h);
+    g.menu.gameplay.cloth_physics.hash(&mut h);
+    g.menu.gameplay.prop_detail_name().hash(&mut h);
+    kb.mouse_speed.to_bits().hash(&mut h);
+    pad.look_speed.to_bits().hash(&mut h);
+    pad.dead_zone.to_bits().hash(&mut h);
+    kb.invert_y.hash(&mut h);
+    g.menu.subtitle.above.hash(&mut h);
+    g.menu.subtitle.scale.to_bits().hash(&mut h);
+    g.menu.subtitle.background.to_bits().hash(&mut h);
+    g.menu.subtitle.speaker_name().hash(&mut h);
+    g.menu.subtitle.conversation_sharpen.hash(&mut h);
+    g.menu.subtitle.character_upscale_2x.hash(&mut h);
+    h.finish()
 }
 
 fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
@@ -839,8 +878,13 @@ fn start(
         frame_dock: flash_hud::PrefsDockState::default(),
         frame_size: size,
         last_options: None,
+        last_options_hash: None,
         last_dialog: flash_hud::dialog::DialogState::default(),
+        last_dialog_active: false,
         last_hotkeys: std::array::from_fn(|_| String::new()),
+        hotkeys_dirty: true,
+        last_missions_hash: None,
+        last_char_sheet_key: None,
         drag_source: None,
         untracked_quests: std::collections::HashSet::new(),
         player_xp: 0,
@@ -895,25 +939,36 @@ fn pointer(
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
-    let opts = build_options(&game);
-    if overlay.last_options.as_ref() != Some(&opts) {
-        overlay.thread.set_options(opts.clone());
-        overlay.last_options = Some(opts);
+    let opts_hash = options_fingerprint(&game);
+    if overlay.last_options_hash != Some(opts_hash) {
+        overlay.last_options_hash = Some(opts_hash);
+        let opts = build_options(&game);
+        if overlay.last_options.as_ref() != Some(&opts) {
+            overlay.thread.set_options(opts.clone());
+            overlay.last_options = Some(opts);
+        }
     }
-    let dialog = build_dialog(&game);
-    if overlay.last_dialog != dialog {
-        overlay.thread.set_dialog(dialog.clone());
-        overlay.last_dialog = dialog;
+    let talk_active = game.talk.is_some();
+    if talk_active || overlay.last_dialog_active {
+        let dialog = build_dialog(&game);
+        if overlay.last_dialog != dialog {
+            overlay.thread.set_dialog(dialog.clone());
+            overlay.last_dialog = dialog;
+        }
+        overlay.last_dialog_active = talk_active;
     }
-    let hotkeys = build_hotkeys(&game);
-    for (i, hash) in hotkeys.iter().enumerate() {
-        if overlay.last_hotkeys[i] != *hash {
-            let key_name = format!("Quickslot{}", i + 1);
-            overlay.thread.invoke(
-                &key_name,
-                vec![Value::String(hash.clone()), Value::String(key_name.clone())],
-            );
-            overlay.last_hotkeys[i] = hash.clone();
+    if overlay.hotkeys_dirty || game.flash_prefs_open || game.menu.open {
+        overlay.hotkeys_dirty = false;
+        let hotkeys = build_hotkeys(&game);
+        for (i, hash) in hotkeys.iter().enumerate() {
+            if overlay.last_hotkeys[i] != *hash {
+                let key_name = format!("Quickslot{}", i + 1);
+                overlay.thread.invoke(
+                    &key_name,
+                    vec![Value::String(hash.clone()), Value::String(key_name.clone())],
+                );
+                overlay.last_hotkeys[i] = hash.clone();
+            }
         }
     }
     if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
@@ -1854,7 +1909,7 @@ fn send(
         (None, None) => {}
     }
     if feed.bar != before.bar {
-        send_bar(thread, &feed.bar);
+        send_bar(thread, &feed.bar, &before.bar);
     }
     // A sim time in ms turns into a wall-clock end, the sim running at
     // real speed.
@@ -1941,107 +1996,144 @@ fn sync_panels(
     }
 
     // 2. Mission Tracker & Mission Log from real `g.world.quests` + `QuestIndex`.
-    let mut missions = Vec::new();
-    for (qid, progress) in game.world.quests.iter() {
-        let sim::quests::Progress::At(step_num) = progress else {
-            continue;
-        };
-        let meta = quest_index
+    let missions_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        quest_index
             .as_deref()
             .and_then(|qi| qi.missions.as_ref())
-            .and_then(|ms| ms.get(qid));
-        // A hidden quest, or one with no task line anywhere (a class's story
-        // variables, `JK Global Variables`), is the game's own bookkeeping,
-        // not a mission the journal lists.
-        if meta.is_some_and(|m| {
-            m.hidden || !m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
-        }) {
-            continue;
+            .map_or(0usize, |ms| ms.len())
+            .hash(&mut h);
+        area.as_deref()
+            .map_or("", |a| a.area.name.as_str())
+            .hash(&mut h);
+        overlay.untracked_quests.len().hash(&mut h);
+        let mut untracked_xor = 0u32;
+        for &id in &overlay.untracked_quests {
+            untracked_xor ^= id.wrapping_mul(2654435761);
         }
-        let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) = match meta {
-            Some(m) => {
-                let tasks = m
-                    .tasks_at(step_num)
-                    .iter()
-                    .map(|t| {
-                        let cur = game.world.quests.task_count(qid, t.key);
-                        let done = t.count > 0 && cur >= t.count;
-                        let base = t
-                            .text
-                            .clone()
-                            .unwrap_or_else(|| format!("Objective {}", t.number));
-                        let label = if t.count > 1 {
-                            format!("{base}: {cur}/{}", t.count)
-                        } else {
-                            base
-                        };
-                        (label, done)
-                    })
-                    .collect();
-                let journal = m
-                    .step(step_num)
-                    .and_then(|s| s.journal_text.clone())
-                    .unwrap_or_default();
-                (
-                    m.label().to_string(),
-                    if m.class_quest {
-                        "Class".to_string()
-                    } else {
-                        area.as_deref()
-                            .map(|a| a.area.name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| "Mission".to_string())
-                    },
-                    m.level.unwrap_or(1).max(1) as u32,
-                    m.class_quest,
-                    m.repeatable,
-                    journal,
-                    tasks,
-                )
+        untracked_xor.hash(&mut h);
+        for (qid, progress) in game.world.quests.iter() {
+            let sim::quests::Progress::At(step_num) = progress else {
+                continue;
+            };
+            qid.hash(&mut h);
+            step_num.hash(&mut h);
+            if let Some(m) = quest_index
+                .as_deref()
+                .and_then(|qi| qi.missions.as_ref())
+                .and_then(|ms| ms.get(qid))
+            {
+                for t in m.tasks_at(step_num) {
+                    game.world.quests.task_count(qid, t.key).hash(&mut h);
+                }
             }
-            None => (
-                format!("Quest {qid:016x}"),
-                "Mission".to_string(),
-                1,
-                false,
-                false,
-                String::new(),
-                vec![(format!("Step {step_num}"), false)],
-            ),
-        };
-        let short_id = (qid as u32).max(1);
-        missions.push(flash_hud::panels::MissionEntry {
-            id: short_id,
-            title,
-            category,
-            level,
-            is_tracked: !overlay.untracked_quests.contains(&short_id),
-            is_repeatable,
-            is_class_quest,
-            journal_entry,
-            tasks,
-        });
-    }
-    if overlay.last_missions != missions {
-        overlay.thread.set_missions(PLAYER_ID, missions.clone());
-        overlay.last_missions = missions;
+        }
+        h.finish()
+    };
+    if overlay.last_missions_hash != Some(missions_hash) {
+        overlay.last_missions_hash = Some(missions_hash);
+        let mut missions = Vec::new();
+        for (qid, progress) in game.world.quests.iter() {
+            let sim::quests::Progress::At(step_num) = progress else {
+                continue;
+            };
+            let meta = quest_index
+                .as_deref()
+                .and_then(|qi| qi.missions.as_ref())
+                .and_then(|ms| ms.get(qid));
+            // A hidden quest, or one with no task line anywhere (a class's story
+            // variables, `JK Global Variables`), is the game's own bookkeeping,
+            // not a mission the journal lists.
+            if meta.is_some_and(|m| {
+                m.hidden || !m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+            }) {
+                continue;
+            }
+            let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) =
+                match meta {
+                    Some(m) => {
+                        let tasks = m
+                            .tasks_at(step_num)
+                            .iter()
+                            .map(|t| {
+                                let cur = game.world.quests.task_count(qid, t.key);
+                                let done = t.count > 0 && cur >= t.count;
+                                let base = t
+                                    .text
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Objective {}", t.number));
+                                let label = if t.count > 1 {
+                                    format!("{base}: {cur}/{}", t.count)
+                                } else {
+                                    base
+                                };
+                                (label, done)
+                            })
+                            .collect();
+                        let journal = m
+                            .step(step_num)
+                            .and_then(|s| s.journal_text.clone())
+                            .unwrap_or_default();
+                        (
+                            m.label().to_string(),
+                            if m.class_quest {
+                                "Class".to_string()
+                            } else {
+                                area.as_deref()
+                                    .map(|a| a.area.name.clone())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| "Mission".to_string())
+                            },
+                            m.level.unwrap_or(1).max(1) as u32,
+                            m.class_quest,
+                            m.repeatable,
+                            journal,
+                            tasks,
+                        )
+                    }
+                    None => (
+                        format!("Quest {qid:016x}"),
+                        "Mission".to_string(),
+                        1,
+                        false,
+                        false,
+                        String::new(),
+                        vec![(format!("Step {step_num}"), false)],
+                    ),
+                };
+            let short_id = (qid as u32).max(1);
+            missions.push(flash_hud::panels::MissionEntry {
+                id: short_id,
+                title,
+                category,
+                level,
+                is_tracked: !overlay.untracked_quests.contains(&short_id),
+                is_repeatable,
+                is_class_quest,
+                journal_entry,
+                tasks,
+            });
+        }
+        if overlay.last_missions != missions {
+            overlay.thread.set_missions(PLAYER_ID, missions.clone());
+            overlay.last_missions = missions;
+        }
     }
 
     // 3. World Map & Minimap: area metadata, player coordinates, and radar bitmap.
-    let map_info = match area.as_deref() {
-        Some(a) => flash_hud::panels::MapInfo {
-            area_name: a.area.name.clone(),
-            area_id: a.id.clone(),
-            map_name: a.area.name.clone(),
-        },
-        None => flash_hud::panels::MapInfo {
-            area_name: "Practice Arena".to_string(),
-            area_id: "0".to_string(),
-            map_name: "Practice Arena".to_string(),
-        },
+    let (wanted_area_name, wanted_area_id) = match area.as_deref() {
+        Some(a) => (a.area.name.as_str(), a.id.as_str()),
+        None => ("Practice Arena", "0"),
     };
-    let area_changed = overlay.last_map_info != map_info;
+    let area_changed = overlay.last_map_info.area_name != wanted_area_name
+        || overlay.last_map_info.area_id != wanted_area_id;
     if area_changed {
+        let map_info = flash_hud::panels::MapInfo {
+            area_name: wanted_area_name.to_string(),
+            area_id: wanted_area_id.to_string(),
+            map_name: wanted_area_name.to_string(),
+        };
         let zone_name = map_info.area_name.clone();
         let area_id = map_info.area_id.clone();
         overlay.thread.set_map_info(map_info.clone());
@@ -2229,24 +2321,51 @@ fn sync_panels(
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
         let level = overlay.player_level.max(1);
-        let char_sheet = flash_hud::panels::CharacterSheetInfo {
-            level_tooltip: format!("Level {level} {loadout} ({discipline})"),
-            damage_tooltip: format!("Discipline: {discipline}"),
-            survivability_tooltip: format!("Health: {} / {}", me.hp / 100, me.max_hp / 100),
-            support_tooltip: format!(
-                "Resource: {} / {}",
-                me.resource.current / 100,
-                me.resource.max / 100
-            ),
-            item_rating_tooltip: format!("Class: {loadout}"),
-            damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
-            survivability_stat: format!("{}", me.max_hp / 100),
-            support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
-            item_rating_stat: format!("{}", 8 + level * 4),
+        let cs_changed = match overlay.last_char_sheet_key.as_ref() {
+            Some(k) => {
+                k.0 != level
+                    || k.1 != loadout
+                    || k.2 != discipline
+                    || k.3 != me.hp / 100
+                    || k.4 != me.max_hp / 100
+                    || k.5 != me.resource.current / 100
+                    || k.6 != me.resource.max / 100
+                    || k.7 != me.stats.bonus_damage
+                    || k.8 != me.stats.bonus_healing
+            }
+            None => true,
         };
-        if overlay.last_char_sheet != char_sheet {
-            overlay.thread.set_char_sheet(char_sheet.clone());
-            overlay.last_char_sheet = char_sheet;
+        if cs_changed {
+            overlay.last_char_sheet_key = Some((
+                level,
+                loadout.to_string(),
+                discipline.to_string(),
+                me.hp / 100,
+                me.max_hp / 100,
+                me.resource.current / 100,
+                me.resource.max / 100,
+                me.stats.bonus_damage,
+                me.stats.bonus_healing,
+            ));
+            let char_sheet = flash_hud::panels::CharacterSheetInfo {
+                level_tooltip: format!("Level {level} {loadout} ({discipline})"),
+                damage_tooltip: format!("Discipline: {discipline}"),
+                survivability_tooltip: format!("Health: {} / {}", me.hp / 100, me.max_hp / 100),
+                support_tooltip: format!(
+                    "Resource: {} / {}",
+                    me.resource.current / 100,
+                    me.resource.max / 100
+                ),
+                item_rating_tooltip: format!("Class: {loadout}"),
+                damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
+                survivability_stat: format!("{}", me.max_hp / 100),
+                support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
+                item_rating_stat: format!("{}", 8 + level * 4),
+            };
+            if overlay.last_char_sheet != char_sheet {
+                overlay.thread.set_char_sheet(char_sheet.clone());
+                overlay.last_char_sheet = char_sheet;
+            }
         }
 
         // 5. Delayed panel-data replay after a lazy panel SWF loads and
@@ -2759,15 +2878,24 @@ fn render_radar(
     }
 }
 
-/// Fill the main bar: empty every slot, then send each ability with the
-/// fields `IconButtonIdAbility.update` takes, in its order. The HUD asks for
-/// the icon and the name by the slot's id, so those go first.
-fn send_bar(thread: &HudThread, bar: &[Slot]) {
+/// Diff the main bar against `old`: only clear all slots when the bar shrinks
+/// or starts fresh; otherwise send targeted per-slot updates (avoiding full
+/// 72-slot wipes and icon re-lookups whenever `in_range` flips).
+fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
     let n = Value::Number;
-    // Slot 0, or no type, empties every slot of every bar.
-    thread.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
+    let full_reset = old.is_empty() || bar.len() < old.len();
+    if full_reset {
+        // Slot 0, or no type, empties every slot of every bar.
+        thread.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
+    }
     for (i, slot) in bar.iter().enumerate() {
-        thread.set_ability(slot.id, slot.ability.clone());
+        let prev = if full_reset { None } else { old.get(i) };
+        if prev == Some(slot) {
+            continue;
+        }
+        if prev.is_none_or(|p| p.id != slot.id || p.ability != slot.ability) {
+            thread.set_ability(slot.id, slot.ability.clone());
+        }
         thread.invoke(
             "onChangedQuickSlot",
             vec![

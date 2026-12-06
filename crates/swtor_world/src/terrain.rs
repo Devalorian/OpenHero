@@ -322,14 +322,28 @@ impl PlacedTile {
 
     /// The box the placed samples fill, in metres.
     pub fn bounds(&self) -> Option<(V3, V3)> {
-        let mut points = self.world_points().into_iter();
-        let first = points.next()?;
-        Some(points.fold((first, first), |(low, high), p| {
-            (
-                V3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
-                V3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
-            )
-        }))
+        let mut acc: Option<(V3, V3)> = None;
+        let mut feed = |p: V3| {
+            acc = Some(match acc {
+                None => (p, p),
+                Some((low, high)) => (
+                    V3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
+                    V3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
+                ),
+            });
+        };
+        if let Some(f) = &self.tile.field {
+            for y in 0..f.depth {
+                for x in 0..f.width {
+                    feed(self.place(x as f32, f.height(x, y), y as f32));
+                }
+            }
+        } else {
+            for sample in &self.tile.samples {
+                feed(self.place(f32::from(sample.i), sample.height, f32::from(sample.j)));
+            }
+        }
+        acc
     }
 }
 

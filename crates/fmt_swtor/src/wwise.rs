@@ -137,14 +137,15 @@ fn tag_text(tag: [u8; 4]) -> String {
 /// test is kept when no codebook passes outright.
 pub fn to_ogg(wem: &[u8]) -> Result<Vec<u8>, String> {
     use ww2ogg::{CodebookLibrary, WwiseRiffVorbis};
+
     let mut last = String::from("no codebooks to try");
     let mut clipped: Option<Vec<u8>> = None;
-    for books in [
+    for books_fn in [
         CodebookLibrary::default_codebooks,
         CodebookLibrary::aotuv_codebooks,
     ] {
-        let books = books().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let books = books_fn().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(wem.len());
         let made = WwiseRiffVorbis::new(std::io::Cursor::new(wem), books)
             .and_then(|mut c| c.generate_ogg(&mut out));
         match made.and_then(|_| ww2ogg::validate(&out)) {

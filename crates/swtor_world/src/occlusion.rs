@@ -199,6 +199,23 @@ impl PropBudget {
         self.draw_distance * factor
     }
 
+    /// Effective squared draw distance from a precomputed bounding-box
+    /// squared diagonal, avoiding `sqrt()` for clutter and medium props.
+    fn effective_distance_sq(&self, diag_sq: f32) -> f32 {
+        if self.draw_distance <= 0.0 {
+            return 0.0;
+        }
+        let d = if diag_sq < 4.0 {
+            self.draw_distance * 0.4
+        } else if diag_sq <= 225.0 {
+            self.draw_distance
+        } else {
+            let factor = (diag_sq.sqrt() / 15.0).clamp(1.0, 4.0);
+            self.draw_distance * factor
+        };
+        d * d
+    }
+
     /// Marks which of `boxes` stay within their size-scaled draw distance and
     /// `max_visible`. Large structural props (bounding-box diagonal >= 12 m,
     /// such as floors, walls, and buildings) are kept first so small nearby
@@ -208,22 +225,24 @@ impl PropBudget {
         keep.clear();
         keep.resize(boxes.len(), false);
         let use_dist = self.draw_distance > 0.0;
-        let mut structures: Vec<(usize, f32)> = Vec::new();
-        let mut props: Vec<(usize, f32)> = Vec::new();
+        let cap_hint = if self.max_visible > 0 {
+            boxes.len().min(self.max_visible * 2)
+        } else {
+            0
+        };
+        let mut structures: Vec<(usize, f32)> = Vec::with_capacity(cap_hint / 4);
+        let mut props: Vec<(usize, f32)> = Vec::with_capacity(cap_hint);
         for (i, b) in boxes.iter().enumerate() {
             let d2 = b.distance_sq(eye);
-            if use_dist {
-                let limit = self.effective_distance(b);
-                if d2 > limit * limit {
-                    continue;
-                }
+            let dx = (b.max[0] - b.min[0]).max(0.0);
+            let dy = (b.max[1] - b.min[1]).max(0.0);
+            let dz = (b.max[2] - b.min[2]).max(0.0);
+            let diag_sq = dx * dx + dy * dy + dz * dz;
+            if use_dist && d2 > self.effective_distance_sq(diag_sq) {
+                continue;
             }
             keep[i] = true;
             if self.max_visible > 0 {
-                let dx = (b.max[0] - b.min[0]).max(0.0);
-                let dy = (b.max[1] - b.min[1]).max(0.0);
-                let dz = (b.max[2] - b.min[2]).max(0.0);
-                let diag_sq = dx * dx + dy * dy + dz * dz;
                 if diag_sq >= 12.0 * 12.0 {
                     structures.push((i, d2));
                 } else {
@@ -375,6 +394,12 @@ impl Occluder {
     pub fn hit(&self, origin: [f32; 3], dir: [f32; 3]) -> Option<f32> {
         let inv = self.turn.inverse();
         let o = inv.rotate(V3::from_array(sub(origin, self.centre)));
+        self.hit_local(inv, o, dir)
+    }
+
+    /// Same as [`Self::hit`] with precomputed `inv = self.turn.inverse()` and
+    /// `o = inv.rotate(origin - self.centre)` hoisted out of per-cell loops.
+    fn hit_local(&self, inv: Quat, o: V3, dir: [f32; 3]) -> Option<f32> {
         let d = inv.rotate(V3::from_array(dir));
         let mut enter = f32::NEG_INFINITY;
         let mut leave = f32::INFINITY;
@@ -429,12 +454,17 @@ impl View {
     /// Where a point sits in the frame — x and y in 0..1 from the top left —
     /// and how far in front of the eye it is. `None` when it is behind it.
     pub fn project(&self, p: [f32; 3]) -> Option<([f32; 2], f32)> {
+        let tan_y = self.tan_y();
+        let tan_x = tan_y * self.aspect;
+        self.project_with_tan(p, tan_x, tan_y)
+    }
+
+    #[inline]
+    fn project_with_tan(&self, p: [f32; 3], tan_x: f32, tan_y: f32) -> Option<([f32; 2], f32)> {
         let c = self.to_camera(p);
         if c[2] <= 0.0 {
             return None;
         }
-        let tan_y = (self.fov_y.to_radians() * 0.5).tan();
-        let tan_x = tan_y * self.aspect;
         Some((
             [
                 0.5 + 0.5 * c[0] / (c[2] * tan_x),
@@ -453,9 +483,11 @@ impl View {
             f32::INFINITY,
             f32::NEG_INFINITY,
         );
+        let tan_y = self.tan_y();
+        let tan_x = tan_y * self.aspect;
         let mut seen = false;
         for corner in b.corners() {
-            let Some(([u, v], _)) = self.project(corner) else {
+            let Some(([u, v], _)) = self.project_with_tan(corner, tan_x, tan_y) else {
                 continue;
             };
             u0 = u0.min(u);
@@ -470,12 +502,6 @@ impl View {
         let width = (u1.min(1.0) - u0.max(0.0)).max(0.0);
         let height = (v1.min(1.0) - v0.max(0.0)).max(0.0);
         width * height
-    }
-
-    /// How wide the frame is, cell for cell, at a depth: the tangent of half
-    /// the horizontal field of view.
-    fn tan_x(&self) -> f32 {
-        (self.fov_y.to_radians() * 0.5).tan() * self.aspect
     }
 
     fn tan_y(&self) -> f32 {
@@ -536,6 +562,8 @@ impl Cells {
 /// could not have covered.
 pub struct Occlusion {
     view: View,
+    tan_x: f32,
+    tan_y: f32,
     columns: u32,
     rows: u32,
     depth: Vec<f32>,
@@ -555,8 +583,12 @@ impl Occlusion {
     pub fn new(view: View, columns: u32) -> Occlusion {
         let columns = columns.max(1);
         let rows = ((columns as f32 / view.aspect.max(0.01)).round() as u32).max(1);
+        let tan_y = view.tan_y();
+        let tan_x = tan_y * view.aspect;
         Occlusion {
             view,
+            tan_x,
+            tan_y,
             columns,
             rows,
             depth: vec![0.0; (columns * rows) as usize],
@@ -564,6 +596,25 @@ impl Occlusion {
             calls: 0,
             added: 0,
         }
+    }
+
+    /// Resets the grid for a new frame view, reusing the existing depth and
+    /// owner buffers when dimensions match.
+    pub fn reset(&mut self, view: View, columns: u32) {
+        let columns = columns.max(1);
+        let rows = ((columns as f32 / view.aspect.max(0.01)).round() as u32).max(1);
+        let len = (columns * rows) as usize;
+        self.view = view;
+        self.tan_y = view.tan_y();
+        self.tan_x = self.tan_y * view.aspect;
+        self.columns = columns;
+        self.rows = rows;
+        self.depth.clear();
+        self.depth.resize(len, 0.0);
+        self.owner.clear();
+        self.owner.resize(len, 0);
+        self.calls = 0;
+        self.added = 0;
     }
 
     pub fn columns(&self) -> u32 {
@@ -607,19 +658,23 @@ impl Occlusion {
             return;
         }
         let cells = cells.clamped(self.columns, self.rows);
-        let (tan_x, tan_y) = (self.view.tan_x(), self.view.tan_y());
+        let (tan_x, tan_y) = (self.tan_x, self.tan_y);
+        let inv = occluder.turn.inverse();
+        let local_origin = inv.rotate(V3::from_array(sub(self.view.eye, occluder.centre)));
+        let forward = V3::from_array(self.view.forward);
+        let right = V3::from_array(self.view.right);
+        let up = V3::from_array(self.view.up);
         let mut added = false;
         for row in cells.top..=cells.bottom {
             let y = (1.0 - 2.0 * (row as f32 + 0.5) / self.rows as f32) * tan_y;
+            let row_base = forward + up * y;
             for column in cells.first..=cells.last {
                 let x = (2.0 * (column as f32 + 0.5) / self.columns as f32 - 1.0) * tan_x;
-                let dir = V3::from_array(self.view.forward)
-                    + V3::from_array(self.view.right) * x
-                    + V3::from_array(self.view.up) * y;
+                let dir = row_base + right * x;
                 let Some(dir) = dir.normalized() else {
                     continue;
                 };
-                let Some(near) = occluder.hit(self.view.eye, dir.to_array()) else {
+                let Some(near) = occluder.hit_local(inv, local_origin, dir.to_array()) else {
                     continue;
                 };
                 let at = (row * self.columns as i32 + column) as usize;
@@ -645,11 +700,20 @@ impl Occlusion {
             return Sight::Visible;
         }
         let (mut near, mut behind, mut in_front) = (f32::INFINITY, false, false);
+        let (mut first, mut last, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let cols_f = self.columns as f32;
+        let rows_f = self.rows as f32;
         for corner in b.corners() {
-            match self.view.project(corner) {
-                Some((_, depth)) => {
+            match self.view.project_with_tan(corner, self.tan_x, self.tan_y) {
+                Some(([u, v], depth)) => {
                     in_front = true;
                     near = near.min(depth);
+                    let column = (u * cols_f).floor() as i32;
+                    let row = (v * rows_f).floor() as i32;
+                    first = first.min(column);
+                    last = last.max(column);
+                    top = top.min(row);
+                    bottom = bottom.max(row);
                 }
                 None => behind = true,
             }
@@ -662,8 +726,14 @@ impl Occlusion {
         if behind {
             return Sight::Visible;
         }
-        let Some(cells) = self.cells(b) else {
+        if first > last {
             return Sight::OutOfFrame;
+        }
+        let cells = Cells {
+            first,
+            last,
+            top,
+            bottom,
         };
         if !cells.overlaps(self.columns, self.rows) {
             return Sight::OutOfFrame;
@@ -714,7 +784,8 @@ impl Occlusion {
     fn cells(&self, b: &Box3) -> Option<Cells> {
         let (mut first, mut last, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         for corner in b.corners() {
-            let Some(([u, v], _)) = self.view.project(corner) else {
+            let Some(([u, v], _)) = self.view.project_with_tan(corner, self.tan_x, self.tan_y)
+            else {
                 continue;
             };
             let column = (u * self.columns as f32).floor() as i32;
@@ -736,24 +807,34 @@ impl Occlusion {
     /// plane, projected, and framed. Clipping keeps the wall you stand
     /// beside, whose other end is behind you, rather than dropping it.
     fn occluder_cells(&self, occluder: &Occluder) -> Option<Cells> {
-        let corners = Box3::new(
-            sub(occluder.centre, occluder.half),
-            add(occluder.centre, occluder.half),
-        );
-        let camera: Vec<[f32; 3]> = corners
-            .corners()
-            .iter()
-            .map(|c| self.view.to_camera(*c))
-            .collect();
+        let c = V3::from_array(occluder.centre);
+        let [hx, hy, hz] = occluder.half;
+        let local_corners = [
+            V3::new(-hx, -hy, -hz),
+            V3::new(hx, -hy, -hz),
+            V3::new(-hx, hy, -hz),
+            V3::new(hx, hy, -hz),
+            V3::new(-hx, -hy, hz),
+            V3::new(hx, -hy, hz),
+            V3::new(-hx, hy, hz),
+            V3::new(hx, hy, hz),
+        ];
+        let mut camera = [[0.0f32; 3]; 8];
+        for (i, lc) in local_corners.into_iter().enumerate() {
+            let world = (c + occluder.turn.rotate(lc)).to_array();
+            camera[i] = self.view.to_camera(world);
+        }
         let mut first = f32::INFINITY;
         let mut last = f32::NEG_INFINITY;
         let mut top = f32::INFINITY;
         let mut bottom = f32::NEG_INFINITY;
         let mut seen = false;
+        let (tan_x, tan_y) = (self.tan_x, self.tan_y);
         for (a, b) in EDGES {
-            for point in clip_edge(camera[a], camera[b]) {
-                let tan_y = self.view.tan_y();
-                let tan_x = self.view.tan_x();
+            let Some(pts) = clip_edge(camera[a], camera[b]) else {
+                continue;
+            };
+            for point in pts {
                 let u = 0.5 + 0.5 * point[0] / (point[2] * tan_x);
                 let v = 0.5 - 0.5 * point[1] / (point[2] * tan_y);
                 first = first.min(u);
@@ -813,14 +894,14 @@ const EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-/// The part of an edge in front of the near plane, as one or two points in
-/// camera space (one where the plane cuts it).
-fn clip_edge(a: [f32; 3], b: [f32; 3]) -> Vec<[f32; 3]> {
+/// The part of an edge in front of the near plane, as two points in
+/// camera space (one where the plane cuts it), or `None` when wholly behind.
+fn clip_edge(a: [f32; 3], b: [f32; 3]) -> Option<[[f32; 3]; 2]> {
     match (a[2] >= NEAR, b[2] >= NEAR) {
-        (false, false) => vec![],
-        (true, true) => vec![a, b],
-        (true, false) => vec![a, cut(a, b)],
-        (false, true) => vec![cut(a, b), b],
+        (false, false) => None,
+        (true, true) => Some([a, b]),
+        (true, false) => Some([a, cut(a, b)]),
+        (false, true) => Some([cut(a, b), b]),
     }
 }
 
@@ -833,10 +914,6 @@ fn cut(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {

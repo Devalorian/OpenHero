@@ -353,12 +353,6 @@ fn main() {
             click_target,
             creator::update,
             interact,
-            cast::spawn_conversation_cast,
-            cast::debug_cast,
-            cast::debug_heights,
-            story::follow_conversations,
-            story::play_intro,
-            story::story_shots,
             aim,
         )
             .chain()
@@ -366,8 +360,36 @@ fn main() {
     )
     .add_systems(
         Update,
-        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, animate_water, move_on_paths, stream_area_npcs)
+        (
+            cast::spawn_conversation_cast,
+            cast::debug_cast,
+            cast::debug_heights,
+            story::follow_conversations,
+            story::play_intro,
+            story::story_shots,
+        )
             .chain()
+            .after(interact)
+            .in_set(Stage::Input),
+    )
+    .add_systems(Update, sync.in_set(Stage::World))
+    .add_systems(
+        Update,
+        (stream_prop_chunks, occlude)
+            .chain()
+            .after(sync)
+            .in_set(Stage::World),
+    )
+    .add_systems(
+        Update,
+        (
+            update_terrain_lod,
+            grass::stream,
+            animate_water,
+            move_on_paths,
+            stream_area_npcs,
+        )
+            .after(sync)
             .in_set(Stage::World),
     )
     .add_systems(Last, log_hitches.run_if(|| viewer_bodies::hitch_log()))
@@ -6562,6 +6584,7 @@ fn occlude(
     // What holds up each prop, for the props as they stand (keyed by which
     // entities are streamed in).
     mut held: Local<(u64, Vec<Vec<u32>>)>,
+    mut grid_buf: Local<Option<Occlusion>>,
 ) {
     let _slow = SlowSystem::new("occlude");
     let started = std::time::Instant::now();
@@ -6656,8 +6679,14 @@ fn occlude(
         }
         .select_supported(eye, &boxes, &held.1, &mut keep);
 
-        let mut grid = area.enabled.then(|| {
-            let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
+        let mut grid = if area.enabled {
+            let g = match grid_buf.as_mut() {
+                Some(g) => {
+                    g.reset(view, swtor_world::occlusion::COLUMNS);
+                    g
+                }
+                None => grid_buf.insert(Occlusion::new(view, swtor_world::occlusion::COLUMNS)),
+            };
             // Only a prop covering a good part of the frame can hide anything worth
             // the work, and only the biggest of those are rastered. `tor occlusion`
             // chooses with the same function, so it names the same structures.
@@ -6674,8 +6703,10 @@ fn occlude(
                     g.add(&occluder);
                 }
             }
-            g
-        });
+            Some(g)
+        } else {
+            None
+        };
         occluder_count = grid.as_ref().map_or(0, |g| g.occluders());
         *last_occluder_count = occluder_count;
 

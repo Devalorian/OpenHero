@@ -26,6 +26,7 @@ impl Plugin for TalkPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AreaStages>()
             .init_resource::<CutsceneState>()
+            .init_resource::<VoiceDecodeState>()
             .add_systems(Update, (film, scene_shakes).chain().in_set(Stage::Cutscene))
             .add_systems(
                 Update,
@@ -33,6 +34,17 @@ impl Plugin for TalkPlugin {
             )
             .configure_sets(Update, MusicSet.after(lip_sync));
     }
+}
+
+/// Cached `.acb` voice-bank lookup table and in-flight background WEM->Ogg
+/// decode task for the active conversation.
+#[derive(Resource, Default)]
+pub struct VoiceDecodeState {
+    bank_key: (String, usize),
+    bank_index: std::collections::HashMap<String, (usize, usize)>,
+    bank_samples: Vec<String>,
+    bank_unreadable: bool,
+    pending: Option<(i64, bevy::tasks::Task<Result<Vec<u8>, String>>)>,
 }
 
 /// Marker component on an active conversation voice-line audio entity so
@@ -454,6 +466,7 @@ pub fn speak(
     mut commands: Commands,
     mut game: ResMut<Game>,
     mut sources: ResMut<Assets<AudioSource>>,
+    mut voice_decode: ResMut<VoiceDecodeState>,
     voice_lines: Query<(Entity, Option<&AudioSink>), With<VoiceLineAudio>>,
 ) {
     let stop_all = |commands: &mut Commands| {
@@ -467,15 +480,64 @@ pub fn speak(
     let g = &mut *game;
     let Some(t) = &mut g.talk else {
         stop_all(&mut commands);
+        voice_decode.pending = None;
+        if !voice_decode.bank_index.is_empty() || !voice_decode.bank_key.0.is_empty() {
+            voice_decode.bank_key.0.clear();
+            voice_decode.bank_key.1 = 0;
+            voice_decode.bank_index.clear();
+            voice_decode.bank_samples.clear();
+            voice_decode.bank_unreadable = false;
+        }
         return;
     };
     if std::mem::take(&mut t.stop_voice) {
         stop_all(&mut commands);
+        voice_decode.pending = None;
+        t.voice.playing = false;
         commands.remove_resource::<FaceLine>();
     }
+    // Poll any background WEM->Ogg decode in flight for the current node.
+    let mut just_spawned_voice = false;
+    if let Some((pending_node, mut task)) = voice_decode.pending.take() {
+        if let Some(result) =
+            bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(&mut task))
+        {
+            if t.walk.at == Some(pending_node) {
+                match result {
+                    Ok(ogg) => {
+                        let msg =
+                            format!("voice: node {pending_node}, {} KB", ogg.len() / 1024);
+                        println!("{msg}");
+                        g.log.push(msg);
+                        let source = sources.add(AudioSource { bytes: ogg.into() });
+                        t.voice.playing = true;
+                        just_spawned_voice = true;
+                        commands.spawn((
+                            AudioPlayer(source),
+                            PlaybackSettings::DESPAWN,
+                            VoiceLineAudio,
+                        ));
+                    }
+                    Err(e) => {
+                        let msg = format!("voice: node {pending_node}: {e}");
+                        println!("{msg}");
+                        g.log.push(msg);
+                        t.voice.playing = false;
+                    }
+                }
+            }
+        } else {
+            voice_decode.pending = Some((pending_node, task));
+        }
+    }
     // The line's player despawns itself when the audio ends, so an empty
-    // voice list means the line has finished.
-    if t.voice.playing && voice_lines.is_empty() {
+    // voice list (with no decode in flight and nothing just spawned this frame)
+    // means the line has finished.
+    if !just_spawned_voice
+        && voice_decode.pending.is_none()
+        && t.voice.playing
+        && voice_lines.is_empty()
+    {
         t.voice.playing = false;
         t.voice.finished = t.voice.node;
     }
@@ -484,6 +546,7 @@ pub fn speak(
     }
     // Cut off the previous line immediately when advancing or skipping.
     stop_all(&mut commands);
+    voice_decode.pending = None;
     t.voiced = t.walk.at;
     let (Some(node_id), Some(node)) = (t.walk.at, t.walk.node()) else {
         return;
@@ -497,42 +560,51 @@ pub fn speak(
         return;
     }
     let Some(bank) = &t.bank else { return };
-    let Ok(sounds) = fmt_swtor::acb::read(bank) else {
+    if voice_decode.bank_key.0 != t.name || voice_decode.bank_key.1 != bank.len() {
+        voice_decode.bank_key = (t.name.clone(), bank.len());
+        voice_decode.bank_index.clear();
+        voice_decode.bank_samples.clear();
+        voice_decode.bank_unreadable = false;
+        match fmt_swtor::acb::read(bank) {
+            Ok(sounds) => {
+                let base_ptr = bank.as_ptr() as usize;
+                voice_decode.bank_index.reserve(sounds.len());
+                for (idx, s) in sounds.iter().enumerate() {
+                    if idx < 2 {
+                        voice_decode.bank_samples.push(s.name.to_string());
+                    }
+                    let offset = s.bytes.as_ptr() as usize - base_ptr;
+                    voice_decode
+                        .bank_index
+                        .insert(s.name.to_string(), (offset, s.bytes.len()));
+                }
+            }
+            Err(_) => {
+                voice_decode.bank_unreadable = true;
+            }
+        }
+    }
+    if voice_decode.bank_unreadable {
         println!("voice bank unreadable");
         return g.log.push("voice bank unreadable".into());
-    };
+    }
     let wanted = fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female);
-    let Some(sound) = wanted
+    let Some(&(offset, len)) = wanted
         .iter()
-        .find_map(|w| sounds.iter().find(|s| s.name == w))
+        .find_map(|w| voice_decode.bank_index.get(w))
     else {
-        let names: Vec<&str> = sounds.iter().take(2).map(|s| s.name).collect();
         let msg = format!(
-            "voice: node {node_id} has none (wanted {}, bank has e.g. {names:?})",
-            wanted[0]
+            "voice: node {node_id} has none (wanted {}, bank has e.g. {:?})",
+            wanted[0], voice_decode.bank_samples
         );
         println!("{msg}");
         return g.log.push(msg);
     };
-    match fmt_swtor::wwise::to_ogg(sound.bytes) {
-        Ok(ogg) => {
-            let msg = format!("voice: node {node_id}, {} KB", ogg.len() / 1024);
-            println!("{msg}");
-            g.log.push(msg);
-            let source = sources.add(AudioSource { bytes: ogg.into() });
-            t.voice.playing = true;
-            commands.spawn((
-                AudioPlayer(source),
-                PlaybackSettings::DESPAWN,
-                VoiceLineAudio,
-            ));
-        }
-        Err(e) => {
-            let msg = format!("voice: node {node_id}: {e}");
-            println!("{msg}");
-            g.log.push(msg);
-        }
-    }
+    let wem = bank[offset..offset + len].to_vec();
+    t.voice.playing = true;
+    let task = bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move { fmt_swtor::wwise::to_ogg(&wem) });
+    voice_decode.pending = Some((node_id, task));
 }
 
 /// The clip a conversation actor stands in between gestures.

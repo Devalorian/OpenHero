@@ -119,14 +119,20 @@ impl ClipBank {
             }
             let bones = viewer::model::match_bones(skeleton, &clip);
             swtor_world::retarget::fit_to(&mut clip, skeleton, &bones);
-            let event = |id: u32| {
-                let (folder, file) = path.rsplit_once('/')?;
-                swtor_world::clips::library(install, folder)?
-                    .event_start(file, id)
-                    .map(|at| at.clamp(0.0, 1.0) * clip.length)
-            };
-            let strike = event(fmt_swtor::aam::RIGHT_WEAPON_HIT);
-            let fire = event(fmt_swtor::aam::RIGHT_WEAPON_FIRE);
+            let (strike, fire) = path
+                .rsplit_once('/')
+                .and_then(|(folder, file)| {
+                    let lib = swtor_world::clips::library(install, folder)?;
+                    let to_sec = |id: u32| {
+                        lib.event_start(file, id)
+                            .map(|at| at.clamp(0.0, 1.0) * clip.length)
+                    };
+                    Some((
+                        to_sec(fmt_swtor::aam::RIGHT_WEAPON_HIT),
+                        to_sec(fmt_swtor::aam::RIGHT_WEAPON_FIRE),
+                    ))
+                })
+                .unwrap_or((None, None));
             bones.iter().any(Option::is_some).then(|| {
                 Arc::new(Loaded {
                     clip,

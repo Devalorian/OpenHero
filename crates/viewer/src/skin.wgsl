@@ -96,45 +96,41 @@ fn fragment(
     pbr_input.material.reflectance = vec3<f32>(0.32);
     pbr_input.material.clearcoat = 0.0;
 
-    // Primary PBR pass (crisp normal-mapped specular + diffuse).
+    // Single-pass PBR lighting (crisp normal-mapped specular + diffuse) with
+    // analytic subsurface wrap/bounce approximation instead of a second full
+    // clustered light + shadow + IBL pass.
     let direct_lit = apply_pbr_lighting(pbr_input);
-
-    // Subsurface wrap pass: blend partway toward the geometric surface normal
-    // and view vector so light wraps softly past the terminator without
-    // washing out sculpted facial features and pore normals.
-    var sss_input = pbr_input;
-    let wrap_N = normalize(mix(geom_N, V, 0.45));
-    sss_input.N = normalize(mix(pbr_input.N, wrap_N, 0.50));
-    sss_input.world_normal = sss_input.N;
-    sss_input.material.reflectance = vec3<f32>(0.0);
-    sss_input.material.clearcoat = 0.0;
-    sss_input.material.perceptual_roughness = 0.95;
-    let wrapped_lit = apply_pbr_lighting(sss_input);
 
     let ndotv = clamp(dot(geom_N, V), 0.0, 1.0);
     let direct_luma = dot(direct_lit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let shadow_blend = 1.0 - smoothstep(0.02, 0.22, direct_luma);
     let strength = clamp(skin_ext.flesh_brightness * 3.5, 0.18, 0.65);
 
+    let base_luma = max(dot(pbr_input.material.base_color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.04);
+    let direct_incident = direct_luma / base_luma;
+    let normal_soften = 1.0 - clamp(dot(pbr_input.N, geom_N), 0.0, 1.0);
+    let wrap_incident = direct_incident * (0.45 + 0.55 * shadow_blend + 0.35 * normal_soften);
+
     let sss_tint = mix(vec3<f32>(1.0), skin_ext.flush_tone.rgb, 0.60);
-    let wrap_contrib = max(wrapped_lit.rgb - direct_lit.rgb * 0.45, vec3<f32>(0.0)) * sss_tint * strength;
+    let wrap_contrib = pbr_input.material.base_color.rgb
+        * wrap_incident
+        * sss_tint
+        * strength
+        * 0.30;
     let fresnel_scatter = pow(1.0 - ndotv, 2.5) * 0.50;
-    let rim_scatter = wrapped_lit.rgb * skin_ext.flush_tone.rgb * fresnel_scatter * strength;
+    let rim_scatter = direct_lit.rgb * skin_ext.flush_tone.rgb * fresnel_scatter * strength;
 
     // Subsurface flesh bounce driven by the local incident light luminance keeps
     // skin warm in cool cyan/blue interiors without washing out shadow contrast.
-    let base_luma = max(dot(pbr_input.material.base_color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.04);
-    let incident_luma = dot(wrapped_lit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / base_luma;
     let neutral_flesh = pbr_input.material.base_color.rgb
         * mix(vec3<f32>(1.0), skin_ext.flush_tone.rgb, 0.65);
     let warm_bounce = neutral_flesh
-        * incident_luma
+        * direct_incident
         * (0.12 + 0.16 * shadow_blend)
         * clamp(skin_ext.flesh_brightness * 3.0, 0.22, 0.55);
 
     // Lightly counter extreme cyan/blue cubemaps only in shadowed areas so
     // directional key/fill modeling stays crisp.
-    let direct_incident = direct_luma / base_luma;
     let balanced_direct = mix(
         direct_lit.rgb,
         pbr_input.material.base_color.rgb * direct_incident,
@@ -142,7 +138,7 @@ fn fragment(
     );
 
     out.color = vec4<f32>(
-        balanced_direct + wrap_contrib * 0.75 + rim_scatter + warm_bounce,
+        balanced_direct + wrap_contrib + rim_scatter + warm_bounce,
         pbr_input.material.base_color.a,
     );
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);

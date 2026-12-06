@@ -630,6 +630,26 @@ pub fn outfit_assets_cached(
 /// install lacks leaves a plain dark metal.
 // One weapon's job: the install, the item's model, and the asset collections
 // it fills.
+fn parse_weapon_turn_env(var: &str) -> Quat {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| {
+            let d: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            (d.len() == 3).then(|| {
+                Quat::from_euler(
+                    EulerRot::ZYX,
+                    d[2].to_radians(),
+                    d[1].to_radians(),
+                    d[0].to_radians(),
+                )
+            })
+        })
+        .unwrap_or(Quat::IDENTITY)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn weapon_assets(
     install: &tor_vfs::Install,
@@ -668,29 +688,13 @@ pub fn weapon_assets(
     // `OPENHERO_WEAPON_TURN` / `OPENHERO_GUN_TURN` ("x y z" degrees, applied
     // in that order) give melee and ranged weapons a turn, for checking a
     // grip against the game.
-    let turn = Quat::IDENTITY;
-    let var = if slot == "ranged" {
-        "OPENHERO_GUN_TURN"
+    let turn = if slot == "ranged" {
+        static GUN_TURN: std::sync::OnceLock<Quat> = std::sync::OnceLock::new();
+        *GUN_TURN.get_or_init(|| parse_weapon_turn_env("OPENHERO_GUN_TURN"))
     } else {
-        "OPENHERO_WEAPON_TURN"
+        static WEAPON_TURN: std::sync::OnceLock<Quat> = std::sync::OnceLock::new();
+        *WEAPON_TURN.get_or_init(|| parse_weapon_turn_env("OPENHERO_WEAPON_TURN"))
     };
-    let turn = std::env::var(var)
-        .ok()
-        .and_then(|v| {
-            let d: Vec<f32> = v
-                .split_whitespace()
-                .filter_map(|x| x.parse().ok())
-                .collect();
-            (d.len() == 3).then(|| {
-                Quat::from_euler(
-                    EulerRot::ZYX,
-                    d[2].to_radians(),
-                    d[1].to_radians(),
-                    d[0].to_radians(),
-                )
-            })
-        })
-        .unwrap_or(turn);
     let mut pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
         .into_iter()
         .map(|(_, mesh)| OutfitPiece {

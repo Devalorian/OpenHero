@@ -24,14 +24,14 @@ build_constraints:
 
 This document records a complete, crate-by-crate performance and architecture audit of all 22 crates originally audited on `main` at commit `a081693824a84524294dcff57d3929b53d392a3b` (updated for combat VFX at `75e3d07` and progress-tracked through `7981b30`). Every finding includes exact file paths, line ranges, symbol names, root causes, concrete impact, target designs, and verification criteria so another agent can execute any remaining item without re-auditing the repository.
 
-### Progress Snapshot (`75e3d07..7981b30`, 38 commits)
+### Progress Snapshot (`75e3d07..HEAD`)
 
 | Status | Items | Commits / Notes |
 | :--- | :--- | :--- |
-| **Done** | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-04`, `OPT-06`, `OPT-39`, `OPT-40`, `OPT-41`, `OPT-42`, `OPT-43`, `OPT-44`, `OPT-45`, `RW-01`, `RW-02`, `RW-03`, `RW-04`, `RW-05`, `RW-06`, `RW-07`, `RW-09`, `RW-10` | `8bd4900` (Phase 0), `e2120a4` (`RW-03`), `ea43d7d` (`RW-01`, `RW-02`, `RW-04`), local `main` (Phase 2 `RW-10`/`RW-05`/`RW-06` + Phase 3 `RW-07`/`RW-08` `flash_feed` cache/`RW-09`) |
-| **Partial** | `OPT-05`, `OPT-46`, `RW-08`, `OPT-33` | `8bd4900` (`OPT-05`/`OPT-46`), PR #2/#4/#5 + local `main` (`RW-08` async streaming + `flash_feed` cache; `main.rs` file split remains), `9fa9d58` (`OPT-33`) |
+| **Done** | `OPT-01`..`OPT-12`, `OPT-16`, `OPT-18`, `OPT-19`, `OPT-20`, `OPT-26`, `OPT-28`, `OPT-29`, `OPT-30`, `OPT-32`, `OPT-34`, `OPT-35`, `OPT-38`, `OPT-39`..`OPT-45`, `RW-01`..`RW-07`, `RW-09`, `RW-10` | `8bd4900` (Phase 0), `e2120a4` (`RW-03`), `ea43d7d` (`RW-01`/`RW-02`/`RW-04`), `57ae111` (Phases 2–3), plus full targeted optimization pass on `main` (Note: in `OPT-26`, `hms::extract_lod` uses pre-sized `HashSet`; `ww2ogg 0.1.0` `CodebookLibrary` is not `Clone` and `validate` is kept because it selects between default and aoTuV codebooks, with decoding now off-thread via `OPT-05`) |
+| **Partial** | `OPT-13`, `OPT-14`, `OPT-15`, `OPT-21`..`OPT-25`, `OPT-27`, `OPT-31`, `OPT-33`, `OPT-37`, `OPT-46`, `OPT-47`, `RW-08` | Hot-path fixes landed across `swtor_world`, `fmt_swtor`, `swtor_prep`, `viewer_bodies`, `physics` (`cloth::Sim` scratch buffers/precomputations + root-only ragdoll CCD), `cli`, and `openhero` (`Stage::Input`/`Stage::World` unchained); remaining sub-items are lower-priority refactors (`main.rs` file split, `ragdoll::World` scratch buffers, `Placed::model` `Arc`, `gr2::Vertex` layout split) |
 | **Extra Perf Wins (Outside Audit)** | `sync_character_texture_options` `Assets::iter_mut` fix; SpeedTree `_l0/_l1/_l2` `VisibilityRange` LODs; apparent-size prop ranking & `Prop Detail` | `4e75c03` (render thread `17.8 -> 8.8 ms`), `9165b11`, `02fdaa6`, `66772d3` |
-| **Open** | `OPT-07`..`OPT-32`, `OPT-34`..`OPT-38`, `OPT-47` | Remaining targeted optimizations |
+| **Open** | `OPT-17`, `OPT-36` | Character creator option cache (`creator.rs`) and standalone `looktool` UI virtualization |
 
 ---
 

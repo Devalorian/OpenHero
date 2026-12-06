@@ -86,66 +86,101 @@ impl Brain {
 
 /// Every enemy's turn, in the order the world lists them.
 pub fn act(w: &mut World) {
-    let ids: Vec<EntityId> = w
-        .units
-        .iter()
-        .filter(|u| u.brain.is_some())
-        .map(|u| u.id)
-        .collect();
-    for id in ids {
-        turn(w, id);
+    let count = w.units.len();
+    for idx in 0..count {
+        if w.units[idx].brain.is_some() {
+            turn(w, idx);
+        }
     }
 }
 
-fn turn(w: &mut World, id: EntityId) {
+fn turn(w: &mut World, idx: usize) {
     let now = w.now;
-    let Some(me) = w.unit(id).cloned() else {
-        return;
+    let (
+        id,
+        position,
+        hp,
+        max_hp,
+        current_target,
+        hostile,
+        speed,
+        activating,
+        home,
+        leash,
+        aggro,
+        pull_delay_ms,
+        aggro_group,
+        mut ready_at,
+        reach,
+        ability_count,
+    ) = {
+        let me = &w.units[idx];
+        if !me.alive() || me.staggered(now) {
+            return;
+        }
+        let Some(b) = me.brain.as_ref() else {
+            return;
+        };
+        (
+            me.id,
+            me.position,
+            me.hp,
+            me.max_hp,
+            me.target,
+            me.hostile,
+            me.speed_at(now),
+            me.caster.activating.is_some(),
+            b.home,
+            b.leash,
+            b.aggro,
+            b.pull_delay_ms,
+            b.aggro_group,
+            b.ready_at,
+            b.reach,
+            b.abilities.len(),
+        )
     };
-    let brain = me.brain.clone().unwrap();
-    if !me.alive() || me.staggered(now) {
-        return;
-    }
-    let leashed = |p: [i32; 3]| dist2(p, brain.home) <= (brain.leash as i64).pow(2);
-    let keep = me.target.filter(|t| {
+    let leash_sq = (leash as i64).pow(2);
+    let aggro_sq = (aggro as i64).pow(2);
+    let leashed = |p: [i32; 3]| dist2(p, home) <= leash_sq;
+    let keep = current_target.filter(|t| {
         w.unit(*t)
-            .is_some_and(|u| u.alive() && me.opposes(u) && leashed(u.position))
+            .is_some_and(|u| u.alive() && u.hostile != hostile && leashed(u.position))
     });
     let target = keep.or_else(|| {
         w.units
             .iter()
-            .filter(|u| u.alive() && me.opposes(u) && leashed(u.position))
-            .map(|u| (dist2(u.position, me.position), u.id))
-            .filter(|(d, _)| *d <= (brain.aggro as i64).pow(2))
+            .filter(|u| u.alive() && u.hostile != hostile && leashed(u.position))
+            .map(|u| (dist2(u.position, position), u.id))
+            .filter(|(d, _)| *d <= aggro_sq)
             .min()
             .map(|(_, id)| id)
     });
     let Some(t) = target else {
         // Nothing to fight: go home, and heal on disengage/arrival.
-        if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
-            u.target = None;
-            if let Some(b) = &mut u.brain {
-                b.ready_at = 0;
-            }
+        let u = &mut w.units[idx];
+        u.target = None;
+        if let Some(b) = &mut u.brain {
+            b.ready_at = 0;
         }
-        if dist2(me.position, brain.home) > 100 * 100 {
-            step_toward(w, id, me.position, brain.home, me.speed_at(now));
-        } else if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
-            u.hp = u.max_hp;
+        if dist2(position, home) > 100 * 100 {
+            step_toward(w, id, position, home, speed);
+        } else {
+            w.units[idx].hp = max_hp;
         }
         return;
     };
-    let fresh_pull = me.target != Some(t);
-    let mut ready_at = brain.ready_at;
+    let fresh_pull = current_target != Some(t);
     if fresh_pull {
-        ready_at = now + brain.pull_delay_ms;
-        if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
+        ready_at = now + pull_delay_ms;
+        {
+            let u = &mut w.units[idx];
             u.target = Some(t);
             if let Some(b) = &mut u.brain {
                 b.ready_at = ready_at;
             }
         }
-        if let Some(group) = brain.aggro_group {
+        if let Some(group) = aggro_group {
             for peer in &mut w.units {
                 if peer.id == id || !peer.alive() || peer.target.is_some() {
                     continue;
@@ -159,29 +194,35 @@ fn turn(w: &mut World, id: EntityId) {
             }
         }
     }
-    if now < ready_at || me.caster.activating.is_some() {
+    if now < ready_at || activating {
         return;
     }
-    for (i, a) in brain.abilities.iter().enumerate() {
-        let threshold = brain.thresholds.get(i).copied().unwrap_or(0);
-        if !threshold_allows(threshold, me.hp, me.max_hp) {
+    for i in 0..ability_count {
+        let (a, threshold, chance) = {
+            let b = w.units[idx].brain.as_ref().unwrap();
+            (
+                b.abilities[i],
+                b.thresholds.get(i).copied().unwrap_or(0),
+                b.chances.get(i).copied().unwrap_or(100),
+            )
+        };
+        if !threshold_allows(threshold, hp, max_hp) {
             continue;
         }
-        if w.check(id, *a, Some(t)).is_ok() {
+        if w.check(id, a, Some(t)).is_ok() {
             // A chance-gated special is rolled each time it could be used;
             // when the roll fails, the next ability in line gets its turn.
-            let chance = brain.chances.get(i).copied().unwrap_or(100);
             if chance < 100 && !w.rng.chance(chance as i32 * 10) {
                 continue;
             }
-            let _ = w.use_ability(id, *a, Aim::Target(t));
+            let _ = w.use_ability(id, a, Aim::Target(t));
             return;
         }
     }
     let goal = w.unit(t).unwrap().position;
-    let approach = (brain.reach * 85 / 100).max(50);
-    if dist2(me.position, goal) > (approach as i64).pow(2) {
-        step_toward(w, id, me.position, goal, me.speed_at(now));
+    let approach = (reach * 85 / 100).max(50);
+    if dist2(position, goal) > (approach as i64).pow(2) {
+        step_toward(w, id, position, goal, speed);
     }
 }
 

@@ -360,6 +360,14 @@ impl MusicBank {
     }
 }
 
+struct CachedMusicMedia {
+    bytes: Vec<u8>,
+    bank: wwise::Bank,
+}
+
+static MUSIC_MEDIA_CACHE: std::sync::OnceLock<Option<CachedMusicMedia>> =
+    std::sync::OnceLock::new();
+
 /// Reads a music track's `.wem` bytes (streamed from `/resources/bnk2/streamed/`
 /// or embedded inside `/resources/bnk2/music_media.bnk`) and converts Wwise
 /// Vorbis into standard Ogg Vorbis bytes ready for playback.
@@ -369,13 +377,16 @@ pub fn read_track_ogg(install: &tor_vfs::Install, source: TrackSource) -> Result
         let wem = res.map_err(|e| e.to_string())?;
         return wwise::to_ogg(&wem).map_err(|e| format!("{streamed_path}: {e}"));
     }
-    if let Some(res) = install.read(MUSIC_MEDIA_BANK) {
-        let bank_bytes = res.map_err(|e| e.to_string())?;
-        let bank = wwise::read_bank(&bank_bytes).map_err(|e| e.to_string())?;
-        if let Some(wem) = bank.sound(&bank_bytes, source.source_id) {
-            return wwise::to_ogg(wem)
-                .map_err(|e| format!("music_media:{}: {e}", source.source_id));
-        }
+    let media = MUSIC_MEDIA_CACHE.get_or_init(|| {
+        let bytes = install.read(MUSIC_MEDIA_BANK)?.ok()?.into_owned();
+        let bank = wwise::read_bank(&bytes).ok()?;
+        Some(CachedMusicMedia { bytes, bank })
+    });
+    if let Some(media) = media
+        && let Some(wem) = media.bank.sound(&media.bytes, source.source_id)
+    {
+        return wwise::to_ogg(wem)
+            .map_err(|e| format!("music_media:{}: {e}", source.source_id));
     }
     Err(format!(
         "music source {} is not in streamed archives or music_media.bnk",

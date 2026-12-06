@@ -84,6 +84,13 @@ enum SavedFromHologram {
     Garment(Handle<GarmentMaterial>),
 }
 
+/// Cache of `HologramMaterial` handles keyed by source material `UntypedAssetId`
+/// so repeated holocall actors reuse GPU materials instead of allocating new ones.
+#[derive(Resource, Default)]
+pub struct HologramCache(
+    std::collections::HashMap<bevy::asset::UntypedAssetId, Handle<HologramMaterial>>,
+);
+
 /// Registers the hologram shader, `HologramMaterial` plugin, and the enter/exit
 /// swap systems for [`HologramActor`].
 pub struct HologramPlugin;
@@ -91,7 +98,8 @@ pub struct HologramPlugin;
 impl Plugin for HologramPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "hologram.wgsl");
-        app.add_plugins(MaterialPlugin::<HologramMaterial>::default())
+        app.init_resource::<HologramCache>()
+            .add_plugins(MaterialPlugin::<HologramMaterial>::default())
             .add_systems(PostUpdate, (apply_hologram_mode, restore_hologram_mode));
     }
 }
@@ -117,43 +125,70 @@ fn apply_hologram_mode(
     eyes: Res<Assets<EyeMaterial>>,
     garments: Res<Assets<GarmentMaterial>>,
     mut holograms: ResMut<Assets<HologramMaterial>>,
+    mut cache: ResMut<HologramCache>,
 ) {
     for root in &added {
         for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
             let Ok((std_m, skin_m, hair_m, eye_m, garment_m)) = meshes.get(entity) else {
                 continue;
             };
-            let (saved, base_mat) = if let Some(m) = std_m
+            let (source_id, saved, base_mat) = if let Some(m) = std_m
                 && let Some(base) = standard.get(&m.0)
             {
-                (SavedFromHologram::Standard(m.0.clone()), base.clone())
+                (
+                    m.0.id().untyped(),
+                    SavedFromHologram::Standard(m.0.clone()),
+                    base.clone(),
+                )
             } else if let Some(m) = skin_m
                 && let Some(mat) = skins.get(&m.0)
             {
-                (SavedFromHologram::Skin(m.0.clone()), mat.base.clone())
+                (
+                    m.0.id().untyped(),
+                    SavedFromHologram::Skin(m.0.clone()),
+                    mat.base.clone(),
+                )
             } else if let Some(m) = hair_m
                 && let Some(mat) = hairs.get(&m.0)
             {
-                (SavedFromHologram::Hair(m.0.clone()), mat.base.clone())
+                (
+                    m.0.id().untyped(),
+                    SavedFromHologram::Hair(m.0.clone()),
+                    mat.base.clone(),
+                )
             } else if let Some(m) = eye_m
                 && let Some(mat) = eyes.get(&m.0)
             {
-                (SavedFromHologram::Eye(m.0.clone()), mat.base.clone())
+                (
+                    m.0.id().untyped(),
+                    SavedFromHologram::Eye(m.0.clone()),
+                    mat.base.clone(),
+                )
             } else if let Some(m) = garment_m
                 && let Some(mat) = garments.get(&m.0)
             {
-                (SavedFromHologram::Garment(m.0.clone()), mat.base.clone())
+                (
+                    m.0.id().untyped(),
+                    SavedFromHologram::Garment(m.0.clone()),
+                    mat.base.clone(),
+                )
             } else {
                 continue;
             };
 
-            let mut base = base_mat;
-            base.unlit = true;
-            base.alpha_mode = AlphaMode::Add;
-            let holo_handle = holograms.add(HologramMaterial {
-                base,
-                extension: HologramMaterialExt::default(),
-            });
+            let holo_handle = cache
+                .0
+                .entry(source_id)
+                .or_insert_with(|| {
+                    let mut base = base_mat;
+                    base.unlit = true;
+                    base.alpha_mode = AlphaMode::Add;
+                    holograms.add(HologramMaterial {
+                        base,
+                        extension: HologramMaterialExt::default(),
+                    })
+                })
+                .clone();
 
             let mut ec = commands.entity(entity);
             match &saved {

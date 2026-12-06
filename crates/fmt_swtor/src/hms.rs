@@ -47,7 +47,7 @@
 //! triangle draws carries a different height, so every drawn grid point has
 //! exactly one sample.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 /// The instance property a terrain tile's compressed blob is stored in.
 pub const HEIGHT_BLOB: u32 = 0xa3ab26ae;
@@ -415,8 +415,14 @@ pub fn read(blob: &[u8]) -> Result<Tile, Error> {
     let bounds = strip_bounds(&stream, header.at, index_count);
     let layers = ((bounds.len().saturating_sub(1)) / 4).max(1);
     let extract_lod = |lod: usize| -> Vec<[u16; 3]> {
-        let mut seen = BTreeSet::new();
-        let mut tris = Vec::new();
+        let cap: usize = bounds
+            .windows(2)
+            .skip(lod * layers)
+            .take(layers)
+            .map(|pair| pair[1].min(indices.len()).saturating_sub(pair[0]) / 3)
+            .sum();
+        let mut seen = HashSet::with_capacity(cap);
+        let mut tris = Vec::with_capacity(cap);
         for pair in bounds.windows(2).skip(lod * layers).take(layers) {
             let (start, end) = (pair[0], pair[1].min(indices.len()));
             let mut k = start;

@@ -405,10 +405,20 @@ pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
     Ok(aside)
 }
 
-/// Updates `path`'s modified time to now for LRU and `gc` tracking.
+/// Updates `path`'s modified time to now for LRU and `gc` tracking,
+/// skipping the write when the file was already touched within the last 24 hours.
 fn mark_used(path: &Path) {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    let now = SystemTime::now();
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = now.duration_since(modified)
+        && age.as_secs() < DAY_SECS
+    {
+        return;
+    }
     if let Ok(file) = fs::File::options().append(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
+        let _ = file.set_modified(now);
     }
 }
 

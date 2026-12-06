@@ -236,6 +236,20 @@ pub struct Sim {
     /// How far a particle may trail its target before it is pulled straight
     /// back, in metres. Stops a teleport from flinging the cloth.
     pub max_lag: f32,
+    /// Precomputed per-bone values: parent rest origin (for `Anchor::Bone`),
+    /// inverse-mass weight, and `(cos, sin)` of `max_angle`.
+    parent_rest_origin: Vec<Vec3>,
+    inv_weight: Vec<f32>,
+    angle_cos_sin: Vec<(f32, f32)>,
+    /// Precomputed max reach radius per body capsule.
+    capsule_reaches: Vec<f32>,
+    /// Reusable per-frame scratch buffers (zero heap allocations in `step`).
+    scratch_targets: Vec<Vec3>,
+    scratch_old_targets: Vec<Vec3>,
+    scratch_predicted: Vec<Vec3>,
+    scratch_base_vel: Vec<Vec3>,
+    scratch_ends: Vec<(Vec3, Vec3)>,
+    scratch_carried: Vec<Option<Vec3>>,
 }
 
 impl Sim {
@@ -254,8 +268,39 @@ impl Sim {
         } else {
             (200.0, 20.0, 0.3)
         };
+        let n = pos.len();
+        let parent_rest_origin: Vec<Vec3> = cloth
+            .bones
+            .iter()
+            .map(|b| {
+                let parent_rest = inverse_mat4(&b.parent_inverse).unwrap_or(IDENTITY);
+                origin(&parent_rest)
+            })
+            .collect();
+        let inv_weight: Vec<f32> = cloth
+            .bones
+            .iter()
+            .map(|b| {
+                if b.pinned {
+                    0.0
+                } else {
+                    (1.0 - b.hold * 0.8).max(0.05)
+                }
+            })
+            .collect();
+        let angle_cos_sin: Vec<(f32, f32)> = cloth
+            .bones
+            .iter()
+            .map(|b| (b.max_angle.cos(), b.max_angle.sin()))
+            .collect();
+        let capsule_reaches: Vec<f32> = cloth
+            .capsules
+            .iter()
+            .map(|c| c.per_particle.iter().copied().fold(0.0, f32::max))
+            .collect();
+        let cap_len = cloth.capsules.len();
         Sim {
-            vel: vec![Vec3::ZERO; pos.len()],
+            vel: vec![Vec3::ZERO; n],
             pos,
             cloth,
             world: IDENTITY,
@@ -267,6 +312,16 @@ impl Sim {
             passes: 4,
             max_step: 1.0 / 120.0,
             max_lag,
+            parent_rest_origin,
+            inv_weight,
+            angle_cos_sin,
+            capsule_reaches,
+            scratch_targets: Vec::with_capacity(n),
+            scratch_old_targets: Vec::with_capacity(n),
+            scratch_predicted: vec![Vec3::ZERO; n],
+            scratch_base_vel: vec![Vec3::ZERO; n],
+            scratch_ends: Vec::with_capacity(cap_len),
+            scratch_carried: Vec::with_capacity(n),
         }
     }
 
@@ -286,10 +341,7 @@ impl Sim {
                 let carried = mul_mat4(&posed[bone.parent], &bone.parent_inverse);
                 let (rest_from, now_from) = match bone.anchor {
                     Anchor::Particle(a) => (Vec3::from_array(self.cloth.bones[a].rest), model[a]),
-                    Anchor::Bone => {
-                        let parent_rest = inverse_mat4(&bone.parent_inverse).unwrap_or(IDENTITY);
-                        (origin(&parent_rest), origin(&posed[bone.parent]))
-                    }
+                    Anchor::Bone => (self.parent_rest_origin[i], origin(&posed[bone.parent])),
                 };
                 let rest_dir = Vec3::from_array(bone.rest) - rest_from;
                 let c = &carried;
@@ -359,40 +411,28 @@ impl Sim {
             return;
         }
         let to_model = inverse_mat4(world).unwrap_or(IDENTITY);
-        let model_targets = self.targets(posed);
-        let targets: Vec<Vec3> = model_targets
-            .iter()
-            .map(|t| point(world, t.to_array()))
-            .collect();
+        self.scratch_targets.clear();
+        for b in &self.cloth.bones {
+            let model_t = point(&posed[b.parent], b.local);
+            self.scratch_targets.push(point(world, model_t.to_array()));
+        }
         if !self.started {
-            self.pos = targets.clone();
+            self.pos.clear();
+            self.pos.extend_from_slice(&self.scratch_targets);
             self.vel.fill(Vec3::ZERO);
             self.started = true;
         }
-        let ends: Vec<(Vec3, Vec3)> = self
-            .cloth
-            .capsules
-            .iter()
-            .map(|c| {
-                (
-                    point(world, origin(&posed[c.a]).to_array()),
-                    point(world, origin(&posed[c.b]).to_array()),
-                )
-            })
-            .collect();
-        // The widest radius each capsule pushes any particle to.
-        let reaches: Vec<f32> = self
-            .cloth
-            .capsules
-            .iter()
-            .map(|c| c.per_particle.iter().copied().fold(0.0, f32::max))
-            .collect();
+        self.scratch_ends.clear();
+        for c in &self.cloth.capsules {
+            self.scratch_ends.push((
+                point(world, origin(&posed[c.a]).to_array()),
+                point(world, origin(&posed[c.b]).to_array()),
+            ));
+        }
 
-        let carried_world: Vec<Option<Vec3>> = self
-            .cloth
-            .bones
-            .iter()
-            .map(|bone| match bone.anchor {
+        self.scratch_carried.clear();
+        for bone in &self.cloth.bones {
+            let dir = match bone.anchor {
                 Anchor::Particle(a) if !bone.pinned && bone.max_angle < std::f32::consts::PI => {
                     let rest_dir =
                         Vec3::from_array(bone.rest) - Vec3::from_array(self.cloth.bones[a].rest);
@@ -402,8 +442,9 @@ impl Sim {
                     in_world.try_normalize()
                 }
                 _ => None,
-            })
-            .collect();
+            };
+            self.scratch_carried.push(dir);
+        }
 
         let total = seconds.min(0.1);
         // A step may run 2% past `max_step`, so a 60 Hz frame that lasts a
@@ -413,23 +454,26 @@ impl Sim {
         let effective_damping = self.damping + self.cloth.drag.max(0.0);
         let keep = (-effective_damping * dt).exp();
         let fall = Vec3::new(0.0, -self.cloth.gravity, 0.0);
-        let old_targets = if self.last.len() == targets.len() {
-            self.last.clone()
+        self.scratch_old_targets.clear();
+        if self.last.len() == self.scratch_targets.len() {
+            self.scratch_old_targets.extend_from_slice(&self.last);
         } else {
-            targets.clone()
-        };
-        let mut predicted = vec![Vec3::ZERO; self.pos.len()];
-        let mut base_vel = vec![Vec3::ZERO; self.pos.len()];
+            self.scratch_old_targets
+                .extend_from_slice(&self.scratch_targets);
+        }
+        self.scratch_predicted.resize(self.pos.len(), Vec3::ZERO);
+        self.scratch_base_vel.resize(self.pos.len(), Vec3::ZERO);
         for n in 1..=count {
             let s = n as f32 / count as f32;
             for i in 0..self.pos.len() {
-                let target = old_targets[i].lerp(targets[i], s);
-                let target_vel = (targets[i] - old_targets[i]) * (1.0 / total);
+                let target = self.scratch_old_targets[i].lerp(self.scratch_targets[i], s);
+                let target_vel =
+                    (self.scratch_targets[i] - self.scratch_old_targets[i]) * (1.0 / total);
                 let bone = &self.cloth.bones[i];
                 if bone.pinned {
                     self.pos[i] = target;
-                    predicted[i] = target;
-                    base_vel[i] = target_vel;
+                    self.scratch_predicted[i] = target;
+                    self.scratch_base_vel[i] = target_vel;
                     self.vel[i] = target_vel;
                     continue;
                 }
@@ -449,30 +493,20 @@ impl Sim {
                 let lag_len = lag.length();
                 if lag_len > self.max_lag * 3.0 {
                     next = target;
-                    base_vel[i] = target_vel;
+                    self.scratch_base_vel[i] = target_vel;
                 } else if lag_len > self.max_lag {
                     next = target + lag * (self.max_lag / lag_len);
-                    base_vel[i] = v_pred;
+                    self.scratch_base_vel[i] = v_pred;
                 } else {
-                    base_vel[i] = v_pred;
+                    self.scratch_base_vel[i] = v_pred;
                 }
-                predicted[i] = next;
+                self.scratch_predicted[i] = next;
                 self.pos[i] = next;
             }
             for _ in 0..self.passes {
                 for link in &self.cloth.links {
-                    let ba = &self.cloth.bones[link.a];
-                    let bb = &self.cloth.bones[link.b];
-                    let wa = if ba.pinned {
-                        0.0
-                    } else {
-                        (1.0 - ba.hold * 0.8).max(0.05)
-                    };
-                    let wb = if bb.pinned {
-                        0.0
-                    } else {
-                        (1.0 - bb.hold * 0.8).max(0.05)
-                    };
+                    let wa = self.inv_weight[link.a];
+                    let wb = self.inv_weight[link.b];
                     let sum = wa + wb;
                     if sum < 1e-6 {
                         continue;
@@ -497,7 +531,9 @@ impl Sim {
                     self.pos[link.b] -= fix * wb;
                 }
                 for (i, bone) in self.cloth.bones.iter().enumerate() {
-                    let (Anchor::Particle(a), Some(dir0)) = (bone.anchor, carried_world[i]) else {
+                    let (Anchor::Particle(a), Some(dir0)) =
+                        (bone.anchor, self.scratch_carried[i])
+                    else {
                         continue;
                     };
                     let delta = self.pos[i] - self.pos[a];
@@ -507,19 +543,25 @@ impl Sim {
                     }
                     let dir = delta / len;
                     let cos_a = dir.dot(dir0).clamp(-1.0, 1.0);
-                    let cos_limit = bone.max_angle.cos();
+                    let (cos_limit, sin_limit) = self.angle_cos_sin[i];
                     if cos_a < cos_limit {
                         let perp = (dir - dir0 * cos_a).try_normalize().unwrap_or_else(|| {
                             let up = if dir0.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
                             dir0.cross(up).normalize()
                         });
-                        let clamped = dir0 * cos_limit + perp * bone.max_angle.sin();
+                        let clamped = dir0 * cos_limit + perp * sin_limit;
                         self.pos[i] = self.pos[a] + clamped * len;
                     }
                 }
                 // The cloth's box, rebuilt after any capsule moves a particle.
                 let mut bounds: Option<(Vec3, Vec3)> = None;
-                for ((c, &(ca, cb)), &reach) in self.cloth.capsules.iter().zip(&ends).zip(&reaches) {
+                for ((c, &(ca, cb)), &reach) in self
+                    .cloth
+                    .capsules
+                    .iter()
+                    .zip(&self.scratch_ends)
+                    .zip(&self.capsule_reaches)
+                {
                     // A capsule whose box, grown by the widest radius it
                     // meets, misses the cloth's box cannot touch a particle
                     // or a link (a link lies inside the particles' box), so
@@ -551,18 +593,8 @@ impl Sim {
                         if link.stiffness < 0.5 {
                             continue;
                         }
-                        let ba = &self.cloth.bones[link.a];
-                        let bb = &self.cloth.bones[link.b];
-                        let wa = if ba.pinned {
-                            0.0
-                        } else {
-                            (1.0 - ba.hold * 0.8).max(0.05)
-                        };
-                        let wb = if bb.pinned {
-                            0.0
-                        } else {
-                            (1.0 - bb.hold * 0.8).max(0.05)
-                        };
+                        let wa = self.inv_weight[link.a];
+                        let wb = self.inv_weight[link.b];
                         if wa + wb < 1e-6 {
                             continue;
                         }
@@ -603,14 +635,15 @@ impl Sim {
             }
             for i in 0..self.pos.len() {
                 if !self.cloth.bones[i].pinned {
-                    let corr = self.pos[i] - predicted[i];
-                    self.vel[i] = base_vel[i] + (corr / dt) * 0.25;
+                    let corr = self.pos[i] - self.scratch_predicted[i];
+                    self.vel[i] = self.scratch_base_vel[i] + (corr / dt) * 0.25;
                 }
             }
         }
         self.world = *world;
         self.to_model = to_model;
-        self.last = targets;
+        self.last.clear();
+        self.last.extend_from_slice(&self.scratch_targets);
     }
 }
 

@@ -165,6 +165,33 @@ pub fn plays(
 /// in `table.networks` under `body_folder` (for example
 /// `"/resources/anim/humanoid/bmanew"`). Returns the `.jba` clip names carried
 /// by the matching network's clip chunk, if any network defines that state.
+static NETWORK_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, Option<std::sync::Arc<fmt_swtor::mph::Network>>>>,
+> = std::sync::Mutex::new(None);
+
+fn cached_network(
+    install: &tor_vfs::Install,
+    path: &str,
+) -> Option<std::sync::Arc<fmt_swtor::mph::Network>> {
+    if let Ok(guard) = NETWORK_CACHE.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some(hit) = map.get(path)
+    {
+        return hit.clone();
+    }
+    let parsed = install
+        .read(path)
+        .and_then(Result::ok)
+        .and_then(|bytes| fmt_swtor::mph::read(&bytes).ok())
+        .map(std::sync::Arc::new);
+    if let Ok(mut guard) = NETWORK_CACHE.lock() {
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(path.to_string(), parsed.clone());
+    }
+    parsed
+}
+
 pub fn resolve_network_clips(
     install: &tor_vfs::Install,
     body_folder: &str,
@@ -179,14 +206,11 @@ pub fn resolve_network_clips(
     for net in &table.networks {
         let file = net.replace('\\', "/").to_ascii_lowercase();
         let path = format!("{folder}/{file}");
-        let Some(Ok(bytes)) = install.read(&path) else {
-            continue;
-        };
-        let Ok(parsed) = fmt_swtor::mph::read(&bytes) else {
+        let Some(parsed) = cached_network(install, &path) else {
             continue;
         };
         if parsed.has_state(wanted) {
-            return parsed.clips.into_iter().map(|c| c.name).collect();
+            return parsed.clips.iter().map(|c| c.name.clone()).collect();
         }
     }
     Vec::new()

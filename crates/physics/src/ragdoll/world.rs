@@ -399,7 +399,7 @@ impl World {
                 .linvel(vector(thrown(velocity)))
                 .linear_damping(LINEAR_DAMPING)
                 .angular_damping(ANGULAR_DAMPING)
-                .ccd_enabled(true);
+                .ccd_enabled(index == 0 || velocity.length_squared() > 25.0);
             let part_mass = part.mass * template.mass;
             let (shape, at) = match part.solid {
                 Solid::Capsule {

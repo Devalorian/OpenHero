@@ -588,6 +588,8 @@ pub fn shadow_near_lamps(
     mut active_fades: Local<std::collections::HashMap<Entity, f32>>,
     mut casters: Local<std::collections::HashSet<Entity>>,
     mut last_state: Local<Option<(Vec3, Vec3, Option<usize>, usize)>>,
+    mut cached_room_lower: Local<(Option<String>, Option<String>)>,
+    mut last_lumens_scale: Local<f32>,
 ) {
     let cam_tf = camera.single().ok();
     let eye = if let Some((pos, _)) = focus.0 {
@@ -736,9 +738,15 @@ pub fn shadow_near_lamps(
     let dt = time.delta_secs().min(0.1);
     let step = 1.0 - (-dt * LAMP_FADE_RATE).exp();
     let lumens_scale = Lighting::current().lamp_lumens * lamp_light();
+    let lumens_changed = (*last_lumens_scale - lumens_scale).abs() > 1e-3;
+    *last_lumens_scale = lumens_scale;
 
     for (_, _, mut light, mut visibility, mut lamp) in &mut lights {
-        if (lamp.fade - lamp.target_fade).abs() > 0.002 {
+        let fading = (lamp.fade - lamp.target_fade).abs() > 0.002;
+        if !fading && lamp.fade == lamp.target_fade && !lumens_changed {
+            continue;
+        }
+        if fading {
             lamp.fade += (lamp.target_fade - lamp.fade) * step;
         } else {
             lamp.fade = lamp.target_fade;
@@ -763,18 +771,19 @@ pub fn shadow_near_lamps(
     }
 
     // Smoothly fade area `_fxLightList` point lights by room/portal adjacency.
-    let active_room_lower = active_room.map(str::to_ascii_lowercase);
+    if cached_room_lower.0.as_deref() != active_room {
+        cached_room_lower.0 = active_room.map(str::to_string);
+        cached_room_lower.1 = active_room.map(str::to_ascii_lowercase);
+    }
+    let active_room_lower = cached_room_lower.1.as_deref();
     let has_portals = area_lighting
         .as_deref()
         .is_some_and(|al| !al.portals.is_empty());
     let connected_rooms = active_room_lower
-        .as_deref()
         .and_then(|r| area_lighting.as_deref()?.portals.get(r));
     for (tf, mut light, mut visibility, mut fx) in &mut fx_lamps {
         let d = tf.translation().distance(eye);
-        let same_room = active_room_lower
-            .as_deref()
-            .is_none_or(|room| fx.room == room);
+        let same_room = active_room_lower.is_none_or(|room| fx.room == room);
         let portal_adjacent = !same_room
             && connected_rooms.is_some_and(|set| set.contains(&fx.room));
         let in_scope = same_room || portal_adjacent || (!has_portals && d <= 12.0);
@@ -835,10 +844,13 @@ pub fn update_room_lighting(
     >,
     mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
     mut last_env: Local<Option<(AssetId<Image>, u32)>>,
+    mut was_studio: Local<bool>,
 ) {
     if let Some(studio) = studio.as_deref()
         && studio.active
     {
+        let entered_studio = !*was_studio;
+        *was_studio = true;
         *last_env = None;
         if let Some(mut transition) = transition {
             // Force a clean room-resource reapply when the creator closes.
@@ -849,10 +861,12 @@ pub fn update_room_lighting(
         {
             ambient.color = Color::srgb(0.84, 0.87, 0.94);
             ambient.brightness = 140.0;
-            commands
-                .entity(cam_entity)
-                .remove::<bevy::light::GeneratedEnvironmentMapLight>()
-                .remove::<bevy::light::EnvironmentMapLight>();
+            if entered_studio {
+                commands
+                    .entity(cam_entity)
+                    .remove::<bevy::light::GeneratedEnvironmentMapLight>()
+                    .remove::<bevy::light::EnvironmentMapLight>();
+            }
             if let Some(mut fog) = fog {
                 fog.color = Color::srgba(0.03, 0.04, 0.07, 0.0);
             }
@@ -889,6 +903,7 @@ pub fn update_room_lighting(
         }
         return;
     }
+    *was_studio = false;
     let (Some(mut area_lighting), Some(mut transition)) = (area_lighting, transition) else {
         return;
     };

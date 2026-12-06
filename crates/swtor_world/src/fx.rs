@@ -50,13 +50,27 @@ pub enum CollisionResponse {
 }
 
 fn parse_collision_response(raw: Option<&str>, collidable: bool) -> CollisionResponse {
-    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
-        Some("COLLIDE_BOUNCE") | Some("BOUNCE") => CollisionResponse::Bounce,
-        Some("COLLIDE_STOP") | Some("STOP") => CollisionResponse::Stop,
-        Some("COLLIDE_DIE") | Some("DIE") => CollisionResponse::Die,
-        Some("COLLIDE_IGNORE") | Some("IGNORE") | Some("NONE") => CollisionResponse::None,
-        _ if collidable => CollisionResponse::Bounce,
-        _ => CollisionResponse::None,
+    if let Some(s) = raw.map(str::trim) {
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE") || s.eq_ignore_ascii_case("BOUNCE") {
+            return CollisionResponse::Bounce;
+        }
+        if s.eq_ignore_ascii_case("COLLIDE_STOP") || s.eq_ignore_ascii_case("STOP") {
+            return CollisionResponse::Stop;
+        }
+        if s.eq_ignore_ascii_case("COLLIDE_DIE") || s.eq_ignore_ascii_case("DIE") {
+            return CollisionResponse::Die;
+        }
+        if s.eq_ignore_ascii_case("COLLIDE_IGNORE")
+            || s.eq_ignore_ascii_case("IGNORE")
+            || s.eq_ignore_ascii_case("NONE")
+        {
+            return CollisionResponse::None;
+        }
+    }
+    if collidable {
+        CollisionResponse::Bounce
+    } else {
+        CollisionResponse::None
     }
 }
 
@@ -93,28 +107,46 @@ pub enum FxTrigger {
 }
 
 fn parse_trigger(raw: &str) -> FxTrigger {
-    let u = raw.trim().to_ascii_uppercase();
-    match u.as_str() {
-        "" | "ONFXSTART" => FxTrigger::OnFxStart,
-        "ONFXSTOP" => FxTrigger::OnFxStop,
-        "ONFXTIMEOUT" => FxTrigger::OnFxTimeout,
-        "ONTARGETINGCOMPLETE" | "ONTARGETACHIEVED" | "ONTARGETCOMPLETE" => {
-            FxTrigger::OnTargetComplete
-        }
-        "ONFXTICK" => FxTrigger::OnFxTick,
-        "NEVER" => FxTrigger::Never,
-        "ONEXPIRE" => FxTrigger::OnExpire,
-        "ONCOLLIDE" => FxTrigger::OnCollide,
-        "ONLOSTTARGET" | "ONTARGETLOST" => FxTrigger::OnLostTarget,
-        "ONANIMATIONNOTE" => FxTrigger::OnAnimationNote,
-        "ONTRANSFORMSTART" => FxTrigger::OnTransformStart,
-        "ONTRANSFORMSTOP" => FxTrigger::OnTransformStop,
-        "ONTRANSFORMREVERSE" => FxTrigger::OnTransformReverse,
-        "ONTRANSFORMREPEAT" => FxTrigger::OnTransformRepeat,
-        "ONTRANSFORMARCAPEX" => FxTrigger::OnTransformArcApex,
-        "ONMODELFADERREPEAT" => FxTrigger::OnModelFaderRepeat,
-        "ONMODELFADERREVERSE" => FxTrigger::OnModelFaderReverse,
-        _ => FxTrigger::Never,
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("ONFXSTART") {
+        FxTrigger::OnFxStart
+    } else if s.eq_ignore_ascii_case("ONFXSTOP") {
+        FxTrigger::OnFxStop
+    } else if s.eq_ignore_ascii_case("ONFXTIMEOUT") {
+        FxTrigger::OnFxTimeout
+    } else if s.eq_ignore_ascii_case("ONTARGETINGCOMPLETE")
+        || s.eq_ignore_ascii_case("ONTARGETACHIEVED")
+        || s.eq_ignore_ascii_case("ONTARGETCOMPLETE")
+    {
+        FxTrigger::OnTargetComplete
+    } else if s.eq_ignore_ascii_case("ONFXTICK") {
+        FxTrigger::OnFxTick
+    } else if s.eq_ignore_ascii_case("NEVER") {
+        FxTrigger::Never
+    } else if s.eq_ignore_ascii_case("ONEXPIRE") {
+        FxTrigger::OnExpire
+    } else if s.eq_ignore_ascii_case("ONCOLLIDE") {
+        FxTrigger::OnCollide
+    } else if s.eq_ignore_ascii_case("ONLOSTTARGET") || s.eq_ignore_ascii_case("ONTARGETLOST") {
+        FxTrigger::OnLostTarget
+    } else if s.eq_ignore_ascii_case("ONANIMATIONNOTE") {
+        FxTrigger::OnAnimationNote
+    } else if s.eq_ignore_ascii_case("ONTRANSFORMSTART") {
+        FxTrigger::OnTransformStart
+    } else if s.eq_ignore_ascii_case("ONTRANSFORMSTOP") {
+        FxTrigger::OnTransformStop
+    } else if s.eq_ignore_ascii_case("ONTRANSFORMREVERSE") {
+        FxTrigger::OnTransformReverse
+    } else if s.eq_ignore_ascii_case("ONTRANSFORMREPEAT") {
+        FxTrigger::OnTransformRepeat
+    } else if s.eq_ignore_ascii_case("ONTRANSFORMARCAPEX") {
+        FxTrigger::OnTransformArcApex
+    } else if s.eq_ignore_ascii_case("ONMODELFADERREPEAT") {
+        FxTrigger::OnModelFaderRepeat
+    } else if s.eq_ignore_ascii_case("ONMODELFADERREVERSE") {
+        FxTrigger::OnModelFaderReverse
+    } else {
+        FxTrigger::Never
     }
 }
 

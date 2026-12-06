@@ -1148,14 +1148,22 @@ fn props_box(instances: &[area::Instance]) -> Option<([f32; 3], [f32; 3])> {
     }
     let mut min = [0.0; 3];
     let mut max = [0.0; 3];
+    let mut values: Vec<f32> = Vec::with_capacity(positions.len());
     for axis in 0..3 {
-        let mut values: Vec<f32> = positions.iter().map(|p| p[axis]).collect();
-        values.sort_by(f32::total_cmp);
+        values.clear();
+        values.extend(positions.iter().map(|p| p[axis]));
         let last = values.len() - 1;
         let low = (last as f32 * 0.05).round() as usize;
         let high = (last as f32 * 0.95).round() as usize;
-        min[axis] = values[low];
-        max[axis] = values[high];
+        let (_, &mut lo_val, right) = values.select_nth_unstable_by(low, f32::total_cmp);
+        min[axis] = lo_val;
+        max[axis] = if high == low {
+            lo_val
+        } else {
+            *right
+                .select_nth_unstable_by(high - low - 1, f32::total_cmp)
+                .1
+        };
     }
     Some((min, max))
 }

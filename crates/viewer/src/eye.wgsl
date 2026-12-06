@@ -106,34 +106,21 @@ fn fragment(
         return out;
     }
 
-    // Pass 1: Diffuse lighting with a concave iris normal (for caustic focus across
-    // the iris bowl) and no specular, so the diffuse layer never washes out.
-    var diffuse_input = pbr_input;
+    // Single-pass split-normal PBR: concave iris normal for diffuse caustic
+    // focus and smooth convex `clearcoat_N` for wet corneal catchlights.
     let radial = select(vec2<f32>(0.0), offset / max(r, 1e-4), r > 1e-4);
     let bowl_tilt = -radial * smoothstep(0.04, 0.17, r) * 0.65;
     let concave_N = normalize(smooth_N + TBN[0] * bowl_tilt.x + TBN[1] * bowl_tilt.y);
-    // Blend concave normal over the iris as in HumanShaders (mix(DIFFUSE_NORMAL, NORMAL, 0.3)).
-    diffuse_input.N = normalize(mix(smooth_N, concave_N, iris_alpha * 0.7));
-    diffuse_input.material.reflectance = vec3<f32>(0.0);
-    diffuse_input.material.clearcoat = 0.0;
-    diffuse_input.material.perceptual_roughness = 0.85;
-    let diffuse_lit = apply_pbr_lighting(diffuse_input);
+    pbr_input.N = normalize(mix(smooth_N, concave_N, iris_alpha * 0.7));
+    pbr_input.clearcoat_N = smooth_N;
+    pbr_input.material.metallic = 0.0;
+    pbr_input.material.reflectance = vec3<f32>(0.04);
+    pbr_input.material.perceptual_roughness = 0.85;
+    pbr_input.material.clearcoat = 1.0;
+    pbr_input.material.clearcoat_perceptual_roughness = 0.03;
+    let lit = apply_pbr_lighting(pbr_input);
 
-    // Pass 2: Wet corneal specular + catchlights on the smooth convex cornea normal.
-    var cornea_input = pbr_input;
-    cornea_input.N = smooth_N;
-    cornea_input.world_normal = smooth_N;
-    cornea_input.clearcoat_N = smooth_N;
-    cornea_input.material.base_color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    cornea_input.material.emissive = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    cornea_input.material.metallic = 0.0;
-    cornea_input.material.perceptual_roughness = 0.05;
-    cornea_input.material.reflectance = vec3<f32>(0.85);
-    cornea_input.material.clearcoat = 1.0;
-    cornea_input.material.clearcoat_perceptual_roughness = 0.03;
-    let cornea_spec = apply_pbr_lighting(cornea_input);
-
-    out.color = vec4<f32>(diffuse_lit.rgb + cornea_spec.rgb, pbr_input.material.base_color.a);
+    out.color = vec4<f32>(lit.rgb, pbr_input.material.base_color.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 #endif

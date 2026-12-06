@@ -20,12 +20,12 @@ use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_3d, uniform_buffer,
 };
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
-    PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
-    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
-    SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferId,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState,
+    LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
+    ShaderType, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::GpuImage;
@@ -241,6 +241,24 @@ fn prepare_colorcube_pipelines(
     }
 }
 
+type ColorCubeBindKey = (TextureViewId, TextureViewId, TextureViewId, Option<BufferId>);
+
+#[derive(Default)]
+struct ColorCubeBindGroupCache {
+    entries: [(Option<ColorCubeBindKey>, Option<BindGroup>); 2],
+    next: usize,
+}
+
+fn no_grade() -> bool {
+    static NO_GRADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_GRADE.get_or_init(|| std::env::var_os("OPENHERO_NO_GRADE").is_some())
+}
+
+fn lut_trace() -> bool {
+    static LUT_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LUT_TRACE.get_or_init(|| std::env::var_os("OPENHERO_LUT_TRACE").is_some())
+}
+
 fn apply_colorcube(
     view: ViewQuery<(
         &ViewTarget,
@@ -253,10 +271,11 @@ fn apply_colorcube(
     cc_pipeline: Res<ColorCubePipeline>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     uniforms: Res<ComponentUniforms<ColorCubeParams>>,
+    mut bg_cache: Local<ColorCubeBindGroupCache>,
     mut ctx: RenderContext,
 ) {
     let (target, view_pipeline, cube, params, uniform_index) = view.into_inner();
-    if params.strength <= 0.001 || std::env::var_os("OPENHERO_NO_GRADE").is_some() {
+    if params.strength <= 0.001 || no_grade() {
         return;
     }
     let Some(pipeline) = pipeline_cache.get_render_pipeline(view_pipeline.0) else {
@@ -271,25 +290,40 @@ fn apply_colorcube(
     // missing showed as a flash.
     let (Some(lut_a), Some(lut_b)) = (gpu_images.get(&cube.lut_a), gpu_images.get(&cube.lut_b))
     else {
-        if std::env::var_os("OPENHERO_LUT_TRACE").is_some() {
+        if lut_trace() {
             error!("colour grade skipped: a LUT image is not in the render assets");
         }
         return;
     };
     let (lut_a, lut_b) = (&lut_a.texture_view, &lut_b.texture_view);
     let post = target.post_process_write();
-    let bind_group = ctx.render_device().create_bind_group(
-        "openhero_colorcube_bind_group",
-        &pipeline_cache.get_bind_group_layout(&cc_pipeline.layout),
-        &BindGroupEntries::sequential((
-            post.source,
-            &cc_pipeline.screen_sampler,
-            lut_a as &_,
-            lut_b as &_,
-            &cc_pipeline.lut_sampler,
-            uniform_binding,
-        )),
-    );
+    let uniform_buf_id = uniforms.uniforms().buffer().map(|b| b.id());
+    let key: ColorCubeBindKey = (post.source.id(), lut_a.id(), lut_b.id(), uniform_buf_id);
+    let slot = if let Some(idx) = bg_cache
+        .entries
+        .iter()
+        .position(|(k, _)| *k == Some(key))
+    {
+        idx
+    } else {
+        let idx = bg_cache.next;
+        bg_cache.next = (idx + 1) & 1;
+        let bg = ctx.render_device().create_bind_group(
+            "openhero_colorcube_bind_group",
+            &pipeline_cache.get_bind_group_layout(&cc_pipeline.layout),
+            &BindGroupEntries::sequential((
+                post.source,
+                &cc_pipeline.screen_sampler,
+                lut_a as &_,
+                lut_b as &_,
+                &cc_pipeline.lut_sampler,
+                uniform_binding,
+            )),
+        );
+        bg_cache.entries[idx] = (Some(key), Some(bg));
+        idx
+    };
+    let bind_group = bg_cache.entries[slot].1.as_ref().unwrap();
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&RenderPassDescriptor {
@@ -309,6 +343,6 @@ fn apply_colorcube(
             multiview_mask: None,
         });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bind_group, &[uniform_index.index()]);
+    pass.set_bind_group(0, bind_group, &[uniform_index.index()]);
     pass.draw(0..3, 0..1);
 }

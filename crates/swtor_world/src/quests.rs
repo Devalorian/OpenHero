@@ -125,6 +125,7 @@ pub struct Objective {
 pub struct Missions {
     missions: Vec<Mission>,
     by_name: HashMap<String, usize>,
+    by_id: HashMap<u64, usize>,
     kills_by_name: HashMap<String, Vec<Objective>>,
     talks_by_name: HashMap<String, Vec<Objective>>,
     kills_by_id: HashMap<u64, Vec<Objective>>,
@@ -151,7 +152,9 @@ impl Missions {
     }
 
     pub fn get(&self, id: u64) -> Option<&Mission> {
-        self.missions.iter().find(|m| m.id == id)
+        self.by_id
+            .get(&id)
+            .and_then(|&i| self.missions.get(i))
     }
 
     /// Missions given directly, indexed by name only: for tests and tools
@@ -163,16 +166,22 @@ impl Missions {
             .enumerate()
             .map(|(i, m)| (m.name.clone(), i))
             .collect();
+        let by_id = missions
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id, i))
+            .collect();
         Missions {
             missions,
             by_name,
+            by_id,
             ..Default::default()
         }
     }
 
     /// A mission's index ([`Missions::by_index`]) by its id.
     pub fn index_of(&self, id: u64) -> Option<usize> {
-        self.missions.iter().position(|m| m.id == id)
+        self.by_id.get(&id).copied()
     }
 
     pub fn by_index(&self, index: usize) -> Option<&Mission> {
@@ -373,6 +382,7 @@ impl Missions {
         out.missions.sort_by(|a, b| a.name.cmp(&b.name));
         for (i, m) in out.missions.iter().enumerate() {
             out.by_name.insert(m.name.clone(), i);
+            out.by_id.insert(m.id, i);
         }
         out.reindex(install, catalog);
         out
@@ -560,6 +570,7 @@ mod tests {
             ..Default::default()
         };
         for (index, mission) in out.missions.iter().enumerate() {
+            out.by_id.insert(mission.id, index);
             for step in &mission.steps {
                 for task in &step.tasks {
                     let objective = Objective {

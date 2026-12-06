@@ -40,9 +40,17 @@ fn sample_lut(lut: texture_3d<f32>, srgb: vec3<f32>) -> vec3<f32> {
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let src = textureSample(screen_texture, screen_sampler, in.uv);
     let srgb = linear_to_srgb(src.rgb);
-    let graded_a = sample_lut(lut_a, srgb);
-    let graded_b = sample_lut(lut_b, srgb);
-    let graded = mix(graded_a, graded_b, clamp(params.blend, 0.0, 1.0));
+    let blend = clamp(params.blend, 0.0, 1.0);
+    var graded: vec3<f32>;
+    if blend <= 0.001 {
+        graded = sample_lut(lut_a, srgb);
+    } else if blend >= 0.999 {
+        graded = sample_lut(lut_b, srgb);
+    } else {
+        let graded_a = sample_lut(lut_a, srgb);
+        let graded_b = sample_lut(lut_b, srgb);
+        graded = mix(graded_a, graded_b, blend);
+    }
     let out_srgb = mix(srgb, graded, clamp(params.strength, 0.0, 1.0));
     return vec4<f32>(srgb_to_linear(out_srgb), src.a);
 }

@@ -61,15 +61,17 @@ pub fn class_of(record: &str) -> String {
 /// Every companion record the install names, read from the catalog's one walk
 /// of it. A record that will not decode is absent rather than fatal.
 pub fn read(install: &Install, catalog: &PrototypeCatalog, language: &str) -> Roster {
-    let mut companions: Vec<Companion> = catalog
-        .names_starting_with("npc.companion.")
+    let names = catalog.names_starting_with("npc.companion.");
+    let mut stb_cache: std::collections::HashMap<String, Option<std::collections::HashMap<u64, String>>> =
+        std::collections::HashMap::new();
+    let mut companions: Vec<Companion> = names
         .into_iter()
         .map(|record| Companion {
             class: class_of(&record),
             display: catalog
                 .fields_by_name(install, &record)
                 .ok()
-                .and_then(|fields| display_name(install, language, &fields)),
+                .and_then(|fields| display_name(install, language, &fields, &mut stb_cache)),
             record,
         })
         .collect();
@@ -77,23 +79,37 @@ pub fn read(install: &Install, catalog: &PrototypeCatalog, language: &str) -> Ro
     Roster { companions }
 }
 
-/// The on-screen name a record points at, from its own string table.
+/// The on-screen name a record points at, from its own string table (cached per table).
 fn display_name(
     install: &Install,
     language: &str,
     fields: &fmt_swtor::gom::fields::Fields,
+    cache: &mut std::collections::HashMap<String, Option<std::collections::HashMap<u64, String>>>,
 ) -> Option<String> {
     let (table, id) = cnv::string_ref(&fields.fields)?;
-    let bytes = install.read(&stb::path(language, &table))?.ok()?;
-    let entries = stb::read(&bytes).ok()?;
-    let found = stb::lookup(&entries, id);
-    // Variant 0 is a name; a reference may only have another variant.
-    found
-        .iter()
-        .find(|e| e.id & 0xffff_ffff == 0)
-        .or_else(|| found.first())
-        .map(|e| e.text.to_string())
-        .filter(|text| !text.is_empty())
+    let parsed = cache.entry(table).or_insert_with_key(|table| {
+        let bytes = install.read(&stb::path(language, table))?.ok()?;
+        let entries = stb::read(&bytes).ok()?;
+        let mut map: std::collections::HashMap<u64, String> =
+            std::collections::HashMap::with_capacity(entries.len());
+        for e in entries {
+            if e.text.is_empty() {
+                continue;
+            }
+            let base = e.id & !0xffff_ffff;
+            if e.id & 0xffff_ffff == 0 {
+                map.insert(base, e.text.to_string());
+            } else {
+                map.entry(base).or_insert_with(|| e.text.to_string());
+            }
+            map.entry(e.id).or_insert_with(|| e.text.to_string());
+        }
+        Some(map)
+    });
+    let map = parsed.as_ref()?;
+    map.get(&(id & !0xffff_ffff))
+        .or_else(|| map.get(&id))
+        .cloned()
 }
 
 #[cfg(test)]
