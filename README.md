@@ -36,7 +36,8 @@ game's models, skeletons, animation clips, areas, terrain tiles, visual effects
 and game data are in as well. The viewer plays them. The Republic ship is lit by
 its own room profiles, and portal-scoped lamps light their rooms without wall
 bleed. Outdoor areas such as Tython draw `.hms` terrain with `.emt` splat
-materials, heightfield collision, skyboxes and streamed props. Characters wear
+materials, billboard grass, water bodies, heightfield collision, skyboxes,
+the game's loading screen, and worker-streamed props. Characters wear
 their records' looks, cloth moves on their hair and skirts, and combat plays
 real `.fxspec` and `.prt` visual effects with a dedicated lightsaber blade
 shader. A conversation plays on the game's stage cameras with voice, lip sync,
@@ -311,7 +312,7 @@ deflect clips at random.
 **Ability sounds.** Abilities play the game's own sounds. Each ability's
 effect scripts name Wwise sound events, either outright or through the
 sound lists of the effect files they start. The program reads the sound
-banks when it reads the abilities, which adds about 3.5 seconds, and picks
+banks on a worker thread once the area is up (rather than stalling startup), and picks
 one of each sound's variants at random every time. The sounds from a step
 that runs on the hit, and those from the scripts the ability's effects run
 on its target, play when the ability hits. The rest play when it is used.
@@ -472,7 +473,8 @@ Both devices work at once; the on-screen help follows whichever you touched
 last.
 
 **Options** (Esc, or Menu on the pad): combat style, the loadout (Jedi
-Knight, Trooper, Sith Warrior or Bounty Hunter), hair and cloth physics on or off, the test player model to
+Knight, Trooper, Sith Warrior or Bounty Hunter), Prop Detail (Low 3,000,
+Medium 6,000, High 10,000, or Ultra), hair and cloth physics on or off, the test player model to
 wear, a test area that restarts the viewer inside the bounty hunter's ship,
 mouse sensitivity, stick look speed and dead zone, invert look, how
 conversation subtitles are drawn (above the reply wheel or at the bottom,
@@ -535,8 +537,7 @@ calls `republic_fleet`:
 The station has 133 rooms and about 24,000 placements. With instanced two-level
 collision, static prop bounding boxes, and two-tier chunk streaming, large areas
 such as Carrick Station and Tython now load in roughly 8 to 13 seconds and run
-at 52 to 60 frames per second on an RTX 3060. `explore-carrick.sh` in a release
-folder sets the same area with the player's dressed body and clips. Measured
+at 52 to 60 frames per second on an RTX 3060. Measured
 loading costs are recorded in [`docs/LOADING-OPTIMIZATION.md`](docs/LOADING-OPTIMIZATION.md),
 and the full 22-crate performance and rewrite audit is in
 [`docs/OPTIMIZATION-AUDIT.md`](docs/OPTIMIZATION-AUDIT.md).
@@ -563,7 +564,9 @@ built with `cargo build --release`.
 
 Before a push, `scripts/ci-local.sh` runs what CI runs — formatting, clippy
 with warnings denied, and every test — and leaves out the viewer's tests where
-the window and audio libraries are not installed, saying so.
+the window and audio libraries are not installed, saying so. `scripts/windows-build.sh`
+cross-compiles Windows builds locally, and `scripts/openhero-ctl.py` /
+`scripts/ui-usability-test.py` drive automated control-socket and UI checks.
 
 `check` reads every archive's file table and reports patches, unknown
 versions and mod problems. `ls` lists files (with names from a hash
@@ -696,10 +699,12 @@ full name and lists the candidates when it names more than one.
 ## Tuning files
 
 Some of the viewer's numbers live in text files in `data/tuning`, so they can
-be changed while the viewer runs. There are four files:
+be changed while the viewer runs. There are five files:
 
 - `lighting.txt` holds how bright the room lights, lamps, cubemaps, bloom and
   the practice arena are, and how fast lights ease between rooms.
+- `movement.txt` holds classic/action movement rates, sprint/backpedal ratios,
+  jump speed and gravity, and camera zoom/follow tuning.
 - `animation.txt` holds the timings of cutscene gestures and how far the
   player's chest turns to aim.
 - `talk.txt` holds how long a line without voice-over stays up and how near
@@ -776,6 +781,13 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_SHOT_JUMP=<frame>` makes the player jump on that frame. `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the classic camera's steering keys, each from -1 to 1, so `"-1 0 0"` backpedals and `"1 1 0"` runs in a circle to the right. `OPENHERO_STEER_LOG=1` logs the facing, the camera yaw, the movement and the position every frame. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
 | `OPENHERO_DRIVER` | Set it to `0` to turn the animation driver off. Bodies then play only their idle, walk, run and backward clips, as before the driver existed. |
 | `OPENHERO_DRIVER_LOG` | Set it to `1` and each body that runs the animation driver prints its stance and the clips on its layers whenever they change. |
+| `OPENHERO_PROP_BUDGET`, `OPENHERO_TERRAIN_DISTANCE` | Override the visible prop budget and terrain draw distance. |
+| `OPENHERO_GRASS_DENSITY`, `OPENHERO_GRASS_DISTANCE` | Override terrain billboard grass density and streaming radius. |
+| `OPENHERO_SPAWN_AT`, `OPENHERO_SPAWN_TURN`, `OPENHERO_TAXI` | Start at `x,y,z[,yaw]` (metres), an initial heading in degrees, or an area's taxi point. |
+| `OPENHERO_NPC_STREAM_ALL`, `OPENHERO_NPC_STREAM_RADIUS`, `OPENHERO_SYNC_MATERIALS` | Opt-in NPC look streaming controls and synchronous material decode fallback. |
+| `OPENHERO_CHAR_SHARPEN`, `OPENHERO_CHAR_UPSCALE` | Control character texture sharpening and upscaling. |
+| `OPENHERO_DISCIPLINE`, `OPENHERO_HUD_SCALE`, `OPENHERO_LANG`, `OPENHERO_NO_VSYNC` | Override discipline, HUD scale, localization language, and vsync. |
+| `OPENHERO_HITCHES`, `OPENHERO_RENDER_STATS`, `OPENHERO_FPS_LOG` | Log slow systems (`> 12 ms`), GPU pass/draw stats, and per-frame FPS timings. |
 
 ## Mods: the override folder
 
