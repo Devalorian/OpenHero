@@ -173,13 +173,16 @@ pub(crate) fn prepare(
 /// `OPENHERO_STORY_SHOTS=<folder>`: screenshots of the intro at the seconds
 /// `OPENHERO_STORY_SHOT_TIMES` lists (`1,5,10`; every 3 s to 33 s by
 /// default), counted from when it opens, then the run ends. How the
-/// intro is checked with no one at the window.
+/// intro is checked with no one at the window. `OPENHERO_STORY_CLOSE_AT=<s>`
+/// closes the conversation at that second, as Escape would, so the HUD's
+/// mission tracker after it can be taken too.
 #[derive(Resource)]
 pub(crate) struct StoryShots {
     dir: std::path::PathBuf,
     times: Vec<f32>,
     opened: Option<std::time::Instant>,
     next: usize,
+    close_at: Option<f32>,
 }
 
 impl StoryShots {
@@ -192,14 +195,15 @@ impl StoryShots {
         times.sort_by(f32::total_cmp);
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        Some(StoryShots { dir, times, opened: None, next: 0 })
+        let close_at = std::env::var("OPENHERO_STORY_CLOSE_AT").ok().and_then(|v| v.trim().parse().ok());
+        Some(StoryShots { dir, times, opened: None, next: 0, close_at })
     }
 }
 
 pub(crate) fn story_shots(
     mut commands: Commands,
     shots: Option<ResMut<StoryShots>>,
-    game: Res<Game>,
+    mut game: ResMut<Game>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Some(mut shots) = shots else { return };
@@ -209,6 +213,11 @@ pub(crate) fn story_shots(
         None => return,
     };
     let t = opened.elapsed().as_secs_f32();
+    if shots.close_at.is_some_and(|at| t >= at) && game.talk.is_some() {
+        info!("story shot: closing the conversation at {t:.1} s");
+        game.talk = None;
+        shots.close_at = None;
+    }
     while shots.next < shots.times.len() && t >= shots.times[shots.next] {
         let path = shots.dir.join(format!("intro_{:05.1}s.png", shots.times[shots.next]));
         info!("story shot: {}", path.display());

@@ -45,8 +45,8 @@ pub const LEVEL: u64 = 0x4000_0000_ad6e_051c;
 /// The level a player must be to take it (`qstReqMinLevel`).
 pub const MIN_LEVEL: u64 = 0x4000_0000_2b8c_1cef;
 pub const DIFFICULTY: u64 = 0x4000_0000_b0e9_baf2;
-pub const CLASS_QUEST: u64 = 0x4000_004f_ea7d_8f4;
-pub const BONUS_QUEST: u64 = 0x4000_001d_2170_560;
+pub const CLASS_QUEST: u64 = 0x4000_0004_fea7_d8f4;
+pub const BONUS_QUEST: u64 = 0x4000_0001_d217_0560;
 pub const REPEATABLE: u64 = 0x4000_0000_2c98_4a81;
 /// Whether the quest can be failed, and how long it has (`qstFailTime`,
 /// whose unit is not known).
@@ -61,7 +61,7 @@ pub const CREDITS: u64 = 0x4000_000b_8c27_905a;
 pub const CATEGORY: u64 = 0x4000_0035_0898_6660;
 /// The quest's codex entry, as a codex id (`qstMissionIcon`).
 pub const ICON: u64 = 0x4000_0029_e459_61b0;
-pub const HIDDEN: u64 = 0x4000_003b_dd6f_0f3;
+pub const HIDDEN: u64 = 0x4000_0003_bdd6_f0f3;
 
 /// A task's own number within its step (`qstTaskId`), 1 to 18 seen.
 pub const TASK_NUMBER: u64 = 0x4000_0000_4c85_bfc6;

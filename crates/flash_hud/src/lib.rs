@@ -719,7 +719,16 @@ pub enum Mouse {
 
 impl Bridge {
     fn answer(&mut self, name: &str, args: &[Value]) -> Value {
-        *self.calls.entry(name.to_string()).or_default() += 1;
+        let count = self.calls.entry(name.to_string()).or_default();
+        *count += 1;
+        // `OPENHERO_FLASH_CALLS=<text>`: each HUD call whose name holds the
+        // text, with its arguments, the first few times it comes.
+        if *count <= 3
+            && let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
+            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+        {
+            eprintln!("flash call: {name} {args:?}");
+        }
         if FORWARDED.contains(&name) {
             self.commands.push((name.to_string(), args.to_vec()));
         }
@@ -1978,6 +1987,11 @@ impl FlashHud {
     }
 
     fn dispatch(&mut self, name: &str, args: Vec<Value>) {
+        if let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
+            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+        {
+            eprintln!("flash invoke: {name} {args:?}");
+        }
         self.call(
             INVOKES,
             "dispatchInvokeEvent",

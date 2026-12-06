@@ -53,6 +53,9 @@ pub struct Mission {
     pub class_quest: bool,
     pub bonus: bool,
     pub repeatable: bool,
+    /// Kept out of the journal and the tracker (`qstIsHiddenQuest`): a
+    /// class's variables (`JK Global Variables`) and the like.
+    pub hidden: bool,
     pub steps: Vec<MissionStep>,
     /// Every variable the quest declares, by id, with its name.
     pub variables: Vec<(u64, String)>,
@@ -426,6 +429,7 @@ impl Missions {
             class_quest: quest.class_quest,
             bonus: quest.bonus,
             repeatable: quest.repeatable,
+            hidden: quest.hidden,
             steps,
             variables: quest.variables,
             areas: quest.areas,
