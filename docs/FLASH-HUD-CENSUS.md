@@ -1,6 +1,6 @@
 # ActionScript and Scaleform HUD census
 
-This document records the 2026-12-05 census of SWTOR's Scaleform HUD (`ui_hud.gfx` and its loaded `bwaui_*.gfx` movies) against OpenHero's `flash_hud` and `openhero` integration on the `flash-hud-complete` branch.
+This document records the 2026-12-05 census of SWTOR's Scaleform HUD (`ui_hud.gfx` and its loaded `bwaui_*.gfx` movies) against OpenHero's `flash_hud` and `openhero` integration on the `flash-hud-complete` branch (now merged into `main`). Subsequent `main` commits also wired map-page trigger links (`1762ea3`, `252efb4`) and Phase 0 HUD optimizations (`8bd4900`, `OPT-01`, `OPT-03`).
 
 ## Coverage totals
 

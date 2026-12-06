@@ -2,9 +2,9 @@
 
 This survey covers all crates under `crates/`. Each section groups hardcoded gameplay logic by system, cites the exact file and line range, and states which game data should replace it. Routine binary format parsers, engine frame rates, and rendering calibration values are excluded unless they directly affect gameplay rules.
 
-## Progress on Branch `dynamic-data`
+## Progress on Branch `dynamic-data` (and `main` as of 2026-12-06)
 
-The following non-combat, non-UI items from this audit are now loaded dynamically from the install on `dynamic-data` (combat and UI crates were left untouched while separate worktrees work on them).
+The following non-combat, non-UI items from this audit were loaded dynamically on `dynamic-data` (now merged into `main`), and subsequent `main` commits added `.fxspec`/`.prt` combat VFX, Flash HUD (`flash_hud`), `data/tuning/movement.txt` (jump, strafe, and classic camera rates), and the **Prop Detail** graphics option:
 
 - **Character specifications (`.dat`):** [crates/fmt_swtor/src/charspec.rs](../crates/fmt_swtor/src/charspec.rs), [crates/swtor_world/src/clips.rs](../crates/swtor_world/src/clips.rs), and [crates/swtor_world/src/actions.rs](../crates/swtor_world/src/actions.rs) now read `/resources/art/dynamic/spec/<body_type>.dat` dynamically for animation folders (`AnimNetworkFolder`), action tables (`AnimMetadataFqn`), gender, and movement speeds (`AnimMoveSpeedMed`, `AnimMoveSpeedBack`).
 - **AAM events:** [crates/fmt_swtor/src/aam.rs](../crates/fmt_swtor/src/aam.rs) now resolves `right_weapon_hit` and `right_weapon_fire` dynamically from the parsed `<events>` table.

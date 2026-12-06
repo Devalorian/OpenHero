@@ -14,6 +14,8 @@ and `docs/census/xml-report.txt`, with the per-kind field lists in
 `docs/census/fields-by-kind.txt`. The whole-file census is
 `docs/DATA-UNKNOWNS.md`.
 
+> **Update (2026-12-06, `main`):** `data-implementation` has been merged into `main`, and subsequent commits (`PR #1`, `PR #4`, `PR #5`) also read `.hms` heightfields, terrain palettes/weights, terrain detail grass, `basewater.wtr` water bodies, `AlphaMode::Full`/`Multiply`, and `pth.` looping placeable paths. The survey counts below have not been re-run since `2026-12-03`.
+
 ## The headline
 
 | what was counted | share implemented | how it was counted |

@@ -10,7 +10,9 @@ links, 384,589 lines, and 1,372,225 timeline actions (223,492 of them named
 something the director does not handle; 281,868 did before this branch). The notes in `docs/REFERENCES.md` say 17,081
 conversation prototypes; this install holds 10,537, so that figure is stale.
 
-## What the `cutscene-audit` branch fixes
+## What the `cutscene-audit` branch fixes (merged into `main`)
+
+> **Update (2026-12-06):** `cutscene-audit` has been merged into `main`. See [HANDOFF-CUTSCENES.md](HANDOFF-CUTSCENES.md) for the remaining timeline actions and live-install checks.
 
 - `Move Camera To Mark` is a camera action now, and its pan length comes from
   `cameramoveduration` (or `camerarotateduration`). A `Set Camera` with

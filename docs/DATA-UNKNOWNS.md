@@ -10,6 +10,8 @@ holding 812,754 files. Unpacked, they come to 111.99 GB.
 > `fxspec`, `animsettings`, `tex`, `palette`, `fxnode`, `appearance_xml`,
 > `mapnotes`, `ui_xml`, `SDEF`, and `SCPT` headers (encrypted `SCPT` bytecode
 > payloads remain unread).
+>
+> **Update (2026-12-06, `main`):** `data-readers` has been merged into `main`, and subsequent `main` commits (`PR #1`, `PR #4`, `PR #5`) also read `.hms` heightfields/weights/detail grass, `basewater.wtr` water meshes, `AlphaMode::Full`/`Multiply`, and `pth.` looping placeable paths. The file-count tables below reflect the `2026-12-02` census.
 
 The census answers one question. Which of those 812,754 files can one of our
 readers take, and which cannot? Everything a reader cannot take is listed
