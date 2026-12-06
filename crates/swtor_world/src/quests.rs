@@ -446,6 +446,15 @@ impl Missions {
         ) = Default::default();
         let mut by_id: (HashMap<u64, Vec<Objective>>, HashMap<u64, Vec<Objective>>) =
             Default::default();
+        // Every target's name in one pass, bucket by bucket.
+        let names_of = catalog.names_by_ids(
+            install,
+            self.missions
+                .iter()
+                .flat_map(|m| &m.steps)
+                .flat_map(|s| &s.tasks)
+                .flat_map(|t| t.kills.iter().chain(&t.talks).copied()),
+        );
         for (index, mission) in self.missions.iter().enumerate() {
             for step in &mission.steps {
                 for task in &step.tasks {
@@ -461,8 +470,8 @@ impl Missions {
                     ] {
                         for record in records {
                             ids.entry(*record).or_default().push(objective);
-                            if let Some(name) = catalog.name_by_id(install, *record) {
-                                names.entry(name).or_default().push(objective);
+                            if let Some(name) = names_of.get(record) {
+                                names.entry(name.clone()).or_default().push(objective);
                             }
                         }
                     }

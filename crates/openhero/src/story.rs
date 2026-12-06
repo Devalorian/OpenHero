@@ -106,33 +106,50 @@ pub(crate) fn requested_class() -> Option<String> {
 /// How far from the intro's NPC the player arrives, in metres.
 const ARRIVE_AWAY: f32 = 2.5;
 
-/// Reads where the class's story starts, sets the quest log for it, and
-/// returns the area and the spot to load. `None` (with a log line) when the
-/// install doesn't say.
-pub(crate) fn prepare(
-    commands: &mut Commands,
-    game: &mut Game,
-    index: &mut QuestIndex,
-    stories: &mut StoryIndex,
+/// Where a class's story starts, as [`read_start`] finds it on a worker.
+pub(crate) struct FoundStart {
+    missions: swtor_world::quests::Missions,
+    start: ClassStart,
+    area: String,
+    spawn: swtor_world::areas::TaxiPoint,
+    millis: f64,
+}
+
+/// The story start being read on a worker thread: the window keeps drawing
+/// its loading screen meanwhile (read cold, the missions and the class's
+/// conversations took 39 s, all of it a white window that took no clicks).
+#[derive(Resource)]
+pub(crate) struct StoryStart {
+    pub(crate) class: String,
+    pub(crate) task: Option<bevy::tasks::Task<Result<FoundStart, String>>>,
+}
+
+/// The loading screen up while [`StoryStart`] reads, and its camera.
+#[derive(Component)]
+pub(crate) struct StoryWait;
+
+/// Starts [`read_start`] on a worker.
+pub(crate) fn spawn_read(
+    install: Arc<tor_vfs::Install>,
+    catalog: Arc<swtor_world::catalog::PrototypeCatalog>,
+    class: String,
+) -> bevy::tasks::Task<Result<FoundStart, String>> {
+    bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { read_start(&install, &catalog, &class) })
+}
+
+/// Reads where the class's story starts: its missions, its intro, the area
+/// and the spot to arrive at. Touches nothing of the game, so it runs on a
+/// worker; [`apply_start`] sets the game up from it.
+pub(crate) fn read_start(
     install: &Arc<tor_vfs::Install>,
     catalog: &Arc<swtor_world::catalog::PrototypeCatalog>,
     class: &str,
-) -> Option<(String, swtor_world::areas::TaxiPoint)> {
+) -> Result<FoundStart, String> {
     let started = std::time::Instant::now();
-    if index.missions.is_none() {
-        index.missions = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
-    }
-    let missions = index.missions.as_ref()?;
-    let mut start = match story::class_start(install, catalog, missions, class) {
-        Ok(start) => start,
-        Err(why) => {
-            game.log.push(format!("story {class}: {why}"));
-            return None;
-        }
-    };
+    let missions = swtor_world::quests::Missions::load(install, catalog, "en-us");
+    let mut start = story::class_start(install, catalog, &missions, class).map_err(|why| format!("story {class}: {why}"))?;
     let Some(area) = start.area.map(|a| a.to_string()) else {
-        game.log.push(format!("story {class}: its first mission names no area"));
-        return None;
+        return Err(format!("story {class}: its first mission names no area"));
     };
     let spawners = swtor_world::spawners::area_spawners(install, &area).unwrap_or_default();
     // The intro's step names whom to meet when it has a "speak to" task;
@@ -161,11 +178,10 @@ pub(crate) fn prepare(
         start.spawner = Some(s.fqn.clone());
     }
     let Some(npc) = found else {
-        game.log.push(format!(
+        return Err(format!(
             "story {class}: {} is not placed in area {area}",
             start.spawner.as_deref().unwrap_or("the intro's NPC")
         ));
-        return None;
     };
     // Off the NPC's back along its turn applied to +Z, flattened: the
     // Knight's Derrin Weller works at a console, and this is the open floor
@@ -186,6 +202,35 @@ pub(crate) fn prepare(
         position: at.map(|v| v / swtor_world::spawners::GR2_TO_METRES),
         rotation: [0.0, yaw, 0.0],
     };
+    Ok(FoundStart {
+        missions,
+        start,
+        area,
+        spawn,
+        millis: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Sets the game up for the story [`read_start`] found: the quest log of a
+/// new character at the intro's step, the run's record. Answers the area and
+/// the spot to load.
+pub(crate) fn apply_start(
+    commands: &mut Commands,
+    game: &mut Game,
+    index: &mut QuestIndex,
+    stories: &mut StoryIndex,
+    install: &Arc<tor_vfs::Install>,
+    catalog: &Arc<swtor_world::catalog::PrototypeCatalog>,
+    class: &str,
+    found: FoundStart,
+) -> (String, swtor_world::areas::TaxiPoint) {
+    let FoundStart { missions, start, area, spawn, millis } = found;
+    if index.missions.is_none() {
+        index.missions = Some(missions);
+    }
+    let Some(missions) = index.missions.as_ref() else {
+        return (area, spawn);
+    };
     // A new character: this mission alone, at the intro's step.
     game.world.quests = sim::quests::Log::default();
     for (quest, step) in &start.held {
@@ -204,10 +249,7 @@ pub(crate) fn prepare(
         start.conversation.rsplit('.').next().unwrap_or(&start.conversation),
         start.script.rsplit('.').next().unwrap_or(&start.script),
     ));
-    info!(
-        "story {class}: start read in {:.0} ms: {start:?}",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
+    info!("story {class}: start read in {millis:.0} ms (on a worker): {start:?}");
     stories.start(install.clone(), catalog.clone());
     if let Some(shots) = StoryShots::from_env() {
         commands.insert_resource(shots);
@@ -216,7 +258,7 @@ pub(crate) fn prepare(
         start,
         since: std::time::Instant::now(),
     });
-    Some((area, spawn))
+    (area, spawn)
 }
 
 /// `OPENHERO_STORY_SHOTS=<folder>`: screenshots of the intro at the seconds

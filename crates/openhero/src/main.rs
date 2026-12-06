@@ -292,6 +292,7 @@ fn main() {
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
     .add_systems(Startup, (setup_base, choose_start).chain())
+    .add_systems(Update, story_start_progress)
     .add_systems(
         AreaStartup,
         (
@@ -4773,32 +4774,31 @@ fn choose_start(
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
     // `OPENHERO_STORY=<class>`: a new character of that class, at its
-    // intro (`story`). The catalog is needed now, so its worker is waited for.
+    // intro (`story`). Where it starts is read on a worker behind a loading
+    // screen ([`story_start_progress`]), so the window draws and answers.
     if let Some(class) = story::requested_class()
-        && let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref())
+        && open_or_shared_install(&mut commands, shared_install.as_deref()).is_some()
     {
-        let catalog = match (shared_catalog.as_deref(), catalog_build) {
-            (Some(shared), _) => shared.0.clone(),
-            (None, Some(mut build)) => {
-                let catalog = bevy::tasks::block_on(&mut build.0);
-                commands.insert_resource(viewer::SharedCatalog(catalog.clone()));
-                commands.remove_resource::<CatalogBuild>();
-                catalog
-            }
-            (None, None) => build_or_shared_catalog(&mut commands, None, &install),
-        };
-        if let Some((id, spawn)) = story::prepare(
+        let camera = commands
+            .spawn((
+                Camera2d,
+                Camera {
+                    order: 1,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                story::StoryWait,
+            ))
+            .id();
+        let screen = spawn_loading_screen(
             &mut commands,
-            &mut game,
-            &mut index,
-            &mut stories,
-            &install,
-            &catalog,
-            &class,
-        ) {
-            begin_load(&mut commands, &drawn, AreaChoice { id, spawn: Some(spawn) }, None);
-            return;
-        }
+            camera,
+            format!("Reading the {} story...", swtor_world::story::words(&class)),
+        );
+        commands.entity(screen).insert(story::StoryWait);
+        commands.insert_resource(story::StoryStart { class, task: None });
+        let _ = (shared_catalog, catalog_build, &mut index, &mut stories);
+        return;
     }
     match start_choice() {
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
@@ -4983,7 +4983,7 @@ fn run_area_startup(world: &mut bevy::ecs::world::World) {
 
 /// The full-window loading screen, drawn over everything else until
 /// [`finish_loading_screen`] removes it.
-fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) {
+fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) -> Entity {
     commands
         .spawn((
             LoadingScreen,
@@ -5021,7 +5021,71 @@ fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) 
                 },
                 TextColor(Color::srgb(0.72, 0.78, 0.86)),
             ));
-        });
+        })
+        .id()
+}
+
+/// Carries a story start ([`story::StoryStart`]) on: once the catalog is
+/// built, reads where the story starts on a worker; once that is read, sets
+/// the game up and loads its area. A start the install does not give opens
+/// the area picker, as a run with no area named does.
+#[allow(clippy::too_many_arguments)]
+fn story_start_progress(
+    mut commands: Commands,
+    start: Option<ResMut<story::StoryStart>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    catalog_build: Option<Res<CatalogBuild>>,
+    mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<story::StoryIndex>,
+    mut game: ResMut<Game>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+    waits: Query<Entity, With<story::StoryWait>>,
+) {
+    let Some(mut start) = start else { return };
+    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
+        return;
+    };
+    // The catalog's own worker is finished by `finish_catalog_build`, which
+    // shares it; polling that task here too panicked once it was done.
+    let catalog = match (shared_catalog.as_deref(), catalog_build.is_some()) {
+        (Some(shared), _) => shared.0.clone(),
+        (None, true) => return,
+        (None, false) => build_or_shared_catalog(&mut commands, None, &install),
+    };
+    let class = start.class.clone();
+    let Some(task) = start.task.as_mut() else {
+        start.task = Some(story::spawn_read(install, catalog, class));
+        return;
+    };
+    let Some(read) = bevy::tasks::block_on(bevy::tasks::poll_once(task)) else {
+        return;
+    };
+    commands.remove_resource::<story::StoryStart>();
+    for entity in &waits {
+        commands.entity(entity).despawn();
+    }
+    match read {
+        Ok(found) => {
+            let (id, spawn) = story::apply_start(
+                &mut commands,
+                &mut game,
+                &mut index,
+                &mut stories,
+                &install,
+                &catalog,
+                &class,
+                found,
+            );
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn: Some(spawn) }, None);
+        }
+        Err(why) => {
+            info!("{why}");
+            game.log.push(why);
+            open_picker(&mut commands, shared_install.as_deref(), &mut game);
+            commands.insert_resource(Picking);
+        }
+    }
 }
 
 /// Ends the area build. The loading screen stays up until [`reveal_area`]
