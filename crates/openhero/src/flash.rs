@@ -1276,6 +1276,17 @@ fn pointer(
                         );
                         commands.insert_resource(crate::TestAreaRequest);
                     }
+                    "openhero_story_class" => {
+                        if let Some(class) = crate::story::class_of_label(val) {
+                            o.prefs_open = false;
+                            game.flash_prefs_open = false;
+                            o.thread.invoke(
+                                "onChangedPreferencesWindowEnabled",
+                                vec![Value::Bool(false)],
+                            );
+                            commands.insert_resource(crate::story::StoryTestRequest(class));
+                        }
+                    }
                     "openhero_reset_controls" => {
                         let (kb, pad) = input::options::defaults(game.menu.action_style);
                         game.mapper.profiles[input::options::KEYBOARD] = kb;
@@ -1939,6 +1950,14 @@ fn sync_panels(
             .as_deref()
             .and_then(|qi| qi.missions.as_ref())
             .and_then(|ms| ms.get(qid));
+        // A hidden quest, or one with no task line anywhere (a class's story
+        // variables, `JK Global Variables`), is the game's own bookkeeping,
+        // not a mission the journal lists.
+        if meta.is_some_and(|m| {
+            m.hidden || !m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+        }) {
+            continue;
+        }
         let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) = match meta {
             Some(m) => {
                 let tasks = m

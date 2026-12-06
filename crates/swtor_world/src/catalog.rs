@@ -560,6 +560,36 @@ impl PrototypeCatalog {
     }
 
     /// The name of an object the catalog indexed, by id.
+    /// [`name_by_id`](Self::name_by_id) for many records at once, each
+    /// bucket read once. Looked up one by one, every mission's kill and talk
+    /// targets cycled the bounded bucket cache, decompressing the same
+    /// buckets again and again: the mission read went from 2 s to 32 s.
+    pub fn names_by_ids(
+        &self,
+        install: &tor_vfs::Install,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> HashMap<u64, String> {
+        let mut by_bucket: HashMap<u64, Vec<(u64, BucketRecord)>> = HashMap::new();
+        for id in ids {
+            if let Some(record) = self.objects_by_id.get(&id) {
+                by_bucket.entry(record.bucket).or_default().push((id, *record));
+            }
+        }
+        let mut out = HashMap::new();
+        for records in by_bucket.into_values() {
+            let Some((_, first)) = records.first() else { continue };
+            let Ok(bytes) = first.bucket_bytes(install, &self.bucket_cache) else {
+                continue;
+            };
+            for (id, record) in records {
+                if let Ok(name) = record.name_in(&bytes) {
+                    out.insert(id, name);
+                }
+            }
+        }
+        out
+    }
+
     pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
         let record = *self.objects_by_id.get(&id)?;
         record
@@ -850,6 +880,13 @@ pub fn spawned_records_from(
     source: &dyn PrototypeSource,
     spawner: &Spawner,
 ) -> Result<Vec<(String, Fields)>, String> {
+    // A cutscene's own cast (`npc.…`, `plc.…`) is placed as a spawner that
+    // names its record directly.
+    if spawner.encounter.is_none()
+        && (spawner.fqn.starts_with("npc.") || spawner.fqn.starts_with("plc."))
+    {
+        return Ok(vec![(spawner.fqn.clone(), source.fields_by_name(&spawner.fqn)?)]);
+    }
     let spawner_fields = spawner_fields_from(source, spawner)?;
     let rows = field(&spawner_fields, SPAWNER_ROWS)
         .map(rows)

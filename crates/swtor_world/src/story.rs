@@ -1,0 +1,675 @@
+//! Class stories: how the game hands a player from one mission to the next,
+//! and what a conversation does to the quest log as it plays.
+//!
+//! Nothing in a mission (`qst.`) names the mission after it. The links live
+//! in conversations: each node can grant quests (`cnvNodeQuestGrants`), end
+//! them (`cnvNodeQuestEnds`), and set one quest variable
+//! (`cnvActionQuest` with a compiled expression); see `fmt_swtor::cnv`. A
+//! class mission ends on a node that also grants the next one, or leads to a
+//! node that does: Master Orgus Din's node 292 ends The Face of the Enemy
+//! and grants Dark Temptations. Following those links from the one class
+//! mission no conversation grants gives the class story in order
+//! ([`Story::chain`]).
+//!
+//! The first mission is given when the character is made. A script in the
+//! starting area then plays the intro: for the Jedi Knight,
+//! `hyd.location.tython.class.jedi_knight.intro.trig_forced_conversation_derrin_walker`
+//! plays Derrin Weller's conversation as an "ambush" when the player walks
+//! out of the arrival spot. That conversation's start asks for Attack of
+//! the Flesh Raiders at step 2, the step after the mission's empty first
+//! one ([`class_start`] reads all of this from the install).
+//!
+//! Quest variables: a task's own variable is the task's tracking id
+//! (`qstTaskTrackingItemId`), so a node whose action sets it does the task.
+//! Other variables (`go_taxi_to_gnarls`) feed the game's quest scripts,
+//! which are not read; those are reported, not acted on.
+
+use crate::catalog::PrototypeCatalog;
+use crate::quests::{Change, Missions};
+use fmt_swtor::cnv::{self, Conversation, Node};
+use fmt_swtor::gom::fields::{Field, Value};
+use sim::quests::{Log, Progress};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// A node of a named conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAt {
+    pub conversation: String,
+    pub node: i64,
+}
+
+impl NodeAt {
+    /// Who the conversation belongs to, from its name's last part:
+    /// `cnv.….master_orgus_din` is "Master Orgus Din".
+    pub fn who(&self) -> String {
+        words(self.conversation.rsplit('.').next().unwrap_or(&self.conversation))
+    }
+}
+
+/// `master_orgus_din` as "Master Orgus Din".
+pub fn words(name: &str) -> String {
+    name.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How far after a node that ends a quest the next grant is looked for.
+const NEXT_SEARCH_NODES: usize = 64;
+
+/// Which conversations grant and end each quest, and what each ending hands
+/// on to.
+#[derive(Debug, Default)]
+pub struct Story {
+    granted_by: HashMap<u64, Vec<NodeAt>>,
+    ended_by: HashMap<u64, Vec<NodeAt>>,
+    /// Quest -> the quests granted on a node that ends it, or on a node
+    /// reached from one in the same conversation.
+    next: HashMap<u64, Vec<u64>>,
+}
+
+impl Story {
+    /// Every conversation in the install read once (about 3.5 s for
+    /// 10,752).
+    pub fn load(install: &tor_vfs::Install, catalog: &PrototypeCatalog) -> Story {
+        let conversations = catalog
+            .records_starting_with(install, "cnv.")
+            .into_iter()
+            .filter_map(|(_, name, fields)| Some((name, cnv::read(&fields)?)));
+        Story::from_conversations(conversations)
+    }
+
+    pub fn from_conversations(conversations: impl IntoIterator<Item = (String, Conversation)>) -> Story {
+        let mut story = Story::default();
+        for (name, c) in conversations {
+            for n in &c.nodes {
+                let at = || NodeAt {
+                    conversation: name.clone(),
+                    node: n.id,
+                };
+                for q in &n.grants {
+                    story.granted_by.entry(*q).or_default().push(at());
+                }
+                if n.ends.is_empty() {
+                    continue;
+                }
+                let handed_on = grants_from(&c, n.id);
+                for q in &n.ends {
+                    story.ended_by.entry(*q).or_default().push(at());
+                    let next = story.next.entry(*q).or_default();
+                    for g in &handed_on {
+                        if g != q && !next.contains(g) {
+                            next.push(*g);
+                        }
+                    }
+                }
+            }
+        }
+        story
+    }
+
+    pub fn granted_by(&self, quest: u64) -> &[NodeAt] {
+        self.granted_by.get(&quest).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn ended_by(&self, quest: u64) -> &[NodeAt] {
+        self.ended_by.get(&quest).map_or(&[], Vec::as_slice)
+    }
+
+    /// The quests the conversations that end `quest` hand on to.
+    pub fn next_after(&self, quest: u64) -> &[u64] {
+        self.next.get(&quest).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a quest is granted and ended on the same node: a reward or a
+    /// flag rather than a mission the player follows.
+    pub fn is_instant(&self, quest: u64) -> bool {
+        let (granted, ended) = (self.granted_by(quest), self.ended_by(quest));
+        !granted.is_empty() && granted.iter().all(|g| ended.contains(g))
+    }
+
+    /// A class's story missions in the order they hand on, from the one no
+    /// conversation grants. `class` is the data's class name (`jedi_knight`,
+    /// `jedi_wizard`, `sith_sorcerer`, ...). Where no conversation hands on
+    /// (a planet change runs through a shared transition), the next mission
+    /// is the lowest-level one not yet listed, marked as a gap.
+    pub fn chain(&self, missions: &Missions, class: &str) -> Vec<ChainLink> {
+        let tag = format!(".class.{class}.");
+        let story_mission = |m: &crate::quests::Mission| {
+            m.name.contains(&tag)
+                && !m.name.contains(".companion.")
+                && !self.is_instant(m.id)
+                && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+        };
+        let ours: Vec<&crate::quests::Mission> = missions.iter().filter(|m| story_mission(m)).collect();
+        let level = |id: u64| missions.get(id).and_then(|m| m.level).unwrap_or(i64::MAX);
+        let mut left: HashSet<u64> = ours.iter().map(|m| m.id).collect();
+        // The first is the one no conversation grants; when every one is
+        // granted (an intro conversation hands out the first), the lowest.
+        let key = |m: &&&crate::quests::Mission| (m.level.unwrap_or(i64::MAX), m.name.clone());
+        let first = ours
+            .iter()
+            .filter(|m| self.granted_by(m.id).is_empty())
+            .min_by_key(key)
+            .or_else(|| ours.iter().min_by_key(key))
+            .map(|m| m.id);
+        let mut out = vec![];
+        let mut at = first.map(|q| (q, false));
+        while let Some((quest, gap)) = at {
+            left.remove(&quest);
+            let next: Vec<u64> = self
+                .next_after(quest)
+                .iter()
+                .copied()
+                .filter(|q| left.contains(q))
+                .collect();
+            out.push(ChainLink {
+                quest,
+                gap,
+                given_by: self.granted_by(quest).to_vec(),
+                ended_by: self.ended_by(quest).to_vec(),
+                next: next.clone(),
+            });
+            at = next
+                .iter()
+                .copied()
+                .min_by_key(|q| level(*q))
+                .map(|q| (q, false))
+                .or_else(|| {
+                    let here = level(quest);
+                    left.iter()
+                        .copied()
+                        .filter(|q| level(*q) >= here)
+                        .min_by_key(|q| (level(*q), missions.get(*q).map(|m| m.name.clone())))
+                        .map(|q| (q, true))
+                });
+        }
+        out
+    }
+}
+
+/// One mission of a class story.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainLink {
+    pub quest: u64,
+    /// Reached by level because no conversation hands on to it.
+    pub gap: bool,
+    /// Where it is given; empty for the first mission, given when the
+    /// character is made.
+    pub given_by: Vec<NodeAt>,
+    pub ended_by: Vec<NodeAt>,
+    /// The story missions its end hands on to.
+    pub next: Vec<u64>,
+}
+
+/// Quests granted at `from` or on nodes reached from it, nearest first.
+fn grants_from(c: &Conversation, from: i64) -> Vec<u64> {
+    let mut out = vec![];
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([from]);
+    while let Some(id) = queue.pop_front() {
+        if seen.len() >= NEXT_SEARCH_NODES || !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = c.resolve(id) else { continue };
+        for q in &n.grants {
+            if !out.contains(q) {
+                out.push(*q);
+            }
+        }
+        queue.extend(n.next.iter().copied());
+    }
+    out
+}
+
+/// What playing a conversation node did to the quest log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The quest was taken, and stands at this step.
+    Granted { quest: u64, step: i64 },
+    /// The node set the variable of a task on the quest's current step.
+    TaskDone { quest: u64, step: i64, key: u32 },
+    Advanced { quest: u64, from: i64, to: i64 },
+    Completed { quest: u64 },
+    /// The node set a quest variable that no task owns (a quest script
+    /// reads it), or a task's on another step than the quest's.
+    Set { quest: u64, variable: String },
+}
+
+/// Apply what `node` does as it plays: its grants, then its action, then
+/// its ends.
+pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event> {
+    let mut events = vec![];
+    for q in &node.grants {
+        if log.progress(*q).is_some() {
+            continue;
+        }
+        log.take(*q);
+        let mut step = 1;
+        if let Some(m) = missions.get(*q)
+            && is_placeholder(m, 1)
+            && let Some(next) = m.next_step(1)
+        {
+            log.set_step(*q, next);
+            step = next;
+        }
+        events.push(Event::Granted { quest: *q, step });
+    }
+    if let Some((q, expression)) = &node.action
+        && let Some(variable) = expression.first().copied()
+    {
+        events.extend(set_variable(missions, log, *q, variable));
+    }
+    for q in &node.ends {
+        if log.progress(*q) != Some(Progress::Done) {
+            log.finish(*q);
+            events.push(Event::Completed { quest: *q });
+        }
+    }
+    events
+}
+
+/// A step that only stands for "taken": tasks with no line and nothing to
+/// kill or use. Every mission's first step is one.
+fn is_placeholder(m: &crate::quests::Mission, step: i64) -> bool {
+    let tasks = m.tasks_at(step);
+    !tasks.is_empty()
+        && tasks
+            .iter()
+            .all(|t| t.text.is_none() && t.kills.is_empty() && t.talks.is_empty())
+}
+
+/// A conversation sets one quest variable: the quest's id with its top 16
+/// bits dropped, shifted up 16, and the variable's number below.
+fn set_variable(missions: &Missions, log: &mut Log, quest: u64, variable: u64) -> Vec<Event> {
+    let Some(index) = missions.index_of(quest) else {
+        return vec![];
+    };
+    let Some(m) = missions.by_index(index) else {
+        return vec![];
+    };
+    let name = || {
+        m.variables
+            .iter()
+            .find(|(id, _)| *id == variable)
+            .map_or_else(|| format!("{variable:016x}"), |(_, n)| n.clone())
+    };
+    let task = m.steps.iter().find_map(|s| {
+        s.tasks
+            .iter()
+            .find(|t| t.variable == Some(variable))
+            .map(|t| (s.number, t.key, t.count))
+    });
+    match task {
+        Some((step, key, count)) if log.step(quest) == Some(step) => {
+            let had = log.task_count(quest, key);
+            log.add_task(quest, key, (count - had).max(0));
+            let mut events = vec![Event::TaskDone { quest, step, key }];
+            for change in missions.advance(log, index) {
+                events.push(match change {
+                    Change::Advanced { from, to, .. } => Event::Advanced { quest, from, to },
+                    Change::Completed { .. } => Event::Completed { quest },
+                    Change::Tick { .. } => continue,
+                });
+            }
+            events
+        }
+        _ => vec![Event::Set {
+            quest,
+            variable: name(),
+        }],
+    }
+}
+
+/// Where a class story starts, read from the install.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassStart {
+    pub class: String,
+    /// The script that plays the intro.
+    pub script: String,
+    /// The conversation it plays, and the NPC record that speaks it.
+    pub conversation: String,
+    pub npc: String,
+    /// The first mission, and the step the intro's start node asks for.
+    pub quest: u64,
+    pub step: i64,
+    /// Every mission the intro's start asks for, at its step (the first is
+    /// `quest` at `step`).
+    pub held: Vec<(u64, i64)>,
+    /// The conversation's start node the intro is: played from there, as
+    /// other starts' conditions this reader does not know could pick another.
+    pub node: i64,
+    /// The spawner the player meets at that step (its talk objective).
+    pub spawner: Option<String>,
+    /// The area the mission's tasks point to.
+    pub area: Option<u64>,
+}
+
+/// `hyd` action fields, the same ids a conversation's timeline uses.
+const SCRIPT_ACTION: &str = "Play Ambush Conversation";
+
+/// The class's intro: the starting area's script that plays a conversation
+/// (`hyd.location.<planet>.class.<class>.intro.*`), the mission that
+/// conversation's start asks for, and where that mission is.
+pub fn class_start(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    missions: &Missions,
+    class: &str,
+) -> Result<ClassStart, String> {
+    let tag = format!(".class.{class}.intro.");
+    let scripts: Vec<String> = catalog
+        .names_starting_with("hyd.location.")
+        .into_iter()
+        .filter(|n| n.contains(&tag))
+        .collect();
+    let (script, conversation, npc) = scripts
+        .iter()
+        .find_map(|name| {
+            let fields = catalog.fields_by_name(install, name).ok()?;
+            let (conversation, actor) = ambush(&fields.fields)?;
+            let npc = cast_fqn(&fields.fields, actor)
+                .filter(|n| n.starts_with("npc."))
+                .unwrap_or_default();
+            Some((name.clone(), conversation, npc))
+        })
+        .ok_or_else(|| format!("no intro script for {class} (looked at {})", scripts.len()))?;
+    let (_, c) = catalog.find_conversation(install, &conversation)?;
+    // A script that names no speaker (the Trooper's, the Agent's): the
+    // conversation's own first speaker.
+    let npc = if npc.is_empty() {
+        c.root
+            .iter()
+            .filter_map(|id| c.resolve(*id))
+            .chain(c.nodes.iter())
+            .filter_map(|n| n.speaker)
+            .find_map(|id| catalog.name_by_id(install, id))
+            .unwrap_or_default()
+    } else {
+        npc
+    };
+    let class_tag = format!(".class.{class}.");
+    // Each start of the conversation asks for some missions at some steps.
+    // The intro is the start whose asks can all be met by holding this
+    // class's missions at a step (a mission asked for in its untaken state
+    // is left untaken): a silent cinematic beat first (Derrin Weller's node
+    // 110, Braden's 298), then the earliest step (Derrin greets the player
+    // at step 2 and checks on them at step 5).
+    let story_mission = |q: u64| {
+        missions.get(q).filter(|m| {
+            m.name.contains(&class_tag)
+                && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+        })
+    };
+    let mut best: Option<((i64, bool, bool, i64), Vec<(u64, i64)>, i64)> = None;
+    for n in c.root.iter().filter_map(|id| c.resolve(*id)) {
+        if n.quests.is_empty() {
+            continue;
+        }
+        let mut held = vec![];
+        let mut ok = true;
+        for cond in &n.quests {
+            if cond.steps.is_empty() || cond.steps.contains(&fmt_swtor::qst::UNSTARTED_STATE) {
+                continue;
+            }
+            let Some(m) = story_mission(cond.quest) else {
+                ok = false;
+                break;
+            };
+            match m.steps.iter().find(|s| {
+                s.tasks
+                    .iter()
+                    .any(|t| t.state.is_some_and(|v| cond.steps.contains(&v)))
+            }) {
+                Some(s) => held.push((m.id, s.number)),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || held.is_empty() {
+            continue;
+        }
+        // The earliest mission first: Overseer Harkun's starts ask for
+        // every Korriban mission, and his intro is the level-3 one's.
+        let level = held
+            .iter()
+            .filter_map(|(q, _)| missions.get(*q).and_then(|m| m.level))
+            .max()
+            .unwrap_or(i64::MAX);
+        let key = (
+            level,
+            n.line.is_some(),
+            n.timelines.is_empty(),
+            held.iter().map(|(_, s)| *s).max().unwrap_or(0),
+        );
+        if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+            best = Some((key, held, n.id));
+        }
+    }
+    let (held, node) = best
+        .map(|(_, held, node)| (held, node))
+        .ok_or_else(|| format!("{conversation} asks for no {class} mission step"))?;
+    let (quest, step) = held[0];
+    let m = missions.get(quest).ok_or("mission not read")?;
+    let spawner = m
+        .tasks_at(step)
+        .iter()
+        .flat_map(|t| &t.talks)
+        .filter_map(|id| catalog.fields_and_name_by_id(install, *id).ok())
+        .map(|(name, _)| name)
+        .find(|n| n.starts_with("spn."))
+        // Only the speaker's own spawner: the Consular's step names a crystal
+        // formation to use, not Master Syo Bakarn.
+        .filter(|s| {
+            let squash = |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+            let who = squash(npc.rsplit('.').next().unwrap_or(&npc));
+            !who.is_empty() && squash(s.rsplit('.').next().unwrap_or(s)).contains(&who)
+        });
+    Ok(ClassStart {
+        class: class.to_string(),
+        script,
+        conversation,
+        npc,
+        quest,
+        step,
+        held,
+        node,
+        spawner,
+        area: m.areas.first().copied(),
+    })
+}
+
+/// The conversation and actor slot of a script's "Play Ambush
+/// Conversation" action, found anywhere in it.
+fn ambush(fields: &[Field]) -> Option<(String, i64)> {
+    let name = fields.iter().find(|f| f.id == cnv::ACTION_NAME);
+    // "Play Ambush Conversation" (the Knight's), "Play Conversation" (the
+    // Bounty Hunter's) and the like: any action that plays a `cnv.`.
+    if let Some(Field {
+        value: Value::Str(action),
+        ..
+    }) = name
+        && (action == SCRIPT_ACTION || action.contains("Conversation"))
+        && fields.iter().any(|f| matches!(&f.value, Value::Str(s) if f.id == cnv::ACTION_ARG && s.starts_with("cnv.")))
+    {
+        let arg = fields.iter().find_map(|f| match (&f.value, f.id) {
+            (Value::Str(s), cnv::ACTION_ARG) => Some(s.clone()),
+            _ => None,
+        })?;
+        let actor = fields
+            .iter()
+            .find_map(|f| match (&f.value, f.id) {
+                (Value::Int(i), cnv::ACTION_ACTOR) => Some(*i),
+                _ => None,
+            })
+            .unwrap_or(0);
+        return Some((arg, actor));
+    }
+    fields.iter().find_map(|f| ambush_in(&f.value))
+}
+
+fn ambush_in(v: &Value) -> Option<(String, i64)> {
+    match v {
+        Value::Object(fields) => ambush(fields),
+        Value::List(items) => items.iter().find_map(ambush_in),
+        Value::Map(entries) => entries.iter().find_map(|(_, v)| ambush_in(v)),
+        _ => None,
+    }
+}
+
+/// The record a script's cast slot names.
+fn cast_fqn(fields: &[Field], actor: i64) -> Option<String> {
+    let Some(Value::Map(cast)) = fields.iter().find(|f| f.id == cnv::CAST).map(|f| &f.value) else {
+        return None;
+    };
+    cast.iter().find_map(|(k, v)| match (k, v) {
+        (Value::Int(id), Value::Object(slot)) if *id == actor => slot.iter().find_map(|f| match (&f.value, f.id) {
+            (Value::Str(s), cnv::CAST_FQN) => Some(s.clone()),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quests::{Mission, MissionStep, MissionTask};
+    use fmt_swtor::qst::task_key;
+
+    fn task(step: i64, text: bool, variable: u64) -> MissionTask {
+        MissionTask {
+            number: 1,
+            key: task_key(1, step, 1),
+            text: text.then(|| format!("task {step}")),
+            count: 1,
+            variable: Some(variable),
+            ..Default::default()
+        }
+    }
+
+    fn mission(id: u64, name: &str, level: i64, steps: i64) -> Mission {
+        Mission {
+            id,
+            name: name.into(),
+            level: Some(level),
+            steps: (1..=steps)
+                .map(|s| MissionStep {
+                    branch: 1,
+                    number: s,
+                    tasks: vec![task(s, s > 1, (id << 16) | s as u64)],
+                    journal_text: None,
+                })
+                .collect(),
+            variables: vec![((id << 16) | 0x99, "go_somewhere".into())],
+            ..Default::default()
+        }
+    }
+
+    fn node(id: i64, next: &[i64]) -> Node {
+        Node {
+            id,
+            next: next.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// Two class missions handed on by one master's conversation, a reward
+    /// granted and ended on one node, and a third reached only by level.
+    fn fixture() -> (Missions, Story) {
+        let missions = Missions::from_list(vec![
+            mission(1, "qst.location.p.class.knight.first", 1, 3),
+            mission(2, "qst.location.p.class.knight.second", 3, 3),
+            mission(3, "qst.location.q.class.knight.third", 9, 2),
+            mission(4, "qst.location.p.class.knight.reward", 2, 2),
+            mission(5, "qst.location.p.class.other.first", 1, 2),
+        ]);
+        let mut end = node(10, &[11]);
+        end.ends = vec![1];
+        let mut give = node(11, &[]);
+        give.grants = vec![2, 4];
+        give.ends = vec![4];
+        let master = Conversation {
+            nodes: vec![end, give],
+            ..Default::default()
+        };
+        let story = Story::from_conversations([("cnv.p.class.knight.master_orgus_din".to_string(), master)]);
+        (missions, story)
+    }
+
+    #[test]
+    fn chain_follows_the_conversation_that_ends_each_mission() {
+        let (missions, story) = fixture();
+        assert!(story.is_instant(4));
+        assert_eq!(story.next_after(1), &[2, 4]);
+        let chain = story.chain(&missions, "knight");
+        let ids: Vec<(u64, bool)> = chain.iter().map(|l| (l.quest, l.gap)).collect();
+        assert_eq!(ids, vec![(1, false), (2, false), (3, true)]);
+        assert!(chain[0].given_by.is_empty());
+        assert_eq!(chain[1].given_by[0].who(), "Master Orgus Din");
+    }
+
+    #[test]
+    fn a_granted_mission_skips_its_empty_first_step() {
+        let (missions, _) = fixture();
+        let mut log = Log::default();
+        let mut give = node(1, &[]);
+        give.grants = vec![2];
+        assert_eq!(
+            apply_node(&missions, &mut log, &give),
+            vec![Event::Granted { quest: 2, step: 2 }]
+        );
+        assert_eq!(log.step(2), Some(2));
+        // Granting again does nothing.
+        assert!(apply_node(&missions, &mut log, &give).is_empty());
+    }
+
+    #[test]
+    fn setting_a_tasks_variable_does_it_and_moves_the_mission_on() {
+        let (missions, _) = fixture();
+        let mut log = Log::default();
+        log.take(1);
+        log.set_step(1, 2);
+        let mut act = node(1, &[]);
+        act.action = Some((1, vec![(1 << 16) | 2, 1, 11]));
+        let events = apply_node(&missions, &mut log, &act);
+        assert_eq!(
+            events,
+            vec![
+                Event::TaskDone { quest: 1, step: 2, key: task_key(1, 2, 1) },
+                Event::Advanced { quest: 1, from: 2, to: 3 },
+            ]
+        );
+        // A script variable is reported, not acted on.
+        act.action = Some((1, vec![(1 << 16) | 0x99, 1, 11]));
+        assert_eq!(
+            apply_node(&missions, &mut log, &act),
+            vec![Event::Set { quest: 1, variable: "go_somewhere".into() }]
+        );
+        assert_eq!(log.step(1), Some(3));
+    }
+
+    #[test]
+    fn an_end_completes_and_a_grant_then_end_is_done_at_once() {
+        let (missions, story) = fixture();
+        let _ = story;
+        let mut log = Log::default();
+        let mut reward = node(1, &[]);
+        reward.grants = vec![4];
+        reward.ends = vec![4];
+        let events = apply_node(&missions, &mut log, &reward);
+        assert_eq!(
+            events,
+            vec![Event::Granted { quest: 4, step: 2 }, Event::Completed { quest: 4 }]
+        );
+        assert_eq!(log.progress(4), Some(Progress::Done));
+    }
+}

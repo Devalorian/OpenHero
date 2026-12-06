@@ -206,6 +206,43 @@ pub fn retarget(clip: &mut Jba, skeleton: &Model, map: &[Option<usize>], fit: &F
     }
 }
 
+/// A bone's rest turn, from its local matrix (columns as the file stores
+/// them).
+fn rest_turn(local: &[[f32; 4]; 4]) -> fmt_swtor::math::Quat {
+    let col = |i: usize| V3::new(local[i][0], local[i][1], local[i][2]);
+    fmt_swtor::math::Quat::from_columns(col(0), col(1), col(2)).normalized()
+}
+
+/// A clip made for `source` played on `target`, a skeleton with the same
+/// bone names but other rest turns: each driven bone keeps the clip's turn
+/// away from the source's rest (`clip × source rest⁻¹`) and takes it from its
+/// own rest. The Bounty Hunter's transport flies on the Republic dropship's
+/// clips, whose `Root` rests turned a third of a way round the diagonal; the
+/// transport's rests unturned, and played as stored it landed on its tail.
+/// Answers how many bones were turned.
+pub fn swap_rest(clip: &mut Jba, source: &Model, target: &Model, map: &[Option<usize>]) -> usize {
+    let axis = fmt_swtor::math::Quat::from_axis_degrees(V3::X, 90.0);
+    let mut turned = 0;
+    for (bone, c) in target.skeleton.iter().zip(map) {
+        let Some(c) = *c else { continue };
+        let Some(from) = source.skeleton.iter().find(|b| b.name == bone.name) else {
+            continue;
+        };
+        let (src, tgt) = (rest_turn(&from.local), rest_turn(&bone.local));
+        if src.same_turn(tgt, 0.001) {
+            continue;
+        }
+        let Some(keys) = clip.bones.get_mut(c) else { continue };
+        let swap = src.inverse() * tgt;
+        for q in &mut keys.rotations {
+            let own = SkeletonSpace::rotation(*q) * swap;
+            *q = (axis * own * axis.inverse()).normalized();
+        }
+        turned += 1;
+    }
+    turned
+}
+
 /// [`measure`], then [`retarget`] when the clip does not fit. Returns the
 /// fit that was measured, so a caller can log it.
 pub fn fit_to(clip: &mut Jba, skeleton: &Model, map: &[Option<usize>]) -> Fit {

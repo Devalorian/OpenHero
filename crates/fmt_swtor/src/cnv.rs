@@ -36,6 +36,20 @@ pub const ROOT: u64 = 0x4000_0035_5028_1a20;
 /// (the quest's own step id field is `...4164287098`).
 pub const QUEST_FLAG: u64 = 0x4000_0034_c458_52d2;
 pub const QUEST_STEPS: u64 = 0x4000_0041_6428_709a;
+/// Quests a node gives the player when it plays (`cnvNodeQuestGrants`:
+/// quest -> true).
+pub const QUEST_GRANTS: u64 = 0x4000_0034_c458_52d0;
+/// Quests a node completes when it plays (`cnvNodeQuestEnds`: quest -> true).
+pub const QUEST_ENDS: u64 = 0x4000_0034_c458_52d1;
+/// The quest a node's action changes (`cnvActionQuest`).
+pub const ACTION_QUEST: u64 = 0x4000_0034_b21f_4106;
+/// The node's action as a compiled expression (`cnvActionExpressionCompiled`),
+/// postfix like the condition stream. Its first entry names a quest
+/// variable: the quest id's low 48 bits shifted up 16, with the variable's
+/// number in the low 16 bits.
+pub const ACTION_EXPRESSION: u64 = 0x4000_0034_bc12_6752;
+/// The quest whose reward the node hands out (`cnvRewardQuest`).
+pub const REWARD_QUEST: u64 = 0x4000_0030_6f48_5733;
 /// A flag on start nodes, almost never with quest conditions (9,410 have
 /// only it, 12,452 only quest conditions, 137 both). Likely "an ambient
 /// one-liner": 77% of the starts it marks are a line with nothing after
@@ -590,6 +604,15 @@ pub struct Node {
     pub female_only: Option<bool>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
+    /// Quests this node gives the player when it plays.
+    pub grants: Vec<u64>,
+    /// Quests this node completes when it plays.
+    pub ends: Vec<u64>,
+    /// The quest this node's action changes, and the action's compiled
+    /// expression ([`ACTION_EXPRESSION`]).
+    pub action: Option<(u64, Vec<u64>)>,
+    /// The quest whose reward this node hands out.
+    pub reward_quest: Option<u64>,
     pub plain_start: bool,
     /// How many non-timeline entries the extra-conditions list holds.
     pub other_conditions: usize,
@@ -736,15 +759,18 @@ impl Conversation {
     ///
     /// The first start in the root's order whose quest conditions all hold
     /// wins. A condition with step ids holds when the quest is at one of
-    /// them; one with only a flag holds when having the quest matches the
-    /// flag [verify]. Failing those, the first start with no conditions at
+    /// them, and a quest not held counts as being in
+    /// [`crate::qst::UNSTARTED_STATE`]; one with only a flag holds when
+    /// having the quest matches the flag [verify]. Failing those, the first start with no conditions at
     /// all [verify: the game may choose among these by chance]. Starts
     /// with conditions not decoded yet (`other_conditions`) are passed
     /// over, as their conditions can't be checked.
     pub fn start(&self, quest_states: &dyn Fn(u64) -> Option<Vec<i64>>) -> Option<&Node> {
         let holds = |q: &QuestCondition| match (quest_states(q.quest), q.steps.is_empty()) {
             (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
-            (None, false) => false,
+            // A quest the player hasn't taken is in its first step's
+            // shared state, which the nodes that grant it test for.
+            (None, false) => q.steps.contains(&crate::qst::UNSTARTED_STATE),
             (at, true) => q.flag.is_none_or(|f| f == at.is_some()),
         };
         let starts: Vec<&Node> = self
@@ -1131,8 +1157,41 @@ fn node(fields: &[Field]) -> Option<Node> {
             }
         }
     }
+    let quest_set = |id| -> Vec<u64> {
+        let Some(Value::Map(m)) = get(fields, id) else {
+            return vec![];
+        };
+        m.iter()
+            .filter_map(|(k, v)| match (k, v) {
+                (Value::Ref(q) | Value::Ref2(q), Value::Bool(true)) => Some(*q),
+                _ => None,
+            })
+            .collect()
+    };
+    let as_ref = |v: Option<&Value>| match v {
+        Some(Value::Ref(r) | Value::Ref2(r)) if *r != 0 => Some(*r),
+        _ => None,
+    };
+    let action = as_ref(get(fields, ACTION_QUEST)).map(|q| {
+        let expr = match get(fields, ACTION_EXPRESSION) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Ref(r) | Value::Ref2(r) => Some(*r),
+                    Value::Int(i) => Some(*i as u64),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        (q, expr)
+    });
     let (timelines, other_conditions) = parse_timelines(get(fields, TIMELINES));
     Some(Node {
+        grants: quest_set(QUEST_GRANTS),
+        ends: quest_set(QUEST_ENDS),
+        action,
+        reward_quest: as_ref(get(fields, REWARD_QUEST)),
         camera: camera_actions(fields),
         timelines,
         stage_group: match get(fields, STAGE_GROUP) {

@@ -96,7 +96,9 @@ use sim::{Defence, Event, Refusal, World};
 mod control;
 mod creator;
 mod portrait;
+mod cast;
 mod spawner;
+mod story;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, PropBudget, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
@@ -284,11 +286,13 @@ fn main() {
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
     .init_resource::<QuestIndex>()
+    .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
     .add_systems(Startup, (setup_base, choose_start).chain())
+    .add_systems(Update, story_start_progress)
     .add_systems(
         AreaStartup,
         (
@@ -349,6 +353,12 @@ fn main() {
             click_target,
             creator::update,
             interact,
+            cast::spawn_conversation_cast,
+            cast::debug_cast,
+            cast::debug_heights,
+            story::follow_conversations,
+            story::play_intro,
+            story::story_shots,
             aim,
         )
             .chain()
@@ -447,6 +457,13 @@ fn main() {
         Update,
         restart_test_area
             .run_if(resource_exists::<TestAreaRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
+        restart_into_story
+            .run_if(resource_exists::<story::StoryTestRequest>)
             .in_set(Stage::World)
             .before(sync),
     )
@@ -4741,12 +4758,48 @@ fn start_choice() -> Option<AreaChoice> {
 }
 
 /// Opens the area picker, or starts loading what the run asked for.
+/// How far out a skyscene part is drawn, in metres: behind every area's
+/// geometry, and inside the 10,000 m far plane with room for a dome's own
+/// size.
+const SKY_DEPTH: f32 = 7000.0;
+
 fn choose_start(
     mut commands: Commands,
     shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    catalog_build: Option<ResMut<CatalogBuild>>,
+    mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<story::StoryIndex>,
     mut game: ResMut<Game>,
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
+    // `OPENHERO_STORY=<class>`: a new character of that class, at its
+    // intro (`story`). Where it starts is read on a worker behind a loading
+    // screen ([`story_start_progress`]), so the window draws and answers.
+    if let Some(class) = story::requested_class()
+        && open_or_shared_install(&mut commands, shared_install.as_deref()).is_some()
+    {
+        let camera = commands
+            .spawn((
+                Camera2d,
+                Camera {
+                    order: 1,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                story::StoryWait,
+            ))
+            .id();
+        let screen = spawn_loading_screen(
+            &mut commands,
+            camera,
+            format!("Reading the {} story...", swtor_world::story::words(&class)),
+        );
+        commands.entity(screen).insert(story::StoryWait);
+        commands.insert_resource(story::StoryStart { class, task: None });
+        let _ = (shared_catalog, catalog_build, &mut index, &mut stories);
+        return;
+    }
     match start_choice() {
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
@@ -4930,7 +4983,7 @@ fn run_area_startup(world: &mut bevy::ecs::world::World) {
 
 /// The full-window loading screen, drawn over everything else until
 /// [`finish_loading_screen`] removes it.
-fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) {
+fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) -> Entity {
     commands
         .spawn((
             LoadingScreen,
@@ -4968,7 +5021,71 @@ fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) 
                 },
                 TextColor(Color::srgb(0.72, 0.78, 0.86)),
             ));
-        });
+        })
+        .id()
+}
+
+/// Carries a story start ([`story::StoryStart`]) on: once the catalog is
+/// built, reads where the story starts on a worker; once that is read, sets
+/// the game up and loads its area. A start the install does not give opens
+/// the area picker, as a run with no area named does.
+#[allow(clippy::too_many_arguments)]
+fn story_start_progress(
+    mut commands: Commands,
+    start: Option<ResMut<story::StoryStart>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    catalog_build: Option<Res<CatalogBuild>>,
+    mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<story::StoryIndex>,
+    mut game: ResMut<Game>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+    waits: Query<Entity, With<story::StoryWait>>,
+) {
+    let Some(mut start) = start else { return };
+    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
+        return;
+    };
+    // The catalog's own worker is finished by `finish_catalog_build`, which
+    // shares it; polling that task here too panicked once it was done.
+    let catalog = match (shared_catalog.as_deref(), catalog_build.is_some()) {
+        (Some(shared), _) => shared.0.clone(),
+        (None, true) => return,
+        (None, false) => build_or_shared_catalog(&mut commands, None, &install),
+    };
+    let class = start.class.clone();
+    let Some(task) = start.task.as_mut() else {
+        start.task = Some(story::spawn_read(install, catalog, class));
+        return;
+    };
+    let Some(read) = bevy::tasks::block_on(bevy::tasks::poll_once(task)) else {
+        return;
+    };
+    commands.remove_resource::<story::StoryStart>();
+    for entity in &waits {
+        commands.entity(entity).despawn();
+    }
+    match read {
+        Ok(found) => {
+            let (id, spawn) = story::apply_start(
+                &mut commands,
+                &mut game,
+                &mut index,
+                &mut stories,
+                &install,
+                &catalog,
+                &class,
+                found,
+            );
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn: Some(spawn) }, None);
+        }
+        Err(why) => {
+            info!("{why}");
+            game.log.push(why);
+            open_picker(&mut commands, shared_install.as_deref(), &mut game);
+            commands.insert_resource(Picking);
+        }
+    }
 }
 
 /// Ends the area build. The loading screen stays up until [`reveal_area`]
@@ -5073,6 +5190,20 @@ fn show_area(
             let mut movers: std::collections::HashMap<usize, std::sync::Arc<swtor_world::placeables::PathLoop>> =
                 std::collections::HashMap::new();
             if let Ok(spawners) = &spawner_list {
+                commands.insert_resource(viewer::AreaPropSpawners(
+                    spawners
+                        .iter()
+                        .filter(|s| s.kind == viewer::model::SpawnerKind::Placeable)
+                        .map(|s| swtor_world::cutscene::PlacedStage {
+                            // The spawner's whole record path: two classes'
+                            // intros on Hutta each place an `intro_transport`.
+                            fqn: s.fqn.clone(),
+                            room: String::new(),
+                            position: s.position,
+                            rotation: s.rotation,
+                        })
+                        .collect(),
+                ));
                 let source = swtor_world::catalog::InstallSource {
                     catalog: &catalog,
                     install: &install,
@@ -5493,8 +5624,15 @@ fn show_area(
                             .distance(Vec3::from(part.bounds.min))
                             * 0.5,
                     );
-                    let sky_scale = if part_extent > 1.0 && part_extent < 400.0 {
-                        (600.0 / part_extent).clamp(1.0, 20.0)
+                    // The game draws its skyscene behind the whole world. The
+                    // parts stay centred on the camera, so scaling them out
+                    // changes nothing but depth: each is pushed to about
+                    // SKY_DEPTH, past the farthest area geometry and inside
+                    // the far plane. At their authored few hundred metres,
+                    // Tython's blended mountain cards stood in front of the
+                    // distant temple and it showed through them.
+                    let sky_scale = if part_extent > 1.0 {
+                        (SKY_DEPTH / part_extent).clamp(1.0, SKY_DEPTH)
                     } else {
                         1.0
                     };
@@ -5752,6 +5890,7 @@ fn show_area(
                             }
                             npcs.push(Npc {
                                 name: spawner.name.clone(),
+                                record: spawner.fqn.clone(),
                                 position: viewer::from_bevy(Vec3::from(spawner.position))
                                     .map(|x| x.round() as i32),
                                 conversation,
@@ -8217,6 +8356,30 @@ fn swap_player_model(
     );
 }
 
+/// The Preferences story button: a second viewer starts in the class's
+/// story with the chosen body, and this one exits.
+fn restart_into_story(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    request: Res<story::StoryTestRequest>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let class = request.0;
+    commands.remove_resource::<story::StoryTestRequest>();
+    // The class's own fighting kit, kept for later runs too.
+    let loadout = story::loadout_of_class(class);
+    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == loadout) {
+        game.menu.gameplay.loadout = i;
+        game.menu.gameplay.discipline = 0;
+        save_gameplay(&mut game);
+    }
+    let player = players.as_deref().and_then(TestPlayers::record);
+    if story::restart_into(&mut game, class, player) {
+        exit.write(AppExit::Success);
+    }
+}
+
 fn restart_test_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -8681,7 +8844,7 @@ fn prepare_missions(
 
 /// One death or interaction applied to the player's quest log, with a line
 /// for each task finished, step reached or mission completed.
-fn tick_missions(
+pub(crate) fn tick_missions(
     g: &mut Game,
     record: &str,
     interaction: bool,
@@ -8770,14 +8933,9 @@ fn interact(
     let Some(npc) = near_npc(&game).cloned() else {
         return;
     };
-    tick_missions(
-        &mut game,
-        &npc.name,
-        true,
-        &mut index,
-        shared_install.as_deref().map(|s| &s.0),
-        shared_catalog.as_deref().map(|c| &c.0),
-    );
+    // The conversation starts from the mission's step before the talk counts:
+    // a "speak to" task ticks when it closes (`story::follow_conversations`),
+    // or now when there is nothing to say.
     viewer_talk::open_npc_conversation_with(
         &mut game,
         &npc.name,
@@ -8785,6 +8943,17 @@ fn interact(
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
+    if game.talk.is_none() {
+        tick_missions(
+            &mut game,
+            &npc.record,
+            true,
+            &mut index,
+            shared_install.as_deref().map(|s| &s.0),
+            shared_catalog.as_deref().map(|c| &c.0),
+        );
+        story::save_quests(&mut game);
+    }
 }
 
 /// A frame's actions, as intents and camera changes.

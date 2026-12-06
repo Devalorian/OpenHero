@@ -33,6 +33,14 @@ pub struct PlacedStage {
 /// Converts a room `.dat` stage asset path such as
 /// `\gamedata\stg\location\...\ship_droid_intro.stg` into its GOM FQN
 /// `stg.location....ship_droid_intro`.
+/// Whether an animation action's clip plays on a loop: its name says so
+/// (`as_stand_typing_loop`, `po_kneel_idle`, `mv_landed_idle`). Every other
+/// clip plays once and holds or eases back as its kind does.
+pub fn clip_loops(action: &str) -> bool {
+    let leaf = action.rsplit('.').next().unwrap_or(action).to_ascii_lowercase();
+    leaf.contains("loop") || leaf.contains("idle")
+}
+
 pub fn stage_asset_fqn(path: &str) -> Option<String> {
     let normalized = path
         .trim()
@@ -561,6 +569,12 @@ pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
     };
     let lower = stem.to_ascii_lowercase();
     push(lower.clone());
+    // `_conversation._standing.movement.enters.enter` and `….exits.exit`
+    // name the network's plain walk in and out, which every humanoid folder
+    // holds as `mv_walk_normal_enter` and `mv_walk_normal_exit`.
+    if lower == "enter" || lower == "exit" {
+        push(format!("mv_walk_normal_{lower}"));
+    }
     if let Some(rest) = stem.strip_prefix("Conversation") {
         let snake = camel_to_dl_snake(rest);
         push(format!("dl_{snake}"));
@@ -664,6 +678,11 @@ pub struct Playback {
     /// 0. Of the 54,000 actions with a `blendTime`, 48,000 give 0, so 0 is
     /// taken to mean the usual blend.
     pub blend: Option<f32>,
+    /// The action gives `blendTime=0` outright. A movement clip that says so
+    /// cuts in: a walk-in (`mv_walk_observing_enter_02b`) starts metres
+    /// from the mark it ends on, and blending into it slid the body back
+    /// to its start before it walked forward again.
+    pub cut: bool,
     /// The actor holds the single frame at `start` and does not play on
     /// (`freeze=true`). Death poses and a held Force push use it.
     pub freeze: bool,
@@ -685,6 +704,7 @@ impl Default for Playback {
             end: None,
             speed: 1.0,
             blend: None,
+            cut: false,
             freeze: false,
             backwards: false,
             rotation: 0.0,
@@ -702,6 +722,7 @@ impl Playback {
             end: action.param_f32("end").filter(|e| *e > 0.0),
             speed,
             blend: action.param_f32("blendTime").filter(|b| *b > 0.0),
+            cut: action.param_f32("blendTime").is_some_and(|b| b <= 0.0),
             freeze: action.param_bool("freeze").unwrap_or(false),
             backwards: action.param_bool("playBackwards").unwrap_or(false),
             rotation: action.param_f32("rotation").unwrap_or(0.0)
@@ -813,6 +834,18 @@ pub enum CutsceneEvent {
         target: ActorTarget,
         enabled: bool,
     },
+    /// A Wwise sound event to start (`Play SFX`, `Play SFX From Camera`,
+    /// `Start Looping Sound`) or, with `stop`, to stop (`Stop Looping Sound`).
+    Sound { event: String, stop: bool },
+    /// An effect spec (`fxtest/fxtest_jfoote_agentship_takeoff_effects`) to
+    /// start on an actor (`Play VFX`, `Play Targeted VFX`) or, with `stop`,
+    /// to stop there (`Stop Character VFX`).
+    Effect { target: ActorTarget, fx: String, stop: bool },
+    /// An effect script (`epp.cine.blasters.blaster_rifle_straight_shot`)
+    /// run on an actor (`Play Appearance`): its effects, sounds and shakes.
+    Appearance { target: ActorTarget, script: String },
+    /// An actor drawn at a scale (`Scale Actor`; 0 makes it vanish).
+    ScaleActor { target: ActorTarget, scale: f32 },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -862,6 +895,19 @@ impl FadeState {
 /// camera cuts, auto cameras, gestures, and fades.
 #[derive(Debug, Clone)]
 pub struct Director {
+    /// The record each stage group's NPC ids name (`npc.…`), so a group's
+    /// default marks reach every actor it lists, not only the speaker.
+    pub group_npcs: HashMap<u64, String>,
+    /// Cast placeables (`plc.…`) already stood at their stage's origin.
+    pub props_placed: std::collections::HashSet<String>,
+    /// Where each cast placeable may stand when the area places spawners of
+    /// its name, by record: its clips move it from there. The one nearest
+    /// the stage of the node that first plays it is used.
+    pub prop_anchors: HashMap<String, Vec<ActorPose>>,
+
+    /// The first stage the active node's cameras and marks name: where a
+    /// cast placeable with no mark of its own stands.
+    pub node_stage: Option<String>,
     pub stages: HashMap<String, WorldStage>,
     pub active_stage: Option<String>,
     pub active_stage_group: Option<i64>,
@@ -972,7 +1018,31 @@ impl Director {
             primary_npc_fqn,
         );
         director.camera_table = camera_table;
+        for sg in &conversation.stage_groups {
+            for (npc, _) in &sg.npcs {
+                if let Some(name) = catalog.name_by_id(install, *npc) {
+                    director.group_npcs.insert(*npc, name);
+                }
+            }
+        }
         director
+    }
+
+    /// The actor a stage group's NPC entry stands for: the primary NPC when
+    /// its record is the primary's, else that cast member. `None` when the
+    /// record is not known; the first such entry is taken as the primary, as
+    /// before the records were read.
+    fn group_target(&self, npc: u64) -> Option<ActorTarget> {
+        let name = self.group_npcs.get(&npc)?;
+        let is_primary = self.primary_npc_fqn.as_deref().is_some_and(|primary| {
+            let last = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "");
+            name.eq_ignore_ascii_case(primary) || last(name).eq_ignore_ascii_case(&last(primary))
+        });
+        Some(if is_primary {
+            ActorTarget::PrimaryNpc
+        } else {
+            ActorTarget::CastNpc(name.clone())
+        })
     }
 
     /// Frames an `auto.<TYPE>` shot on `subject`, from the camera table when
@@ -1023,6 +1093,11 @@ impl Director {
         primary_npc_fqn: Option<String>,
     ) -> Self {
         Self {
+            group_npcs: HashMap::new(),
+            props_placed: Default::default(),
+            prop_anchors: HashMap::new(),
+
+            node_stage: None,
             stages,
             active_stage: None,
             active_stage_group: None,
@@ -1090,18 +1165,29 @@ impl Director {
                         pose,
                     });
                 }
-                for (_, nm) in &group.npcs {
-                    if let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) {
-                        if self.active_stage.is_none() {
-                            self.active_stage = Some(nm.stage.clone());
-                        }
-                        self.npc_pose = pose;
-                        events.push(CutsceneEvent::PlaceActor {
-                            target: ActorTarget::PrimaryNpc,
-                            pose,
-                        });
-                        break;
+                // Every NPC the group lists goes to its mark: the Knight's
+                // arrival puts three padawans and Derrin Weller on four.
+                let mut primary_placed = false;
+                for (npc, nm) in &group.npcs {
+                    let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) else {
+                        continue;
+                    };
+                    if self.active_stage.is_none() {
+                        self.active_stage = Some(nm.stage.clone());
                     }
+                    let target = match self.group_target(*npc) {
+                        Some(target) => target,
+                        None if !primary_placed && self.group_npcs.is_empty() => ActorTarget::PrimaryNpc,
+                        None => continue,
+                    };
+                    if target == ActorTarget::PrimaryNpc {
+                        if primary_placed {
+                            continue;
+                        }
+                        primary_placed = true;
+                        self.npc_pose = pose;
+                    }
+                    events.push(CutsceneEvent::PlaceActor { target, pose });
                 }
             }
         }
@@ -1109,6 +1195,13 @@ impl Director {
         if let Some(tl) = node.timeline_for(class, female) {
             self.node_duration = tl.duration();
             self.active_keyframes = tl.keyframes.clone();
+            self.node_stage = tl
+                .keyframes
+                .iter()
+                .flat_map(|k| &k.actions)
+                .filter(|a| matches!(a.kind.as_str(), "Set Camera" | "Set Mark" | "Move Camera To Mark"))
+                .find_map(|a| a.arg.split_once(':').map(|(stage, _)| stage.trim().to_string()))
+                .filter(|stage| self.stage(stage).is_some());
         } else {
             self.node_duration = 0.0;
             self.active_keyframes.clear();
@@ -1229,12 +1322,72 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
+                if let Some(ev) = self.place_prop(action) {
+                    events.push(ev);
+                }
                 if let Some(ev) = self.apply_action(action) {
                     events.push(ev);
                 }
             }
         }
         events
+    }
+
+    /// A cast placeable has no mark: the first time an action shows or
+    /// animates it, it stands at the origin of the node's stage, turned as the
+    /// stage is, and its clips move it from there (the Knight's dropship flies
+    /// in on `custom_cinematic_01` from the `opening_ship_cinematic` origin).
+    fn place_prop(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
+        if !matches!(
+            action.kind.as_str(),
+            "Play Animation" | "Queue Animation" | "Set Dyn Piece Visible"
+        ) {
+            return None;
+        }
+        let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor) else {
+            return None;
+        };
+        if !fqn.starts_with("plc.") || self.props_placed.contains(&fqn) {
+            return None;
+        }
+        let stage = self.node_stage.as_deref().and_then(|s| self.stage(s));
+        let near = |p: &ActorPose| {
+            stage.map_or(0.0, |s| {
+                let (a, b) = (p.position, s.origin);
+                (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)
+            })
+        };
+        let anchor = self
+            .prop_anchors
+            .get(&fqn)
+            .and_then(|all| all.iter().min_by(|a, b| near(a).total_cmp(&near(b))))
+            .copied();
+        if let (Some(a), Some(s)) = (anchor, stage) {
+            println!(
+                "cutscene prop {fqn}: anchor {:?}, {:.0} m from stage {} at {:?}",
+                a.position,
+                near(&a).sqrt(),
+                s.fqn,
+                s.origin
+            );
+        }
+        let pose = match anchor {
+            Some(anchor) => anchor,
+            None => {
+                let stage = stage?;
+                let f = stage.rotation.rotate(V3::Z);
+                let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
+                ActorPose {
+                    position: stage.origin,
+                    facing: [f.x / len, 0.0, f.z / len],
+                }
+            }
+        };
+        self.props_placed.insert(fqn.clone());
+        Some(CutsceneEvent::PlaceActor {
+            target: ActorTarget::CastNpc(fqn),
+            pose,
+        })
     }
 
     fn resolve_target(&self, actor_id: i64) -> ActorTarget {
@@ -1494,7 +1647,11 @@ impl Director {
             }
             "Play Animation" | "Queue Animation" => {
                 let target = self.resolve_target(action.actor);
-                let looping = action.flag.unwrap_or(false);
+                // The action's flag is no loop: it is set on about one in ten
+                // of every kind of clip alike (gestures, walks, idles, a
+                // shuttle's landing), and read as one the Inquisitor's shuttle
+                // landed over and over. A clip loops when it is one by name.
+                let looping = clip_loops(&action.arg);
                 let queued = action.kind == "Queue Animation";
                 Some(CutsceneEvent::PlayGesture {
                     target,
@@ -1565,6 +1722,62 @@ impl Director {
                     })
                 }
             }
+            "Play SFX" | "Play SFX From Camera" | "Start Looping Sound" => Some(CutsceneEvent::Sound {
+                event: action.arg.trim().to_string(),
+                stop: false,
+            }),
+            "Stop Looping Sound" => Some(CutsceneEvent::Sound {
+                event: action.arg.trim().to_string(),
+                stop: true,
+            }),
+            "Play Appearance" => Some(CutsceneEvent::Appearance {
+                target: self.resolve_target(action.actor),
+                script: action.arg.trim().to_string(),
+            }),
+            // A cast placeable's first piece is the whole of it here.
+            "Set Dyn Piece Visible" | "Set Dyn Piece Invisible" if action.arg.trim() == "1" => {
+                Some(CutsceneEvent::HideActor {
+                    target: self.resolve_target(action.actor),
+                    hidden: action.kind == "Set Dyn Piece Invisible",
+                })
+            }
+            // Draw or holster at once.
+            "Pop Weapon In" => Some(CutsceneEvent::EquipWeapon {
+                target: self.resolve_target(action.actor),
+                weapon: match action.arg.trim() {
+                    "ALL" | "" => Weapon::Drawn(None),
+                    slot => Weapon::Drawn(Some(slot.to_string())),
+                },
+            }),
+            "Pop Weapon Out" => Some(CutsceneEvent::EquipWeapon {
+                target: self.resolve_target(action.actor),
+                weapon: Weapon::None,
+            }),
+            "Scale Actor" => action.arg.trim().parse::<f32>().ok().map(|scale| CutsceneEvent::ScaleActor {
+                target: self.resolve_target(action.actor),
+                scale: scale.max(0.0),
+            }),
+            "Start Custom Camera Shake" => Some(CutsceneEvent::CameraShake {
+                preset: "custom".into(),
+                intensity: action.param_f32("magnitude").unwrap_or(0.3).max(0.0),
+                duration: 30.0,
+            }),
+            "Stop Custom Camera Shake" => Some(CutsceneEvent::CameraShake {
+                preset: "custom".into(),
+                intensity: 0.0,
+                duration: 0.0,
+            }),
+            "Fade to Color" | "Fade from Color" => {
+                let to_black = action.kind == "Fade to Color";
+                let seconds = parse_fade_seconds(&action.arg);
+                self.fade.start(to_black, seconds);
+                Some(CutsceneEvent::Fade { to_black, seconds })
+            }
+            "Play VFX" | "Play Targeted VFX" | "Stop Character VFX" => Some(CutsceneEvent::Effect {
+                target: self.resolve_target(action.actor),
+                fx: action.arg.trim().to_string(),
+                stop: action.kind == "Stop Character VFX",
+            }),
             "Play Camera Shake" => {
                 let preset = action.arg.trim().to_string();
                 let intensity = action.param_f32("intensity").unwrap_or(0.15).max(0.0);

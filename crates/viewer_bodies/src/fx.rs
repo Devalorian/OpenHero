@@ -4548,6 +4548,20 @@ fn spawn_emitter_node(
     }
 }
 
+/// Starts an effect at a place in the world, on no unit: a cutscene's
+/// `Play VFX` on an actor the sim does not hold. Answers its entity, so the
+/// scene's `Stop Character VFX` can end it.
+pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Entity {
+    spawn_sub_fx_instance(
+        commands,
+        Arc::new(fx),
+        EntityId(u32::MAX),
+        None,
+        AbilityId(0),
+        at,
+    )
+}
+
 fn spawn_sub_fx_instance(
     commands: &mut Commands,
     sub_fx: Arc<ResolvedFx>,
@@ -4555,7 +4569,7 @@ fn spawn_sub_fx_instance(
     target: Option<EntityId>,
     ability: AbilityId,
     anchor: Vec3,
-) {
+) -> Entity {
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let run_time = if sub_fx.master_timeout > 0.0 {
         sub_fx.master_timeout.clamp(0.5, 4.0)
@@ -4604,7 +4618,8 @@ fn spawn_sub_fx_instance(
         faders: Vec::new(),
         owned: Vec::new(),
         debris_picks,
-    });
+    })
+    .id()
 }
 
 fn random_in_radius(center: Vec3, radius: [f32; 3], seq: u32) -> Vec3 {

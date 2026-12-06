@@ -32,14 +32,15 @@ pub fn start(
     quests: &HashMap<u64, Quest>,
     log: &sim::quests::Log,
 ) -> Option<i64> {
-    c.start(&|q| {
-        let step = log.step(q)?;
-        Some(
+    c.start(&|q| match log.progress(q)? {
+        sim::quests::Progress::At(step) => Some(
             quests
                 .get(&q)
                 .map(|quest| quest.states_at(step))
                 .unwrap_or_default(),
-        )
+        ),
+        // A finished quest is held but at no step: no step condition holds.
+        sim::quests::Progress::Done => Some(vec![]),
     })
     .map(|n| n.id)
 }
@@ -49,6 +50,11 @@ pub fn start(
 pub struct Walk {
     pub conversation: Conversation,
     pub at: Option<i64>,
+    /// Every node the walk has entered, in order, start included: the game
+    /// drains it to apply what each node does to the quest log
+    /// (`fmt_swtor::cnv::Node::grants`, `ends`, `action`), silent routing
+    /// nodes too.
+    pub entered: Vec<i64>,
 }
 
 /// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
@@ -83,7 +89,16 @@ impl Walk {
         Walk {
             conversation,
             at: Some(start),
+            entered: vec![start],
         }
+    }
+
+    /// Move to `id`, or end the walk with `None`, noting a node entered.
+    fn go(&mut self, id: Option<i64>) {
+        if let Some(id) = id {
+            self.entered.push(id);
+        }
+        self.at = id;
     }
 
     pub fn node(&self) -> Option<&fmt_swtor::cnv::Node> {
@@ -138,12 +153,12 @@ impl Walk {
     pub fn pick_for(&mut self, class: &str, female: bool, i: usize) -> bool {
         let options = self.options_for(class, female);
         if options.is_empty() {
-            self.at = None;
+            self.go(None);
             return true;
         }
         match options.get(i) {
             Some(n) => {
-                self.at = Some(n.id);
+                self.go(Some(n.id));
                 true
             }
             None => false,
@@ -164,10 +179,10 @@ impl Walk {
             }
             let next_id = self.options_for(class, female).first().map(|n| n.id);
             match next_id {
-                Some(id) if Some(id) != self.at => self.at = Some(id),
+                Some(id) if Some(id) != self.at => self.go(Some(id)),
                 _ => {
                     if self.options_for(class, female).is_empty() {
-                        self.at = None;
+                        self.go(None);
                     }
                     break;
                 }
@@ -180,12 +195,12 @@ impl Walk {
     pub fn pick(&mut self, i: usize) -> bool {
         let options = self.options();
         if options.is_empty() {
-            self.at = None;
+            self.go(None);
             return true;
         }
         match options.get(i) {
             Some(n) => {
-                self.at = Some(n.id);
+                self.go(Some(n.id));
                 true
             }
             None => false,

@@ -21,6 +21,139 @@ pub use fmt_swtor::appearance::{Colours, Head, Outfit, Part, head_from};
 /// at a time, so a head's map is worth eight times a prop's.
 pub const HEAD_MAX_SIDE: u32 = 1024;
 
+/// An animated placeable's model: the body type its skeleton names
+/// (`repdropship` for `repdropship_skeleton`), its skinned mesh and its
+/// material, as install paths. A `plc.` record names a `dyn.` record, which
+/// names a character spec (`.mag`) as a creature's does: the Jedi Knight's
+/// arrival dropship (`plc.generic.vehicle.cinematic.rep_dropship`) has a
+/// 42-bone skeleton and its clips under `anim/placeable/repdropship`. The
+/// last value is the scale the `dyn.` record draws it at (0.75 for that
+/// dropship), 1 when it names none.
+pub fn placeable_rig(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &str,
+) -> Result<(String, String, Option<String>, f32), String> {
+    placeable_rig_placed(install, catalog, record).map(|(b, m, mat, s, _, _)| (b, m, mat, s))
+}
+
+/// [`placeable_rig`] with the `dyn.` record's own offset (metres) and turn
+/// (degrees, pitch yaw roll) of the visual from where the placeable stands:
+/// the Bounty Hunter's transport is drawn half a turn round and 50 m aside.
+#[allow(clippy::type_complexity)]
+pub fn placeable_rig_placed(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &str,
+) -> Result<(String, String, Option<String>, f32, [f32; 3], [f32; 3]), String> {
+    let first_text = |fields: &Fields, test: &dyn Fn(&str) -> bool| -> Option<String> {
+        fn walk(v: &Value, test: &dyn Fn(&str) -> bool) -> Option<String> {
+            match v {
+                Value::Str(s) if test(s) => Some(s.clone()),
+                Value::Object(fields) => fields.iter().find_map(|f| walk(&f.value, test)),
+                Value::List(items) => items.iter().find_map(|i| walk(i, test)),
+                Value::Map(entries) => entries.iter().find_map(|(_, v)| walk(v, test)),
+                _ => None,
+            }
+        }
+        fields.fields.iter().find_map(|f| walk(&f.value, test))
+    };
+    let plc = catalog.fields_by_name(install, record)?;
+    let dyn_name = first_text(&plc, &|s| s.starts_with("dyn."))
+        .ok_or_else(|| format!("{record}: names no dyn. record"))?;
+    let dynamic = catalog.fields_by_name(install, &dyn_name)?;
+    let spec_path = first_text(&dynamic, &|s| s.to_ascii_lowercase().ends_with(".mag"))
+        .ok_or_else(|| format!("{dyn_name}: names no character spec"))?;
+    let path = format!("/resources/{}", spec_path.replace('\\', "/").trim_start_matches('/'));
+    let bytes = install
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))?
+        .map_err(|e| e.to_string())?;
+    let spec = fmt_swtor::charspec::read(&bytes)?;
+    let body_type = spec
+        .skeleton
+        .trim()
+        .trim_end_matches(".gr2")
+        .trim_end_matches("_skeleton")
+        .to_ascii_lowercase();
+    let mesh = spec
+        .parts
+        .get("Mesh")
+        .ok_or_else(|| format!("{path}: no Mesh"))?
+        .replace('\\', "/");
+    // One material per material group of the mesh, space-separated (the
+    // Imperial shuttle names `…troop_transport_01 …troop_transport_02`).
+    let materials: Vec<String> = spec
+        .parts
+        .get("Material")
+        .map(|m| {
+            m.split_whitespace()
+                .map(|name| format!("resources/art/shaders/materials/{}.mat", name.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let material = materials.first().cloned();
+    PLACEABLE_GROUP_MATERIALS
+        .lock()
+        .ok()
+        .map(|mut held| held.get_or_insert_with(Default::default).insert(record.to_string(), materials.clone()));
+    let scale = find_vec3(&dynamic.fields, DYN_SCALE).map_or(1.0, |v| v[0]).max(0.01);
+    // Its clips: the spec's own folder, whose networks are named after its
+    // prefix when it keeps no `anim_library.mph` (the Bounty Hunter's
+    // transport: `neuheavyutilityship/repdropship_action.mph`), else the
+    // folder its prefix names.
+    if let (Some(folder), Some(prefix)) = (spec.anim_folder_path(), spec.anim_network_prefix.as_deref()) {
+        crate::clips::set_network_prefix(&folder, prefix);
+    }
+    let own = spec.anim_folder_path().filter(|f| crate::clips::library(install, f).is_some());
+    let network = spec.anim_network_prefix.as_deref().and_then(|prefix| {
+        let kind = spec.anim_folder_path()?;
+        let parent = kind.trim_end_matches('/').rsplit_once('/')?.0.to_string();
+        let folder = format!("{parent}/{}", prefix.trim().to_ascii_lowercase());
+        crate::clips::library(install, &folder).is_some().then_some(folder)
+    });
+    if let Some(folder) = own.or(network) {
+        crate::clips::set_body_folder(&body_type, &folder);
+    }
+    let offset = find_vec3(&dynamic.fields, DYN_OFFSET).unwrap_or([0.0; 3]);
+    let turn = find_vec3(&dynamic.fields, DYN_TURN).unwrap_or([0.0; 3]);
+    Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale, offset, turn))
+}
+
+/// Each animated placeable's material per mesh group, by record, as its
+/// spec lists them ([`placeable_rig`] keeps the first as the part's own).
+static PLACEABLE_GROUP_MATERIALS: std::sync::Mutex<Option<HashMap<String, Vec<String>>>> =
+    std::sync::Mutex::new(None);
+
+/// The materials a placeable's spec gives its mesh groups, group 0 first.
+pub fn placeable_group_materials(record: &str) -> Vec<String> {
+    PLACEABLE_GROUP_MATERIALS
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(record).cloned()))
+        .unwrap_or_default()
+}
+
+/// A `dyn.` record's visual offset and turn from its placeable.
+const DYN_OFFSET: u64 = 0x4000_0004_950f_6075;
+const DYN_TURN: u64 = 0x4000_0004_950f_6076;
+
+/// The scale a `dyn.` record's visual is drawn at (`[0.75, 0.75, 0.75]` on
+/// the cinematic dropship).
+const DYN_SCALE: u64 = 0x4000_0004_950f_6077;
+
+fn find_vec3(fields: &[Field], id: u64) -> Option<[f32; 3]> {
+    fields.iter().find_map(|f| match &f.value {
+        Value::Vec3(v) if f.id == id => Some(*v),
+        Value::Object(inner) => find_vec3(inner, id),
+        Value::List(items) => items.iter().find_map(|i| match i {
+            Value::Object(inner) => find_vec3(inner, id),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 /// An NPC's appearance, read from the record a spawner's data names.
 pub fn appearance_for_spawner(
     install: &tor_vfs::Install,

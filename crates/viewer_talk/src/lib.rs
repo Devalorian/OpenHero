@@ -26,7 +26,7 @@ impl Plugin for TalkPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AreaStages>()
             .init_resource::<CutsceneState>()
-            .add_systems(Update, film.in_set(Stage::Cutscene))
+            .add_systems(Update, (film, scene_shakes).chain().in_set(Stage::Cutscene))
             .add_systems(
                 Update,
                 speak.in_set(Stage::Audio).before(MusicSet).before(lip_sync),
@@ -273,8 +273,11 @@ pub fn open_conversation_with(
         Ok(x) => x,
         Err(e) => return game.log.push(format!("conversation {spec}: {e}")),
     };
-    if let Some(text) =
-        input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+    // The saved log, unless the run already holds one: a conversation must
+    // not undo what the last one did.
+    if game.world.quests.is_empty()
+        && let Some(text) =
+            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -283,8 +286,11 @@ pub fn open_conversation_with(
         }
     }
     let checked = viewer::talk::quests_checked(&c);
+    // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
+    // step would put its first mission back to step 1.
     if let Some(step) = std::env::var("OPENHERO_QUEST_STEP")
         .ok()
+        .filter(|_| std::env::var("OPENHERO_STORY").is_err())
         .and_then(|v| v.parse().ok())
     {
         for q in &checked {
@@ -532,6 +538,70 @@ pub fn speak(
 /// The clip a conversation actor stands in between gestures.
 const DIALOGUE_IDLE: &str = "dl_idle";
 
+/// Hands the camera shakes a scene asked for to the effect camera shake
+/// (`viewer_bodies::fx::FxCameraShake`), which moves whichever camera is
+/// drawing. A custom shake lasts until its stop (magnitude 0).
+fn scene_shakes(
+    mut cutscene: ResMut<CutsceneState>,
+    mut shake: ResMut<viewer_bodies::fx::FxCameraShake>,
+    time: Res<Time>,
+) {
+    for (magnitude, seconds) in std::mem::take(&mut cutscene.shakes) {
+        if magnitude <= 0.0 {
+            shake.active.retain(|s| s.duration < 30.0);
+            continue;
+        }
+        shake.active.push(viewer_bodies::fx::ActiveShake {
+            age: 0.0,
+            duration: seconds.clamp(0.05, 30.0),
+            magnitude: magnitude.clamp(0.05, 5.0),
+            seed: time.elapsed_secs() * 1.37,
+        });
+    }
+}
+
+/// A scene's sound event for the effect sound player: a start, which its
+/// `Stop_` twin ends, or a stop.
+fn scene_sound(event: &str, stop: bool) -> viewer_bodies::fx::AttenuatedSoundEvent {
+    if stop {
+        viewer_bodies::fx::AttenuatedSoundEvent {
+            start_event: String::new(),
+            stop_event: event.to_string(),
+            gain: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.4,
+        }
+    } else {
+        viewer_bodies::fx::AttenuatedSoundEvent {
+            start_event: event.to_string(),
+            stop_event: stop_event_of(event),
+            gain: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.4,
+        }
+    }
+}
+
+/// `Play_cine_custom_ship_idle` is ended by `Stop_cine_custom_ship_idle`.
+fn stop_event_of(event: &str) -> String {
+    match event.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case("play_") => format!("Stop_{}", &event[5..]),
+        _ => event.to_string(),
+    }
+}
+
+/// A movement clip, playing or held on its last frame, stops at once when
+/// the actor is set on a new mark: it walks the actor from the mark it began
+/// on, so it means nothing from another (the Knight's climb from the pad
+/// carried on from Derrin's side and took the player past him).
+fn release_held_walk(anim: &mut CutsceneAnim) {
+    if anim.gesture.as_ref().is_some_and(|g| g.holds) {
+        anim.gesture = None;
+        anim.capture = false;
+        anim.snapshot = None;
+    }
+}
+
 /// Restores player and NPC transforms, visibility, and gestures after a
 /// cutscene closes.
 pub fn restore_cutscene(
@@ -549,6 +619,9 @@ pub fn restore_cutscene(
 ) {
     if let Some((_, saved_facing)) = cutscene.saved_player.take() {
         g.facing = saved_facing;
+    }
+    for (_, effect) in cutscene.effects.drain(..) {
+        commands.entity(effect).try_despawn();
     }
     for (_, entity) in cutscene.spawned_cast.drain(..) {
         commands.entity(entity).try_despawn();
@@ -604,6 +677,11 @@ pub fn film(
     mut game: ResMut<Game>,
     walk: Res<Walk>,
     stages: Res<AreaStages>,
+    // Bundled: the system is at Bevy's 16-parameter limit.
+    (props, mut fx_sounds): (
+        Option<Res<viewer::AreaPropSpawners>>,
+        ResMut<viewer_bodies::fx::FxSoundQueue>,
+    ),
     mut cutscene: ResMut<CutsceneState>,
     mut gestures: ResMut<GestureCache>,
     mut music: ResMut<MusicPlayer>,
@@ -642,6 +720,10 @@ pub fn film(
         }
         cutscene.active = true;
         cutscene.conversation = talk_name.clone();
+        // Weapons are holstered in a conversation until the scene draws one.
+        for (_, mut body, _, _, _) in actors.iter_mut() {
+            body.weapon_drawn = false;
+        }
 
         // Match player gender to the active dressed player body when
         // `OPENHERO_FEMALE` is not explicitly set.
@@ -740,11 +822,14 @@ pub fn film(
                 if short.is_empty() {
                     continue;
                 }
+                // An NPC the area places stands in once dressed (the story
+                // intro dresses its cast before the scene opens): a copy
+                // spawned beside it was a duplicate.
                 let already_present = actors.iter().any(|(_, body, _, _, _)| {
                     body.spawner
                         .as_deref()
                         .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                });
+                }) || g.npcs.iter().any(|n| norm(&n.name).contains(&short));
                 if already_present {
                     continue;
                 }
@@ -851,6 +936,47 @@ pub fn film(
             );
             println!("{msg}");
             g.log.push(msg);
+            // A cast placeable plays from the area's spawner of its name,
+            // the one nearest the scene.
+            let mut director = director;
+            if let Some(props) = props.as_deref() {
+                for (_, fqn) in &t.walk.conversation.cast {
+                    if !fqn.starts_with("plc.") {
+                        continue;
+                    }
+                    let short = fqn.rsplit('.').next().unwrap_or(fqn);
+                    // The spawner of this very record (`spn.location.hutta.
+                    // class.bounty_hunter.gauntlet.intro_transport` for `plc.…`),
+                    // not another class's placeable of the same short name.
+                    let tail = |s: &str| {
+                        let s = s.to_ascii_lowercase();
+                        s.split_once('.').map_or(s.clone(), |(_, t)| t.to_string())
+                    };
+                    let record = tail(fqn);
+                    let same = |p: &&swtor_world::cutscene::PlacedStage| tail(&p.fqn) == record;
+                    let exact = props.0.iter().any(|p| same(&p));
+                    let matching = props.0.iter().filter(|p| {
+                        if exact {
+                            same(p)
+                        } else {
+                            p.fqn.rsplit('.').next().unwrap_or(&p.fqn).eq_ignore_ascii_case(short)
+                        }
+                    });
+                    for p in matching {
+                        // A spawner faces its own -Z, as an NPC's does: the
+                        // dropship's flight then starts over the temple in
+                        // front of the opening shot, not behind it.
+                        let f = p.rotation.rotate(fmt_swtor::math::V3::new(0.0, 0.0, -1.0));
+                        let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
+                        let anchor = swtor_world::cutscene::ActorPose {
+                            position: p.position,
+                            facing: [f.x / len, 0.0, f.z / len],
+                        };
+                        println!("cutscene anchor: {short} at {:?}", p.position);
+                        director.prop_anchors.entry(fqn.clone()).or_default().push(anchor);
+                    }
+                }
+            }
             t.director = Some(director);
         }
     }
@@ -1049,6 +1175,34 @@ pub fn film(
         }
     }
 
+    // Events for a cast member that was not dressed yet go first, now that
+    // it may be; those still without one wait again.
+    let mut events = {
+        let mut all = std::mem::take(&mut cutscene.waiting);
+        all.extend(events);
+        all
+    };
+    events.retain(|event| {
+        use swtor_world::cutscene::{ActorTarget, CutsceneEvent};
+        let target = match event {
+            CutsceneEvent::PlaceActor { target, .. } | CutsceneEvent::PlayGesture { target, .. } => target,
+            _ => return true,
+        };
+        // Only the cast a conversation dresses for itself is waited for; a
+        // utility stand-in that only carries effects never comes.
+        let dressed_later = matches!(target, ActorTarget::CastNpc(fqn)
+            if (fqn.starts_with("npc.") || fqn.starts_with("plc.")) && !fqn.contains(".utility."));
+        if !dressed_later || find_target(target, cutscene.primary_npc, &actors).is_some() {
+            return true;
+        }
+        if cutscene.waiting.len() < 128 {
+            cutscene.waiting.push(event.clone());
+        }
+        false
+    });
+    // Where each actor was set this frame, the last mark winning: a stage
+    // group's default and a timeline's own mark can both come in one frame.
+    let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
         match event {
@@ -1080,6 +1234,60 @@ pub fn film(
                     }
                 }
             }
+            swtor_world::cutscene::CutsceneEvent::Sound { event, stop } => {
+                if event.is_empty() {
+                    continue;
+                }
+                println!("cutscene sound: {} {event}", if stop { "stop" } else { "play" });
+                fx_sounds.0.push(scene_sound(&event, stop));
+            }
+            swtor_world::cutscene::CutsceneEvent::Effect { target, fx, stop } => {
+                let Some(area) = area.as_deref() else {
+                    continue;
+                };
+                let key = format!("{target:?}|{}", fx.to_ascii_lowercase());
+                if stop {
+                    cutscene.effects.retain(|(k, e)| {
+                        let keep = *k != key;
+                        if !keep {
+                            commands.entity(*e).try_despawn();
+                        }
+                        keep
+                    });
+                    for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
+                        fx_sounds.0.push(scene_sound(&stop_event_of(&event), true));
+                    }
+                    continue;
+                }
+                let at = match &target {
+                    swtor_world::cutscene::ActorTarget::Player => {
+                        cutscene.player_pose.map(|p| Vec3::from(p.position))
+                    }
+                    other => find_target(other, cutscene.primary_npc, &actors)
+                        .and_then(|e| actors.get(e).ok())
+                        .map(|(_, _, _, tr, _)| tr.translation)
+                        .or_else(|| match other {
+                            swtor_world::cutscene::ActorTarget::CastNpc(fqn) => cutscene
+                                .marks
+                                .iter()
+                                .find(|(k, _)| k == fqn)
+                                .map(|(_, at)| *at),
+                            _ => None,
+                        }),
+                };
+                // Sound dummies (`Cinematics/audio_dummies/…`) carry only a
+                // sound list; the rest draw too.
+                for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
+                    fx_sounds.0.push(scene_sound(&event, false));
+                }
+                if let Some(at) = at
+                    && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx, false)
+                {
+                    println!("cutscene effect: {fx} at [{:.1}, {:.1}, {:.1}]", at.x, at.y, at.z);
+                    let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
+                    cutscene.effects.push((key, effect));
+                }
+            }
             swtor_world::cutscene::CutsceneEvent::PlaceActor { target, pose } => match target {
                 swtor_world::cutscene::ActorTarget::Player => {
                     if cutscene.saved_player.is_none()
@@ -1087,34 +1295,63 @@ pub fn film(
                     {
                         cutscene.saved_player = Some((u.position, g.facing));
                     }
+                    println!(
+                        "cutscene place: player -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg (node {:?})",
+                        pose.position[0],
+                        pose.position[1],
+                        pose.position[2],
+                        pose.model_yaw().to_degrees(),
+                        g.talk.as_ref().and_then(|t| t.walk.at)
+                    );
+                    placed_now.push((None, Vec3::from(pose.position)));
                     cutscene.player_pose = Some(pose);
                     g.facing = pose.sim_facing();
                 }
                 other => {
-                    if let Some(entity) = find_target(&other, cutscene.primary_npc, &actors) {
-                        if let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity) {
-                            let who = body.spawner.as_deref().unwrap_or("npc");
-                            println!(
-                                "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
-                                pose.position[0],
-                                pose.position[1],
-                                pose.position[2],
-                                pose.model_yaw().to_degrees()
-                            );
-                            cutscene
-                                .saved_npcs
-                                .entry(entity)
-                                .or_insert((*transform, *vis));
-                            transform.translation = Vec3::from(pose.position);
-                            transform.rotation = Quat::from_rotation_y(pose.model_yaw());
-                        } else {
-                            // Newly spawned temporary cast actor whose components
-                            // have not been flushed by `ApplyDeferred` yet.
-                            commands.entity(entity).insert(
-                                Transform::from_translation(Vec3::from(pose.position))
-                                    .with_rotation(Quat::from_rotation_y(pose.model_yaw())),
-                            );
-                        }
+                    if let swtor_world::cutscene::ActorTarget::CastNpc(fqn) = &other {
+                        cutscene.marks.retain(|(k, _)| k != fqn);
+                        cutscene.marks.push((fqn.clone(), Vec3::from(pose.position)));
+                    }
+                    let entity = find_target(&other, cutscene.primary_npc, &actors);
+                    if let Some(entity) = entity
+                        && actors.get(entity).is_err()
+                    {
+                        // Newly spawned temporary cast actor whose components
+                        // have not been flushed by `ApplyDeferred` yet.
+                        commands.entity(entity).insert(
+                            Transform::from_translation(Vec3::from(pose.position))
+                                .with_rotation(Quat::from_rotation_y(pose.model_yaw())),
+                        );
+                    } else if let Some(entity) = entity
+                        && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
+                    {
+                        let who = body.spawner.as_deref().unwrap_or("npc").to_string();
+                        println!(
+                            "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
+                            pose.position[0],
+                            pose.position[1],
+                            pose.position[2],
+                            pose.model_yaw().to_degrees()
+                        );
+                        cutscene
+                            .saved_npcs
+                            .entry(entity)
+                            .or_insert((*transform, *vis));
+                        placed_now.push((Some(entity), Vec3::from(pose.position)));
+                        transform.translation = Vec3::from(pose.position);
+                        transform.rotation = Quat::from_rotation_y(pose.model_yaw());
+                        // A placeable's visual stands off its mark by its own
+                        // offset and turn. The offset is in the area's units
+                        // (decimetres, as spawner positions are) and in the
+                        // spawner's own frame, which faces +Z where the clips'
+                        // frame (`pose`) faces -Z: the Bounty Hunter's transport
+                        // stands ~500 m off its spawner, on the landing pad the
+                        // arrival cameras frame.
+                        let p = body.placement;
+                        let frame = transform.rotation * Quat::from_rotation_y(std::f32::consts::PI);
+                        let shift = frame * (p.translation * 10.0);
+                        transform.translation += shift;
+                        transform.rotation *= p.rotation;
                     }
                 }
             },
@@ -1131,7 +1368,13 @@ pub fn film(
                 let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) else {
                     continue;
                 };
-                if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                let player_mark = cutscene.player_pose.map(|p| Vec3::from(p.position));
+                if let Ok((_, mut body, sim, mark, _)) = actors.get_mut(entity) {
+                    let mark = if sim.is_some_and(|b| b.0 == PLAYER) {
+                        player_mark.unwrap_or(mark.translation)
+                    } else {
+                        mark.translation
+                    };
                     let folder = body.set.folder.clone();
                     let skeleton = body.set.skeleton.clone();
                     let mut local_names = None;
@@ -1139,14 +1382,42 @@ pub fn film(
                         .as_deref_mut()
                         .map(|b| &mut b.clip_names)
                         .unwrap_or(&mut local_names);
-                    if let Some((clip, bone_map)) = load_gesture_clip(
+                    let loaded = load_gesture_clip(
                         &mut gestures,
                         &area.install,
                         names_ref,
                         &folder,
                         &skeleton,
                         &action,
-                    ) {
+                    );
+                    // An action that names no clip may set the body's
+                    // control parameters instead: the dropship's `RampDown`
+                    // eases its `ad_ramp` pose in.
+                    if loaded.is_none()
+                        && let Some(path) = swtor_world::clips::body_folder(&area.install, &folder)
+                    {
+                        let stem = action.rsplit('.').next().unwrap_or(&action);
+                        for (name, value, speed) in
+                            swtor_world::clips::action_controls(&area.install, &path, stem)
+                        {
+                            let pose = format!("ad_{}", name.to_ascii_lowercase());
+                            if let Some((clip, map)) = load_gesture_clip(
+                                &mut gestures,
+                                &area.install,
+                                names_ref,
+                                &folder,
+                                &skeleton,
+                                &pose,
+                            ) {
+                                println!(
+                                    "cutscene control: {} {stem}: {name} -> {value} at {speed}/s ({pose})",
+                                    body.spawner.as_deref().unwrap_or("player")
+                                );
+                                body.cutscene_anim.set_control(&name, clip, map, value, speed);
+                            }
+                        }
+                    }
+                    if let Some((clip, bone_map)) = loaded {
                         let who = body.spawner.as_deref().unwrap_or("player");
                         let verb = if queued { "queue" } else { "gesture" };
                         let msg = format!(
@@ -1174,11 +1445,29 @@ pub fn film(
                         println!(
                             "cutscene playback: {who} {action}: {play:?}"
                         );
-                        let next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
+                        let mut next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
+                        // A movement clip the action cuts into starts at once,
+                        // with no fade from the pose before it.
+                        // A walk, and a vehicle's flight, end where they took
+                        // the actor and hold there: a landed ship eased back
+                        // into its folder's hover idle.
+                        let movement = action.contains(".movement.") || action.starts_with("vehicle.");
+                        next.holds = movement && !looping;
+                        next.origin = Some(mark);
+                        let cut = play.cut && movement;
+                        if cut {
+                            next.blend = Some(0.0);
+                            next.weight = 1.0;
+                        }
                         if queued {
                             body.cutscene_anim.enqueue(next);
                         } else {
                             body.cutscene_anim.play(next);
+                        }
+                        if cut && !queued {
+                            body.cutscene_anim.outgoing = None;
+                            body.cutscene_anim.snapshot = None;
+                            body.cutscene_anim.capture = false;
                         }
                     }
                 }
@@ -1244,8 +1533,11 @@ pub fn film(
                     };
                     // A record can name a melee item and a ranged item. The
                     // action chooses which one is in hand.
+                    // Put away, a weapon stays on its hip or back
+                    // (`holster_weapons` moves it there).
                     let (show_melee, show_ranged) = if !drawn {
-                        (false, false)
+                        let melee = !body.melee_pieces.is_empty();
+                        (melee, !melee)
                     } else {
                         match weapon_kind(&name) {
                             WeaponKind::Melee => (true, false),
@@ -1337,20 +1629,50 @@ pub fn film(
                 }
             }
             swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
-                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
-                    let vis_val = if hidden {
+                let entity = find_target(&target, cutscene.primary_npc, &actors);
+                if let Some(entity) = entity
+                    && actors.get(entity).is_err()
+                {
+                    // A temporary cast actor not flushed yet.
+                    commands.entity(entity).insert(if hidden {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Inherited
+                    });
+                } else if let Some(entity) = entity
+                    && let Ok((_, body, _, transform, mut vis)) = actors.get_mut(entity)
+                {
+                    cutscene
+                        .saved_npcs
+                        .entry(entity)
+                        .or_insert((*transform, *vis));
+                    println!(
+                        "cutscene {}: {}",
+                        if hidden { "hide" } else { "show" },
+                        body.spawner.as_deref().unwrap_or("player")
+                    );
+                    *vis = if hidden {
                         Visibility::Hidden
                     } else {
                         Visibility::Inherited
                     };
-                    if let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity) {
-                        cutscene
-                            .saved_npcs
-                            .entry(entity)
-                            .or_insert((*transform, *vis));
-                        *vis = vis_val;
-                    } else {
-                        commands.entity(entity).insert(vis_val);
+                    // Weapons hang on the hands from outside the body, so
+                    // they go with it: the two Masters' sabers stayed lit on
+                    // the deck after the scene hid the Masters.
+                    let melee = !body.melee_pieces.is_empty();
+                    for piece in &body.melee_pieces {
+                        commands.entity(*piece).insert(if hidden {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        });
+                    }
+                    for piece in &body.ranged_pieces {
+                        commands.entity(*piece).insert(if hidden || melee {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        });
                     }
                 }
             }
@@ -1370,6 +1692,46 @@ pub fn film(
                 g.log.push(format!(
                     "cutscene camera shake: {preset} ({intensity:.2}, {duration:.2} s)"
                 ));
+                cutscene.shakes.push((intensity, duration));
+            }
+            swtor_world::cutscene::CutsceneEvent::ScaleActor { target, scale } => {
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
+                    && let Ok((_, _, _, mut transform, vis)) = actors.get_mut(entity)
+                {
+                    let saved = *cutscene.saved_npcs.entry(entity).or_insert((*transform, *vis));
+                    transform.scale = saved.0.scale * scale;
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::Appearance { target, script } => {
+                let (Some(area), Some(catalog)) = (area.as_deref(), shared_catalog.as_deref()) else {
+                    continue;
+                };
+                let Ok(fields) = catalog.0.fields_by_name(&area.install, &script) else {
+                    continue;
+                };
+                let parsed = fmt_swtor::gom::epp::read(&fields.fields);
+                let at = match &target {
+                    swtor_world::cutscene::ActorTarget::Player => {
+                        cutscene.player_pose.map(|p| Vec3::from(p.position) + Vec3::Y)
+                    }
+                    other => find_target(other, cutscene.primary_npc, &actors)
+                        .and_then(|e| actors.get(e).ok())
+                        .map(|(_, _, _, tr, _)| tr.translation + Vec3::Y),
+                };
+                for fx in &parsed.effects {
+                    for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
+                        fx_sounds.0.push(scene_sound(&event, false));
+                    }
+                    if let Some(at) = at
+                        && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx.fx, false)
+                    {
+                        let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
+                        cutscene.effects.push((format!("{target:?}|{script}"), effect));
+                    }
+                }
+                for shake in &parsed.camera_shakes {
+                    cutscene.shakes.push((shake.magnitude, shake.duration));
+                }
             }
             swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
@@ -1385,6 +1747,30 @@ pub fn film(
                 }
                 g.log
                     .push(format!("cutscene hologram: {target:?} -> {enabled}"));
+            }
+        }
+    }
+    // A held walk lets go when its actor ends the frame on a mark other
+    // than the one the walk began from.
+    let mut last: Vec<(Option<Entity>, Vec3)> = Vec::new();
+    for (who, at) in placed_now {
+        last.retain(|(w, _)| *w != who);
+        last.push((who, at));
+    }
+    for (who, at) in last {
+        for (entity, mut body, sim, _, _) in actors.iter_mut() {
+            let is = match who {
+                None => sim.is_some_and(|b| b.0 == PLAYER),
+                Some(e) => e == entity,
+            };
+            let away = body
+                .cutscene_anim
+                .gesture
+                .as_ref()
+                .and_then(|g| g.origin)
+                .is_some_and(|o| o.distance(at) > 0.5);
+            if is && away {
+                release_held_walk(&mut body.cutscene_anim);
             }
         }
     }

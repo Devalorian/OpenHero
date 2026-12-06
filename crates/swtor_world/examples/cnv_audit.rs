@@ -43,6 +43,23 @@ const HANDLED_ACTIONS: &[&str] = &[
     "Move Camera To Mark",
     "Equip Weapon",
     "Hide Helmet",
+    "Play SFX",
+    "Play SFX From Camera",
+    "Start Looping Sound",
+    "Stop Looping Sound",
+    "Play VFX",
+    "Play Targeted VFX",
+    "Stop Character VFX",
+    "Play Appearance",
+    "Set Dyn Piece Visible",
+    "Set Dyn Piece Invisible",
+    "Pop Weapon In",
+    "Pop Weapon Out",
+    "Scale Actor",
+    "Start Custom Camera Shake",
+    "Stop Custom Camera Shake",
+    "Fade to Color",
+    "Fade from Color",
 ];
 
 /// The action names `Director::apply_action` treats as a camera instruction.

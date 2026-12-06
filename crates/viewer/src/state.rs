@@ -194,6 +194,9 @@ pub struct AreaPlay {
 #[derive(Clone)]
 pub struct Npc {
     pub name: String,
+    /// The spawner record the room names (`spn.…`), which missions' "speak
+    /// to" tasks name.
+    pub record: String,
     pub position: [i32; 3],
     pub conversation: Option<String>,
 }
@@ -209,6 +212,18 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Director events for cast members not dressed yet (a conversation's
+    /// own cast is dressed as it opens): applied once they are.
+    pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
+    /// Effects a scene started, by actor and effect name, so its
+    /// `Stop Character VFX` or its end removes them.
+    pub effects: Vec<(String, Entity)>,
+    /// Where marks put cast members with no body (the invisible stand-ins
+    /// that carry a scene's effects), by record.
+    pub marks: Vec<(String, Vec3)>,
+    /// Camera shakes a scene asked for this frame: magnitude and seconds (a
+    /// magnitude of 0 stops the custom shake).
+    pub shakes: Vec<(f32, f32)>,
     /// Temporary cast actors spawned for cutscene-only / holocall speakers
     /// (such as Bengel Morr) that are not placed in the area; despawned when
     /// the conversation ends.
@@ -335,6 +350,13 @@ pub struct AreaMaterials {
 /// Placed cutscene `.stg` instances read from the active area's rooms.
 #[derive(Resource, Default)]
 pub struct AreaStages(pub Vec<swtor_world::cutscene::PlacedStage>);
+
+/// The area's placeable spawners, by spawner name (in `fqn`), where they
+/// stand and how they turn: the anchors a cutscene's own placeables play
+/// their clips from (the Knight's arrival dropship from Tython's
+/// `rep_dropship` spawner below the landing pad).
+#[derive(Resource, Default)]
+pub struct AreaPropSpawners(pub Vec<swtor_world::cutscene::PlacedStage>);
 
 /// An ability sound to play: the ability, whether it is the hit's sounds or
 /// the use's, and where, in area centimetres.

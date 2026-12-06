@@ -57,6 +57,7 @@ impl Plugin for BodiesPlugin {
                     animate_skinned_bodies,
                     saber_blades,
                     stow_weapons,
+                    holster_weapons,
                     fly_bolts,
                     fx::spawn_fx,
                 )
@@ -225,6 +226,9 @@ pub struct OutfitPart {
     pub pieces: Vec<OutfitPiece>,
     /// For a held weapon: what kind it is, read from its model's file name.
     pub weapon: Option<swtor_world::clipset::Weapon>,
+    /// A melee weapon that is not a lightsaber (a vibrosword, a vibroknife,
+    /// an electrostaff): it is holstered on the back, not the hip.
+    pub on_back: bool,
     /// For a gun: its `fx_muzzle` point under the hand bone, in metres.
     pub muzzle: Option<Vec3>,
 }
@@ -609,6 +613,7 @@ pub fn outfit_assets_cached(
         }
         assets.parts.push(OutfitPart {
             weapon: None,
+            on_back: false,
             muzzle: None,
             slot: part.slot.clone(),
             pieces,
@@ -764,6 +769,7 @@ pub fn weapon_assets(
         slot: slot.into(),
         pieces,
         weapon: Some(driven::weapon_from_model(path, slot)),
+        on_back: driven::holstered_on_back(path, slot),
         muzzle,
     })
 }
@@ -1005,7 +1011,11 @@ pub fn attach_outfit(
                     // the back for a rifle, staff or cannon.
                     if weapon
                         && let Some(kind) = part.weapon
-                        && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                        && let Some(socket) = if part.on_back {
+                            Some(driven::back_socket(part.slot == "offhand"))
+                        } else {
+                            driven::stow_socket(kind, part.slot == "offhand")
+                        }
                         && let Some(at) = set
                             .skeleton
                             .skeleton
@@ -1060,6 +1070,7 @@ pub fn attach_outfit(
         melee_pieces,
         ranged_pieces,
         weapon_drawn: true,
+        placement: Transform::IDENTITY,
         head_pieces,
         helmet_pieces,
         helmet_hidden: false,
@@ -1091,6 +1102,12 @@ pub struct AreaLook {
     /// (a lightsaber's material cost ~60 ms on the main thread).
     pub weapons: viewer::appearance::WeaponMeshes,
     pub weapon_materials: Vec<String>,
+    /// The scale the whole body is drawn at: 1 for a character, a cutscene
+    /// placeable's own (the dropship's 0.75).
+    pub scale: f32,
+    /// A placeable's own offset of its visual from where it stands: metres
+    /// and a turn in degrees (pitch, yaw, roll).
+    pub placement: ([f32; 3], [f32; 3]),
 }
 
 impl AreaLook {
@@ -1197,6 +1214,45 @@ fn weapon_material_paths(
         .collect()
 }
 
+/// An animated placeable dressed as a one-part body on its own skeleton
+/// ([`swtor_world::appearance::placeable_rig`]): a cutscene's dropship.
+pub fn placeable_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    record: &str,
+) -> Result<AreaLook, String> {
+    let (body_type, mesh, material, scale, offset, turn) =
+        swtor_world::appearance::placeable_rig_placed(install, catalog, record)?;
+    Ok(AreaLook {
+        outfit: viewer::appearance::Outfit {
+            body_type,
+            parts: vec![viewer::appearance::Part {
+                slot: "creature".into(),
+                model: 0,
+                mesh,
+                material,
+                // The spec's later materials draw the mesh's later groups.
+                overrides: swtor_world::appearance::placeable_group_materials(record)
+                    .into_iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(i, m)| (i as i32, m))
+                    .collect(),
+                attachments: vec![],
+            }],
+            no_index: vec![],
+            unresolved: vec![],
+        },
+        skin: None,
+        dyes: Default::default(),
+        face: Default::default(),
+        weapons: Default::default(),
+        weapon_materials: vec![],
+        scale,
+        placement: (offset, turn),
+    })
+}
+
 /// A spawner's look, read from the record it spawns. The same reading
 /// `dress_area_npc` does, kept so it is done once.
 pub fn read_area_look(
@@ -1204,6 +1260,9 @@ pub fn read_area_look(
     catalog: &viewer::talk::PrototypeCatalog,
     spawner: &viewer::model::Spawner,
 ) -> Result<AreaLook, String> {
+    if spawner.fqn.starts_with("plc.") {
+        return placeable_look(install, catalog, &spawner.fqn);
+    }
     let appearance = viewer::appearance::appearance_for_spawner(install, catalog, spawner)?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let weapons =
@@ -1217,6 +1276,8 @@ pub fn read_area_look(
         weapon_materials: weapon_material_paths(install, &weapons),
         weapons,
         outfit,
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
     })
 }
 
@@ -1378,6 +1439,8 @@ pub fn dress_area_npc_cached(
                 weapon_materials: vec![],
                 weapons,
                 outfit,
+                scale: 1.0,
+                placement: ([0.0; 3], [0.0; 3]),
             };
             (&late.outfit, late.skin, &late.dyes, &late.face, &late.weapons)
         }
@@ -1455,7 +1518,8 @@ pub fn dress_area_npc_cached(
     let root = commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation)),
+                .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation))
+                .with_scale(Vec3::splat(read.map_or(1.0, |r| r.scale))),
             Visibility::Inherited,
             AreaNpc,
         ))
@@ -1497,6 +1561,18 @@ pub fn dress_area_npc_cached(
         false,
         (outfit.body_type.as_str(), Some(spawner.name.as_str())),
     );
+    if let Some((offset, [pitch, yaw, roll])) = read.map(|r| r.placement)
+        && (offset != [0.0; 3] || [pitch, yaw, roll] != [0.0; 3])
+    {
+        let placement = Transform::from_translation(Vec3::from(offset)).with_rotation(
+            Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), roll.to_radians()),
+        );
+        commands.entity(root).queue(move |mut e: EntityWorldMut| {
+            if let Some(mut body) = e.get_mut::<SkinnedBody>() {
+                body.placement = placement;
+            }
+        });
+    }
     if timing {
         eprintln!(
             "look timing {}: weapons {weapons_ms:.0} ms, attach {:.0} ms",
@@ -2142,7 +2218,10 @@ pub fn body_type_set(
         // A clip made for longer bones keeps its turns and takes this
         // skeleton's bone lengths (`swtor_world::retarget`).
         let bones = viewer::model::match_bones(&skeleton, &clip);
-        swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+            swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        }
+        swap_placeable_rest(install, library.as_deref(), &mut clip, &skeleton, &bones);
         Ok(clip)
     };
     let idle_path = swtor_world::clips::IDLE_NAMES
@@ -2356,6 +2435,15 @@ pub struct ActiveGesture {
     pub turn: f32,
     /// Metres the actor moves from its mark, along its own x and z.
     pub offset: Vec2,
+    /// Hold the last frame until another clip or a new mark takes over,
+    /// rather than easing back to the pose under it. A movement clip ends
+    /// where it walked the actor (the Knight's climb up the steps from the
+    /// pad ends ten metres from its mark), and easing back slid the body
+    /// back to the mark.
+    pub holds: bool,
+    /// The mark the actor stood on when the clip began: a held walk lets go
+    /// when the actor is set on a different one.
+    pub origin: Option<Vec3>,
 }
 
 impl ActiveGesture {
@@ -2379,6 +2467,8 @@ impl ActiveGesture {
             blend: None,
             turn: 0.0,
             offset: Vec2::ZERO,
+            holds: false,
+            origin: None,
         }
     }
 
@@ -2408,7 +2498,7 @@ impl ActiveGesture {
 
     /// Seconds of real time left before the playing part ends. A frozen
     /// clip has none left: it holds until the next clip replaces it.
-    fn remaining(&self) -> f32 {
+    pub fn remaining(&self) -> f32 {
         if self.freeze {
             return 0.0;
         }
@@ -2469,11 +2559,52 @@ pub struct CutsceneAnim {
     pub turn: f32,
     /// Metres the actor is moved from its mark now, along its own x and z.
     pub offset: Vec2,
+    /// Control layers an action set (`RampDown` sets the dropship's `Ramp`):
+    /// each control's pose clip (`ad_ramp`), laid over everything else at a
+    /// weight easing toward the value the action gave.
+    pub controls: Vec<ControlLayer>,
+}
+
+/// One control parameter's pose layer ([`CutsceneAnim::controls`]).
+pub struct ControlLayer {
+    pub name: String,
+    pub clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub bone_map: Vec<Option<usize>>,
+    pub weight: f32,
+    pub target: f32,
+    /// Weight per second toward `target`.
+    pub speed: f32,
 }
 
 impl CutsceneAnim {
+    /// Sends a control's layer toward `target` at `speed` a second, adding
+    /// it at weight 0 the first time.
+    pub fn set_control(
+        &mut self,
+        name: &str,
+        clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+        bone_map: Vec<Option<usize>>,
+        target: f32,
+        speed: f32,
+    ) {
+        match self.controls.iter_mut().find(|c| c.name == name) {
+            Some(c) => {
+                c.target = target;
+                c.speed = speed;
+            }
+            None => self.controls.push(ControlLayer {
+                name: name.to_string(),
+                clip,
+                bone_map,
+                weight: 0.0,
+                target,
+                speed,
+            }),
+        }
+    }
     pub fn is_active(&self) -> bool {
-        self.posture.is_some()
+        !self.controls.is_empty()
+            || self.posture.is_some()
             || self.gesture.is_some()
             || self.outgoing.is_some()
             || self.snapshot.is_some()
@@ -2481,6 +2612,7 @@ impl CutsceneAnim {
     }
 
     pub fn clear(&mut self) {
+        self.controls.clear();
         self.posture = None;
         self.gesture = None;
         self.outgoing = None;
@@ -2575,6 +2707,11 @@ impl CutsceneAnim {
 
     /// Advances playheads and blend weights by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
+        for c in &mut self.controls {
+            let d = c.target - c.weight;
+            let most = c.speed.max(0.0) * dt;
+            c.weight += d.clamp(-most, most);
+        }
         let tune = viewer::tune::Animation::current();
         let crossfade = tune.gesture_crossfade;
         if let Some((_, w)) = &mut self.snapshot {
@@ -2611,7 +2748,7 @@ impl CutsceneAnim {
                 if !promote_next {
                     gesture.held += dt;
                 }
-                if gesture.held > tune.gesture_hold {
+                if gesture.held > tune.gesture_hold && !gesture.holds {
                     gesture.weight -= dt / tune.gesture_release.max(0.01);
                     released = gesture.weight <= 1e-4;
                 }
@@ -2686,6 +2823,9 @@ pub struct SkinnedBody {
     pub ranged_pieces: Vec<Entity>,
     /// Whether a cutscene asks for those pieces to be shown.
     pub weapon_drawn: bool,
+    /// Where the drawn body stands from its mark: a placeable's own visual
+    /// offset and turn ([`AreaLook::placement`]); identity for characters.
+    pub placement: Transform,
     /// The pieces the look draws for its head (the `head` slot).
     pub head_pieces: Vec<Entity>,
     /// The pieces the look draws for its helmet or mask (the `face` slot).
@@ -3603,15 +3743,32 @@ pub fn animate_skinned_bodies(
                     let w = w.clamp(0.0, 1.0);
                     if eased { viewer::blend::smoothstep(w) } else { w }
                 };
+                // A whole-pose clip blends over the base; an additive one
+                // (`cineaction.ad_…`) turns its bones on top of it.
+                let layer = |base: &mut Vec<viewer::model::LocalBone>, g: &ActiveGesture, w: f32| {
+                    let local = sample_clip(&g.clip, &g.bone_map, g.time);
+                    if viewer::blend::is_additive(&g.clip) {
+                        viewer::blend::add_local(base, &local, &g.bone_map, w);
+                    } else {
+                        viewer::blend::blend_local_masked(base, &local, w, None);
+                    }
+                };
                 // Layer any cutscene standing/sitting posture over the base in local bone space.
                 if let Some(posture) = &body.cutscene_anim.posture {
-                    let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
-                    viewer::blend::blend_local_masked(&mut base, &p_local, ease(posture.weight), None);
+                    layer(&mut base, posture, ease(posture.weight));
                 }
+                let additive = |g: &Option<ActiveGesture>| {
+                    g.as_ref().is_some_and(|g| viewer::blend::is_additive(&g.clip))
+                };
                 // Crossfade directly from outgoing gesture into incoming gesture
                 // in local bone space so consecutive gestures never snap through idle
                 // or shrink limbs mid-swing.
                 match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
+                    (out, inc) if additive(out) || additive(inc) => {
+                        for g in [out, inc].into_iter().flatten() {
+                            layer(&mut base, g, ease(g.weight));
+                        }
+                    }
                     (Some(out), Some(inc)) => {
                         let w_out = out.weight.clamp(0.0, 1.0);
                         let w_in = inc.weight.clamp(0.0, 1.0);
@@ -3642,6 +3799,16 @@ pub fn animate_skinned_bodies(
                         viewer::blend::blend_local_masked(&mut base, &inc_local, ease(inc.weight), None);
                     }
                     (None, None) => {}
+                }
+                // Control layers last: the ramp lowers over whatever the ship
+                // is flying.
+                for c in &body.cutscene_anim.controls {
+                    let local = sample_clip(&c.clip, &c.bone_map, c.clip.length);
+                    if viewer::blend::is_additive(&c.clip) {
+                        viewer::blend::add_local(&mut base, &local, &c.bone_map, c.weight);
+                    } else {
+                        viewer::blend::blend_local_masked(&mut base, &local, c.weight, None);
+                    }
                 }
                 if driving && let (Some(d), Some(install)) = (driven.as_deref_mut(), install) {
                     d.apply(&mut base, &mut bank, install, &set);
@@ -4636,7 +4803,13 @@ pub fn load_gesture_clip(
             clip.name_bones(&refs);
         }
         let bone_map = viewer::model::match_bones(skeleton, &clip);
-        swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
+        // A placeable's clips are made for its own skeleton, and its root's
+        // offset is the whole flight (the dropship starts 1.8 km out), which
+        // fitting to bone lengths shrank to a few hundred metres.
+        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+            swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
+        }
+        swap_placeable_rest(install, library.as_deref(), &mut clip, skeleton, &bone_map);
         if bone_map.iter().any(Option::is_some) {
             loaded = Some((std::sync::Arc::new(clip), bone_map));
             break;
@@ -5138,6 +5311,45 @@ pub fn stow_weapons(
     }
 }
 
+/// Holsters weapons the way the game does outside a fight: an NPC that does
+/// not fight keeps its weapon on its hip or back, and in a conversation every
+/// actor does unless the scene's `Equip Weapon` draws it
+/// ([`SkinnedBody::weapon_drawn`], which a scene starts false). A saber
+/// lights only in hand. Derrin Weller greeted the Knight with a lit saber.
+pub fn holster_weapons(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility)>,
+    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility), Without<SkinnedBody>>,
+) {
+    let talking = game.talk.is_some();
+    let dt = time.delta_secs();
+    for (mut body, fights, shown) in &mut bodies {
+        if fights && !talking {
+            continue;
+        }
+        let in_hand = talking && body.weapon_drawn;
+        let want_stowed = !in_hand;
+        if !body.weapon_homes.is_empty() && want_stowed != body.stowed {
+            for (piece, hand, socket) in body.weapon_homes.clone() {
+                commands.entity(if want_stowed { socket } else { hand }).add_child(piece);
+            }
+            body.stowed = want_stowed;
+        }
+        // A hidden actor keeps its blade hidden with it.
+        if matches!(shown, Visibility::Hidden) {
+            continue;
+        }
+        for piece in &body.melee_pieces {
+            if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                let lit = blade.step(in_hand, dt, &mut transform);
+                *visibility = if lit { Visibility::Inherited } else { Visibility::Hidden };
+            }
+        }
+    }
+}
+
 pub fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
     for mut t in &mut shown {
         t.rotate_y(time.delta_secs() * 0.6);
@@ -5149,4 +5361,26 @@ pub fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
 pub fn hitch_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OPENHERO_HITCHES").is_ok_and(|v| v == "1"))
+}
+
+/// A placeable clip from another rig's folder (`AnimNetworkPrefix`) takes
+/// this skeleton's rest turns ([`swtor_world::retarget::swap_rest`]). The
+/// folder's own skeleton is `<folder>_skeleton.gr2` beside the specs.
+fn swap_placeable_rest(
+    install: &tor_vfs::Install,
+    library: Option<&str>,
+    clip: &mut fmt_swtor::jba::Jba,
+    skeleton: &fmt_swtor::gr2::Model,
+    map: &[Option<usize>],
+) {
+    let Some(leaf) = library
+        .filter(|l| l.contains("/placeable/"))
+        .and_then(|l| l.trim_end_matches('/').rsplit('/').next())
+    else {
+        return;
+    };
+    let path = format!("/resources/art/dynamic/spec/{leaf}_skeleton.gr2");
+    let Some(Ok(bytes)) = install.read(&path) else { return };
+    let Ok(source) = fmt_swtor::gr2::read(&bytes) else { return };
+    swtor_world::retarget::swap_rest(clip, &source, skeleton, map);
 }

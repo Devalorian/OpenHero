@@ -433,6 +433,17 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         false,
         false,
     );
+    push_enum(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_story_class",
+        "Class Story (Restart)",
+        "Pick a class to restart as a new character of it and play its intro, as the game does: on its starting world, beside the character its intro script brings. The log then names each mission step and the mission the story hands on to next.",
+        "-",
+        "-",
+        &["-", "Jedi Knight", "Jedi Consular", "Trooper", "Smuggler", "Sith Warrior", "Sith Inquisitor", "Bounty Hunter", "Imperial Agent"],
+    );
     push_bool(
         &mut out,
         &mut count,
@@ -711,7 +722,16 @@ pub enum Mouse {
 
 impl Bridge {
     fn answer(&mut self, name: &str, args: &[Value]) -> Value {
-        *self.calls.entry(name.to_string()).or_default() += 1;
+        let count = self.calls.entry(name.to_string()).or_default();
+        *count += 1;
+        // `OPENHERO_FLASH_CALLS=<text>`: each HUD call whose name holds the
+        // text, with its arguments, the first few times it comes.
+        if *count <= 3
+            && let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
+            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+        {
+            eprintln!("flash call: {name} {args:?}");
+        }
         if FORWARDED.contains(&name) {
             self.commands.push((name.to_string(), args.to_vec()));
         }
@@ -2021,6 +2041,11 @@ impl FlashHud {
     }
 
     fn dispatch(&mut self, name: &str, args: Vec<Value>) {
+        if let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
+            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+        {
+            eprintln!("flash invoke: {name} {args:?}");
+        }
         self.call(
             INVOKES,
             "dispatchInvokeEvent",

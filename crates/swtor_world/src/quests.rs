@@ -27,6 +27,9 @@ pub struct MissionTask {
     /// The records whose death ticks it, and those an interaction ticks.
     pub kills: Vec<u64>,
     pub talks: Vec<u64>,
+    /// The task's own quest variable (`qstTaskTrackingItemId`): a
+    /// conversation that sets it does the task.
+    pub variable: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -50,13 +53,23 @@ pub struct Mission {
     pub class_quest: bool,
     pub bonus: bool,
     pub repeatable: bool,
+    /// Kept out of the journal and the tracker (`qstIsHiddenQuest`): a
+    /// class's variables (`JK Global Variables`) and the like.
+    pub hidden: bool,
     pub steps: Vec<MissionStep>,
+    /// Every variable the quest declares, by id, with its name.
+    pub variables: Vec<(u64, String)>,
+    /// The areas its tasks point the player to, first first.
+    pub areas: Vec<u64>,
 }
 
 impl Mission {
     /// The title when the install has one, else the internal name.
     pub fn label(&self) -> &str {
-        self.title.as_deref().unwrap_or(&self.name)
+        self.title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&self.name)
     }
 
     pub fn step(&self, number: i64) -> Option<&MissionStep> {
@@ -139,6 +152,27 @@ impl Missions {
 
     pub fn get(&self, id: u64) -> Option<&Mission> {
         self.missions.iter().find(|m| m.id == id)
+    }
+
+    /// Missions given directly, indexed by name only: for tests and tools
+    /// that build missions themselves rather than reading the install.
+    pub fn from_list(mut missions: Vec<Mission>) -> Missions {
+        missions.sort_by(|a, b| a.name.cmp(&b.name));
+        let by_name = missions
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
+        Missions {
+            missions,
+            by_name,
+            ..Default::default()
+        }
+    }
+
+    /// A mission's index ([`Missions::by_index`]) by its id.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.missions.iter().position(|m| m.id == id)
     }
 
     pub fn by_index(&self, index: usize) -> Option<&Mission> {
@@ -368,6 +402,7 @@ impl Missions {
                         count: t.count,
                         kills: t.objects.clone(),
                         talks: t.interacts.clone(),
+                        variable: t.id,
                     }
                 })
                 .collect();
@@ -394,7 +429,10 @@ impl Missions {
             class_quest: quest.class_quest,
             bonus: quest.bonus,
             repeatable: quest.repeatable,
+            hidden: quest.hidden,
             steps,
+            variables: quest.variables,
+            areas: quest.areas,
         }
     }
 
@@ -408,6 +446,15 @@ impl Missions {
         ) = Default::default();
         let mut by_id: (HashMap<u64, Vec<Objective>>, HashMap<u64, Vec<Objective>>) =
             Default::default();
+        // Every target's name in one pass, bucket by bucket.
+        let names_of = catalog.names_by_ids(
+            install,
+            self.missions
+                .iter()
+                .flat_map(|m| &m.steps)
+                .flat_map(|s| &s.tasks)
+                .flat_map(|t| t.kills.iter().chain(&t.talks).copied()),
+        );
         for (index, mission) in self.missions.iter().enumerate() {
             for step in &mission.steps {
                 for task in &step.tasks {
@@ -423,8 +470,8 @@ impl Missions {
                     ] {
                         for record in records {
                             ids.entry(*record).or_default().push(objective);
-                            if let Some(name) = catalog.name_by_id(install, *record) {
-                                names.entry(name).or_default().push(objective);
+                            if let Some(name) = names_of.get(record) {
+                                names.entry(name.clone()).or_default().push(objective);
                             }
                         }
                     }
