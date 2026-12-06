@@ -445,7 +445,7 @@ pub fn update_character_rim(
             let right = cam.right().as_vec3();
             let toward = (to_cam * 0.72 + right * 0.48 + Vec3::Y * 0.50).normalize();
             *transform = light_transform(toward);
-            let target_illum = 1100.0 * light_scale();
+            let target_illum = 820.0 * light_scale();
             if (light.illuminance - target_illum).abs() > 0.1 {
                 light.illuminance = target_illum;
             }
