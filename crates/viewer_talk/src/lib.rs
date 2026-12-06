@@ -538,6 +538,18 @@ pub fn speak(
 /// The clip a conversation actor stands in between gestures.
 const DIALOGUE_IDLE: &str = "dl_idle";
 
+/// A movement clip, playing or held on its last frame, stops at once when
+/// the actor is set on a new mark: it walks the actor from the mark it began
+/// on, so it means nothing from another (the Knight's climb from the pad
+/// carried on from Derrin's side and took the player past him).
+fn release_held_walk(anim: &mut CutsceneAnim) {
+    if anim.gesture.as_ref().is_some_and(|g| g.holds) {
+        anim.gesture = None;
+        anim.capture = false;
+        anim.snapshot = None;
+    }
+}
+
 /// Restores player and NPC transforms, visibility, and gestures after a
 /// cutscene closes.
 pub fn restore_cutscene(
@@ -1030,6 +1042,9 @@ pub fn film(
         }
         false
     });
+    // Where each actor was set this frame, the last mark winning: a stage
+    // group's default and a timeline's own mark can both come in one frame.
+    let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
         match event {
@@ -1068,6 +1083,15 @@ pub fn film(
                     {
                         cutscene.saved_player = Some((u.position, g.facing));
                     }
+                    println!(
+                        "cutscene place: player -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg (node {:?})",
+                        pose.position[0],
+                        pose.position[1],
+                        pose.position[2],
+                        pose.model_yaw().to_degrees(),
+                        g.talk.as_ref().and_then(|t| t.walk.at)
+                    );
+                    placed_now.push((None, Vec3::from(pose.position)));
                     cutscene.player_pose = Some(pose);
                     g.facing = pose.sim_facing();
                 }
@@ -1075,7 +1099,7 @@ pub fn film(
                     if let Some(entity) = find_target(&other, cutscene.primary_npc, &actors)
                         && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
                     {
-                        let who = body.spawner.as_deref().unwrap_or("npc");
+                        let who = body.spawner.as_deref().unwrap_or("npc").to_string();
                         println!(
                             "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
                             pose.position[0],
@@ -1087,6 +1111,7 @@ pub fn film(
                             .saved_npcs
                             .entry(entity)
                             .or_insert((*transform, *vis));
+                        placed_now.push((Some(entity), Vec3::from(pose.position)));
                         transform.translation = Vec3::from(pose.position);
                         transform.rotation = Quat::from_rotation_y(pose.model_yaw());
                     }
@@ -1105,7 +1130,13 @@ pub fn film(
                 let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) else {
                     continue;
                 };
-                if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                let player_mark = cutscene.player_pose.map(|p| Vec3::from(p.position));
+                if let Ok((_, mut body, sim, mark, _)) = actors.get_mut(entity) {
+                    let mark = if sim.is_some_and(|b| b.0 == PLAYER) {
+                        player_mark.unwrap_or(mark.translation)
+                    } else {
+                        mark.translation
+                    };
                     let folder = body.set.folder.clone();
                     let skeleton = body.set.skeleton.clone();
                     let mut local_names = None;
@@ -1151,7 +1182,10 @@ pub fn film(
                         let mut next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
                         // A movement clip the action cuts into starts at once,
                         // with no fade from the pose before it.
-                        let cut = play.cut && action.contains(".movement.");
+                        let movement = action.contains(".movement.");
+                        next.holds = movement && !looping;
+                        next.origin = Some(mark);
+                        let cut = play.cut && movement;
                         if cut {
                             next.blend = Some(0.0);
                             next.weight = 1.0;
@@ -1368,6 +1402,30 @@ pub fn film(
                 }
                 g.log
                     .push(format!("cutscene hologram: {target:?} -> {enabled}"));
+            }
+        }
+    }
+    // A held walk lets go when its actor ends the frame on a mark other
+    // than the one the walk began from.
+    let mut last: Vec<(Option<Entity>, Vec3)> = Vec::new();
+    for (who, at) in placed_now {
+        last.retain(|(w, _)| *w != who);
+        last.push((who, at));
+    }
+    for (who, at) in last {
+        for (entity, mut body, sim, _, _) in actors.iter_mut() {
+            let is = match who {
+                None => sim.is_some_and(|b| b.0 == PLAYER),
+                Some(e) => e == entity,
+            };
+            let away = body
+                .cutscene_anim
+                .gesture
+                .as_ref()
+                .and_then(|g| g.origin)
+                .is_some_and(|o| o.distance(at) > 0.5);
+            if is && away {
+                release_held_walk(&mut body.cutscene_anim);
             }
         }
     }

@@ -2347,6 +2347,15 @@ pub struct ActiveGesture {
     pub turn: f32,
     /// Metres the actor moves from its mark, along its own x and z.
     pub offset: Vec2,
+    /// Hold the last frame until another clip or a new mark takes over,
+    /// rather than easing back to the pose under it. A movement clip ends
+    /// where it walked the actor (the Knight's climb up the steps from the
+    /// pad ends ten metres from its mark), and easing back slid the body
+    /// back to the mark.
+    pub holds: bool,
+    /// The mark the actor stood on when the clip began: a held walk lets go
+    /// when the actor is set on a different one.
+    pub origin: Option<Vec3>,
 }
 
 impl ActiveGesture {
@@ -2370,6 +2379,8 @@ impl ActiveGesture {
             blend: None,
             turn: 0.0,
             offset: Vec2::ZERO,
+            holds: false,
+            origin: None,
         }
     }
 
@@ -2399,7 +2410,7 @@ impl ActiveGesture {
 
     /// Seconds of real time left before the playing part ends. A frozen
     /// clip has none left: it holds until the next clip replaces it.
-    fn remaining(&self) -> f32 {
+    pub fn remaining(&self) -> f32 {
         if self.freeze {
             return 0.0;
         }
@@ -2602,7 +2613,7 @@ impl CutsceneAnim {
                 if !promote_next {
                     gesture.held += dt;
                 }
-                if gesture.held > tune.gesture_hold {
+                if gesture.held > tune.gesture_hold && !gesture.holds {
                     gesture.weight -= dt / tune.gesture_release.max(0.01);
                     released = gesture.weight <= 1e-4;
                 }

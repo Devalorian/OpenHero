@@ -561,6 +561,12 @@ pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
     };
     let lower = stem.to_ascii_lowercase();
     push(lower.clone());
+    // `_conversation._standing.movement.enters.enter` and `….exits.exit`
+    // name the network's plain walk in and out, which every humanoid folder
+    // holds as `mv_walk_normal_enter` and `mv_walk_normal_exit`.
+    if lower == "enter" || lower == "exit" {
+        push(format!("mv_walk_normal_{lower}"));
+    }
     if let Some(rest) = stem.strip_prefix("Conversation") {
         let snake = camel_to_dl_snake(rest);
         push(format!("dl_{snake}"));

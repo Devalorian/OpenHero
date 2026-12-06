@@ -203,10 +203,14 @@ pub(crate) fn debug_heights(
                 .unwrap_or_else(|| "-".into())
         };
         info!(
-            "height {} node {:?}: head {:.2} m, posture {} gesture {} outgoing {} snapshot {}",
+            "height {} node {:?}: head {:.2} m at {:.1},{:.1} (feet {:.1},{:.1}), posture {} gesture {} outgoing {} snapshot {}",
             body.spawner.as_deref().unwrap_or("player"),
             at,
             h,
+            head.translation().x,
+            head.translation().z,
+            tr.translation.x,
+            tr.translation.z,
             g(&body.cutscene_anim.posture),
             g(&body.cutscene_anim.gesture),
             g(&body.cutscene_anim.outgoing),
