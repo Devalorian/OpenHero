@@ -287,6 +287,7 @@ impl Library {
                     swtor_world::materials::Alpha::Mask(cut) => AlphaMode::Mask(cut),
                     swtor_world::materials::Alpha::Blend => AlphaMode::Blend,
                     swtor_world::materials::Alpha::Add => AlphaMode::Add,
+                    swtor_world::materials::Alpha::Multiply => AlphaMode::Multiply,
                 },
                 double_sided: resolved.two_sided,
                 unlit: resolved.unlit,

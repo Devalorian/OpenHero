@@ -18,9 +18,14 @@
 //!   `0xd9ddf326` (x), `0x1b205d23` (z) and `0x16b4f247` (y), centred on the
 //!   instance's position and turned by its rotation. The ship's two decks
 //!   overlap in height, so only the boxes tell them apart.
+//! - **Box names** need not be page names. Each page lists the boxes that
+//!   show it by name hash (FNV-1a of the upper-case name): Tython's
+//!   `map_int_jedi_temple_fl01` boxes show `map_int_jedi_temple_floor01`, and
+//!   one box the size of the planet, `map_tython_overworld`, shows
+//!   `map_overworld`. A page also names its parent; the top page has none.
 
 use fmt_swtor::area::{Prop, read_area, read_room};
-use fmt_swtor::gom::known::WorldAreaMeta;
+use fmt_swtor::gom::known::{WorldAreaMeta, map_name_hash};
 use fmt_swtor::math::{Quat, V3};
 
 use crate::spawners::{GR2_TO_METRES, placement_turn};
@@ -42,6 +47,11 @@ pub struct Page {
     pub max_xz: [f32; 2],
     /// The texture's path in the archives.
     pub texture: String,
+    /// The name hashes of the trigger boxes that show this page.
+    pub trigger_names: Vec<u64>,
+    /// Whether another page holds this one (an interior); the top page,
+    /// the overworld, has no parent.
+    pub has_parent: bool,
 }
 
 impl Page {
@@ -118,6 +128,8 @@ impl AreaMaps {
                         "/resources/world/areas/{area_id}/{}_r.dds",
                         p.map_name.to_ascii_lowercase()
                     ),
+                    trigger_names: p.triggers.clone(),
+                    has_parent: p.parent.is_some_and(|parent| Some(parent) != p.id),
                 })
             })
             .collect();
@@ -131,7 +143,10 @@ impl AreaMaps {
     /// The page for a point (metres). The smallest trigger box holding the
     /// point wins. Between boxes the page stays what it was (`current`), as a
     /// trigger only changes the map when it is entered. With no box at all,
-    /// the smallest page whose texture covers the point, else the first.
+    /// a top page (one no other page holds) whose texture covers the point,
+    /// else the smallest page covering it, else the first. Interiors are
+    /// small and overlap the overworld, so the smallest page alone picked a
+    /// cave's map outdoors.
     pub fn page_at(&self, p: V3, current: Option<usize>) -> Option<usize> {
         if self.pages.is_empty() {
             return None;
@@ -147,11 +162,16 @@ impl AreaMaps {
         if let Some(c) = current.filter(|c| *c < self.pages.len()) {
             return Some(c);
         }
-        self.pages
-            .iter()
-            .enumerate()
-            .filter(|(_, pg)| pg.contains_xz(p.x, p.z))
+        let covering = || {
+            self.pages
+                .iter()
+                .enumerate()
+                .filter(|(_, pg)| pg.contains_xz(p.x, p.z))
+        };
+        covering()
+            .filter(|(_, pg)| !pg.has_parent)
             .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+            .or_else(|| covering().min_by(|a, b| a.1.area().total_cmp(&b.1.area())))
             .map(|(i, _)| i)
             .or(Some(0))
     }
@@ -185,8 +205,15 @@ fn read_triggers(install: &tor_vfs::Install, area_id: u64, pages: &[Page]) -> Ve
                 Prop::Str(s) if *p == INSTANCE_NAME => Some(s.as_str()),
                 _ => None,
             });
-            let Some(page) = name.and_then(|n| pages.iter().position(|pg| pg.name.eq_ignore_ascii_case(n)))
-            else {
+            // The page that lists the box's name hash, else the page of
+            // the same name.
+            let Some(page) = name.and_then(|n| {
+                let hash = map_name_hash(n);
+                pages
+                    .iter()
+                    .position(|pg| pg.trigger_names.contains(&hash))
+                    .or_else(|| pages.iter().position(|pg| pg.name.eq_ignore_ascii_case(n)))
+            }) else {
                 continue;
             };
             let float = |id: u32| {
@@ -224,6 +251,8 @@ mod tests {
             min_xz: min,
             max_xz: max,
             texture: String::new(),
+            trigger_names: vec![],
+            has_parent: name != "world",
         }
     }
 
@@ -278,8 +307,8 @@ mod tests {
         let mut m = maps();
         m.triggers.remove(0);
         assert_eq!(m.page_at(V3::new(0.0, 15.0, 0.0), Some(2)), Some(2));
-        // With nothing known, the smallest page covering the point.
-        assert_eq!(m.page_at(V3::new(0.0, 15.0, 0.0), None), Some(2));
+        // With nothing known, the top page covering the point.
+        assert_eq!(m.page_at(V3::new(0.0, 15.0, 0.0), None), Some(0));
     }
 
     #[test]
@@ -291,6 +320,22 @@ mod tests {
         let along = stair.turn.rotate(V3::new(0.0, 0.0, 4.5));
         assert!(stair.contains(stair.centre + along));
         assert!(!stair.contains(stair.centre + V3::new(0.0, 2.5, 0.0)));
+    }
+
+    #[test]
+    fn outside_every_box_a_top_page_beats_a_smaller_interior() {
+        let mut m = maps();
+        m.triggers.clear();
+        // Inside the lower deck's texture as well as the world's: with no
+        // box and nothing known, the top page wins over the smaller one.
+        assert_eq!(m.page_at(V3::new(0.0, 15.0, 20.0), None), Some(0));
+    }
+
+    #[test]
+    fn map_names_hash_as_the_game_files_them() {
+        // Ids read from Tython's `mapdata`.
+        assert_eq!(map_name_hash("map_overworld"), 0xc661_dfb6_9e26_89bc);
+        assert_eq!(map_name_hash("map_int_jedi_temple_fl01"), 0xd239_e587_3c03_cc62);
     }
 
     #[test]

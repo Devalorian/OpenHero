@@ -4647,6 +4647,17 @@ fn choose_start(
             ) {
                 taxi.rotation[1] += turn;
             }
+            // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees): start at that
+            // spot instead of the taxi's, to look at one place.
+            if let (Some(taxi), Ok(at)) = (spawn.as_mut(), std::env::var("OPENHERO_SPAWN_AT")) {
+                let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() >= 3 {
+                    taxi.position = [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0];
+                    if let Some(yaw) = v.get(3) {
+                        taxi.rotation[1] = *yaw;
+                    }
+                }
+            }
             begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),

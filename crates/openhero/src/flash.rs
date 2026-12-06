@@ -2316,6 +2316,8 @@ fn load_area_map_cache(
                             min_xz,
                             max_xz,
                             texture: path.clone(),
+                            trigger_names: vec![],
+                            has_parent: false,
                         }],
                         triggers: vec![],
                     },

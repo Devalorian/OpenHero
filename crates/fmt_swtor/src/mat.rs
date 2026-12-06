@@ -538,6 +538,14 @@ impl Material {
         matches!(&self.alpha_mode, AlphaMode::Other(kind) if kind.eq_ignore_ascii_case("add"))
     }
 
+    /// Whether the material multiplies into what is behind it
+    /// (`AlphaMode = Multiply`): baked ambient-occlusion decals laid over a
+    /// floor (`tyt_arch_jedi_temple_lobby_ao`, a `NoShadeTexFogged` decal),
+    /// which darken it and never draw on their own.
+    pub fn multiply(&self) -> bool {
+        matches!(&self.alpha_mode, AlphaMode::Other(kind) if kind.eq_ignore_ascii_case("multiply"))
+    }
+
     /// Animated-screen settings for `AnimatedUV` materials: tint colour, UV
     /// scroll velocity (cycles per second), and bloom gain.
     pub fn anim_uv(&self) -> Option<AnimUv> {

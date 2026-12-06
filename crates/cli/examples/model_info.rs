@@ -10,6 +10,7 @@ fn main() {
     let install = tor_vfs::Install::open(&root).expect("open install");
     let model = swtor_world::areas::read_model(&install, &path).expect("model");
     println!("materials: {:?}", model.materials);
+    println!("bounds: {:?} .. {:?}", model.bounds.min, model.bounds.max);
     for m in &model.meshes {
         let mut pos: Vec<[i64; 3]> = m.vertices.iter().map(|v| v.position.map(|x| (x * 1e4) as i64)).collect();
         pos.sort();
