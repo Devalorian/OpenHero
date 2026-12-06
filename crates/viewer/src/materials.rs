@@ -119,6 +119,17 @@ pub struct Library {
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
     vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
+    /// A head's normal map with a face's scar worked in, by the normal map
+    /// and the scar's path: many NPCs share a head and a scar and differ
+    /// only in skin colour, and the blend cost ~80 ms a head.
+    scarred: HashMap<(usize, String), Handle<Image>>,
+    /// Skins painted on a worker ([`prepare_skin`]), by material key, used
+    /// once when the material is built.
+    prepared: HashMap<String, PreparedSkin>,
+    /// Images a worker built for maps this library absorbed
+    /// ([`prebuild_images`]), by the same key as `images`, added when a
+    /// material first asks for them.
+    prebuilt: HashMap<(usize, bool), Image>,
     /// Materials with `AnimatedUV` scroll or rotation speeds, updated each frame.
     pub animated: Vec<AnimatedMaterial>,
     /// Track 1x image handles for `HEAD_MAX_SIDE` character materials so
@@ -193,6 +204,14 @@ impl Library {
         self.capped_dressed(install, path, HEAD_MAX_SIDE, dress, materials, images)
     }
 
+    /// Keeps skins a worker painted ([`prepare_skin`]) for the materials
+    /// that will ask for them.
+    pub fn add_prepared(&mut self, skins: Vec<PreparedSkin>) {
+        for skin in skins {
+            self.prepared.insert(skin.key.clone(), skin);
+        }
+    }
+
     fn capped(
         &mut self,
         install: &Install,
@@ -235,13 +254,11 @@ impl Library {
         } = dress;
         let face = face.filter(|face| !face.is_empty());
         let track = self.track_upscale && max_side == HEAD_MAX_SIDE;
-        let key = format!(
-            "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}:{skin_by_shader}",
-            path.to_ascii_lowercase()
-        );
+        let key = material_key(path, max_side, &dress);
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
+        let mut prepared = self.prepared.remove(&key);
         // `OPENHERO_LOOK_TIMING=1` says how much of a material's cost is the
         // shared crate's decode and recolour, and how much is the images and
         // handles made here.
@@ -317,6 +334,10 @@ impl Library {
                     match skin {
                         // A head's colour map is painted in one neutral tone and
                         // the game paints the character's skin over it.
+                        Some(_) if prepared.as_ref().is_some_and(|p| p.base.is_some()) => {
+                            let base = prepared.as_mut().and_then(|p| p.base.take()).unwrap();
+                            add_image(base, images, resolved.sampler)
+                        }
                         Some(colour) => {
                             let timing = std::env::var_os("OPENHERO_LOOK_TIMING").is_some();
                             let t0 = std::time::Instant::now();
@@ -421,17 +442,44 @@ impl Library {
             }
             if let Some(normal) = &resolved.normal {
                 // A scar's bumps are added to a face's own normal map.
-                let scar = face
+                let scar_path = face
                     .filter(|_| skin.is_some() && !is_hair && !is_eye)
-                    .and_then(|face| face.scar.as_deref())
-                    .and_then(|path| self.inner.texture(install, path, max_side));
-                let n1 = match scar {
-                    Some(scar) => into_image(
-                        swtor_world::materials::scarred_normal(normal, &scar),
-                        images,
-                        true,
-                        None,
-                    ),
+                    .and_then(|face| face.scar.as_deref());
+                let n1 = match scar_path {
+                    Some(path) => {
+                        let key = (Arc::as_ptr(normal) as usize, path.to_ascii_lowercase());
+                        match self.scarred.get(&key) {
+                            Some(cached) => cached.clone(),
+                            None if prepared.as_ref().is_some_and(|p| p.scarred.is_some()) => {
+                                let scarred = prepared.as_mut().and_then(|p| p.scarred.take()).unwrap();
+                                let handle = add_image(scarred, images, None);
+                                self.scarred.insert(key, handle.clone());
+                                handle
+                            }
+                            None => {
+                                let n_at = std::time::Instant::now();
+                                let handle = match self.inner.texture(install, path, max_side) {
+                                    Some(scar) => into_image(
+                                        swtor_world::materials::scarred_normal(normal, &scar),
+                                        images,
+                                        true,
+                                        None,
+                                    ),
+                                    None => self.image(normal, images, true, None),
+                                };
+                                if std::env::var_os("OPENHERO_LOOK_TIMING").is_some() {
+                                    eprintln!(
+                                        "head timing: scar {}x{} {:.0} ms",
+                                        normal.width,
+                                        normal.height,
+                                        n_at.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                }
+                                self.scarred.insert(key, handle.clone());
+                                handle
+                            }
+                        }
+                    }
                     None => self.image(normal, images, true, None),
                 };
                 pair.normal_1x = Some(n1.clone());
@@ -550,7 +598,21 @@ impl Library {
         if let Some(cached) = self.images.get(&key) {
             return cached.clone();
         }
+        if let Some(built) = self.prebuilt.remove(&key) {
+            let made = add_image(built, images, sampler);
+            self.images.insert(key, made.clone());
+            return made;
+        }
+        let at = std::time::Instant::now();
         let made = image(decoded, images, linear, sampler);
+        if std::env::var_os("OPENHERO_LOOK_TIMING").is_some() {
+            eprintln!(
+                "image built here: {}x{} linear {linear}, {:.0} ms",
+                decoded.width,
+                decoded.height,
+                at.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.images.insert(key, made.clone());
         made
     }
@@ -570,6 +632,33 @@ impl Library {
     /// again here.
     pub fn absorb(&mut self, other: &mut swtor_world::materials::Library) {
         self.inner.absorb(other);
+    }
+
+    /// [`Library::absorb`] for each of a worker's libraries, keeping the
+    /// images it built ([`prebuild_images`]) for the maps this library takes
+    /// from them; images for maps it already had are dropped.
+    pub fn absorb_with_images(
+        &mut self,
+        others: Vec<swtor_world::materials::Library>,
+        built: Vec<((usize, bool), Image)>,
+    ) {
+        let mut built: HashMap<(usize, bool), Image> = built.into_iter().collect();
+        for mut other in others {
+            let kept: Vec<(usize, bool)> = self
+                .inner
+                .new_maps(&other)
+                .iter()
+                .map(|(map, linear)| (Arc::as_ptr(map) as usize, *linear))
+                .collect();
+            self.inner.absorb(&mut other);
+            for key in kept {
+                if let Some(image) = built.remove(&key)
+                    && !self.images.contains_key(&key)
+                {
+                    self.prebuilt.insert(key, image);
+                }
+            }
+        }
     }
 
     /// What the library did, for the run's log.
@@ -624,6 +713,89 @@ pub fn upscale_image_2x(src: &Image) -> Option<Image> {
 /// Decoded pixels as an image. A diffuse is sRGB; the maps a shader reads
 /// as numbers (roughness, a normal) are linear. Textures repeat, because a
 /// prop's coordinates tile across its surface.
+/// The key a dressed material is kept under.
+fn material_key(path: &str, max_side: u32, dress: &Dress<'_>) -> String {
+    let Dress {
+        dye,
+        skin,
+        hair,
+        face,
+        skin_by_shader,
+    } = *dress;
+    let face = face.filter(|face| !face.is_empty());
+    format!(
+        "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}:{skin_by_shader}",
+        path.to_ascii_lowercase()
+    )
+}
+
+/// A head's skin painted, and its normal map scarred, ahead of the material
+/// that wears them: the per-NPC texture work [`Library::at_dressed`] would
+/// otherwise do on the main thread (~35 ms a 1024 x 1024 head).
+pub struct PreparedSkin {
+    key: String,
+    base: Option<Image>,
+    scarred: Option<Image>,
+}
+
+/// What [`Library::at_dressed`] paints for `path` in `dress`, done with a
+/// worker's own library: `None` when the material wears no skin.
+pub fn prepare_skin(
+    inner: &mut swtor_world::materials::Library,
+    install: &Install,
+    path: &str,
+    dress: Dress<'_>,
+) -> Option<PreparedSkin> {
+    let max_side = HEAD_MAX_SIDE;
+    let face = dress.face.filter(|face| !face.is_empty());
+    let colour = dress.skin?;
+    let resolved = inner.capped_maps_dyed(
+        install,
+        path,
+        max_side,
+        swtor_world::materials::Maps::All,
+        dress.dye,
+    )?;
+    let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
+    let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
+    let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
+    let use_skin = is_skin || (!dress.skin_by_shader && !is_hair && !is_eye);
+    if !use_skin {
+        return None;
+    }
+    let base = resolved.diffuse.as_ref().map(|diffuse| {
+        let tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+        match face {
+            Some(face) => {
+                let mut layer = |p: &Option<String>| {
+                    p.as_deref().and_then(|p| inner.texture(install, p, max_side))
+                };
+                let complexion = layer(&face.complexion);
+                let scar = layer(&face.scar);
+                let facepaint = layer(&face.facepaint);
+                swtor_world::materials::painted_face(
+                    &tinted,
+                    complexion.as_deref(),
+                    scar.as_deref(),
+                    facepaint.as_deref(),
+                )
+            }
+            None => tinted,
+        }
+    });
+    let scarred = match (&resolved.normal, face.and_then(|f| f.scar.as_deref())) {
+        (Some(normal), Some(scar)) if !is_hair && !is_eye => inner
+            .texture(install, scar, max_side)
+            .map(|scar| swtor_world::materials::scarred_normal(normal, &scar)),
+        _ => None,
+    };
+    Some(PreparedSkin {
+        key: material_key(path, max_side, &dress),
+        base: base.map(|d| build_image(&d, false)),
+        scarred: scarred.map(|d| build_image(&d, true)),
+    })
+}
+
 fn image(
     decoded: &Decoded,
     images: &mut Assets<Image>,
@@ -676,6 +848,26 @@ fn into_image(
     linear: bool,
     sampler: Option<SamplerSpec>,
 ) -> Handle<Image> {
+    add_image(build_image(&decoded, linear), images, sampler)
+}
+
+/// The images for `maps` (each with whether it holds numbers), built on the
+/// calling thread, by the key [`Library`] keeps images under: a worker's
+/// share of an NPC's texture work, so the main thread only adds them.
+pub fn prebuild_images(maps: &[(Arc<Decoded>, bool)]) -> Vec<((usize, bool), Image)> {
+    maps.iter()
+        .map(|(map, linear)| ((Arc::as_ptr(map) as usize, *linear), build_image(map, *linear)))
+        .collect()
+}
+
+/// `image` with its sampler, added to the image assets.
+fn add_image(mut image: Image, images: &mut Assets<Image>, sampler: Option<SamplerSpec>) -> Handle<Image> {
+    image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
+    images.add(image)
+}
+
+/// A texture's image with its full mip chain, without a sampler.
+fn build_image(decoded: &Decoded, linear: bool) -> Image {
     let format = if linear {
         TextureFormat::Rgba8Unorm
     } else {
@@ -697,8 +889,7 @@ fn into_image(
         RenderAssetUsages::default(),
     );
     image.texture_descriptor.mip_level_count = levels;
-    image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
-    images.add(image)
+    image
 }
 
 #[cfg(test)]

@@ -1085,6 +1085,11 @@ pub struct AreaLook {
     pub skin: Option<[u8; 3]>,
     pub dyes: std::collections::HashMap<String, viewer::materials::Dye>,
     pub face: viewer::appearance::FaceLayers,
+    /// The weapons the record carries, and each weapon model's material:
+    /// looked up with the look, so dressing finds them read and decoded
+    /// (a lightsaber's material cost ~60 ms on the main thread).
+    pub weapons: viewer::appearance::WeaponMeshes,
+    pub weapon_materials: Vec<String>,
 }
 
 impl AreaLook {
@@ -1128,8 +1133,67 @@ impl AreaLook {
                 }
             }
         }
+        for path in &self.weapon_materials {
+            if !jobs.iter().any(|(other, had)| other == path && had.is_none()) {
+                jobs.push((path.clone(), None));
+            }
+        }
         jobs
     }
+}
+
+/// The skins a look's head and hands wear, painted on the calling (worker)
+/// thread with the same dress [`outfit_assets`] will ask for, so the
+/// material it builds finds them done.
+pub fn prepare_look_skins(
+    install: &tor_vfs::Install,
+    look: &AreaLook,
+) -> Vec<viewer::materials::PreparedSkin> {
+    let Some(skin) = look.skin else {
+        return vec![];
+    };
+    let mut inner = swtor_world::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET * 4);
+    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = vec![];
+    for part in &look.outfit.parts {
+        if !SKIN_SLOTS.contains(&part.slot.as_str()) {
+            continue;
+        }
+        let Some(path) = part.material.as_deref() else {
+            continue;
+        };
+        if !done.insert(path.to_ascii_lowercase()) {
+            continue;
+        }
+        let dress = viewer::materials::Dress {
+            dye: look.dyes.get(&part.slot).copied(),
+            skin: Some(skin),
+            hair: None,
+            face: (part.slot == "head").then_some(&look.face),
+            skin_by_shader: false,
+        };
+        if let Some(prepared) = viewer::materials::prepare_skin(&mut inner, install, path, dress) {
+            out.push(prepared);
+        }
+    }
+    out
+}
+
+/// The material each weapon model names, as an install path, the way
+/// [`weapon_assets`] reads it.
+fn weapon_material_paths(
+    install: &tor_vfs::Install,
+    weapons: &viewer::appearance::WeaponMeshes,
+) -> Vec<String> {
+    [&weapons.melee, &weapons.ranged]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| {
+            let bytes = install.read(path)?.ok()?;
+            let model = fmt_swtor::gr2::read(&bytes).ok()?;
+            model.materials.first().and_then(|name| fmt_swtor::mat::install_path(name))
+        })
+        .collect()
 }
 
 /// A spawner's look, read from the record it spawns. The same reading
@@ -1141,12 +1205,16 @@ pub fn read_area_look(
 ) -> Result<AreaLook, String> {
     let appearance = viewer::appearance::appearance_for_spawner(install, catalog, spawner)?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    let weapons =
+        viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
     // The colours the record names: the character's own skin, and the dye
     // its garment slots carry. A missing table leaves the art's own colours.
     Ok(AreaLook {
         skin: viewer::appearance::skin_colour(install, &appearance),
         dyes: viewer::appearance::look_dyes(install, &appearance),
         face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: weapon_material_paths(install, &weapons),
+        weapons,
         outfit,
     })
 }
@@ -1284,8 +1352,8 @@ pub fn dress_area_npc_cached(
     // A look the area already read is used as it is; otherwise its record is
     // read here, which is what a caller that did not prefetch gets.
     let late;
-    let (outfit, skin, dyes, face) = match read {
-        Some(read) => (&read.outfit, read.skin, &read.dyes, &read.face),
+    let (outfit, skin, dyes, face, weapons) = match read {
+        Some(read) => (&read.outfit, read.skin, &read.dyes, &read.face, &read.weapons),
         None => {
             let appearance =
                 match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
@@ -1295,13 +1363,22 @@ pub fn dress_area_npc_cached(
                         return false;
                     }
                 };
+            let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+            let weapons = viewer::appearance::weapon_meshes_for_spawner(
+                install,
+                catalog,
+                spawner,
+                &outfit.body_type,
+            );
             late = AreaLook {
-                outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
                 skin: viewer::appearance::skin_colour(install, &appearance),
                 dyes: viewer::appearance::look_dyes(install, &appearance),
                 face: viewer::appearance::face_layers(install, &appearance),
+                weapon_materials: vec![],
+                weapons,
+                outfit,
             };
-            (&late.outfit, late.skin, &late.dyes, &late.face)
+            (&late.outfit, late.skin, &late.dyes, &late.face, &late.weapons)
         }
     };
     let read_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1347,8 +1424,9 @@ pub fn dress_area_npc_cached(
         install, outfit, &set, skin, dyes, face, library, mesh_cache, meshes, materials, images,
     );
     let build_ms = built_at.elapsed().as_secs_f64() * 1000.0;
-    let weapons =
-        viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
+    // Read with the look, on a worker when the area prefetched it.
+    let weapons_at = std::time::Instant::now();
+    let weapons = weapons.clone();
     for (slot, path, blade) in [
         ("mainhand", weapons.melee, weapons.blade),
         ("ranged", weapons.ranged, None),
@@ -1408,6 +1486,8 @@ pub fn dress_area_npc_cached(
         println!("{line}");
         game.log.push(line);
     }
+    let weapons_ms = weapons_at.elapsed().as_secs_f64() * 1000.0;
+    let attach_at = std::time::Instant::now();
     attach_outfit(
         commands,
         &set,
@@ -1416,6 +1496,13 @@ pub fn dress_area_npc_cached(
         false,
         (outfit.body_type.as_str(), Some(spawner.name.as_str())),
     );
+    if timing {
+        eprintln!(
+            "look timing {}: weapons {weapons_ms:.0} ms, attach {:.0} ms",
+            spawner.name,
+            attach_at.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if timing {
         eprintln!(
             "look timing {}: {} parts, record {read_ms:.0} ms, meshes and materials {build_ms:.0} ms, joints and spawn {:.0} ms, {:.0} ms in all",

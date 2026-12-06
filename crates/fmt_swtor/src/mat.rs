@@ -7,8 +7,11 @@
 //! - `Derived`: the shader the material uses (`Uber`, `Creature`,
 //!   `Garment`, `SkinB`, `Eye`, `HairC`, `EmissiveOnly`, `AnimatedUV`, and
 //!   others).
-//! - `AlphaMode`: `None`, `Test` or `Blend`. A tested or blended material
-//!   takes its opacity from the red channel of its RotationMap.
+//! - `AlphaMode`: `None`, `Test` or `Blend`, and `Full`, which blends too
+//!   (Tython's sky mountains, `tyt_skyscene_mountains`, whose cut-out
+//!   silhouettes drew as solid cards while `Full` read as opaque). A tested
+//!   or blended material takes its opacity from the red channel of its
+//!   RotationMap.
 //! - `AlphaTestValue`: the cut-off of a tested material.
 //! - `IsTwoSided`: whether both faces are drawn.
 //! - Each `input` has a `semantic` (its name, such as `DiffuseMap`), a
@@ -390,7 +393,9 @@ impl Material {
             None => AlphaMode::None,
             Some(mode) if mode.eq_ignore_ascii_case("none") || mode.is_empty() => AlphaMode::None,
             Some(mode) if mode.eq_ignore_ascii_case("test") => AlphaMode::Test,
-            Some(mode) if mode.eq_ignore_ascii_case("blend") => AlphaMode::Blend,
+            Some(mode) if mode.eq_ignore_ascii_case("blend") || mode.eq_ignore_ascii_case("full") => {
+                AlphaMode::Blend
+            }
             Some(mode) => AlphaMode::Other(mode.to_string()),
         };
         let alpha_test = root
@@ -1163,6 +1168,12 @@ mod tests {
         assert_eq!(mat.alpha_test, DEFAULT_ALPHA_TEST);
         assert_eq!(mat.wrinkles(), None);
         assert_eq!(mat.palette(), None);
+    }
+
+    #[test]
+    fn a_full_alpha_mode_blends() {
+        let mat = Material::read("<Material><Derived>Uber</Derived><AlphaMode>Full</AlphaMode></Material>").unwrap();
+        assert_eq!(mat.alpha_mode, AlphaMode::Blend);
     }
 
     #[test]

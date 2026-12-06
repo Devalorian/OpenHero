@@ -326,7 +326,7 @@ fn main() {
             .after(tick_loading_screen),
     )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
-    .add_systems(Update, (finish_catalog_build, finish_clips_build).in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, (finish_catalog_build, finish_clips_build, start_arm_build, finish_arm_build).chain().in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (start_pending_sounds, finish_sounds_build))
     .add_systems(Update, (finish_spawner_walk, finish_look_prefetch).in_set(Stage::Loading).before(show_area))
     .add_systems(
@@ -1783,30 +1783,26 @@ fn build_or_shared_catalog(
     catalog
 }
 
-/// Reads the fight's abilities from the install: both player class kits and
+/// Reads the fight's abilities from the install (on a worker, see
+/// [`ArmBuild`]): both player class kits and
 /// the practice foes' records, then arms the player with the chosen loadout
 /// and each practice foe with its record's own abilities and health. With
 /// no install, the stand-in abilities stay.
-fn arm(
-    mut commands: Commands,
-    shared_install: Option<Res<viewer::SharedInstall>>,
-    shared_catalog: Option<Res<viewer::SharedCatalog>>,
-    mut game: ResMut<Game>,
-) {
+fn prepare_arm(
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    loadout: usize,
+    discipline: String,
+) -> ArmPrep {
     let started = std::time::Instant::now();
-    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
-        game.log
-            .push("abilities: no game install, so the stand-in abilities stay".into());
-        return;
-    };
-    let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
+    let mut log: Vec<String> = Vec::new();
     let source = swtor_world::catalog::InstallSource {
         catalog: &catalog,
         install: &install,
     };
     let (tables, problems) = swtor_world::combat::Tables::read(&source);
     for problem in problems {
-        game.log.push(format!("abilities: {problem}"));
+        log.push(format!("abilities: {problem}"));
     }
     match tables.shield.first() {
         Some(row) => {
@@ -1816,25 +1812,21 @@ fn arm(
                 .iter()
                 .map(|(tier, row)| format!("{tier}: {:.0}%", row.melee_absorb * 100.0))
                 .collect();
-            game.log.push(format!(
+            log.push(format!(
                 "shields: a hit is avoided {:.0}% of the time against melee and ranged and {:.0}% against tech and Force, and a shielded one absorbs {} of it (tier: share)",
                 row.melee_chance * 100.0,
                 row.tech_chance * 100.0,
                 tiers.join(", ")
             ));
         }
-        None => game
-            .log
-            .push("shields: the install's shield table was not read".into()),
+        None => log.push("shields: the install's shield table was not read".into()),
     }
     match (tables.rating.at(100), tables.rating.max()) {
-        (Some(hundred), Some(last)) => game.log.push(format!(
+        (Some(hundred), Some(last)) => log.push(format!(
             "ratings: an item rating of 100 buys {:.0} in a stat, {:.0} in bonus damage and {:.0} in bonus healing, and the install's curve ends at {:.0}, {:.0} and {:.0}",
             hundred.stat, hundred.damage, hundred.healing, last.stat, last.damage, last.healing
         )),
-        _ => game
-            .log
-            .push("ratings: the install's rating curves were not read".into()),
+        _ => log.push("ratings: the install's rating curves were not read".into()),
     }
     let keys = combat_setting("standard_keys.txt")
         .and_then(|text| swtor_world::combat::Keys::parse(&text).ok())
@@ -1843,7 +1835,7 @@ fn arm(
         match combat_setting("practice.txt").map(|t| swtor_world::arsenal::Practice::parse(&t)) {
             Some(Ok(practice)) => practice,
             Some(Err(error)) => {
-                game.log.push(format!("data/combat/practice.txt: {error}"));
+                log.push(format!("data/combat/practice.txt: {error}"));
                 swtor_world::arsenal::Practice::default()
             }
             None => swtor_world::arsenal::Practice::default(),
@@ -1853,8 +1845,6 @@ fn arm(
     // The loadout the player has now, and its class. Every other class's kit
     // is built if the options screen asks for one (`Armory::player_kit`),
     // because reading them all cost 1.8 s of the launch.
-    let loadout = game.menu.gameplay.loadout;
-    let discipline = game.menu.gameplay.discipline_key();
     let class = kit_of(
         input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0,
         &discipline,
@@ -1872,16 +1862,16 @@ fn arm(
                     .and_then(fmt_swtor::gom::known::aggro_radius_metres)
                     .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
                 for problem in &fight.kit.problems {
-                    game.log.push(format!("abilities: {record}: {problem}"));
+                    log.push(format!("abilities: {record}: {problem}"));
                 }
-                game.log.push(format!(
+                log.push(format!(
                     "abilities: {record}: level {}, {} health",
                     fight.level,
                     fight.max_hp / 100
                 ));
                 foes.insert(record.to_string(), (fight, (aggro * 100.0) as i32));
             }
-            Err(error) => game.log.push(format!("abilities: {record}: {error}")),
+            Err(error) => log.push(format!("abilities: {record}: {error}")),
         }
     }
     marks.mark("foe kits");
@@ -1916,15 +1906,13 @@ fn arm(
             }
             action_table = Some(table);
         }
-        Err(error) => game
-            .log
-            .push(format!("abilities: no action table: {error}")),
+        Err(error) => log.push(format!("abilities: no action table: {error}")),
     }
     marks.mark("clips");
     // Every enemy record, for the spawner's list.
-    commands.insert_resource(spawner::EnemyList {
+    let enemies = spawner::EnemyList {
         records: spawner::enemy_records(&catalog),
-    });
+    };
     let armory = Armory {
         player: std::sync::Mutex::new(std::collections::HashMap::new()),
         foes,
@@ -1955,23 +1943,135 @@ fn arm(
     // Started once the area is up (`start_pending_sounds`): run beside the
     // area's build, the reading competed with it for the disk and the cores
     // and slowed it by seconds.
-    commands.insert_resource(PendingSounds {
+    let sounds = PendingSounds {
         install: install.clone(),
         catalog: armory.catalog.clone(),
         wanted,
-    });
+    };
     marks.mark("sounds");
+    ArmPrep {
+        armory,
+        armed_count: armed.as_ref().map_or(0, |kit| kit.abilities.len()),
+        enemies,
+        sounds,
+        log,
+        marks: marks.line("arm"),
+        started,
+        install,
+        loadout,
+        discipline,
+    }
+}
+
+/// What [`prepare_arm`] read, for [`arm`] to hand out.
+struct ArmPrep {
+    armory: Armory,
+    armed_count: usize,
+    enemies: spawner::EnemyList,
+    sounds: PendingSounds,
+    log: Vec<String>,
+    marks: String,
+    started: std::time::Instant,
+    install: std::sync::Arc<tor_vfs::Install>,
+    loadout: usize,
+    discipline: String,
+}
+
+/// The fight's abilities being read on a worker while the loading screen is
+/// up: done in [`arm`]'s frame, the reading froze the loading screen for
+/// about a second (Korriban: 1.0 s, of it 0.6 s the player's kit).
+#[derive(Resource)]
+struct ArmBuild(bevy::tasks::Task<ArmPrep>);
+
+/// [`ArmBuild`]'s answer, waiting for [`arm`].
+#[derive(Resource)]
+struct ArmReady(std::sync::Mutex<Option<ArmPrep>>);
+
+/// Starts [`ArmBuild`] once an area is loading and the catalog is ready.
+fn start_arm_build(
+    mut commands: Commands,
+    load: Option<Res<AreaLoad>>,
+    build: Option<Res<ArmBuild>>,
+    ready: Option<Res<ArmReady>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    game: Res<Game>,
+) {
+    if load.is_none() || build.is_some() || ready.is_some() {
+        return;
+    }
+    let (Some(install), Some(catalog)) = (shared_install, shared_catalog) else {
+        return;
+    };
+    let (install, catalog) = (install.0.clone(), catalog.0.clone());
+    let loadout = game.menu.gameplay.loadout;
+    let discipline = game.menu.gameplay.discipline_key().to_string();
+    commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        prepare_arm(install, catalog, loadout, discipline)
+    })));
+}
+
+/// Hands [`ArmBuild`]'s answer to [`arm`].
+fn finish_arm_build(mut commands: Commands, build: Option<ResMut<ArmBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(prep) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(ArmReady(std::sync::Mutex::new(Some(prep))));
+        commands.remove_resource::<ArmBuild>();
+    }
+}
+
+/// Arms the player with the chosen loadout and each practice foe with its
+/// record's own abilities and health, from [`ArmReady`] when the worker read
+/// them, else reading them here. With no install, the stand-in abilities
+/// stay.
+fn arm(
+    mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    ready: Option<Res<ArmReady>>,
+    mut game: ResMut<Game>,
+) {
+    let ready = ready.and_then(|r| r.0.lock().ok().and_then(|mut p| p.take()));
+    commands.remove_resource::<ArmReady>();
+    let prep = match ready {
+        Some(prep) => prep,
+        None => {
+            let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
+                game.log
+                    .push("abilities: no game install, so the stand-in abilities stay".into());
+                return;
+            };
+            let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
+            let loadout = game.menu.gameplay.loadout;
+            let discipline = game.menu.gameplay.discipline_key().to_string();
+            prepare_arm(install, catalog, loadout, discipline)
+        }
+    };
+    let ArmPrep {
+        armory,
+        armed_count,
+        enemies,
+        sounds,
+        log,
+        marks,
+        started,
+        install,
+        loadout,
+        discipline,
+    } = prep;
+    game.log.extend(log);
+    commands.insert_resource(enemies);
+    commands.insert_resource(sounds);
     arm_player(&mut game, &armory, &install, loadout, &discipline);
     arm_foes(&mut game, &armory);
     let line = format!(
-        "abilities: {} player abilities and {} foe kits read in {:.1} s",
-        armed.as_ref().map_or(0, |kit| kit.abilities.len()),
+        "abilities: {armed_count} player abilities and {} foe kits read in {:.1} s",
         armory.foes.len(),
         started.elapsed().as_secs_f32()
     );
     println!("{line}");
     game.log.push(line);
-    info!("{}", marks.line("arm"));
+    info!("{marks}");
     commands.insert_resource(armory);
 }
 
@@ -3839,6 +3939,8 @@ struct PendingAreaNpcs {
     looks_enabled: bool,
     sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
     clip_names: Option<String>,
+    /// `clip_names`, shared with the look workers once known.
+    shared_clip_names: Option<std::sync::Arc<String>>,
     placed_looks: Vec<(String, Vec3, String)>,
     look_library: viewer::materials::Library,
     mesh_cache: viewer_bodies::OutfitMeshCache,
@@ -3854,6 +3956,14 @@ struct PendingAreaNpcs {
 struct NpcLookRead {
     look: Result<viewer_bodies::AreaLook, String>,
     libraries: Vec<(swtor_world::materials::Library, usize)>,
+    /// Its head and hands, painted on the worker too.
+    skins: Vec<viewer::materials::PreparedSkin>,
+    /// The images for its libraries' maps, mips and all.
+    images: Vec<((usize, bool), Image)>,
+    /// Its body type's skeleton and clips, when the area had not loaded that
+    /// body type yet (~130 ms on the main thread), with the clip-name list
+    /// it used.
+    body: Option<(String, Result<AnimationSet, String>, std::sync::Arc<String>)>,
 }
 
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
@@ -4806,7 +4916,13 @@ struct LoadingTitle;
 fn run_area_startup(world: &mut bevy::ecs::world::World) {
     // The catalog's worker is still going: the loading screen keeps
     // drawing until it is done.
-    if world.contains_resource::<CatalogBuild>() || world.contains_resource::<ClipsBuild>() {
+    // The abilities are read on a worker too (`ArmBuild`), started once
+    // the catalog is ready: with an install, wait for its answer.
+    if world.contains_resource::<CatalogBuild>()
+        || world.contains_resource::<ClipsBuild>()
+        || world.contains_resource::<ArmBuild>()
+        || (world.contains_resource::<viewer::SharedInstall>() && !world.contains_resource::<ArmReady>())
+    {
         return;
     }
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
@@ -6007,6 +6123,7 @@ fn show_area(
                             stream_radius,
                             looks_enabled: looks,
                             sets: sets.clone(),
+                            shared_clip_names: clip_names.clone().map(std::sync::Arc::new),
                             clip_names: clip_names.clone(),
                             placed_looks,
                             look_library,
@@ -6712,6 +6829,7 @@ fn stream_area_npcs(
         looks_enabled,
         sets,
         clip_names,
+        shared_clip_names,
         placed_looks,
         look_library,
         mesh_cache,
@@ -6724,8 +6842,23 @@ fn stream_area_npcs(
         .iter_mut()
         .filter_map(|(name, task)| {
             bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|made| {
-                for (mut lib, _) in made.libraries {
-                    look_library.absorb(&mut lib);
+                look_library.absorb_with_images(
+                    made.libraries.into_iter().map(|(lib, _)| lib).collect(),
+                    made.images,
+                );
+                look_library.add_prepared(made.skins);
+                if let Some((body, set, names)) = made.body {
+                    if clip_names.is_none() {
+                        *clip_names = Some((*names).clone());
+                        *shared_clip_names = Some(names);
+                    }
+                    match set {
+                        Ok(set) => {
+                            sets.entry(body).or_insert(Some(std::sync::Arc::new(set)));
+                        }
+                        // Left for `body_set`, which logs why.
+                        Err(_) => {}
+                    }
                 }
                 read.insert(name.clone(), made.look);
                 name.clone()
@@ -6743,13 +6876,33 @@ fn stream_area_npcs(
                 continue;
             }
             let (install, catalog, spawner) = (install.clone(), catalog.clone(), spawner.clone());
+            let known: std::collections::HashSet<String> = sets.keys().cloned().collect();
+            let names = shared_clip_names.clone();
             reading.insert(
                 spawner.name.clone(),
                 bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
                     let look = viewer_bodies::read_area_look(&install, &catalog, &spawner);
                     let jobs: Vec<_> = look.as_ref().map(|l| l.material_jobs()).unwrap_or_default();
                     let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
-                    NpcLookRead { look, libraries }
+                    let skins = look
+                        .as_ref()
+                        .map(|l| viewer_bodies::prepare_look_skins(&install, l))
+                        .unwrap_or_default();
+                    let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
+                    let images = viewer::materials::prebuild_images(&maps);
+                    let body = look
+                        .as_ref()
+                        .ok()
+                        .map(|l| l.outfit.body_type.clone())
+                        .filter(|body| !known.contains(body))
+                        .map(|body| {
+                            let names = names.unwrap_or_else(|| {
+                                std::sync::Arc::new(swtor_world::clips::game_clip_names(&install))
+                            });
+                            let set = viewer_bodies::body_type_set(&install, &names, &body);
+                            (body, set, names)
+                        });
+                    NpcLookRead { look, libraries, skins, images, body }
                 }),
             );
         }
