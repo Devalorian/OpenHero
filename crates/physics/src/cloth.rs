@@ -380,6 +380,13 @@ impl Sim {
                 )
             })
             .collect();
+        // The widest radius each capsule pushes any particle to.
+        let reaches: Vec<f32> = self
+            .cloth
+            .capsules
+            .iter()
+            .map(|c| c.per_particle.iter().copied().fold(0.0, f32::max))
+            .collect();
 
         let carried_world: Vec<Option<Vec3>> = self
             .cloth
@@ -399,7 +406,9 @@ impl Sim {
             .collect();
 
         let total = seconds.min(0.1);
-        let count = (total / self.max_step).ceil().max(1.0) as usize;
+        // A step may run 2% past `max_step`, so a 60 Hz frame that lasts a
+        // hair over 1/60 s takes two steps instead of three.
+        let count = (total / (self.max_step * 1.02)).ceil().max(1.0) as usize;
         let dt = total / count as f32;
         let effective_damping = self.damping + self.cloth.drag.max(0.0);
         let keep = (-effective_damping * dt).exp();
@@ -508,7 +517,24 @@ impl Sim {
                         self.pos[i] = self.pos[a] + clamped * len;
                     }
                 }
-                for (c, &(ca, cb)) in self.cloth.capsules.iter().zip(&ends) {
+                // The cloth's box, rebuilt after any capsule moves a particle.
+                let mut bounds: Option<(Vec3, Vec3)> = None;
+                for ((c, &(ca, cb)), &reach) in self.cloth.capsules.iter().zip(&ends).zip(&reaches) {
+                    // A capsule whose box, grown by the widest radius it
+                    // meets, misses the cloth's box cannot touch a particle
+                    // or a link (a link lies inside the particles' box), so
+                    // its tests are skipped: hair never reaches the knees.
+                    let (lo, hi) = *bounds.get_or_insert_with(|| {
+                        self.pos.iter().fold(
+                            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                            |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+                        )
+                    });
+                    let grow = Vec3::splat(reach);
+                    if lo.cmpgt(ca.max(cb) + grow).any() || hi.cmplt(ca.min(cb) - grow).any() {
+                        continue;
+                    }
+                    bounds = None;
                     for (i, p) in self.pos.iter_mut().enumerate() {
                         if self.cloth.bones[i].pinned {
                             continue;
@@ -545,6 +571,14 @@ impl Sim {
                             continue;
                         }
                         let (pa, pb) = (self.pos[link.a], self.pos[link.b]);
+                        // A link whose box misses the capsule's box grown by
+                        // `r` is farther than `r` from it.
+                        let grow = Vec3::splat(r);
+                        if pa.min(pb).cmpgt(ca.max(cb) + grow).any()
+                            || pa.max(pb).cmplt(ca.min(cb) - grow).any()
+                        {
+                            continue;
+                        }
                         let (on_link, on_cap) = closest_segments(pa, pb, ca, cb);
                         let out = on_link - on_cap;
                         let d = out.length();

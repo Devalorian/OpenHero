@@ -1560,6 +1560,27 @@ pub const MAP_NAME: u64 = 0x4000_0000_6225_006b;
 pub const MAP_PAGE_MIN_COORD: u64 = 0x4000_0000_6225_006f;
 pub const MAP_PAGE_MAX_COORD: u64 = 0x4000_0000_6225_0070;
 pub const MAP_PAGE_MINI_MAX_COORD: u64 = 0x4000_0004_0ccc_4256;
+/// A page's own id: FNV-1a (64-bit) of its `mapName` in upper case.
+pub const MAP_PAGE_ID: u64 = 0x4000_001c_bafd_9c83;
+/// The id of the page this one sits in (an interior's parent is the
+/// overworld); absent on the area's top page.
+pub const MAP_PAGE_PARENT: u64 = 0x4000_001c_bafd_9c86;
+/// The trigger boxes that show this page: a map from each box's name hash
+/// (FNV-1a of the instance name in upper case) to `true`. A box's name need
+/// not be the page's (`map_int_jedi_temple_fl01` shows
+/// `map_int_jedi_temple_floor01`).
+pub const MAP_PAGE_TRIGGERS: u64 = 0x4000_0030_679d_7330;
+
+/// The hash `mapdata` files names under: FNV-1a (64-bit) of the name in upper
+/// case.
+pub fn map_name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= u64::from(b.to_ascii_uppercase());
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
 pub const MAP_PAGE_MINI_MIN_COORD: u64 = 0x4000_0004_0ccc_4257;
 pub const MAP_MOUNT_ALLOWED: u64 = 0x4000_0010_7abb_7447;
 pub const MAP_IS_HEROIC: u64 = 0x4000_001c_eea5_de83;
@@ -1572,6 +1593,12 @@ pub struct MapPage {
     pub max_coord: Option<[f32; 3]>,
     pub mini_min_coord: Option<[f32; 3]>,
     pub mini_max_coord: Option<[f32; 3]>,
+    /// [`MAP_PAGE_ID`].
+    pub id: Option<u64>,
+    /// [`MAP_PAGE_PARENT`].
+    pub parent: Option<u64>,
+    /// [`MAP_PAGE_TRIGGERS`]: the name hashes of the boxes that show it.
+    pub triggers: Vec<u64>,
 }
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
@@ -1622,6 +1649,17 @@ impl WorldAreaMeta {
                                 }
                                 (MAP_PAGE_MINI_MAX_COORD, Value::Vec3(v)) => {
                                     page.mini_max_coord = Some(*v)
+                                }
+                                (MAP_PAGE_ID, Value::Int(v)) => page.id = Some(*v as u64),
+                                (MAP_PAGE_PARENT, Value::Int(v)) => page.parent = Some(*v as u64),
+                                (MAP_PAGE_TRIGGERS, Value::Map(entries)) => {
+                                    page.triggers = entries
+                                        .iter()
+                                        .filter_map(|(k, _)| match k {
+                                            Value::Int(h) => Some(*h as u64),
+                                            _ => None,
+                                        })
+                                        .collect();
                                 }
                                 _ => {}
                             }

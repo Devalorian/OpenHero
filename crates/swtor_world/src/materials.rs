@@ -571,6 +571,8 @@ pub enum Alpha {
     Blend,
     /// Additive glow (cockpit glass, holograms, animated displays).
     Add,
+    /// Multiplies into what is behind it: baked ambient-occlusion decals.
+    Multiply,
 }
 
 /// How a material draws, read from its `.mat` without decoding a texture:
@@ -1020,6 +1022,8 @@ impl Library {
         };
         let alpha_mode = if material.additive() {
             Alpha::Add
+        } else if material.multiply() {
+            Alpha::Multiply
         } else {
             alpha(&look)
         };
@@ -1059,7 +1063,9 @@ impl Library {
             hdr_gain,
             alpha: alpha_mode,
             two_sided: look.two_sided,
-            unlit: look.glows,
+            // A multiply decal's texture is the darkening itself: lighting
+            // it would darken the floor twice.
+            unlit: look.glows || alpha_mode == Alpha::Multiply,
             skydome: is_skydome,
             recolour: recoloured,
             sampler,
@@ -1460,6 +1466,8 @@ pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
     Some(Surface {
         alpha: if material.additive() {
             Alpha::Add
+        } else if material.multiply() {
+            Alpha::Multiply
         } else {
             alpha(&look)
         },

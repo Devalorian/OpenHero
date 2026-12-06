@@ -258,6 +258,85 @@ impl PropBudget {
     }
 }
 
+impl PropBudget {
+    /// [`PropBudget::select`], then also keeps every prop that holds up a
+    /// kept one (`supports`, from [`supports`]), however small or far it is,
+    /// so a kept tree never stands on a planter the budget dropped.
+    pub fn select_supported(
+        &self,
+        eye: [f32; 3],
+        boxes: &[Box3],
+        supports: &[Vec<u32>],
+        keep: &mut Vec<bool>,
+    ) {
+        self.select(eye, boxes, keep);
+        if supports.len() != boxes.len() {
+            return;
+        }
+        let mut stack: Vec<u32> = (0..boxes.len() as u32).filter(|&i| keep[i as usize]).collect();
+        while let Some(i) = stack.pop() {
+            for &s in &supports[i as usize] {
+                if !keep[s as usize] {
+                    keep[s as usize] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+}
+
+/// How far below a prop's base, and how far above it, another prop's top may
+/// end and still hold it up. A trunk is sunk into its planter's soil.
+const SUPPORT_BELOW: f32 = 0.3;
+const SUPPORT_ABOVE: f32 = 1.5;
+/// XZ cell size of the grid [`supports`] searches, in metres.
+const SUPPORT_CELL: f32 = 4.0;
+
+/// For each box, the boxes that hold it up: a prop smaller than a structure
+/// (diagonal under 12 m, the ones a budget can drop) that lies under the
+/// box's middle and whose top ends near the box's base. A tree's planter, a
+/// lamp's plinth.
+pub fn supports(boxes: &[Box3]) -> Vec<Vec<u32>> {
+    let cell = |v: f32| (v / SUPPORT_CELL).floor() as i32;
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> =
+        std::collections::HashMap::new();
+    for (i, b) in boxes.iter().enumerate() {
+        let d = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= 12.0 * 12.0 || !d.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        for x in cell(b.min[0])..=cell(b.max[0]) {
+            for z in cell(b.min[2])..=cell(b.max[2]) {
+                grid.entry((x, z)).or_default().push(i as u32);
+            }
+        }
+    }
+    boxes
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (cx, cz) = ((a.min[0] + a.max[0]) * 0.5, (a.min[2] + a.max[2]) * 0.5);
+            let Some(near) = grid.get(&(cell(cx), cell(cz))) else {
+                return Vec::new();
+            };
+            near.iter()
+                .copied()
+                .filter(|&s| {
+                    let b = &boxes[s as usize];
+                    s as usize != i
+                        && b.min[0] <= cx
+                        && cx <= b.max[0]
+                        && b.min[2] <= cz
+                        && cz <= b.max[2]
+                        && b.min[1] < a.min[1]
+                        && b.max[1] >= a.min[1] - SUPPORT_BELOW
+                        && b.max[1] <= a.min[1] + SUPPORT_ABOVE
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// A box a structure fills, in world space but turned as its placement turns
 /// it: the shape the grid rasters. It is the mesh's own box, not the larger
 /// axis-aligned one, so turning a prop never makes it hide more than it is.
@@ -766,6 +845,26 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kept_tree_keeps_the_planter_it_stands_on() {
+        // A tree (a structure, kept first) stands in a planter 30 m off; a
+        // budget of two is filled by the tree and a nearer crate.
+        let tree = Box3::new([26.0, 0.6, -4.0], [34.0, 14.0, 4.0]);
+        let planter = Box3::new([29.0, 0.0, -1.0], [31.0, 0.8, 1.0]);
+        let crate_ = Box3::new([4.0, 0.0, -1.0], [6.0, 2.0, 1.0]);
+        let elsewhere = Box3::new([60.0, 0.0, 60.0], [62.0, 0.8, 62.0]);
+        let boxes = [tree, planter, crate_, elsewhere];
+        let held = supports(&boxes);
+        assert_eq!(held[0], vec![1]);
+        assert!(held[1].is_empty() && held[2].is_empty());
+        let budget = PropBudget { draw_distance: 0.0, max_visible: 2 };
+        let mut keep = Vec::new();
+        budget.select([0.0, 1.7, 0.0], &boxes, &mut keep);
+        assert_eq!(keep, vec![true, false, true, false]);
+        budget.select_supported([0.0, 1.7, 0.0], &boxes, &held, &mut keep);
+        assert_eq!(keep, vec![true, true, true, false]);
+    }
+
     use super::*;
 
     /// Looking down Bevy's -z from the origin, a 60 degree lens at 16:9.

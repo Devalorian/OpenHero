@@ -30,6 +30,8 @@ pub enum Row {
     HudScale,
     /// Whether hair, skirts and robes move with physics or hold the pose.
     ClothPhysics,
+    /// How many placed props an area draws at once ([`PROP_DETAIL`]).
+    PropDetail,
     /// Whether the player takes no damage in combat.
     GodMode,
     /// Whether a simple AI plays the player's character, so a fight can be
@@ -73,6 +75,7 @@ pub const ROWS: &[Row] = &[
     Row::HudLayout,
     Row::HudScale,
     Row::ClothPhysics,
+    Row::PropDetail,
     Row::GodMode,
     Row::Autoplay,
     Row::SpawnEnemy,
@@ -470,6 +473,18 @@ pub const DISCIPLINES: [&[Discipline]; 8] = [
     ],
 ];
 
+/// Prop detail levels: the settings name, the name on screen, and how many
+/// placed props an area draws at once (0: every prop in draw distance).
+/// Tython's Jedi Temple has about 6,300 props in draw distance.
+pub const PROP_DETAIL: [(&str, &str, usize); 4] = [
+    ("low", "Low", 3000),
+    ("medium", "Medium", 6000),
+    ("high", "High", 10000),
+    ("ultra", "Ultra", 0),
+];
+/// [`PROP_DETAIL`]'s default: High.
+pub const DEFAULT_PROP_DETAIL: usize = 2;
+
 /// The play settings the options screen changes and `gameplay.txt` keeps:
 /// the class loadout, its discipline, and whether hair and cloth move with
 /// physics.
@@ -481,6 +496,8 @@ pub struct Gameplay {
     pub discipline: usize,
     /// Hair, skirts and robes move with physics when this is on.
     pub cloth_physics: bool,
+    /// Index into [`PROP_DETAIL`].
+    pub prop_detail: usize,
     /// When true, the player cannot lose health or die in combat.
     pub god_mode: bool,
     /// When true, a simple AI picks the player's targets, walks the player
@@ -494,6 +511,7 @@ impl Default for Gameplay {
             loadout: 0,
             discipline: 0,
             cloth_physics: true,
+            prop_detail: DEFAULT_PROP_DETAIL,
             god_mode: false,
             autoplay: false,
         }
@@ -540,13 +558,29 @@ impl Gameplay {
         format!("{} ({})", d.name, d.advanced_name)
     }
 
+    /// The prop detail level's settings name, such as `high`.
+    pub fn prop_detail_key(self) -> &'static str {
+        PROP_DETAIL[self.prop_detail.min(PROP_DETAIL.len() - 1)].0
+    }
+
+    /// The prop detail level's name on screen, such as "High".
+    pub fn prop_detail_name(self) -> &'static str {
+        PROP_DETAIL[self.prop_detail.min(PROP_DETAIL.len() - 1)].1
+    }
+
+    /// How many props the prop detail level draws at once (0: no cap).
+    pub fn prop_budget(self) -> usize {
+        PROP_DETAIL[self.prop_detail.min(PROP_DETAIL.len() - 1)].2
+    }
+
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\nautoplay {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\nprop_detail {}\ngod_mode {}\nautoplay {}\n",
             self.loadout_key(),
             self.discipline_key(),
             u8::from(self.cloth_physics),
+            self.prop_detail_key(),
             u8::from(self.god_mode),
             u8::from(self.autoplay)
         )
@@ -570,6 +604,11 @@ impl Gameplay {
                 }
                 "discipline" => discipline = Some(value.to_string()),
                 "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
+                "prop_detail" => {
+                    if let Some(i) = PROP_DETAIL.iter().position(|(k, _, _)| *k == value) {
+                        out.prop_detail = i;
+                    }
+                }
                 "god_mode" => out.god_mode = value == "1" || value == "true",
                 "autoplay" => out.autoplay = value == "1" || value == "true",
                 _ => {}
@@ -744,6 +783,8 @@ pub enum Outcome {
     LoadoutChanged,
     /// Hair and cloth physics was turned on or off.
     ClothChanged,
+    /// The prop detail level changed.
+    PropDetailChanged,
     /// Player god mode was turned on or off.
     GodModeChanged,
     /// The player's autoplay was turned on or off.
@@ -861,6 +902,17 @@ impl Menu {
                 };
                 return Outcome::ClothChanged;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PropDetail => {
+                let n = PROP_DETAIL.len();
+                let cur = self.gameplay.prop_detail.min(n - 1);
+                self.gameplay.prop_detail = if sign > 0.0 { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.dirty = true;
+                self.note = format!(
+                    "Prop detail: {}.",
+                    self.gameplay.prop_detail_name()
+                );
+                return Outcome::PropDetailChanged;
+            }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::GodMode => {
                 self.gameplay.god_mode = !self.gameplay.god_mode;
                 self.dirty = true;
@@ -948,6 +1000,7 @@ impl Menu {
                 | Row::SpeakerColour
                 | Row::Loadout
                 | Row::ClothPhysics
+                | Row::PropDetail
                 | Row::GodMode
                 | Row::Autoplay
                 | Row::ConversationSharpen
@@ -1049,6 +1102,10 @@ impl Menu {
             Row::ClothPhysics => (
                 "Hair and cloth physics".into(),
                 on_off(self.gameplay.cloth_physics).into(),
+            ),
+            Row::PropDetail => (
+                "Prop detail".into(),
+                self.gameplay.prop_detail_name().into(),
             ),
             Row::GodMode => (
                 "God mode (player)".into(),
@@ -1247,6 +1304,7 @@ mod tests {
             loadout: 1,
             discipline: 2,
             cloth_physics: false,
+            prop_detail: 0,
             god_mode: true,
             autoplay: true,
         };

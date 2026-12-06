@@ -18,7 +18,10 @@ use fmt_swtor::gr2;
 use fmt_swtor::math::{Quat, V3};
 
 use crate::areas::{Placed, read_model};
-use crate::catalog::{PrototypeSource, as_text, field, object_field, rows, spawned_records_from};
+use crate::catalog::{
+    PrototypeSource, SPAWNER_ROWS, as_text, field, object_field, rows, spawned_records_from,
+    spawner_fields_from,
+};
 use crate::spawners::{GR2_TO_METRES, Spawner, SpawnerKind, placement_turn};
 
 /// Field ids of `plc.` and `dyn.` records, named as the field census names
@@ -37,6 +40,77 @@ const DYN_STATE_NAMES: u64 = 0x4000_0004_950f_607c;
 /// belong to no room file.
 pub const PLACEABLE_ROOM: &str = "placeables";
 
+/// The room name of a placeable that moves around a looping path
+/// ([`placeable_loops`]): it is drawn where the path has it, and walking
+/// never collides with it.
+pub const MOVING_PLACEABLE_ROOM: &str = "placeables_moving";
+
+/// A spawn row's path names (`pth.` names of the area's `area.dat` paths).
+const SPAWN_ROW_PATHS: u64 = 0x4000_0002_aa61_0b70;
+
+/// A closed path a placeable travels: each point's place (metres, Bevy
+/// space) and turn (degrees, (pitch, yaw, roll) as a placement stores it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathLoop {
+    pub points: Vec<([f32; 3], [f32; 3])>,
+}
+
+/// Placeable spawners whose spawn row names a closed (`circular`) path of
+/// the area, with that path: where each spawner stands (metres), and the
+/// loop. Tython's Jedi Temple holocrons are such placeables
+/// (`plc.location.tython.elevator.elev_poi04_jedi_temple_*`): the big one
+/// hovers over its pedestal and two small ones circle it, while their
+/// spawners stand inside the pedestal. A lift's path is open, so a lift
+/// stays where it stands.
+pub fn placeable_loops(
+    source: &dyn PrototypeSource,
+    spawners: &[Spawner],
+    paths: &[fmt_swtor::area::Path],
+) -> Vec<([f32; 3], PathLoop)> {
+    let by_name: HashMap<String, &fmt_swtor::area::Path> = paths
+        .iter()
+        .filter(|p| p.circular && p.points.len() >= 2)
+        .map(|p| (p.fqn.to_ascii_lowercase(), p))
+        .collect();
+    if by_name.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![];
+    for spawner in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
+        let Ok(fields) = spawner_fields_from(source, spawner) else {
+            continue;
+        };
+        let Some(list) = field(&fields, SPAWNER_ROWS) else {
+            continue;
+        };
+        let path = rows(list).into_iter().find_map(|row| {
+            let names = object_field(row, SPAWN_ROW_PATHS)?;
+            rows(names)
+                .into_iter()
+                .filter_map(as_text)
+                .find_map(|name| by_name.get(&name.to_ascii_lowercase()).copied())
+        });
+        if let Some(path) = path {
+            out.push((
+                spawner.position,
+                PathLoop {
+                    points: path
+                        .points
+                        .iter()
+                        .map(|pt| {
+                            (
+                                pt.position.map(|x| x * GR2_TO_METRES),
+                                pt.rotation.map(f32::to_degrees),
+                            )
+                        })
+                        .collect(),
+                },
+            ));
+        }
+    }
+    out
+}
+
 /// The room name of a placeable whose record shows one fixed model (its
 /// `plcModel` is a model path, not a `dyn.` record with states). Such a
 /// placeable has nothing to open: a terminal, a console, or the player
@@ -53,7 +127,7 @@ pub const FIXED_PLACEABLE_ROOM: &str = "placeables_fixed";
 /// which `dyn.` placeables block the player in the game, once door states
 /// are read.
 pub fn blocks_walking(placed: &Placed) -> bool {
-    placed.room != PLACEABLE_ROOM
+    placed.room != PLACEABLE_ROOM && placed.room != MOVING_PLACEABLE_ROOM
 }
 
 /// One model a placeable shows: its path, and its offset, turn and scale

@@ -356,7 +356,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, animate_water, stream_area_npcs)
+        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, animate_water, move_on_paths, stream_area_npcs)
             .chain()
             .in_set(Stage::World),
     )
@@ -3643,6 +3643,55 @@ struct AreaProp {
     occluder: Option<Occluder>,
 }
 
+/// A placeable that travels a looping path ([`swtor_world::placeables::placeable_loops`]).
+#[derive(Component)]
+struct PathMover {
+    path: std::sync::Arc<swtor_world::placeables::PathLoop>,
+    scale: Vec3,
+}
+
+/// How long a path mover takes from one point to the next, in seconds.
+/// [verify] The path holds no speed; this is close to the Jedi Temple
+/// holocrons' slow drift in the game.
+const PATH_SEGMENT_SECONDS: f32 = 8.0;
+
+/// Where a looping path has its traveller `t` seconds in: a smooth curve
+/// through the points (Catmull-Rom), turned between each point's turn.
+fn path_pose(points: &[([f32; 3], [f32; 3])], t: f32) -> (Vec3, Quat) {
+    let n = points.len();
+    if n == 0 {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    }
+    if n == 1 {
+        return (Vec3::from(points[0].0), viewer::model::placement_rotation(points[0].1));
+    }
+    let u = (t / PATH_SEGMENT_SECONDS).rem_euclid(n as f32);
+    let i = (u.floor() as usize) % n;
+    let f = u - u.floor();
+    let p = |k: usize| Vec3::from(points[(i + n + k - 1) % n].0);
+    let (p0, p1, p2, p3) = (p(0), p(1), p(2), p(3));
+    let (f2, f3) = (f * f, f * f * f);
+    let at = 0.5
+        * ((2.0 * p1)
+            + (p2 - p0) * f
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+            + (3.0 * p1 - p0 - 3.0 * p2 + p3) * f3);
+    let a = viewer::model::placement_rotation(points[i].1);
+    let b = viewer::model::placement_rotation(points[(i + 1) % n].1);
+    (at, a.slerp(b, f))
+}
+
+/// Moves every [`PathMover`] to where its loop has it now.
+fn move_on_paths(time: Res<Time>, mut movers: Query<(&PathMover, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (mover, mut transform) in &mut movers {
+        let (at, turn) = path_pose(&mover.path.points, t);
+        *transform = Transform::from_translation(at)
+            .with_rotation(turn)
+            .with_scale(mover.scale);
+    }
+}
+
 /// XZ cell size in metres for spatial chunk streaming of regular area props.
 const PROP_CHUNK_SIZE: f32 = 80.0;
 
@@ -4647,6 +4696,17 @@ fn choose_start(
             ) {
                 taxi.rotation[1] += turn;
             }
+            // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees): start at that
+            // spot instead of the taxi's, to look at one place.
+            if let (Some(taxi), Ok(at)) = (spawn.as_mut(), std::env::var("OPENHERO_SPAWN_AT")) {
+                let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() >= 3 {
+                    taxi.position = [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0];
+                    if let Some(yaw) = v.get(3) {
+                        taxi.rotation[1] = *yaw;
+                    }
+                }
+            }
             begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
@@ -4922,13 +4982,43 @@ fn show_area(
             } else {
                 viewer::model::area_spawners(&install, &id)
             };
+            // Placeables that travel a looping path, by their index in
+            // `placed`; drawn on their own and moved by `move_on_paths`.
+            let mut movers: std::collections::HashMap<usize, std::sync::Arc<swtor_world::placeables::PathLoop>> =
+                std::collections::HashMap::new();
             if let Ok(spawners) = &spawner_list {
                 let source = swtor_world::catalog::InstallSource {
                     catalog: &catalog,
                     install: &install,
                 };
-                let (models, missing) =
+                let (mut models, missing) =
                     swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let area_paths = if let Some(parsed) = parsed_area.as_deref()
+                    && parsed.0.area_id == id
+                {
+                    parsed.0.area.paths.clone()
+                } else {
+                    install
+                        .read(&format!("/resources/world/areas/{id}/area.dat"))
+                        .and_then(Result::ok)
+                        .and_then(|bytes| fmt_swtor::area::read_area(&bytes).ok())
+                        .map(|area| area.paths)
+                        .unwrap_or_default()
+                };
+                let loops = swtor_world::placeables::placeable_loops(&source, spawners, &area_paths);
+                for (i, model) in models.iter_mut().enumerate() {
+                    let at = Vec3::from(model.position);
+                    if let Some((_, path_loop)) = loops
+                        .iter()
+                        .find(|(spawner, _)| Vec3::from(*spawner).distance_squared(at) < 1e-4)
+                    {
+                        model.room = swtor_world::placeables::MOVING_PLACEABLE_ROOM.to_string();
+                        movers.insert(placed.len() + i, std::sync::Arc::new(path_loop.clone()));
+                    }
+                }
+                if !movers.is_empty() {
+                    println!("area {id}: {} placeable(s) move along looping paths", movers.len());
+                }
                 let line = format!(
                     "area {id}: {} placeable model(s) placed; {} placeable(s) without a model",
                     models.len(),
@@ -5353,6 +5443,28 @@ fn show_area(
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
+                // A placeable on a looping path is drawn on its own, outside
+                // the prop budget and streaming, which assume a fixed place.
+                if let Some(path_loop) = movers.get(&part.placement) {
+                    let material = part
+                        .material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone());
+                    let mut ent = commands.spawn((
+                        Mesh3d(mesh_handle.clone()),
+                        MeshMaterial3d(material),
+                        transform,
+                        PathMover {
+                            path: path_loop.clone(),
+                            scale: Vec3::from(placement.scale),
+                        },
+                    ));
+                    if let Some(aabb) = *mesh_aabb {
+                        ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                    }
+                    continue;
+                }
                 if !manage_props {
                     // Culling and occlusion both off: draw and decode everything up front.
                     let material = part
@@ -6221,12 +6333,22 @@ fn occlude(
     mut last_view: Local<Option<([f32; 3], [f32; 4], f32, f32, usize)>>,
     mut had_pending_reveals: Local<bool>,
     mut last_occluder_count: Local<usize>,
+    // What holds up each prop, for the props as they stand (keyed by which
+    // entities are streamed in).
+    mut held: Local<(u64, Vec<Vec<u32>>)>,
 ) {
     let _slow = SlowSystem::new("occlude");
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
     };
+    // The options' prop detail, unless `OPENHERO_PROP_BUDGET` sets it. A
+    // change chooses the props again at once.
+    let budget = viewer::prop_budget_override().unwrap_or_else(|| game.menu.gameplay.prop_budget());
+    if budget != area.prop_budget {
+        area.prop_budget = budget;
+        *last_view = None;
+    }
     if !area.enabled && area.draw_distance <= 0.0 && area.prop_budget == 0 {
         return;
     }
@@ -6287,11 +6409,26 @@ fn occlude(
     } else {
         boxes.clear();
         boxes.extend(props.iter().map(|(_, prop, _, _)| prop.bounds));
+        // Rebuilt only when props stream in or out.
+        let key = props.iter().fold(boxes.len() as u64, |h, (entity, _, _, _)| {
+            (h ^ entity.to_bits()).wrapping_mul(0x100_0000_01b3)
+        });
+        if held.0 != key || held.1.len() != boxes.len() {
+            let started = std::time::Instant::now();
+            *held = (key, swtor_world::occlusion::supports(&boxes));
+            if viewer_bodies::hitch_log() {
+                eprintln!(
+                    "occlude: support links for {} props in {:.1} ms",
+                    boxes.len(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
         PropBudget {
             draw_distance: area.draw_distance,
             max_visible: area.prop_budget,
         }
-        .select(eye, &boxes, &mut keep);
+        .select_supported(eye, &boxes, &held.1, &mut keep);
 
         let mut grid = area.enabled.then(|| {
             let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
@@ -7912,6 +8049,8 @@ fn menu_input(
             }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
+            // `occlude` reads the level from the menu.
+            Outcome::PropDetailChanged => {}
             // The sim step reads the setting from the menu every tick.
             Outcome::AutoplayChanged => {
                 if !g.menu.gameplay.autoplay {
@@ -10819,5 +10958,26 @@ mod animation_tests {
     fn a_sequence_frame_keeps_its_folder_and_extension() {
         assert_eq!(numbered("/tmp/shot.png", 7), "/tmp/shot_007.png");
         assert_eq!(numbered("shot", 12), "shot_012");
+    }
+
+    #[test]
+    fn a_path_mover_passes_its_points_and_loops() {
+        let points = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [0.0, 90.0, 0.0]),
+            ([10.0, 0.0, 10.0], [0.0, 180.0, 0.0]),
+        ];
+        let seg = PATH_SEGMENT_SECONDS;
+        for (k, (at, _)) in points.iter().enumerate() {
+            let (pos, _) = path_pose(&points, seg * k as f32);
+            assert!(pos.distance(Vec3::from(*at)) < 1e-4, "point {k}: {pos}");
+        }
+        // After the last point it comes back round to the first.
+        let (pos, _) = path_pose(&points, seg * 3.0);
+        assert!(pos.distance(Vec3::ZERO) < 1e-4);
+        // Halfway along a segment the turn is halfway between its ends.
+        let (_, turn) = path_pose(&points, seg * 0.5);
+        let want = viewer::model::placement_rotation([0.0, 45.0, 0.0]);
+        assert!(turn.angle_between(want) < 1e-3);
     }
 }
