@@ -117,6 +117,8 @@ pub struct OpenHeroOptions {
     pub god_mode: bool,
     pub autoplay: bool,
     pub cloth_physics: bool,
+    /// The prop detail level's name, such as "High".
+    pub prop_detail: String,
     pub mouse_speed: f64,
     pub stick_speed: f64,
     pub dead_zone: f64,
@@ -144,6 +146,7 @@ impl Default for OpenHeroOptions {
             god_mode: false,
             autoplay: false,
             cloth_physics: true,
+            prop_detail: "High".to_string(),
             mouse_speed: 1.0,
             stick_speed: 2.5,
             dead_zone: 0.15,
@@ -437,6 +440,19 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         "Restore keyboard and gamepad bindings to defaults.",
         false,
         false,
+    );
+
+    // Graphics page
+    push_enum(
+        &mut out,
+        &mut count,
+        "Graphics",
+        "openhero_prop_detail",
+        "Prop Detail",
+        "How many placed props an area draws at once: Low 3,000, Medium 6,000, High 10,000, Ultra every prop in draw distance. Lower it if busy areas run slowly.",
+        "High",
+        &opts.prop_detail,
+        &["Low", "Medium", "High", "Ultra"],
     );
 
     // Camera & Controls page

@@ -6221,12 +6221,22 @@ fn occlude(
     mut last_view: Local<Option<([f32; 3], [f32; 4], f32, f32, usize)>>,
     mut had_pending_reveals: Local<bool>,
     mut last_occluder_count: Local<usize>,
+    // What holds up each prop, for the props as they stand (keyed by which
+    // entities are streamed in).
+    mut held: Local<(u64, Vec<Vec<u32>>)>,
 ) {
     let _slow = SlowSystem::new("occlude");
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
     };
+    // The options' prop detail, unless `OPENHERO_PROP_BUDGET` sets it. A
+    // change chooses the props again at once.
+    let budget = viewer::prop_budget_override().unwrap_or_else(|| game.menu.gameplay.prop_budget());
+    if budget != area.prop_budget {
+        area.prop_budget = budget;
+        *last_view = None;
+    }
     if !area.enabled && area.draw_distance <= 0.0 && area.prop_budget == 0 {
         return;
     }
@@ -6287,11 +6297,26 @@ fn occlude(
     } else {
         boxes.clear();
         boxes.extend(props.iter().map(|(_, prop, _, _)| prop.bounds));
+        // Rebuilt only when props stream in or out.
+        let key = props.iter().fold(boxes.len() as u64, |h, (entity, _, _, _)| {
+            (h ^ entity.to_bits()).wrapping_mul(0x100_0000_01b3)
+        });
+        if held.0 != key || held.1.len() != boxes.len() {
+            let started = std::time::Instant::now();
+            *held = (key, swtor_world::occlusion::supports(&boxes));
+            if viewer_bodies::hitch_log() {
+                eprintln!(
+                    "occlude: support links for {} props in {:.1} ms",
+                    boxes.len(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
         PropBudget {
             draw_distance: area.draw_distance,
             max_visible: area.prop_budget,
         }
-        .select(eye, &boxes, &mut keep);
+        .select_supported(eye, &boxes, &held.1, &mut keep);
 
         let mut grid = area.enabled.then(|| {
             let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
@@ -7912,6 +7937,8 @@ fn menu_input(
             }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
+            // `occlude` reads the level from the menu.
+            Outcome::PropDetailChanged => {}
             // The sim step reads the setting from the menu every tick.
             Outcome::AutoplayChanged => {
                 if !g.menu.gameplay.autoplay {

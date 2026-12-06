@@ -193,10 +193,11 @@ pub fn occlusion_enabled() -> bool {
 
 /// Default maximum draw distance in metres for placed area props.
 pub const DEFAULT_DRAW_DISTANCE: f32 = 200.0;
-/// Default maximum number of placed props kept visible in one frame. At
-/// 1,000 a dense spot (Tython's Gnarls outpost asks for ~14,000) dropped
-/// walls; the GPU had room for more.
-pub const DEFAULT_PROP_BUDGET: usize = 3000;
+/// Default maximum number of placed props kept visible in one frame, the
+/// options' High prop detail. At 1,000 Tython's Gnarls outpost dropped
+/// walls, and at 3,000 the Jedi Temple (~6,300 props in draw distance)
+/// dropped signs and lamps.
+pub const DEFAULT_PROP_BUDGET: usize = 10000;
 /// Default maximum number of deferred prop materials decoded per frame.
 pub const DEFAULT_DECODE_BUDGET: usize = 32;
 
@@ -231,6 +232,18 @@ fn parse_budget(value: Option<&str>, default: usize) -> usize {
 /// Parses `OPENHERO_PROP_BUDGET`; `"0"` or `"off"` disables the cap.
 pub fn prop_budget_from(value: Option<&str>) -> usize {
     parse_budget(value, DEFAULT_PROP_BUDGET)
+}
+
+/// `OPENHERO_PROP_BUDGET` when it is set, which overrides the options'
+/// prop detail.
+pub fn prop_budget_override() -> Option<usize> {
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("OPENHERO_PROP_BUDGET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| prop_budget_from(Some(&v)))
+    })
 }
 
 /// Maximum visible props per frame from `OPENHERO_PROP_BUDGET`.

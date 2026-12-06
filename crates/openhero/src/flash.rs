@@ -504,6 +504,7 @@ fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
         god_mode: g.menu.gameplay.god_mode,
         autoplay: g.menu.gameplay.autoplay,
         cloth_physics: g.menu.gameplay.cloth_physics,
+        prop_detail: g.menu.gameplay.prop_detail_name().to_string(),
         mouse_speed: f64::from(kb.mouse_speed),
         stick_speed: f64::from(pad.look_speed),
         dead_zone: f64::from(pad.dead_zone),
@@ -1058,6 +1059,15 @@ fn pointer(
                     }
                     "openhero_cloth_physics" => {
                         game.menu.gameplay.cloth_physics = val == "true" || val == "1";
+                    }
+                    // `occlude` reads the level from the menu.
+                    "openhero_prop_detail" => {
+                        if let Some(i) = input::options::PROP_DETAIL
+                            .iter()
+                            .position(|(_, name, _)| *name == val)
+                        {
+                            game.menu.gameplay.prop_detail = i;
+                        }
                     }
                     "openhero_combat_style" => {
                         let action = val == "Action";
