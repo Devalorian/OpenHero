@@ -277,7 +277,7 @@ impl FxTextureCache {
                     TextureDimension::D2,
                     dds.rgba,
                     TextureFormat::Rgba8UnormSrgb,
-                    default(),
+                    bevy::asset::RenderAssetUsages::RENDER_WORLD,
                 ))
             });
         self.by_key.insert(key, decoded.clone());
@@ -369,7 +369,7 @@ impl FxTextureCache {
                     TextureDimension::D2,
                     dds.rgba,
                     TextureFormat::Rgba8UnormSrgb,
-                    default(),
+                    bevy::asset::RenderAssetUsages::RENDER_WORLD,
                 ))
             });
         self.by_key.insert(key, decoded.clone());
@@ -438,7 +438,7 @@ impl FxTextureCache {
                     TextureDimension::D2,
                     dds.rgba,
                     TextureFormat::Rgba8UnormSrgb,
-                    default(),
+                    bevy::asset::RenderAssetUsages::RENDER_WORLD,
                 ))
             });
         self.by_key.insert(key, decoded.clone());
@@ -601,11 +601,34 @@ struct PendingAction {
     kind: ActionKind,
 }
 
+const FIRED_GRP: u8 = 0;
+const FIRED_STOP_GRP: u8 = 1;
+const FIRED_DUM: u8 = 2;
+const FIRED_MOD: u8 = 3;
+const FIRED_EMT: u8 = 4;
+const FIRED_SUB: u8 = 5;
+const FIRED_PRJ: u8 = 6;
+const FIRED_LGT: u8 = 7;
+const FIRED_ZAP: u8 = 8;
+const FIRED_TR: u8 = 9;
+const FIRED_ARC: u8 = 10;
+const FIRED_ATT: u8 = 11;
+const FIRED_MF: u8 = 12;
+
+fn build_group_names(spec: &ResolvedFx) -> HashSet<String> {
+    spec.groups
+        .iter()
+        .filter(|g| !g.name.is_empty())
+        .map(|g| g.name.to_ascii_lowercase())
+        .collect()
+}
+
 struct ActiveMover {
     name: String,
     entity: Entity,
     target_kind: AttachTarget,
     target_bone: String,
+    cached_target: Option<Entity>,
     fallback_pos: Vec3,
     speed: f32,
     tolerance: f32,
@@ -676,7 +699,8 @@ pub struct FxInstance {
     /// Cached world `(pos, rot, prefer_over_places)` for newly spawned or just-arrived nodes.
     node_world: HashMap<String, (Vec3, Quat, bool)>,
     node_materials: HashMap<String, Handle<StandardMaterial>>,
-    fired: HashSet<String>,
+    fired: HashSet<(u8, u16)>,
+    group_names: HashSet<String>,
     events: Vec<FxEvent>,
     group_timeouts: Vec<(String, f32)>,
     node_timeouts: Vec<(String, f32)>,
@@ -1039,9 +1063,228 @@ pub struct FxContinuousEmitter {
     texture: Handle<Image>,
     death_tex: Option<Handle<Image>>,
     gpu_mask_tex: Option<Handle<Image>>,
+    batched_style: Option<Arc<BatchedParticleStyle>>,
     quad: Handle<Mesh>,
     emitted_total: u32,
     seq: u32,
+}
+
+/// Shared curves and rendering flags for a group of pooled billboard particles.
+/// Stored in an [`Arc`] so continuous and burst emitters never clone curve
+/// vectors per particle.
+struct BatchedParticleStyle {
+    size: Curve<f32>,
+    x_scale: Curve<f32>,
+    y_scale: Curve<f32>,
+    emitter_scale: [f32; 2],
+    color: Curve<[f32; 4]>,
+    animated_tint: Option<Curve<[f32; 4]>>,
+    tint: [f32; 3],
+    bloom_boost: f32,
+    motion: Option<Curve<[f32; 3]>>,
+    alpha_test_ref: Option<Curve<f32>>,
+    alpha_threshold_range: f32,
+    alpha_ref_uses_emitter_lifespan: bool,
+    grid: [u32; 2],
+    texture_number: u32,
+    frame_move_dir: i8,
+    anim_speed: f32,
+    additive: bool,
+    src_one: bool,
+    soft_depth: f32,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
+    alpha_falloff: f32,
+    far_alpha_falloff: f32,
+    buoyancy: f32,
+    drag: f32,
+    attractor_strength: f32,
+    collide_with_attractor: bool,
+    wind_multiplier: f32,
+    lie_flat: bool,
+    lock_rotation: bool,
+    link_to_camera: bool,
+    resize_each_update: bool,
+    scale_each_update: bool,
+    distance_scale_adj: f32,
+    scale_clamp_distance: f32,
+    orientation: OrientationAxis,
+    align_to_trajectory: bool,
+    u_pivot: f32,
+    v_pivot: f32,
+    collision_response: CollisionResponse,
+}
+
+impl BatchedParticleStyle {
+    fn from_emitter(e: &ResolvedEmitter, tint: [f32; 3], body_scale: Vec3) -> Self {
+        Self {
+            size: e.size.clone(),
+            x_scale: e.x_scale.clone(),
+            y_scale: e.y_scale.clone(),
+            emitter_scale: [e.scale[0] * body_scale.x, e.scale[1] * body_scale.y],
+            color: e.color.clone(),
+            animated_tint: e.animated_tint.clone(),
+            tint,
+            bloom_boost: e.bloom_boost,
+            motion: e.motion.clone(),
+            alpha_test_ref: e.alpha_test_ref.clone(),
+            alpha_threshold_range: e.alpha_threshold_range,
+            alpha_ref_uses_emitter_lifespan: e.alpha_ref_uses_emitter_lifespan,
+            grid: e.grid,
+            texture_number: e.texture_number,
+            frame_move_dir: e.frame_move_dir,
+            anim_speed: e.anim_speed,
+            additive: e.additive,
+            src_one: e.src_one,
+            soft_depth: e.soft_particle_depth,
+            min_camera_dist: e.min_camera_dist,
+            max_camera_dist: e.max_camera_dist,
+            alpha_falloff: e.alpha_falloff,
+            far_alpha_falloff: e.far_alpha_falloff,
+            buoyancy: e.buoyancy,
+            drag: e.drag,
+            attractor_strength: e.attractor_strength,
+            collide_with_attractor: e.collide_with_attractor,
+            wind_multiplier: e.wind_multiplier,
+            lie_flat: e.lie_flat,
+            lock_rotation: e.lock_rotation,
+            link_to_camera: e.link_to_camera,
+            resize_each_update: e.resize_each_update,
+            scale_each_update: e.scale_each_update,
+            distance_scale_adj: e.distance_scale_adj,
+            scale_clamp_distance: e.scale_clamp_distance,
+            orientation: e.orientation,
+            align_to_trajectory: e.align_to_trajectory,
+            u_pivot: e.u_pivot_offset,
+            v_pivot: e.v_pivot_offset,
+            collision_response: e.collision_response,
+        }
+    }
+}
+
+struct BatchedParticle {
+    style: Arc<BatchedParticleStyle>,
+    pos: Vec3,
+    rot: Quat,
+    scale: Vec2,
+    age: f32,
+    lifespan: f32,
+    emitter_age: f32,
+    emitter_duration: f32,
+    velocity: Vec3,
+    attractor_pos: Vec3,
+    chase_target: Option<Entity>,
+    follow: Option<Entity>,
+    follow_offset: Vec3,
+    follow_disp: Vec3,
+    base_rot: Quat,
+    rot_2d: f32,
+    delta_rot_2d: f32,
+    pivot_applied: Vec3,
+    start_frame: f32,
+    ground_y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ParticleBatchKey {
+    texture: AssetId<Image>,
+    additive: bool,
+    cull_back: bool,
+    fog_enabled: bool,
+    depth_bias_bits: u32,
+}
+
+struct ParticleBatch {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    _texture: Handle<Image>,
+    was_visible: bool,
+    particles: Vec<BatchedParticle>,
+}
+
+/// Pooled dynamic billboard batcher that collapses unlit combat particles
+/// sharing the same texture and blend state into one draw call per batch.
+#[derive(Resource, Default)]
+pub struct FxParticleBatches {
+    batches: HashMap<ParticleBatchKey, ParticleBatch>,
+}
+
+impl FxParticleBatches {
+    pub fn active_count(&self) -> usize {
+        self.batches.values().map(|b| b.particles.len()).sum()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        texture: &Handle<Image>,
+        additive: bool,
+        cull_back: bool,
+        fog_enabled: bool,
+        depth_bias: f32,
+        particle: BatchedParticle,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let key = ParticleBatchKey {
+            texture: texture.id(),
+            additive,
+            cull_back,
+            fog_enabled,
+            depth_bias_bits: depth_bias.to_bits(),
+        };
+        let batch = self.batches.entry(key).or_insert_with(|| {
+            let mut mesh = Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD
+                    | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, Vec::<[f32; 4]>::new());
+            mesh.insert_indices(bevy::mesh::Indices::U32(Vec::new()));
+            let mesh_handle = meshes.add(mesh);
+            let mat_handle = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(texture.clone()),
+                emissive: LinearRgba::BLACK,
+                unlit: true,
+                fog_enabled,
+                alpha_mode: if additive {
+                    AlphaMode::Add
+                } else {
+                    AlphaMode::Blend
+                },
+                depth_bias,
+                cull_mode: if cull_back {
+                    Some(bevy::render::render_resource::Face::Back)
+                } else {
+                    None
+                },
+                ..default()
+            });
+            let entity = commands
+                .spawn((
+                    Mesh3d(mesh_handle.clone()),
+                    MeshMaterial3d(mat_handle),
+                    Transform::IDENTITY,
+                    Visibility::Visible,
+                    NotShadowCaster,
+                    bevy::camera::visibility::NoFrustumCulling,
+                ))
+                .id();
+            ParticleBatch {
+                entity,
+                mesh: mesh_handle,
+                _texture: texture.clone(),
+                was_visible: true,
+                particles: Vec::with_capacity(32),
+            }
+        });
+        batch.particles.push(particle);
+    }
 }
 
 /// A periodic nested `.fxspec` spawner (e.g. Force Storm sky-to-ground lightning
@@ -1673,6 +1916,7 @@ pub fn spawn_fx(
                 Some(AttachTarget::Target) => cue.target,
                 None => cue.target,
             };
+            let group_names = build_group_names(&spec);
             commands.spawn(FxInstance {
                 spec,
                 owner_caster: cue.caster,
@@ -1698,6 +1942,7 @@ pub fn spawn_fx(
                 node_world: HashMap::new(),
                 node_materials: HashMap::new(),
                 fired: HashSet::new(),
+                group_names,
                 events: initial_events,
                 group_timeouts: Vec::new(),
                 node_timeouts: Vec::new(),
@@ -1725,31 +1970,31 @@ fn is_stop_or_timeout(t: FxTrigger) -> bool {
     matches!(t, FxTrigger::OnFxStop | FxTrigger::OnFxTimeout)
 }
 
-fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<String>) -> bool {
+fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<(u8, u16)>) -> bool {
     spec.groups
         .iter()
         .enumerate()
-        .any(|(i, g)| is_stop_or_timeout(g.when_to_start) && !fired.contains(&format!("grp:{i}")))
+        .any(|(i, g)| is_stop_or_timeout(g.when_to_start) && !fired.contains(&(FIRED_GRP, i as u16)))
         || spec.dummies.iter().enumerate().any(|(i, d)| {
-            is_stop_or_timeout(d.when_to_start) && !fired.contains(&format!("dum:{i}"))
+            is_stop_or_timeout(d.when_to_start) && !fired.contains(&(FIRED_DUM, i as u16))
         })
         || spec.models.iter().enumerate().any(|(i, m)| {
-            is_stop_or_timeout(m.when_to_start) && !fired.contains(&format!("mod:{i}"))
+            is_stop_or_timeout(m.when_to_start) && !fired.contains(&(FIRED_MOD, i as u16))
         })
         || spec.emitters.iter().enumerate().any(|(i, e)| {
-            is_stop_or_timeout(e.when_to_start) && !fired.contains(&format!("emt:{i}"))
+            is_stop_or_timeout(e.when_to_start) && !fired.contains(&(FIRED_EMT, i as u16))
         })
         || spec.projectors.iter().enumerate().any(|(i, p)| {
-            is_stop_or_timeout(p.when_to_start) && !fired.contains(&format!("prj:{i}"))
+            is_stop_or_timeout(p.when_to_start) && !fired.contains(&(FIRED_PRJ, i as u16))
         })
         || spec.lights.iter().enumerate().any(|(i, l)| {
-            is_stop_or_timeout(l.when_to_start) && !fired.contains(&format!("lgt:{i}"))
+            is_stop_or_timeout(l.when_to_start) && !fired.contains(&(FIRED_LGT, i as u16))
         })
         || spec.lightning.iter().enumerate().any(|(i, ln)| {
-            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&format!("zap:{i}"))
+            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&(FIRED_ZAP, i as u16))
         })
         || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
-            is_stop_or_timeout(s.when_to_start) && !fired.contains(&format!("sub:{i}"))
+            is_stop_or_timeout(s.when_to_start) && !fired.contains(&(FIRED_SUB, i as u16))
         })
 }
 
@@ -1761,7 +2006,7 @@ pub fn step_fx_instances(
     mut commands: Commands,
     time: Res<Time>,
     install: Option<Res<SharedInstall>>,
-    mut cache: ResMut<FxTextureCache>,
+    (mut cache, mut particle_batches): (ResMut<FxTextureCache>, ResMut<FxParticleBatches>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     (mut soft_materials, mut decal_materials): (
@@ -2062,18 +2307,28 @@ pub fn step_fx_instances(
         // Advance projectile movers (`_fxSpeed > 0`).
         let mut arrived = Vec::new();
         let mut mover_idx = 0;
+        let caster_id = inst.caster;
+        let target_id = inst.target;
         while mover_idx < inst.movers.len() {
-            let m = &inst.movers[mover_idx];
-            let dest = find_attach(
+            let m = &mut inst.movers[mover_idx];
+            let dest = if let Some(ent) = m.cached_target
+                && let Ok(xf) = places.get(ent)
+            {
+                xf.translation()
+            } else if let Some((p, joint, body, _)) = find_attach(
                 m.target_kind,
                 &m.target_bone,
-                inst.caster,
-                inst.target,
+                caster_id,
+                target_id,
                 &bodies,
                 &places,
-            )
-            .map(|(p, _, _, _)| p)
-            .unwrap_or(m.fallback_pos);
+            ) {
+                m.cached_target = Some(joint.unwrap_or(body));
+                p
+            } else {
+                m.cached_target = None;
+                m.fallback_pos
+            };
 
             let mut done = false;
             let mut arrived_rot = Quat::IDENTITY;
@@ -2407,14 +2662,6 @@ pub fn step_fx_instances(
         inst.events.extend(fader_events);
 
         // Drain events and schedule matching actions (bounded passes to handle chained starts).
-        let group_names: HashSet<String> = inst
-            .spec
-            .groups
-            .iter()
-            .filter(|g| !g.name.is_empty())
-            .map(|g| g.name.to_ascii_lowercase())
-            .collect();
-
         for _pass in 0..8 {
             let events: Vec<FxEvent> = inst.events.drain(..).collect();
             if events.is_empty() && inst.pending.iter().all(|p| p.fire_at > now) {
@@ -2422,61 +2669,63 @@ pub fn step_fx_instances(
             }
             let spec = inst.spec.clone();
             let master_name = spec.master_name.as_str();
+            let inst_ref = &mut *inst;
+            let group_names = &inst_ref.group_names;
             for ev in &events {
                 for (i, g) in spec.groups.iter().enumerate() {
-                    let key = format!("grp:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_GRP, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             g.when_to_start,
                             &g.start_fx_name,
                             &g.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             g.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + g.start_delay,
                             kind: ActionKind::StartGroup(i),
                         });
                     }
-                    let stop_key = format!("stop_grp:{i}");
+                    let stop_key = (FIRED_STOP_GRP, i as u16);
                     if g.when_to_stop != FxTrigger::Never
-                        && !inst.fired.contains(&stop_key)
+                        && !inst_ref.fired.contains(&stop_key)
                         && trigger_matches(
                             g.when_to_stop,
                             &g.stop_fx_name,
                             &g.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             g.stop_tick,
                         )
                     {
-                        inst.fired.insert(stop_key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(stop_key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + g.stop_delay,
                             kind: ActionKind::StopGroup(g.name.clone()),
                         });
                     }
                 }
                 for (i, d) in spec.dummies.iter().enumerate() {
-                    let key = format!("dum:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_DUM, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             d.when_to_start,
                             &d.start_fx_name,
                             &d.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             d.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + d.start_delay,
                             kind: ActionKind::StartDummy(i),
                         });
@@ -2488,43 +2737,45 @@ pub fn step_fx_instances(
                             &d.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             d.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + d.stop_delay,
                             kind: ActionKind::StopNode(d.name.clone()),
                         });
                     }
                 }
                 for (i, m) in spec.models.iter().enumerate() {
-                    let pick_key = (
-                        m.owner_name.to_ascii_lowercase(),
-                        m.attach_to_node
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_ascii_lowercase(),
-                    );
-                    if let Some(&chosen) = inst.debris_picks.get(&pick_key)
-                        && chosen != i
-                    {
-                        continue;
+                    if !inst_ref.debris_picks.is_empty() {
+                        let pick_key = (
+                            m.owner_name.to_ascii_lowercase(),
+                            m.attach_to_node
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase(),
+                        );
+                        if let Some(&chosen) = inst_ref.debris_picks.get(&pick_key)
+                            && chosen != i
+                        {
+                            continue;
+                        }
                     }
-                    let key = format!("mod:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_MOD, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             m.when_to_start,
                             &m.start_fx_name,
                             &m.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             m.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + m.start_delay,
                             kind: ActionKind::StartModel(i),
                         });
@@ -2536,34 +2787,34 @@ pub fn step_fx_instances(
                             &m.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             m.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + m.stop_delay,
                             kind: ActionKind::StopNode(m.name.clone()),
                         });
                     }
                 }
                 for (i, e) in spec.emitters.iter().enumerate() {
-                    let key = format!("emt:{i}");
+                    let key = (FIRED_EMT, i as u16);
                     let repeatable = e.when_to_start == FxTrigger::OnFxTick && e.start_tick == 0;
-                    if (repeatable || !inst.fired.contains(&key))
+                    if (repeatable || !inst_ref.fired.contains(&key))
                         && trigger_matches(
                             e.when_to_start,
                             &e.start_fx_name,
                             &e.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             e.start_tick,
                         )
                     {
                         if !repeatable {
-                            inst.fired.insert(key);
+                            inst_ref.fired.insert(key);
                         }
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + e.start_delay,
                             kind: ActionKind::StartEmitter(i),
                         });
@@ -2576,31 +2827,31 @@ pub fn step_fx_instances(
                             &e.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             e.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + e.stop_delay,
                             kind: ActionKind::StopNode(e.name.clone()),
                         });
                     }
                 }
                 for (i, sp) in spec.sub_spawners.iter().enumerate() {
-                    let key = format!("sub:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_SUB, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             sp.when_to_start,
                             &sp.start_fx_name,
                             &sp.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             sp.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + sp.start_delay,
                             kind: ActionKind::StartSubFxSpawner(i),
                         });
@@ -2613,31 +2864,31 @@ pub fn step_fx_instances(
                             &sp.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             sp.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + sp.stop_delay,
                             kind: ActionKind::StopNode(sp.name.clone()),
                         });
                     }
                 }
                 for (i, p) in spec.projectors.iter().enumerate() {
-                    let key = format!("prj:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_PRJ, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             p.when_to_start,
                             &p.start_fx_name,
                             &p.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             p.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + p.start_delay,
                             kind: ActionKind::StartProjector(i),
                         });
@@ -2650,31 +2901,31 @@ pub fn step_fx_instances(
                             &p.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             p.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + p.stop_delay,
                             kind: ActionKind::StopNode(p.name.clone()),
                         });
                     }
                 }
                 for (i, l) in spec.lights.iter().enumerate() {
-                    let key = format!("lgt:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_LGT, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             l.when_to_start,
                             &l.start_fx_name,
                             &l.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             l.start_tick,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + l.start_delay,
                             kind: ActionKind::StartLight(i),
                         });
@@ -2687,34 +2938,34 @@ pub fn step_fx_instances(
                             &l.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             l.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + l.stop_delay,
                             kind: ActionKind::StopNode(l.name.clone()),
                         });
                     }
                 }
                 for (i, z) in spec.lightning.iter().enumerate() {
-                    let key = format!("zap:{i}");
+                    let key = (FIRED_ZAP, i as u16);
                     let repeatable = z.when_to_start == FxTrigger::OnFxTick && z.start_tick == 0;
-                    if (repeatable || !inst.fired.contains(&key))
+                    if (repeatable || !inst_ref.fired.contains(&key))
                         && trigger_matches(
                             z.when_to_start,
                             &z.start_fx_name,
                             &z.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             z.start_tick,
                         )
                     {
                         if !repeatable {
-                            inst.fired.insert(key);
+                            inst_ref.fired.insert(key);
                         }
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + z.start_delay,
                             kind: ActionKind::StartLightning(i),
                         });
@@ -2727,91 +2978,91 @@ pub fn step_fx_instances(
                             &z.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             z.stop_tick,
                         )
                     {
-                        inst.pending.push(PendingAction {
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + z.stop_delay,
                             kind: ActionKind::StopNode(z.name.clone()),
                         });
                     }
                 }
                 for (i, t) in spec.transformers.iter().enumerate() {
-                    let key = format!("tr:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_TR, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             t.when_to_start,
                             &t.start_fx_name,
                             &t.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             0,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + t.start_delay,
                             kind: ActionKind::StartTransformer(i),
                         });
                     }
                 }
                 for (i, a) in spec.arcs.iter().enumerate() {
-                    let key = format!("arc:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_ARC, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             a.when_to_start,
                             &a.start_fx_name,
                             &a.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             0,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + a.start_delay,
                             kind: ActionKind::StartArc(i),
                         });
                     }
                 }
                 for (i, att) in spec.attachers.iter().enumerate() {
-                    let key = format!("att:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_ATT, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             att.when_to_start,
                             &att.start_fx_name,
                             &att.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             0,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + att.start_delay,
                             kind: ActionKind::StartAttacher(i),
                         });
                     }
                 }
                 for (i, mf) in spec.model_faders.iter().enumerate() {
-                    let key = format!("mf:{i}");
-                    if !inst.fired.contains(&key)
+                    let key = (FIRED_MF, i as u16);
+                    if !inst_ref.fired.contains(&key)
                         && trigger_matches(
                             mf.when_to_start,
                             &mf.start_fx_name,
                             &mf.owner_name,
                             ev,
                             master_name,
-                            &group_names,
+                            group_names,
                             0,
                         )
                     {
-                        inst.fired.insert(key);
-                        inst.pending.push(PendingAction {
+                        inst_ref.fired.insert(key);
+                        inst_ref.pending.push(PendingAction {
                             fire_at: now + mf.start_delay,
                             kind: ActionKind::StartModelFader(i),
                         });
@@ -2879,6 +3130,8 @@ pub fn step_fx_instances(
                             cam_pos,
                             install.as_deref(),
                             &mut cache,
+                            &mut particle_batches,
+                            &mut meshes,
                             &mut materials,
                             &mut soft_materials,
                             &mut images,
@@ -3298,6 +3551,7 @@ fn spawn_dummy_node(
             entity: ent,
             target_kind,
             target_bone,
+            cached_target: None,
             fallback_pos,
             speed: d.speed,
             tolerance: d.tolerance,
@@ -3704,6 +3958,8 @@ fn spawn_emitter_node(
     cam_pos: Option<Vec3>,
     install: Option<&SharedInstall>,
     cache: &mut FxTextureCache,
+    particle_batches: &mut FxParticleBatches,
+    meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     soft_materials: &mut Assets<SoftParticleMaterial>,
     images: &mut Assets<Image>,
@@ -3990,6 +4246,22 @@ fn spawn_emitter_node(
     } else {
         Some(bevy::render::render_resource::Face::Back)
     };
+    let needs_soft_ext = e.soft_particle_depth > 0.0
+        || e.blur_factor > 0.01
+        || e.normal_curvature > 0.01
+        || e.reflect
+        || gpu_mask_tex.is_some();
+    let can_batch_style = !needs_soft_ext && (e.additive || !e.use_lighting) && death_tex.is_none();
+    let batched_style = if can_batch_style {
+        Some(Arc::new(BatchedParticleStyle::from_emitter(
+            e,
+            weapon_tint,
+            body_scale,
+        )))
+    } else {
+        None
+    };
+    let use_batched_burst = batched_style.is_some() && !e.hide_on_stop;
     for i in 0..count {
         let p_seed = emit_seed.wrapping_add(i.wrapping_mul(2654435761));
         let p_rot = e.initial_rot_2d_range.sample(fx_hash_f32(p_seed, 1));
@@ -4008,24 +4280,6 @@ fn spawn_emitter_node(
             e.trajectory_range[1].sample(fx_hash_f32(p_seed, 6)),
             e.trajectory_range[2].sample(fx_hash_f32(p_seed, 7)),
         );
-        let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
-        let base_mat = StandardMaterial {
-            base_color: Color::srgba(
-                c0[0] * weapon_tint[0] * e.bloom_boost * init_fade,
-                c0[1] * weapon_tint[1] * e.bloom_boost * init_fade,
-                c0[2] * weapon_tint[2] * e.bloom_boost * init_fade,
-                if e.additive { 1.0 } else { c0[3] },
-            ),
-            base_color_texture: Some(tex.clone()),
-            emissive: LinearRgba::BLACK,
-            uv_transform,
-            unlit: e.additive || !e.use_lighting,
-            fog_enabled: e.fog_enabled,
-            alpha_mode,
-            depth_bias: mat_depth_bias,
-            cull_mode: mat_cull,
-            ..default()
-        };
         let (spread, shape_vel) = shape_offset_and_vel(
             e.shape,
             e.emitter_radius,
@@ -4067,11 +4321,67 @@ fn spawn_emitter_node(
                 tf.rotate_local_z(p_rot);
             }
         }
-        let needs_soft_ext = e.soft_particle_depth > 0.0
-            || e.blur_factor > 0.01
-            || e.normal_curvature > 0.01
-            || e.reflect
-            || gpu_mask_tex.is_some();
+        let particle_start_frame = if e.random_start_frame {
+            ((i as u32).wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1)))
+                as f32
+        } else {
+            e.start_frame
+        };
+        if use_batched_burst
+            && let Some(style) = &batched_style
+        {
+            particle_batches.push(
+                &tex,
+                e.additive,
+                !e.back_face,
+                e.fog_enabled,
+                mat_depth_bias,
+                BatchedParticle {
+                    style: Arc::clone(style),
+                    pos: tf.translation,
+                    rot: tf.rotation,
+                    scale: Vec2::new(w0, h0),
+                    age: init_age,
+                    lifespan: p_life,
+                    emitter_age: 0.0,
+                    emitter_duration: e.group_timeout.max(e.lifespan).max(0.1),
+                    velocity: body_rot * (p_traj + shape_vel),
+                    attractor_pos,
+                    chase_target,
+                    follow,
+                    follow_offset: offset_vec + body_rot * spread,
+                    follow_disp: Vec3::ZERO,
+                    base_rot,
+                    rot_2d: p_rot,
+                    delta_rot_2d: p_drot,
+                    pivot_applied: Vec3::ZERO,
+                    start_frame: particle_start_frame,
+                    ground_y,
+                },
+                commands,
+                meshes,
+                materials,
+            );
+            continue;
+        }
+        let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
+        let base_mat = StandardMaterial {
+            base_color: Color::srgba(
+                c0[0] * weapon_tint[0] * e.bloom_boost * init_fade,
+                c0[1] * weapon_tint[1] * e.bloom_boost * init_fade,
+                c0[2] * weapon_tint[2] * e.bloom_boost * init_fade,
+                if e.additive { 1.0 } else { c0[3] },
+            ),
+            base_color_texture: Some(tex.clone()),
+            emissive: LinearRgba::BLACK,
+            uv_transform,
+            unlit: e.additive || !e.use_lighting,
+            fog_enabled: e.fog_enabled,
+            alpha_mode,
+            depth_bias: mat_depth_bias,
+            cull_mode: mat_cull,
+            ..default()
+        };
         let bb_mat = if needs_soft_ext {
             let mask_scale = Vec2::new(
                 1.0 / e.grid[0].max(1) as f32,
@@ -4095,12 +4405,6 @@ fn spawn_emitter_node(
             }))
         } else {
             BillboardMat::Standard(materials.add(base_mat))
-        };
-        let particle_start_frame = if e.random_start_frame {
-            ((i as u32).wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1)))
-                as f32
-        } else {
-            e.start_frame
         };
         let mut ent = commands.spawn((
             Mesh3d(quad.clone()),
@@ -4231,6 +4535,7 @@ fn spawn_emitter_node(
                 texture: tex,
                 death_tex,
                 gpu_mask_tex,
+                batched_style,
                 quad: quad.clone(),
                 emitted_total: count,
                 seq: count,
@@ -4262,6 +4567,7 @@ fn spawn_sub_fx_instance(
     if !sub_fx.master_name.is_empty() {
         initial_events.push(FxEvent::Started(sub_fx.master_name.clone()));
     }
+    let group_names = build_group_names(&sub_fx);
     commands.spawn(FxInstance {
         spec: sub_fx,
         owner_caster: caster,
@@ -4287,6 +4593,7 @@ fn spawn_sub_fx_instance(
         node_world: HashMap::new(),
         node_materials: HashMap::new(),
         fired: HashSet::new(),
+        group_names,
         events: initial_events,
         group_timeouts: Vec::new(),
         node_timeouts: Vec::new(),
@@ -5560,7 +5867,7 @@ pub fn step_fx(
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     driven: Query<&crate::driven::Driven>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut particle_batches, mut meshes): (ResMut<FxParticleBatches>, ResMut<Assets<Mesh>>),
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut soft_materials: ResMut<Assets<SoftParticleMaterial>>,
     mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
@@ -6277,24 +6584,6 @@ pub fn step_fx(
                 e.trajectory_range[1].sample(fx_hash_f32(p_seed, 6)),
                 e.trajectory_range[2].sample(fx_hash_f32(p_seed, 7)),
             );
-            let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
-            let base_mat = StandardMaterial {
-                base_color: Color::srgba(
-                    c0[0] * ce.tint[0] * e.bloom_boost * init_fade,
-                    c0[1] * ce.tint[1] * e.bloom_boost * init_fade,
-                    c0[2] * ce.tint[2] * e.bloom_boost * init_fade,
-                    if e.additive { 1.0 } else { c0[3] },
-                ),
-                base_color_texture: Some(ce.texture.clone()),
-                emissive: LinearRgba::BLACK,
-                uv_transform,
-                unlit: e.additive || !e.use_lighting,
-                fog_enabled: e.fog_enabled,
-                alpha_mode,
-                depth_bias: ce_depth_bias,
-                cull_mode: ce_cull,
-                ..default()
-            };
             let (spread, shape_vel) = shape_offset_and_vel(
                 e.shape,
                 e.emitter_radius,
@@ -6322,6 +6611,66 @@ pub fn step_fx(
                     tf.rotate_local_z(p_rot);
                 }
             }
+            let particle_start_frame = if e.random_start_frame {
+                (idx.wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1))) as f32
+            } else {
+                e.start_frame
+            };
+            if let Some(style) = &ce.batched_style {
+                particle_batches.push(
+                    &ce.texture,
+                    e.additive,
+                    !e.back_face,
+                    e.fog_enabled,
+                    ce_depth_bias,
+                    BatchedParticle {
+                        style: Arc::clone(style),
+                        pos: tf.translation,
+                        rot: tf.rotation,
+                        scale: Vec2::new(w0, h0),
+                        age: 0.0,
+                        lifespan: p_life,
+                        emitter_age: ce.age,
+                        emitter_duration: ce.duration.max(0.1),
+                        velocity: live_rot * (p_traj + shape_vel) + emitter_vel,
+                        attractor_pos: origin
+                            + ce.offset_vec
+                            + live_rot * Vec3::from_array(e.attractor_position),
+                        chase_target: ce.chase_target,
+                        follow: if ce.link_children { ce.follow } else { None },
+                        follow_offset: ce.offset_vec + live_rot * spread,
+                        follow_disp: Vec3::ZERO,
+                        base_rot,
+                        rot_2d: p_rot,
+                        delta_rot_2d: p_drot,
+                        pivot_applied: Vec3::ZERO,
+                        start_frame: particle_start_frame,
+                        ground_y: ce_ground_y,
+                    },
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                );
+                continue;
+            }
+            let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
+            let base_mat = StandardMaterial {
+                base_color: Color::srgba(
+                    c0[0] * ce.tint[0] * e.bloom_boost * init_fade,
+                    c0[1] * ce.tint[1] * e.bloom_boost * init_fade,
+                    c0[2] * ce.tint[2] * e.bloom_boost * init_fade,
+                    if e.additive { 1.0 } else { c0[3] },
+                ),
+                base_color_texture: Some(ce.texture.clone()),
+                emissive: LinearRgba::BLACK,
+                uv_transform,
+                unlit: e.additive || !e.use_lighting,
+                fog_enabled: e.fog_enabled,
+                alpha_mode,
+                depth_bias: ce_depth_bias,
+                cull_mode: ce_cull,
+                ..default()
+            };
             let needs_soft_ext = e.soft_particle_depth > 0.0
                 || e.blur_factor > 0.01
                 || e.normal_curvature > 0.01
@@ -6350,11 +6699,6 @@ pub fn step_fx(
                 }))
             } else {
                 BillboardMat::Standard(materials.add(base_mat))
-            };
-            let particle_start_frame = if e.random_start_frame {
-                (idx.wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1))) as f32
-            } else {
-                e.start_frame
             };
             let mut ent = commands.spawn((
                 Mesh3d(ce.quad.clone()),
@@ -6511,14 +6855,62 @@ pub fn step_fx(
         }
         let n = trail.samples.len();
         if n >= 2 {
+            use bevy::mesh::VertexAttributeValues;
+
             let has_sec = trail.secondary_samples.len() == n;
             let total_verts = if has_sec { n * 4 } else { n * 2 };
             let total_idx = if has_sec { (n - 1) * 12 } else { (n - 1) * 6 };
-            let mut positions = Vec::with_capacity(total_verts);
-            let mut normals = Vec::with_capacity(total_verts);
-            let mut uvs = Vec::with_capacity(total_verts);
-            let mut colors = Vec::with_capacity(total_verts);
-            let mut indices = Vec::with_capacity(total_idx);
+            let mut existing_mesh = mesh3d_opt.and_then(|m| meshes.get_mut(&m.0));
+            let (mut positions, mut normals, mut uvs, mut colors, mut indices) =
+                if let Some(existing) = existing_mesh.as_deref_mut() {
+                    let positions = if let Some(VertexAttributeValues::Float32x3(v)) =
+                        existing.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+                    {
+                        std::mem::take(v)
+                    } else {
+                        Vec::new()
+                    };
+                    let normals = if let Some(VertexAttributeValues::Float32x3(v)) =
+                        existing.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+                    {
+                        std::mem::take(v)
+                    } else {
+                        Vec::new()
+                    };
+                    let uvs = if let Some(VertexAttributeValues::Float32x2(v)) =
+                        existing.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+                    {
+                        std::mem::take(v)
+                    } else {
+                        Vec::new()
+                    };
+                    let colors = if let Some(VertexAttributeValues::Float32x4(v)) =
+                        existing.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+                    {
+                        std::mem::take(v)
+                    } else {
+                        Vec::new()
+                    };
+                    let indices =
+                        if let Some(bevy::mesh::Indices::U32(v)) = existing.indices_mut() {
+                            std::mem::take(v)
+                        } else {
+                            Vec::new()
+                        };
+                    (positions, normals, uvs, colors, indices)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                };
+            positions.clear();
+            normals.clear();
+            uvs.clear();
+            colors.clear();
+            indices.clear();
+            positions.reserve(total_verts);
+            normals.reserve(total_verts);
+            uvs.reserve(total_verts);
+            colors.reserve(total_verts);
+            indices.reserve(total_idx);
             let decay = trail.decay.max(0.05);
             let lerp_trail_col = |sample_t: f32| -> [f32; 4] {
                 let life = (1.0 - (age - sample_t) / decay).clamp(0.0, 1.0);
@@ -6573,24 +6965,412 @@ pub fn step_fx(
                     indices.extend_from_slice(&[a, b, c, b, d, c]);
                 }
             }
-            let mut new_mesh = Mesh::new(
-                bevy::mesh::PrimitiveTopology::TriangleList,
-                default(),
-            );
-            new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-            new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-            new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-            new_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-            new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
-            if let Some(mesh3d) = mesh3d_opt {
-                if let Some(mut existing) = meshes.get_mut(&mesh3d.0) {
-                    *existing = new_mesh;
-                }
+            if let Some(mut existing) = existing_mesh {
+                existing.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                existing.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+                existing.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+                existing.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+                existing.insert_indices(bevy::mesh::Indices::U32(indices));
             } else {
+                drop(existing_mesh);
+                let mut new_mesh = Mesh::new(
+                    bevy::mesh::PrimitiveTopology::TriangleList,
+                    bevy::asset::RenderAssetUsages::MAIN_WORLD
+                        | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+                );
+                new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+                new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+                new_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+                new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
                 commands
                     .entity(entity)
                     .try_insert(Mesh3d(meshes.add(new_mesh)));
             }
         }
+    }
+
+    // Step and rebuild all pooled billboard particle batches in-place.
+    step_particle_batches(
+        &mut particle_batches,
+        dt,
+        cam_pos,
+        &places,
+        &mut commands,
+        &mut meshes,
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn step_particle_batches(
+    batches: &mut FxParticleBatches,
+    dt: f32,
+    cam_pos: Option<Vec3>,
+    places: &Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+) {
+    use bevy::mesh::VertexAttributeValues;
+
+    for batch in batches.batches.values_mut() {
+        let mut idx = 0;
+        while idx < batch.particles.len() {
+            let p = &mut batch.particles[idx];
+            p.age += dt;
+            let t = p.age / p.lifespan.max(0.01);
+            if t >= 1.0 {
+                batch.particles.swap_remove(idx);
+                continue;
+            }
+            let s = &p.style;
+            p.velocity.y += s.buoyancy * dt;
+            if s.wind_multiplier.abs() > 1e-3 {
+                p.velocity += Vec3::new(0.45, 0.0, 0.25) * s.wind_multiplier * dt;
+            }
+            p.emitter_age += dt;
+            if s.drag > 0.0 {
+                p.velocity *= (1.0 - s.drag * dt).max(0.0);
+            }
+            if s.attractor_strength.abs() > 1e-3 {
+                let delta_att = p.attractor_pos - p.pos;
+                if s.collide_with_attractor && delta_att.length_squared() < 0.04 {
+                    batch.particles.swap_remove(idx);
+                    continue;
+                }
+                let to_att = delta_att.normalize_or_zero();
+                p.velocity += to_att * s.attractor_strength * dt;
+            }
+            if let Some(chase) = p.chase_target
+                && let Ok(cxf) = places.get(chase)
+            {
+                let to_chase = (cxf.translation() - p.pos).normalize_or_zero();
+                let spd = p.velocity.length().max(6.0);
+                p.velocity = p.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
+            }
+            let elapsed = p.age;
+            let motion_delta = s
+                .motion
+                .as_ref()
+                .map(|m| Vec3::from_array(m.sample_at(elapsed, p.lifespan)) * 10.0 * dt)
+                .unwrap_or(Vec3::ZERO);
+            if s.link_to_camera
+                && let Some(cam) = cam_pos
+            {
+                p.pos = cam + p.follow_offset;
+                p.pivot_applied = Vec3::ZERO;
+            } else if let Some(target) = p.follow
+                && let Ok(xf) = places.get(target)
+            {
+                let step = p.velocity * dt + motion_delta;
+                p.follow_disp += step;
+                p.pos = xf.translation() + p.follow_offset + p.follow_disp;
+                p.pivot_applied = Vec3::ZERO;
+            } else {
+                p.pos -= p.pivot_applied;
+                p.pos += p.velocity * dt + motion_delta;
+                if s.collision_response != CollisionResponse::None && p.pos.y < p.ground_y {
+                    match s.collision_response {
+                        CollisionResponse::Bounce => {
+                            p.pos.y = p.ground_y;
+                            p.velocity.y = p.velocity.y.abs() * 0.45;
+                            p.velocity.x *= 0.8;
+                            p.velocity.z *= 0.8;
+                        }
+                        CollisionResponse::Stop => {
+                            p.pos.y = p.ground_y;
+                            p.velocity = Vec3::ZERO;
+                        }
+                        CollisionResponse::Die => {
+                            batch.particles.swap_remove(idx);
+                            continue;
+                        }
+                        CollisionResponse::None => {}
+                    }
+                }
+            }
+            if s.lock_rotation {
+                p.rot = p.base_rot;
+            } else if s.lie_flat {
+                p.rot = p.base_rot
+                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                    * Quat::from_rotation_z(p.rot_2d + p.delta_rot_2d * elapsed);
+            } else if matches!(
+                s.orientation,
+                OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
+            ) {
+                p.rot = p.base_rot * Quat::from_rotation_z(p.rot_2d + p.delta_rot_2d * elapsed);
+            } else if let Some(cam) = cam_pos {
+                if s.align_to_trajectory && p.velocity.length_squared() > 1e-4 {
+                    let vel_dir = p.velocity.normalize();
+                    let to_cam = (cam - p.pos).normalize_or_zero();
+                    let right = vel_dir.cross(to_cam).normalize_or_zero();
+                    if right.length_squared() > 1e-4 {
+                        let forward = right.cross(vel_dir).normalize_or_zero();
+                        p.rot = Quat::from_mat3(&Mat3::from_cols(right, vel_dir, forward));
+                    }
+                } else {
+                    let mut look = cam - p.pos;
+                    if s.orientation == OrientationAxis::Y {
+                        look.y = 0.0;
+                    }
+                    let dir = look.normalize_or_zero();
+                    if dir.length_squared() > 0.0 {
+                        let mut tf = Transform::from_translation(p.pos);
+                        tf.look_to(-dir, Vec3::Y);
+                        tf.rotate_local_z(p.rot_2d + p.delta_rot_2d * elapsed);
+                        p.rot = tf.rotation;
+                    }
+                }
+            }
+            if s.resize_each_update || s.scale_each_update {
+                let sz = if s.resize_each_update {
+                    s.size.sample_at(elapsed, p.lifespan).max(0.01)
+                } else {
+                    s.size.sample(0.0).max(0.01)
+                };
+                let (sx, sy) = if s.scale_each_update {
+                    (
+                        s.x_scale.sample_at(elapsed, p.lifespan).max(0.01) * s.emitter_scale[0],
+                        s.y_scale.sample_at(elapsed, p.lifespan).max(0.01) * s.emitter_scale[1],
+                    )
+                } else {
+                    (
+                        s.x_scale.sample(0.0).max(0.01) * s.emitter_scale[0],
+                        s.y_scale.sample(0.0).max(0.01) * s.emitter_scale[1],
+                    )
+                };
+                let dist_mult = if s.distance_scale_adj > 0.01
+                    && (s.distance_scale_adj - 1.0).abs() > 1e-3
+                    && let Some(cam) = cam_pos
+                {
+                    let d = (cam - p.pos).length();
+                    let d_clamped = if s.scale_clamp_distance > 0.01 {
+                        d.min(s.scale_clamp_distance)
+                    } else {
+                        d
+                    };
+                    (1.0 + (d_clamped / 10.0) * (s.distance_scale_adj - 1.0) * 0.25)
+                        .clamp(0.25, 4.0)
+                } else {
+                    1.0
+                };
+                p.scale = Vec2::new(
+                    (sx * sz * 10.0 * dist_mult).clamp(0.02, 16.0),
+                    (sy * sz * 10.0 * dist_mult).clamp(0.02, 16.0),
+                );
+            }
+            if s.u_pivot.abs() > 1e-4 || s.v_pivot.abs() > 1e-4 {
+                let shift = p.rot * Vec3::new(-s.u_pivot * 0.5 * p.scale.x, -s.v_pivot * 0.5 * p.scale.y, 0.0);
+                p.pos += shift;
+                p.pivot_applied = shift;
+            } else {
+                p.pivot_applied = Vec3::ZERO;
+            }
+            idx += 1;
+        }
+
+        if batch.particles.is_empty() {
+            if batch.was_visible {
+                batch.was_visible = false;
+                commands.entity(batch.entity).try_insert(Visibility::Hidden);
+                if let Some(mut mesh) = meshes.get_mut(&batch.mesh) {
+                    if let Some(VertexAttributeValues::Float32x3(v)) =
+                        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+                    {
+                        v.clear();
+                    }
+                    if let Some(VertexAttributeValues::Float32x3(v)) =
+                        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+                    {
+                        v.clear();
+                    }
+                    if let Some(VertexAttributeValues::Float32x2(v)) =
+                        mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+                    {
+                        v.clear();
+                    }
+                    if let Some(VertexAttributeValues::Float32x4(v)) =
+                        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+                    {
+                        v.clear();
+                    }
+                    if let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices_mut() {
+                        indices.clear();
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !batch.was_visible {
+            batch.was_visible = true;
+            commands.entity(batch.entity).try_insert(Visibility::Visible);
+        }
+
+        let Some(mut mesh) = meshes.get_mut(&batch.mesh) else {
+            continue;
+        };
+        let n = batch.particles.len();
+        let vert_count = n * 4;
+        let idx_count = n * 6;
+
+        // Build vertex data into the mesh's existing buffers in-place.
+        let mut positions = if let Some(VertexAttributeValues::Float32x3(v)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+        {
+            std::mem::take(v)
+        } else {
+            Vec::new()
+        };
+        let mut normals = if let Some(VertexAttributeValues::Float32x3(v)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+        {
+            std::mem::take(v)
+        } else {
+            Vec::new()
+        };
+        let mut uvs = if let Some(VertexAttributeValues::Float32x2(v)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+        {
+            std::mem::take(v)
+        } else {
+            Vec::new()
+        };
+        let mut colors = if let Some(VertexAttributeValues::Float32x4(v)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+        {
+            std::mem::take(v)
+        } else {
+            Vec::new()
+        };
+        let mut indices = if let Some(bevy::mesh::Indices::U32(v)) = mesh.indices_mut() {
+            std::mem::take(v)
+        } else {
+            Vec::new()
+        };
+
+        positions.clear();
+        normals.clear();
+        uvs.clear();
+        colors.clear();
+        indices.clear();
+        positions.reserve(vert_count);
+        normals.reserve(vert_count);
+        uvs.reserve(vert_count);
+        colors.reserve(vert_count);
+        indices.reserve(idx_count);
+
+        for (pi, p) in batch.particles.iter().enumerate() {
+            let s = &p.style;
+            let elapsed = p.age;
+            let t = elapsed / p.lifespan.max(0.01);
+            let base_c = s.color.sample_at(elapsed, p.lifespan);
+            let at_c = s
+                .animated_tint
+                .as_ref()
+                .map(|ac| ac.sample_at(elapsed, p.lifespan))
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let mut c = [
+                base_c[0] * at_c[0],
+                base_c[1] * at_c[1],
+                base_c[2] * at_c[2],
+                base_c[3] * at_c[3],
+            ];
+            if let Some(atr) = &s.alpha_test_ref {
+                let (t_age, t_dur) = if s.alpha_ref_uses_emitter_lifespan {
+                    (p.emitter_age, p.emitter_duration)
+                } else {
+                    (elapsed, p.lifespan)
+                };
+                let threshold = atr.sample_at(t_age, t_dur).clamp(0.0, 1.0);
+                let range = s.alpha_threshold_range.max(0.01);
+                c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
+            }
+            let mut soft_fade = 1.0f32;
+            if let Some(cam) = cam_pos {
+                let cam_dist = (cam - p.pos).length();
+                if s.soft_depth > 0.0 {
+                    soft_fade *= (cam_dist / (s.soft_depth * 2.0)).clamp(0.0, 1.0);
+                }
+                if s.min_camera_dist > 0.01 && cam_dist < s.min_camera_dist {
+                    soft_fade = 0.0;
+                } else if s.alpha_falloff > 0.01 {
+                    let near_start = s.min_camera_dist;
+                    let near_span = s.alpha_falloff.min(2.5);
+                    if cam_dist < near_start + near_span {
+                        soft_fade *= ((cam_dist - near_start) / near_span).clamp(0.0, 1.0);
+                    }
+                }
+                if s.max_camera_dist > 1.0 {
+                    if cam_dist >= s.max_camera_dist {
+                        soft_fade = 0.0;
+                    } else if s.far_alpha_falloff > 0.01 {
+                        let fade_start = (s.max_camera_dist - s.far_alpha_falloff).max(0.0);
+                        if cam_dist > fade_start {
+                            soft_fade *= ((s.max_camera_dist - cam_dist) / s.far_alpha_falloff)
+                                .clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            let r = c[0] * s.tint[0] * s.bloom_boost;
+            let g = c[1] * s.tint[1] * s.bloom_boost;
+            let bl = c[2] * s.tint[2] * s.bloom_boost;
+            let srgba = if s.additive {
+                let life_fade = if s.src_one {
+                    (c[3] * (1.0 - t * 0.65) * soft_fade).clamp(0.0, 1.0)
+                } else {
+                    (c[3] * (1.0 - t * 0.5) * soft_fade).clamp(0.0, 1.0)
+                };
+                Color::srgba(r * life_fade, g * life_fade, bl * life_fade, 1.0)
+            } else {
+                Color::srgba(r, g, bl, (c[3] * soft_fade).clamp(0.0, 1.0))
+            };
+            let lin = srgba.to_linear().to_f32_array();
+
+            let uv_xf = flipbook_uv(
+                s.grid,
+                s.texture_number,
+                p.start_frame,
+                s.frame_move_dir,
+                s.anim_speed,
+                elapsed,
+                t,
+            );
+            let uv0 = uv_xf.transform_point2(Vec2::new(0.0, 1.0)).to_array();
+            let uv1 = uv_xf.transform_point2(Vec2::new(1.0, 1.0)).to_array();
+            let uv2 = uv_xf.transform_point2(Vec2::new(1.0, 0.0)).to_array();
+            let uv3 = uv_xf.transform_point2(Vec2::new(0.0, 0.0)).to_array();
+
+            let right = p.rot * Vec3::X * (p.scale.x * 0.5);
+            let up = p.rot * Vec3::Y * (p.scale.y * 0.5);
+            let norm = (p.rot * Vec3::Z).to_array();
+
+            let p0 = (p.pos - right - up).to_array();
+            let p1 = (p.pos + right - up).to_array();
+            let p2 = (p.pos + right + up).to_array();
+            let p3 = (p.pos - right + up).to_array();
+
+            positions.extend_from_slice(&[p0, p1, p2, p3]);
+            normals.extend_from_slice(&[norm, norm, norm, norm]);
+            uvs.extend_from_slice(&[uv0, uv1, uv2, uv3]);
+            colors.extend_from_slice(&[lin, lin, lin, lin]);
+
+            let base_v = (pi * 4) as u32;
+            indices.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+        }
+
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
     }
 }

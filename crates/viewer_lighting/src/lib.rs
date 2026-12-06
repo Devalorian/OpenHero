@@ -130,7 +130,9 @@ pub fn cube_image(size: u32, faces: Vec<u8>) -> Image {
         TextureDimension::D2,
         faces,
         // The art is sRGB; a sampler turns it into linear light, which is
-        // what an environment light is meant to be.
+        // what an environment light is meant to be. Keep the main-world asset
+        // because Bevy's `generate_environment_map_light` reads its descriptor
+        // in the main world when building the irradiance and specular maps.
         TextureFormat::Rgba8UnormSrgb,
         bevy::asset::RenderAssetUsages::default(),
     );
@@ -431,22 +433,14 @@ pub fn update_character_rim(
             }
         }
     }
-    if let Ok((mut transform, mut light)) = key.single_mut() {
-        if studio_active || !in_cutscene {
-            if light.illuminance > 0.0 {
-                light.illuminance = 0.0;
-            }
-        } else {
-            let mut to_cam = -cam.forward().as_vec3();
-            to_cam.y = 0.0;
-            let to_cam = to_cam.normalize_or(Vec3::Z);
-            let right = cam.right().as_vec3();
-            let toward = (to_cam * 0.72 + right * 0.48 + Vec3::Y * 0.50).normalize();
-            *transform = light_transform(toward);
-            let target_illum = 1100.0 * light_scale();
-            if (light.illuminance - target_illum).abs() > 0.1 {
-                light.illuminance = target_illum;
-            }
+    if let Ok((_transform, mut light)) = key.single_mut() {
+        // Disabled for now: `CharacterKeyLight` is a scene-wide `DirectionalLight`
+        // with no layer restriction, so turning it on at 1,100 lux during
+        // cutscenes flooded entire rooms with warm directional light that swung
+        // around on every camera cut. Re-enable only once character-only or
+        // stage-authored cutscene lighting is in place.
+        if light.illuminance > 0.0 {
+            light.illuminance = 0.0;
         }
     }
 }
@@ -961,6 +955,7 @@ pub fn update_room_lighting(
                 *last_env = Some(env_key);
                 commands
                     .entity(cam_entity)
+                    .remove::<bevy::light::EnvironmentMapLight>()
                     .insert(bevy::light::GeneratedEnvironmentMapLight {
                         environment_map: env.clone(),
                         intensity,

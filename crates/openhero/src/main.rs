@@ -7383,7 +7383,9 @@ fn setup(
             commands.spawn((
                 DirectionalLight {
                     color: Color::srgb(1.0, 0.96, 0.91),
-                    illuminance: 180.0 * light_scale(),
+                    // Disabled for now (see `update_character_rim` in `viewer_lighting`):
+                    // a scene-wide directional key light floods the whole room in cutscenes.
+                    illuminance: 0.0,
                     shadow_maps_enabled: false,
                     ..default()
                 },
@@ -7731,10 +7733,11 @@ fn sync_character_texture_options(
     }
 }
 
-/// Tells the room lighting where to judge the room from this frame: the
-/// cutscene camera's eye during a conversation shot, the player's cutscene
-/// place while a cutscene holds them, and otherwise the player. A cutscene
-/// change of room snaps the lights at once instead of easing them.
+/// Tells the room lighting where to judge the room from this frame: always
+/// the player's position (using the cutscene pose while a cutscene holds them,
+/// and otherwise the player unit). Using the player rather than the cutscene
+/// camera's `shot.eye` prevents tight reverse-angle shots from drifting across
+/// room bounds and snapping the lighting to an adjacent room.
 fn light_focus(
     game: Res<Game>,
     cutscene: Res<CutsceneState>,
@@ -7746,22 +7749,21 @@ fn light_focus(
     if let Some(screen) = creating.as_deref() {
         studio.facing = screen.yaw;
     }
-    focus.0 = if let Some(shot) = game
-        .talk
-        .as_ref()
-        .and_then(|t| t.director.as_ref())
-        .and_then(|d| d.shot)
-    {
-        Some((Vec3::from(shot.eye), true))
-    } else if let Some(pose) = cutscene.player_pose {
-        Some((Vec3::from(pose.position), true))
-    } else {
+    let in_cutscene = cutscene.player_pose.is_some()
+        || game
+            .talk
+            .as_ref()
+            .and_then(|t| t.director.as_ref())
+            .and_then(|d| d.shot)
+            .is_some();
+    let player_pos = cutscene.player_pose.map(|pose| Vec3::from(pose.position)).or_else(|| {
         game.world
             .units
             .iter()
             .find(|u| u.id == PLAYER)
-            .map(|player| (viewer::to_bevy(player.position), false))
-    };
+            .map(|player| viewer::to_bevy(player.position))
+    });
+    focus.0 = player_pos.map(|pos| (pos, in_cutscene));
 }
 
 /// Scrolls and rotates `uv_transform` on all `AnimatedUV` displays and holograms.

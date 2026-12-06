@@ -45,6 +45,7 @@ impl Plugin for BodiesPlugin {
             .init_resource::<fx::FxCameraShake>()
             .init_resource::<fx::FxSoundQueue>()
             .init_resource::<fx::FxTextureCache>()
+            .init_resource::<fx::FxParticleBatches>()
             .init_resource::<ClipClock>()
             .init_resource::<GestureCache>()
             .add_systems(
