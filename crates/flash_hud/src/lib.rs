@@ -435,6 +435,16 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         &mut out,
         &mut count,
         "Testing",
+        "openhero_story_jedi_knight",
+        "Jedi Knight Story (Restart)",
+        "Restart on Tython as a new Jedi Knight and play the class intro with Derrin Weller. The log then names each mission step and the mission the story hands on to next.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
         "openhero_reset_controls",
         "Reset Controls to Defaults",
         "Restore keyboard and gamepad bindings to defaults.",

@@ -97,6 +97,7 @@ mod control;
 mod creator;
 mod portrait;
 mod spawner;
+mod story;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, PropBudget, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
@@ -284,6 +285,7 @@ fn main() {
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
     .init_resource::<QuestIndex>()
+    .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
@@ -349,6 +351,8 @@ fn main() {
             click_target,
             creator::update,
             interact,
+            story::follow_conversations,
+            story::play_intro,
             aim,
         )
             .chain()
@@ -447,6 +451,13 @@ fn main() {
         Update,
         restart_test_area
             .run_if(resource_exists::<TestAreaRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
+        restart_into_story
+            .run_if(resource_exists::<story::StoryTestRequest>)
             .in_set(Stage::World)
             .before(sync),
     )
@@ -4771,9 +4782,41 @@ fn start_choice() -> Option<AreaChoice> {
 fn choose_start(
     mut commands: Commands,
     shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    catalog_build: Option<ResMut<CatalogBuild>>,
+    mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<story::StoryIndex>,
     mut game: ResMut<Game>,
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
+    // `OPENHERO_STORY=<class>`: a new character of that class, at its
+    // intro (`story`). The catalog is needed now, so its worker is waited for.
+    if let Some(class) = story::requested_class()
+        && let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref())
+    {
+        let catalog = match (shared_catalog.as_deref(), catalog_build) {
+            (Some(shared), _) => shared.0.clone(),
+            (None, Some(mut build)) => {
+                let catalog = bevy::tasks::block_on(&mut build.0);
+                commands.insert_resource(viewer::SharedCatalog(catalog.clone()));
+                commands.remove_resource::<CatalogBuild>();
+                catalog
+            }
+            (None, None) => build_or_shared_catalog(&mut commands, None, &install),
+        };
+        if let Some((id, spawn)) = story::prepare(
+            &mut commands,
+            &mut game,
+            &mut index,
+            &mut stories,
+            &install,
+            &catalog,
+            &class,
+        ) {
+            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn: Some(spawn) }, None);
+            return;
+        }
+    }
     match start_choice() {
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
@@ -5782,6 +5825,7 @@ fn show_area(
                             }
                             npcs.push(Npc {
                                 name: spawner.name.clone(),
+                                record: spawner.fqn.clone(),
                                 position: viewer::from_bevy(Vec3::from(spawner.position))
                                     .map(|x| x.round() as i32),
                                 conversation,
@@ -8263,6 +8307,29 @@ fn swap_player_model(
     );
 }
 
+/// The Preferences story button: a second viewer starts in the class's
+/// story with the chosen body, and this one exits.
+fn restart_into_story(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    request: Res<story::StoryTestRequest>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let class = request.0;
+    commands.remove_resource::<story::StoryTestRequest>();
+    // The class's own fighting kit, kept for later runs too.
+    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == class) {
+        game.menu.gameplay.loadout = i;
+        game.menu.gameplay.discipline = 0;
+        save_gameplay(&mut game);
+    }
+    let player = players.as_deref().and_then(TestPlayers::record);
+    if story::restart_into(&mut game, class, player) {
+        exit.write(AppExit::Success);
+    }
+}
+
 fn restart_test_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -8731,7 +8798,7 @@ fn prepare_missions(
 
 /// One death or interaction applied to the player's quest log, with a line
 /// for each task finished, step reached or mission completed.
-fn tick_missions(
+pub(crate) fn tick_missions(
     g: &mut Game,
     record: &str,
     interaction: bool,
@@ -8820,14 +8887,9 @@ fn interact(
     let Some(npc) = near_npc(&game).cloned() else {
         return;
     };
-    tick_missions(
-        &mut game,
-        &npc.name,
-        true,
-        &mut index,
-        shared_install.as_deref().map(|s| &s.0),
-        shared_catalog.as_deref().map(|c| &c.0),
-    );
+    // The conversation starts from the mission's step before the talk counts:
+    // a "speak to" task ticks when it closes (`story::follow_conversations`),
+    // or now when there is nothing to say.
     viewer_talk::open_npc_conversation_with(
         &mut game,
         &npc.name,
@@ -8835,6 +8897,17 @@ fn interact(
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
+    if game.talk.is_none() {
+        tick_missions(
+            &mut game,
+            &npc.record,
+            true,
+            &mut index,
+            shared_install.as_deref().map(|s| &s.0),
+            shared_catalog.as_deref().map(|c| &c.0),
+        );
+        story::save_quests(&mut game);
+    }
 }
 
 /// A frame's actions, as intents and camera changes.

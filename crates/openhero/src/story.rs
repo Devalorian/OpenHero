@@ -1,0 +1,394 @@
+//! A class story in play: the Preferences button that starts the Jedi
+//! Knight's story from its intro, the quest log following what conversations
+//! do, and what the story hands on next.
+//!
+//! `OPENHERO_STORY=<class>` (`jedi_knight`; also `trooper`, whose intro the
+//! data names the same way) starts a run as a new character of that class:
+//! in the area of the class's first mission, beside the NPC its intro
+//! script makes talk, with that mission at the step the intro asks for
+//! (`swtor_world::story::class_start`). Once the NPC is in the area, its
+//! conversation plays as the game's "ambush" does. The button restarts the
+//! viewer with it, as the Bounty Hunter ship button does.
+//!
+//! While any conversation plays, each node it enters applies its grants,
+//! its quest variable and its ends to the log (`swtor_world::story::apply_node`),
+//! and a "speak to" task ticks when the conversation closes. The HUD log
+//! names every change, and when a mission completes, the missions the
+//! conversation that ended it hands on to. The log is saved to `quests.txt`
+//! in the settings folder after each change. `tor story <class>` prints the
+//! whole chain.
+
+use bevy::prelude::*;
+use std::sync::{Arc, Mutex, mpsc};
+use swtor_world::story::{self, ClassStart, Event, Story};
+
+use crate::{Game, QuestIndex};
+
+pub(crate) const STORY_ENV: &str = "OPENHERO_STORY";
+
+/// The class story asked for from Preferences: the run restarts into it.
+#[derive(Resource)]
+pub(crate) struct StoryTestRequest(pub &'static str);
+
+/// The story this run was started for, until its intro has played.
+#[derive(Resource)]
+pub(crate) struct StoryRun {
+    start: ClassStart,
+    since: std::time::Instant,
+}
+
+/// Every conversation's quest links, read on a worker the first time a story
+/// line needs them (3.5 s).
+#[derive(Resource, Default)]
+pub(crate) struct StoryIndex {
+    story: Option<Arc<Story>>,
+    pending: Option<Mutex<mpsc::Receiver<Story>>>,
+}
+
+impl StoryIndex {
+    fn start(&mut self, install: Arc<tor_vfs::Install>, catalog: Arc<swtor_world::catalog::PrototypeCatalog>) {
+        if self.story.is_some() || self.pending.is_some() {
+            return;
+        }
+        let (send, waiting) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(Story::load(&install, &catalog));
+        });
+        self.pending = Some(Mutex::new(waiting));
+    }
+
+    /// The links, waiting for the worker when it has not finished.
+    fn story(&mut self) -> Option<Arc<Story>> {
+        if self.story.is_none()
+            && let Some(pending) = self.pending.take()
+            && let Ok(waiting) = pending.into_inner()
+        {
+            self.story = waiting.recv().ok().map(Arc::new);
+        }
+        self.story.clone()
+    }
+}
+
+/// The class `OPENHERO_STORY` names, if any.
+pub(crate) fn requested_class() -> Option<String> {
+    std::env::var(STORY_ENV)
+        .ok()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+}
+
+/// How far from the intro's NPC the player arrives, in metres.
+const ARRIVE_AWAY: f32 = 2.5;
+
+/// Reads where the class's story starts, sets the quest log for it, and
+/// returns the area and the spot to load. `None` (with a log line) when the
+/// install doesn't say.
+pub(crate) fn prepare(
+    commands: &mut Commands,
+    game: &mut Game,
+    index: &mut QuestIndex,
+    stories: &mut StoryIndex,
+    install: &Arc<tor_vfs::Install>,
+    catalog: &Arc<swtor_world::catalog::PrototypeCatalog>,
+    class: &str,
+) -> Option<(String, swtor_world::areas::TaxiPoint)> {
+    let started = std::time::Instant::now();
+    if index.missions.is_none() {
+        index.missions = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
+    }
+    let missions = index.missions.as_ref()?;
+    let start = match story::class_start(install, catalog, missions, class) {
+        Ok(start) => start,
+        Err(why) => {
+            game.log.push(format!("story {class}: {why}"));
+            return None;
+        }
+    };
+    let Some(area) = start.area.map(|a| a.to_string()) else {
+        game.log.push(format!("story {class}: its first mission names no area"));
+        return None;
+    };
+    let spawners = swtor_world::spawners::area_spawners(install, &area).unwrap_or_default();
+    let Some(npc) = start
+        .spawner
+        .as_deref()
+        .and_then(|name| spawners.iter().find(|s| s.fqn == name))
+    else {
+        game.log.push(format!(
+            "story {class}: {} is not placed in area {area}",
+            start.spawner.as_deref().unwrap_or("the intro's NPC")
+        ));
+        return None;
+    };
+    // Off the NPC's back along its turn applied to +Z, flattened: the
+    // Knight's Derrin Weller works at a console, and this is the open floor
+    // behind him. The intro's stage places both for the scene.
+    let ahead = npc.rotation.rotate(fmt_swtor::math::V3::new(0.0, 0.0, 1.0));
+    let (ax, az) = (ahead.x, ahead.z);
+    let len = (ax * ax + az * az).sqrt().max(1e-3);
+    let (ax, az) = (ax / len, az / len);
+    let at = [
+        npc.position[0] + ax * ARRIVE_AWAY,
+        npc.position[1],
+        npc.position[2] + az * ARRIVE_AWAY,
+    ];
+    // Facing back at the NPC.
+    let yaw = (-ax).atan2(-az).to_degrees();
+    let spawn = swtor_world::areas::TaxiPoint {
+        name: format!("{} intro", story::words(class)),
+        position: at.map(|v| v / swtor_world::spawners::GR2_TO_METRES),
+        rotation: [0.0, yaw, 0.0],
+    };
+    // A new character: this mission alone, at the intro's step.
+    game.world.quests = sim::quests::Log::default();
+    game.world.quests.take(start.quest);
+    game.world.quests.set_step(start.quest, start.step);
+    save_quests(game);
+    let title = missions
+        .get(start.quest)
+        .map_or("?".to_string(), |m| m.label().to_string());
+    let task = task_line(missions, start.quest, start.step);
+    game.log.push(format!(
+        "Story test, {}: {title}, step {}: {task}. Its intro plays {} ({}). `tor story {class}` lists the whole story.",
+        story::words(class),
+        start.step,
+        start.conversation.rsplit('.').next().unwrap_or(&start.conversation),
+        start.script.rsplit('.').next().unwrap_or(&start.script),
+    ));
+    info!(
+        "story {class}: start read in {:.0} ms: {start:?}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    stories.start(install.clone(), catalog.clone());
+    commands.insert_resource(StoryRun {
+        start,
+        since: std::time::Instant::now(),
+    });
+    Some((area, spawn))
+}
+
+/// How long the intro waits for its NPC before giving up.
+const INTRO_WAIT_SECONDS: f32 = 90.0;
+
+/// Plays the intro once its NPC is in the area, as the class's script does.
+pub(crate) fn play_intro(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    run: Option<Res<StoryRun>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+) {
+    let Some(run) = run else { return };
+    if game.talk.is_some() || game.menu.open || game.creating {
+        return;
+    }
+    let Some(spawner) = run.start.spawner.clone() else {
+        commands.remove_resource::<StoryRun>();
+        return;
+    };
+    let Some(npc) = game.npcs.iter().find(|n| n.record == spawner).cloned() else {
+        if run.since.elapsed().as_secs_f32() > INTRO_WAIT_SECONDS {
+            game.log.push(format!("story intro: {spawner} never came into the area"));
+            commands.remove_resource::<StoryRun>();
+        }
+        return;
+    };
+    // The run may have started over the log: the intro's step again.
+    if game.world.quests.progress(run.start.quest).is_none() {
+        game.world.quests.take(run.start.quest);
+        game.world.quests.set_step(run.start.quest, run.start.step);
+    }
+    let from = game.log.len();
+    viewer_talk::open_npc_conversation_with(
+        &mut game,
+        &npc.name,
+        Some(&run.start.conversation),
+        shared_install.as_deref().map(|s| &*s.0),
+        shared_catalog.as_deref().map(|c| &*c.0),
+    );
+    for line in &game.log[from..] {
+        info!("story intro: {line}");
+    }
+    match &game.talk {
+        Some(talk) => info!(
+            "story intro: {} with {} from node {:?}",
+            talk.name, npc.name, talk.walk.at
+        ),
+        None => info!("story intro: {} did not open", run.start.conversation),
+    }
+    commands.remove_resource::<StoryRun>();
+}
+
+/// Applies what each conversation node does to the quest log as it plays,
+/// and ticks the "speak to" task of the NPC when the conversation closes.
+pub(crate) fn follow_conversations(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<StoryIndex>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    mut talking_to: Local<Option<Option<String>>>,
+) {
+    let install = shared_install.as_deref().map(|s| s.0.clone());
+    let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
+    let Some(talk) = game.talk.as_mut() else {
+        // Closed since last frame: the NPC's "speak to" task.
+        if let Some(Some(npc)) = talking_to.take() {
+            crate::tick_missions(&mut game, &npc, true, &mut index, install.as_ref(), catalog.as_ref());
+            save_quests(&mut game);
+        }
+        return;
+    };
+    // The spawner record, which "speak to" tasks name.
+    let npc = talk.npc.clone();
+    *talking_to = Some(npc.and_then(|name| {
+        game.npcs.iter().find(|n| n.name == name).map(|n| n.record.clone())
+    }));
+    let Some(talk) = game.talk.as_mut() else { return };
+    let entered = std::mem::take(&mut talk.walk.entered);
+    for id in &entered {
+        let n = talk.walk.conversation.node(*id);
+        info!(
+            "story: {} node {id}: line {:?}, next {:?}, beat {:?}",
+            talk.name,
+            n.and_then(|n| n.line.as_ref()).map(|(_, s)| s),
+            n.map(|n| &n.next),
+            n.and_then(|n| n.duration(&talk.class, talk.female)),
+        );
+    }
+    let nodes: Vec<fmt_swtor::cnv::Node> = entered
+        .iter()
+        .filter_map(|id| talk.walk.conversation.node(*id).cloned())
+        .filter(|n| !n.grants.is_empty() || !n.ends.is_empty() || n.action.is_some())
+        .collect();
+    if nodes.is_empty() {
+        return;
+    }
+    if index.missions.is_none()
+        && let (Some(install), Some(catalog)) = (&install, &catalog)
+    {
+        index.start(install.clone(), catalog.clone());
+    }
+    let Some(missions) = index.missions() else { return };
+    let mut lines = vec![];
+    let mut done = vec![];
+    for node in &nodes {
+        for event in story::apply_node(missions, &mut game.world.quests, node) {
+            let title = |q: u64| missions.get(q).map_or_else(|| format!("{q:016x}"), |m| m.label().to_string());
+            lines.push(match event {
+                Event::Granted { quest, step } => format!(
+                    "New mission: {}: {}",
+                    title(quest),
+                    task_line(missions, quest, step)
+                ),
+                Event::TaskDone { quest, step, key } => format!(
+                    "mission {}: {} done",
+                    title(quest),
+                    missions
+                        .get(quest)
+                        .and_then(|m| m.tasks_at(step).iter().find(|t| t.key == key))
+                        .and_then(|t| t.text.clone())
+                        .unwrap_or_else(|| "a task".into())
+                ),
+                Event::Advanced { quest, to, .. } => format!(
+                    "mission {}: now {}",
+                    title(quest),
+                    task_line(missions, quest, to)
+                ),
+                Event::Completed { quest } => {
+                    done.push(quest);
+                    format!("mission {}: complete", title(quest))
+                }
+                Event::Set { quest, variable } => {
+                    format!("mission {}: story flag {variable} set", title(quest))
+                }
+            });
+        }
+    }
+    if !done.is_empty() {
+        if let (Some(install), Some(catalog)) = (&install, &catalog) {
+            stories.start(install.clone(), catalog.clone());
+        }
+        if let Some(story) = stories.story() {
+            for quest in done {
+                let next: Vec<String> = story
+                    .next_after(quest)
+                    .iter()
+                    .filter(|q| !story.is_instant(**q))
+                    .filter_map(|q| missions.get(*q))
+                    .map(|m| m.label().to_string())
+                    .collect();
+                if !next.is_empty() {
+                    lines.push(format!("Next in the story: {}", next.join(", ")));
+                }
+            }
+        }
+    }
+    for line in &lines {
+        info!("story: {line}");
+    }
+    game.log.extend(lines);
+    save_quests(&mut game);
+}
+
+/// The first line of a mission's step, or "(no line)".
+fn task_line(missions: &swtor_world::quests::Missions, quest: u64, step: i64) -> String {
+    missions
+        .get(quest)
+        .and_then(|m| m.tasks_at(step).iter().find_map(|t| t.text.clone()))
+        .unwrap_or_else(|| "(no line)".into())
+}
+
+/// Writes the quest log beside the settings, as conversations read it.
+pub(crate) fn save_quests(game: &mut Game) {
+    let Some(dir) = input::settings_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::write(dir.join("quests.txt"), game.world.quests.to_text()) {
+        game.log.push(format!("quests.txt not saved: {e}"));
+    }
+}
+
+/// Starts a second viewer in the class's story and reports whether it did:
+/// the caller exits then, as the Bounty Hunter ship button does.
+pub(crate) fn restart_into(game: &mut Game, class: &str, player: Option<&str>) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            game.menu.note = format!("Could not find the viewer: {error}");
+            return false;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command.env(STORY_ENV, class);
+    command.env("OPENHERO_CLASS", class);
+    if let Some(record) = player {
+        command.env("OPENHERO_PLAYER", record);
+    }
+    // The story picks its own area and spot, and starts clean.
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_TAXI",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_SPAWN_TURN",
+        "OPENHERO_CNV",
+        "OPENHERO_TALK_TO",
+        "OPENHERO_QUEST_STEP",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_SHOT",
+        "OPENHERO_SHOT_FRAME",
+        "OPENHERO_APPEARANCE",
+    ] {
+        command.env_remove(key);
+    }
+    match command.spawn() {
+        Ok(_) => {
+            game.menu.note = format!("Starting the {} story...", story::words(class));
+            true
+        }
+        Err(error) => {
+            game.menu.note = format!("Could not start the viewer: {error}");
+            false
+        }
+    }
+}

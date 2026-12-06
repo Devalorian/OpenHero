@@ -273,8 +273,11 @@ pub fn open_conversation_with(
         Ok(x) => x,
         Err(e) => return game.log.push(format!("conversation {spec}: {e}")),
     };
-    if let Some(text) =
-        input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+    // The saved log, unless the run already holds one: a conversation must
+    // not undo what the last one did.
+    if game.world.quests.is_empty()
+        && let Some(text) =
+            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -283,8 +286,11 @@ pub fn open_conversation_with(
         }
     }
     let checked = viewer::talk::quests_checked(&c);
+    // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
+    // step would put its first mission back to step 1.
     if let Some(step) = std::env::var("OPENHERO_QUEST_STEP")
         .ok()
+        .filter(|_| std::env::var("OPENHERO_STORY").is_err())
         .and_then(|v| v.parse().ok())
     {
         for q in &checked {

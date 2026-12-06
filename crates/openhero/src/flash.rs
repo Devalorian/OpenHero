@@ -1135,6 +1135,15 @@ fn pointer(
                         );
                         commands.insert_resource(crate::TestAreaRequest);
                     }
+                    "openhero_story_jedi_knight" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::story::StoryTestRequest("jedi_knight"));
+                    }
                     "openhero_reset_controls" => {
                         let (kb, pad) = input::options::defaults(game.menu.action_style);
                         game.mapper.profiles[input::options::KEYBOARD] = kb;

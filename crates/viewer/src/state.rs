@@ -194,6 +194,9 @@ pub struct AreaPlay {
 #[derive(Clone)]
 pub struct Npc {
     pub name: String,
+    /// The spawner record the room names (`spn.…`), which missions' "speak
+    /// to" tasks name.
+    pub record: String,
     pub position: [i32; 3],
     pub conversation: Option<String>,
 }

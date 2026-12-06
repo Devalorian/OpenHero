@@ -84,6 +84,31 @@ pub const TASK_OBJECTS: u64 = 0x4000_0049_6ef4_d6a0;
 /// The records an interaction ticks, as map keys
 /// (`qstTaskInteractionObjects`).
 pub const TASK_INTERACTS: u64 = 0x4000_0042_3de4_2f90;
+/// The quest's variable lists, one per value type (`qstVariables…`): each
+/// entry names a variable ([`TASK_VARIABLE`]) and gives its id
+/// ([`VARIABLE_ID`]). A task's own variable is the one whose id is the
+/// task's [`TASK_ID`]; conversations set variables by id
+/// ([`crate::cnv::ACTION_EXPRESSION`]).
+pub const VARIABLE_LISTS: [u64; 6] = [
+    0x4000_0007_ad64_004f,
+    0x4000_0007_ad64_0051,
+    0x4000_0007_ad64_0052,
+    0x4000_0007_ad64_0053,
+    0x4000_0007_ad64_0054,
+    0x4000_0007_ad64_005b,
+];
+pub const VARIABLE_ID: u64 = 0x4000_0034_b21e_56a4;
+/// An area a task points the player to (a map location's area id), found
+/// anywhere inside the quest's tasks. "Take a Speeder to the Gnarls" names
+/// Tython's.
+pub const TASK_AREA: u64 = 0x4000_001c_e455_7d03;
+/// The shared state value of every quest's first step (branch 1, step 1),
+/// which is also what a conversation sees for a quest the player has not
+/// taken: the nodes that grant a quest test for it (`Master Satele Shan`
+/// grants High-Tech Savages on a node that asks for it), and the Jedi
+/// Knight's intro tests its global-variables quest, which nothing grants,
+/// for it.
+pub const UNSTARTED_STATE: i64 = 0x76f7_df05_cf70_f26c;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Task {
@@ -137,6 +162,10 @@ pub struct Quest {
     pub icon: Option<String>,
     pub hidden: bool,
     pub branches: Vec<Branch>,
+    /// Every variable the quest declares: its id and name.
+    pub variables: Vec<(u64, String)>,
+    /// The areas its tasks point to, first seen first, without repeats.
+    pub areas: Vec<u64>,
 }
 
 impl Quest {
@@ -151,6 +180,21 @@ impl Quest {
     pub fn tasks(&self) -> impl Iterator<Item = (&Branch, &Step, &Task)> {
         self.steps()
             .flat_map(|(b, s)| s.tasks.iter().map(move |t| (b, s, t)))
+    }
+
+    /// The task a variable id belongs to: (branch, step, task number).
+    pub fn task_of_variable(&self, variable: u64) -> Option<(i64, i64, i64)> {
+        self.tasks()
+            .find(|(_, _, t)| t.id == Some(variable))
+            .map(|(b, s, t)| (b.number, s.number, t.number))
+    }
+
+    /// A variable's name, by id.
+    pub fn variable_name(&self, variable: u64) -> Option<&str> {
+        self.variables
+            .iter()
+            .find(|(id, _)| *id == variable)
+            .map(|(_, name)| name.as_str())
     }
 
     /// Whether any task of the quest carries `state`.
@@ -302,7 +346,42 @@ pub fn read(fields: &Fields) -> Option<Quest> {
         icon: text(get(&fields.fields, ICON)),
         hidden: flag(get(&fields.fields, HIDDEN)),
         branches,
+        variables: VARIABLE_LISTS
+            .iter()
+            .flat_map(|list| objects(get(&fields.fields, *list)))
+            .filter_map(|v| Some((ref_id(get(v, VARIABLE_ID))?, text(get(v, TASK_VARIABLE))?)))
+            .collect(),
+        areas: {
+            let mut areas = vec![];
+            for b in objects(get(&fields.fields, BRANCHES)) {
+                find_refs(b, TASK_AREA, &mut areas);
+            }
+            areas
+        },
     })
+}
+
+/// Every reference held by field `id` anywhere inside `fields`, appended to
+/// `out` without repeats.
+fn find_refs(fields: &[Field], id: u64, out: &mut Vec<u64>) {
+    for f in fields {
+        if f.id == id
+            && let Some(r) = ref_id(Some(&f.value))
+            && !out.contains(&r)
+        {
+            out.push(r);
+        }
+        walk_value(&f.value, id, out);
+    }
+}
+
+fn walk_value(v: &Value, id: u64, out: &mut Vec<u64>) {
+    match v {
+        Value::Object(fields) => find_refs(fields, id, out),
+        Value::List(items) => items.iter().for_each(|i| walk_value(i, id, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, v)| walk_value(v, id, out)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
