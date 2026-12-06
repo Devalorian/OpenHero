@@ -826,6 +826,13 @@ pub enum CutsceneEvent {
         target: ActorTarget,
         enabled: bool,
     },
+    /// A Wwise sound event to start (`Play SFX`, `Play SFX From Camera`,
+    /// `Start Looping Sound`) or, with `stop`, to stop (`Stop Looping Sound`).
+    Sound { event: String, stop: bool },
+    /// An effect spec (`fxtest/fxtest_jfoote_agentship_takeoff_effects`) to
+    /// start on an actor (`Play VFX`, `Play Targeted VFX`) or, with `stop`,
+    /// to stop there (`Stop Character VFX`).
+    Effect { target: ActorTarget, fx: String, stop: bool },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -1676,6 +1683,19 @@ impl Director {
                     })
                 }
             }
+            "Play SFX" | "Play SFX From Camera" | "Start Looping Sound" => Some(CutsceneEvent::Sound {
+                event: action.arg.trim().to_string(),
+                stop: false,
+            }),
+            "Stop Looping Sound" => Some(CutsceneEvent::Sound {
+                event: action.arg.trim().to_string(),
+                stop: true,
+            }),
+            "Play VFX" | "Play Targeted VFX" | "Stop Character VFX" => Some(CutsceneEvent::Effect {
+                target: self.resolve_target(action.actor),
+                fx: action.arg.trim().to_string(),
+                stop: action.kind == "Stop Character VFX",
+            }),
             "Play Camera Shake" => {
                 let preset = action.arg.trim().to_string();
                 let intensity = action.param_f32("intensity").unwrap_or(0.15).max(0.0);

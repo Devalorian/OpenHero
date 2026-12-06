@@ -597,6 +597,43 @@ pub fn body_folder(install: &Install, body_type: &str) -> Option<String> {
     })
 }
 
+/// What an action of a body's action table (`anim/<kind>/am_<folder>.xml`)
+/// sets: each control parameter, the value it goes to and how fast (per
+/// second). The Knight's dropship's `RampDown` sets `Ramp` to 1 at 0.4 a
+/// second; the network blends the folder's `ad_ramp` pose in by it.
+pub fn action_controls(install: &Install, folder: &str, action: &str) -> Vec<(String, f32, f32)> {
+    let folder = folder.trim_end_matches('/');
+    let Some((parent, leaf)) = folder.rsplit_once('/') else {
+        return vec![];
+    };
+    let path = format!("{parent}/am_{leaf}.xml");
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let head = format!("<action name=\"{action}\"");
+    let Some(at) = text.find(&head) else {
+        return vec![];
+    };
+    let body = &text[at..];
+    let body = &body[..body.find("</action>").unwrap_or(body.len())];
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let key = format!("{name}=\"");
+        let from = tag.find(&key)? + key.len();
+        Some(tag[from..from + tag[from..].find('"')?].to_string())
+    };
+    body.split("<cp ")
+        .skip(1)
+        .filter_map(|tag| {
+            let tag = &tag[..tag.find("/>").unwrap_or(tag.len())];
+            let name = attr(tag, "name")?;
+            let value = attr(tag, "value")?.trim().parse().ok()?;
+            let speed = attr(tag, "speed").and_then(|s| s.trim().parse().ok()).unwrap_or(1000.0);
+            Some((name, value, speed))
+        })
+        .collect()
+}
+
 /// The order a clip name is matched in a folder's library: the name itself,
 /// then a name ending in `_<wanted>` (the astromech's idle is
 /// `astro_dl_idle` where the acklay's is `dl_idle`), then any name holding

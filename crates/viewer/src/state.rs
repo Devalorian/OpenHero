@@ -215,6 +215,12 @@ pub struct CutsceneState {
     /// Director events for cast members not dressed yet (a conversation's
     /// own cast is dressed as it opens): applied once they are.
     pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
+    /// Effects a scene started, by actor and effect name, so its
+    /// `Stop Character VFX` or its end removes them.
+    pub effects: Vec<(String, Entity)>,
+    /// Where marks put cast members with no body (the invisible stand-ins
+    /// that carry a scene's effects), by record.
+    pub marks: Vec<(String, Vec3)>,
 }
 
 /// What the voice player knows about the line being played.

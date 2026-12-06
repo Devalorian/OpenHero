@@ -2471,11 +2471,52 @@ pub struct CutsceneAnim {
     pub turn: f32,
     /// Metres the actor is moved from its mark now, along its own x and z.
     pub offset: Vec2,
+    /// Control layers an action set (`RampDown` sets the dropship's `Ramp`):
+    /// each control's pose clip (`ad_ramp`), laid over everything else at a
+    /// weight easing toward the value the action gave.
+    pub controls: Vec<ControlLayer>,
+}
+
+/// One control parameter's pose layer ([`CutsceneAnim::controls`]).
+pub struct ControlLayer {
+    pub name: String,
+    pub clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub bone_map: Vec<Option<usize>>,
+    pub weight: f32,
+    pub target: f32,
+    /// Weight per second toward `target`.
+    pub speed: f32,
 }
 
 impl CutsceneAnim {
+    /// Sends a control's layer toward `target` at `speed` a second, adding
+    /// it at weight 0 the first time.
+    pub fn set_control(
+        &mut self,
+        name: &str,
+        clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+        bone_map: Vec<Option<usize>>,
+        target: f32,
+        speed: f32,
+    ) {
+        match self.controls.iter_mut().find(|c| c.name == name) {
+            Some(c) => {
+                c.target = target;
+                c.speed = speed;
+            }
+            None => self.controls.push(ControlLayer {
+                name: name.to_string(),
+                clip,
+                bone_map,
+                weight: 0.0,
+                target,
+                speed,
+            }),
+        }
+    }
     pub fn is_active(&self) -> bool {
-        self.posture.is_some()
+        !self.controls.is_empty()
+            || self.posture.is_some()
             || self.gesture.is_some()
             || self.outgoing.is_some()
             || self.snapshot.is_some()
@@ -2483,6 +2524,7 @@ impl CutsceneAnim {
     }
 
     pub fn clear(&mut self) {
+        self.controls.clear();
         self.posture = None;
         self.gesture = None;
         self.outgoing = None;
@@ -2577,6 +2619,11 @@ impl CutsceneAnim {
 
     /// Advances playheads and blend weights by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
+        for c in &mut self.controls {
+            let d = c.target - c.weight;
+            let most = c.speed.max(0.0) * dt;
+            c.weight += d.clamp(-most, most);
+        }
         let tune = viewer::tune::Animation::current();
         let crossfade = tune.gesture_crossfade;
         if let Some((_, w)) = &mut self.snapshot {
@@ -3651,6 +3698,16 @@ pub fn animate_skinned_bodies(
                         viewer::blend::blend_local_masked(&mut base, &inc_local, ease(inc.weight), None);
                     }
                     (None, None) => {}
+                }
+                // Control layers last: the ramp lowers over whatever the ship
+                // is flying.
+                for c in &body.cutscene_anim.controls {
+                    let local = sample_clip(&c.clip, &c.bone_map, c.clip.length);
+                    if viewer::blend::is_additive(&c.clip) {
+                        viewer::blend::add_local(&mut base, &local, &c.bone_map, c.weight);
+                    } else {
+                        viewer::blend::blend_local_masked(&mut base, &local, c.weight, None);
+                    }
                 }
                 if driving && let (Some(d), Some(install)) = (driven.as_deref_mut(), install) {
                     d.apply(&mut base, &mut bank, install, &set);
