@@ -654,6 +654,13 @@ pub fn spawned_records_from(
     source: &dyn PrototypeSource,
     spawner: &Spawner,
 ) -> Result<Vec<(String, Fields)>, String> {
+    // A cutscene's own cast (`npc.…`, `plc.…`) is placed as a spawner that
+    // names its record directly.
+    if spawner.encounter.is_none()
+        && (spawner.fqn.starts_with("npc.") || spawner.fqn.starts_with("plc."))
+    {
+        return Ok(vec![(spawner.fqn.clone(), source.fields_by_name(&spawner.fqn)?)]);
+    }
     let spawner_fields = spawner_fields_from(source, spawner)?;
     let rows = field(&spawner_fields, SPAWNER_ROWS)
         .map(rows)

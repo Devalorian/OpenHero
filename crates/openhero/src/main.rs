@@ -96,6 +96,7 @@ use sim::{Defence, Event, Refusal, World};
 mod control;
 mod creator;
 mod portrait;
+mod cast;
 mod spawner;
 mod story;
 use swtor_prep::combat::Refused;
@@ -351,8 +352,12 @@ fn main() {
             click_target,
             creator::update,
             interact,
+            cast::spawn_conversation_cast,
+            cast::debug_cast,
+            cast::debug_heights,
             story::follow_conversations,
             story::play_intro,
+            story::story_shots,
             aim,
         )
             .chain()
@@ -5146,6 +5151,18 @@ fn show_area(
             let mut movers: std::collections::HashMap<usize, std::sync::Arc<swtor_world::placeables::PathLoop>> =
                 std::collections::HashMap::new();
             if let Ok(spawners) = &spawner_list {
+                commands.insert_resource(viewer::AreaPropSpawners(
+                    spawners
+                        .iter()
+                        .filter(|s| s.kind == viewer::model::SpawnerKind::Placeable)
+                        .map(|s| swtor_world::cutscene::PlacedStage {
+                            fqn: s.name.clone(),
+                            room: String::new(),
+                            position: s.position,
+                            rotation: s.rotation,
+                        })
+                        .collect(),
+                ));
                 let source = swtor_world::catalog::InstallSource {
                     catalog: &catalog,
                     install: &install,

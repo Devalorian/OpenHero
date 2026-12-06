@@ -1090,6 +1090,9 @@ pub struct AreaLook {
     /// (a lightsaber's material cost ~60 ms on the main thread).
     pub weapons: viewer::appearance::WeaponMeshes,
     pub weapon_materials: Vec<String>,
+    /// The scale the whole body is drawn at: 1 for a character, a cutscene
+    /// placeable's own (the dropship's 0.75).
+    pub scale: f32,
 }
 
 impl AreaLook {
@@ -1196,6 +1199,38 @@ fn weapon_material_paths(
         .collect()
 }
 
+/// An animated placeable dressed as a one-part body on its own skeleton
+/// ([`swtor_world::appearance::placeable_rig`]): a cutscene's dropship.
+pub fn placeable_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    record: &str,
+) -> Result<AreaLook, String> {
+    let (body_type, mesh, material, scale) =
+        swtor_world::appearance::placeable_rig(install, catalog, record)?;
+    Ok(AreaLook {
+        outfit: viewer::appearance::Outfit {
+            body_type,
+            parts: vec![viewer::appearance::Part {
+                slot: "creature".into(),
+                model: 0,
+                mesh,
+                material,
+                overrides: vec![],
+                attachments: vec![],
+            }],
+            no_index: vec![],
+            unresolved: vec![],
+        },
+        skin: None,
+        dyes: Default::default(),
+        face: Default::default(),
+        weapons: Default::default(),
+        weapon_materials: vec![],
+        scale,
+    })
+}
+
 /// A spawner's look, read from the record it spawns. The same reading
 /// `dress_area_npc` does, kept so it is done once.
 pub fn read_area_look(
@@ -1203,6 +1238,9 @@ pub fn read_area_look(
     catalog: &viewer::talk::PrototypeCatalog,
     spawner: &viewer::model::Spawner,
 ) -> Result<AreaLook, String> {
+    if spawner.fqn.starts_with("plc.") {
+        return placeable_look(install, catalog, &spawner.fqn);
+    }
     let appearance = viewer::appearance::appearance_for_spawner(install, catalog, spawner)?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let weapons =
@@ -1216,6 +1254,7 @@ pub fn read_area_look(
         weapon_materials: weapon_material_paths(install, &weapons),
         weapons,
         outfit,
+        scale: 1.0,
     })
 }
 
@@ -1377,6 +1416,7 @@ pub fn dress_area_npc_cached(
                 weapon_materials: vec![],
                 weapons,
                 outfit,
+                scale: 1.0,
             };
             (&late.outfit, late.skin, &late.dyes, &late.face, &late.weapons)
         }
@@ -1454,7 +1494,8 @@ pub fn dress_area_npc_cached(
     let root = commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation)),
+                .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation))
+                .with_scale(Vec3::splat(read.map_or(1.0, |r| r.scale))),
             Visibility::Inherited,
             AreaNpc,
         ))
@@ -3543,15 +3584,32 @@ pub fn animate_skinned_bodies(
                     let w = w.clamp(0.0, 1.0);
                     if eased { viewer::blend::smoothstep(w) } else { w }
                 };
+                // A whole-pose clip blends over the base; an additive one
+                // (`cineaction.ad_…`) turns its bones on top of it.
+                let layer = |base: &mut Vec<viewer::model::LocalBone>, g: &ActiveGesture, w: f32| {
+                    let local = sample_clip(&g.clip, &g.bone_map, g.time);
+                    if viewer::blend::is_additive(&g.clip) {
+                        viewer::blend::add_local(base, &local, &g.bone_map, w);
+                    } else {
+                        viewer::blend::blend_local_masked(base, &local, w, None);
+                    }
+                };
                 // Layer any cutscene standing/sitting posture over the base in local bone space.
                 if let Some(posture) = &body.cutscene_anim.posture {
-                    let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
-                    viewer::blend::blend_local_masked(&mut base, &p_local, ease(posture.weight), None);
+                    layer(&mut base, posture, ease(posture.weight));
                 }
+                let additive = |g: &Option<ActiveGesture>| {
+                    g.as_ref().is_some_and(|g| viewer::blend::is_additive(&g.clip))
+                };
                 // Crossfade directly from outgoing gesture into incoming gesture
                 // in local bone space so consecutive gestures never snap through idle
                 // or shrink limbs mid-swing.
                 match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
+                    (out, inc) if additive(out) || additive(inc) => {
+                        for g in [out, inc].into_iter().flatten() {
+                            layer(&mut base, g, ease(g.weight));
+                        }
+                    }
                     (Some(out), Some(inc)) => {
                         let w_out = out.weight.clamp(0.0, 1.0);
                         let w_in = inc.weight.clamp(0.0, 1.0);

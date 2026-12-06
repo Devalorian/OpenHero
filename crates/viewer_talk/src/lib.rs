@@ -607,6 +607,7 @@ pub fn film(
     mut game: ResMut<Game>,
     walk: Res<Walk>,
     stages: Res<AreaStages>,
+    props: Option<Res<viewer::AreaPropSpawners>>,
     mut cutscene: ResMut<CutsceneState>,
     mut gestures: ResMut<GestureCache>,
     mut music: ResMut<MusicPlayer>,
@@ -783,6 +784,37 @@ pub fn film(
             );
             println!("{msg}");
             g.log.push(msg);
+            // A cast placeable plays from the area's spawner of its name,
+            // the one nearest the scene.
+            let mut director = director;
+            if let Some(props) = props.as_deref() {
+                for (_, fqn) in &t.walk.conversation.cast {
+                    if !fqn.starts_with("plc.") {
+                        continue;
+                    }
+                    let short = fqn.rsplit('.').next().unwrap_or(fqn);
+                    let near = props
+                        .0
+                        .iter()
+                        .filter(|p| p.fqn.eq_ignore_ascii_case(short))
+                        .min_by(|a, b| {
+                            let d = |p: &swtor_world::cutscene::PlacedStage| {
+                                Vec3::from(p.position).distance_squared(Vec3::from(npc_pose.position))
+                            };
+                            d(a).total_cmp(&d(b))
+                        });
+                    if let Some(p) = near {
+                        let f = p.rotation.rotate(fmt_swtor::math::V3::Z);
+                        let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
+                        let anchor = swtor_world::cutscene::ActorPose {
+                            position: p.position,
+                            facing: [f.x / len, 0.0, f.z / len],
+                        };
+                        println!("cutscene anchor: {short} at {:?}", p.position);
+                        director.prop_anchors.insert(fqn.clone(), anchor);
+                    }
+                }
+            }
             t.director = Some(director);
         }
     }
@@ -973,6 +1005,31 @@ pub fn film(
         }
     }
 
+    // Events for a cast member that was not dressed yet go first, now that
+    // it may be; those still without one wait again.
+    let mut events = {
+        let mut all = std::mem::take(&mut cutscene.waiting);
+        all.extend(events);
+        all
+    };
+    events.retain(|event| {
+        use swtor_world::cutscene::{ActorTarget, CutsceneEvent};
+        let target = match event {
+            CutsceneEvent::PlaceActor { target, .. } | CutsceneEvent::PlayGesture { target, .. } => target,
+            _ => return true,
+        };
+        // Only the cast a conversation dresses for itself is waited for; a
+        // utility stand-in that only carries effects never comes.
+        let dressed_later = matches!(target, ActorTarget::CastNpc(fqn)
+            if (fqn.starts_with("npc.") || fqn.starts_with("plc.")) && !fqn.contains(".utility."));
+        if !dressed_later || find_target(target, cutscene.primary_npc, &actors).is_some() {
+            return true;
+        }
+        if cutscene.waiting.len() < 128 {
+            cutscene.waiting.push(event.clone());
+        }
+        false
+    });
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
         match event {

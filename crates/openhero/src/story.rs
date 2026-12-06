@@ -160,6 +160,9 @@ pub(crate) fn prepare(
         started.elapsed().as_secs_f64() * 1000.0
     );
     stories.start(install.clone(), catalog.clone());
+    if let Some(shots) = StoryShots::from_env() {
+        commands.insert_resource(shots);
+    }
     commands.insert_resource(StoryRun {
         start,
         since: std::time::Instant::now(),
@@ -167,16 +170,78 @@ pub(crate) fn prepare(
     Some((area, spawn))
 }
 
+/// `OPENHERO_STORY_SHOTS=<folder>`: screenshots of the intro at the seconds
+/// `OPENHERO_STORY_SHOT_TIMES` lists (`1,5,10`; every 3 s to 33 s by
+/// default), counted from when it opens, then the run ends. How the
+/// intro is checked with no one at the window.
+#[derive(Resource)]
+pub(crate) struct StoryShots {
+    dir: std::path::PathBuf,
+    times: Vec<f32>,
+    opened: Option<std::time::Instant>,
+    next: usize,
+}
+
+impl StoryShots {
+    pub(crate) fn from_env() -> Option<StoryShots> {
+        let dir = std::env::var("OPENHERO_STORY_SHOTS").ok().filter(|d| !d.trim().is_empty())?;
+        let mut times: Vec<f32> = std::env::var("OPENHERO_STORY_SHOT_TIMES")
+            .ok()
+            .map(|t| t.split(',').filter_map(|v| v.trim().parse().ok()).collect())
+            .unwrap_or_else(|| (0..12).map(|i| 1.0 + 3.0 * i as f32).collect());
+        times.sort_by(f32::total_cmp);
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Some(StoryShots { dir, times, opened: None, next: 0 })
+    }
+}
+
+pub(crate) fn story_shots(
+    mut commands: Commands,
+    shots: Option<ResMut<StoryShots>>,
+    game: Res<Game>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(mut shots) = shots else { return };
+    let opened = match shots.opened {
+        Some(at) => at,
+        None if game.talk.is_some() => *shots.opened.insert(std::time::Instant::now()),
+        None => return,
+    };
+    let t = opened.elapsed().as_secs_f32();
+    while shots.next < shots.times.len() && t >= shots.times[shots.next] {
+        let path = shots.dir.join(format!("intro_{:05.1}s.png", shots.times[shots.next]));
+        info!("story shot: {}", path.display());
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(path));
+        shots.next += 1;
+    }
+    if shots.next == shots.times.len() && t > shots.times.last().copied().unwrap_or(0.0) + 2.0 {
+        exit.write(AppExit::Success);
+    }
+}
+
 /// How long the intro waits for its NPC before giving up.
 const INTRO_WAIT_SECONDS: f32 = 90.0;
 
-/// Plays the intro once its NPC is in the area, as the class's script does.
+/// How long the intro waits for its own cast to be dressed.
+const CAST_WAIT_SECONDS: f32 = 25.0;
+
+/// Plays the intro once its NPC is in the area, as the class's script does,
+/// after the cast the area does not place (the dropship, the padawans) is
+/// dressed, so the timeline's first actions find them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn play_intro(
     mut commands: Commands,
     mut game: ResMut<Game>,
     run: Option<Res<StoryRun>>,
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    walk: Option<Res<crate::Walk>>,
+    pending: Option<ResMut<crate::PendingAreaNpcs>>,
+    bodies: Query<&viewer_bodies::SkinnedBody>,
+    mut cast_wait: Local<Option<(Vec<String>, std::time::Instant)>>,
 ) {
     let Some(run) = run else { return };
     if game.talk.is_some() || game.menu.open || game.creating {
@@ -193,6 +258,37 @@ pub(crate) fn play_intro(
         }
         return;
     };
+    // Its own cast first, out of sight until the scene stands each on a mark.
+    let dressed = crate::cast::dressed(&bodies);
+    match cast_wait.as_ref() {
+        None => {
+            let (Some(install), Some(catalog), Some(mut pending)) =
+                (shared_install.as_deref(), shared_catalog.as_deref(), pending)
+            else {
+                return;
+            };
+            let names = match catalog.0.find_conversation(&install.0, &run.start.conversation) {
+                Ok((_, c)) => {
+                    let cast = crate::cast::missing_cast(&game, &c, &dressed);
+                    crate::cast::queue(&mut pending, walk.as_deref(), &cast)
+                }
+                Err(_) => vec![],
+            };
+            info!("story intro: dressing its cast first: {names:?}");
+            *cast_wait = Some((names, std::time::Instant::now()));
+            return;
+        }
+        Some((names, since)) => {
+            let ready = names.iter().all(|n| dressed.iter().any(|d| d == n));
+            if !ready && since.elapsed().as_secs_f32() < CAST_WAIT_SECONDS {
+                return;
+            }
+            let missing: Vec<&String> = names.iter().filter(|n| !dressed.contains(n)).collect();
+            if !missing.is_empty() {
+                info!("story intro: cast not dressed in time: {missing:?}");
+            }
+        }
+    }
     // The run may have started over the log: the intro's step again.
     if game.world.quests.progress(run.start.quest).is_none() {
         game.world.quests.take(run.start.quest);

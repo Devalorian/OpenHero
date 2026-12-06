@@ -301,6 +301,44 @@ impl AimLook {
 ///
 /// Blending in local space before forward kinematics preserves exact bone
 /// lengths during swings instead of shrinking limbs across the chord.
+/// Whether a clip is additive: SWTOR's `cineaction.ad_…` gestures (a head
+/// turn, a nod, a smile) store only the change from the pose under them,
+/// so nearly every bone's offset is zero (a few, such as the female body's
+/// eyes, keep one). Played as a whole pose, such a clip folds the body to a
+/// point for its length. A whole-pose clip has an offset on almost every
+/// bone.
+pub fn is_additive(clip: &fmt_swtor::jba::Jba) -> bool {
+    if clip.bones.is_empty() {
+        return false;
+    }
+    let still = clip
+        .bones
+        .iter()
+        .filter(|b| {
+            b.translations
+                .first()
+                .is_none_or(|t| t.x * t.x + t.y * t.y + t.z * t.z < 1e-6)
+        })
+        .count();
+    still * 4 >= clip.bones.len() * 3
+}
+
+/// Lays an additive clip's turns over `base`, at `weight`: each bone the
+/// clip drives (`map`, skeleton bone to clip bone) turns by the clip's
+/// turn on top of its own, and keeps its offset.
+pub fn add_local(base: &mut [LocalBone], delta: &[LocalBone], map: &[Option<usize>], weight: f32) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 1e-4 {
+        return;
+    }
+    for (i, (place, d)) in base.iter_mut().zip(delta).enumerate() {
+        if map.get(i).copied().flatten().is_none() {
+            continue;
+        }
+        place.rotation = (place.rotation * Quat::IDENTITY.slerp(d.rotation, w)).normalize();
+    }
+}
+
 pub fn blend_local_masked(
     base: &mut [LocalBone],
     overlay: &[LocalBone],

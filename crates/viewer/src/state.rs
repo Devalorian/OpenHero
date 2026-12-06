@@ -212,6 +212,9 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Director events for cast members not dressed yet (a conversation's
+    /// own cast is dressed as it opens): applied once they are.
+    pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
 }
 
 /// What the voice player knows about the line being played.
@@ -334,6 +337,13 @@ pub struct AreaMaterials {
 /// Placed cutscene `.stg` instances read from the active area's rooms.
 #[derive(Resource, Default)]
 pub struct AreaStages(pub Vec<swtor_world::cutscene::PlacedStage>);
+
+/// The area's placeable spawners, by spawner name (in `fqn`), where they
+/// stand and how they turn: the anchors a cutscene's own placeables play
+/// their clips from (the Knight's arrival dropship from Tython's
+/// `rep_dropship` spawner below the landing pad).
+#[derive(Resource, Default)]
+pub struct AreaPropSpawners(pub Vec<swtor_world::cutscene::PlacedStage>);
 
 /// An ability sound to play: the ability, whether it is the hit's sounds or
 /// the use's, and where, in area centimetres.

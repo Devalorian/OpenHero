@@ -517,7 +517,7 @@ pub fn body_table() -> Vec<(String, String)> {
 
 /// The categories a body type's folder is looked for under when the table
 /// does not list it, in order.
-pub const ANIM_CATEGORIES: &[&str] = &["creature", "droid", "npc", "pet", "humanoid"];
+pub const ANIM_CATEGORIES: &[&str] = &["creature", "droid", "npc", "pet", "humanoid", "placeable"];
 
 /// The character specification (`/resources/art/dynamic/spec/<body_type>.dat`)
 /// for a body type, read once and kept.

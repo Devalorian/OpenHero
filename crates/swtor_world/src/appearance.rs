@@ -21,6 +21,78 @@ pub use fmt_swtor::appearance::{Colours, Head, Outfit, Part, head_from};
 /// at a time, so a head's map is worth eight times a prop's.
 pub const HEAD_MAX_SIDE: u32 = 1024;
 
+/// An animated placeable's model: the body type its skeleton names
+/// (`repdropship` for `repdropship_skeleton`), its skinned mesh and its
+/// material, as install paths. A `plc.` record names a `dyn.` record, which
+/// names a character spec (`.mag`) as a creature's does: the Jedi Knight's
+/// arrival dropship (`plc.generic.vehicle.cinematic.rep_dropship`) has a
+/// 42-bone skeleton and its clips under `anim/placeable/repdropship`. The
+/// last value is the scale the `dyn.` record draws it at (0.75 for that
+/// dropship), 1 when it names none.
+pub fn placeable_rig(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &str,
+) -> Result<(String, String, Option<String>, f32), String> {
+    let first_text = |fields: &Fields, test: &dyn Fn(&str) -> bool| -> Option<String> {
+        fn walk(v: &Value, test: &dyn Fn(&str) -> bool) -> Option<String> {
+            match v {
+                Value::Str(s) if test(s) => Some(s.clone()),
+                Value::Object(fields) => fields.iter().find_map(|f| walk(&f.value, test)),
+                Value::List(items) => items.iter().find_map(|i| walk(i, test)),
+                Value::Map(entries) => entries.iter().find_map(|(_, v)| walk(v, test)),
+                _ => None,
+            }
+        }
+        fields.fields.iter().find_map(|f| walk(&f.value, test))
+    };
+    let plc = catalog.fields_by_name(install, record)?;
+    let dyn_name = first_text(&plc, &|s| s.starts_with("dyn."))
+        .ok_or_else(|| format!("{record}: names no dyn. record"))?;
+    let dynamic = catalog.fields_by_name(install, &dyn_name)?;
+    let spec_path = first_text(&dynamic, &|s| s.to_ascii_lowercase().ends_with(".mag"))
+        .ok_or_else(|| format!("{dyn_name}: names no character spec"))?;
+    let path = format!("/resources/{}", spec_path.replace('\\', "/").trim_start_matches('/'));
+    let bytes = install
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))?
+        .map_err(|e| e.to_string())?;
+    let spec = fmt_swtor::charspec::read(&bytes)?;
+    let body_type = spec
+        .skeleton
+        .trim()
+        .trim_end_matches(".gr2")
+        .trim_end_matches("_skeleton")
+        .to_ascii_lowercase();
+    let mesh = spec
+        .parts
+        .get("Mesh")
+        .ok_or_else(|| format!("{path}: no Mesh"))?
+        .replace('\\', "/");
+    let material = spec
+        .parts
+        .get("Material")
+        .map(|m| format!("resources/art/shaders/materials/{}.mat", m.trim().to_ascii_lowercase()));
+    let scale = find_vec3(&dynamic.fields, DYN_SCALE).map_or(1.0, |v| v[0]).max(0.01);
+    Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale))
+}
+
+/// The scale a `dyn.` record's visual is drawn at (`[0.75, 0.75, 0.75]` on
+/// the cinematic dropship).
+const DYN_SCALE: u64 = 0x4000_0004_950f_6077;
+
+fn find_vec3(fields: &[Field], id: u64) -> Option<[f32; 3]> {
+    fields.iter().find_map(|f| match &f.value {
+        Value::Vec3(v) if f.id == id => Some(*v),
+        Value::Object(inner) => find_vec3(inner, id),
+        Value::List(items) => items.iter().find_map(|i| match i {
+            Value::Object(inner) => find_vec3(inner, id),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 /// An NPC's appearance, read from the record a spawner's data names.
 pub fn appearance_for_spawner(
     install: &tor_vfs::Install,

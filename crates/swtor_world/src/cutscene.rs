@@ -862,6 +862,18 @@ impl FadeState {
 /// camera cuts, auto cameras, gestures, and fades.
 #[derive(Debug, Clone)]
 pub struct Director {
+    /// The record each stage group's NPC ids name (`npc.…`), so a group's
+    /// default marks reach every actor it lists, not only the speaker.
+    pub group_npcs: HashMap<u64, String>,
+    /// Cast placeables (`plc.…`) already stood at their stage's origin.
+    pub props_placed: std::collections::HashSet<String>,
+    /// Where each cast placeable stands when the area places a spawner of
+    /// its name, by record: its clips move it from there.
+    pub prop_anchors: HashMap<String, ActorPose>,
+
+    /// The first stage the active node's cameras and marks name: where a
+    /// cast placeable with no mark of its own stands.
+    pub node_stage: Option<String>,
     pub stages: HashMap<String, WorldStage>,
     pub active_stage: Option<String>,
     pub active_stage_group: Option<i64>,
@@ -972,7 +984,31 @@ impl Director {
             primary_npc_fqn,
         );
         director.camera_table = camera_table;
+        for sg in &conversation.stage_groups {
+            for (npc, _) in &sg.npcs {
+                if let Some(name) = catalog.name_by_id(install, *npc) {
+                    director.group_npcs.insert(*npc, name);
+                }
+            }
+        }
         director
+    }
+
+    /// The actor a stage group's NPC entry stands for: the primary NPC when
+    /// its record is the primary's, else that cast member. `None` when the
+    /// record is not known; the first such entry is taken as the primary, as
+    /// before the records were read.
+    fn group_target(&self, npc: u64) -> Option<ActorTarget> {
+        let name = self.group_npcs.get(&npc)?;
+        let is_primary = self.primary_npc_fqn.as_deref().is_some_and(|primary| {
+            let last = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "");
+            name.eq_ignore_ascii_case(primary) || last(name).eq_ignore_ascii_case(&last(primary))
+        });
+        Some(if is_primary {
+            ActorTarget::PrimaryNpc
+        } else {
+            ActorTarget::CastNpc(name.clone())
+        })
     }
 
     /// Frames an `auto.<TYPE>` shot on `subject`, from the camera table when
@@ -1023,6 +1059,11 @@ impl Director {
         primary_npc_fqn: Option<String>,
     ) -> Self {
         Self {
+            group_npcs: HashMap::new(),
+            props_placed: Default::default(),
+            prop_anchors: HashMap::new(),
+
+            node_stage: None,
             stages,
             active_stage: None,
             active_stage_group: None,
@@ -1090,18 +1131,29 @@ impl Director {
                         pose,
                     });
                 }
-                for (_, nm) in &group.npcs {
-                    if let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) {
-                        if self.active_stage.is_none() {
-                            self.active_stage = Some(nm.stage.clone());
-                        }
-                        self.npc_pose = pose;
-                        events.push(CutsceneEvent::PlaceActor {
-                            target: ActorTarget::PrimaryNpc,
-                            pose,
-                        });
-                        break;
+                // Every NPC the group lists goes to its mark: the Knight's
+                // arrival puts three padawans and Derrin Weller on four.
+                let mut primary_placed = false;
+                for (npc, nm) in &group.npcs {
+                    let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) else {
+                        continue;
+                    };
+                    if self.active_stage.is_none() {
+                        self.active_stage = Some(nm.stage.clone());
                     }
+                    let target = match self.group_target(*npc) {
+                        Some(target) => target,
+                        None if !primary_placed && self.group_npcs.is_empty() => ActorTarget::PrimaryNpc,
+                        None => continue,
+                    };
+                    if target == ActorTarget::PrimaryNpc {
+                        if primary_placed {
+                            continue;
+                        }
+                        primary_placed = true;
+                        self.npc_pose = pose;
+                    }
+                    events.push(CutsceneEvent::PlaceActor { target, pose });
                 }
             }
         }
@@ -1109,6 +1161,13 @@ impl Director {
         if let Some(tl) = node.timeline_for(class, female) {
             self.node_duration = tl.duration();
             self.active_keyframes = tl.keyframes.clone();
+            self.node_stage = tl
+                .keyframes
+                .iter()
+                .flat_map(|k| &k.actions)
+                .filter(|a| matches!(a.kind.as_str(), "Set Camera" | "Set Mark" | "Move Camera To Mark"))
+                .find_map(|a| a.arg.split_once(':').map(|(stage, _)| stage.trim().to_string()))
+                .filter(|stage| self.stage(stage).is_some());
         } else {
             self.node_duration = 0.0;
             self.active_keyframes.clear();
@@ -1229,12 +1288,51 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
+                if let Some(ev) = self.place_prop(action) {
+                    events.push(ev);
+                }
                 if let Some(ev) = self.apply_action(action) {
                     events.push(ev);
                 }
             }
         }
         events
+    }
+
+    /// A cast placeable has no mark: the first time an action shows or
+    /// animates it, it stands at the origin of the node's stage, turned as the
+    /// stage is, and its clips move it from there (the Knight's dropship flies
+    /// in on `custom_cinematic_01` from the `opening_ship_cinematic` origin).
+    fn place_prop(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
+        if !matches!(
+            action.kind.as_str(),
+            "Play Animation" | "Queue Animation" | "Set Dyn Piece Visible"
+        ) {
+            return None;
+        }
+        let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor) else {
+            return None;
+        };
+        if !fqn.starts_with("plc.") || self.props_placed.contains(&fqn) {
+            return None;
+        }
+        let pose = match self.prop_anchors.get(&fqn) {
+            Some(anchor) => *anchor,
+            None => {
+                let stage = self.stage(self.node_stage.as_deref()?)?;
+                let f = stage.rotation.rotate(V3::Z);
+                let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
+                ActorPose {
+                    position: stage.origin,
+                    facing: [f.x / len, 0.0, f.z / len],
+                }
+            }
+        };
+        self.props_placed.insert(fqn.clone());
+        Some(CutsceneEvent::PlaceActor {
+            target: ActorTarget::CastNpc(fqn),
+            pose,
+        })
     }
 
     fn resolve_target(&self, actor_id: i64) -> ActorTarget {
