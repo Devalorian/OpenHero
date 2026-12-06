@@ -3,9 +3,10 @@ schema_version: 1
 document_type: optimization_audit
 repository: /run/media/system/HD2/working files/OpenHero
 branch: main
-commit: 75e3d07 (main; base audit a0816938 + combat VFX merge 4d55841..9719b92)
-commit_date: "2026-12-05T10:15:00-05:00"
+commit: 7981b30 (main; base audit a0816938 + combat VFX merge 4d55841..9719b92 + Phase 0 8bd4900 + PRs #1, #2, #4, #5)
+commit_date: "2026-12-06T04:14:40Z"
 audit_date: "2026-12-05"
+progress_updated: "2026-12-06"
 total_crates_audited: 22
 total_source_lines: 163795
 build_constraints:
@@ -21,7 +22,17 @@ build_constraints:
 
 # OpenHero Full Codebase Optimization Audit
 
-This document records a complete, crate-by-crate performance and architecture audit of all 22 crates on `main` at commit `a081693824a84524294dcff57d3929b53d392a3b`. Every finding includes exact file paths, line ranges, symbol names, root causes, concrete impact, target designs, and verification criteria so another agent can execute any item without re-auditing the repository.
+This document records a complete, crate-by-crate performance and architecture audit of all 22 crates originally audited on `main` at commit `a081693824a84524294dcff57d3929b53d392a3b` (updated for combat VFX at `75e3d07` and progress-tracked through `7981b30`). Every finding includes exact file paths, line ranges, symbol names, root causes, concrete impact, target designs, and verification criteria so another agent can execute any remaining item without re-auditing the repository.
+
+### Progress Snapshot (`75e3d07..7981b30`, 38 commits)
+
+| Status | Items | Commits / Notes |
+| :--- | :--- | :--- |
+| **Done** | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-04`, `OPT-06`, `OPT-39`, `OPT-40`, `OPT-41`, `OPT-42`, `OPT-43`, `OPT-44`, `OPT-45`, `RW-04` (`find_path` bug fix) | `8bd4900` (merged in `387466c`) |
+| **Partial** | `OPT-05`, `OPT-46` | `8bd4900` (shared `Install`/`Catalog`, `.stb` cache, music env/cache cap; flat trigger table & `.trigger` bug fix) |
+| **Partial** | `RW-01`, `RW-08`, `OPT-33` | PR #1 (`5c65814`, `b29029d`), PR #2 (`3354a1b`), PR #4 (`9fa9d58`), PR #5 (`a9016af`, `d62fb83`) |
+| **Extra Perf Wins (Outside Audit)** | `sync_character_texture_options` `Assets::iter_mut` fix; SpeedTree `_l0/_l1/_l2` `VisibilityRange` LODs; apparent-size prop ranking & `Prop Detail` | `4e75c03` (render thread `17.8 -> 8.8 ms`), `9165b11`, `02fdaa6`, `66772d3` |
+| **Open** | `RW-02`, `RW-03`, `RW-04` (BVH rewrite), `RW-05`, `RW-06`, `RW-07`, `RW-09`, `RW-10`, `OPT-07`..`OPT-32`, `OPT-34`..`OPT-38`, `OPT-47` | Untouched through `7981b30` |
 
 ---
 
@@ -56,19 +67,19 @@ This document records a complete, crate-by-crate performance and architecture au
 
 ## 2. Cross-Check Against `docs/LOADING-OPTIMIZATION.md`
 
-Every item from `docs/LOADING-OPTIMIZATION.md` (3–4 December 2026) was re-verified on `main` (`a0816938`):
+Every item from `docs/LOADING-OPTIMIZATION.md` (3–4 December 2026) was re-verified on `main` (`a0816938`) and updated for progress through `7981b30`:
 
-| Prior Audit Item | Status on `main` | Current Reference |
+| Prior Audit Item | Status on `main` (`7981b30`) | Current Reference |
 | :--- | :--- | :--- |
-| Repeated `tor_vfs::Install::open` calls | **STILL OPEN** (5 separate calls across startup/area/HUD/talk) | `RW-08`, `OPT-05`, `OPT-06` |
-| `PrototypeCatalog::build` 812,754-entry sweep (1.85 s) | **STILL OPEN** (plus 2 more 812k sweeps in `combat.rs` and `clips.rs`) | `RW-05`, `OPT-15`, `OPT-19` |
-| Full mip-0 DDS CPU decode + uncompressed RGBA8 upload | **STILL OPEN** | `RW-01` |
-| Ability sounds 1.3 s single-threaded + `.bnk` re-decompression | **STILL OPEN** (worse: `SoundBanks::media_wem` re-decompresses full `.bnk` per lookup) | `OPT-04`, `OPT-26` |
-| Spawner walk (1.26 s) + NPC looks (2.12 s) | **STILL OPEN** (`appearance.rs` has zero XML caching; `catalog.rs` has no decoded-record cache) | `RW-05`, `RW-06` |
+| Repeated `tor_vfs::Install::open` calls | **FIXED (`8bd4900`)** (shared `Install`/`Catalog` reused across startup/area/map/talk; `viewer_talk` only falls back if absent) | `OPT-05`, `OPT-06` |
+| `PrototypeCatalog::build` 812,754-entry sweep (1.85 s) | **MITIGATED (async), STILL OPEN** (moved to `CatalogBuild` worker in `b29029d`, but still sweeps 812k entries instead of `PINF`/`PBCK`) | `RW-05`, `OPT-15`, `OPT-19` |
+| Full mip-0 DDS CPU decode + uncompressed RGBA8 upload | **PARTIALLY ADDRESSED (`5c65814`, `b29029d`)** (CPU mip chains + sRGB LUTs + row-parallel skin/face added, but still CPU-decoded RGBA8) | `RW-01` |
+| Ability sounds 1.3 s single-threaded + `.bnk` re-decompression | **PARTIALLY FIXED (`8bd4900`, `b29029d`)** (parallel logic banks + 16-bank media LRU + post-load worker; `wwise.rs` codebook cache still open) | `OPT-04` (done), `OPT-26` (open) |
+| Spawner walk (1.26 s) + NPC looks (2.12 s) | **MITIGATED (async), STILL OPEN** (`SpawnerWalk`/`LookPrefetch` on workers in `b29029d`, but `appearance.rs` XML caching & `catalog.rs` record cache still open) | `RW-05`, `RW-06` |
 | Duplicate area/room `.dat` parsing | **PARTIALLY FIXED** (`ParsedArea` exists, but `cutscene.rs`, `lighting.rs`, `lights.rs`, `placeables.rs` still re-parse) | `OPT-13`, `OPT-14` |
-| Synchronous main-thread streaming (`occlude`, `stream_area_npcs`) | **STILL OPEN** (4 ms + 6 ms = 10+ ms/frame main-thread decode budgets) | `RW-08` |
-| Instanced two-level collision (`f6b5c3f`) | **REGRESSED + HOTSPOT** (`find_path` broken on real areas; per-frame Mutex/Vec storm; 1,024-entry `cache.clear()` cliff) | `RW-04` |
-| Terrain LOD, `NoAutoAabb`, chunk streaming, portal lighting (`0767bbd`) | **PRESENT AND WORKING** (only minor guards needed in `viewer_lighting`) | `OPT-30` |
+| Synchronous main-thread streaming (`occlude`, `stream_area_npcs`) | **LARGELY FIXED (`3354a1b`, `a9016af`, `d62fb83`)** (prop materials, NPC looks/faces/weapons/images/body types moved to workers; `main.rs` split & `flash_feed` remain) | `RW-08` |
+| Instanced two-level collision (`f6b5c3f`) | **BUG FIXED (`8bd4900`), HOTSPOT STILL OPEN** (`find_path` now checks `self.instances`; per-frame Mutex/Vec storm & 1,024-entry `cache.clear()` cliff remain) | `RW-04` |
+| Terrain LOD, `NoAutoAabb`, chunk streaming, portal lighting (`0767bbd`) | **PRESENT AND WORKING** (plus SpeedTree `_l0/_l1/_l2` `VisibilityRange` in `9165b11`; minor guards still needed in `viewer_lighting`) | `OPT-30` |
 
 ---
 
@@ -89,10 +100,10 @@ flowchart TD
     R9["RW-09: Streaming Movie Playback"]
 ```
 
-- **Phase 0 (Immediate, high ROI, low risk):** `OPT-01` (worldmap resample when closed), `OPT-02` (frozen portrait readback), `OPT-03` (`viewer_hud` layout thrashing), `OPT-04` (`sfx.rs` `.bnk` cache + `wwise.rs` codebook cache), `OPT-05` (`viewer_talk` shared `Install`/`Catalog`), `OPT-06` (deduplicate 5x `Install::open` + remove per-frame `std::env::var`), and `RW-04` `find_path` bug fix.
-- **Phase 1 (Runtime FPS, VRAM, and hitch elimination):** `RW-04` (BVH collision), `RW-01` (GPU-compressed DDS + mipmaps + material pipeline), `RW-02` (instanced FX), `RW-03` (Flash HUD GPU sharing or native UI).
+- **Phase 0 (Immediate, high ROI, low risk) — MOSTLY DONE (`8bd4900`):** `OPT-01`, `OPT-02`, `OPT-03`, `OPT-04` (`sfx.rs`), `OPT-06`, `OPT-39`–`OPT-45`, and the `RW-04` `find_path` bug fix are complete. Remaining from Phase 0: `OPT-26` (`wwise.rs` codebook cache) and the off-thread WEM decode portion of `OPT-05`.
+- **Phase 1 (Runtime FPS, VRAM, and hitch elimination):** `RW-04` (BVH collision), `RW-01` (GPU-compressed DDS + material pipeline; CPU mips & skin LUTs already landed), `RW-02` (instanced FX), `RW-03` (Flash HUD GPU sharing or native UI).
 - **Phase 2 (Startup and area-load speed):** `RW-10` (`tor_vfs` index/cache), `RW-05` (`PINF`/`PBCK` catalog + GOM cursor), `RW-06` (streaming XML + `AppearanceCache`).
-- **Phase 3 (Scalability, compile times, and cinematics):** `RW-07` (`CompiledSkeleton` + pose buffers), `RW-08` (split `main.rs` + async streaming), `RW-09` (streaming movie decoder), plus remaining `OPT-*` items.
+- **Phase 3 (Scalability, compile times, and cinematics):** `RW-07` (`CompiledSkeleton` + pose buffers), `RW-08` (split `main.rs` + `flash_feed` cleanup; async prop/NPC streaming already landed), `RW-09` (streaming movie decoder), plus remaining `OPT-*` items.
 
 ---
 
@@ -102,6 +113,7 @@ flowchart TD
 
 ```yaml
 id: RW-01
+status: partial
 tier: rewrite_from_scratch
 categories: [gpu, vram, ram, loading, architecture]
 severity: critical
@@ -147,6 +159,10 @@ subsumes: [OPT-28]
 3. Move SWTOR channel swizzling (DXT5nm normal unpack, opacity from `rotation.r`, emissive from `rotation.b`, gloss-to-roughness) into GPU shaders.
 4. For CPU-composited character textures (until moved to GPU render-to-texture), replace `powf` with a 256-entry `to_linear` LUT and 4,096-entry `to_srgb` LUT, use typed cache keys (hash of path + dye params, never `Arc::as_ptr`), stop cloning opaque diffuses, generate mipmaps, and drop CPU buffers after GPU upload. Move 2x xBRZ upscaling to a GPU compute shader.
 5. Collapse `GarmentMaterial` back into `StandardMaterial` and clear all `Upgraded*` caches on area teardown.
+
+**Progress (`5c65814`, `b29029d`, `a9016af`):**
+- Replaced per-texel `powf` in `tinted_skin`/`painted_face` with 256-entry sRGB LUTs and row-parallel painting (`145 + 450 ms -> 12 + 24 ms` per 1024 head), parallelized/cached `scarred_normal`, and added CPU box-filter mipmap chains with alpha-coverage preservation and worker-side `materials::prebuild_images`.
+- **Still open:** GPU-compressed BC1/BC3/BC5 upload (still CPU-decoding to RGBA8), shader-side channel swizzling, `RenderAssetUsages::RENDER_WORLD` (dropping CPU copies), typed cache keys / stopping opaque diffuse clones, GPU xBRZ upscaling, and collapsing `GarmentMaterial` / evicting `Upgraded*` caches.
 
 **Acceptance criteria:**
 - Area VRAM drops by >= 3.5x on Carrick Station and Tython.
@@ -234,6 +250,7 @@ files:
 
 ```yaml
 id: RW-04
+status: partial_bug_fixed
 tier: rewrite_from_scratch
 categories: [cpu_frame, memory, bug]
 severity: critical
@@ -258,9 +275,13 @@ files:
 3. Perform `step`, `floor_under`, `push_out`, and `camera` by traversing the top-level BVH and transforming the query capsule/ray into each candidate instance's local space — zero `Mutex`, zero `InstanceSolids` expansion, zero per-query heap allocations, exact 3D vertical culling, and analytic ray/swept-sphere intersection for `camera()`.
 4. Fix `find_path` to check `self.solids.is_empty() && self.instances.is_empty()` immediately, and back it with zero-alloc BVH queries.
 
+**Progress (`8bd4900`):**
+- Fixed the `find_path` regression (`crates/swtor_world/src/collision.rs:725` now checks `self.solids.is_empty() && self.instances.is_empty()`).
+- **Still open:** Two-level immutable BVH (local model BVH + world instance BVH), 2D `HeightTile` grid index, zero-alloc/zero-Mutex `step`/`camera`/`find_path`, and removing the 1,024-entry `cache.clear()` cliff.
+
 **Acceptance criteria:**
 - Zero heap allocations and zero mutex locks in `Collision::step` and `Collision::camera`.
-- `find_path` routes around walls on areas loaded via `from_placed_refs`.
+- ~~`find_path` routes around walls on areas loaded via `from_placed_refs`.~~ *(Done in `8bd4900`.)*
 - No cache-eviction frame spikes on large areas (Carrick Station, Tython).
 
 ---
@@ -415,6 +436,7 @@ files:
 
 ```yaml
 id: RW-08
+status: partial
 tier: rewrite_from_scratch
 categories: [compile_time, cpu_frame, loading, architecture]
 severity: high
@@ -435,9 +457,13 @@ files:
 1. Split `main.rs` into focused modules/plugin crates: `app_config` (single-parse env/CLI config + early `SharedInstall`), `area_stream` (background worker pool for prop/NPC mesh+texture decoding; main thread only inserts finished handles), `combat_bridge`, `hud_bridge` (cached per-loadout ability descriptions/icons + dirty-tracked feed), and `harness`.
 2. Unchain independent systems in `Stage::Input` and `Stage::World`.
 
+**Progress (`b29029d`, `3354a1b`, `a9016af`, `d62fb83`):**
+- Moved startup and streaming decode work off the main thread: `CatalogBuild`, `SpawnerWalk`, `LookPrefetch`, `prepare_clips`, `prepare_arm` (`ArmBuild`), post-load ability sounds, `occlude` prop material decoding, and NPC look/skin/weapon/image/body-type preparation (`stream_area_npcs`).
+- **Still open:** `crates/openhero/src/main.rs` has grown to ~11,136 lines and still needs decomposition into focused modules/crates, unchaining independent systems in `Stage::Input`/`Stage::World`, and eliminating `flash_feed` per-frame mutex/string churn.
+
 **Acceptance criteria:**
 - `main.rs` reduced to < 800 lines of wiring.
-- Zero synchronous `.tor` reads or `.dds`/`.gr2` decodes during `Update` walking frames.
+- ~~Zero synchronous `.tor` reads or `.dds`/`.gr2` decodes during `Update` walking frames.~~ *(Largely done via worker threads in PR #2/#5; verify remaining edge paths.)*
 - Incremental build time for HUD/combat tweaks drops measurably.
 
 ---
@@ -513,12 +539,12 @@ Every targeted optimization discovered across all 22 crates is listed below with
 
 ### App, HUD, Talk, and Music (`OPT-01`..`OPT-09`)
 
-- **`OPT-01` (`crates/openhero/src/flash.rs:1840-1866, 2139-2254`, `sync_panels`):** Whenever integer `(x, z)` changes (every ~1 m walked), synchronously allocates a 4 MB `Vec<u8>` and runs 1,048,576 `sample_bilinear` calls on the main thread for `rtt_worldmap` **even when `overlay.map_open == false`**, plus 65,536 samples for `rtt_smallmap`, sending 4.25 MB to `HudThread`. **Fix:** Pre-scale the area map once on load; skip `rtt_worldmap` when `!overlay.map_open`; move minimap cropping off the main thread.
-- **`OPT-02` (`crates/openhero/src/portraits.rs:87-145` & `portrait.rs:173-205`):** Portrait cameras freeze after 12 frames, yet `portraits.rs` keeps two persistent `Readback::texture` entities running every frame forever, performing 2 GPU→CPU readbacks and 73,728 `f32::sqrt()` calls/frame (`mask_circle`) just to discard identical frames. `portrait.rs::mark_pieces` walks all `Body` child trees every frame. **Fix:** Spawn one-shot `Readback::texture` only on portrait capture completion and despawn on `ReadbackComplete`; filter `mark_pieces` with `Added<Mesh3d>`.
-- **`OPT-03` (`crates/viewer_hud/src/lib.rs:1771-2207`, `flash.rs:2536-2545`, `main.rs:8558-8574`, `menubar_ui.rs:383-386`):** `viewer_hud::apply` unconditionally writes `mut Visibility` (~150+ entities) and `mut Node` (`bottom`, `width`) every frame, triggering Bevy's Taffy layout solver every frame. When `flash_hud` is active, `hud::apply` and `hide_own_combat_panels` ping-pong combat visibility twice per frame while allocating ~120 `String`s/frame. `menubar_ui::update_dock` also writes `Visibility::Hidden` unconditionally. **Fix:** Skip `build_hud`/`Kind::Combat` when `flash_hud` is active; guard all `Visibility` and `Node` writes with `!=`; only spawn fallback combat HUD when `OPENHERO_FLASH_HUD=0`.
-- **`OPT-04` (`crates/swtor_world/src/sfx.rs:119-173, 300-321`):** `SoundBanks::media_wem` re-reads and re-decompresses the entire multi-MB media `.bnk` from `.tor` on *every single sound lookup*; `SoundBanks::load` parses logic banks single-threaded. **Fix:** Cache decompressed media `.bnk` bytes (bounded LRU) and parallelize `SoundBanks::load` with `std::thread::scope`.
-- **`OPT-05` (`crates/viewer_talk/src/lib.rs:94-128, 215-225, 448-465, 701` & `crates/viewer_music/src/lib.rs:52-67, 104, 197`):** `open_conversation` (and `film`) calls `Install::find`/`Install::open`/`PrototypeCatalog::new` from scratch on the main thread instead of reusing `SharedInstall`/`SharedCatalog`; `node_lines` re-parses the full `.stb` on every node; `speak` re-parses `.acb` and decodes WEM→Ogg synchronously per line. `viewer_music` calls `std::env::var` every frame (`music_enabled`, `music_base_volume`), decodes full WEM tracks synchronously on the main thread, and never evicts `MusicPlayer::cache`. **Fix:** Reuse `SharedInstall`/`SharedCatalog`, cache parsed `.stb`/`.acb`, decode WEM off-thread, cache env vars in `OnceLock`, and bound `MusicPlayer::cache`.
-- **`OPT-06` (`crates/openhero/src/main.rs:324-388, 1377, 5914-5934, 6169, 7119`, `flash.rs:547, 595, 1807`, `viewer_hud/src/uiart.rs:141`, `spawner.rs:101`):** `tor_vfs::Install::open` is called 5 separate times; `std::env::var` is called 15+ times per frame (11 `OPENHERO_FPS_LOG` `run_if`s + `OPENHERO_SHOT_KEYS`, `OPENHERO_STEER_LOG`, `OPENHERO_SPAWN`, etc.). **Fix:** Create `SharedInstall` once in `main()`/`PreStartup` and parse all env flags once into a `Config` resource.
+- **`OPT-01` [DONE in `8bd4900`]** (`crates/openhero/src/flash.rs:1840-1866, 2139-2254`, `sync_panels`): Whenever integer `(x, z)` changes (every ~1 m walked), synchronously allocates a 4 MB `Vec<u8>` and runs 1,048,576 `sample_bilinear` calls on the main thread for `rtt_worldmap` **even when `overlay.map_open == false`**, plus 65,536 samples for `rtt_smallmap`, sending 4.25 MB to `HudThread`. **Fix:** Pre-scale the area map once on load; skip `rtt_worldmap` when `!overlay.map_open`; move minimap cropping off the main thread. *(Resolved in `8bd4900`: 1024px base pre-scaled on background loader and skipped when closed.)*
+- **`OPT-02` [DONE in `8bd4900`]** (`crates/openhero/src/portraits.rs:87-145` & `portrait.rs:173-205`): Portrait cameras freeze after 12 frames, yet `portraits.rs` keeps two persistent `Readback::texture` entities running every frame forever, performing 2 GPU→CPU readbacks and 73,728 `f32::sqrt()` calls/frame (`mask_circle`) just to discard identical frames. `portrait.rs::mark_pieces` walks all `Body` child trees every frame. **Fix:** Spawn one-shot `Readback::texture` only on portrait capture completion and despawn on `ReadbackComplete`; filter `mark_pieces` with `Added<Mesh3d>`. *(Resolved in `8bd4900`.)*
+- **`OPT-03` [DONE in `8bd4900`]** (`crates/viewer_hud/src/lib.rs:1771-2207`, `flash.rs:2536-2545`, `main.rs:8558-8574`, `menubar_ui.rs:383-386`): `viewer_hud::apply` unconditionally writes `mut Visibility` (~150+ entities) and `mut Node` (`bottom`, `width`) every frame, triggering Bevy's Taffy layout solver every frame. When `flash_hud` is active, `hud::apply` and `hide_own_combat_panels` ping-pong combat visibility twice per frame while allocating ~120 `String`s/frame. `menubar_ui::update_dock` also writes `Visibility::Hidden` unconditionally. **Fix:** Skip `build_hud`/`Kind::Combat` when `flash_hud` is active; guard all `Visibility` and `Node` writes with `!=`; only spawn fallback combat HUD when `OPENHERO_FLASH_HUD=0`. *(Resolved in `8bd4900`.)*
+- **`OPT-04` [DONE in `8bd4900`]** (`crates/swtor_world/src/sfx.rs:119-173, 300-321`): `SoundBanks::media_wem` re-reads and re-decompresses the entire multi-MB media `.bnk` from `.tor` on *every single sound lookup*; `SoundBanks::load` parses logic banks single-threaded. **Fix:** Cache decompressed media `.bnk` bytes (bounded LRU) and parallelize `SoundBanks::load` with `std::thread::scope`. *(Resolved in `8bd4900`: parallel logic banks + 16-bank media cache. `OPT-26` `wwise.rs` codebook cache remains open.)*
+- **`OPT-05` [PARTIAL in `8bd4900`]** (`crates/viewer_talk/src/lib.rs:94-128, 215-225, 448-465, 701` & `crates/viewer_music/src/lib.rs:52-67, 104, 197`): `open_conversation` (and `film`) calls `Install::find`/`Install::open`/`PrototypeCatalog::new` from scratch on the main thread instead of reusing `SharedInstall`/`SharedCatalog`; `node_lines` re-parses the full `.stb` on every node; `speak` re-parses `.acb` and decodes WEM→Ogg synchronously per line. `viewer_music` calls `std::env::var` every frame (`music_enabled`, `music_base_volume`), decodes full WEM tracks synchronously on the main thread, and never evicts `MusicPlayer::cache`. **Fix:** Reuse `SharedInstall`/`SharedCatalog`, cache parsed `.stb`/`.acb`, decode WEM off-thread, cache env vars in `OnceLock`, and bound `MusicPlayer::cache`. *(Done in `8bd4900`: shared `Install`/`Catalog`, `.stb` cache, `OnceLock` music env vars, and 16-entry `MusicPlayer::cache` cap on the main load path. **Still open:** `.acb` caching and off-thread WEM→Ogg decoding in `viewer_talk::speak` and `viewer_music`.)*
+- **`OPT-06` [DONE in `8bd4900`]** (`crates/openhero/src/main.rs:324-388, 1377, 5914-5934, 6169, 7119`, `flash.rs:547, 595, 1807`, `viewer_hud/src/uiart.rs:141`, `spawner.rs:101`): `tor_vfs::Install::open` is called 5 separate times; `std::env::var` is called 15+ times per frame (11 `OPENHERO_FPS_LOG` `run_if`s + `OPENHERO_SHOT_KEYS`, `OPENHERO_STEER_LOG`, `OPENHERO_SPAWN`, etc.). **Fix:** Create `SharedInstall` once in `main()`/`PreStartup` and parse all env flags once into a `Config` resource. *(Resolved in `8bd4900`.)*
 - **`OPT-07` (`crates/openhero/src/flash.rs:691-711, 1693-1892`):** `pointer()` rebuilds `build_options` (cloning disciplines/loadouts/players, ~40+ `String`s), `build_dialog`, and `build_hotkeys` (24 `String`s) every frame; `sync_panels()` rebuilds `MissionEntry` vecs, `MapInfo`, and `CharacterSheetInfo` (9 `format!` strings) every frame just to diff `!=`. **Fix:** Dirty-track underlying game state changes instead of rebuilding every frame.
 - **`OPT-08` (`crates/openhero/src/flash.rs:1608-1610, 2321-2347`):** Whenever any ability's `in_range` flips (walking across 4 m/10 m/30 m), `send_bar()` clears all 72 quickslots (`onChangedQuickSlot(0, null)`) and re-sends every ability's full metadata and icon lookup. **Fix:** Diff per-slot and send targeted range/state updates.
 - **`OPT-09` (`crates/flash_hud/src/lib.rs:1384-1390`, `convert.rs`, `game.rs:216-260`):** `FlashHud::advance()` calls `reveal_loaded_panel_windows` and `fix_stretched_edit_texts` on every tick once `Stage::Ready`. **Fix:** Only run on panel open or viewport resize.
@@ -557,7 +583,7 @@ Every targeted optimization discovered across all 22 crates is listed below with
 ### Simulation, Physics, Input, Store, Tools, and Console (`OPT-32`..`OPT-38`)
 
 - **`OPT-32` (`crates/sim/src/ai.rs:89-185`, `crates/sim/src/lib.rs:429-471, 515, 534, 809, 815, 1149-1156`):** `ai::act` allocates `ids: Vec<EntityId>` every 40 Hz tick; `ai::turn` clones the entire `Unit` (including `Brain` + `Caster`) and then clones `me.brain` a second time for every AI unit every tick, plus `O(N^2)` aggro scans and multiple `O(N)` `w.units.iter().find(...)` lookups. `World::units` and `World::abilities` lack index maps (`use_ability` line 815 is accidentally `O(N^2)`), and `World::step` allocates `fired: Vec<CastEvent>` every tick. **Fix:** Index `units` (`EntityId -> usize`) and `abilities` (`AbilityId -> usize`), operate by index in `ai::turn` with zero cloning, reuse `fired`, and add spatial hashing/active radius for aggro.
-- **`OPT-33` (`crates/physics/src/cloth.rs:275-322, 356-580`, `ragdoll/world.rs:223-228, 315-342, 402, 631, 770, 800-887, 1084, 1222-1234`, `ragdoll/auto.rs:232-272, 383-399`):** `cloth::Sim::step` allocates 7+ `Vec`s/frame, recomputes `inverse_mat4` (`joint_places`), `cos/sin(max_angle)`, and inverse-mass weights in inner loops (~8×/frame), and tests all capsules vs all links without AABB early-outs. `ragdoll::World::step` (120 Hz, up to 6 substeps/frame) allocates `state`, `pushes`, `pulls`, `places`, `slept`, and `BTreeSet` every substep, enables `.ccd_enabled(true)` on all 14–28 limbs, and duplicates all level triangles in RAM (`corners`/`cells`) alongside Rapier's BVH. `ragdoll/auto.rs::seam()` is worst-case `O(N_parts^3 × V_part^2)`. **Fix:** Store scratch buffers on `Sim`/`World`, precompute `parent_rest_origin`/weights/`cos`/`sin`, add capsule AABB early-outs, restrict CCD to root/high-speed bodies, query Rapier BVH instead of duplicate `corners`/`cells`, and cache/pre-filter `seam()`.
+- **`OPT-33` [PARTIAL in `9fa9d58`]** (`crates/physics/src/cloth.rs:275-322, 356-580`, `ragdoll/world.rs:223-228, 315-342, 402, 631, 770, 800-887, 1084, 1222-1234`, `ragdoll/auto.rs:232-272, 383-399`): `cloth::Sim::step` allocates 7+ `Vec`s/frame, recomputes `inverse_mat4` (`joint_places`), `cos/sin(max_angle)`, and inverse-mass weights in inner loops (~8×/frame), and tests all capsules vs all links without AABB early-outs. `ragdoll::World::step` (120 Hz, up to 6 substeps/frame) allocates `state`, `pushes`, `pulls`, `places`, `slept`, and `BTreeSet` every substep, enables `.ccd_enabled(true)` on all 14–28 limbs, and duplicates all level triangles in RAM (`corners`/`cells`) alongside Rapier's BVH. `ragdoll/auto.rs::seam()` is worst-case `O(N_parts^3 × V_part^2)`. **Fix:** Store scratch buffers on `Sim`/`World`, precompute `parent_rest_origin`/weights/`cos`/`sin`, add capsule AABB early-outs, restrict CCD to root/high-speed bodies, query Rapier BVH instead of duplicate `corners`/`cells`, and cache/pre-filter `seam()`. *(Done in `9fa9d58`: cloth/link AABB early-outs against body capsules and 2% `max_step` tolerance, cutting `animate_skinned_bodies` from `~2.0 -> ~0.9 ms` at Gnarls outpost. **Still open:** `cloth.rs` scratch buffers/precomputations and all `ragdoll/world.rs` + `ragdoll/auto.rs` items.)*
 - **`OPT-34` (`crates/input/src/lib.rs:50-54, 642-689, 761-766`):** `Mapper::finish` clones `self.frame.held: HashSet<Action>` every frame; `Source::Key(String)` clones heap strings during binding lookups. **Fix:** Use a compact bitset for `held` and an enum/`&'static str` key representation.
 - **`OPT-35` (`crates/store/src/lib.rs:141-146, 409-413`):** `Store::get` opens every cached file a second time with `append(true)` and writes mtime on every single cache hit. **Fix:** Only update mtime if older than 24 hours.
 - **`OPT-36` (`crates/looktool/src/main.rs:241-328, 398-437, 529-564, 741-772, 915, 1028-1068, 1291-1352`, `scene.rs:364-370, 408-449`, `gl.rs:308-327`, `thumbs.rs:77-181`):** `npc_panel` allocates lowercased strings for 10k+ NPCs and renders unvirtualized rows every frame; `picker_window` clones the entire `Index` every frame; `refresh_preview` re-parses `skincolor`/`garmenthue` XMLs on every selection; `start_pictures` runs thousands of `fs::metadata` syscalls on UI thread and opens `Install` 3x total; `poll_walk` reads 40 `.bkt` files/frame on UI thread; `scene.rs` duplicates submesh vertices and clones `decoded.rgba`; `gl.rs` calls `get_uniform_location` 10x/frame. **Fix:** Virtualize via `show_rows` + cached filter indices, share `Arc<Install>` and `Arc<Index>`, cache XMLs and GL uniform locations, move `poll_walk` off UI thread.
@@ -566,14 +592,14 @@ Every targeted optimization discovered across all 22 crates is listed below with
 
 ### Combat VFX Merge Additions (`4d55841..9719b92`, `OPT-39`..`OPT-47`)
 
-- **`OPT-39` (High — Bug + Perf; `crates/viewer_bodies/src/fx.rs:4466-4509` & `crates/openhero/src/portrait.rs:173-205`):** `spawn_projector_node` spawns `K` skinned decal overlay entities (6–12 per character) as children of `body` with `Mesh3d` and **no `RenderLayers`**. Next frame, `portrait::mark_pieces` finds `(With<Mesh3d>, Without<RenderLayers>)`, inserts `PORTRAIT_LAYER`, and re-arms `snap.player_frames_left = 12` / `snap.target_frames_left = 12`, waking the offscreen portrait camera for 12 frames on every Force shield/hit flash/debuff decal and rendering decal shells into the HUD portrait. **Fix:** Insert `RenderLayers::from_layers(&[0, 2])` on FX decal shells and filter `Without<FxNode>` in `portrait::mark_pieces`.
-- **`OPT-40` (High — Main-thread Stall + Wasted RAM; `crates/openhero/src/main.rs:2147-2231`, `crates/viewer_music/src/sfx.rs:23`):** On first trigger of any `_fx3DSoundList` / `_fxSoundList` / combat grunt event, `play_fx_sounds` synchronously runs `banks.0.ogg(&install.0, sref)` (WEM→OGG decode) on the **main thread** inside `Update` for *every* variation in `banks.0.event(&ev.start_event)`, yet line `2200` hardcodes `AudioPlayer(choices[0].clone())` — so `choices[1..]` are decoded and uploaded to `Assets<AudioSource>` and never played. `step_fx_sound_fades` (`2215-2231`) also calls `sink.set_volume(...)` every frame forever after `fade_in` finishes. **Fix:** Preload or async-decode FX sounds on `AsyncComputeTaskPool`, only decode needed variations (or randomize index), and remove `FxSoundFade` once fading completes.
-- **`OPT-41` (Medium — Redundant Work + Leak; `crates/viewer_bodies/src/fx.rs:4393-4412, 4466-4509, 4656-4700, 5442-5478`):** `FxDecalShell` is attached to all `K` piece overlays, so `step_decal_shells` calls `decal_materials.get_mut` `K` times/frame (6–12×) on the same shared `ProjectorDecalMaterial`. Because overlays spawn inside `commands.queue(...)`, they are never added to `inst.owned` and stay stuck on cancelled casts or corpses for up to 4.0 s. The paired UVSPACE `PointLight` (`4393-4412`) also omits `RenderLayers::layer(2)`, lighting nearby world geometry. Similarly, `DUAL_PLANAR`/`CYLINDER` ground projectors (`4656-4700`) mutate their shared `StandardMaterial` twice per frame. **Fix:** Drive shared `ProjectorDecalMaterial` from one controller entity registered in `inst.owned`, and add `RenderLayers::layer(2)` to the UVSPACE light.
-- **`OPT-42` (Medium — Bug; `crates/viewer_bodies/src/fx.rs:4169-4193, 6248-6268`):** `FxContinuousEmitter` does not store `gpu_mask_tex`, so all particles emitted after the initial burst hardcode `has_mask: 0` and `mask_texture: None`, and `needs_soft_ext` omits the mask check. **Fix:** Store `gpu_mask_tex` on `FxContinuousEmitter` and pass it in `step_fx`.
-- **`OPT-43` (Low — Bug; `crates/viewer_bodies/src/fx.rs:127, 1797-1844`):** `inst.age <= dt * 1.5` can double-fire `inst.spec.sounds` on a frame-time spike (e.g., 16 ms followed by 40 ms), and `AttenuatedSoundEvent::stop_event` is populated but never read. **Fix:** Replace with a `sounds_fired: bool` flag on `FxInstance` and wire `stop_event`.
-- **`OPT-44` (Low-Medium; `crates/viewer_bodies/src/fx.rs:1588-1590, 1881`):** `rolled_target_bones` and `implicit_bindings` (`Arc::make_mut(&mut inst.spec)`) deep-clone the entire `ResolvedFx` struct on cast / first tick. **Fix:** Store per-instance target-bone override and resolved implicit parameters on `FxInstance`.
-- **`OPT-45` (Low — Load-time; `crates/openhero/src/main.rs:1998, 2010, 2023, 2112, 2138`):** `ability_clips_and_fx` caches `clip_length` via `cached_clip_len` (`1889`) but calls `clip_trigger_times` repeatedly per FX/stop/hit_note/weapon_event/voice_cue without caching `.jba` reads. **Fix:** Cache `clip_trigger_times` alongside `cached_clip_len`.
-- **`OPT-46` (Medium — Load-time + Latent Bug; `crates/fmt_swtor/src/gom/epp.rs:505-524, 675-714, 924-973, 1040-1136`):** Note that `epp.rs` is a load-time GOM parser, not a per-frame VM. `read()` calls `map_get` 10–15+ times per command with linear `&[Field]` scans; Pass 1 and Pass 2 duplicate `ROLL` list parsing; `L1040-1061` clones `script.triggers` and does `O(N*T)` scans instead of a flat `Vec<Option<u32>>` indexed by step; `fx_params` (`1068-1136`) double-allocates `String`s instead of borrowing `&str`. **Latent bug (`L1047-1061`):** `.trigger` is populated on `effects`, `actions`, `stop_effects`, `camera_shakes`, and `hit_notes`, but omitted on `weapon_events`, `voice_cues`, `rolls`, `increments`, and `dye_overrides` (leaving them `None`).
+- **`OPT-39` [DONE in `8bd4900`]** (High — Bug + Perf; `crates/viewer_bodies/src/fx.rs:4466-4509` & `crates/openhero/src/portrait.rs:173-205`): `spawn_projector_node` spawns `K` skinned decal overlay entities (6–12 per character) as children of `body` with `Mesh3d` and **no `RenderLayers`**. Next frame, `portrait::mark_pieces` finds `(With<Mesh3d>, Without<RenderLayers>)`, inserts `PORTRAIT_LAYER`, and re-arms `snap.player_frames_left = 12` / `snap.target_frames_left = 12`, waking the offscreen portrait camera for 12 frames on every Force shield/hit flash/debuff decal and rendering decal shells into the HUD portrait. **Fix:** Insert `RenderLayers::from_layers(&[0, 2])` on FX decal shells and filter `Without<FxNode>` in `portrait::mark_pieces`. *(Resolved in `8bd4900`.)*
+- **`OPT-40` [DONE in `8bd4900`]** (High — Main-thread Stall + Wasted RAM; `crates/openhero/src/main.rs:2147-2231`, `crates/viewer_music/src/sfx.rs:23`): On first trigger of any `_fx3DSoundList` / `_fxSoundList` / combat grunt event, `play_fx_sounds` synchronously runs `banks.0.ogg(&install.0, sref)` (WEM→OGG decode) on the **main thread** inside `Update` for *every* variation in `banks.0.event(&ev.start_event)`, yet line `2200` hardcodes `AudioPlayer(choices[0].clone())` — so `choices[1..]` are decoded and uploaded to `Assets<AudioSource>` and never played. `step_fx_sound_fades` (`2215-2231`) also calls `sink.set_volume(...)` every frame forever after `fade_in` finishes. **Fix:** Preload or async-decode FX sounds on `AsyncComputeTaskPool`, only decode needed variations (or randomize index), and remove `FxSoundFade` once fading completes. *(Resolved in `8bd4900`.)*
+- **`OPT-41` [DONE in `8bd4900`]** (Medium — Redundant Work + Leak; `crates/viewer_bodies/src/fx.rs:4393-4412, 4466-4509, 4656-4700, 5442-5478`): `FxDecalShell` is attached to all `K` piece overlays, so `step_decal_shells` calls `decal_materials.get_mut` `K` times/frame (6–12×) on the same shared `ProjectorDecalMaterial`. Because overlays spawn inside `commands.queue(...)`, they are never added to `inst.owned` and stay stuck on cancelled casts or corpses for up to 4.0 s. The paired UVSPACE `PointLight` (`4393-4412`) also omits `RenderLayers::layer(2)`, lighting nearby world geometry. Similarly, `DUAL_PLANAR`/`CYLINDER` ground projectors (`4656-4700`) mutate their shared `StandardMaterial` twice per frame. **Fix:** Drive shared `ProjectorDecalMaterial` from one controller entity registered in `inst.owned`, and add `RenderLayers::layer(2)` to the UVSPACE light. *(Resolved in `8bd4900`.)*
+- **`OPT-42` [DONE in `8bd4900`]** (Medium — Bug; `crates/viewer_bodies/src/fx.rs:4169-4193, 6248-6268`): `FxContinuousEmitter` does not store `gpu_mask_tex`, so all particles emitted after the initial burst hardcode `has_mask: 0` and `mask_texture: None`, and `needs_soft_ext` omits the mask check. **Fix:** Store `gpu_mask_tex` on `FxContinuousEmitter` and pass it in `step_fx`. *(Resolved in `8bd4900`.)*
+- **`OPT-43` [DONE in `8bd4900`]** (Low — Bug; `crates/viewer_bodies/src/fx.rs:127, 1797-1844`): `inst.age <= dt * 1.5` can double-fire `inst.spec.sounds` on a frame-time spike (e.g., 16 ms followed by 40 ms), and `AttenuatedSoundEvent::stop_event` is populated but never read. **Fix:** Replace with a `sounds_fired: bool` flag on `FxInstance` and wire `stop_event`. *(Resolved in `8bd4900`.)*
+- **`OPT-44` [DONE in `8bd4900`]** (Low-Medium; `crates/viewer_bodies/src/fx.rs:1588-1590, 1881`): `rolled_target_bones` and `implicit_bindings` (`Arc::make_mut(&mut inst.spec)`) deep-clone the entire `ResolvedFx` struct on cast / first tick. **Fix:** Store per-instance target-bone override and resolved implicit parameters on `FxInstance`. *(Resolved in `8bd4900`.)*
+- **`OPT-45` [DONE in `8bd4900`]** (Low — Load-time; `crates/openhero/src/main.rs:1998, 2010, 2023, 2112, 2138`): `ability_clips_and_fx` caches `clip_length` via `cached_clip_len` (`1889`) but calls `clip_trigger_times` repeatedly per FX/stop/hit_note/weapon_event/voice_cue without caching `.jba` reads. **Fix:** Cache `clip_trigger_times` alongside `cached_clip_len`. *(Resolved in `8bd4900`.)*
+- **`OPT-46` [PARTIAL / Bug Fixed in `8bd4900`]** (Medium — Load-time + Latent Bug; `crates/fmt_swtor/src/gom/epp.rs:505-524, 675-714, 924-973, 1040-1136`): Note that `epp.rs` is a load-time GOM parser, not a per-frame VM. `read()` calls `map_get` 10–15+ times per command with linear `&[Field]` scans; Pass 1 and Pass 2 duplicate `ROLL` list parsing; `L1040-1061` clones `script.triggers` and does `O(N*T)` scans instead of a flat `Vec<Option<u32>>` indexed by step; `fx_params` (`1068-1136`) double-allocates `String`s instead of borrowing `&str`. **Latent bug (`L1047-1061`):** `.trigger` is populated on `effects`, `actions`, `stop_effects`, `camera_shakes`, and `hit_notes`, but omitted on `weapon_events`, `voice_cues`, `rolls`, `increments`, and `dye_overrides` (leaving them `None`). *(Done in `8bd4900`: flat step trigger table and `.trigger` populated on all remaining command types. **Still open:** `map_get` linear `&[Field]` scans, Pass 1/Pass 2 `ROLL` duplication, and `fx_params` string borrowing.)*
 - **`OPT-47` (Low-Medium; `crates/swtor_world/src/fx.rs:52-61, 95-119, 149-168, 835, 859, 1827, 2033-2068, 2131-3435`):** `resolve_xml` builds `out.transformers` and `out.arcs` and redundantly re-resolves and clones copies into every emitter, model, and projector; `parse_trigger`, `parse_transform_curve`, `parse_collision_response`, `apply_params`, `model_materials_info`, and `resolve_xml` allocate `.to_ascii_uppercase()`/`.to_ascii_lowercase()` `String`s instead of using `eq_ignore_ascii_case`.
 
 ---
