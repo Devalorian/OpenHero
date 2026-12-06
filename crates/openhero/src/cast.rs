@@ -37,8 +37,11 @@ pub(crate) fn missing_cast(
         }
         let short = fqn.rsplit('.').next().unwrap_or(fqn).to_string();
         let key = norm(&short);
-        let placed = game.npcs.iter().any(|n| norm(&n.name) == key)
-            || dressed.iter().any(|d| norm(d) == key);
+        // The area's own NPC of that name stands in, as the director picks it
+        // (`overseer_harkun_intro` for `overseer_harkun`): a copy beside it
+        // was a duplicate.
+        let placed = game.npcs.iter().any(|n| norm(&n.name).contains(&key))
+            || dressed.iter().any(|d| norm(d).contains(&key));
         if !placed && !out.iter().any(|(name, _)| norm(name) == key) {
             out.push((short, fqn.clone()));
         }
@@ -159,6 +162,18 @@ pub(crate) fn debug_cast(
                 );
             }
         }
+        let g = |a: &Option<viewer_bodies::ActiveGesture>| {
+            a.as_ref()
+                .map(|a| format!("{:.2}s@{:.2} w{:.2} holds {}", a.clip.length, a.time, a.weight, a.holds))
+                .unwrap_or_else(|| "-".into())
+        };
+        info!(
+            "cast debug {want}: posture {} gesture {} outgoing {} queue {}",
+            g(&body.cutscene_anim.posture),
+            g(&body.cutscene_anim.gesture),
+            g(&body.cutscene_anim.outgoing),
+            body.cutscene_anim.queue.len()
+        );
         info!(
             "cast debug {want}: at {:.1},{:.1},{:.1} vis {vis:?} inherited {} pieces {} ({} in view) joints {js:?}",
             tr.translation.x,

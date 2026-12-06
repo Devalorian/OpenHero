@@ -81,12 +81,30 @@ pub fn placeable_rig_placed(
         .get("Mesh")
         .ok_or_else(|| format!("{path}: no Mesh"))?
         .replace('\\', "/");
-    let material = spec
+    // One material per material group of the mesh, space-separated (the
+    // Imperial shuttle names `…troop_transport_01 …troop_transport_02`).
+    let materials: Vec<String> = spec
         .parts
         .get("Material")
-        .map(|m| format!("resources/art/shaders/materials/{}.mat", m.trim().to_ascii_lowercase()));
+        .map(|m| {
+            m.split_whitespace()
+                .map(|name| format!("resources/art/shaders/materials/{}.mat", name.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let material = materials.first().cloned();
+    PLACEABLE_GROUP_MATERIALS
+        .lock()
+        .ok()
+        .map(|mut held| held.get_or_insert_with(Default::default).insert(record.to_string(), materials.clone()));
     let scale = find_vec3(&dynamic.fields, DYN_SCALE).map_or(1.0, |v| v[0]).max(0.01);
-    // Its clips: the spec's own folder, else the network its prefix names.
+    // Its clips: the spec's own folder, whose networks are named after its
+    // prefix when it keeps no `anim_library.mph` (the Bounty Hunter's
+    // transport: `neuheavyutilityship/repdropship_action.mph`), else the
+    // folder its prefix names.
+    if let (Some(folder), Some(prefix)) = (spec.anim_folder_path(), spec.anim_network_prefix.as_deref()) {
+        crate::clips::set_network_prefix(&folder, prefix);
+    }
     let own = spec.anim_folder_path().filter(|f| crate::clips::library(install, f).is_some());
     let network = spec.anim_network_prefix.as_deref().and_then(|prefix| {
         let kind = spec.anim_folder_path()?;
@@ -100,6 +118,20 @@ pub fn placeable_rig_placed(
     let offset = find_vec3(&dynamic.fields, DYN_OFFSET).unwrap_or([0.0; 3]);
     let turn = find_vec3(&dynamic.fields, DYN_TURN).unwrap_or([0.0; 3]);
     Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale, offset, turn))
+}
+
+/// Each animated placeable's material per mesh group, by record, as its
+/// spec lists them ([`placeable_rig`] keeps the first as the part's own).
+static PLACEABLE_GROUP_MATERIALS: std::sync::Mutex<Option<HashMap<String, Vec<String>>>> =
+    std::sync::Mutex::new(None);
+
+/// The materials a placeable's spec gives its mesh groups, group 0 first.
+pub fn placeable_group_materials(record: &str) -> Vec<String> {
+    PLACEABLE_GROUP_MATERIALS
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(record).cloned()))
+        .unwrap_or_default()
 }
 
 /// A `dyn.` record's visual offset and turn from its placeable.

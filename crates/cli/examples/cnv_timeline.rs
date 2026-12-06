@@ -11,6 +11,14 @@ fn main() {
     let (name, c) = catalog.find_conversation(&install, &a[0]).expect("conversation");
     let wanted: Vec<i64> = a[1..].iter().filter_map(|n| n.parse().ok()).collect();
     println!("{name}: stages {:?}", c.stages);
+    if std::env::var_os("CNV_MARKS").is_some() {
+        for stage in &c.stages {
+            if let Some((name, st)) = catalog.stage(&install, stage) {
+                let marks: Vec<String> = st.marks.iter().map(|m| format!("{}({:?})", m.name, m.kind)).collect();
+                println!("  stage {name}: {}", marks.join(" "));
+            }
+        }
+    }
     for (id, fqn) in &c.cast {
         println!("  cast {id} = {fqn}");
     }

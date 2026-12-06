@@ -865,17 +865,24 @@ pub fn film(
                         continue;
                     }
                     let short = fqn.rsplit('.').next().unwrap_or(fqn);
-                    let near = props
-                        .0
-                        .iter()
-                        .filter(|p| p.fqn.eq_ignore_ascii_case(short))
-                        .min_by(|a, b| {
-                            let d = |p: &swtor_world::cutscene::PlacedStage| {
-                                Vec3::from(p.position).distance_squared(Vec3::from(npc_pose.position))
-                            };
-                            d(a).total_cmp(&d(b))
-                        });
-                    if let Some(p) = near {
+                    // The spawner of this very record (`spn.location.hutta.
+                    // class.bounty_hunter.gauntlet.intro_transport` for `plc.…`),
+                    // not another class's placeable of the same short name.
+                    let tail = |s: &str| {
+                        let s = s.to_ascii_lowercase();
+                        s.split_once('.').map_or(s.clone(), |(_, t)| t.to_string())
+                    };
+                    let record = tail(fqn);
+                    let same = |p: &&swtor_world::cutscene::PlacedStage| tail(&p.fqn) == record;
+                    let exact = props.0.iter().any(|p| same(&p));
+                    let matching = props.0.iter().filter(|p| {
+                        if exact {
+                            same(p)
+                        } else {
+                            p.fqn.rsplit('.').next().unwrap_or(&p.fqn).eq_ignore_ascii_case(short)
+                        }
+                    });
+                    for p in matching {
                         // A spawner faces its own -Z, as an NPC's does: the
                         // dropship's flight then starts over the temple in
                         // front of the opening shot, not behind it.
@@ -886,7 +893,7 @@ pub fn film(
                             facing: [f.x / len, 0.0, f.z / len],
                         };
                         println!("cutscene anchor: {short} at {:?}", p.position);
-                        director.prop_anchors.insert(fqn.clone(), anchor);
+                        director.prop_anchors.entry(fqn.clone()).or_default().push(anchor);
                     }
                 }
             }
@@ -1236,9 +1243,15 @@ pub fn film(
                         transform.translation = Vec3::from(pose.position);
                         transform.rotation = Quat::from_rotation_y(pose.model_yaw());
                         // A placeable's visual stands off its mark by its own
-                        // offset and turn.
+                        // offset and turn. The offset is in the area's units
+                        // (decimetres, as spawner positions are) and in the
+                        // spawner's own frame, which faces +Z where the clips'
+                        // frame (`pose`) faces -Z: the Bounty Hunter's transport
+                        // stands ~500 m off its spawner, on the landing pad the
+                        // arrival cameras frame.
                         let p = body.placement;
-                        let shift = transform.rotation * (p.translation * transform.scale);
+                        let frame = transform.rotation * Quat::from_rotation_y(std::f32::consts::PI);
+                        let shift = frame * (p.translation * 10.0);
                         transform.translation += shift;
                         transform.rotation *= p.rotation;
                     }
@@ -1337,7 +1350,10 @@ pub fn film(
                         let mut next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
                         // A movement clip the action cuts into starts at once,
                         // with no fade from the pose before it.
-                        let movement = action.contains(".movement.");
+                        // A walk, and a vehicle's flight, end where they took
+                        // the actor and hold there: a landed ship eased back
+                        // into its folder's hover idle.
+                        let movement = action.contains(".movement.") || action.starts_with("vehicle.");
                         next.holds = movement && !looping;
                         next.origin = Some(mark);
                         let cut = play.cut && movement;
@@ -1522,6 +1538,11 @@ pub fn film(
                         .saved_npcs
                         .entry(entity)
                         .or_insert((*transform, *vis));
+                    println!(
+                        "cutscene {}: {}",
+                        if hidden { "hide" } else { "show" },
+                        body.spawner.as_deref().unwrap_or("player")
+                    );
                     *vis = if hidden {
                         Visibility::Hidden
                     } else {

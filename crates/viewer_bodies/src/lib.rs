@@ -1230,7 +1230,13 @@ pub fn placeable_look(
                 model: 0,
                 mesh,
                 material,
-                overrides: vec![],
+                // The spec's later materials draw the mesh's later groups.
+                overrides: swtor_world::appearance::placeable_group_materials(record)
+                    .into_iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(i, m)| (i as i32, m))
+                    .collect(),
                 attachments: vec![],
             }],
             no_index: vec![],
@@ -2165,6 +2171,7 @@ pub fn body_type_set(
         if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
             swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
         }
+        swap_placeable_rest(install, library.as_deref(), &mut clip, &skeleton, &bones);
         Ok(clip)
     };
     let idle_path = swtor_world::clips::IDLE_NAMES
@@ -4740,6 +4747,7 @@ pub fn load_gesture_clip(
         if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
             swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
         }
+        swap_placeable_rest(install, library.as_deref(), &mut clip, skeleton, &bone_map);
         if bone_map.iter().any(Option::is_some) {
             loaded = Some((std::sync::Arc::new(clip), bone_map));
             break;
@@ -5288,4 +5296,26 @@ pub fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
 pub fn hitch_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OPENHERO_HITCHES").is_ok_and(|v| v == "1"))
+}
+
+/// A placeable clip from another rig's folder (`AnimNetworkPrefix`) takes
+/// this skeleton's rest turns ([`swtor_world::retarget::swap_rest`]). The
+/// folder's own skeleton is `<folder>_skeleton.gr2` beside the specs.
+fn swap_placeable_rest(
+    install: &tor_vfs::Install,
+    library: Option<&str>,
+    clip: &mut fmt_swtor::jba::Jba,
+    skeleton: &fmt_swtor::gr2::Model,
+    map: &[Option<usize>],
+) {
+    let Some(leaf) = library
+        .filter(|l| l.contains("/placeable/"))
+        .and_then(|l| l.trim_end_matches('/').rsplit('/').next())
+    else {
+        return;
+    };
+    let path = format!("/resources/art/dynamic/spec/{leaf}_skeleton.gr2");
+    let Some(Ok(bytes)) = install.read(&path) else { return };
+    let Ok(source) = fmt_swtor::gr2::read(&bytes) else { return };
+    swtor_world::retarget::swap_rest(clip, &source, skeleton, map);
 }

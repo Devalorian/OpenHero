@@ -362,6 +362,15 @@ pub(crate) fn play_intro(
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
+    // From the intro's own start node.
+    if let Some(talk) = game.talk.as_mut()
+        && talk.walk.at != Some(run.start.node)
+        && talk.walk.conversation.resolve(run.start.node).is_some()
+    {
+        let (class, female) = (talk.class.clone(), talk.female);
+        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), run.start.node);
+        talk.walk.skip_silent_routing(&class, female);
+    }
     for line in &game.log[from..] {
         info!("story intro: {line}");
     }

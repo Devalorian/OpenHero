@@ -5161,7 +5161,9 @@ fn show_area(
                         .iter()
                         .filter(|s| s.kind == viewer::model::SpawnerKind::Placeable)
                         .map(|s| swtor_world::cutscene::PlacedStage {
-                            fqn: s.name.clone(),
+                            // The spawner's whole record path: two classes'
+                            // intros on Hutta each place an `intro_transport`.
+                            fqn: s.fqn.clone(),
                             room: String::new(),
                             position: s.position,
                             rotation: s.rotation,

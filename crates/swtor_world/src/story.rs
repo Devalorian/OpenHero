@@ -342,6 +342,9 @@ pub struct ClassStart {
     /// Every mission the intro's start asks for, at its step (the first is
     /// `quest` at `step`).
     pub held: Vec<(u64, i64)>,
+    /// The conversation's start node the intro is: played from there, as
+    /// other starts' conditions this reader does not know could pick another.
+    pub node: i64,
     /// The spawner the player meets at that step (its talk objective).
     pub spawner: Option<String>,
     /// The area the mission's tasks point to.
@@ -404,7 +407,7 @@ pub fn class_start(
                 && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
         })
     };
-    let mut best: Option<((bool, bool, i64), Vec<(u64, i64)>)> = None;
+    let mut best: Option<((i64, bool, bool, i64), Vec<(u64, i64)>, i64)> = None;
     for n in c.root.iter().filter_map(|id| c.resolve(*id)) {
         if n.quests.is_empty() {
             continue;
@@ -434,17 +437,25 @@ pub fn class_start(
         if !ok || held.is_empty() {
             continue;
         }
+        // The earliest mission first: Overseer Harkun's starts ask for
+        // every Korriban mission, and his intro is the level-3 one's.
+        let level = held
+            .iter()
+            .filter_map(|(q, _)| missions.get(*q).and_then(|m| m.level))
+            .max()
+            .unwrap_or(i64::MAX);
         let key = (
+            level,
             n.line.is_some(),
             n.timelines.is_empty(),
             held.iter().map(|(_, s)| *s).max().unwrap_or(0),
         );
-        if best.as_ref().is_none_or(|(k, _)| key < *k) {
-            best = Some((key, held));
+        if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+            best = Some((key, held, n.id));
         }
     }
-    let held = best
-        .map(|(_, held)| held)
+    let (held, node) = best
+        .map(|(_, held, node)| (held, node))
         .ok_or_else(|| format!("{conversation} asks for no {class} mission step"))?;
     let (quest, step) = held[0];
     let m = missions.get(quest).ok_or("mission not read")?;
@@ -470,6 +481,7 @@ pub fn class_start(
         quest,
         step,
         held,
+        node,
         spawner,
         area: m.areas.first().copied(),
     })

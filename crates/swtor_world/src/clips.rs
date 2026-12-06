@@ -471,6 +471,11 @@ pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> 
     library(install, folder)?.bones_for(file).map(<[String]>::to_vec)
 }
 
+/// Every folder's library as read, `None` where it has none.
+static LIBRARY_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, Option<std::sync::Arc<fmt_swtor::mph::Network>>>>,
+> = std::sync::Mutex::new(None);
+
 /// A folder's clip library (`<folder>/anim_library.mph`), read once and kept.
 /// `folder` is an install path with no slash at the end, such as
 /// `/resources/anim/droid/astromech`.
@@ -479,11 +484,8 @@ pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> 
 /// parsing it took about 83 ms. Without this cache, a body entering combat
 /// read it again for each of its 45 or so combat clips.
 pub fn library(install: &Install, folder: &str) -> Option<std::sync::Arc<fmt_swtor::mph::Network>> {
-    static LIBRARIES: std::sync::Mutex<
-        Option<std::collections::HashMap<String, Option<std::sync::Arc<fmt_swtor::mph::Network>>>>,
-    > = std::sync::Mutex::new(None);
     let folder = folder.trim_end_matches('/');
-    let cached = LIBRARIES
+    let cached = LIBRARY_CACHE
         .lock()
         .ok()
         .and_then(|held| held.as_ref().and_then(|m| m.get(folder).cloned()));
@@ -492,13 +494,82 @@ pub fn library(install: &Install, folder: &str) -> Option<std::sync::Arc<fmt_swt
     }
     let read = match install.read(&format!("{folder}/anim_library.mph")) {
         Some(Ok(bytes)) => fmt_swtor::mph::read(&bytes).ok().map(std::sync::Arc::new),
-        _ => None,
+        _ => prefix_networks(install, folder).map(std::sync::Arc::new),
     };
-    if let Ok(mut held) = LIBRARIES.lock() {
+    if let Ok(mut held) = LIBRARY_CACHE.lock() {
         held.get_or_insert_with(std::collections::HashMap::new)
             .insert(folder.to_string(), read.clone());
     }
     read
+}
+
+/// The `AnimNetworkPrefix` a character spec gives each animation folder, for
+/// folders that keep no `anim_library.mph` (most animated placeables).
+static NETWORK_PREFIXES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// Records that `folder` (an install path) names its networks after
+/// `prefix`, as a placeable's spec says (`AnimNetworkPrefix`), and forgets a
+/// library read for it before that was known.
+pub fn set_network_prefix(folder: &str, prefix: &str) {
+    let folder = folder.trim_end_matches('/').to_string();
+    let prefix = prefix.trim().to_ascii_lowercase();
+    if prefix.is_empty() {
+        return;
+    }
+    let changed = NETWORK_PREFIXES.lock().ok().is_some_and(|mut held| {
+        held.get_or_insert_with(Default::default).insert(folder.clone(), prefix.clone()).as_deref()
+            != Some(prefix.as_str())
+    });
+    if changed {
+        forget_library(&folder);
+    }
+}
+
+/// The networks a folder with no `anim_library.mph` keeps under its spec's
+/// prefix, merged: `<prefix>.mph` (states and idles), `<prefix>_action.mph`
+/// (actions, such as the Bounty Hunter transport's `custom_cinematic_01`)
+/// and `<prefix>_overlay.mph`. The folder's own name stands in for an
+/// unrecorded prefix.
+fn prefix_networks(install: &Install, folder: &str) -> Option<fmt_swtor::mph::Network> {
+    let recorded = NETWORK_PREFIXES
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(folder).cloned()));
+    let leaf = folder.rsplit('/').next().unwrap_or(folder).to_ascii_lowercase();
+    let mut merged: Option<fmt_swtor::mph::Network> = None;
+    for prefix in recorded.into_iter().chain([leaf]) {
+        for suffix in ["", "_action", "_overlay"] {
+            let Some(Ok(bytes)) = install.read(&format!("{folder}/{prefix}{suffix}.mph")) else {
+                continue;
+            };
+            let Ok(network) = fmt_swtor::mph::read(&bytes) else { continue };
+            let all = merged.get_or_insert_with(Default::default);
+            for clip in network.clips {
+                if !all.clips.iter().any(|c| c.name.eq_ignore_ascii_case(&clip.name)) {
+                    all.clips.push(clip);
+                }
+            }
+            for (id, rig) in network.rigs {
+                all.rigs.entry(id).or_insert(rig);
+            }
+            all.states.extend(network.states);
+            all.control_parameters.extend(network.control_parameters);
+        }
+        if merged.is_some() {
+            break;
+        }
+    }
+    merged
+}
+
+/// Drops `folder`'s cached library so the next [`library`] reads it again.
+fn forget_library(folder: &str) {
+    if let Ok(mut held) = LIBRARY_CACHE.lock()
+        && let Some(map) = held.as_mut()
+    {
+        map.remove(folder);
+    }
 }
 
 /// Each body type's animation folder, from the character specifications

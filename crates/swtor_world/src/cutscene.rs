@@ -33,6 +33,14 @@ pub struct PlacedStage {
 /// Converts a room `.dat` stage asset path such as
 /// `\gamedata\stg\location\...\ship_droid_intro.stg` into its GOM FQN
 /// `stg.location....ship_droid_intro`.
+/// Whether an animation action's clip plays on a loop: its name says so
+/// (`as_stand_typing_loop`, `po_kneel_idle`, `mv_landed_idle`). Every other
+/// clip plays once and holds or eases back as its kind does.
+pub fn clip_loops(action: &str) -> bool {
+    let leaf = action.rsplit('.').next().unwrap_or(action).to_ascii_lowercase();
+    leaf.contains("loop") || leaf.contains("idle")
+}
+
 pub fn stage_asset_fqn(path: &str) -> Option<String> {
     let normalized = path
         .trim()
@@ -892,9 +900,10 @@ pub struct Director {
     pub group_npcs: HashMap<u64, String>,
     /// Cast placeables (`plc.…`) already stood at their stage's origin.
     pub props_placed: std::collections::HashSet<String>,
-    /// Where each cast placeable stands when the area places a spawner of
-    /// its name, by record: its clips move it from there.
-    pub prop_anchors: HashMap<String, ActorPose>,
+    /// Where each cast placeable may stand when the area places spawners of
+    /// its name, by record: its clips move it from there. The one nearest
+    /// the stage of the node that first plays it is used.
+    pub prop_anchors: HashMap<String, Vec<ActorPose>>,
 
     /// The first stage the active node's cameras and marks name: where a
     /// cast placeable with no mark of its own stands.
@@ -1341,10 +1350,31 @@ impl Director {
         if !fqn.starts_with("plc.") || self.props_placed.contains(&fqn) {
             return None;
         }
-        let pose = match self.prop_anchors.get(&fqn) {
-            Some(anchor) => *anchor,
+        let stage = self.node_stage.as_deref().and_then(|s| self.stage(s));
+        let near = |p: &ActorPose| {
+            stage.map_or(0.0, |s| {
+                let (a, b) = (p.position, s.origin);
+                (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)
+            })
+        };
+        let anchor = self
+            .prop_anchors
+            .get(&fqn)
+            .and_then(|all| all.iter().min_by(|a, b| near(a).total_cmp(&near(b))))
+            .copied();
+        if let (Some(a), Some(s)) = (anchor, stage) {
+            println!(
+                "cutscene prop {fqn}: anchor {:?}, {:.0} m from stage {} at {:?}",
+                a.position,
+                near(&a).sqrt(),
+                s.fqn,
+                s.origin
+            );
+        }
+        let pose = match anchor {
+            Some(anchor) => anchor,
             None => {
-                let stage = self.stage(self.node_stage.as_deref()?)?;
+                let stage = stage?;
                 let f = stage.rotation.rotate(V3::Z);
                 let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
                 ActorPose {
@@ -1617,7 +1647,11 @@ impl Director {
             }
             "Play Animation" | "Queue Animation" => {
                 let target = self.resolve_target(action.actor);
-                let looping = action.flag.unwrap_or(false);
+                // The action's flag is no loop: it is set on about one in ten
+                // of every kind of clip alike (gestures, walks, idles, a
+                // shuttle's landing), and read as one the Inquisitor's shuttle
+                // landed over and over. A clip loops when it is one by name.
+                let looping = clip_loops(&action.arg);
                 let queued = action.kind == "Queue Animation";
                 Some(CutsceneEvent::PlayGesture {
                     target,
