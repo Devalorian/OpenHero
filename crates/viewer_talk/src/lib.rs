@@ -1148,11 +1148,23 @@ pub fn film(
                         println!(
                             "cutscene playback: {who} {action}: {play:?}"
                         );
-                        let next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
+                        let mut next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
+                        // A movement clip the action cuts into starts at once,
+                        // with no fade from the pose before it.
+                        let cut = play.cut && action.contains(".movement.");
+                        if cut {
+                            next.blend = Some(0.0);
+                            next.weight = 1.0;
+                        }
                         if queued {
                             body.cutscene_anim.enqueue(next);
                         } else {
                             body.cutscene_anim.play(next);
+                        }
+                        if cut && !queued {
+                            body.cutscene_anim.outgoing = None;
+                            body.cutscene_anim.snapshot = None;
+                            body.cutscene_anim.capture = false;
                         }
                     }
                 }

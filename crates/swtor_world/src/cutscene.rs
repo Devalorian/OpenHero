@@ -664,6 +664,11 @@ pub struct Playback {
     /// 0. Of the 54,000 actions with a `blendTime`, 48,000 give 0, so 0 is
     /// taken to mean the usual blend.
     pub blend: Option<f32>,
+    /// The action gives `blendTime=0` outright. A movement clip that says so
+    /// cuts in: a walk-in (`mv_walk_observing_enter_02b`) starts metres
+    /// from the mark it ends on, and blending into it slid the body back
+    /// to its start before it walked forward again.
+    pub cut: bool,
     /// The actor holds the single frame at `start` and does not play on
     /// (`freeze=true`). Death poses and a held Force push use it.
     pub freeze: bool,
@@ -685,6 +690,7 @@ impl Default for Playback {
             end: None,
             speed: 1.0,
             blend: None,
+            cut: false,
             freeze: false,
             backwards: false,
             rotation: 0.0,
@@ -702,6 +708,7 @@ impl Playback {
             end: action.param_f32("end").filter(|e| *e > 0.0),
             speed,
             blend: action.param_f32("blendTime").filter(|b| *b > 0.0),
+            cut: action.param_f32("blendTime").is_some_and(|b| b <= 0.0),
             freeze: action.param_bool("freeze").unwrap_or(false),
             backwards: action.param_bool("playBackwards").unwrap_or(false),
             rotation: action.param_f32("rotation").unwrap_or(0.0)
