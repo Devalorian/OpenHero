@@ -874,6 +874,8 @@ fn start(
         ("img://rtt_minimap", MINIMAP_SIZE),
         ("img://rtt_worldmap", WORLDMAP_SIZE),
         ("img://rtt_smallmap", SMALLMAP_SIZE),
+        ("img://rtt_csheet_pc", 192),
+        ("img://rtt_legacydressingroom", 192),
     ] {
         thread.set_dynamic_image(
             address,
@@ -2229,7 +2231,7 @@ fn send(
             .as_ref()
             .is_none_or(|old| (old.resource_style - player.resource_style).abs() > 0.01);
         if before.player.is_none() {
-            thread.invoke("setPlayerId", vec![Value::Number(PLAYER_ID)]);
+            thread.invoke_function("setPlayerId", vec![Value::Number(PLAYER_ID)]);
         }
         if style_changed {
             let style = if player.resource_style > 0.0 {
@@ -2390,11 +2392,41 @@ fn sync_panels(
         return;
     }
 
-    // 1. Inventory capacity & quickbar unlock (once after HUD is ready).
+    // 1. Inventory capacity, wallet currencies, and quickbar unlock (once after HUD is ready).
     if !overlay.inventory_init_sent {
         overlay
             .thread
             .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+        overlay
+            .thread
+            .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+        overlay
+            .thread
+            .invoke("setPlayerMoney", vec![Value::Number(10_000.0)]);
+        overlay.thread.set_currencies(vec![
+            flash_hud::panels::CurrencyEntry {
+                id: 9501,
+                name: "Tech Fragments".to_string(),
+                icon: String::new(),
+                amount: 1_500,
+                quality: 3,
+                max_allowed: 11_000,
+                max_weekly: 0,
+                current_weekly: 0,
+                order: 1,
+            },
+            flash_hud::panels::CurrencyEntry {
+                id: 9502,
+                name: "Conquest Commendations".to_string(),
+                icon: String::new(),
+                amount: 500,
+                quality: 2,
+                max_allowed: 2_500,
+                max_weekly: 0,
+                current_weekly: 0,
+                order: 2,
+            },
+        ]);
         overlay
             .thread
             .invoke("setMaxPermittedQuickslotIndex", vec![Value::Number(72.0)]);
@@ -2539,6 +2571,7 @@ fn sync_panels(
             area_name: wanted_area_name.to_string(),
             area_id: wanted_area_id.to_string(),
             map_name: wanted_area_name.to_string(),
+            bounds: None,
         };
         let zone_name = map_info.area_name.clone();
         let area_id = map_info.area_id.clone();
@@ -2602,6 +2635,19 @@ fn sync_panels(
         .as_ref()
         .and_then(|rx| rx.lock().ok()?.try_recv().ok());
     if let Some(loaded) = received_map {
+        if let Some(page) = loaded.as_ref().and_then(|c| c.maps.pages.first()) {
+            let mut info = overlay.last_map_info.clone();
+            info.bounds = Some([
+                f64::from(page.min_xz[0]),
+                0.0,
+                f64::from(page.min_xz[1]),
+                f64::from(page.max_xz[0]),
+                0.0,
+                f64::from(page.max_xz[1]),
+            ]);
+            overlay.thread.set_map_info(info.clone());
+            overlay.last_map_info = info;
+        }
         overlay.area_map = loaded;
         overlay.area_map_rx = None;
         map_loaded = true;
@@ -2907,11 +2953,20 @@ fn sync_panels(
         }
     }
 
-    // 6. Disciplines and Codex data backed by the install's records.
+    // 6. Disciplines, Abilities tab data, and Codex data backed by the install's records.
     if overlay.last_discipline_loadout != Some(game.menu.gameplay.loadout) {
         overlay.last_discipline_loadout = Some(game.menu.gameplay.loadout);
         let list = panel_data::build_discipline_entries(game.menu.gameplay.loadout);
         overlay.thread.set_disciplines(list);
+        let loadout_name = game.menu.gameplay.loadout_name().to_string();
+        let ability_ids: Vec<u32> = feed.bar.iter().map(|s| s.id).collect();
+        overlay
+            .thread
+            .set_ability_tabs(vec![flash_hud::panels::AbilityTabEntry {
+                id: 1,
+                label: loadout_name,
+                ability_ids,
+            }]);
     }
     if overlay.last_codex_area.as_deref() != Some(wanted_area_name)
         && let Some(cat) = catalog.as_deref()

@@ -92,6 +92,25 @@ pub fn update_portraits(
                 if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
                     return;
                 }
+                // Feed the unmasked 3D player render to the Character Sheet and
+                // Dressing Room virtual rooms (`rtt_csheet_pc`, `rtt_legacydressingroom`).
+                let unmasked = rgba.clone();
+                overlay.thread.set_dynamic_image(
+                    "img://rtt_csheet_pc",
+                    flash_hud::game::Image {
+                        width: PORTRAIT_SIZE,
+                        height: PORTRAIT_SIZE,
+                        rgba: unmasked.clone(),
+                    },
+                );
+                overlay.thread.set_dynamic_image(
+                    "img://rtt_legacydressingroom",
+                    flash_hud::game::Image {
+                        width: PORTRAIT_SIZE,
+                        height: PORTRAIT_SIZE,
+                        rgba: unmasked,
+                    },
+                );
                 mask_circle(&mut rgba, PORTRAIT_SIZE);
                 overlay.thread.set_dynamic_image(
                     &player_addr,

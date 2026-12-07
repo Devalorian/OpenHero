@@ -83,6 +83,10 @@ pub struct GameData {
     )>,
     /// Available disciplines for the player's current class.
     disciplines: Mutex<Vec<crate::panels::DisciplineEntry>>,
+    /// Currency tab entries for `getsGuiCurrency`.
+    currencies: Mutex<Vec<crate::panels::CurrencyEntry>>,
+    /// Ability window tabs for `getsAbilityTabNames` and `getsAbilityListByTab`.
+    ability_tabs: Mutex<Vec<crate::panels::AbilityTabEntry>>,
 }
 
 /// Disk cache path for a converted `.swf`, keyed by converter version (`v1`),
@@ -214,6 +218,8 @@ impl GameData {
             equipped_slots: Mutex::default(),
             codex: Mutex::default(),
             disciplines: Mutex::default(),
+            currencies: Mutex::default(),
+            ability_tabs: Mutex::default(),
         })
     }
 
@@ -569,6 +575,32 @@ impl GameData {
 
     pub fn disciplines(&self) -> Vec<crate::panels::DisciplineEntry> {
         self.disciplines
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_currencies(&self, list: Vec<crate::panels::CurrencyEntry>) {
+        if let Ok(mut guard) = self.currencies.lock() {
+            *guard = list;
+        }
+    }
+
+    pub fn currencies(&self) -> Vec<crate::panels::CurrencyEntry> {
+        self.currencies
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_ability_tabs(&self, tabs: Vec<crate::panels::AbilityTabEntry>) {
+        if let Ok(mut guard) = self.ability_tabs.lock() {
+            *guard = tabs;
+        }
+    }
+
+    pub fn ability_tabs(&self) -> Vec<crate::panels::AbilityTabEntry> {
+        self.ability_tabs
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()

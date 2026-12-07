@@ -25,24 +25,13 @@ pub(crate) const EQUIP_SLOT_COUNT: usize = 15;
 /// Number of player inventory bag slots (`1..=80`).
 pub(crate) const BAG_SLOT_COUNT: usize = 80;
 
-/// Verified `as.HSLEnums.Enums.CON_DRAGGER_*` constants from `ui_hud.swf` (sprite 21319).
-pub(crate) const CON_DRAGGER_INVENTORY: u32 = 2;
-pub(crate) const CON_DRAGGER_QUICKBAR: u32 = 3;
-pub(crate) const CON_DRAGGER_ABILITY_PANEL: u32 = 5;
-pub(crate) const CON_DRAGGER_PLAYER_EQUIPMENT: u32 = 14;
-pub(crate) const CON_DRAGGER_DESTROY: u32 = 27;
-
-/// Equipment slot numbers matching `GearPanel.setChildVars` (`nSlotOffset = 1`):
-/// WEAPON: `[7, 8]`; ARMOR: `[14, 4, 13, 12, 9, 11, 10]`;
-/// ACCESSORY: `[1, 2, 3, 15, 5, 6]`.
-pub(crate) const SLOT_MAIN_HAND: u8 = 7;
-pub(crate) const SLOT_OFFHAND: u8 = 8;
-pub(crate) const SLOT_FEET: u8 = 9;
-pub(crate) const SLOT_LEGS: u8 = 10;
-pub(crate) const SLOT_WAIST: u8 = 11;
-pub(crate) const SLOT_HANDS: u8 = 12;
-pub(crate) const SLOT_CHEST: u8 = 13;
-pub(crate) const SLOT_HEAD: u8 = 14;
+pub(crate) use flash_hud::hsl_enums::{
+    CON_DRAGGER_ABILITY_PANEL, CON_DRAGGER_DESTROY, CON_DRAGGER_INVENTORY,
+    CON_DRAGGER_PLAYER_EQUIPMENT, CON_DRAGGER_QUICKBAR, EQUIP_SLOT_CHEST as SLOT_CHEST,
+    EQUIP_SLOT_FEET as SLOT_FEET, EQUIP_SLOT_HANDS as SLOT_HANDS, EQUIP_SLOT_HEAD as SLOT_HEAD,
+    EQUIP_SLOT_LEGS as SLOT_LEGS, EQUIP_SLOT_MAIN_HAND as SLOT_MAIN_HAND,
+    EQUIP_SLOT_OFFHAND as SLOT_OFFHAND, EQUIP_SLOT_WAIST as SLOT_WAIST,
+};
 
 /// Outcome of right-clicking an item via `cmdUseItem`.
 #[derive(Debug, Clone, PartialEq, Eq)]

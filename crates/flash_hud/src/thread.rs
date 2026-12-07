@@ -38,6 +38,8 @@ enum Command {
         Vec<crate::panels::CodexEntry>,
     ),
     Disciplines(Vec<crate::panels::DisciplineEntry>),
+    Currencies(Vec<crate::panels::CurrencyEntry>),
+    AbilityTabs(Vec<crate::panels::AbilityTabEntry>),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     Effect(u32, Option<crate::game::Effect>),
@@ -307,6 +309,16 @@ impl HudThread {
         let _ = self.commands.send(Command::Disciplines(list));
     }
 
+    /// Update Currency tab entries for `getsGuiCurrency`.
+    pub fn set_currencies(&self, list: Vec<crate::panels::CurrencyEntry>) {
+        let _ = self.commands.send(Command::Currencies(list));
+    }
+
+    /// Update Ability window tabs for `getsAbilityTabNames` and `getsAbilityListByTab`.
+    pub fn set_ability_tabs(&self, tabs: Vec<crate::panels::AbilityTabEntry>) {
+        let _ = self.commands.send(Command::AbilityTabs(tabs));
+    }
+
     /// Start, restart or end (`None`) cooldown timer `id`.
     pub fn set_timer(&self, id: u32, timer: Option<crate::game::Timer>) {
         let _ = self.commands.send(Command::Timer(id, timer));
@@ -535,6 +547,12 @@ fn run(
                 }
                 Ok(Command::Disciplines(list)) => {
                     hud.set_disciplines(list);
+                }
+                Ok(Command::Currencies(list)) => {
+                    hud.set_currencies(list);
+                }
+                Ok(Command::AbilityTabs(tabs)) => {
+                    hud.set_ability_tabs(tabs);
                 }
                 Ok(Command::Timer(id, timer)) => {
                     hud.game().set_timer(id, timer);
