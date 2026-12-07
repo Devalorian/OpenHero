@@ -349,10 +349,6 @@ impl GameData {
             pictures.clear();
             pictures.shrink_to_fit();
         }
-        if let Ok(mut movies) = self.movies.lock() {
-            movies.clear();
-            movies.shrink_to_fit();
-        }
     }
 
     /// Register or update a live host-rendered image for an `img://rtt_*`

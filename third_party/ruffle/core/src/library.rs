@@ -433,12 +433,6 @@ pub struct Library<'gc> {
     /// A list of the symbols associated with specific AVM2 constructor
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
-
-    /// Cache of already-preloaded local `ImportAssets` movies keyed by
-    /// lowercase URL so shared Scaleform libraries (such as `bwaui_textbox.swf`,
-    /// `bwaui_buttons.swf`, `bwaui_lib_icons.swf`) are parsed and uploaded to
-    /// the GPU once instead of hundreds of times. (OpenHero patch.)
-    imported_movies_by_url: HashMap<String, SwfMovie<'gc>>,
 }
 
 impl<'gc> Library<'gc> {
@@ -452,16 +446,7 @@ impl<'gc> Library<'gc> {
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
-            imported_movies_by_url: HashMap::new(),
         }
-    }
-
-    pub fn cached_import_movie(&self, url_key: &str) -> Option<SwfMovie<'gc>> {
-        self.imported_movies_by_url.get(url_key).copied()
-    }
-
-    pub fn cache_import_movie(&mut self, url_key: String, movie: SwfMovie<'gc>) {
-        self.imported_movies_by_url.insert(url_key, movie);
     }
 
     pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {

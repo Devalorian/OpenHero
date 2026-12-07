@@ -1642,6 +1642,7 @@ impl FlashHud {
             }))
             .with_movie(movie)
             .with_viewport_dimensions(width, height, 1.0)
+            .with_quality(ruffle_render::quality::StageQuality::Low)
             .with_scale_mode(StageScaleMode::NoScale, true)
             .with_align(StageAlign::TOP | StageAlign::LEFT, true)
             .with_autoplay(true)

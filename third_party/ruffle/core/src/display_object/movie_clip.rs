@@ -808,83 +808,48 @@ impl<'gc> MovieClip<'gc> {
         }
 
         let mc = context.gc();
-        let mut import_list = Vec::with_capacity(exported_assets.len());
-        {
-            let library = context.library.library_for_movie_mut(self.movie());
-            for asset in exported_assets {
-                let name = asset.name.decode(reader.encoding());
-                let name = AvmString::new(mc, name);
-                let id = asset.id;
-                tracing::debug!("Importing asset: {} (ID: {})", name, id);
+        let library = context.library.library_for_movie_mut(self.movie());
 
-                library.register_import(name, id);
-                import_list.push((name, id));
-            }
+        for asset in exported_assets {
+            let name = asset.name.decode(reader.encoding());
+            let name = AvmString::new(mc, name);
+            let id = asset.id;
+            tracing::debug!("Importing asset: {} (ID: {})", name, id);
+
+            library.register_import(name, id);
         }
 
         // A local file is imported at once, as Flash Player and Scaleform do
         // for a movie on disk: a host that loads a movie with loadClip and
         // attaches its imported symbols in onLoadInit needs them registered
-        // before that handler runs. Cached by lowercase URL so shared Scaleform
-        // libraries are parsed and uploaded once instead of hundreds of times.
-        // (OpenHero patch.)
+        // before that handler runs. (OpenHero patch.)
         if let Ok(url) = context.navigator.resolve_url(&asset_url)
             && url.scheme() == "file"
+            && let Ok(path) = url.to_file_path()
+            && let Ok(body) = crate::backend::navigator::read_local_file(&path)
+            && matches!(ContentType::sniff(&body), ContentType::Swf)
+            && let Ok(data) =
+                SwfMovieData::from_data(&body, url.to_string(), Some(url.to_string()), None)
         {
-            let cache_key = url.as_str().to_ascii_lowercase();
-            if let Some(cached_movie) = context.library.cached_import_movie(&cache_key) {
-                let resolved: Vec<_> = context
-                    .library
-                    .library_for_movie(cached_movie)
-                    .map(|src_lib| {
-                        import_list
-                            .iter()
-                            .filter_map(|&(name, id)| {
-                                src_lib
-                                    .character_by_export_name(&name)
-                                    .map(|(_, ch)| (id, name, ch))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                {
-                    let parent_library = context.library.library_for_movie_mut(self.movie());
-                    for (id, name, ch) in &resolved {
-                        parent_library.register_character(*id, *ch);
-                        parent_library.register_export(*id, *name);
-                    }
-                    parent_library.clear_imports();
+            tracing::info!("Importing local movie at once: {}", url);
+            let movie = SwfMovie::new(context.gc(), data);
+            let clip = MovieClip::new_import_assets(context, movie, self);
+            clip.set_cur_preload_frame(0);
+            context.library.library_for_movie_mut(clip.movie());
+            let mut execution_limit = ExecutionLimit::none();
+            // Each nested import ends a preload pass, so run passes until the
+            // imported movie reaches its end. The cap guards a broken file.
+            for _ in 0..100_000 {
+                if clip.preload(context, &mut execution_limit) {
+                    break;
                 }
-                self.finish_importing();
-                return Ok(true);
             }
-            if let Ok(path) = url.to_file_path()
-                && let Ok(body) = crate::backend::navigator::read_local_file(&path)
-                && matches!(ContentType::sniff(&body), ContentType::Swf)
-                && let Ok(data) =
-                    SwfMovieData::from_data(&body, url.to_string(), Some(url.to_string()), None)
-            {
-                tracing::info!("Importing local movie at once: {}", url);
-                let movie = SwfMovie::new(context.gc(), data);
-                let clip = MovieClip::new_import_assets(context, movie, self);
-                clip.set_cur_preload_frame(0);
-                context.library.library_for_movie_mut(clip.movie());
-                let mut execution_limit = ExecutionLimit::none();
-                // Each nested import ends a preload pass, so run passes until the
-                // imported movie reaches its end. The cap guards a broken file.
-                for _ in 0..100_000 {
-                    if clip.preload(context, &mut execution_limit) {
-                        break;
-                    }
-                }
-                context.library.cache_import_movie(cache_key, movie);
-                context
-                    .library
-                    .library_for_movie_mut(self.movie())
-                    .clear_imports();
-                self.finish_importing();
-                return Ok(true);
-            }
+            context
+                .library
+                .library_for_movie_mut(self.movie())
+                .clear_imports();
+            self.finish_importing();
+            return Ok(true);
         }
 
         let request = Request::get(asset_url);
