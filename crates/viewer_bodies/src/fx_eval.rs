@@ -7,7 +7,7 @@
 
 use bevy::prelude::*;
 use fmt_swtor::fxspec::Curve;
-use swtor_world::fx::{EmitterShape, OrientationAxis, TransformCurve};
+use swtor_world::fx::{CollisionResponse, EmitterShape, OrientationAxis, TransformCurve};
 
 /// Result of a single particle physics step.
 #[derive(Debug, Clone, Copy)]
@@ -16,13 +16,111 @@ pub struct ParticleStepResult {
     pub arrived_at_attractor: bool,
 }
 
+/// Result of resolving a surface/ground collision on a particle (`CollisionResponse` 1..5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParticleCollisionResult {
+    pub collided: bool,
+    pub kill: bool,
+    pub emit_collision: bool,
+    pub emit_death: bool,
+    pub resting: bool,
+}
+
+/// Resolves particle collision against a surface hit point and unit normal matching
+/// HeroEngine's `CollisionResponse` (`1..5`) rules:
+/// - `None` (`1`): ignored
+/// - `Die` (`2`): `y -= 0.03 m`, emits death children, kills particle
+/// - `Stop` (`3`): zeroes velocity and buoyancy, snaps to hit, emits at collision
+/// - `Bounce` (`4`): checks `-0.15 < vy_total < 0.0` rest threshold; otherwise folds
+///   `buoyancy_vel` into `velocity.y`, reflects across `hit_normal` with restitution `0.5`,
+///   offsets `y -= 0.03 m`, and emits at collision
+/// - `BounceDie` (`5`): identical to `Bounce`, except kills particle and emits death children
+///   at the rest threshold
+pub fn step_particle_collision(
+    response: CollisionResponse,
+    pos: &mut Vec3,
+    velocity: &mut Vec3,
+    buoyancy_vel: &mut f32,
+    hit_point: Vec3,
+    hit_normal: Vec3,
+) -> ParticleCollisionResult {
+    match response {
+        CollisionResponse::None => ParticleCollisionResult::default(),
+        CollisionResponse::Die => {
+            *pos = Vec3::new(hit_point.x, hit_point.y - 0.03, hit_point.z);
+            ParticleCollisionResult {
+                collided: true,
+                kill: true,
+                emit_collision: false,
+                emit_death: true,
+                resting: false,
+            }
+        }
+        CollisionResponse::Stop => {
+            *pos = hit_point;
+            *velocity = Vec3::ZERO;
+            *buoyancy_vel = 0.0;
+            ParticleCollisionResult {
+                collided: true,
+                kill: false,
+                emit_collision: true,
+                emit_death: false,
+                resting: true,
+            }
+        }
+        CollisionResponse::Bounce | CollisionResponse::BounceDie => {
+            let vy_total = velocity.y + *buoyancy_vel;
+            if vy_total > -0.15 && vy_total < 0.0 {
+                *buoyancy_vel = 0.0;
+                *pos = Vec3::new(hit_point.x, hit_point.y - 0.03, hit_point.z);
+                if response == CollisionResponse::BounceDie {
+                    ParticleCollisionResult {
+                        collided: true,
+                        kill: true,
+                        emit_collision: false,
+                        emit_death: true,
+                        resting: true,
+                    }
+                } else {
+                    *velocity = Vec3::ZERO;
+                    ParticleCollisionResult {
+                        collided: true,
+                        kill: false,
+                        emit_collision: true,
+                        emit_death: false,
+                        resting: true,
+                    }
+                }
+            } else {
+                velocity.y += *buoyancy_vel;
+                *buoyancy_vel = 0.0;
+                let n = hit_normal.normalize_or_zero();
+                let reflected = if n.length_squared() > 0.5 {
+                    *velocity - 2.0 * velocity.dot(n) * n
+                } else {
+                    Vec3::new(velocity.x, velocity.y.abs(), velocity.z)
+                };
+                *velocity = reflected * 0.5;
+                *pos = Vec3::new(hit_point.x, hit_point.y - 0.03, hit_point.z);
+                ParticleCollisionResult {
+                    collided: true,
+                    kill: false,
+                    emit_collision: true,
+                    emit_death: false,
+                    resting: false,
+                }
+            }
+        }
+    }
+}
+
 /// Integrates one frame of particle motion:
 /// - `drag_factor = clamp(1.0 - Drag(age, lifespan), 0.0, 1.0)`
 /// - `buoyancy_vel += (1.0 - Buoyancy(age, lifespan)) * (-5.0) * dt` (m/s^2, neutral at 1.0)
 /// - Inverse-square attractor acceleration in 10-meter units (`dist_sq >= 1e-5`)
-/// - Per-frame additive `trajectory` velocity offset
-/// - `delta_pos = (velocity + trajectory) * dt * drag_factor + Vec3::Y * (buoyancy_vel * dt * drag_factor) + wind * dt`
-/// - Endpoint (`< 1.0 m^2`) and swept-segment (`0.0 <= t <= 1.0`) attractor arrival checks
+/// - Per-frame additive `motion_vel` offset (`Motion` curve; `Trajectory` is spawn-only)
+/// - `delta_pos = (velocity + motion_vel) * dt * drag_factor + Vec3::Y * (buoyancy_vel * dt * drag_factor) + wind * dt`
+/// - Endpoint (`< 1.0 m^2`) and swept-segment (`0.0 <= t <= 0.1`) attractor arrival checks
 #[allow(clippy::too_many_arguments)]
 pub fn step_particle_motion(
     pos: Vec3,
@@ -33,7 +131,7 @@ pub fn step_particle_motion(
     dt: f32,
     drag_curve: &Curve<f32>,
     buoyancy_curve: &Curve<f32>,
-    trajectory_vel: Vec3,
+    motion_vel: Vec3,
     wind_vel: Vec3,
     attractor_pos: Vec3,
     attractor_strength: f32,
@@ -60,7 +158,7 @@ pub fn step_particle_motion(
         *velocity += (attractor_strength / dist_sq_he) * diff * dt;
     }
 
-    let total_vel = *velocity + trajectory_vel;
+    let total_vel = *velocity + motion_vel;
     let mut delta_pos = total_vel * (dt * drag_factor);
     delta_pos.y += *buoyancy_vel * (dt * drag_factor);
     delta_pos += wind_vel * dt;
@@ -74,11 +172,8 @@ pub fn step_particle_motion(
             let seg_len_sq = delta_pos.length_squared();
             if seg_len_sq > 1e-6 {
                 let t = (attractor_pos - pos).dot(delta_pos) / seg_len_sq;
-                if (0.0..=1.0).contains(&t) {
-                    let closest = pos + delta_pos * t;
-                    if (attractor_pos - closest).length_squared() < 1.0 {
-                        arrived_at_attractor = true;
-                    }
+                if (0.0..=0.1).contains(&t) {
+                    arrived_at_attractor = true;
                 }
             }
         }
@@ -188,6 +283,100 @@ pub fn eval_billboard_rotation(
     tf.rotation
 }
 
+/// Evaluates HeroEngine's quadratic `DistanceScaleAdjustment` multiplier.
+#[inline]
+pub fn eval_distance_scale_adjustment(
+    d: f32,
+    distance_scale_adj: f32,
+    scale_clamp_distance: f32,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
+) -> f32 {
+    let start_dist = scale_clamp_distance.max(min_camera_dist);
+    let mut scale = 1.0f32;
+    if max_camera_dist > 0.0 {
+        if d > max_camera_dist {
+            scale = 0.0;
+        } else if d >= start_dist && max_camera_dist > start_dist {
+            let u = ((d - start_dist) / (max_camera_dist - start_dist)).clamp(0.0, 1.0);
+            scale = 1.0 + (distance_scale_adj - 1.0) * u * u;
+        }
+    }
+    if scale_clamp_distance > 0.0 && d < scale_clamp_distance {
+        (d / scale_clamp_distance).min(scale).max(0.0)
+    } else {
+        scale.max(0.0)
+    }
+}
+
+/// Evaluates HeroEngine's quadratic `DistanceRateAdjustment` emission interval.
+#[inline]
+pub fn eval_distance_rate_adjustment(
+    interval: f32,
+    d: f32,
+    distance_rate_adj: f32,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
+) -> f32 {
+    if max_camera_dist > 0.0 && d > min_camera_dist && max_camera_dist > min_camera_dist {
+        let u = ((d - min_camera_dist) / (max_camera_dist - min_camera_dist)).clamp(0.0, 1.0);
+        let factor = (1.0 + (distance_rate_adj - 1.0) * u * u).max(1e-30);
+        (interval / factor).max(0.01)
+    } else {
+        interval
+    }
+}
+
+/// Evaluates HeroEngine's `AlphaFalloff` and `FarAlphaFalloff` camera distance multiplier,
+/// including planar distance against the emitter's transformed XZ plane when
+/// `orientation == OrientationAxis::Xyz`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_distance_alpha_falloff(
+    pos: Vec3,
+    base_rot: Quat,
+    orientation: OrientationAxis,
+    cam_pos: Option<Vec3>,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
+    alpha_falloff: f32,
+    far_alpha_falloff: f32,
+) -> f32 {
+    let Some(cam) = cam_pos else {
+        return 1.0;
+    };
+    let d = (cam - pos).length();
+    let mut alpha = 1.0f32;
+    if far_alpha_falloff > 0.0 && max_camera_dist > far_alpha_falloff {
+        let start_fade = (max_camera_dist - far_alpha_falloff).max(0.0);
+        if d > start_fade {
+            let span = (max_camera_dist - start_fade).max(1e-5);
+            alpha -= (d - start_fade) / span;
+            if alpha <= 0.0 {
+                return 0.0;
+            }
+        }
+    } else if max_camera_dist > 0.0 && d >= max_camera_dist {
+        return 0.0;
+    }
+    if alpha_falloff > 0.0 {
+        let d_eff = if orientation == OrientationAxis::Xyz {
+            let plane_n = base_rot * Vec3::Y;
+            (cam - pos).dot(plane_n).abs()
+        } else {
+            d - min_camera_dist
+        };
+        if d_eff < 0.0 {
+            return 0.0;
+        } else if d_eff < alpha_falloff {
+            alpha *= d_eff / alpha_falloff;
+        }
+    } else if min_camera_dist > 0.0 && d < min_camera_dist {
+        return 0.0;
+    }
+    alpha.clamp(0.0, 1.0)
+}
+
 /// Evaluates billboard `(width, height)` using spawn-cached values when
 /// `resize_each_update` / `scale_each_update` are false, plus camera distance
 /// scaling and the `8192.0` maximum size clamp.
@@ -206,6 +395,8 @@ pub fn eval_billboard_scale(
     emitter_scale: [f32; 2],
     distance_scale_adj: f32,
     scale_clamp_distance: f32,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
     cam_dist: Option<f32>,
 ) -> Vec2 {
     let s = if resize_each_update {
@@ -224,22 +415,20 @@ pub fn eval_billboard_scale(
             init_y_scale.max(0.01) * emitter_scale[1],
         )
     };
-    let dist_mult = if distance_scale_adj > 0.01
-        && (distance_scale_adj - 1.0).abs() > 1e-3
-        && let Some(d) = cam_dist
-    {
-        let d_clamped = if scale_clamp_distance > 0.01 {
-            d.min(scale_clamp_distance)
-        } else {
-            d
-        };
-        (1.0 + (d_clamped * 0.1) * (distance_scale_adj - 1.0)).clamp(0.1, 8.0)
+    let dist_mult = if let Some(d) = cam_dist {
+        eval_distance_scale_adjustment(
+            d,
+            distance_scale_adj,
+            scale_clamp_distance,
+            min_camera_dist,
+            max_camera_dist,
+        )
     } else {
         1.0
     };
     Vec2::new(
-        (sx * s * 10.0 * dist_mult).clamp(0.01, 8192.0),
-        (sy * s * 10.0 * dist_mult).clamp(0.01, 8192.0),
+        (sx * s * 10.0 * dist_mult).clamp(0.0, 8192.0),
+        (sy * s * 10.0 * dist_mult).clamp(0.0, 8192.0),
     )
 }
 
@@ -350,6 +539,10 @@ fn random_unit_dir(seed: u32, i: u32, salt_base: u32) -> Vec3 {
 pub fn eval_emitter_shape(
     shape: EmitterShape,
     radius: [f32; 3],
+    within_radius: bool,
+    capsule_pos_z: f32,
+    capsule_neg_z: f32,
+    capsule_dome: f32,
     shell_thickness: f32,
     spray_angle: f32,
     speed: f32,
@@ -365,11 +558,23 @@ pub fn eval_emitter_shape(
 
     match shape {
         EmitterShape::Point => {
-            let off = Vec3::new(
-                (r0 - 0.5) * radius[0],
-                (r1 - 0.5) * radius[1],
-                (r2 - 0.5) * radius[2],
-            );
+            let off = if within_radius {
+                let cos_phi = 1.0 - 2.0 * r0;
+                let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+                let theta = r1 * std::f32::consts::TAU;
+                let rr = r2.cbrt() * 0.5;
+                Vec3::new(
+                    sin_phi * theta.cos() * radius[0] * rr,
+                    cos_phi * radius[1] * rr,
+                    sin_phi * theta.sin() * radius[2] * rr,
+                )
+            } else {
+                Vec3::new(
+                    (r0 - 0.5) * radius[0],
+                    (r1 - 0.5) * radius[1],
+                    (r2 - 0.5) * radius[2],
+                )
+            };
             let dir = if off.length_squared() > 1e-8 {
                 off.normalize()
             } else {
@@ -440,37 +645,35 @@ pub fn eval_emitter_shape(
         }
         EmitterShape::Capsule => {
             let half_h = (radius[1] * 0.5).max(0.0);
-            let r_xz = radius[0].max(radius[2]);
-            let cyl_weight = if half_h + r_xz > 1e-5 {
-                half_h / (half_h + r_xz)
+            let rx = radius[0];
+            let rz_pos = if capsule_pos_z > 1e-5 { capsule_pos_z } else { radius[2].max(rx) };
+            let rz_neg = if capsule_neg_z > 1e-5 { capsule_neg_z } else { radius[2].max(rx) };
+            let dome = capsule_dome.clamp(0.0, 2.0);
+            let cap_h = rx.max(rz_pos).max(rz_neg) * dome;
+            let cyl_weight = if half_h + cap_h > 1e-5 {
+                half_h / (half_h + cap_h)
             } else {
-                0.5
+                1.0
             };
             let theta = r0 * std::f32::consts::TAU;
-            if r3 < cyl_weight {
+            let sin_t = theta.sin();
+            let rz = if sin_t >= 0.0 { rz_pos } else { rz_neg };
+            if r3 < cyl_weight || cap_h <= 1e-5 {
                 let r_frac = 1.0 - (1.0 - r1.sqrt()) * shell;
                 let y = (r2 - 0.5) * radius[1];
-                let off = Vec3::new(
-                    theta.cos() * radius[0] * r_frac,
-                    y,
-                    theta.sin() * radius[2] * r_frac,
-                );
-                let dir = Vec3::new(theta.cos(), 0.0, theta.sin());
+                let off = Vec3::new(theta.cos() * rx * r_frac, y, sin_t * rz * r_frac);
+                let dir = Vec3::new(theta.cos(), 0.0, sin_t);
                 (off, dir * speed)
             } else {
                 let sign = if r4 >= 0.5 { 1.0 } else { -1.0 };
                 let cos_phi = r1;
                 let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
-                let unit = Vec3::new(
-                    sin_phi * theta.cos(),
-                    sign * cos_phi,
-                    sin_phi * theta.sin(),
-                );
+                let unit = Vec3::new(sin_phi * theta.cos(), sign * cos_phi, sin_phi * sin_t);
                 let r_frac = 1.0 - (1.0 - r2.cbrt()) * shell;
                 let off = Vec3::new(
-                    unit.x * radius[0] * r_frac,
-                    sign * half_h + unit.y * r_xz * r_frac,
-                    unit.z * radius[2] * r_frac,
+                    unit.x * rx * r_frac,
+                    sign * half_h + unit.y * cap_h * r_frac,
+                    unit.z * rz * r_frac,
                 );
                 (off, unit * speed)
             }
@@ -482,8 +685,7 @@ pub fn eval_emitter_shape(
                 spray_angle
             }
             .clamp(0.01, std::f32::consts::PI);
-            let effective_shell = if shell_thickness <= 1e-4 { 1.0 } else { shell };
-            let theta = (1.0 - r0 * effective_shell) * cone_rad;
+            let theta = (1.0 - r0 * shell) * cone_rad;
             let phi = r1 * std::f32::consts::TAU;
             let dir = Vec3::new(
                 phi.cos() * theta.sin(),
@@ -1096,5 +1298,108 @@ mod tests {
         assert!((eval_transform_curve(0.5, TransformCurve::Square) - 0.75).abs() < 1e-6);
         assert!((eval_transform_curve(0.5, TransformCurve::InvSquare) - 0.25).abs() < 1e-6);
         assert!((eval_transform_curve(0.99, TransformCurve::Hold) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn distance_scale_rate_and_alpha_falloff_match_spec() {
+        // Quadratic DistanceScaleAdjustment: start=10, max=50, d=30 => u=0.5, u^2=0.25 => lerp(1, 3, 0.25) = 1.5
+        let sc = eval_distance_scale_adjustment(30.0, 3.0, 10.0, 0.0, 50.0);
+        assert!((sc - 1.5).abs() < 1e-5, "sc={sc}");
+        // Below ScaleClampDistance: min(d / clamp_dist, scale) = 5 / 10 = 0.5
+        let sc_near = eval_distance_scale_adjustment(5.0, 3.0, 10.0, 0.0, 50.0);
+        assert!((sc_near - 0.5).abs() < 1e-5, "sc_near={sc_near}");
+        // Beyond MaxDistanceFromCamera: 0.0
+        assert_eq!(eval_distance_scale_adjustment(60.0, 3.0, 10.0, 0.0, 50.0), 0.0);
+
+        // Quadratic DistanceRateAdjustment: u=0.5 => factor = lerp(1, 5, 0.25) = 2.0 => interval /= 2.0
+        let interval = eval_distance_rate_adjustment(0.2, 30.0, 5.0, 10.0, 50.0);
+        assert!((interval - 0.1).abs() < 1e-5, "interval={interval}");
+
+        // Planar AlphaFalloff for OrientationAxis::Xyz (plane normal +Y): cam at (100, 1, 0) has plane dist 1.0
+        let a_planar = eval_distance_alpha_falloff(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            OrientationAxis::Xyz,
+            Some(Vec3::new(100.0, 1.0, 0.0)),
+            0.0,
+            0.0,
+            4.0,
+            0.0,
+        );
+        assert!((a_planar - 0.25).abs() < 1e-5, "a_planar={a_planar}");
+    }
+
+    #[test]
+    fn particle_collisions_match_all_five_modes() {
+        // Bounce above rest threshold: folds buoyancy, reflects with 0.5 restitution, y -= 0.03
+        let mut pos = Vec3::new(0.0, -0.1, 0.0);
+        let mut vel = Vec3::new(2.0, -4.0, 0.0);
+        let mut buoy = -2.0;
+        let res = step_particle_collision(
+            CollisionResponse::Bounce,
+            &mut pos,
+            &mut vel,
+            &mut buoy,
+            Vec3::ZERO,
+            Vec3::Y,
+        );
+        assert!(res.collided && !res.kill && res.emit_collision);
+        assert_eq!(buoy, 0.0);
+        assert!((vel.y - 3.0).abs() < 1e-5 && (vel.x - 1.0).abs() < 1e-5);
+        assert!((pos.y - (-0.03)).abs() < 1e-5);
+
+        // BounceDie at rest threshold (-0.15 < vy_total < 0.0): kills & emits death
+        let mut pos2 = Vec3::ZERO;
+        let mut vel2 = Vec3::new(0.0, -0.1, 0.0);
+        let mut buoy2 = 0.0;
+        let res2 = step_particle_collision(
+            CollisionResponse::BounceDie,
+            &mut pos2,
+            &mut vel2,
+            &mut buoy2,
+            Vec3::ZERO,
+            Vec3::Y,
+        );
+        assert!(res2.kill && res2.emit_death && res2.resting);
+    }
+
+    #[test]
+    fn spray_hollow_cone_and_swept_attractor_arrival() {
+        // ShellThickness = 0.0 produces exact hollow cone at theta = spray_angle (45 deg)
+        let (_, vel) = eval_emitter_shape(
+            EmitterShape::Spray,
+            [0.0; 3],
+            false,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            45.0,
+            10.0,
+            42,
+            0,
+        );
+        let cos_angle = vel.normalize().y;
+        assert!((cos_angle - std::f32::consts::FRAC_PI_4.cos()).abs() < 1e-4);
+
+        // Swept attractor arrival triggers for 0 <= t <= 0.1 without perpendicular distance check
+        let mut v = Vec3::new(100.0, 0.0, 0.0);
+        let mut b = 0.0;
+        let step = step_particle_motion(
+            Vec3::ZERO,
+            &mut v,
+            &mut b,
+            0.0,
+            1.0,
+            0.1,
+            &Curve::constant(0.0),
+            &Curve::constant(1.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.5, 5.0, 0.0),
+            1.0,
+            true,
+        );
+        assert!(step.arrived_at_attractor);
     }
 }

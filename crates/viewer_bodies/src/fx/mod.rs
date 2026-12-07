@@ -26,8 +26,8 @@ pub use particles::{
     FxSubSpawner, FxTimedMesh, FxTrail,
 };
 pub use registry::{
-    ActiveShake, AttenuatedSoundEvent, FxCameraShake, FxCue, FxCues, FxSoundQueue, FxStops,
-    apply_camera_shake, set_ability_buff_duration, set_ability_cast, set_ability_channel,
+    ActiveShake, AttenuatedSoundEvent, FxAreaWind, FxCameraShake, FxCue, FxCues, FxSoundQueue,
+    FxStops, apply_camera_shake, set_ability_buff_duration, set_ability_cast, set_ability_channel,
     set_ability_fx,
 };
 pub use step::step_fx;
@@ -37,7 +37,9 @@ use attach::*;
 use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_sub_fx_instance};
 use lightning::{build_lightning_strip_data, spawn_lightning_node};
 use materials::{BillboardMat, curve_to_three_hue_stops, flipbook_uv};
-use particles::{BatchedParticle, BatchedParticleStyle, DeathBurst, step_particle_batches};
+use particles::{
+    BatchedParticle, BatchedParticleStyle, DeathBurst, spawn_death_burst_at, step_particle_batches,
+};
 use projectors_lights::{spawn_light_node, spawn_projector_node};
 use registry::{CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx};
 use spawn_nodes::{

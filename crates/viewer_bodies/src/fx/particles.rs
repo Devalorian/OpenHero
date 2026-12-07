@@ -35,7 +35,6 @@ pub struct FxBillboard {
     pub(super) buoyancy_vel: f32,
     pub(super) buoyancy_curve: Curve<f32>,
     pub(super) drag_curve: Curve<f32>,
-    pub(super) trajectory_curve: Option<Curve<[f32; 3]>>,
     pub(super) attractor_pos: Vec3,
     pub(super) attractor_strength: f32,
     pub(super) collide_with_attractor: bool,
@@ -64,6 +63,8 @@ pub struct FxBillboard {
     pub(super) delta_rot_2d: f32,
     pub(super) u_pivot: f32,
     pub(super) v_pivot: f32,
+    pub(super) u_pivot_curve: Curve<f32>,
+    pub(super) v_pivot_curve: Curve<f32>,
     pub(super) pivot_applied: Vec3,
     pub(super) size: Curve<f32>,
     pub(super) x_scale: Curve<f32>,
@@ -249,7 +250,6 @@ pub(super) struct BatchedParticleStyle {
     pub(super) far_alpha_falloff: f32,
     pub(super) buoyancy_curve: Curve<f32>,
     pub(super) drag_curve: Curve<f32>,
-    pub(super) trajectory_curve: Option<Curve<[f32; 3]>>,
     pub(super) sort: bool,
     pub(super) min_emit_alpha: f32,
     pub(super) max_emit_alpha: f32,
@@ -268,11 +268,19 @@ pub(super) struct BatchedParticleStyle {
     pub(super) align_to_trajectory: bool,
     pub(super) u_pivot: f32,
     pub(super) v_pivot: f32,
+    pub(super) u_pivot_curve: Curve<f32>,
+    pub(super) v_pivot_curve: Curve<f32>,
     pub(super) collision_response: CollisionResponse,
+    pub(super) death_burst: Option<DeathBurst>,
 }
 
 impl BatchedParticleStyle {
-    pub(super) fn from_emitter(e: &ResolvedEmitter, tint: [f32; 3], body_scale: Vec3) -> Self {
+    pub(super) fn from_emitter(
+        e: &ResolvedEmitter,
+        tint: [f32; 3],
+        body_scale: Vec3,
+        death_burst: Option<DeathBurst>,
+    ) -> Self {
         Self {
             size: e.size.clone(),
             x_scale: e.x_scale.clone(),
@@ -298,7 +306,6 @@ impl BatchedParticleStyle {
             far_alpha_falloff: e.far_alpha_falloff,
             buoyancy_curve: e.buoyancy_curve.clone(),
             drag_curve: e.drag_curve.clone(),
-            trajectory_curve: e.trajectory_curve.clone(),
             sort: e.sort || e.slow_z_sort || e.is_sortable,
             min_emit_alpha: e.min_emit_alpha,
             max_emit_alpha: e.max_emit_alpha,
@@ -317,7 +324,10 @@ impl BatchedParticleStyle {
             align_to_trajectory: e.align_to_trajectory,
             u_pivot: e.u_pivot_offset,
             v_pivot: e.v_pivot_offset,
+            u_pivot_curve: e.u_pivot_curve.clone(),
+            v_pivot_curve: e.v_pivot_curve.clone(),
             collision_response: e.collision_response,
+            death_burst,
         }
     }
 }
@@ -541,15 +551,143 @@ pub struct FxTrail {
 }
 
 
-#[allow(clippy::type_complexity)]
+pub(super) fn spawn_death_burst_at(
+    db: &DeathBurst,
+    pos: Vec3,
+    commands: &mut Commands,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let c = db.color;
+    let mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(c[0], c[1], c[2], c[3]),
+        base_color_texture: Some(db.texture.clone()),
+        unlit: true,
+        alpha_mode: if db.additive {
+            AlphaMode::Add
+        } else {
+            AlphaMode::Blend
+        },
+        cull_mode: None,
+        ..default()
+    });
+    let w = (db.scale[0] * 10.0).clamp(0.04, 2.0);
+    let h = (db.scale[1] * 10.0).clamp(0.04, 2.0);
+    commands.spawn((
+        Mesh3d(db.quad.clone()),
+        MeshMaterial3d(mat.clone()),
+        Transform::from_translation(pos).with_scale(Vec3::new(w, h, 1.0)),
+        Visibility::Visible,
+        NotShadowCaster,
+        FxBillboard {
+            age: 0.0,
+            delay: 0.0,
+            lifespan: db.lifespan,
+            velocity: Vec3::ZERO,
+            buoyancy_vel: 0.0,
+            buoyancy_curve: Curve::constant(1.0),
+            drag_curve: Curve::constant(0.0),
+            attractor_pos: Vec3::ZERO,
+            attractor_strength: 0.0,
+            collide_with_attractor: false,
+            chase_target: None,
+            death_burst: None,
+            follow: None,
+            follow_offset: Vec3::ZERO,
+            follow_disp: Vec3::ZERO,
+            base_rot: Quat::IDENTITY,
+            lie_flat: false,
+            lock_rotation: false,
+            link_to_camera: false,
+            resize_each_update: true,
+            scale_each_update: true,
+            distance_scale_adj: 1.0,
+            scale_clamp_distance: 0.0,
+            alpha_test_ref: None,
+            alpha_threshold_range: 0.1,
+            alpha_ref_uses_emitter_lifespan: false,
+            emitter_age: 0.0,
+            emitter_duration: 1.0,
+            wind_multiplier: 0.0,
+            orientation: OrientationAxis::None,
+            align_to_trajectory: false,
+            rot_2d: 0.0,
+            delta_rot_2d: 0.0,
+            u_pivot: 0.0,
+            v_pivot: 0.0,
+            u_pivot_curve: Curve::constant(0.0),
+            v_pivot_curve: Curve::constant(0.0),
+            pivot_applied: Vec3::ZERO,
+            size: Curve {
+                keys: vec![
+                    fmt_swtor::fxspec::Keyframe {
+                        t: 0.0,
+                        value: 0.5,
+                        interp: fmt_swtor::fxspec::Interp::Linear,
+                    },
+                    fmt_swtor::fxspec::Keyframe {
+                        t: 1.0,
+                        value: 1.2,
+                        interp: fmt_swtor::fxspec::Interp::Linear,
+                    },
+                ],
+                loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
+                cycle_duration: None,
+            },
+            x_scale: Curve::constant(db.scale[0]),
+            y_scale: Curve::constant(db.scale[1]),
+            init_size: 0.5,
+            init_x_scale: db.scale[0],
+            init_y_scale: db.scale[1],
+            emitter_scale: [1.0, 1.0],
+            color: Curve {
+                keys: vec![
+                    fmt_swtor::fxspec::Keyframe {
+                        t: 0.0,
+                        value: c,
+                        interp: fmt_swtor::fxspec::Interp::Linear,
+                    },
+                    fmt_swtor::fxspec::Keyframe {
+                        t: 1.0,
+                        value: [c[0], c[1], c[2], 0.0],
+                        interp: fmt_swtor::fxspec::Interp::Linear,
+                    },
+                ],
+                loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
+                cycle_duration: None,
+            },
+            animated_tint: None,
+            grid: [1, 1],
+            texture_number: 0,
+            tint: [1.0, 1.0, 1.0],
+            bloom_boost: 1.0,
+            motion: None,
+            start_frame: 0.0,
+            frame_move_dir: 0,
+            anim_speed: 0.0,
+            additive: db.additive,
+            src_one: false,
+            min_camera_dist: 0.0,
+            max_camera_dist: 0.0,
+            alpha_falloff: 0.0,
+            far_alpha_falloff: 0.0,
+            collision_response: CollisionResponse::None,
+            ground_y: pos.y - 1.0,
+            material: BillboardMat::Standard(mat),
+        },
+    ));
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn step_particle_batches(
     batches: &mut FxParticleBatches,
     dt: f32,
+    area_wind: Vec3,
     cam_pos: Option<Vec3>,
     cam_view_proj: Option<Mat4>,
     places: &Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
 ) {
     for batch in batches.batches.values_mut() {
         let mut idx = 0;
@@ -558,6 +696,9 @@ pub(super) fn step_particle_batches(
             p.age += dt;
             let t = p.age / p.lifespan.max(0.01);
             if t >= 1.0 {
+                if let Some(db) = &p.style.death_burst {
+                    spawn_death_burst_at(db, p.pos, commands, materials);
+                }
                 batch.particles.swap_remove(idx);
                 continue;
             }
@@ -571,17 +712,13 @@ pub(super) fn step_particle_batches(
                 let spd = p.velocity.length().max(6.0);
                 p.velocity = p.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
             }
-            let traj_vel = p.base_rot
-                * (s.trajectory_curve
-                    .as_ref()
-                    .map(|tc| Vec3::from_array(tc.sample_at(elapsed, p.lifespan)) * 10.0)
-                    .unwrap_or(Vec3::ZERO)
-                    + s.motion
-                        .as_ref()
-                        .map(|m| Vec3::from_array(m.sample_at(elapsed, p.lifespan)) * 10.0)
-                        .unwrap_or(Vec3::ZERO));
+            let motion_vel = s
+                .motion
+                .as_ref()
+                .map(|m| p.base_rot * (Vec3::from_array(m.sample_at(elapsed, p.lifespan)) * 10.0))
+                .unwrap_or(Vec3::ZERO);
             let wind_vel = if s.wind_multiplier.abs() > 1e-3 {
-                Vec3::new(0.45, 0.0, 0.25) * s.wind_multiplier
+                area_wind * s.wind_multiplier
             } else {
                 Vec3::ZERO
             };
@@ -596,7 +733,7 @@ pub(super) fn step_particle_batches(
                 dt,
                 &s.drag_curve,
                 &s.buoyancy_curve,
-                traj_vel,
+                motion_vel,
                 wind_vel,
                 p.attractor_pos,
                 s.attractor_strength,
@@ -605,6 +742,9 @@ pub(super) fn step_particle_batches(
             p.velocity = vel_tmp;
             p.buoyancy_vel = buoy_tmp;
             if step_res.arrived_at_attractor {
+                if let Some(db) = &p.style.death_burst {
+                    spawn_death_burst_at(db, p.pos, commands, materials);
+                }
                 batch.particles.swap_remove(idx);
                 continue;
             }
@@ -623,28 +763,29 @@ pub(super) fn step_particle_batches(
                 p.pos -= p.pivot_applied;
                 p.pos += step_res.delta_pos;
                 if s.collision_response != CollisionResponse::None && p.pos.y < p.ground_y {
-                    match s.collision_response {
-                        CollisionResponse::Bounce => {
-                            p.pos.y = p.ground_y;
-                            p.velocity.y = p.velocity.y.abs() * 0.45;
-                            p.velocity.x *= 0.8;
-                            p.velocity.z *= 0.8;
-                        }
-                        CollisionResponse::Stop => {
-                            p.pos.y = p.ground_y;
-                            p.velocity = Vec3::ZERO;
-                        }
-                        CollisionResponse::Die => {
-                            batch.particles.swap_remove(idx);
-                            continue;
-                        }
-                        CollisionResponse::None => {}
+                    let hit = Vec3::new(p.pos.x, p.ground_y, p.pos.z);
+                    let col = crate::fx_eval::step_particle_collision(
+                        s.collision_response,
+                        &mut p.pos,
+                        &mut p.velocity,
+                        &mut p.buoyancy_vel,
+                        hit,
+                        Vec3::Y,
+                    );
+                    if (col.emit_death || col.emit_collision)
+                        && let Some(db) = &p.style.death_burst
+                    {
+                        spawn_death_burst_at(db, p.pos, commands, materials);
+                    }
+                    if col.kill {
+                        batch.particles.swap_remove(idx);
+                        continue;
                     }
                 }
             }
             p.rot = crate::fx_eval::eval_billboard_rotation(
                 p.pos,
-                p.velocity + traj_vel,
+                p.velocity + motion_vel,
                 p.base_rot,
                 p.rot_2d + p.delta_rot_2d * elapsed,
                 s.lock_rotation,
@@ -669,11 +810,23 @@ pub(super) fn step_particle_batches(
                     s.emitter_scale,
                     s.distance_scale_adj,
                     s.scale_clamp_distance,
+                    s.min_camera_dist,
+                    s.max_camera_dist,
                     cam_pos.map(|c| (c - p.pos).length()),
                 );
             }
-            if s.u_pivot.abs() > 1e-4 || s.v_pivot.abs() > 1e-4 {
-                let shift = p.rot * Vec3::new(-s.u_pivot * 0.5 * p.scale.x, -s.v_pivot * 0.5 * p.scale.y, 0.0);
+            let u_piv = if s.u_pivot_curve.keys.len() > 1 {
+                s.u_pivot_curve.sample_at(elapsed, p.lifespan).clamp(-1.0, 1.0)
+            } else {
+                s.u_pivot
+            };
+            let v_piv = if s.v_pivot_curve.keys.len() > 1 {
+                s.v_pivot_curve.sample_at(elapsed, p.lifespan).clamp(-1.0, 1.0)
+            } else {
+                s.v_pivot
+            };
+            if u_piv.abs() > 1e-4 || v_piv.abs() > 1e-4 {
+                let shift = p.rot * Vec3::new(-u_piv * 0.5 * p.scale.x, -v_piv * 0.5 * p.scale.y, 0.0);
                 p.pos += shift;
                 p.pivot_applied = shift;
             } else {
@@ -746,30 +899,16 @@ pub(super) fn step_particle_batches(
                 let range = s.alpha_threshold_range.max(0.01);
                 c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
             }
-            let mut soft_fade = 1.0f32;
-            if let Some(cam) = cam_pos {
-                let cam_dist = (cam - p.pos).length();
-                if s.min_camera_dist > 0.01 && cam_dist < s.min_camera_dist {
-                    soft_fade = 0.0;
-                } else if s.alpha_falloff > 0.01 {
-                    let near_start = s.min_camera_dist;
-                    let near_span = s.alpha_falloff;
-                    if cam_dist < near_start + near_span {
-                        soft_fade *= ((cam_dist - near_start) / near_span).clamp(0.0, 1.0);
-                    }
-                }
-                if s.max_camera_dist > 1.0 {
-                    if cam_dist >= s.max_camera_dist {
-                        soft_fade = 0.0;
-                    } else if s.far_alpha_falloff > 0.01 {
-                        let fade_start = (s.max_camera_dist - s.far_alpha_falloff).max(0.0);
-                        if cam_dist > fade_start {
-                            soft_fade *= ((s.max_camera_dist - cam_dist) / s.far_alpha_falloff)
-                                .clamp(0.0, 1.0);
-                        }
-                    }
-                }
-            }
+            let soft_fade = crate::fx_eval::eval_distance_alpha_falloff(
+                p.pos,
+                p.base_rot,
+                s.orientation,
+                cam_pos,
+                s.min_camera_dist,
+                s.max_camera_dist,
+                s.alpha_falloff,
+                s.far_alpha_falloff,
+            );
             let r = c[0] * s.tint[0] * s.bloom_boost;
             let g = c[1] * s.tint[1] * s.bloom_boost;
             let bl = c[2] * s.tint[2] * s.bloom_boost;

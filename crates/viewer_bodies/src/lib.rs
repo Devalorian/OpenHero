@@ -65,6 +65,7 @@ impl Plugin for BodiesPlugin {
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
             .init_resource::<fx::FxCameraShake>()
+            .init_resource::<fx::FxAreaWind>()
             .init_resource::<fx::FxSoundQueue>()
             .init_resource::<fx::FxTextureCache>()
             .init_resource::<fx::FxParticleBatches>()

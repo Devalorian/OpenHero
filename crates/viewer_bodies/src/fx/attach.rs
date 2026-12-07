@@ -174,9 +174,14 @@ pub(super) fn fx_hash_f32(seed: u32, salt: u32) -> f32 {
     (x >> 8) as f32 / ((1u32 << 24) as f32)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shape_offset_and_vel(
     shape: EmitterShape,
     radius: [f32; 3],
+    within_radius: bool,
+    capsule_pos_z: f32,
+    capsule_neg_z: f32,
+    capsule_dome: f32,
     shell_thickness: f32,
     spray_angle: f32,
     speed: f32,
@@ -186,6 +191,10 @@ pub(super) fn shape_offset_and_vel(
     crate::fx_eval::eval_emitter_shape(
         shape,
         radius,
+        within_radius,
+        capsule_pos_z,
+        capsule_neg_z,
+        capsule_dome,
         shell_thickness,
         spray_angle,
         speed,

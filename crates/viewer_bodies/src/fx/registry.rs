@@ -5,6 +5,11 @@ use bevy::prelude::*;
 use play::{AbilityId, EntityId};
 use swtor_world::fx::ResolvedFx;
 
+/// Active area wind velocity in metres per second applied to particles with
+/// `.WindMultiplier != 0.0`.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct FxAreaWind(pub Vec3);
+
 /// Resolved `.fxspec` effects per `(ability, on_hit)`, registered when kits load.
 pub(super) static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>> =
     std::sync::Mutex::new(None);

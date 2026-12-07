@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use fmt_swtor::fxspec::Curve;
-use swtor_world::fx::{CollisionResponse, OrientationAxis};
+use swtor_world::fx::CollisionResponse;
 
 use super::*;
 
@@ -15,12 +15,13 @@ pub fn step_fx(
     cameras: Query<(&GlobalTransform, Option<&Camera>), With<Camera3d>>,
     places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     driven: Query<&crate::driven::Driven>,
-    (mut particle_batches, mut trail_batches, mut lightning_batches, mut model_batches, accum_trails, mut meshes): (
+    (mut particle_batches, mut trail_batches, mut lightning_batches, mut model_batches, accum_trails, area_wind, mut meshes): (
         ResMut<FxParticleBatches>,
         ResMut<crate::fx_batches::FxTrailBatches>,
         ResMut<crate::fx_batches::FxLightningBatches>,
         ResMut<crate::fx_batches::FxModelBatches>,
         Res<crate::fx_batches::FxAccumTrailState>,
+        Option<Res<FxAreaWind>>,
         ResMut<Assets<Mesh>>,
     ),
     (mut materials, mut soft_materials, mut decal_materials): (
@@ -40,6 +41,7 @@ pub fn step_fx(
     mut trails: Query<(Entity, &mut FxTrail, Option<&Mesh3d>)>,
 ) {
     let dt = time.delta_secs();
+    let wind_vec = area_wind.map(|w| w.0).unwrap_or(Vec3::ZERO);
     let (cam_pos, cam_view_proj) = cameras
         .iter()
         .next()
@@ -61,124 +63,7 @@ pub fn step_fx(
         let t = (b.age - b.delay) / b.lifespan.max(0.01);
         if t >= 1.0 {
             if let Some(db) = b.death_burst.take() {
-                let c = db.color;
-                let mat = materials.add(StandardMaterial {
-                    base_color: Color::srgba(c[0], c[1], c[2], c[3]),
-                    base_color_texture: Some(db.texture),
-                    emissive: LinearRgba::BLACK,
-                    unlit: true,
-                    alpha_mode: if db.additive {
-                        AlphaMode::Add
-                    } else {
-                        AlphaMode::Blend
-                    },
-                    cull_mode: None,
-                    ..default()
-                });
-                let w = (db.scale[0] * 10.0).clamp(0.04, 2.0);
-                let h = (db.scale[1] * 10.0).clamp(0.04, 2.0);
-                commands.spawn((
-                    Mesh3d(db.quad),
-                    MeshMaterial3d(mat.clone()),
-                    Transform::from_translation(tf.translation).with_scale(Vec3::new(w, h, 1.0)),
-                    Visibility::Visible,
-                    NotShadowCaster,
-                    FxBillboard {
-                        age: 0.0,
-                        delay: 0.0,
-                        lifespan: db.lifespan,
-                        velocity: Vec3::ZERO,
-                        buoyancy_vel: 0.0,
-                        buoyancy_curve: Curve::constant(1.0),
-                        drag_curve: Curve::constant(0.0),
-                        trajectory_curve: None,
-                        attractor_pos: Vec3::ZERO,
-                        attractor_strength: 0.0,
-                        collide_with_attractor: false,
-                        chase_target: None,
-                        death_burst: None,
-                        follow: None,
-                        follow_offset: Vec3::ZERO,
-                        follow_disp: Vec3::ZERO,
-                        base_rot: Quat::IDENTITY,
-                        lie_flat: false,
-                        lock_rotation: false,
-                        link_to_camera: false,
-                        resize_each_update: true,
-                        scale_each_update: true,
-                        distance_scale_adj: 0.0,
-                        scale_clamp_distance: 0.0,
-                        alpha_test_ref: None,
-                        alpha_threshold_range: 0.1,
-                        alpha_ref_uses_emitter_lifespan: false,
-                        emitter_age: 0.0,
-                        emitter_duration: 1.0,
-                        wind_multiplier: 0.0,
-                        orientation: OrientationAxis::Xyz,
-                        align_to_trajectory: false,
-                        rot_2d: 0.0,
-                        delta_rot_2d: 0.0,
-                        u_pivot: 0.0,
-                        v_pivot: 0.0,
-                        pivot_applied: Vec3::ZERO,
-                        size: Curve {
-                            keys: vec![
-                                fmt_swtor::fxspec::Keyframe {
-                                    t: 0.0,
-                                    value: 0.5,
-                                    interp: fmt_swtor::fxspec::Interp::Linear,
-                                },
-                                fmt_swtor::fxspec::Keyframe {
-                                    t: 1.0,
-                                    value: 1.2,
-                                    interp: fmt_swtor::fxspec::Interp::Linear,
-                                },
-                            ],
-                            loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
-                            cycle_duration: None,
-                        },
-                        x_scale: Curve::constant(db.scale[0]),
-                        y_scale: Curve::constant(db.scale[1]),
-                        init_size: 0.5,
-                        init_x_scale: db.scale[0],
-                        init_y_scale: db.scale[1],
-                        emitter_scale: [1.0, 1.0],
-                        color: Curve {
-                            keys: vec![
-                                fmt_swtor::fxspec::Keyframe {
-                                    t: 0.0,
-                                    value: c,
-                                    interp: fmt_swtor::fxspec::Interp::Linear,
-                                },
-                                fmt_swtor::fxspec::Keyframe {
-                                    t: 1.0,
-                                    value: [c[0], c[1], c[2], 0.0],
-                                    interp: fmt_swtor::fxspec::Interp::Linear,
-                                },
-                            ],
-                            loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
-                            cycle_duration: None,
-                        },
-                        animated_tint: None,
-                        grid: [1, 1],
-                        texture_number: 0,
-                        tint: [1.0, 1.0, 1.0],
-                        bloom_boost: 1.0,
-                        motion: None,
-                        start_frame: 0.0,
-                        frame_move_dir: 1,
-                        anim_speed: 0.0,
-                        additive: db.additive,
-                        src_one: false,
-                        min_camera_dist: 0.0,
-                        max_camera_dist: 0.0,
-                        alpha_falloff: 0.0,
-                        far_alpha_falloff: 0.0,
-                        collision_response: CollisionResponse::None,
-                        ground_y: tf.translation.y - 1.0,
-                        material: BillboardMat::Standard(mat),
-                    },
-                ));
+                spawn_death_burst_at(&db, tf.translation, &mut commands, &mut materials);
             }
             commands.entity(entity).try_despawn();
             continue;
@@ -192,17 +77,13 @@ pub fn step_fx(
             let spd = b.velocity.length().max(6.0);
             b.velocity = b.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
         }
-        let traj_vel = b.base_rot
-            * (b.trajectory_curve
-                .as_ref()
-                .map(|tc| Vec3::from_array(tc.sample_at(elapsed, b.lifespan)) * 10.0)
-                .unwrap_or(Vec3::ZERO)
-                + b.motion
-                    .as_ref()
-                    .map(|m| Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0)
-                    .unwrap_or(Vec3::ZERO));
+        let motion_vel = b
+            .motion
+            .as_ref()
+            .map(|m| b.base_rot * (Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0))
+            .unwrap_or(Vec3::ZERO);
         let wind_vel = if b.wind_multiplier.abs() > 1e-3 {
-            Vec3::new(0.45, 0.0, 0.25) * b.wind_multiplier
+            wind_vec * b.wind_multiplier
         } else {
             Vec3::ZERO
         };
@@ -217,7 +98,7 @@ pub fn step_fx(
             dt,
             &b.drag_curve,
             &b.buoyancy_curve,
-            traj_vel,
+            motion_vel,
             wind_vel,
             b.attractor_pos,
             b.attractor_strength,
@@ -243,28 +124,33 @@ pub fn step_fx(
             tf.translation -= b.pivot_applied;
             tf.translation += step_res.delta_pos;
             if b.collision_response != CollisionResponse::None && tf.translation.y < b.ground_y {
-                match b.collision_response {
-                    CollisionResponse::Bounce => {
-                        tf.translation.y = b.ground_y;
-                        b.velocity.y = b.velocity.y.abs() * 0.45;
-                        b.velocity.x *= 0.8;
-                        b.velocity.z *= 0.8;
-                    }
-                    CollisionResponse::Stop => {
-                        tf.translation.y = b.ground_y;
-                        b.velocity = Vec3::ZERO;
-                    }
-                    CollisionResponse::Die => {
-                        tf.translation.y = b.ground_y;
-                        b.age = b.delay + b.lifespan;
-                    }
-                    CollisionResponse::None => {}
+                let hit = Vec3::new(tf.translation.x, b.ground_y, tf.translation.z);
+                let mut vel_c = b.velocity;
+                let mut buoy_c = b.buoyancy_vel;
+                let col = crate::fx_eval::step_particle_collision(
+                    b.collision_response,
+                    &mut tf.translation,
+                    &mut vel_c,
+                    &mut buoy_c,
+                    hit,
+                    Vec3::Y,
+                );
+                b.velocity = vel_c;
+                b.buoyancy_vel = buoy_c;
+                if (col.emit_death || col.emit_collision)
+                    && let Some(db) = b.death_burst.as_ref()
+                {
+                    spawn_death_burst_at(db, tf.translation, &mut commands, &mut materials);
+                }
+                if col.kill {
+                    b.death_burst = None;
+                    b.age = b.delay + b.lifespan;
                 }
             }
         }
         tf.rotation = crate::fx_eval::eval_billboard_rotation(
             tf.translation,
-            b.velocity + traj_vel,
+            b.velocity + motion_vel,
             b.base_rot,
             b.rot_2d + b.delta_rot_2d * elapsed,
             b.lock_rotation,
@@ -289,14 +175,26 @@ pub fn step_fx(
                 b.emitter_scale,
                 b.distance_scale_adj,
                 b.scale_clamp_distance,
+                b.min_camera_dist,
+                b.max_camera_dist,
                 cam_pos.map(|c| (c - tf.translation).length()),
             );
             tf.scale = Vec3::new(sc.x, sc.y, 1.0);
         }
         let w = tf.scale.x;
         let h = tf.scale.y;
-        if b.u_pivot.abs() > 1e-4 || b.v_pivot.abs() > 1e-4 {
-            let shift = tf.rotation * Vec3::new(-b.u_pivot * 0.5 * w, -b.v_pivot * 0.5 * h, 0.0);
+        let u_piv = if b.u_pivot_curve.keys.len() > 1 {
+            b.u_pivot_curve.sample_at(elapsed, b.lifespan).clamp(-1.0, 1.0)
+        } else {
+            b.u_pivot
+        };
+        let v_piv = if b.v_pivot_curve.keys.len() > 1 {
+            b.v_pivot_curve.sample_at(elapsed, b.lifespan).clamp(-1.0, 1.0)
+        } else {
+            b.v_pivot
+        };
+        if u_piv.abs() > 1e-4 || v_piv.abs() > 1e-4 {
+            let shift = tf.rotation * Vec3::new(-u_piv * 0.5 * w, -v_piv * 0.5 * h, 0.0);
             tf.translation += shift;
             b.pivot_applied = shift;
         } else {
@@ -327,30 +225,16 @@ pub fn step_fx(
             c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
         }
         let update_bb_mat = |mat: &mut StandardMaterial| {
-            let mut soft_fade = 1.0f32;
-            if let Some(cam) = cam_pos {
-                let cam_dist = (cam - tf.translation).length();
-                if b.min_camera_dist > 0.01 && cam_dist < b.min_camera_dist {
-                    soft_fade = 0.0;
-                } else if b.alpha_falloff > 0.01 {
-                    let near_start = b.min_camera_dist;
-                    let near_span = b.alpha_falloff.min(2.5);
-                    if cam_dist < near_start + near_span {
-                        soft_fade *= ((cam_dist - near_start) / near_span).clamp(0.0, 1.0);
-                    }
-                }
-                if b.max_camera_dist > 1.0 {
-                    if cam_dist >= b.max_camera_dist {
-                        soft_fade = 0.0;
-                    } else if b.far_alpha_falloff > 0.01 {
-                        let fade_start = (b.max_camera_dist - b.far_alpha_falloff).max(0.0);
-                        if cam_dist > fade_start {
-                            soft_fade *= ((b.max_camera_dist - cam_dist) / b.far_alpha_falloff)
-                                .clamp(0.0, 1.0);
-                        }
-                    }
-                }
-            }
+            let soft_fade = crate::fx_eval::eval_distance_alpha_falloff(
+                tf.translation,
+                b.base_rot,
+                b.orientation,
+                cam_pos,
+                b.min_camera_dist,
+                b.max_camera_dist,
+                b.alpha_falloff,
+                b.far_alpha_falloff,
+            );
             let r = c[0] * b.tint[0] * b.bloom_boost;
             let g = c[1] * b.tint[1] * b.bloom_boost;
             let bl = c[2] * b.tint[2] * b.bloom_boost;
@@ -406,13 +290,29 @@ pub fn step_fx(
             continue;
         }
         if tm.velocity.length_squared() > 1e-6 || tm.buoyancy.abs() > 1e-4 {
-            let buoy = tm.buoyancy;
-            let drag = tm.drag;
-            tm.velocity.y += buoy * dt;
-            if drag > 0.0 {
-                tm.velocity *= (1.0 - drag * dt).max(0.0);
-            }
-            tf.translation += tm.velocity * dt;
+            let drag_curve = Curve::constant(tm.drag);
+            let buoy_val = 1.0 - (tm.buoyancy / -5.0);
+            let buoy_curve = Curve::constant(buoy_val);
+            let mut vel_tmp = tm.velocity;
+            let mut buoy_vel = 0.0f32;
+            let res = crate::fx_eval::step_particle_motion(
+                tf.translation,
+                &mut vel_tmp,
+                &mut buoy_vel,
+                elapsed,
+                tm.duration,
+                dt,
+                &drag_curve,
+                &buoy_curve,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                0.0,
+                false,
+            );
+            vel_tmp.y += buoy_vel;
+            tm.velocity = vel_tmp;
+            tf.translation += res.delta_pos;
         }
         if tm.delta_rot_3d.length_squared() > 1e-6 {
             let dr = tm.delta_rot_3d * dt;
@@ -670,12 +570,14 @@ pub fn step_fx(
         } else {
             Vec3::ZERO
         };
-        let eff_interval = if (ce.emitter.distance_rate_adj - 1.0).abs() > 1e-3
-            && let Some(cam) = cam_pos
-        {
-            let factor = (1.0 + (cam.distance(origin) * 0.04) * (ce.emitter.distance_rate_adj - 1.0))
-                .clamp(0.25, 4.0);
-            (ce.interval * factor).max(0.02)
+        let eff_interval = if let Some(cam) = cam_pos {
+            crate::fx_eval::eval_distance_rate_adjustment(
+                ce.interval,
+                cam.distance(origin),
+                ce.emitter.distance_rate_adj,
+                ce.emitter.min_camera_dist,
+                ce.emitter.max_camera_dist,
+            )
         } else {
             ce.interval
         };
@@ -760,31 +662,37 @@ pub fn step_fx(
             let (spread, shape_vel) = shape_offset_and_vel(
                 e.shape,
                 e.emitter_radius,
+                e.within_radius,
+                e.capsule_pos_z_radius,
+                e.capsule_neg_z_radius,
+                e.capsule_dome_amount,
                 e.shell_thickness,
                 e.spray_angle,
                 p_speed,
                 idx % 12,
                 12,
             );
+            let spawn_traj = e
+                .trajectory_curve
+                .as_ref()
+                .map(|tc| Vec3::from_array(tc.sample(0.0)) * 10.0)
+                .unwrap_or(p_traj);
+            let init_vel = live_rot * (spawn_traj + shape_vel) + emitter_vel;
             let live_offset = live_rot * ce.local_offset_vec;
             let world_pos = origin + live_offset + live_rot * spread;
             let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
-            if e.lie_flat {
-                tf.rotation = base_rot
-                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-                    * Quat::from_rotation_z(p_rot);
-            } else if matches!(
+            tf.rotation = crate::fx_eval::eval_billboard_rotation(
+                world_pos,
+                init_vel,
+                base_rot,
+                p_rot,
+                e.lock_rotation,
+                e.lie_flat,
                 e.orientation,
-                OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
-            ) {
-                tf.rotation = base_rot * Quat::from_rotation_z(p_rot);
-            } else if let Some(cam) = cam_pos {
-                let look = (cam - world_pos).normalize_or_zero();
-                if look.length_squared() > 0.0 {
-                    tf.look_to(-look, Vec3::Y);
-                    tf.rotate_local_z(p_rot);
-                }
-            }
+                e.align_to_trajectory,
+                cam_pos,
+                cam_view_proj,
+            );
             let particle_start_frame = if e.random_start_frame {
                 (idx.wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1))) as f32
             } else {
@@ -814,7 +722,7 @@ pub fn step_fx(
                         lifespan: p_life,
                         emitter_age: ce.age,
                         emitter_duration: ce.duration.max(0.1),
-                        velocity: live_rot * (p_traj + shape_vel) + emitter_vel,
+                        velocity: init_vel,
                         buoyancy_vel: 0.0,
                         init_size: e.size.sample(0.0).max(0.01),
                         init_x_scale: e.x_scale.sample(0.0).max(0.01),
@@ -931,15 +839,10 @@ pub fn step_fx(
                     age: 0.0,
                     delay: 0.0,
                     lifespan: p_life,
-                    velocity: if e.trajectory_curve.is_some() {
-                        live_rot * shape_vel + emitter_vel
-                    } else {
-                        live_rot * (p_traj + shape_vel) + emitter_vel
-                    },
+                    velocity: init_vel,
                     buoyancy_vel: 0.0,
                     buoyancy_curve: e.buoyancy_curve.clone(),
                     drag_curve: e.drag_curve.clone(),
-                    trajectory_curve: e.trajectory_curve.clone(),
                     attractor_pos: origin + live_offset + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
                     collide_with_attractor: e.collide_with_attractor,
@@ -975,6 +878,8 @@ pub fn step_fx(
                     delta_rot_2d: p_drot,
                     u_pivot: e.u_pivot_offset,
                     v_pivot: e.v_pivot_offset,
+                    u_pivot_curve: e.u_pivot_curve.clone(),
+                    v_pivot_curve: e.v_pivot_curve.clone(),
                     pivot_applied: Vec3::ZERO,
                     size: e.size.clone(),
                     x_scale: e.x_scale.clone(),
@@ -1169,11 +1074,13 @@ pub fn step_fx(
     step_particle_batches(
         &mut particle_batches,
         dt,
+        wind_vec,
         cam_pos,
         cam_view_proj,
         &places,
         &mut commands,
         &mut meshes,
+        &mut materials,
     );
     trail_batches.flush(&mut commands, &mut meshes);
     lightning_batches.flush(&mut commands, &mut meshes);

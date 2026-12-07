@@ -39,30 +39,47 @@ pub enum EmitterShape {
     Capsule,
 }
 
-/// Ground/surface collision behaviour for billboard particles.
+/// Ground/surface collision behaviour for billboard particles (`1..5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollisionResponse {
     #[default]
     None,
-    Bounce,
-    Stop,
     Die,
+    Stop,
+    Bounce,
+    BounceDie,
 }
 
 fn parse_collision_response(raw: Option<&str>, collidable: bool) -> CollisionResponse {
     if let Some(s) = raw.map(str::trim) {
-        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE") || s.eq_ignore_ascii_case("BOUNCE") {
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE_DIE")
+            || s.eq_ignore_ascii_case("BOUNCE_DIE")
+            || s == "5"
+        {
+            return CollisionResponse::BounceDie;
+        }
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE")
+            || s.eq_ignore_ascii_case("BOUNCE")
+            || s == "4"
+        {
             return CollisionResponse::Bounce;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_STOP") || s.eq_ignore_ascii_case("STOP") {
+        if s.eq_ignore_ascii_case("COLLIDE_STOP")
+            || s.eq_ignore_ascii_case("STOP")
+            || s == "3"
+        {
             return CollisionResponse::Stop;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_DIE") || s.eq_ignore_ascii_case("DIE") {
+        if s.eq_ignore_ascii_case("COLLIDE_DIE")
+            || s.eq_ignore_ascii_case("DIE")
+            || s == "2"
+        {
             return CollisionResponse::Die;
         }
         if s.eq_ignore_ascii_case("COLLIDE_IGNORE")
             || s.eq_ignore_ascii_case("IGNORE")
             || s.eq_ignore_ascii_case("NONE")
+            || s == "1"
         {
             return CollisionResponse::None;
         }
@@ -402,6 +419,10 @@ pub struct ResolvedEmitter {
     pub death_burst_color: [f32; 4],
     pub shape: EmitterShape,
     pub emitter_radius: [f32; 3],
+    pub within_radius: bool,
+    pub capsule_pos_z_radius: f32,
+    pub capsule_neg_z_radius: f32,
+    pub capsule_dome_amount: f32,
     pub shell_thickness: f32,
     pub spray_angle: f32,
     pub initial_speed: f32,
@@ -442,6 +463,8 @@ pub struct ResolvedEmitter {
     pub anim_speed: f32,
     pub u_pivot_offset: f32,
     pub v_pivot_offset: f32,
+    pub u_pivot_curve: Curve<f32>,
+    pub v_pivot_curve: Curve<f32>,
     pub hide_on_stop: bool,
     pub animated_tint: Option<Curve<[f32; 4]>>,
     pub do_trail: bool,
@@ -1476,6 +1499,10 @@ pub fn resolve_projectile_fallback(
         death_burst_color: tint,
         shape: EmitterShape::Point,
         emitter_radius: [0.0; 3],
+        within_radius: false,
+        capsule_pos_z_radius: 0.0,
+        capsule_neg_z_radius: 0.0,
+        capsule_dome_amount: 1.0,
         shell_thickness: 1.0,
         spray_angle: 30.0,
         initial_speed: 0.0,
@@ -1516,6 +1543,8 @@ pub fn resolve_projectile_fallback(
         anim_speed: 0.0,
         u_pivot_offset: 0.0,
         v_pivot_offset: 0.0,
+        u_pivot_curve: Curve::constant(0.0),
+        v_pivot_curve: Curve::constant(0.0),
         hide_on_stop: false,
         animated_tint: None,
         do_trail: false,
@@ -2805,13 +2834,27 @@ where
         let raw_radius = parse_radius_vec(&emitter_prt, shape);
         let within_radius = prop(&emitter_prt, ".WithinRadius")
             .or_else(|| prop(particle, ".WithinRadius"))
+            .is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("true")
+                    || fxspec::parse_range(t).is_some_and(|r| r.midpoint().abs() > 1e-4)
+            });
+        let capsule_pos_z_radius = prop(&emitter_prt, ".PosZRadius")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(0.05, 4.0))
+            .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+            .unwrap_or(0.0);
+        let capsule_neg_z_radius = prop(&emitter_prt, ".NegZRadius")
+            .and_then(fxspec::parse_range)
+            .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+            .unwrap_or(0.0);
+        let capsule_dome_amount = prop(&emitter_prt, ".DomeAmount")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.0, 2.0))
             .unwrap_or(1.0);
         let emitter_radius = [
-            (raw_radius[0] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[1] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[2] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 12.0),
         ];
         let shell_thickness = prop(&emitter_prt, ".ShellThickness")
             .and_then(fxspec::parse_range)
@@ -2964,14 +3007,14 @@ where
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
             .unwrap_or(0.0);
-        let u_pivot_offset = prop(particle, ".UPivotOffset")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(-1.0, 1.0))
-            .unwrap_or(0.0);
-        let v_pivot_offset = prop(particle, ".VPivotOffset")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(-1.0, 1.0))
-            .unwrap_or(0.0);
+        let u_pivot_curve = prop(particle, ".UPivotOffset")
+            .and_then(fxspec::parse_scalar_curve)
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let v_pivot_curve = prop(particle, ".VPivotOffset")
+            .and_then(fxspec::parse_scalar_curve)
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let u_pivot_offset = u_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
+        let v_pivot_offset = v_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
 
         let lifespan_range = lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
         let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
@@ -3218,6 +3261,10 @@ where
             death_burst_color,
             shape,
             emitter_radius,
+            within_radius,
+            capsule_pos_z_radius,
+            capsule_neg_z_radius,
+            capsule_dome_amount,
             shell_thickness,
             spray_angle,
             initial_speed,
@@ -3258,6 +3305,8 @@ where
             anim_speed,
             u_pivot_offset,
             v_pivot_offset,
+            u_pivot_curve,
+            v_pivot_curve,
             hide_on_stop: e.hide_on_stop,
             animated_tint,
             do_trail,

@@ -5,7 +5,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use fmt_swtor::fxspec::Curve;
 use swtor_world::fx::{
-    AttachTarget, EmitterShape, ModelBlend, OrientationAxis, ResolvedDummy, ResolvedEmitter,
+    AttachTarget, EmitterShape, ModelBlend, ResolvedDummy, ResolvedEmitter,
     ResolvedModel, ResolvedSubFxSpawner, TransformCurve,
 };
 use viewer::state::SharedInstall;
@@ -518,7 +518,11 @@ pub(super) fn spawn_model_node(
             let (spread, vel) = shape_offset_and_vel(
                 EmitterShape::Ellipsoid,
                 m.emitter_radius,
+                false,
                 0.0,
+                0.0,
+                1.0,
+                1.0,
                 45.0,
                 m.initial_speed,
                 burst_idx,
@@ -1007,12 +1011,21 @@ pub(super) fn spawn_emitter_node(
         || e.normal_curvature > 0.01
         || e.reflect
         || gpu_mask_tex.is_some();
-    let can_batch_style = !needs_soft_ext && (e.additive || !e.use_lighting) && death_tex.is_none();
+    let batched_death_burst = death_tex.as_ref().map(|dt| DeathBurst {
+        texture: dt.clone(),
+        quad: quad.clone(),
+        additive: e.death_burst_additive,
+        lifespan: e.death_burst_lifespan,
+        scale: e.death_burst_scale,
+        color: e.death_burst_color,
+    });
+    let can_batch_style = !needs_soft_ext && (e.additive || !e.use_lighting);
     let batched_style = if can_batch_style {
         Some(Arc::new(BatchedParticleStyle::from_emitter(
             e,
             weapon_tint,
             body_scale,
+            batched_death_burst,
         )))
     } else {
         None
@@ -1043,14 +1056,24 @@ pub(super) fn spawn_emitter_node(
         let (spread, shape_vel) = shape_offset_and_vel(
             e.shape,
             e.emitter_radius,
+            e.within_radius,
+            e.capsule_pos_z_radius,
+            e.capsule_neg_z_radius,
+            e.capsule_dome_amount,
             e.shell_thickness,
             e.spray_angle,
             p_speed,
             i,
             count,
         );
+        let spawn_traj = e
+            .trajectory_curve
+            .as_ref()
+            .map(|tc| Vec3::from_array(tc.sample(0.0)) * 10.0)
+            .unwrap_or(p_traj);
+        let init_vel = body_rot * (spawn_traj + shape_vel);
         let sub_step = if e.sub_frame_dist && count > 1 {
-            body_rot * (p_traj + shape_vel) * (i as f32 / count as f32) * 0.016
+            init_vel * (i as f32 / count as f32) * 0.016
         } else {
             Vec3::ZERO
         };
@@ -1065,21 +1088,19 @@ pub(super) fn spawn_emitter_node(
             let n = (body_rot * spread).normalize_or_zero();
             tf.look_to(-n, Vec3::Y);
             tf.rotate_local_z(p_rot);
-        } else if e.lie_flat {
-            tf.rotation = base_rot
-                * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-                * Quat::from_rotation_z(p_rot);
-        } else if matches!(
-            e.orientation,
-            OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
-        ) {
-            tf.rotation = base_rot * Quat::from_rotation_z(p_rot);
-        } else if let Some(cam) = cam_pos {
-            let look = (cam - world_pos).normalize_or_zero();
-            if look.length_squared() > 0.0 {
-                tf.look_to(-look, Vec3::Y);
-                tf.rotate_local_z(p_rot);
-            }
+        } else {
+            tf.rotation = crate::fx_eval::eval_billboard_rotation(
+                world_pos,
+                init_vel,
+                base_rot,
+                p_rot,
+                e.lock_rotation,
+                e.lie_flat,
+                e.orientation,
+                e.align_to_trajectory,
+                cam_pos,
+                None,
+            );
         }
         let particle_start_frame = if e.random_start_frame {
             ((i as u32).wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1)))
@@ -1113,7 +1134,7 @@ pub(super) fn spawn_emitter_node(
                     lifespan: p_life,
                     emitter_age: 0.0,
                     emitter_duration: e.group_timeout.max(e.lifespan).max(0.1),
-                    velocity: body_rot * (p_traj + shape_vel),
+                    velocity: init_vel,
                     buoyancy_vel: 0.0,
                     init_size: e.size.sample(0.0).max(0.01),
                     init_x_scale: e.x_scale.sample(0.0).max(0.01),
@@ -1223,15 +1244,10 @@ pub(super) fn spawn_emitter_node(
                 age: init_age,
                 delay: 0.0,
                 lifespan: p_life,
-                velocity: if e.trajectory_curve.is_some() {
-                    body_rot * shape_vel
-                } else {
-                    body_rot * (p_traj + shape_vel)
-                },
+                velocity: init_vel,
                 buoyancy_vel: 0.0,
                 buoyancy_curve: e.buoyancy_curve.clone(),
                 drag_curve: e.drag_curve.clone(),
-                trajectory_curve: e.trajectory_curve.clone(),
                 attractor_pos,
                 attractor_strength: e.attractor_strength,
                 collide_with_attractor: e.collide_with_attractor,
@@ -1267,6 +1283,8 @@ pub(super) fn spawn_emitter_node(
                 delta_rot_2d: p_drot,
                 u_pivot: e.u_pivot_offset,
                 v_pivot: e.v_pivot_offset,
+                u_pivot_curve: e.u_pivot_curve.clone(),
+                v_pivot_curve: e.v_pivot_curve.clone(),
                 pivot_applied: Vec3::ZERO,
                 size: e.size.clone(),
                 x_scale: e.x_scale.clone(),
