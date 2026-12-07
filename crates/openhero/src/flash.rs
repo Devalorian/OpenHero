@@ -185,6 +185,8 @@ pub(crate) struct Overlay {
     image: Handle<Image>,
     nameplates_image: Handle<Image>,
     pub(crate) size: (u32, u32),
+    /// Debounced pending window resize `(new_size, last_changed_at)`.
+    pending_resize: Option<((u32, u32), std::time::Instant)>,
     sent: Feed,
     pub(crate) shown: bool,
     nameplates_shown: bool,
@@ -936,6 +938,7 @@ fn start(
         image,
         nameplates_image,
         size,
+        pending_resize: None,
         sent: Feed::default(),
         shown: false,
         nameplates_shown: false,
@@ -2126,11 +2129,34 @@ fn blank(width: u32, height: u32) -> Image {
     )
 }
 
-fn resize(mut overlay: ResMut<Overlay>, windows: Query<&Window, With<PrimaryWindow>>) {
+fn resize(
+    mut overlay: ResMut<Overlay>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
     let size = window_size(&windows);
     if size != overlay.size {
-        overlay.size = size;
-        overlay.thread.resize(size.0, size.1);
+        let now = std::time::Instant::now();
+        match overlay.pending_resize {
+            Some((pending, since)) if pending == size => {
+                // Wait 120 ms for windowed -> fullscreen transitions to settle
+                // before reallocating Ruffle and nameplate GPU render targets.
+                if now.duration_since(since) >= std::time::Duration::from_millis(120) {
+                    overlay.pending_resize = None;
+                    overlay.size = size;
+                    if let Ok(mut guard) = gpu_bridge.0.lock() {
+                        guard.pending_frame = None;
+                        guard.pending_nameplates_frame = None;
+                    }
+                    overlay.thread.resize(size.0, size.1);
+                }
+            }
+            _ => {
+                overlay.pending_resize = Some((size, now));
+            }
+        }
+    } else {
+        overlay.pending_resize = None;
     }
 }
 

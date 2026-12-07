@@ -499,6 +499,7 @@ fn run(
     loop {
         let mut discrete_event = false;
         let mut any_command = false;
+        let mut pending_resize: Option<(u32, u32)> = None;
         let mut first = queued_cmd.take();
         loop {
             let cmd = match first.take() {
@@ -623,13 +624,9 @@ fn run(
                     pending_nameplates = Some(entries);
                 }
                 Ok(Command::Resize(w, h)) => {
-                    width = w;
-                    height = h;
-                    hud.resize(w, h);
-                    if let Some(np) = nameplates.as_mut() {
-                        np.resize(w, h);
-                    }
-                    discrete_event = true;
+                    // Coalesce rapid resize bursts so we only reallocate render
+                    // targets once for the final dimensions.
+                    pending_resize = Some((w, h));
                 }
                 Ok(Command::Inspect(filter, tx)) => {
                     let items = hud.inspect_ui(filter.as_deref());
@@ -638,6 +635,17 @@ fn run(
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }
+        }
+        if let Some((w, h)) = pending_resize
+            && (w != width || h != height)
+        {
+            width = w;
+            height = h;
+            hud.resize(w, h);
+            if let Some(np) = nameplates.as_mut() {
+                np.resize(w, h);
+            }
+            discrete_event = true;
         }
         if any_command {
             last_activity = Instant::now();
