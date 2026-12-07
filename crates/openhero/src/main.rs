@@ -545,7 +545,7 @@ fn main() {
         .init_resource::<charselect::CharSelect>()
         .add_systems(
             Update,
-            (charselect::feed, charselect::act, charselect::shot).chain().in_set(Stage::Hud),
+            (charselect::feed, charselect::act, charselect::shot, charselect::script).chain().in_set(Stage::Hud),
         )
         .add_systems(Update, (ccs::open, ccs::typing, ccs::act, ccs::script).chain().in_set(Stage::Hud))
         .add_systems(Update, ccs::film.before(sync))

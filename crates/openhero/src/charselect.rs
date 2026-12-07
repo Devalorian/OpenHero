@@ -414,12 +414,33 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
     if !active() {
         return false;
     }
+    // Today's movie picks a character by name (`cssGuiSelect`), plays and
+    // deletes them by name (`cssDoLoginSelectedCharacter`,
+    // `cssDoDeleteCharacter`, after its typed "DELETE"), and creates from
+    // its "Create Character" dialog (`cssDoCreateNewCharacter`, 0 for a
+    // level 1 character); older ones sent `cssSelect` with an id, `login`,
+    // `cssDelete` and `ccsCreate`.
+    let (name, args): (&str, Vec<Value>) = match name {
+        "cssGuiSelect" => {
+            let Some(id) = text(args.first())
+                .and_then(|who| roster().into_iter().find(|t| t.name == who))
+                .map(|t| t.id)
+            else {
+                return true;
+            };
+            ("cssSelect", vec![Value::Number(f64::from(id))])
+        }
+        "cssDoCreateNewCharacter" => ("ccsCreate", args.to_vec()),
+        "cssDoLoginSelectedCharacter" => ("login", args.to_vec()),
+        "cssDoDeleteCharacter" => ("cssDelete", args.to_vec()),
+        _ => (name, args.to_vec()),
+    };
     let ours = matches!(
         name,
         "cssSelect" | "login" | "ccsCreate" | "create" | "cssDelete" | "quitgame" | "cssShardSelect"
     );
     if ours && let Ok(mut inbox) = INBOX.lock() {
-        inbox.push((name.to_string(), args.to_vec()));
+        inbox.push((name.to_string(), args));
     }
     ours
 }
@@ -789,6 +810,61 @@ pub(crate) fn hold_still(mut game: ResMut<Game>) {
 /// out, the body filling the picture from the knees to just above the head,
 /// near the middle. Which way they face is read from the body
 /// itself: from the ankles to the toes.
+/// `OPENHERO_CHARSELECT_SCRIPT="wait:6;click:0.9,0.6;shot:a.png;quit"`: plays
+/// the screen by itself for testing: waits, clicks at a fraction of the HUD,
+/// screenshots and quits, one step after another.
+pub(crate) fn script(
+    mut commands: Commands,
+    overlay: Option<Res<Overlay>>,
+    time: Res<Time>,
+    mut exit: MessageWriter<AppExit>,
+    mut state: Local<(usize, f32, bool)>,
+) {
+    let Ok(text) = std::env::var("OPENHERO_CHARSELECT_SCRIPT") else {
+        return;
+    };
+    let (true, Some(overlay)) = (active(), overlay) else {
+        return;
+    };
+    let now = time.elapsed_secs();
+    let (step, until, started) = &mut *state;
+    if !*started {
+        *started = true;
+        *until = now + 2.0;
+    }
+    if now < *until {
+        return;
+    }
+    let steps: Vec<&str> = text.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let Some(cmd) = steps.get(*step) else { return };
+    *step += 1;
+    let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+    eprintln!("character select script: {cmd}");
+    match verb {
+        "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
+        "click" => {
+            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if v.len() == 2 {
+                let (x, y) = (v[0] * f64::from(overlay.size.0), v[1] * f64::from(overlay.size.1));
+                overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+                overlay.thread.mouse(flash_hud::Mouse::Down { x, y, right: false });
+                overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+            }
+            *until = now + 0.5;
+        }
+        "shot" => {
+            commands
+                .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+                .observe(bevy::render::view::screenshot::save_to_disk(arg.to_string()));
+            *until = now + 0.5;
+        }
+        "quit" => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
+
 /// The light character select adds on the character: SWTOR's own key
 /// light for this screen (`SetCssDirectionalLight*` in the client), from
 /// in front and to the camera's left, above.

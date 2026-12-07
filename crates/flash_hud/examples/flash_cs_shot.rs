@@ -68,6 +68,28 @@ fn main() -> Result<(), String> {
     for _ in 0..30 {
         hud.tick(step);
     }
+    // `CS_CLICK=x,y;x,y`: clicks, each followed by two seconds, logging the
+    // calls the movie makes.
+    if let Ok(clicks) = std::env::var("CS_CLICK") {
+        for p in clicks.split(';') {
+            let p: Vec<f64> = p.split(',').filter_map(|v| v.parse().ok()).collect();
+            if p.len() != 2 {
+                continue;
+            }
+            eprintln!("click {},{}", p[0], p[1]);
+            hud.mouse(flash_hud::Mouse::Move { x: p[0], y: p[1] });
+            hud.tick(step);
+            hud.mouse(flash_hud::Mouse::Down { x: p[0], y: p[1], right: false });
+            hud.tick(step);
+            hud.mouse(flash_hud::Mouse::Up { x: p[0], y: p[1], right: false });
+            for _ in 0..120 {
+                hud.tick(step);
+                for (name, args) in hud.take_commands() {
+                    eprintln!("  command {name} {args:?}");
+                }
+            }
+        }
+    }
     // The selected row's layout, as the movie measures it.
     let slot = "_global.as.CharacterSelect.SelectionPanel.m_selectionPanelInstance.m_currentSlot";
     let status = format!("{slot}.m_statusWindow");

@@ -716,8 +716,12 @@ pub const FORWARDED: &[&str] = &[
     // Character select (`bwaui_character_select`): pick, Play, Create,
     // Delete and Quit.
     "cssSelect",
+    "cssGuiSelect",
     "login",
+    "cssDoLoginSelectedCharacter",
     "ccsCreate",
+    "cssDoCreateNewCharacter",
+    "cssDoDeleteCharacter",
     "create",
     "cssDelete",
     "quitgame",
