@@ -1930,6 +1930,9 @@ pub(crate) fn step(
             }
             Event::Hit {
                 by, on, ability, ..
+            }
+            | Event::Blocked {
+                by, on, ability, ..
             } => Some((by, Some(on), ability, true)),
             Event::Healed {
                 by, on, ability, ..

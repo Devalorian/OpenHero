@@ -1183,17 +1183,26 @@ pub(crate) fn ability_clips_and_fx(
             continue;
         }
         let mut script_clips: Vec<String> = Vec::new();
+        let name_lower = name.to_ascii_lowercase();
         let is_passive_proc = s_lower.contains(".skill.")
             || s_lower.contains("flash_grenade")
             || s_lower.contains("resonating_restitution")
-            || s_lower.contains("forbidding_fervor");
+            || s_lower.contains("forbidding_fervor")
+            || s_lower.contains("enduring_bastion")
+            || s_lower.ends_with(".channel_end")
+            || (name_lower.contains("force_stun") && s_lower.contains("force_slow.debuff"));
         if is_passive_proc {
             continue;
         }
         let is_self_shield = s_lower.contains("force_armor")
             || s_lower.contains("static_barrier")
             || s_lower.contains("force_wall")
-            || s_lower.contains("force_barrier");
+            || s_lower.contains("force_barrier")
+            || s_lower.contains("saber_ward.buff")
+            || s_lower.contains("evasion.cast_loop");
+        let is_pbaoe_cast = name_lower.contains("jedi_knight.sweep")
+            || name_lower.contains("sith_warrior.smash");
+        let is_zero_dmg_interrupt = s_lower.contains("distraction");
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -1278,7 +1287,11 @@ pub(crate) fn ability_clips_and_fx(
             && !own_scripts
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(&script.script));
-        let script_proj_travel = script.effects.iter().find_map(|o| {
+        let script_proj_speed = script
+            .effects
+            .iter()
+            .find_map(|o| o.projectile_speed.filter(|&s| s > 0.01));
+        let mut script_proj_travel = script.effects.iter().find_map(|o| {
             o.projectile_constant_time.or_else(|| {
                 o.projectile_speed
                     .filter(|&s| s > 0.01)
@@ -1311,11 +1324,32 @@ pub(crate) fn ability_clips_and_fx(
             {
                 continue;
             }
-            if fx.fx.to_ascii_lowercase().contains("target_reticle_gtaoe") {
+            let fx_lower = fx.fx.to_ascii_lowercase();
+            if fx_lower.contains("target_reticle_gtaoe")
+                || fx_lower.contains("ordnance_onslaught_rocketbackpack")
+                || (s_lower.contains("force_lightning") && fx.fx.trim() == "250")
+            {
                 continue;
             }
-            let is_channel_beam = s_lower.contains(".channel_loop") && !fx.on_projectile_hit;
-            let on_hit = if is_self_shield {
+            // Skip deflect/miss-only projectile-hit steps (e.g. Hammer Shot / Rapid Shots
+            // step 11 `163` lightsaber clash & ricochet bolt) whose triggering deflect
+            // projectile step was filtered out by `step_passes`.
+            if fx.on_projectile_hit
+                && (matches!(
+                    fx.fx_caster_role,
+                    Some(fmt_swtor::gom::epp::ActorRole::TargetPrimaryMelee)
+                ) || matches!(
+                    fx.fx_target_role,
+                    Some(fmt_swtor::gom::epp::ActorRole::TargetPrimaryMelee)
+                ) || fx.projectile_trajectory
+                    == fmt_swtor::gom::epp::ProjectileTrajectory::Miss)
+            {
+                continue;
+            }
+            let is_channel_beam = (s_lower.contains(".channel_loop")
+                || (s_lower.contains("sweeping_gunfire") && !s_lower.contains("impact")))
+                && !fx.on_projectile_hit;
+            let on_hit = if is_self_shield || is_zero_dmg_interrupt || (is_pbaoe_cast && fx_lower.contains("jk_guardian_leap_landing")) {
                 false
             } else {
                 landing
@@ -1348,13 +1382,43 @@ pub(crate) fn ability_clips_and_fx(
             };
             resolved.apply_params(&fx.params);
             resolved.is_looping = fx.is_looping;
+            if let Some(spd) = fx
+                .projectile_speed
+                .filter(|&s| s > 0.01)
+                .or_else(|| (!resolved.arcs.is_empty()).then_some(script_proj_speed).flatten())
+            {
+                let src_b = fx
+                    .caster_bone
+                    .as_deref()
+                    .or_else(|| role_default_bone(fx.fx_caster_role))
+                    .unwrap_or("fx_muzzle");
+                let dst_b = fx
+                    .target_bone
+                    .as_deref()
+                    .or_else(|| role_default_bone(fx.fx_target_role))
+                    .unwrap_or("vfx_aim01");
+                resolved.attach_projectile_mover(
+                    src_b,
+                    dst_b,
+                    spd,
+                    fx.projectile_arc.unwrap_or(0.0),
+                );
+                if let Some(arc) = resolved.arcs.first() {
+                    script_proj_travel = Some(arc.duration);
+                }
+            }
             resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
             resolved.projectile_near_distance =
                 (fx.projectile_near_distance.unwrap_or(0.0) * 10.0).clamp(0.0, 40.0);
             if fx.projectile_name.is_some() {
                 resolved.projectile_name = fx.projectile_name.clone();
             }
-            if fx.fx.to_ascii_lowercase().contains("blaster") {
+            if fx_lower.contains("blaster")
+                || resolved.emitters.iter().any(|e| {
+                    let en = e.name.to_ascii_lowercase();
+                    en.contains("blaster_bolt") || en.contains("blasterbolt")
+                })
+            {
                 resolved.is_blaster_bolt = true;
             }
             if fx.projectile_trajectory == fmt_swtor::gom::epp::ProjectileTrajectory::Straight {
@@ -1394,7 +1458,7 @@ pub(crate) fn ability_clips_and_fx(
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
                 fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
             };
-            if is_self_shield {
+            if is_self_shield || (is_pbaoe_cast && fx_lower.contains("jk_guardian_leap_landing")) {
                 resolved.caster_override = Some(swtor_world::fx::AttachTarget::Caster);
                 resolved.target_override = Some(swtor_world::fx::AttachTarget::Caster);
             } else {
@@ -1470,6 +1534,9 @@ pub(crate) fn ability_clips_and_fx(
                     && t > 2
                     && !on_hit
                     && !script.guaranteed_steps.contains(&fx.step)
+                    && fx.projectile_speed.is_none()
+                    && fx.projectile_constant_time.is_none()
+                    && !s_lower.contains("sweeping_gunfire")
                 {
                     continue;
                 }
@@ -2736,5 +2803,180 @@ pub(crate) fn swap_loadout(
     );
     for old in despawned {
         commands.entity(old).despawn();
+    }
+}
+
+#[cfg(test)]
+mod fx_diag_tests {
+    use super::*;
+
+    #[test]
+    fn traces_and_verifies_reported_combat_fx() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open install");
+        let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = swtor_world::catalog::InstallSource {
+            install: &install,
+            catalog: &catalog,
+        };
+        let table = swtor_world::actions::table_for_body(&install, "bmanew")
+            .unwrap_or_else(|_| fmt_swtor::aam::ActionTable::default());
+
+        // 1. Force Lightning: no explosion `250`, no duplicate `channel_end` at t=0.
+        let (_, fl_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.sith_inquisitor.force_lightning", "Saber",
+        );
+        assert!(
+            fl_use.iter().all(|r| r.name != "250" && !r.name.contains("caster_end")),
+            "Force Lightning must not spawn explosion 250 or caster_end at t=0: {:?}",
+            fl_use.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+        assert!(fl_use.iter().any(|r| !r.lightning.is_empty()));
+
+        // 2. Force Barrier: only primary barrier, no simultaneous Enduring Bastion duplicate.
+        let (_, fb_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.jedi_consular.force_barrier", "Saber",
+        );
+        assert_eq!(
+            fb_use.len(), 1,
+            "Force Barrier should spawn 1 barrier, got: {:?}",
+            fb_use.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+
+        // 3. Force Stun: head stun effect `199` present, no leg-mist slow debuff.
+        let (_, _, fs_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.jedi_consular.force_stun", "Saber",
+        );
+        assert!(fs_hit.iter().any(|r| r.name == "199"));
+        assert!(fs_hit.iter().all(|r| !r.name.contains("force_slow_debuff")));
+
+        // 4. Disturbance: projectile starts from LeftWrist with zero upward offset and bounded timeout.
+        let (_, _, dist_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.jedi_consular.disturbance", "Saber",
+        );
+        let dist_proj = dist_hit
+            .iter()
+            .find(|r| r.name.contains("jc_disturbance_projectile"))
+            .expect("Disturbance projectile missing");
+        let root_dum = dist_proj
+            .dummies
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case("dum_root_attachment"))
+            .expect("dum_root_attachment missing");
+        assert_eq!(root_dum.attach_bone, "LeftWrist");
+        assert_eq!(root_dum.offset, [0.0, 0.0, 0.0]);
+        assert!(dist_proj.master_timeout <= 2.0);
+
+        // 5. Sweeping Gunfire: fires bolts in USE with synthesized projectile movers.
+        let (_, sg_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.smuggler.sweeping_gunfire", "DualPistol",
+        );
+        assert!(
+            sg_use.iter().any(|r| r.name.contains("blaster_bolt") && r.dummies.iter().any(|d| d.speed > 10.0)),
+            "Sweeping Gunfire must launch moving bolts in USE"
+        );
+
+        // 6. Thermal Grenade: fast arc (<= 0.6s) and matching explosion delay.
+        let (_, tg_use, tg_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.smuggler.thermal_grenade", "DualPistol",
+        );
+        let tg_proj = tg_use
+            .iter()
+            .find(|r| r.name.contains("sm_thermaldetonator_01"))
+            .expect("Thermal Grenade projectile missing");
+        assert!(tg_proj.arcs.iter().all(|a| a.duration <= 0.6));
+        let tg_exp = tg_hit
+            .iter()
+            .find(|r| r.name.contains("sm_thermaldetonator_explosion"))
+            .expect("Thermal Grenade explosion missing");
+        assert!((tg_exp.instance_start_delay - tg_proj.arcs[0].duration).abs() < 0.05);
+
+        // 7. Distraction: projectile mover + impact in USE (0-damage interrupt).
+        let (_, dis_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.smuggler.distraction", "DualPistol",
+        );
+        assert!(dis_use.iter().any(|r| r.name.contains("sp_distraction_projectile") && r.dummies.iter().any(|d| d.speed > 10.0)));
+        assert!(dis_use.iter().any(|r| r.name.contains("sm_distraction_target")));
+
+        // 8. Electrocute & Lightning Strike: lightning beams present.
+        let (_, _, elec_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.sith_inquisitor.electrocution", "Saber",
+        );
+        assert!(elec_hit.iter().any(|r| r.lightning.len() >= 4));
+        let (_, ls_use, ls_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.sith_inquisitor.lightning_strike", "Saber",
+        );
+        assert!(!ls_use.is_empty());
+        assert!(ls_hit.iter().any(|r| r.lightning.len() >= 2));
+
+        // 9. Hammer Shot & Rapid Shots: moving bolts, no false deflect clash `163`.
+        for (abl, w) in [
+            ("abl.trooper.hammer_shot", "Rifle"),
+            ("abl.bounty_hunter.rapid_shots", "DualPistol"),
+        ] {
+            let (_, _, hit) = ability_clips_and_fx(&install, &catalog, &source, &table, abl, w);
+            assert!(
+                hit.iter().all(|r| r.name != "163"),
+                "{abl} must not play deflect-only clash 163 on normal hit"
+            );
+            assert!(
+                hit.iter().any(|r| r.name.contains("blaster_bolt") && r.dummies.iter().any(|d| d.speed > 10.0)),
+                "{abl} must launch moving blaster bolts"
+            );
+        }
+
+        // 10. High Impact Bolt: moving projectile present.
+        let (_, _, hib_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.trooper.high_impact_round", "Rifle",
+        );
+        assert!(hib_hit.iter().any(|r| r.name.contains("tr_high_impact_projectile") && r.dummies.iter().any(|d| d.speed > 10.0)));
+
+        // 11. Flame Burst: continuous flame emitters (`emit_frequency == 0.0`, not omitted `-1.0`).
+        let (_, fb_burst_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.bounty_hunter.flame_burst", "DualPistol",
+        );
+        let fb_cast = fb_burst_use
+            .iter()
+            .find(|r| r.name.contains("bh_flame_burst_cast"))
+            .expect("bh_flame_burst_cast missing");
+        assert!(fb_cast.emitters.iter().any(|e| e.name == "orange_jet" && e.emit_frequency >= 0.0));
+
+        // 12. Rail Shot: beam `source_node` resolves to `1_source_dummy` and dummy anchors exist.
+        let (_, _, rs_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.bounty_hunter.rail_shot", "DualPistol",
+        );
+        let rs_beam = rs_hit
+            .iter()
+            .find(|r| r.name.contains("bh_rail_shot_beam"))
+            .expect("bh_rail_shot_beam missing");
+        assert!(rs_beam.lightning.iter().all(|z| z.source_node.as_deref() == Some("1_source_dummy")));
+        assert!(rs_beam.dummies.iter().any(|d| d.name == "1_source_dummy"));
+        assert!(rs_beam.dummies.iter().any(|d| d.name == "2_target_dummy"));
+
+        // 13. Deadly Onslaught: no skytrooper droid jetpack mesh in torso.
+        let (_, do_use, do_hit) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.bounty_hunter.deadly_onslaught", "DualPistol",
+        );
+        assert!(do_use.iter().chain(&do_hit).all(|r| !r.name.contains("rocketbackpack")));
+
+        // 14. Saber Ward: persistent energy sphere in USE with Caster target.
+        for abl in ["abl.jedi_knight.saber_ward", "abl.sith_warrior.saber_ward"] {
+            let (_, sw_use, _) = ability_clips_and_fx(&install, &catalog, &source, &table, abl, "Saber");
+            assert!(
+                sw_use.iter().any(|r| r.name.contains("saber_ward_persistant")),
+                "{abl} must spawn persistent ward in USE"
+            );
+        }
+
+        // 15. Force Sweep: PBAoE wave ring in USE on Caster.
+        let (_, sweep_use, _) = ability_clips_and_fx(
+            &install, &catalog, &source, &table, "abl.jedi_knight.sweep", "Saber",
+        );
+        assert!(
+            sweep_use.iter().any(|r| r.name.contains("jk_guardian_leap_landing")),
+            "Force Sweep must spawn jk_guardian_leap_landing in USE"
+        );
     }
 }

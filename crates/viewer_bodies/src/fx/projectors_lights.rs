@@ -316,9 +316,7 @@ pub(super) fn spawn_projector_node(
         (pp, pr, pr * Vec3::from_array(p.local_offset))
     } else if let Some(anchor) = inst.anchor_override {
         (anchor, Quat::IDENTITY, Vec3::from_array(p.offset))
-    } else if p.attach_target == AttachTarget::Target
-        && let Some(gp) = inst.ground_pos
-    {
+    } else if let Some(gp) = inst.use_ground_pos(p.attach_target, &p.attach_bone) {
         (gp, Quat::IDENTITY, Vec3::from_array(p.offset))
     } else {
         let Some((pos, _, _, body_rot)) = find_attach(
@@ -776,9 +774,7 @@ pub(super) fn spawn_light_node(
         pp
     } else if let Some(anchor) = inst.anchor_override {
         anchor + Vec3::Y * 0.5
-    } else if l.attach_target == AttachTarget::Target
-        && let Some(gp) = inst.ground_pos
-    {
+    } else if let Some(gp) = inst.use_ground_pos(l.attach_target, &l.attach_bone) {
         gp + Vec3::Y * 0.5
     } else {
         let Some((pos, _, _, _)) = find_attach(

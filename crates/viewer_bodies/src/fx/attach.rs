@@ -126,10 +126,7 @@ pub(super) fn find_attach(
                 && let Some(&joint_entity) = skinned.joints.get(idx)
                 && let Ok(xf) = places.get(joint_entity)
             {
-                let (_, jrot, mut pos) = xf.to_scale_rotation_translation();
-                if (pos.y - root_pos.y).abs() < 0.15 && candidate.eq_ignore_ascii_case("bip01") {
-                    pos.y += 1.05;
-                }
+                let (_, jrot, pos) = xf.to_scale_rotation_translation();
                 let attach_rot = if is_weapon_bone(bone) || is_weapon_bone(candidate) {
                     jrot
                 } else {
