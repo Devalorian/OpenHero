@@ -1036,6 +1036,9 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
     if !active() {
         return false;
     }
+    if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+        eprintln!("character creator: movie sends {name} {args:?}");
+    }
     let ours = name.starts_with("ccs") || name.starts_with("cmdSet") || name.starts_with("cmdFr");
     if ours && let Ok(mut inbox) = INBOX.lock() {
         inbox.push((name.to_string(), args.to_vec()));
@@ -1612,6 +1615,61 @@ fn facing_angle(dir: [f32; 3]) -> f32 {
 /// each gender's and zoom's) camera, with its depth of field, the character
 /// on the mark's facing and turned by the movie's rotate buttons.
 #[allow(clippy::too_many_arguments)]
+/// The quad [`scene_tint`] multiplies the scene with.
+#[derive(Component)]
+pub(crate) struct SceneTint;
+
+/// Multiplies the 3D frame by the movie's own multiply shapes, as Scaleform
+/// drawn over the game's frame does: hovering a faction on the Allegiance
+/// page fades in a full-screen blue or red at half strength
+/// (`mc_factionSelect.screenTint`), which darkens the other side. A quad
+/// just in front of the camera, blended `Multiply`, stands in for it; the
+/// movie's factor is in gamma space, as Bevy's sRGB colour is.
+#[allow(clippy::type_complexity)]
+pub(crate) fn scene_tint(
+    mut commands: Commands,
+    cameras: Query<Entity, With<MainCamera>>,
+    mut quads: Query<(&MeshMaterial3d<StandardMaterial>, &mut Visibility), With<SceneTint>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if !active() {
+        return;
+    }
+    let factor = flash_hud::multiply_tint();
+    let Ok((material, mut shown)) = quads.single_mut() else {
+        let Ok(camera) = cameras.single() else { return };
+        let quad = commands
+            .spawn((
+                Mesh3d(meshes.add(Rectangle::new(4.0, 4.0))),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    unlit: true,
+                    alpha_mode: AlphaMode::Multiply,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })),
+                Transform::from_xyz(0.0, 0.0, -0.25),
+                Visibility::Hidden,
+                SceneTint,
+                bevy::light::NotShadowCaster,
+                bevy::light::NotShadowReceiver,
+            ))
+            .id();
+        commands.entity(camera).add_child(quad);
+        return;
+    };
+    let Some([r, g, b]) = factor else {
+        *shown = Visibility::Hidden;
+        return;
+    };
+    *shown = Visibility::Inherited;
+    if let Some(mut m) = materials.get_mut(&material.0) {
+        m.base_color = Color::srgb(r, g, b);
+    }
+}
+
 pub(crate) fn film(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -1864,6 +1922,20 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        "hover" => {
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if v.len() == 2 {
+                let (x, y) = (
+                    v[0] * f64::from(overlay.size.0),
+                    v[1] * f64::from(overlay.size.1),
+                );
+                overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+            }
+            *until = now + 0.5;
+        }
         "type" => {
             for c in arg.chars() {
                 overlay.thread.type_text(flash_hud::Typing::Char(c));
@@ -1882,7 +1954,7 @@ pub(crate) fn script(
                 .observe(bevy::render::view::screenshot::save_to_disk(
                     arg.to_string(),
                 ));
-            *until = now + 1.0;
+            *until = now + 0.25;
         }
         "quit" => {
             exit.write(AppExit::Success);
@@ -1996,6 +2068,16 @@ enum Cue {
 /// effects on the character and its sounds (the style's intro) as their
 /// steps start.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// The unseen point a style preview casts at ([`preview`]).
+#[derive(Component)]
+pub(crate) struct PreviewTarget;
+
+/// Its effect id: one no unit or cutscene actor uses.
+const PREVIEW_TARGET: play::EntityId = play::EntityId(u32::MAX / 2 + 7);
+
+/// How far in front of the character it stands, in metres.
+const PREVIEW_REACH: f32 = 5.0;
+
 pub(crate) fn preview(
     mut commands: Commands,
     screen: Option<Res<creator::CreatorScreen>>,
@@ -2009,6 +2091,9 @@ pub(crate) fn preview(
     mut sounds: ResMut<viewer_bodies::fx::FxSoundQueue>,
     time: Res<Time>,
     mut showing: Local<Showing>,
+    places: Query<&GlobalTransform>,
+    mut aims: Query<&mut Transform, With<PreviewTarget>>,
+    mut aim: Local<Option<Entity>>,
 ) {
     let (true, Some(screen)) = (active(), screen) else {
         return;
@@ -2077,6 +2162,9 @@ pub(crate) fn preview(
         // Each move after the last, its step starting when it does.
         let mut at = 0.0;
         let mut step_start: HashMap<usize, f32> = HashMap::new();
+        // Each clip played and when it starts, to time the steps its notes
+        // trigger.
+        let mut played_at: Vec<(String, f32)> = vec![];
         let mut moves = vec![];
         for (i, action) in script.actions.iter().enumerate() {
             if action.overlay {
@@ -2088,7 +2176,7 @@ pub(crate) fn preview(
             }
             candidates.push(action.action.clone());
             candidates.extend(crate::armory::network_action_clips(&action.action));
-            let Some((clip, bone_map)) = candidates.iter().find_map(|c| {
+            let Some((name, clip, bone_map)) = candidates.iter().find_map(|c| {
                 viewer_bodies::load_gesture_clip(
                     &mut gestures,
                     install,
@@ -2097,10 +2185,12 @@ pub(crate) fn preview(
                     &skeleton,
                     c,
                 )
+                .map(|(clip, map)| (c.clone(), clip, map))
             }) else {
                 continue;
             };
             step_start.entry(action.step).or_insert(at);
+            played_at.push((name, at));
             at += clip.length.max(0.1);
             moves.push((action.action.clone(), clip, bone_map));
         }
@@ -2115,8 +2205,19 @@ pub(crate) fn preview(
                 .find_map(|s| step_start.get(&s).copied())
                 .unwrap_or(0.0)
         };
+        // A step its trigger starts begins when the clip playing then
+        // reaches that note (the Sorcerer's lightning leaves the hand when
+        // the cast clip's note 12 says, not as the cast begins).
+        let noted = |trigger: Option<u32>| -> Option<f32> {
+            let id = trigger.filter(|&t| t != 0)?;
+            played_at.iter().find_map(|(clip, start)| {
+                crate::armory::clip_trigger_times(install, std::slice::from_ref(clip), id)
+                    .first()
+                    .map(|offset| start + offset)
+            })
+        };
         for fx in &script.effects {
-            let t = when(fx.step);
+            let t = noted(fx.trigger).unwrap_or_else(|| when(fx.step));
             match fx.params.iter().find(|(k, _)| k == "@audio") {
                 Some((_, event)) => {
                     let event = event.split(',').next().unwrap_or("").trim();
@@ -2134,7 +2235,7 @@ pub(crate) fn preview(
             }
         }
         eprintln!(
-            "character creator: {name} plays {} move(s), {} cue(s) over {at:.1} s",
+            "character creator: {name} ({epp}) plays {} move(s), {} cue(s) over {at:.1} s",
             last + 1,
             showing.events.len()
         );
@@ -2167,12 +2268,52 @@ pub(crate) fn preview(
             Cue::Fx(fx) => match swtor_world::fx::resolve(install, &fx, false) {
                 Some(resolved) => {
                     eprintln!(
-                        "character creator: effect {fx}: {} emitter(s), {} model(s), {} light(s)",
+                        "character creator: effect {fx}: {} emitter(s), {} model(s), {} light(s), {} arc(s)",
                         resolved.emitters.len(),
                         resolved.models.len(),
-                        resolved.lights.len()
+                        resolved.lights.len(),
+                        resolved.lightning.len()
                     );
-                    viewer_bodies::fx::spawn_actor_fx(&mut commands, resolved, sim::demo::PLAYER);
+                    if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+                        for z in &resolved.lightning {
+                            eprintln!(
+                                "  arc {}: from {:?}/{:?}/{} to {:?}/{:?}/{} start {:?}+{} for {}",
+                                z.name,
+                                z.source_node,
+                                z.source_target,
+                                z.source_bone,
+                                z.dest_node,
+                                z.dest_target,
+                                z.dest_bone,
+                                z.when_to_start,
+                                z.start_delay,
+                                z.duration
+                            );
+                        }
+                    }
+                    // What it casts at: a point a few metres in front of
+                    // the character (an arc's far end, a bolt's landing).
+                    if let Ok(root) = places.get(entity) {
+                        let (_, turn, feet) = root.to_scale_rotation_translation();
+                        let ahead = (turn * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z);
+                        let at = Transform::from_translation(feet + ahead * PREVIEW_REACH);
+                        match aim.and_then(|e| aims.get_mut(e).ok()) {
+                            Some(mut t) => *t = at,
+                            None => {
+                                *aim = Some(
+                                    commands
+                                        .spawn((at, viewer_bodies::fx::FxId(PREVIEW_TARGET), PreviewTarget))
+                                        .id(),
+                                );
+                            }
+                        }
+                    }
+                    viewer_bodies::fx::spawn_actor_fx_at(
+                        &mut commands,
+                        resolved,
+                        sim::demo::PLAYER,
+                        PREVIEW_TARGET,
+                    );
                 }
                 None => eprintln!("character creator: effect {fx} did not resolve"),
             },

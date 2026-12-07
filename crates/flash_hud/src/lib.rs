@@ -734,6 +734,14 @@ fn forwarded(name: &str) -> bool {
         || matches!(name, "cmdSetFaction" | "cmdSetGender" | "cmdSetClass" | "cmdSetAdvClass")
 }
 
+/// The factor the movie's `Multiply` shapes would multiply the scene under
+/// it by, last frame (red, green, blue in the movie's gamma space), when the
+/// movie hands them to the host (the character creator). `None` when nothing
+/// multiplied.
+pub fn multiply_tint() -> Option<[f32; 3]> {
+    *ruffle_core::loader::SCALEFORM_MULTIPLY_TINT.lock().ok()?
+}
+
 /// Answers the host sets for calls nothing else answers, such as the
 /// character creator's `cmdGetClassesInfo`. A call is looked up as
 /// `name:first argument` first (`cmdGetClassDetails:3`), then by its name.
@@ -1656,6 +1664,13 @@ impl FlashHud {
         // creator's gender buttons glow the same way.
         ruffle_core::loader::SCALEFORM_ADDITIVE_GROUPS.store(
             front_end || root_name == CHARACTER_CREATE_ROOT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // The creator's faction page tints the scene with a full-screen
+        // multiply (`mc_factionSelect.screenTint`): the host applies it
+        // ([`multiply_tint`]).
+        ruffle_core::loader::SCALEFORM_MULTIPLY_TO_HOST.store(
+            root_name == CHARACTER_CREATE_ROOT,
             std::sync::atomic::Ordering::Relaxed,
         );
         let root = game

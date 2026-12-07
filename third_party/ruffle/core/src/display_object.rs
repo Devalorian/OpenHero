@@ -993,6 +993,33 @@ pub fn render_base<'gc>(
     {
         blend_mode = ExtendedBlendMode::Add;
     }
+    if blend_mode == ExtendedBlendMode::Multiply
+        && crate::loader::SCALEFORM_MULTIPLY_TO_HOST.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        // Handed to the host to multiply the scene with (see
+        // `SCALEFORM_MULTIPLY_TO_HOST`), not drawn here.
+        let ct = context.transform_stack.transform().color_transform;
+        let channel = |mul: f32, add: i16| (mul + f32::from(add) / 255.0).clamp(0.0, 1.0);
+        let colour = [
+            channel(ct.r_multiply.to_f32(), ct.r_add),
+            channel(ct.g_multiply.to_f32(), ct.g_add),
+            channel(ct.b_multiply.to_f32(), ct.b_add),
+        ];
+        let alpha = channel(ct.a_multiply.to_f32(), ct.a_add);
+        if alpha > 0.0
+            && let Ok(mut tint) = crate::loader::SCALEFORM_MULTIPLY_PENDING.lock()
+        {
+            let mut factor = tint.unwrap_or([1.0; 3]);
+            for (f, c) in factor.iter_mut().zip(colour) {
+                *f *= 1.0 + (c - 1.0) * alpha;
+            }
+            *tint = Some(factor);
+        }
+        if options.apply_transform {
+            context.transform_stack.pop();
+        }
+        return;
+    }
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
     } else {

@@ -1595,6 +1595,14 @@ fn find_attach(
             }
         }
     }
+    if fx_log_enabled() {
+        eprintln!(
+            "fx attach {bone:?} on {want:?}: no such bone ({} bodies with that id, skeleton {}, joints {})",
+            bodies.iter().filter(|(_, b, _, _)| b.0 == want).count(),
+            skinned.map_or(0, |s| s.set.skeleton.skeleton.len()),
+            skinned.map_or(0, |s| s.joints.len())
+        );
+    }
     Some((root_pos + Vec3::Y * 1.1, None, body_entity, body_rot))
 }
 
@@ -4642,6 +4650,31 @@ pub fn spawn_actor_fx(commands: &mut Commands, fx: ResolvedFx, actor: EntityId) 
     entity
 }
 
+/// Starts an effect on an actor aimed at `target` (another [`FxId`]): what
+/// the effect places on its target, such as the end of a lightning arc,
+/// lands there. A character creator's style preview casts at a point in
+/// front of the character this way.
+pub fn spawn_actor_fx_at(
+    commands: &mut Commands,
+    fx: ResolvedFx,
+    actor: EntityId,
+    target: EntityId,
+) -> Entity {
+    let run_time = if fx.master_timeout > 0.0 {
+        fx.master_timeout
+    } else {
+        f32::INFINITY
+    };
+    let entity = spawn_fx_instance(commands, Arc::new(fx), actor, Some(target), AbilityId(0), Vec3::ZERO, run_time);
+    commands.entity(entity).queue(|mut e: EntityWorldMut| {
+        if let Some(mut inst) = e.get_mut::<FxInstance>() {
+            inst.anchor_override = None;
+            inst.ground_pos = None;
+        }
+    });
+    entity
+}
+
 /// Marks a running effect to end on its next step, as its timeout would:
 /// a cutscene's `Stop Character VFX`, or the scene closing.
 #[derive(Component)]
@@ -5592,6 +5625,9 @@ fn spawn_lightning_node(
     else {
         return;
     };
+    if fx_log_enabled() {
+        eprintln!("fx arc {}: {from:?} -> {to:?}", zap.name);
+    }
     if (to - from).length() < 0.05 {
         return;
     }
@@ -5661,6 +5697,12 @@ fn spawn_lightning_node(
     };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let width = (zap.width * 3.0).clamp(0.06, 0.35);
+    if fx_log_enabled() {
+        eprintln!(
+            "fx arc {}: colour {c:?} width {width} smoke {is_smoke} alpha-blend {} boost {} texture {:?} duration {} delay {}",
+            zap.name, zap.use_alpha_blend, zap.bloom_boost, zap.texture, zap.duration, zap.start_delay
+        );
+    }
     if !zap.name.is_empty()
         && let Some(prev_ent) = inst.nodes.remove(&zap.name.to_ascii_lowercase())
     {
@@ -5994,7 +6036,13 @@ pub fn step_fx(
         Without<FxBillboard>,
     >,
     mut lights: Query<(Entity, &mut FxPointLight, Option<&mut PointLight>, Option<&mut SpotLight>)>,
-    mut beams: Query<(Entity, &mut FxBeam, &Mesh3d)>,
+    mut beams: Query<(
+        Entity,
+        &mut FxBeam,
+        &Mesh3d,
+        Option<&bevy::camera::visibility::ViewVisibility>,
+        Option<&bevy::camera::primitives::Aabb>,
+    )>,
     mut cont_emitters: Query<(Entity, &mut FxContinuousEmitter)>,
     mut sub_spawners: Query<(Entity, &mut FxSubSpawner)>,
     mut trails: Query<(Entity, &mut FxTrail, Option<&Mesh3d>)>,
@@ -6477,7 +6525,20 @@ pub fn step_fx(
         }
     }
 
-    for (entity, mut beam, mesh3d) in &mut beams {
+    for (entity, mut beam, mesh3d, seen, aabb) in &mut beams {
+        if fx_log_enabled() && ((beam.age + dt) * 4.0).floor() != (beam.age * 4.0).floor() {
+            eprintln!(
+                "fx beam {entity:?}: age {:.2} of {:.2}+{:.2}, {:?} -> {:?}, mesh {}, seen {:?}, box {:?}",
+                beam.age,
+                beam.start_delay,
+                beam.duration,
+                beam.from_pos,
+                beam.to_pos,
+                meshes.get(&mesh3d.0).map_or(0, |m| m.count_vertices()),
+                seen.map(|v| v.get()),
+                aabb.map(|a| a.center)
+            );
+        }
         beam.age += dt;
         if beam.age < beam.start_delay {
             continue;

@@ -551,6 +551,7 @@ fn main() {
         .add_systems(Update, ccs::film.before(sync))
         .add_systems(Update, ccs::preview.before(sync))
         .add_systems(Update, ccs::crawl)
+        .add_systems(Update, ccs::scene_tint)
         .add_systems(Update, charselect::hold_still.before(sync))
         .add_systems(Update, charselect::theme.before(MusicSet))
         .add_systems(Update, charselect::autosave)
