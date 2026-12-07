@@ -832,10 +832,24 @@ fn apply_game_ui_font(ui_font: Res<GameUiFont>, mut query: Query<&mut TextFont, 
     }
 }
 
+/// Maximum HUD and nameplate render-target dimensions in pixels.
+/// Capping to 1920x1080 keeps Scaleform HUD and nameplate VRAM low on HiDPI
+/// displays while Bevy's `ImageNode` scales the overlay cleanly to the window.
+const MAX_HUD_WIDTH: f32 = 1920.0;
+const MAX_HUD_HEIGHT: f32 = 1080.0;
+
 fn window_size(windows: &Query<&Window, With<PrimaryWindow>>) -> (u32, u32) {
     windows
         .single()
-        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
+        .map(|w| {
+            let lw = w.width().max(1.0);
+            let lh = w.height().max(1.0);
+            let scale = (MAX_HUD_WIDTH / lw).min(MAX_HUD_HEIGHT / lh).min(1.0);
+            (
+                (lw * scale).round().max(1.0) as u32,
+                (lh * scale).round().max(1.0) as u32,
+            )
+        })
         .unwrap_or((1920, 1080))
 }
 
@@ -1906,11 +1920,12 @@ fn pointer(
     let Ok((window, cursor)) = windows.single() else {
         return;
     };
-    let scale = f64::from(window.scale_factor());
+    let sx = f64::from(o.size.0) / f64::from(window.width().max(1.0));
+    let sy = f64::from(o.size.1) / f64::from(window.height().max(1.0));
     let at = window
         .cursor_position()
         .filter(|_| cursor.visible && o.shown)
-        .map(|p| (f64::from(p.x) * scale, f64::from(p.y) * scale));
+        .map(|p| (f64::from(p.x) * sx, f64::from(p.y) * sy));
     let Some((x, y)) = at else {
         if o.cursor.take().is_some() {
             o.thread.mouse(flash_hud::Mouse::Leave);
@@ -3593,6 +3608,7 @@ fn sync_nameplates(
     creating: Option<Res<crate::creator::CreatorScreen>>,
     main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if !overlay.shown {
         return;
@@ -3607,6 +3623,15 @@ fn sync_nameplates(
     let Ok((camera, cam_gt)) = cameras.single() else {
         return;
     };
+    let (sx, sy) = windows
+        .single()
+        .map(|w| {
+            (
+                overlay.size.0 as f32 / w.width().max(1.0),
+                overlay.size.1 as f32 / w.height().max(1.0),
+            )
+        })
+        .unwrap_or((1.0, 1.0));
     let cam_pos = cam_gt.translation();
     let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
     let max_dist = overlay.thread.nameplate_max_distance();
@@ -3633,8 +3658,8 @@ fn sync_nameplates(
             name: crate::unit_name(u, &game.foe_names),
             title: String::new(),
             health_ratio,
-            screen_x: viewport_pos.x,
-            screen_y: viewport_pos.y,
+            screen_x: viewport_pos.x * sx,
+            screen_y: viewport_pos.y * sy,
             distance,
             hostile: u.hostile,
             selected: Some(u.id) == selected_id,
