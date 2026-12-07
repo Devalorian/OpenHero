@@ -897,11 +897,22 @@ pub fn film(
                 // An NPC the area places stands in once dressed (the story
                 // intro dresses its cast before the scene opens): a copy
                 // spawned beside it was a duplicate.
+                // An area spawner of that name counts only when it is near
+                // enough to be dressed (the NPC streaming radius, 65 m): the
+                // Knight's intro talks to `benor_unaw` by holocall, whose own
+                // spawner stands across Tython and is never drawn there.
+                let me = g.world.unit(PLAYER).map(|u| u.position);
+                let near = |p: [i32; 3]| {
+                    me.is_none_or(|m| {
+                        let d = |i: usize| f64::from(p[i] - m[i]);
+                        (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt() < 6_500.0
+                    })
+                };
                 let already_present = actors.iter().any(|(_, body, _, _, _)| {
                     body.spawner
                         .as_deref()
                         .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                }) || g.npcs.iter().any(|n| norm(&n.name).contains(&short));
+                }) || g.npcs.iter().any(|n| norm(&n.name).contains(&short) && near(n.position));
                 if already_present {
                     continue;
                 }
@@ -1331,33 +1342,46 @@ pub fn film(
                     }
                     continue;
                 }
+                // The actor it plays on: its nodes sit on that actor's bones
+                // and move with it. One not drawn yet plays where its mark is.
+                let on = match &target {
+                    swtor_world::cutscene::ActorTarget::Player => Some(PLAYER),
+                    other => find_target(other, cutscene.primary_npc, &actors).and_then(|e| {
+                        let (_, _, body, _, _) = actors.get(e).ok()?;
+                        Some(viewer_bodies::fx::actor_fx_id(&mut commands, e, body))
+                    }),
+                };
                 let at = match &target {
+                    swtor_world::cutscene::ActorTarget::CastNpc(fqn) => cutscene
+                        .marks
+                        .iter()
+                        .find(|(k, _)| k == fqn)
+                        .map(|(_, at)| *at),
                     swtor_world::cutscene::ActorTarget::Player => {
                         cutscene.player_pose.map(|p| Vec3::from(p.position))
                     }
-                    other => find_target(other, cutscene.primary_npc, &actors)
-                        .and_then(|e| actors.get(e).ok())
-                        .map(|(_, _, _, tr, _)| tr.translation)
-                        .or_else(|| match other {
-                            swtor_world::cutscene::ActorTarget::CastNpc(fqn) => cutscene
-                                .marks
-                                .iter()
-                                .find(|(k, _)| k == fqn)
-                                .map(|(_, at)| *at),
-                            _ => None,
-                        }),
+                    _ => None,
                 };
                 // Sound dummies (`Cinematics/audio_dummies/…`) carry only a
                 // sound list; the rest draw too.
                 for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
                     fx_sounds.0.push(scene_sound(&event, false));
                 }
-                if let Some(at) = at
-                    && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx, false)
-                {
-                    println!("cutscene effect: {fx} at [{:.1}, {:.1}, {:.1}]", at.x, at.y, at.z);
-                    let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
-                    cutscene.effects.push((key, effect));
+                if let Some(spec) = swtor_world::fx::resolve(&area.install, &fx, false) {
+                    let effect = match (on, at) {
+                        (Some(id), _) => {
+                            println!("cutscene effect: {fx} on {target:?}");
+                            Some(viewer_bodies::fx::spawn_actor_fx(&mut commands, spec, id))
+                        }
+                        (None, Some(at)) => {
+                            println!("cutscene effect: {fx} at [{:.1}, {:.1}, {:.1}]", at.x, at.y, at.z);
+                            Some(viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at))
+                        }
+                        (None, None) => None,
+                    };
+                    if let Some(effect) = effect {
+                        cutscene.effects.push((key, effect));
+                    }
                 }
             }
             swtor_world::cutscene::CutsceneEvent::PlaceActor { target, pose } => match target {

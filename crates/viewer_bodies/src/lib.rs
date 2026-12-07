@@ -70,7 +70,7 @@ impl Plugin for BodiesPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (fx::step_fx_instances, fx::step_fx, fx::step_decal_shells)
+                (fx::mirror_body_ids, fx::step_fx_instances, fx::step_fx, fx::step_decal_shells)
                     .chain()
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),

@@ -1518,7 +1518,7 @@ fn find_attach(
     bone: &str,
     caster: EntityId,
     target_id: Option<EntityId>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) -> Option<(Vec3, Option<Entity>, Entity, Quat)> {
     let want = match target {
@@ -2019,7 +2019,7 @@ pub fn step_fx_instances(
     mut sound_queue: ResMut<FxSoundQueue>,
     mut images: ResMut<Assets<Image>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
-    bodies: Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: Query<&GlobalTransform>,
     children: Query<&Children>,
     blades: Query<&crate::driven::SaberBlade>,
@@ -3407,7 +3407,7 @@ fn fx_log_enabled() -> bool {
 fn facing_toward_target(
     from: Vec3,
     inst: &FxInstance,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     fallback: Quat,
 ) -> Quat {
@@ -3432,7 +3432,7 @@ fn spawn_dummy_node(
     commands: &mut Commands,
     inst: &mut FxInstance,
     d: &ResolvedDummy,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let mut parent_ent = d
@@ -3589,7 +3589,7 @@ fn spawn_model_node(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let mut parent_ent = m
@@ -3974,7 +3974,7 @@ fn spawn_emitter_node(
     materials: &mut Assets<StandardMaterial>,
     soft_materials: &mut Assets<SoftParticleMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     children: &Query<&Children>,
     blades: &Query<&crate::driven::SaberBlade>,
@@ -4583,6 +4583,65 @@ pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Enti
     )
 }
 
+/// The id an effect finds a body by: every [`Body`]'s sim id
+/// ([`mirror_body_ids`]), and one a cutscene gives an actor the sim does not
+/// hold, so its effects can sit on its bones and follow it.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FxId(pub EntityId);
+
+/// Keeps each body's [`FxId`] the same as its [`Body`], as a body is dressed
+/// or the player's moves to another model.
+pub fn mirror_body_ids(
+    mut commands: Commands,
+    changed: Query<(Entity, &Body), Changed<Body>>,
+    mut removed: RemovedComponents<Body>,
+) {
+    for entity in removed.read() {
+        if let Ok(mut e) = commands.get_entity(entity) {
+            e.remove::<FxId>();
+        }
+    }
+    for (entity, body) in &changed {
+        commands.entity(entity).insert(FxId(body.0));
+    }
+}
+
+/// Ids for cutscene actors the sim does not hold, counted down from the
+/// top so they never meet a sim unit's.
+static NEXT_ACTOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+
+/// The [`FxId`] effects use for `actor`: its body's sim id when it has one,
+/// else a fresh one given to it now.
+pub fn actor_fx_id(commands: &mut Commands, actor: Entity, body: Option<&Body>) -> EntityId {
+    match body {
+        Some(body) => body.0,
+        None => {
+            let id = EntityId(NEXT_ACTOR_ID.fetch_sub(1, std::sync::atomic::Ordering::Relaxed));
+            commands.entity(actor).insert(FxId(id));
+            id
+        }
+    }
+}
+
+/// Starts an effect on an actor, as a cutscene's `Play VFX` does: its
+/// nodes sit on the actor's bones and move with it. Runs as long as
+/// [`spawn_world_fx`] says.
+pub fn spawn_actor_fx(commands: &mut Commands, fx: ResolvedFx, actor: EntityId) -> Entity {
+    let run_time = if fx.master_timeout > 0.0 {
+        fx.master_timeout
+    } else {
+        f32::INFINITY
+    };
+    let entity = spawn_fx_instance(commands, Arc::new(fx), actor, None, AbilityId(0), Vec3::ZERO, run_time);
+    commands.entity(entity).queue(|mut e: EntityWorldMut| {
+        if let Some(mut inst) = e.get_mut::<FxInstance>() {
+            inst.anchor_override = None;
+            inst.ground_pos = None;
+        }
+    });
+    entity
+}
+
 /// Marks a running effect to end on its next step, as its timeout would:
 /// a cutscene's `Stop Character VFX`, or the scene closing.
 #[derive(Component)]
@@ -4684,7 +4743,7 @@ fn spawn_sub_fx_spawner(
     commands: &mut Commands,
     inst: &mut FxInstance,
     sp: &ResolvedSubFxSpawner,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     if !sp.name.is_empty() {
@@ -4768,7 +4827,7 @@ fn spawn_projector_node(
     materials: &mut Assets<StandardMaterial>,
     decal_materials: &mut Assets<ProjectorDecalMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     children: &Query<&Children>,
     blades: &Query<&crate::driven::SaberBlade>,
@@ -5215,7 +5274,7 @@ fn spawn_light_node(
     commands: &mut Commands,
     inst: &mut FxInstance,
     l: &ResolvedLight,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let pos = if let Some(parent_name) = l.attach_to_node.as_deref()
@@ -5472,7 +5531,7 @@ fn spawn_lightning_node(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let Some((from, from_entity)) = zap

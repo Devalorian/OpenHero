@@ -153,7 +153,7 @@ fn main() {
             for (i, s) in top.iter().enumerate() {
                 if s.to_ascii_lowercase() == f {
                     let from = i.saturating_sub(4);
-                    println!("top {}: {}", s, top[from..(i + 6).min(top.len())].join(" "));
+                    println!("top {}: {}", s, top[from..(i + 40).min(top.len())].join(" "));
                 }
             }
         }

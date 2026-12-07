@@ -41,18 +41,22 @@ pub(crate) struct ClassInfo {
     pub icon: &'static str,
     pub planet: &'static str,
     pub republic: bool,
+    /// Where character select stands them on the ship: how far to turn
+    /// from the way the ship's arrival faces (degrees), and how many metres
+    /// to step out that way, picked ship by ship for an open view.
+    pub stand: (f32, f32),
 }
 
 /// The eight classes in the Origin Stories panel's order.
 pub(crate) const CLASSES: [ClassInfo; 8] = [
-    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true },
-    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true },
-    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true },
-    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true },
-    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false },
-    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false },
-    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false },
-    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false },
+    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true, stand: (0.0, 0.0) },
+    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true, stand: (0.0, 0.0) },
+    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true, stand: (0.0, 0.0) },
+    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true, stand: (270.0, 0.0) },
+    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false, stand: (90.0, 0.0) },
+    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false, stand: (90.0, 0.0) },
+    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false, stand: (180.0, 0.0) },
+    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false, stand: (270.0, 0.0) },
 ];
 
 pub(crate) fn class_info(key: &str) -> &'static ClassInfo {
@@ -534,11 +538,23 @@ fn send_roster(overlay: &Overlay, toons: &[Toon]) {
     overlay.thread.invoke("guiLocaleStringTableLoaded", vec![]);
     let shown = SHOWN.lock().ok().and_then(|s| *s);
     if let Some(id) = shown {
+        // The list shows a page of characters at a time: turn to the one
+        // that holds the character shown, so its row is the lit one.
+        if let Some(index) = toons.iter().position(|t| t.id == id) {
+            for _ in 0..index / PER_PAGE {
+                overlay.thread.call(SELECTION_PANEL, "onNextPage", vec![]);
+            }
+        }
         overlay
             .thread
             .invoke("setSelectedCharacter", vec![Value::Number(f64::from(id))]);
     }
 }
+
+/// The character select movie's list panel, and how many characters a page
+/// of it holds (`CharacterSelect.SelectionPanel.MAX_CHARACTER_PER_PAGE`).
+const SELECTION_PANEL: &str = "_global.as.CharacterSelect.SelectionPanel.m_selectionPanelInstance";
+const PER_PAGE: usize = 6;
 
 fn number(v: Option<&Value>) -> Option<f64> {
     match v? {
@@ -696,7 +712,8 @@ pub(crate) fn frame(
     joints: Query<&GlobalTransform, Without<MainCamera>>,
     mut camera: Query<&mut Transform, (With<MainCamera>, Without<KeyLight>)>,
     mut key: Query<&mut Transform, (With<KeyLight>, Without<MainCamera>)>,
-    mut held: Local<Option<(Vec3, Vec3)>>,
+    mut held: Local<Option<(Vec3, Vec3, Quat)>>,
+    mut stand: Local<Option<(f32, f32)>>,
 ) {
     if !active() {
         return;
@@ -718,31 +735,32 @@ pub(crate) fn frame(
     // Once found, the framing holds still while the idle sways.
     // Kept from the first frame on: the body is moved below, and reading
     // its place again would move it again.
-    let (feet, ahead) = match *held {
-        Some((f, a)) => (f, a),
+    let (feet, ahead, turned) = match *held {
+        Some(h) => h,
         None if ahead != Vec3::ZERO => {
-            *held = Some((feet, ahead));
-            (feet, ahead)
+            *held = Some((feet, ahead, placed.rotation));
+            (feet, ahead, placed.rotation)
         }
         _ => return,
     };
-    // `OPENHERO_CHARSELECT_YAW=<degrees>` turns the framing about them.
-    let extra = std::env::var("OPENHERO_CHARSELECT_YAW")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or(0.0)
-        .to_radians();
-    let ahead = Quat::from_rotation_y(extra) * ahead;
+    // Where on their ship they stand: the ship's own turn and step
+    // ([`ClassInfo::stand`]), or `OPENHERO_CHARSELECT_YAW=<degrees>` and
+    // `OPENHERO_CHARSELECT_STEP=<metres>` to try another.
+    let (turn_deg, step) = *stand.get_or_insert_with(|| {
+        SHOWN
+            .lock()
+            .ok()
+            .and_then(|s| *s)
+            .and_then(|id| roster().into_iter().find(|t| t.id == id))
+            .map_or((0.0, 0.0), |t| class_info(&t.class).stand)
+    });
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok());
+    let turn = env("OPENHERO_CHARSELECT_YAW").unwrap_or(turn_deg).to_radians();
+    let step = env("OPENHERO_CHARSELECT_STEP").unwrap_or(step);
+    let ahead = Quat::from_rotation_y(turn) * ahead;
+    placed.rotation = Quat::from_rotation_y(turn) * turned;
     // Their right hand, which is the picture's left.
     let right = Vec3::Y.cross(ahead).normalize_or(Vec3::X);
-    // SWTOR stands them out in the ship's hold, the way they came in well
-    // behind them: a few steps on from where the ship puts them
-    // (`OPENHERO_CHARSELECT_STEP=<metres>`). Where the ship puts them by
-    // default: how far is open differs from ship to ship.
-    let step = std::env::var("OPENHERO_CHARSELECT_STEP")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or(0.0);
     let feet = feet + ahead * step;
     placed.translation = feet;
     // From chest height, the head near the top of the picture and the

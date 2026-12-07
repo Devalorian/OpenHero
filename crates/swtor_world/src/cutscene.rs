@@ -1189,6 +1189,13 @@ impl Director {
                         primary_placed = true;
                         self.npc_pose = pose;
                     }
+                    // A caller the group puts on a holocall (`Cell (Personal
+                    // Holocall)`) is seen as a hologram while it lasts; one
+                    // there in person is not.
+                    events.push(CutsceneEvent::HologramMode {
+                        target: target.clone(),
+                        enabled: group.is_hologram(*npc),
+                    });
                     events.push(CutsceneEvent::PlaceActor { target, pose });
                 }
             }

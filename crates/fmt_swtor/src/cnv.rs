@@ -97,6 +97,11 @@ pub const STAGES: u64 = 0x4000_0002_c61a_e9a5;
 pub const CAST: u64 = 0x4000_001c_ed10_e6a0;
 pub const CAST_FQN: u64 = 0x4000_0002_080c_e2d2;
 pub const STAGE_GROUP: u64 = 0x4000_000b_b7fe_66fe;
+/// A stage group member's holocall role (`Non-Holocom`, `Cell (Personal
+/// Holocall)`), beside its mark.
+pub const STAGE_HOLOCALL: u64 = 0x4000_0005_dfa8_4076;
+/// A stage group member's posture (`Normal`, `ConversationHolocom`, ...).
+pub const STAGE_POSTURE: u64 = 0x4000_0004_572c_2d11;
 pub const STAGE_PLAYER_MARKS: u64 = 0x4000_000b_b7fe_66f7;
 pub const STAGE_NPC_MARKS: u64 = 0x4000_000b_b7fe_66f9;
 pub const STAGE_MARK_INNER: u64 = 0x4000_000b_b7fe_66fd;
@@ -531,6 +536,30 @@ pub struct StageGroup {
     pub player: Option<StageMarkRef>,
     /// `(npc_prototype_id, stage_mark)`.
     pub npcs: Vec<(u64, StageMarkRef)>,
+    /// Each member's holocall role (`STAGE_HOLOCALL`) where the group gives
+    /// one: `Non-Holocom` for someone there in person, `Cell (Personal
+    /// Holocall)` for a caller seen as a hologram.
+    pub holocalls: Vec<(u64, String)>,
+    /// Each member's posture in the group (`STAGE_POSTURE`): `Normal`,
+    /// `ConversationHolocom` for one holding a holocom, `po_sit`, ...
+    pub postures: Vec<(u64, String)>,
+}
+
+impl StageGroup {
+    /// Whether `npc` is seen as a hologram in this group: a holocall role
+    /// other than `Non-Holocom` (a caller on a personal holocall, a
+    /// holoterminal, ...).
+    pub fn is_hologram(&self, npc: u64) -> bool {
+        self.holocalls
+            .iter()
+            .any(|(id, role)| *id == npc && is_hologram_role(role))
+    }
+}
+
+/// Whether a stage group's holocall role draws its member as a hologram.
+pub fn is_hologram_role(role: &str) -> bool {
+    let role = role.trim().to_ascii_lowercase();
+    !role.is_empty() && !role.starts_with("non") && (role.contains("holo") || role.contains("cell"))
 }
 
 /// Presentation style of a conversation (`CONVERSATION_TYPE` / `client.gom`
@@ -1090,6 +1119,14 @@ fn parse_stage_groups(fields: &[Field]) -> Vec<StageGroup> {
                 };
                 if let Some(mark_ref) = parse_stage_mark_ref(nv) {
                     groups[i].npcs.push((*npc_id, mark_ref));
+                }
+                if let Value::Object(member) = nv {
+                    if let Some(Value::Str(role)) = get(member, STAGE_HOLOCALL) {
+                        groups[i].holocalls.push((*npc_id, role.trim().to_string()));
+                    }
+                    if let Some(Value::Str(posture)) = get(member, STAGE_POSTURE) {
+                        groups[i].postures.push((*npc_id, posture.trim().to_string()));
+                    }
                 }
             }
         }

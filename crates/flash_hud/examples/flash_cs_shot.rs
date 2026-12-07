@@ -17,7 +17,13 @@ fn main() -> Result<(), String> {
 
     let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
     let install = tor_vfs::Install::open(&root).map_err(|e| e.to_string())?;
-    let mut hud = FlashHud::new_root(install, width, height, None, CHARACTER_SELECT_ROOT)?;
+    // `CS_ROOT=<movie>`: another front-end root, such as the creator's
+    // `bwaui_character_create`.
+    let root_name: &'static str = match std::env::var("CS_ROOT") {
+        Ok(name) => Box::leak(name.into_boxed_str()),
+        Err(_) => CHARACTER_SELECT_ROOT,
+    };
+    let mut hud = FlashHud::new_root(install, width, height, None, root_name)?;
 
     flash_hud::set_front_end(flash_hud::FrontEnd {
         legacy: "Thronefulx".into(),

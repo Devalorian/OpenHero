@@ -568,6 +568,11 @@ fn main() {
         ))
         .add_systems(Last, log_draw_stats);
     }
+    // `OPENHERO_TALK_PICKS` answers conversations in any run with no one at
+    // the window (a story run's intro too), not only a screenshot run's.
+    if shot.is_none() && std::env::var_os("OPENHERO_TALK_PICKS").is_some() {
+        app.add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
+    }
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
             .ok()
