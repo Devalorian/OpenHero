@@ -182,6 +182,7 @@ mod tests {
             var_name: None,
             values: Vec::new(),
             int_values,
+            float_values: Vec::new(),
         }
     }
 
