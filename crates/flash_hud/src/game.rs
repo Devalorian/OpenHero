@@ -1402,7 +1402,18 @@ pub fn resolve_image_address(address: &str) -> Option<ParsedImageAddress> {
     let (raw_path, explicit_size) = match rest.rsplit_once(':') {
         Some((path, size)) if size.contains(',') => {
             let (w, h) = size.split_once(',')?;
-            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            let w = w
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)?
+                .round() as u32;
+            let h = h
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)?
+                .round() as u32;
             (
                 path,
                 (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
@@ -1888,6 +1899,11 @@ mod image_tests {
         assert_eq!(override_mini.explicit_size, Some((128, 128)));
         assert_eq!(override_mini.target_size, (128, 128));
         assert!(override_mini.is_render_target);
+
+        let float_vr = resolve_image_address("img://rtt_csheet_pc:473.95,558.05").unwrap();
+        assert_eq!(float_vr.explicit_size, Some((474, 558)));
+        assert_eq!(float_vr.target_size, (474, 558));
+        assert!(float_vr.is_render_target);
     }
 
     #[test]

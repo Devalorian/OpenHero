@@ -64,6 +64,8 @@ pub struct Portraits {
 #[derive(Resource, Debug, Clone)]
 pub struct VirtualRoomState {
     pub image: Option<Handle<Image>>,
+    pub width: u32,
+    pub height: u32,
     pub active: bool,
     pub rtt_name: String,
     /// Turntable orbit angle in radians relative to facing the front of the player.
@@ -74,6 +76,7 @@ pub struct VirtualRoomState {
     pub pan_y: f32,
     /// Incremented whenever a new frame is rendered for GPU readback.
     pub capture_gen: u64,
+    desired_size: (u32, u32),
     dirty: bool,
     frame_counter: u32,
 }
@@ -82,12 +85,15 @@ impl Default for VirtualRoomState {
     fn default() -> Self {
         Self {
             image: None,
+            width: VIRTUAL_ROOM_WIDTH,
+            height: VIRTUAL_ROOM_HEIGHT,
             active: false,
             rtt_name: "rtt_csheet_pc".to_string(),
             yaw: 0.0,
             zoom: VIRTUAL_ROOM_DEFAULT_ZOOM,
             pan_y: 0.0,
             capture_gen: 0,
+            desired_size: (VIRTUAL_ROOM_WIDTH, VIRTUAL_ROOM_HEIGHT),
             dirty: false,
             frame_counter: 0,
         }
@@ -95,10 +101,15 @@ impl Default for VirtualRoomState {
 }
 
 impl VirtualRoomState {
-    pub fn activate(&mut self, rtt: &str) {
+    pub fn activate(&mut self, rtt: &str, size: Option<(u32, u32)>) {
         self.active = true;
         if !rtt.is_empty() {
             self.rtt_name = rtt.to_ascii_lowercase();
+        }
+        if let Some((w, h)) = size {
+            let cw = w.clamp(128, 768);
+            let ch = h.clamp(128, 768);
+            self.desired_size = (cw, ch);
         }
         self.dirty = true;
     }
@@ -433,6 +444,7 @@ fn aim(
 /// Sheet or Dressing Room preview is open.
 fn aim_virtual_room(
     mut vr: ResMut<VirtualRoomState>,
+    mut images: ResMut<Assets<Image>>,
     mut cameras: Query<(&mut Transform, &mut Camera, &mut Projection), With<VirtualRoomCamera>>,
     bodies: Query<(&Body, &SkinnedBody, &GlobalTransform)>,
     joints: Query<&GlobalTransform>,
@@ -443,6 +455,30 @@ fn aim_virtual_room(
     if !vr.active {
         camera.is_active = false;
         return;
+    }
+    let (dw, dh) = vr.desired_size;
+    if (vr.width, vr.height) != (dw, dh)
+        && let Some(ref handle) = vr.image
+    {
+        let mut resized = Image::new_fill(
+            Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 0],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        resized.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::COPY_SRC
+            | TextureUsages::TEXTURE_BINDING;
+        let _ = images.insert(handle, resized);
+        vr.width = dw;
+        vr.height = dh;
+        vr.dirty = true;
     }
     let Some((_, body, root)) = bodies.iter().find(|(b, _, _)| b.0 == viewer::PLAYER) else {
         camera.is_active = false;

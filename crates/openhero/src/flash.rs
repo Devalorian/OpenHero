@@ -1099,7 +1099,7 @@ fn pointer(
             );
             if let Some(ref mut vr) = virtual_room {
                 if overlay.char_sheet_open {
-                    vr.activate("rtt_csheet_pc");
+                    vr.activate("rtt_csheet_pc", None);
                 } else {
                     vr.deactivate();
                 }
@@ -1205,7 +1205,15 @@ fn pointer(
                         Some(Value::String(s)) => s.as_str(),
                         _ => "rtt_csheet_pc",
                     };
-                    vr.activate(rtt);
+                    let size = match (args.get(1), args.get(2)) {
+                        (Some(Value::Number(w)), Some(Value::Number(h)))
+                            if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 =>
+                        {
+                            Some((w.round() as u32, h.round() as u32))
+                        }
+                        _ => None,
+                    };
+                    vr.activate(rtt, size);
                 }
             }
             ("cmdDeactivateVirtualRoom", _) => {

@@ -9,9 +9,7 @@ use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 
 use crate::flash::{Overlay, PLAYER_ID};
-use crate::portrait::{
-    Portraits, VIRTUAL_ROOM_HEIGHT, VIRTUAL_ROOM_WIDTH, VirtualRoomState,
-};
+use crate::portrait::{Portraits, VirtualRoomState};
 
 const PORTRAIT_SIZE: u32 = 192;
 
@@ -160,6 +158,8 @@ pub fn update_portraits(
         state.virtual_room_gen = vr.capture_gen;
         let inflight = Arc::clone(&state.virtual_room_inflight);
         let rtt_addr = format!("img://{}", vr.rtt_name);
+        let vr_w = vr.width;
+        let vr_h = vr.height;
         commands.spawn(Readback::texture(vr_tex)).observe(
             move |trigger: On<ReadbackComplete>,
                   mut commands: Commands,
@@ -167,11 +167,7 @@ pub fn update_portraits(
                 commands.entity(trigger.entity).try_despawn();
                 inflight.store(false, Ordering::Release);
                 let Some(overlay) = overlay else { return };
-                let Some(rgba) = unpack_readback_rgba(
-                    &trigger.event().data,
-                    VIRTUAL_ROOM_WIDTH,
-                    VIRTUAL_ROOM_HEIGHT,
-                ) else {
+                let Some(rgba) = unpack_readback_rgba(&trigger.event().data, vr_w, vr_h) else {
                     return;
                 };
                 if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
@@ -180,8 +176,8 @@ pub fn update_portraits(
                 overlay.thread.set_dynamic_image(
                     &rtt_addr,
                     flash_hud::game::Image {
-                        width: VIRTUAL_ROOM_WIDTH,
-                        height: VIRTUAL_ROOM_HEIGHT,
+                        width: vr_w,
+                        height: vr_h,
                         rgba: rgba.clone(),
                     },
                 );
@@ -189,8 +185,8 @@ pub fn update_portraits(
                     overlay.thread.set_dynamic_image(
                         "img://rtt_csheet_pc",
                         flash_hud::game::Image {
-                            width: VIRTUAL_ROOM_WIDTH,
-                            height: VIRTUAL_ROOM_HEIGHT,
+                            width: vr_w,
+                            height: vr_h,
                             rgba,
                         },
                     );
