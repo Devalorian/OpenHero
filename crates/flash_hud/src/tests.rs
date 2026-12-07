@@ -1,0 +1,436 @@
+use crate::backends::parse_set_var_and_cache;
+use crate::bridge::{group_thousands, key_code_name};
+use super::*;
+
+
+#[test]
+fn counts_are_grouped_by_thousands() {
+    assert_eq!(group_thousands(1610.0), "1,610");
+    assert_eq!(group_thousands(999.0), "999");
+    assert_eq!(group_thousands(-1234567.0), "-1,234,567");
+}
+
+#[test]
+#[ignore]
+fn dump_prefs_tree() {
+    use ruffle_core::display_object::{
+        BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+    };
+    let root = tor_vfs::Install::find().expect("no SWTOR install found");
+    let install = tor_vfs::Install::open(&root).unwrap();
+    let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
+    let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+    for _ in 0..150 {
+        hud.tick(dt);
+        if matches!(hud.stage(), Stage::Ready) {
+            break;
+        }
+    }
+    hud.invoke("onChangedPreferencesWindowEnabled", vec![Value::Bool(true)]);
+    for _ in 0..15 {
+        hud.tick(dt);
+    }
+    let dock = hud.prefs_dock_state();
+    println!("DOCK: {dock:?}");
+    hud.tick(dt);
+    let mut targets: Vec<(String, f64, f64)> = Vec::new();
+    {
+        let mut p = hud.player.lock().unwrap();
+        p.mutate_with_update_context(|ctx| {
+            fn find_scroll<'gc>(d: DisplayObject<'gc>) -> Option<DisplayObject<'gc>> {
+                if d.name().is_some_and(|n| *n == *b"mc_pageScrollArea") {
+                    return Some(d);
+                }
+                if let Some(c) = d.as_container() {
+                    for ch in c.iter_render_list() {
+                        if let Some(found) = find_scroll(ch) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            fn dump<'gc>(
+                ctx: &mut ruffle_core::context::UpdateContext<'gc>,
+                d: DisplayObject<'gc>,
+                depth: usize,
+                prefix: &str,
+                targets: &mut Vec<(String, f64, f64)>,
+            ) {
+                let b = d.world_bounds(BoundsMode::Engine);
+                let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                let path = format!("{prefix}.{name}");
+                let (bm, hp, fbm) = d.as_movie_clip().map_or((false, false, false), |m| {
+                    (m.is_button_mode(ctx), m.has_press_handler(ctx), m.forced_button_mode())
+                });
+                println!(
+                    "{}{} vis={} bm={} hp={} fbm={} bounds=({:.0},{:.0})..({:.0},{:.0})",
+                    "  ".repeat(depth),
+                    name,
+                    d.visible(),
+                    bm,
+                    hp,
+                    fbm,
+                    b.x_min.to_pixels(),
+                    b.y_min.to_pixels(),
+                    b.x_max.to_pixels(),
+                    b.y_max.to_pixels()
+                );
+                if depth == 2 && d.visible() {
+                    targets.push((
+                        path.clone(),
+                        (b.x_min.to_pixels() + b.x_max.to_pixels()) * 0.5,
+                        (b.y_min.to_pixels() + b.y_max.to_pixels()) * 0.5,
+                    ));
+                }
+                if depth < 2
+                    && let Some(c) = d.as_container()
+                {
+                    for ch in c.iter_render_list() {
+                        dump(ctx, ch, depth + 1, &path, targets);
+                    }
+                }
+            }
+            if let Some(scroll) = find_scroll(ctx.stage.into()) {
+                let mut chain = Vec::new();
+                let mut cur = Some(scroll);
+                while let Some(c) = cur {
+                    chain.push(c.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into()));
+                    cur = c.parent();
+                }
+                chain.reverse();
+                println!("SCROLL CHAIN: {}", chain.join("."));
+                println!(
+                    "SCROLL masker={:?}",
+                    scroll.masker().map(|m| (
+                        m.name().map(|n| n.to_string()),
+                        m.visible(),
+                        m.world_bounds(BoundsMode::Engine)
+                    ))
+                );
+                let mut post_targets: Vec<(String, f64, f64)> = Vec::new();
+                if let Some(parent) = scroll.parent() {
+                    println!("PARENT: {:?}", parent.name());
+                    if let Some(pc) = parent.as_container() {
+                        for ch in pc.iter_render_list() {
+                            let b = ch.world_bounds(BoundsMode::Engine);
+                            let name = ch.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                            let (bm, hp) = ch.as_movie_clip().map_or((false, false), |m| {
+                                (m.is_button_mode(ctx), m.has_press_handler(ctx))
+                            });
+                            println!(
+                                "  SIBLING {name} vis={} bm={bm} hp={hp} bounds=({:.0},{:.0})..({:.0},{:.0})",
+                                ch.visible(),
+                                b.x_min.to_pixels(),
+                                b.y_min.to_pixels(),
+                                b.x_max.to_pixels(),
+                                b.y_max.to_pixels()
+                            );
+                            if name == "mc_categories" {
+                                dump(ctx, ch, 0, "CAT", &mut targets);
+                            }
+                            if name == "mc_applyButton" || name == "mc_okButton" {
+                                post_targets.push((
+                                    format!("PARENT.{name}"),
+                                    (b.x_min.to_pixels() + b.x_max.to_pixels()) * 0.5,
+                                    (b.y_min.to_pixels() + b.y_max.to_pixels()) * 0.5,
+                                ));
+                            }
+                        }
+                    }
+                }
+                dump(ctx, scroll, 0, "", &mut targets);
+                targets.extend(post_targets);
+            } else {
+                println!("mc_pageScrollArea NOT FOUND");
+            }
+        });
+    }
+    let _ = hud.take_commands();
+    for (path, x, y) in targets {
+        hud.mouse(Mouse::Move { x, y });
+        hud.tick(dt);
+        hud.mouse(Mouse::Down { x, y, right: false });
+        hud.tick(dt);
+        hud.mouse(Mouse::Up { x, y, right: false });
+        hud.tick(dt);
+        for (name, args) in hud.take_commands() {
+            println!("CLICK {path} ({x:.0},{y:.0}) -> {name} {args:?}");
+        }
+    }
+    for (k, v) in hud.calls() {
+        if k.contains("Option") || k.contains("option") {
+            println!("CALL {k}: {v}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn dump_dialog_tree() {
+    use ruffle_core::display_object::{
+        BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+    };
+    let root = tor_vfs::Install::find().expect("no SWTOR install found");
+    let install = tor_vfs::Install::open(&root).unwrap();
+    let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
+    let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+    for _ in 0..150 {
+        hud.tick(dt);
+        if matches!(hud.stage(), Stage::Ready) {
+            break;
+        }
+    }
+    let prev = dialog::DialogState::default();
+    let next = dialog::DialogState {
+        active: true,
+        cnv_type: dialog::ConversationType::Standard,
+        player_id: 1.0,
+        node_id: 10,
+        speaker: "C2-N2".into(),
+        subtitle: "Master! Welcome back to the ship!".into(),
+        choices: vec![
+            dialog::DialogChoice {
+                node_id: 11,
+                text: "Good to be back.".into(),
+                index: 1,
+                force_reward: dialog::ForceRewardType::LightSide,
+                disabled: false,
+                transaction: false,
+            },
+            dialog::DialogChoice {
+                node_id: 12,
+                text: "Quiet, droid.".into(),
+                index: 2,
+                force_reward: dialog::ForceRewardType::DarkSide,
+                disabled: false,
+                transaction: false,
+            },
+        ],
+        send_immediately: true,
+        timer_seconds: 0.0,
+        status: dialog::ConversationStatus::ShowingChoices,
+        ..dialog::DialogState::default()
+    };
+    hud.apply_dialog(&prev, &next);
+    for _ in 0..15 {
+        hud.tick(dt);
+    }
+    let mut p = hud.player.lock().unwrap();
+    p.mutate_with_update_context(|ctx| {
+        fn walk<'gc>(d: DisplayObject<'gc>, depth: usize, inside: bool) {
+            let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+            let interesting = inside
+                || name == "ConversationSubtitles"
+                || name == "ConversationResponse";
+            if interesting {
+                let b = d.world_bounds(BoundsMode::Engine);
+                let txt = d
+                    .as_edit_text()
+                    .map(|et| format!(" text={:?} autosize={:?}", et.text(), et.autosize()))
+                    .unwrap_or_default();
+                println!(
+                    "{}{} vis={} alpha={:.2} bounds=({:.0},{:.0})..({:.0},{:.0}){}",
+                    "  ".repeat(depth),
+                    name,
+                    d.visible(),
+                    d.alpha(),
+                    b.x_min.to_pixels(),
+                    b.y_min.to_pixels(),
+                    b.x_max.to_pixels(),
+                    b.y_max.to_pixels(),
+                    txt,
+                );
+            }
+            if depth < 8
+                && let Some(c) = d.as_container()
+            {
+                for ch in c.iter_render_list() {
+                    walk(ch, depth + 1, interesting);
+                }
+            }
+        }
+        walk(ctx.stage.into(), 0, false);
+    });
+    drop(p);
+    if let Some((w, h, rgba)) = hud.render() {
+        let _ = image::save_buffer(
+            "/tmp/dialog_check.png",
+            &rgba,
+            w,
+            h,
+            image::ColorType::Rgba8,
+        );
+        println!("SAVED /tmp/dialog_check.png ({w}x{h})");
+    }
+}
+
+#[test]
+fn key_code_names_cover_unbound_and_basic_keys() {
+    assert_eq!(key_code_name(0), "");
+    assert_eq!(key_code_name(0x31), "1");
+    assert_eq!(key_code_name(0x41), "A");
+    assert_eq!(key_code_name(0x70), "F1");
+    assert_eq!(key_code_name(0xBD), "-");
+    assert_eq!(key_code_name(0xBB), "=");
+}
+
+#[test]
+fn parse_set_var_and_cache_handles_number_boolean_and_string() {
+    assert_eq!(
+        parse_set_var_and_cache("_root.foo.bar;;number;;42.5"),
+        Some(("_root.foo.bar".into(), Value::Number(42.5)))
+    );
+    assert_eq!(
+        parse_set_var_and_cache("as.Vars.flag;;boolean;;true"),
+        Some(("as.Vars.flag".into(), Value::Bool(true)))
+    );
+    assert_eq!(
+        parse_set_var_and_cache("_root.lang;;string;;en-us"),
+        Some(("_root.lang".into(), Value::String("en-us".into())))
+    );
+    assert_eq!(parse_set_var_and_cache("missing_delimiters"), None);
+    assert_eq!(parse_set_var_and_cache(";;number;;1"), None);
+}
+
+#[test]
+#[ignore]
+fn trace_compiled_flash_hud_vertical_pipeline() {
+    let root = tor_vfs::Install::find().expect("no SWTOR install found");
+    let install = tor_vfs::Install::open(&root).expect("open SWTOR install");
+    let t0 = std::time::Instant::now();
+    let mut hud = FlashHud::new(install, 1920, 1080).expect("boot FlashHud");
+    let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+    let mut boot_ticks = 0usize;
+    for _ in 0..200 {
+        hud.tick(dt);
+        boot_ticks += 1;
+        if matches!(hud.stage(), Stage::Ready) {
+            break;
+        }
+    }
+    assert!(
+        matches!(hud.stage(), Stage::Ready),
+        "FlashHud did not reach Stage::Ready within 200 ticks"
+    );
+    eprintln!(
+        "=== COMPILED ENGINE TRACE: Stage::Ready in {:.1} ms ({boot_ticks} ticks) ===",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Seed player identity, credits, and a real ability, then open Character Sheet.
+    hud.invoke("setPlayerId", vec![Value::Number(1.0)]);
+    hud.invoke("setPlayerName", vec![Value::String("HERO".into())]);
+    hud.invoke("setPlayerLevel", vec![Value::Number(1.0)]);
+    hud.invoke("setPlayerClass", vec![Value::String("Jedi Consular".into())]);
+    hud.invoke(
+        "setPlayerMoney",
+        vec![Value::String("10,000".into()), Value::Number(10_000.0)],
+    );
+    hud.set_ability(
+        1,
+        crate::game::Ability {
+            icon: "whirling_blow".into(),
+            name: "Blade Storm".into(),
+            description: "Strikes the target with a telekinetic blade storm.".into(),
+            level: 1,
+            damage_type: "Energy".into(),
+            gcd: 1.5,
+            cooldown: 12.0,
+            cooldown_charge: 0.0,
+            range_min: 0.0,
+            range_max: 1.0,
+            energy_cost: 0.0,
+            force_cost: 0.0,
+            action_point_cost: 0.0,
+            is_passive: false,
+            cast_time: 0.0,
+            channel_time: 0.0,
+            is_modal: false,
+            is_auto_cast: false,
+            on_equip: String::new(),
+            has_effect_proc_visuals: false,
+        },
+    );
+    hud.invoke(
+        "onChangedQuickSlot",
+        vec![
+            Value::Number(1.0),
+            Value::Number(1.0),
+            Value::Number(1.0),
+            Value::Number(0.0),
+            Value::Bool(false),
+            Value::Number(1.0),
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Number(1.0),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Number(1.0),
+        ],
+    );
+
+    let cs_start = std::time::Instant::now();
+    hud.invoke("onChangedCharacterSheetEnabled", vec![Value::Bool(true)]);
+    let mut saw_activate_vr = None;
+    let mut cs_rect = None;
+    let mut cs_ticks = 0usize;
+    for _ in 0..45 {
+        hud.tick(dt);
+        cs_ticks += 1;
+        for (cmd, args) in hud.take_commands() {
+            if cmd == "cmdActivateVirtualRoom" {
+                saw_activate_vr = Some(args);
+            }
+        }
+        let dock = hud.prefs_dock_state();
+        if dock.char_sheet_open && dock.char_sheet_rect.is_some() {
+            cs_rect = dock.char_sheet_rect;
+            if saw_activate_vr.is_some() {
+                break;
+            }
+        }
+    }
+    let cs_ms = cs_start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "=== COMPILED ENGINE TRACE: CharacterSheet opened in {cs_ms:.1} ms ({cs_ticks} ticks) | cmdActivateVirtualRoom={saw_activate_vr:?} | char_sheet_rect={cs_rect:?} ==="
+    );
+    if cs_rect.is_none() {
+        for el in hud.inspect_ui(Some("char")).into_iter().take(15) {
+            eprintln!("  UI: {el:?}");
+        }
+    }
+    assert!(
+        cs_rect.is_some(),
+        "CharacterSheet did not become visible with valid bounds"
+    );
+    assert!(
+        saw_activate_vr.is_some(),
+        "SWTORVirtualRoom did not emit cmdActivateVirtualRoom"
+    );
+    // Advance 10 more frames so child panels (`bwaui_panel_gear`, `bwaui_panel_inventory`)
+    // complete their `setupSlotValues` initialization.
+    for _ in 0..10 {
+        hud.tick(dt);
+    }
+    let calls = hud.calls();
+    for expected in [
+        "getsAbilityName",
+        "getsAbilityIcon",
+        "getsActiveEraDetails",
+        "getsPlayerEquipmentSlots",
+        "cmdActivateVirtualRoom",
+    ] {
+        let count = calls
+            .iter()
+            .find(|(k, _)| k == expected)
+            .map_or(0, |(_, c)| *c);
+        eprintln!("  ExternalInterface call count: {expected} = {count}");
+        assert!(
+            count > 0,
+            "expected live ui_hud.swf to call {expected} during vertical pipeline trace"
+        );
+    }
+}

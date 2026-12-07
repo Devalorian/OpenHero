@@ -473,6 +473,14 @@ struct FxInspect<'w, 's> {
     trails: Query<'w, 's, (), With<viewer_bodies::fx::FxTrail>>,
     emitters: Query<'w, 's, (), With<viewer_bodies::fx::FxContinuousEmitter>>,
     spawners: Query<'w, 's, (), With<viewer_bodies::fx::FxSubSpawner>>,
+    budget: Res<'w, viewer_bodies::fx_budget::FxRelevanceBudget>,
+    blasters: Res<'w, viewer_bodies::blaster::BlasterBatchSystem>,
+    oracle: Res<'w, viewer_bodies::projectile_oracle::ProjectileOracle>,
+    particle_batches: Res<'w, viewer_bodies::fx::FxParticleBatches>,
+    trail_batches: Res<'w, viewer_bodies::fx_batches::FxTrailBatches>,
+    lightning_batches: Res<'w, viewer_bodies::fx_batches::FxLightningBatches>,
+    model_batches: Res<'w, viewer_bodies::fx_batches::FxModelBatches>,
+    accum_trails: Res<'w, viewer_bodies::fx_batches::FxAccumTrailState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1493,12 +1501,28 @@ fn poll_control(
                     "counts": {
                         "instances": instances.len(),
                         "billboards": fx_inspect.billboards.iter().count(),
+                        "batched_particles": fx_inspect.particle_batches.active_count(),
+                        "batched_blaster_bolts": fx_inspect.blasters.active_count(),
+                        "batched_trails": fx_inspect.trail_batches.submitted_count(),
+                        "batched_lightning": fx_inspect.lightning_batches.submitted_count(),
+                        "batched_models": fx_inspect.model_batches.active_count(),
+                        "tracked_projectiles": fx_inspect.oracle.active_count(),
                         "timed_meshes": fx_inspect.meshes.iter().count(),
                         "lights": fx_inspect.lights.iter().count(),
                         "beams": fx_inspect.beams.iter().count(),
                         "trails": fx_inspect.trails.iter().count(),
                         "continuous_emitters": fx_inspect.emitters.iter().count(),
                         "sub_spawners": fx_inspect.spawners.iter().count(),
+                    },
+                    "budget": {
+                        "tier": fx_inspect.budget.tier,
+                        "limit": fx_inspect.budget.effective_limit(),
+                        "threshold": fx_inspect.budget.threshold,
+                        "culled_this_frame": fx_inspect.budget.culled_this_frame,
+                    },
+                    "accum_trails": {
+                        "enabled": fx_inspect.accum_trails.enabled,
+                        "decay_rate": fx_inspect.accum_trails.decay_rate,
                     },
                     "instances": instances,
                 }));

@@ -53,6 +53,16 @@ pub const ENTRY_RANKS: u64 = 0x4000_0003_8b8e_a0df;
 pub const ENTRY_AUTO_ACQUIRE: u64 = 0x4000_0003_c502_92db;
 /// `ablAbilityDataAutoAcquireLearnPath`: the player learns it by levelling.
 pub const ENTRY_LEARN_PATH: u64 = 0x4000_004e_142d_b5e8;
+/// `ablAbilityDataPackage`: owning package reference.
+pub const ENTRY_PACKAGE: u64 = 0x4000_0009_f478_7f5e;
+/// `ablAbilityDataSpec`: owning spec reference.
+pub const ENTRY_SPEC: u64 = 0x4000_0009_f478_7f5f;
+/// `ablAbilityDataActiveDuringAttackWaves`: wave indices during which the ability is active (server-only).
+pub const ENTRY_ACTIVE_ATTACK_WAVES: u64 = 0x4000_000d_5c7a_4baf;
+/// `ablAbilityDataTemporaryQuickbarPosition`: temporary quickbar slot positions (server-only).
+pub const ENTRY_TEMP_QUICKBAR_POS: u64 = 0x4000_004e_55d7_6728;
+/// `ablAbilityDataRequiredToughness`: required toughness rating.
+pub const ENTRY_REQUIRED_TOUGHNESS: u64 = 0x4000_0002_eeb6_a65e;
 
 /// One ability a package lists.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -63,16 +73,26 @@ pub struct Entry {
     pub level: Option<i64>,
     /// An NPC's priority for it, highest first (missing is 0).
     pub priority: Option<i64>,
-    /// An NPC's chance to use it when it could, in percent (missing is 100).
+    /// An NPC's selection weight (`1..=250`, missing is `-1` / default `100`).
     pub chance: Option<i64>,
-    /// The health percentage an NPC uses it at, when the package says.
+    /// The health percentage an NPC uses it at (`1..=100`, missing is `-1`).
     pub health_threshold: Option<i64>,
     /// The levels the ability's rank table covers, when the package says.
     pub ranks: Vec<i64>,
+    /// Owning ability package object id (`ablAbilityDataPackage`).
+    pub package_ref: Option<u64>,
+    /// Owning spec object id (`ablAbilityDataSpec`).
+    pub spec_ref: Option<u64>,
     /// The package hands the ability over whole.
     pub auto_acquire: bool,
     /// The player learns the ability by levelling.
     pub learn_path: bool,
+    /// Attack waves during which this entry is active (`ablAbilityDataActiveDuringAttackWaves`).
+    pub active_during_attack_waves: Vec<i64>,
+    /// Temporary quickbar slot positions (`ablAbilityDataTemporaryQuickbarPosition`).
+    pub temporary_quickbar_positions: Vec<i64>,
+    /// Required toughness rating (`ablAbilityDataRequiredToughness`).
+    pub required_toughness: Option<i64>,
 }
 
 impl Entry {
@@ -82,6 +102,25 @@ impl Entry {
         match self.chance {
             Some(c) if (1..100).contains(&c) => c as u32,
             _ => 100,
+        }
+    }
+
+    /// Raw NPC selection weight (`1..=250`), defaulting to `100` when unset.
+    pub fn chance_weight(&self) -> u32 {
+        match self.chance {
+            Some(c) if (1..=250).contains(&c) => c as u32,
+            _ => 100,
+        }
+    }
+
+    /// Whether an NPC at `health_pct` (`0..=100`) satisfies `AIHealthThreshold`.
+    ///
+    /// Note: `ablAbilityDataAIHealthThreshold` is server-only; this defaults to
+    /// allowing execution when `health_pct <= threshold` (standard execute/heal threshold).
+    pub fn ai_health_allows(&self, health_pct: u32) -> bool {
+        match self.health_threshold {
+            Some(t) if (1..=100).contains(&t) => health_pct <= t as u32,
+            _ => true,
         }
     }
 
@@ -127,10 +166,19 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                     .any(|f| f.id == wanted && matches!(f.value, Value::Bool(true))),
                 _ => false,
             };
-            let ranks = match value {
+            let ref_id = |wanted: u64| match value {
+                Value::Object(fields) => fields.iter().find(|f| f.id == wanted).and_then(|f| {
+                    match f.value {
+                        Value::Ref(r) | Value::Ref2(r) => Some(r),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            };
+            let int_list = |wanted: u64| match value {
                 Value::Object(fields) => fields
                     .iter()
-                    .find(|f| f.id == ENTRY_RANKS)
+                    .find(|f| f.id == wanted)
                     .and_then(|f| match &f.value {
                         Value::List(items) => Some(
                             items
@@ -152,9 +200,14 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                 priority: number(ENTRY_PRIORITY),
                 chance: number(ENTRY_CHANCE),
                 health_threshold: number(ENTRY_HEALTH_THRESHOLD),
-                ranks,
+                ranks: int_list(ENTRY_RANKS),
+                package_ref: ref_id(ENTRY_PACKAGE),
+                spec_ref: ref_id(ENTRY_SPEC),
                 auto_acquire: flag(ENTRY_AUTO_ACQUIRE),
                 learn_path: flag(ENTRY_LEARN_PATH),
+                active_during_attack_waves: int_list(ENTRY_ACTIVE_ATTACK_WAVES),
+                temporary_quickbar_positions: int_list(ENTRY_TEMP_QUICKBAR_POS),
+                required_toughness: number(ENTRY_REQUIRED_TOUGHNESS),
             })
         })
         .collect()

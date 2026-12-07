@@ -286,7 +286,9 @@ impl PrototypeCatalog {
                         | "class"
                         | "dis"
                         | "world"
+                        | "cdx"
                 ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
+                    || (node.kind() == "itm" && node.name.contains(".ilvl_0160.artifact."))
                     || !node.name.contains('.');
                 if wanted {
                     names.push((node.name.to_string(), record));

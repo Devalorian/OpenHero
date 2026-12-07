@@ -1,0 +1,835 @@
+//! Scaleform `ExternalInterface` command dispatch (`cmd*`) into Bevy game state.
+
+use bevy::prelude::*;
+use flash_hud::Value;
+
+use super::{flytext_ui, inventory_ui, Overlay, SavedProfiles, PLAYER_ID, SLOT_ABILITY};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain_hud_commands(
+    commands: &mut Commands,
+    o: &mut Overlay,
+    mut game: &mut crate::Game,
+    profiles: Option<&SavedProfiles>,
+    flytext: &mut flytext_ui::FlytextState,
+    inventory: &mut inventory_ui::PlayerInventory,
+    virtual_room: &mut Option<ResMut<crate::portrait::VirtualRoomState>>,
+) {
+    // Slot clicks and preference changes the HUD sent back.
+    for (name, args) in o.thread.take_commands() {
+        // Character select's own (`cssSelect`, `login`, ...) and the
+        // creator's go to them.
+        if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
+            continue;
+        }
+        let first = args.first().and_then(|v| match v {
+            Value::Number(n) => Some(*n),
+            Value::String(s) => s.parse::<f64>().ok(),
+            _ => None,
+        });
+        match (name.as_str(), first) {
+            ("cmdUseQckLink", Some(n)) if (1.0..=72.0).contains(&n) => {
+                let idx = (n as usize) - 1;
+                if idx < game.bar.len() {
+                    game.hud_clicks.push(idx as u8);
+                }
+            }
+            ("cmdUseAbility" | "cmdAbilityActivate", Some(n)) => {
+                let want = n as u32;
+                if let Some(idx) = game
+                    .bar
+                    .iter()
+                    .position(|a| ((a.0 as u32).max(1)) == want)
+                {
+                    game.hud_clicks.push(idx as u8);
+                }
+            }
+            ("cmdActivateVirtualRoom", _) => {
+                if let Some(vr) = virtual_room {
+                    let rtt = match args.first() {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => "rtt_csheet_pc",
+                    };
+                    let size = match (args.get(1), args.get(2)) {
+                        (Some(Value::Number(w)), Some(Value::Number(h)))
+                            if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 =>
+                        {
+                            Some((w.round() as u32, h.round() as u32))
+                        }
+                        _ => None,
+                    };
+                    vr.activate(rtt, size);
+                }
+            }
+            ("cmdDeactivateVirtualRoom", _) => {
+                o.char_sheet_open = false;
+                if let Some(vr) = virtual_room {
+                    vr.deactivate();
+                }
+            }
+            ("cmdRotateVirtualCamera", _) => {
+                if let Some(vr) = virtual_room
+                    && let Some(Value::Number(delta)) = args.get(1)
+                {
+                    vr.rotate(*delta as f32);
+                }
+            }
+            ("cmdPreviewerLeftMouseDrag", _) => {
+                if let Some(vr) = virtual_room {
+                    let dx = match args.get(1) {
+                        Some(Value::Number(n)) => *n as f32,
+                        _ => 0.0,
+                    };
+                    let dy = match args.get(2) {
+                        Some(Value::Number(n)) => *n as f32,
+                        _ => 0.0,
+                    };
+                    vr.drag(dx, dy);
+                }
+            }
+            ("cmdPreviewerMouseScroll", _) => {
+                if let Some(vr) = virtual_room
+                    && let Some(Value::Number(delta)) = args.get(1)
+                {
+                    vr.scroll_zoom(*delta as f32);
+                }
+            }
+            ("cmdPreviewerResetTransforms", _) => {
+                if let Some(vr) = virtual_room {
+                    vr.reset();
+                }
+            }
+            ("cmdPreviewerToggleWeapon", _) => {
+                if let Some(vr) = virtual_room {
+                    vr.request_refresh();
+                }
+            }
+            ("cmdDragIconBegin", Some(src)) => {
+                let target_enum = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let src_id = src as u32;
+                o.drag_source = Some((src_id, target_enum));
+                // `Dragger.startDrag` (sprite 20646) waits for the host to invoke
+                // `setDragger(iconType, ...updateArgs)` before setting `m_isDragging = true`.
+                if target_enum == inventory_ui::CON_DRAGGER_INVENTORY {
+                    if let Some(item) = inventory.find_bag(src_id) {
+                        o.thread.invoke(
+                            "setDragger",
+                            inventory_ui::PlayerInventory::dragger_args_for_item(item),
+                        );
+                    }
+                } else if target_enum == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT {
+                    if let Some(item) = inventory.find_equipped(src_id) {
+                        o.thread.invoke(
+                            "setDragger",
+                            inventory_ui::PlayerInventory::dragger_args_for_item(item),
+                        );
+                    }
+                } else if target_enum == inventory_ui::CON_DRAGGER_QUICKBAR
+                    || target_enum == inventory_ui::CON_DRAGGER_ABILITY_PANEL
+                {
+                    let ability_id = if target_enum == inventory_ui::CON_DRAGGER_QUICKBAR {
+                        game.bar
+                            .get((src_id as usize).saturating_sub(1))
+                            .map(|a| (a.0 as u32).max(1))
+                    } else {
+                        Some(src_id)
+                    };
+                    if let Some(ab_id) = ability_id {
+                        o.thread.invoke(
+                            "setDragger",
+                            vec![
+                                Value::Number(SLOT_ABILITY),
+                                Value::Number(f64::from(ab_id)),
+                                Value::Number(0.0),
+                                Value::Bool(false),
+                                Value::Number(f64::from(ab_id)),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(1.0),
+                                Value::Bool(false),
+                                Value::Bool(false),
+                                Value::Number(PLAYER_ID),
+                            ],
+                        );
+                    }
+                }
+            }
+            ("cmdDragIconEnd", Some(dst)) => {
+                let dst_target = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let dst_id = dst as u32;
+                let dst_slot = (dst as usize).saturating_sub(1);
+                if let Some((src, src_target)) = o.drag_source.take() {
+                    if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
+                    {
+                        inventory.move_bag_to_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
+                    {
+                        inventory.equip_from_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
+                        && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
+                    {
+                        inventory.unequip_to_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_DESTROY
+                    {
+                        inventory.destroy_bag_slot(src);
+                    } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
+                        if let Some(idx) = game
+                            .bar
+                            .iter()
+                            .position(|a| ((a.0 as u32).max(1)) == src)
+                            && dst_slot < game.bar.len()
+                        {
+                            game.bar[dst_slot] = game.bar[idx];
+                        }
+                    } else if src_target == inventory_ui::CON_DRAGGER_QUICKBAR || src_target == 0 {
+                        let src_slot = (src as usize).saturating_sub(1);
+                        if src_slot < game.bar.len()
+                            && dst_slot < game.bar.len()
+                            && src_slot != dst_slot
+                        {
+                            game.bar.swap(src_slot, dst_slot);
+                        } else if let Some(idx) = game
+                            .bar
+                            .iter()
+                            .position(|a| ((a.0 as u32).max(1)) == src)
+                            && dst_slot < game.bar.len()
+                        {
+                            game.bar[dst_slot] = game.bar[idx];
+                        }
+                    }
+                }
+                o.thread.invoke("setDragger", vec![Value::Null]);
+            }
+            ("cmdDragIconClear", _) => {
+                o.drag_source = None;
+                o.thread.invoke("setDragger", vec![Value::Null]);
+            }
+            ("cmdUseItem", Some(id)) => {
+                match inventory.use_item_by_id(id as u32) {
+                    inventory_ui::UseItemOutcome::ConsumedHeal {
+                        item_name,
+                        heal_percent,
+                    } => {
+                        if let Some(me) = game
+                            .world
+                            .units
+                            .iter_mut()
+                            .find(|u| u.id == viewer::PLAYER)
+                        {
+                            let gain = (me.max_hp * i64::from(heal_percent)) / 100;
+                            let healed = gain.min((me.max_hp - me.hp).max(0));
+                            me.hp = (me.hp + gain).min(me.max_hp);
+                            if healed > 0 {
+                                let pos = crate::to_bevy(me.position) + Vec3::Y * 1.9;
+                                flytext.queue.spawn(
+                                    format!("+{}", (healed / 100).max(1)),
+                                    flash_hud::flytext::FlytextKind::Heal,
+                                    [pos.x, pos.y, pos.z],
+                                );
+                            }
+                            o.thread.invoke(
+                                "addChatMessage",
+                                vec![
+                                    Value::Number(0.0),
+                                    Value::Number(f64::from(0x66FF88u32)),
+                                    Value::String(format!("Used {item_name}.")),
+                                ],
+                            );
+                        }
+                    }
+                    inventory_ui::UseItemOutcome::Equipped { item_name, .. } => {
+                        o.thread.invoke(
+                            "addChatMessage",
+                            vec![
+                                Value::Number(0.0),
+                                Value::Number(f64::from(0x66CCFFu32)),
+                                Value::String(format!("Equipped {item_name}.")),
+                            ],
+                        );
+                    }
+                    inventory_ui::UseItemOutcome::Unequipped { item_name, .. } => {
+                        o.thread.invoke(
+                            "addChatMessage",
+                            vec![
+                                Value::Number(0.0),
+                                Value::Number(f64::from(0x66CCFFu32)),
+                                Value::String(format!("Unequipped {item_name}.")),
+                            ],
+                        );
+                    }
+                    inventory_ui::UseItemOutcome::None => {}
+                }
+            }
+            ("cmdSocialHideHelmet", _) => {
+                let is_player = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    _ => true,
+                };
+                if is_player {
+                    let hide = match args.get(1) {
+                        Some(Value::Bool(b)) => *b,
+                        Some(Value::Number(n)) => *n != 0.0,
+                        _ => !inventory.hide_helmet,
+                    };
+                    inventory.hide_helmet = hide;
+                    inventory.dirty = true;
+                }
+            }
+            ("cmdUnifyAppearanceToChest", _) => {
+                let is_player = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    _ => true,
+                };
+                if is_player {
+                    inventory.unify_colors = !inventory.unify_colors;
+                    inventory.dirty = true;
+                }
+            }
+            ("cmdSetPlayerDarkSideCorruptionVisibility", _) => {
+                let show = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => *n != 0.0,
+                    _ => !inventory.dark_side_corruption,
+                };
+                inventory.dark_side_corruption = show;
+                inventory.dirty = true;
+            }
+            ("cmdActivateEquipment", _) => {
+                inventory.dirty = true;
+            }
+            ("cmdSelectDiscipline" | "cmdCommitDiscipline", Some(n)) => {
+                let idx = (n as usize).saturating_sub(1);
+                if idx < input::options::DISCIPLINES[game.menu.gameplay.loadout].len() {
+                    game.menu.gameplay.discipline = idx;
+                    commands.insert_resource(crate::LoadoutRequest);
+                }
+            }
+            ("cmdSendChat", _) => {
+                if let Some(Value::String(msg)) = args.first()
+                    && !msg.trim().is_empty()
+                {
+                    o.thread.invoke(
+                        "addChatMessage",
+                        vec![
+                            Value::Number(0.0),
+                            Value::Number(f64::from(0xFFFFFFu32)),
+                            Value::String(format!("You: {}", msg.trim())),
+                        ],
+                    );
+                }
+            }
+            ("cmdAbandonQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let full_id = game
+                    .world
+                    .quests
+                    .iter()
+                    .find(|(id, _)| (*id as u32).max(1) == target_id)
+                    .map(|(id, _)| id);
+                if let Some(id) = full_id {
+                    game.world.quests.abandon(id);
+                    o.untracked_quests.remove(&target_id);
+                }
+            }
+            ("cmdResetQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let full_id = game
+                    .world
+                    .quests
+                    .iter()
+                    .find(|(id, _)| (*id as u32).max(1) == target_id)
+                    .map(|(id, _)| id);
+                if let Some(id) = full_id {
+                    game.world.quests.set_step(id, 1);
+                }
+            }
+            ("cmdTrackQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let tracked = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                if tracked {
+                    o.untracked_quests.remove(&target_id);
+                } else {
+                    o.untracked_quests.insert(target_id);
+                }
+            }
+            ("cmdSetOptionValue" | "cmdOptionPreChangeCallback", _) => {
+                let id = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                let val_buf: String;
+                let val = match args.get(1) {
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(Value::Number(n)) => {
+                        val_buf = n.to_string();
+                        val_buf.as_str()
+                    }
+                    Some(Value::Bool(b)) => {
+                        if *b {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
+                    _ => "",
+                };
+                match id {
+                    "openhero_hud_layout" => {
+                        if let Some(idx) = game.menu.hud_profiles.iter().position(|n| n == val) {
+                            game.menu.hud_profile = idx;
+                        }
+                        let xml = profiles
+                            .as_deref()
+                            .and_then(|p| p.0.iter().find(|item| item.name == val))
+                            .and_then(|p| std::fs::read_to_string(&p.path).ok());
+                        o.thread.set_profile(xml);
+                    }
+                    "openhero_hud_scale" => {
+                        if let Ok(s) = val.parse::<f64>() {
+                            game.menu.hud_scale = s as f32;
+                            o.thread.set_scale(s);
+                            crate::save_hud_scale(game.menu.hud_scale);
+                        }
+                    }
+                    "openhero_god_mode" => {
+                        let on = val == "true" || val == "1";
+                        game.menu.gameplay.god_mode = on;
+                        if let Some(me) =
+                            game.world.units.iter_mut().find(|u| u.id == viewer::PLAYER)
+                        {
+                            me.god_mode = on;
+                            if on {
+                                me.hp = me.max_hp;
+                            }
+                        }
+                    }
+                    "openhero_autoplay" => {
+                        let on = val == "true" || val == "1";
+                        game.menu.gameplay.autoplay = on;
+                        if !on {
+                            game.movement = (0.0, 0.0);
+                        }
+                    }
+                    "openhero_cloth_physics" => {
+                        game.menu.gameplay.cloth_physics = val == "true" || val == "1";
+                    }
+                    "openhero_bevy_char_sheet" => {
+                        o.bevy_char_sheet_enabled = val == "true" || val == "1";
+                    }
+                    // `occlude` reads the level from the menu.
+                    "openhero_prop_detail" => {
+                        if let Some(i) = input::options::PROP_DETAIL
+                            .iter()
+                            .position(|(_, name, _)| *name == val)
+                        {
+                            game.menu.gameplay.prop_detail = i;
+                        }
+                    }
+                    "openhero_combat_style" => {
+                        let action = val == "Action";
+                        game.menu.action_style = action;
+                        crate::set_style(&mut game, action, true);
+                    }
+                    "openhero_loadout" => {
+                        if let Some(idx) = input::options::LOADOUTS
+                            .iter()
+                            .position(|(_, name)| *name == val)
+                        {
+                            game.menu.gameplay.loadout = idx;
+                            game.menu.gameplay.discipline = 0;
+                            commands.insert_resource(crate::LoadoutRequest);
+                        }
+                    }
+                    "openhero_discipline" => {
+                        'found: for (li, (_, class_name)) in
+                            input::options::LOADOUTS.iter().enumerate()
+                        {
+                            for (di, d) in input::options::DISCIPLINES[li].iter().enumerate() {
+                                if format!("{class_name}: {} ({})", d.name, d.advanced_name) == val
+                                {
+                                    game.menu.gameplay.loadout = li;
+                                    game.menu.gameplay.discipline = di;
+                                    commands.insert_resource(crate::LoadoutRequest);
+                                    break 'found;
+                                }
+                            }
+                        }
+                    }
+                    "openhero_player_model" => {
+                        if let Some(idx) = game.menu.players.iter().position(|m| m == val) {
+                            game.menu.player = idx;
+                            commands.insert_resource(crate::PlayerModelRequest);
+                        }
+                    }
+                    "openhero_char_creator" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::creator::CreatorRequest);
+                    }
+                    "openhero_spawn_enemy" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::spawner::OpenRequest);
+                    }
+                    "openhero_remove_enemies" => {
+                        commands.insert_resource(crate::spawner::RemoveRequest);
+                    }
+                    "openhero_test_area" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    "openhero_story_class" => {
+                        if let Some(class) = crate::story::class_of_label(val) {
+                            o.prefs_open = false;
+                            game.flash_prefs_open = false;
+                            o.thread.invoke(
+                                "onChangedPreferencesWindowEnabled",
+                                vec![Value::Bool(false)],
+                            );
+                            commands.insert_resource(crate::story::StoryTestRequest(class));
+                        }
+                    }
+                    "openhero_reset_controls" => {
+                        let (kb, pad) = input::options::defaults(game.menu.action_style);
+                        game.mapper.profiles[input::options::KEYBOARD] = kb;
+                        game.mapper.profiles[input::options::PAD] = pad;
+                        crate::save_profiles(&mut game);
+                    }
+                    "openhero_mouse_speed" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::KEYBOARD].mouse_speed =
+                                v.clamp(0.1, 5.0);
+                        }
+                    }
+                    "openhero_stick_speed" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::PAD].look_speed =
+                                v.clamp(0.5, 8.0);
+                        }
+                    }
+                    "openhero_dead_zone" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::PAD].dead_zone =
+                                v.clamp(0.0, 0.5);
+                        }
+                    }
+                    "openhero_invert_y" => {
+                        let on = val == "true" || val == "1";
+                        for p in &mut game.mapper.profiles {
+                            p.invert_y = on;
+                        }
+                    }
+                    "openhero_subtitles_above" => {
+                        game.menu.subtitle.above = val == "true" || val == "1";
+                    }
+                    "openhero_subtitle_size" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.menu.subtitle.scale = v.clamp(0.8, 1.6);
+                        }
+                    }
+                    "openhero_subtitle_bg" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.menu.subtitle.background = v.clamp(0.0, 0.8);
+                        }
+                    }
+                    "openhero_speaker_colour" => {
+                        if let Some(idx) = input::options::SPEAKER_COLOURS
+                            .iter()
+                            .position(|(name, _)| *name == val)
+                        {
+                            game.menu.subtitle.speaker = idx;
+                        }
+                    }
+                    "openhero_cnv_sharpen" => {
+                        game.menu.subtitle.conversation_sharpen = val == "true" || val == "1";
+                    }
+                    "openhero_char_upscale" => {
+                        game.menu.subtitle.character_upscale_2x = val == "true" || val == "1";
+                    }
+                    "FlyText_Enabled" => {
+                        flytext.enabled = val == "true" || val == "1";
+                    }
+                    "FlyText_Scale" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            flytext.scale = v.clamp(0.5, 2.0);
+                        }
+                    }
+                    _ => debug!("SWTOR HUD option {id} = {val}"),
+                }
+            }
+            ("OnCancelChangeOptionValues", _) => {
+                o.prefs_open = false;
+                game.flash_prefs_open = false;
+            }
+            ("cmdToggleLayoutWindow", _) => {
+                o.layout_editor_open = !o.layout_editor_open;
+                o.thread.invoke(
+                    "asInvokeOnToggleEditMode",
+                    vec![Value::Bool(o.layout_editor_open)],
+                );
+            }
+            ("cmdEditWindowClosed", _) => {
+                o.layout_editor_open = false;
+            }
+            ("cmdOpenHeroPanelClosed", _) => {
+                let key = match args.first() {
+                    Some(Value::String(s)) => s.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if key.contains("character") || key.contains("discipline") {
+                    o.char_sheet_open = false;
+                } else if key.contains("inventory") {
+                    o.inventory_open = false;
+                } else if key.contains("abilit") {
+                    o.abilities_open = false;
+                } else if key.contains("log") || key.contains("mission") {
+                    o.mission_log_open = false;
+                } else if key.contains("ship") {
+                    o.ship_open = false;
+                } else if key.contains("crew") {
+                    o.crew_skills_open = false;
+                }
+            }
+            ("cmdOnWorldMapOpened", _) => {
+                o.map_open = true;
+            }
+            ("cmdOnWorldMapClosed", _) => {
+                o.map_open = false;
+            }
+            ("cmdSetCrewSkillsWindowEnabled", _) => {
+                if let Some(Value::Bool(b)) = args.first() {
+                    o.crew_skills_open = *b;
+                }
+            }
+            ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
+                o.char_sheet_open = !o.char_sheet_open;
+                o.thread.invoke(
+                    "onChangedCharacterSheetEnabled",
+                    vec![Value::Bool(o.char_sheet_open)],
+                );
+                if o.char_sheet_open {
+                    o.schedule_panel_sync();
+                }
+            }
+            ("cmdToggleAbilitiesWindow", _) => {
+                o.abilities_open = !o.abilities_open;
+                o.thread.invoke(
+                    "onChangedAbilityPageEnabled",
+                    vec![Value::Bool(o.abilities_open)],
+                );
+                if o.abilities_open {
+                    o.schedule_panel_sync();
+                }
+            }
+            ("cmdInventoryWindowOpened", _) => {
+                o.inventory_open = true;
+                o.schedule_panel_sync();
+            }
+            ("cmdInventoryWindowClosed", _) => o.inventory_open = false,
+            ("cmdToggleShipSheet", _) => {
+                o.ship_open = !o.ship_open;
+                o.thread
+                    .invoke("onChangedShipSheetEnabled", vec![Value::Bool(o.ship_open)]);
+            }
+            ("cmdToggleCrewSkillWindow", _) => {
+                o.crew_skills_open = !o.crew_skills_open;
+                o.thread.invoke(
+                    "onChangedGuiCrewSkillsEnabled",
+                    vec![Value::Bool(o.crew_skills_open)],
+                );
+            }
+            ("cmdConversationChoiceRequest" | "cmdCommitConversationRequest", _) => {
+                let choice_idx = args.get(1).and_then(|v| match v {
+                    Value::Number(n) => Some(*n as usize),
+                    _ => None,
+                });
+                if let (Some(t), Some(idx)) = (game.talk.as_mut(), choice_idx)
+                    && idx >= 1
+                    && t.walk.pick_for(&t.class, t.female, idx - 1)
+                {
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                    t.stop_voice = true;
+                }
+            }
+            ("cmdConversationSkip", _) => {
+                if let Some(t) = game.talk.as_mut()
+                    && !t.wheel_visible()
+                {
+                    t.stop_voice = true;
+                    if t.walk.pick_for(&t.class, t.female, 0) {
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                    }
+                }
+            }
+            // The Escape menu's Log Out.
+            ("cmdLogout", _) => {
+                commands.insert_resource(crate::charselect::BackToSelect);
+            }
+            ("cmdOpenHeroMenubarSelect", _) => {
+                let id = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                match id {
+                    // SWTOR's Log Out: back to character select.
+                    "logout" => {
+                        commands.insert_resource(crate::charselect::BackToSelect);
+                    }
+                    "openhero_creator" => {
+                        commands.insert_resource(crate::creator::CreatorRequest);
+                    }
+                    "openhero_spawner" => {
+                        commands.insert_resource(crate::spawner::OpenRequest);
+                    }
+                    "openhero_remove_enemies" => {
+                        commands.insert_resource(crate::spawner::RemoveRequest);
+                    }
+                    "openhero_test_area" => {
+                        commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    "openhero_reset_quests" => {
+                        game.world.quests = sim::quests::Log::default();
+                        crate::story::save_quests(&mut game);
+                        o.clear_missions_cache();
+                        let msg = "quests: reset all quest states".to_string();
+                        println!("{msg}");
+                        game.log.push(msg);
+                    }
+                    "character_sheet" | "disciplines" => {
+                        o.char_sheet_open = !o.char_sheet_open;
+                        o.thread.invoke(
+                            "onChangedCharacterSheetEnabled",
+                            vec![Value::Bool(o.char_sheet_open)],
+                        );
+                        if o.char_sheet_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "inventory" => {
+                        o.inventory_open = !o.inventory_open;
+                        o.thread.invoke(
+                            "onChangedGuiInventoryEnabled",
+                            vec![Value::Bool(o.inventory_open)],
+                        );
+                        if o.inventory_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "abilities" => {
+                        o.abilities_open = !o.abilities_open;
+                        o.thread.invoke(
+                            "onChangedAbilityPageEnabled",
+                            vec![Value::Bool(o.abilities_open)],
+                        );
+                        if o.abilities_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "mission_log" => {
+                        o.mission_log_open = !o.mission_log_open;
+                        o.thread.invoke(
+                            "onChangedMissionLogEnabled",
+                            vec![Value::Bool(o.mission_log_open)],
+                        );
+                        if o.mission_log_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "world_map" => {
+                        o.map_open = !o.map_open;
+                        o.thread
+                            .invoke("showWorldMap", vec![Value::Bool(o.map_open)]);
+                        if o.map_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "interface_editor" => {
+                        o.layout_editor_open = !o.layout_editor_open;
+                        o.thread.invoke(
+                            "asInvokeOnToggleEditMode",
+                            vec![Value::Bool(o.layout_editor_open)],
+                        );
+                    }
+                    "preferences" => {
+                        o.prefs_open = !o.prefs_open;
+                        game.flash_prefs_open = o.prefs_open;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(o.prefs_open)],
+                        );
+                    }
+                    "ship" => {
+                        o.ship_open = !o.ship_open;
+                        o.thread.invoke(
+                            "onChangedShipSheetEnabled",
+                            vec![Value::Bool(o.ship_open)],
+                        );
+                    }
+                    "crew_skills" => {
+                        o.crew_skills_open = !o.crew_skills_open;
+                        o.thread.invoke(
+                            "onChangedGuiCrewSkillsEnabled",
+                            vec![Value::Bool(o.crew_skills_open)],
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // The minimap's zoom buttons and wheel (`Map.onMiniMapZoomChanged`).
+            ("cmdSetMiniMapZoom", _) => {
+                if let Some(Value::Number(z)) = args.first()
+                    && z.is_finite()
+                {
+                    o.minimap_zoom = (*z as f32).clamp(0.25, 4.0);
+                }
+            }
+            ("cmdPlaySound", _) => {
+                if let Some(Value::String(sound)) = args.first()
+                    && o.prefs_open
+                    && sound.to_ascii_lowercase().contains("close")
+                {
+                    o.prefs_open = false;
+                    game.flash_prefs_open = false;
+                }
+            }
+            _ => debug!("SWTOR HUD sent {name} {args:?}, which nothing answers yet"),
+        }
+    }
+}

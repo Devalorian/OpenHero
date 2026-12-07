@@ -1,0 +1,287 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use play::{AbilityId, EntityId};
+use swtor_world::fx::ResolvedFx;
+
+/// Active area wind velocity in metres per second applied to particles with
+/// `.WindMultiplier != 0.0`.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct FxAreaWind(pub Vec3);
+
+/// Resolved `.fxspec` effects per `(ability, on_hit)`, registered when kits load.
+pub(super) static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>> =
+    std::sync::Mutex::new(None);
+
+/// Channel `(duration_secs, interval_secs)` per ability, registered when kits load.
+pub(super) static ABILITY_CHANNEL: std::sync::Mutex<Option<HashMap<AbilityId, (f32, f32)>>> =
+    std::sync::Mutex::new(None);
+
+/// Cast duration (in seconds) for cast-time abilities, so cast-buildup loop FX
+/// run for the cast bar and cancel cleanly on `CastBroken`.
+pub(super) static ABILITY_CAST: std::sync::Mutex<Option<HashMap<AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
+/// Buff/debuff duration (in seconds) for persistent aura FX.
+pub(super) static ABILITY_BUFF: std::sync::Mutex<Option<HashMap<AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) static CAST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Records the channel duration and tick interval for a channeled ability so
+/// loop FX stay alive across the full channel instead of expiring early.
+pub fn set_ability_channel(id: AbilityId, duration_secs: f32, interval_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_CHANNEL.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, (duration_secs, interval_secs.max(0.25)));
+}
+
+/// Records the cast duration for a cast-time ability so buildup loop FX run
+/// across the cast bar and stop on interruption.
+pub fn set_ability_cast(id: AbilityId, duration_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_CAST.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, duration_secs);
+}
+
+/// Records the active buff or debuff duration for persistent aura FX.
+pub fn set_ability_buff_duration(id: AbilityId, duration_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_BUFF.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, duration_secs.clamp(0.5, 12.0));
+}
+
+pub(super) fn ability_channel(id: AbilityId) -> Option<(f32, f32)> {
+    let guard = ABILITY_CHANNEL.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+pub(super) fn ability_cast(id: AbilityId) -> Option<f32> {
+    let guard = ABILITY_CAST.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+pub(super) fn ability_buff(id: AbilityId) -> Option<f32> {
+    let guard = ABILITY_BUFF.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+/// Pending stop requests for active channeled FX (on `CastBroken` or `Died`).
+#[derive(Resource, Default)]
+pub struct FxStops(pub Vec<(EntityId, Option<AbilityId>)>);
+
+/// Active camera shake instances driven by the `0xd000f534bd0c832d` algorithm
+/// (continuous 3D random-jitter decay and frequency-stepped 2D target lerp).
+#[derive(Resource, Default)]
+pub struct FxCameraShake {
+    pub active: Vec<ActiveShake>,
+    pub last_offset: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveShake {
+    pub age: f32,
+    pub duration: f32,
+    /// Authored amplitude in HeroEngine 10 m units (`0.005` = `5 cm`).
+    pub magnitude: f32,
+    /// Current decaying magnitude in HeroEngine 10 m units.
+    pub current_mag: f32,
+    /// Linear magnitude decay rate (`magnitude / duration`).
+    pub decay_rate: f32,
+    /// Frequency in Hz (`0.0` = continuous 3D random-jitter decay mode;
+    /// `> 0.0` = frequency-stepped 2D target-lerp mode).
+    pub frequency: f32,
+    /// Elapsed time within the current frequency step.
+    pub step_elapsed: f32,
+    /// Previous and current interpolated offset targets in metres.
+    pub prev_target: Vec3,
+    pub cur_target: Vec3,
+    pub current_offset: Vec3,
+    /// Actor scope (`2 = Global`, `3 = Caster`, `4 = Target`).
+    pub actor: u8,
+    /// Deterministic LCG state for per-frame random jitter draws.
+    pub rng_state: u32,
+}
+
+impl ActiveShake {
+    pub fn new(magnitude: f32, duration: f32, frequency: f32, actor: u8, seed: u32) -> Self {
+        let dur = duration.clamp(0.05, 5.0);
+        // HeroEngine `Magnitude` is in 10 m units (`0.005` = 5 cm); clamp
+        // runaway values so camera offsets stay readable (`<= 0.5 m`).
+        let mag = magnitude.clamp(0.0005, 0.05);
+        Self {
+            age: 0.0,
+            duration: dur,
+            magnitude: mag,
+            current_mag: mag,
+            decay_rate: mag / dur,
+            frequency: frequency.max(0.0),
+            step_elapsed: 0.0,
+            prev_target: Vec3::ZERO,
+            cur_target: Vec3::ZERO,
+            current_offset: Vec3::ZERO,
+            actor,
+            rng_state: seed.wrapping_mul(1664525).wrapping_add(1013904223),
+        }
+    }
+
+    #[inline]
+    fn next_rand_unit(&mut self) -> f32 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(0x0003_43fd)
+            .wrapping_add(0x0026_9ec3);
+        let bits = (self.rng_state >> 16) & 0x7fff;
+        (bits as f32) / 32767.0
+    }
+}
+
+/// Steps one [`ActiveShake`] instance by `dt` seconds using the exact
+/// `0xd000f534bd0c832d` continuous 3D decay or frequency-stepped 2D mode.
+pub fn step_shake_instance(s: &mut ActiveShake, dt: f32) -> Vec3 {
+    const HE_TO_METRES: f32 = 10.0;
+    s.age += dt;
+    s.current_mag = (s.current_mag - s.decay_rate * dt).max(0.0);
+    let amp_m = s.current_mag * HE_TO_METRES;
+    if s.frequency <= 0.001 {
+        // Continuous 3D decay mode: draw three centered random floats scaled by
+        // decaying magnitude and linearly interpolate active offset toward it.
+        let jitter = Vec3::new(
+            (s.next_rand_unit() - 0.5) * amp_m,
+            (s.next_rand_unit() - 0.5) * amp_m,
+            (s.next_rand_unit() - 0.5) * amp_m,
+        );
+        let t = (dt * 24.0).clamp(0.0, 1.0);
+        s.current_offset = s.current_offset.lerp(jitter, t);
+    } else {
+        // Frequency-stepped 2D shake mode: draw a new 2D target every `1 / freq`
+        // seconds, lerp over `step_elapsed / period`, and ease to zero at the end.
+        let period = (1.0 / s.frequency).max(0.005);
+        s.step_elapsed += dt;
+        if s.step_elapsed >= period || s.cur_target == Vec3::ZERO {
+            s.step_elapsed %= period;
+            s.prev_target = s.cur_target;
+            if s.age + period >= s.duration {
+                s.cur_target = Vec3::ZERO;
+            } else {
+                s.cur_target = Vec3::new(
+                    (s.next_rand_unit() - 0.5) * amp_m,
+                    (s.next_rand_unit() - 0.5) * amp_m,
+                    0.0,
+                );
+            }
+        }
+        let frac = (s.step_elapsed / period).clamp(0.0, 1.0);
+        s.current_offset = s.prev_target.lerp(s.cur_target, frac);
+    }
+    s.current_offset
+}
+
+/// 3D-attenuated sound cues emitted by `_fx3DSoundList`, `_fxSoundList`,
+/// `PlaySound`, `PlayGrunt`, and `PlayBark`.
+#[derive(Resource, Default)]
+pub struct FxSoundQueue(pub Vec<AttenuatedSoundEvent>);
+
+#[derive(Debug, Clone)]
+pub struct AttenuatedSoundEvent {
+    pub start_event: String,
+    pub stop_event: String,
+    pub gain: f32,
+    pub fade_in: f32,
+    pub fade_out: f32,
+    pub is_3d: bool,
+    pub world_pos: Option<Vec3>,
+    pub source_entity: Option<EntityId>,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub cutoff_distance: f32,
+    pub volume_outside_cones: f32,
+    pub delay: f32,
+    pub always_play: bool,
+}
+
+impl AttenuatedSoundEvent {
+    pub fn stop_only(stop_event: String, fade_out: f32) -> Self {
+        Self {
+            start_event: String::new(),
+            stop_event,
+            gain: 0.0,
+            fade_in: 0.0,
+            fade_out,
+            is_3d: false,
+            world_pos: None,
+            source_entity: None,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            cutoff_distance: 0.0,
+            volume_outside_cones: 1.0,
+            delay: 0.0,
+            always_play: false,
+        }
+    }
+}
+
+/// Applies active `epp::CAMERA_SHAKE` impulses on the active 3D camera.
+pub fn apply_camera_shake(
+    time: Res<Time>,
+    mut shake: ResMut<FxCameraShake>,
+    mut cams: Query<&mut Transform, With<Camera3d>>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let prev = shake.last_offset;
+    let mut offset = Vec3::ZERO;
+    shake.active.retain_mut(|s| {
+        let delta = step_shake_instance(s, dt);
+        offset += delta;
+        s.age < s.duration
+    });
+    if let Ok(mut cam_tf) = cams.single_mut() {
+        cam_tf.translation += offset - prev;
+    }
+    shake.last_offset = offset;
+}
+
+/// Records the resolved `.fxspec` effects for an ability on use or on hit.
+pub fn set_ability_fx(id: AbilityId, on_hit: bool, fx: Vec<ResolvedFx>) {
+    if fx.is_empty() {
+        return;
+    }
+    let wrapped: Vec<Arc<ResolvedFx>> = fx.into_iter().map(Arc::new).collect();
+    let mut guard = ABILITY_FX.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert((id, on_hit), wrapped);
+}
+
+pub(super) fn ability_fx(id: AbilityId, on_hit: bool) -> Vec<Arc<ResolvedFx>> {
+    let guard = ABILITY_FX.lock().unwrap();
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&(id, on_hit)))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Pending visual-effect triggers queued from simulation events.
+#[derive(Resource, Default)]
+pub struct FxCues(pub Vec<FxCue>);
+
+/// A single visual-effect cue from an ability use or hit.
+#[derive(Clone, Copy)]
+pub struct FxCue {
+    pub caster: EntityId,
+    pub target: Option<EntityId>,
+    pub ability: AbilityId,
+    pub on_hit: bool,
+    pub ground_pos: Option<Vec3>,
+}
+

@@ -1,144 +1,1053 @@
-//! Particle and bone-chain cloth simulation for hair, lekku, skirts, and capes.
+//! Clean-room cloth, lekku, and hair physics simulation.
 //!
-//! Each cloth piece is a set of particles bound to parent skeleton bones, linked
-//! by distance constraints and collided against body capsules. The solver runs
-//! in world space so character movement and turns naturally lag through the
-//! cloth.
+//! Implements the fixed-timestep damped Verlet particle solver, edge spring
+//! and distance projection constraints, three-particle angle springs, body
+//! colliders (plane, sphere, capsule, dual capsule) with tangential friction,
+//! level-of-detail switching, teleport reset, and bone orientation write-back.
+//!
+//! All coordinates, lengths, radii, heights, and gravity vectors are in native
+//! `.gr2` units (1 unit = 10 metres) in the character's skeleton frame.
 
-pub use glam::Vec3;
+pub use glam::{Mat4 as GlamMat4, Quat, Vec3};
 
-/// A 4x4 row-vector transform matrix.
-pub type Mat4 = [[f32; 4]; 4];
-
-/// The identity matrix: a body standing at the world's origin.
-pub const IDENTITY: Mat4 = [
-    [1.0, 0.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 1.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0],
-];
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Bone {
-    pub name: String,
-    /// Index into the skeleton's bones.
-    pub parent: usize,
-    /// Inverse of the parent's rest place, in metres.
-    pub parent_inverse: Mat4,
-    /// Where the particle sits in its parent bone's rest frame, in metres.
-    pub local: [f32; 3],
-    /// Where it sits on the model at rest, in metres.
-    pub rest: [f32; 3],
-    /// How firmly the particle is held to the place its parent bone gives it,
-    /// from 0 (free) to 1 (strongest spring).
-    pub hold: f32,
-    /// When true, the particle is locked to its parent bone's target with
-    /// zero inverse mass.
-    pub pinned: bool,
-    /// Where the particle's bend is measured from: the particle above it in
-    /// its strand, or its parent bone's origin.
-    pub anchor: Anchor,
-    /// Maximum bend angle in radians from the carried rest direction around
-    /// [`Anchor::Particle`]. Values >= `PI` leave the cone unconstrained.
-    pub max_angle: f32,
-}
-
-/// The point a cloth joint turns about.
+/// Rigid bone or character transform in `.gr2` units.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Anchor {
-    Particle(usize),
-    Bone,
+pub struct PoseTransform {
+    pub rot: Quat,
+    pub pos: Vec3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Link {
-    pub a: usize,
-    pub b: usize,
-    /// The distance the two particles keep, in metres.
-    pub rest: f32,
-    /// The longest the link may get, in metres.
-    pub max: f32,
-    /// How much of the error one pass removes, from 0 to 1.
-    pub stiffness: f32,
-}
+impl PoseTransform {
+    pub const IDENTITY: Self = Self {
+        rot: Quat::IDENTITY,
+        pos: Vec3::ZERO,
+    };
 
-/// A body part cloth cannot pass through: a capsule from one skeleton bone's
-/// origin to another's.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Capsule {
-    pub a: usize,
-    pub b: usize,
-    pub radius: f32,
-    /// The radius each particle meets. A particle that sits inside the capsule
-    /// at rest gets a smaller radius so the rest pose stays intact, unless the
-    /// capsule pushes at its full radius (`full`).
-    pub per_particle: Vec<f32>,
-    /// True when every particle meets the whole radius even where it rests
-    /// inside it. A knee's armour is wider than the cloth over it, so the
-    /// cloth has to be lifted off it rather than left where it was authored.
-    pub full: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Cloth {
-    pub bones: Vec<Bone>,
-    pub links: Vec<Link>,
-    pub capsules: Vec<Capsule>,
-    /// How hard the cloth is pulled down, in m/s².
-    pub gravity: f32,
-    /// The file's drag number.
-    pub drag: f32,
-    /// True when the cloth is anchored to the head or neck (hair, lekku,
-    /// tendrils) rather than the torso or hips.
-    pub is_hair: bool,
-}
-
-/// A point under a row-vector matrix, in metres.
-pub fn point(m: &Mat4, p: [f32; 3]) -> Vec3 {
-    Vec3::new(
-        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
-        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
-        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
-    )
-}
-
-/// The translation component of a row-vector matrix.
-pub fn origin(m: &Mat4) -> Vec3 {
-    Vec3::new(m[3][0], m[3][1], m[3][2])
-}
-
-/// Multiply two row-vector 4x4 matrices (`a` then `b`).
-pub fn mul_mat4(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut out = [[0.0; 4]; 4];
-    for (i, row) in out.iter_mut().enumerate() {
-        for (j, cell) in row.iter_mut().enumerate() {
-            *cell = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+    /// Composes `self` (parent) with `child` (local): `parent * child`.
+    #[inline]
+    pub fn mul(self, child: Self) -> Self {
+        Self {
+            rot: (self.rot * child.rot).normalize(),
+            pos: self.pos + self.rot * child.pos,
         }
     }
-    out
-}
 
-/// Invert a rigid 4x4 row-vector matrix.
-pub fn inverse_mat4(m: &Mat4) -> Option<Mat4> {
-    let mat = glam::Mat4::from_cols_array_2d(m);
-    if mat.determinant().abs() < 1e-12 {
-        return None;
+    /// Transforms a point from local space to parent/world space.
+    #[inline]
+    pub fn transform_point(self, p: Vec3) -> Vec3 {
+        self.pos + self.rot * p
     }
-    Some(mat.inverse().to_cols_array_2d())
+
+    /// Inverse of a rigid transform.
+    #[inline]
+    pub fn inverse(self) -> Self {
+        let inv_rot = self.rot.conjugate();
+        Self {
+            rot: inv_rot,
+            pos: -(inv_rot * self.pos),
+        }
+    }
+
+    /// Linearly interpolates position and spherically interpolates rotation,
+    /// falling back to normalized linear interpolation when `dot > 0.996195`.
+    #[inline]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let mut q1 = other.rot;
+        let mut dot = self.rot.dot(q1);
+        if dot < 0.0 {
+            q1 = -q1;
+            dot = -dot;
+        }
+        let rot = if dot > 0.996_195 {
+            self.rot.lerp(q1, t).normalize()
+        } else {
+            self.rot.slerp(q1, t)
+        };
+        Self {
+            rot,
+            pos: self.pos.lerp(other.pos, t),
+        }
+    }
 }
 
-/// The closest point to `p` on the segment from `a` to `b`.
-pub fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+/// Simulation level of detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClothLod {
+    /// 1/64 s substep, 5 constraint iterations, triangle collision.
+    Lod0 = 0,
+    /// 1/32 s substep, 10 constraint iterations, triangle collision.
+    Lod1 = 1,
+    /// 1/64 s substep, 5 constraint iterations, analytic particle collision.
+    Lod2 = 2,
+    /// 1/32 s substep, 10 constraint iterations, analytic particle collision.
+    Lod3 = 3,
+}
+
+impl ClothLod {
+    #[inline]
+    pub fn fixed_dt(self) -> f32 {
+        match self {
+            Self::Lod0 | Self::Lod2 => 1.0 / 64.0,
+            Self::Lod1 | Self::Lod3 => 1.0 / 32.0,
+        }
+    }
+
+    #[inline]
+    pub fn constraint_iters(self) -> usize {
+        match self {
+            Self::Lod0 | Self::Lod2 => 5,
+            Self::Lod1 | Self::Lod3 => 10,
+        }
+    }
+
+    #[inline]
+    pub fn use_particle_collision(self) -> bool {
+        matches!(self, Self::Lod2 | Self::Lod3)
+    }
+}
+
+/// Collider primitive shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColliderType {
+    Plane = 0,
+    Sphere = 1,
+    Capsule = 2,
+    DualCapsule = 3,
+}
+
+/// One cloth bone definition for orientation write-back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothBoneDef {
+    /// Index into the combined pose array (base skeleton + cloth bones).
+    pub bone_idx: usize,
+    /// Unit rest direction vector in bone-local space.
+    pub rest_dir_local: Vec3,
+    /// Start particle index, or `None` when unused.
+    pub start_particle: Option<usize>,
+    /// End particle index, or `None` when unused.
+    pub end_particle: Option<usize>,
+}
+
+/// One simulation particle definition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothParticleDef {
+    /// Index into the combined pose array for the bone driven by this particle.
+    pub bone_idx: usize,
+    pub damping: f32,
+    pub movement_force_factor: f32,
+    pub inv_sim_weight: f32,
+    pub is_pinned: bool,
+    pub is_fully_simulated: bool,
+    pub collider_mask: u32,
+}
+
+/// One particle with a finite collision radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollidableParticleDef {
+    pub particle_idx: usize,
+    pub collider_mask: u32,
+    pub radius: f32,
+}
+
+/// One spring and distance constraint edge between two particles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothEdgeDef {
+    pub node1: usize,
+    pub node2: usize,
+    pub rest_length: f32,
+    pub min_length: f32,
+    pub max_length: f32,
+    pub spring_strength: f32,
+    pub weight_mode: u32,
+}
+
+/// One body collider attached to one or two skeleton bones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothColliderDef {
+    pub local_rot: Quat,
+    pub local_pos: Vec3,
+    /// Primary bone index in the combined pose array.
+    pub bone1_idx: usize,
+    /// Optional secondary bone index for [`ColliderType::DualCapsule`].
+    pub bone2_idx: Option<usize>,
+    pub collider_type: ColliderType,
+    pub radius: f32,
+    pub height: f32,
+    pub friction: f32,
+}
+
+/// One three-particle angular bending spring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothAngleDef {
+    pub node_a: usize,
+    pub node_b: usize,
+    pub node_c: usize,
+    pub spring_strength: f32,
+    pub cos_half_rest_angle: f32,
+    pub weight_a: f32,
+    pub weight_c: f32,
+}
+
+/// One cloth collision triangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClothTriangleDef {
+    pub p0: usize,
+    pub p1: usize,
+    pub p2: usize,
+    pub collider_mask: u32,
+}
+
+/// Complete resolved cloth asset definition ready for simulation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClothDef {
+    pub gravity: Vec3,
+    pub lod_scale: f32,
+    pub has_custom_lod_distances: bool,
+    pub lod_dist_sq: [f32; 4],
+    pub bones: Vec<ClothBoneDef>,
+    pub particles: Vec<ClothParticleDef>,
+    pub collidable_particles: Vec<CollidableParticleDef>,
+    pub edges: Vec<ClothEdgeDef>,
+    pub colliders: Vec<ClothColliderDef>,
+    pub angle_constraints: Vec<ClothAngleDef>,
+    pub triangles: Vec<ClothTriangleDef>,
+}
+
+/// Maximum active colliders per cloth instance (matches 32-bit collider bitmask limit).
+pub const MAX_COLLIDERS: usize = 31;
+
+/// Sentinel bone index representing the virtual ground bone (`vfx_groundbone`),
+/// which evaluates to [`PoseTransform::IDENTITY`] at the character's feet.
+pub const GROUND_BONE_IDX: usize = usize::MAX;
+
+/// Edge spring force distribution weights `(node1, node2)` per weight mode `0..=5`.
+const SPRING_WEIGHTS: [(f32, f32); 6] = [
+    (0.0, -1.0),
+    (1.0, -1.0),
+    (1.0, -1.0),
+    (1.0, -1.0),
+    (1.0, 0.0),
+    (0.0, 0.0),
+];
+
+/// Edge distance projection weights `(node1, node2)` per weight mode `0..=5`.
+const PROJ_WEIGHTS: [(f32, f32); 6] = [
+    (0.0, -1.0),
+    (0.25, -0.75),
+    (0.5, -0.5),
+    (0.75, -0.25),
+    (1.0, 0.0),
+    (0.0, 0.0),
+];
+
+/// Squared translation jump threshold triggering a simulation reset (`0.4^2` in `.gr2` units).
+const RESET_DIST_SQ: f32 = 0.4 * 0.4;
+
+/// Rotation jump threshold in radians triggering a simulation reset.
+const RESET_ANGLE_RAD: f32 = 1.0;
+
+/// Minimum squared particle displacement per substep required for collider friction.
+const FRICTION_DISP_SQ_EPS: f32 = 0.0001 * 0.0001;
+
+/// Minimum squared arm length for angle constraints.
+const ANGLE_ARM_LEN_SQ_EPS: f32 = 0.0001;
+
+#[derive(Debug, Clone, Copy)]
+struct RuntimeCollider {
+    def: ClothColliderDef,
+    initialized: bool,
+    cur_rot: Quat,
+    cur_pos: Vec3,
+    prev_rot: Quat,
+    prev_pos: Vec3,
+    inv_prev_rot: Quat,
+    inv_prev_pos: Vec3,
+    /// Primary endpoint (or sphere center / plane origin) in model space.
+    p0: Vec3,
+    /// Secondary endpoint for capsules and dual capsules in model space.
+    p1: Vec3,
+    /// Plane normal (`+Y` rotated by `cur_rot`) for plane colliders.
+    plane_normal: Vec3,
+    /// Dynamic height (updated every substep for dual capsules).
+    height: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl RuntimeCollider {
+    fn new(def: ClothColliderDef) -> Self {
+        Self {
+            def,
+            initialized: false,
+            cur_rot: Quat::IDENTITY,
+            cur_pos: Vec3::ZERO,
+            prev_rot: Quat::IDENTITY,
+            prev_pos: Vec3::ZERO,
+            inv_prev_rot: Quat::IDENTITY,
+            inv_prev_pos: Vec3::ZERO,
+            p0: Vec3::ZERO,
+            p1: Vec3::ZERO,
+            plane_normal: Vec3::Y,
+            height: def.height,
+            aabb_min: Vec3::splat(f32::MAX),
+            aabb_max: Vec3::splat(f32::MIN),
+        }
+    }
+
+    fn update(&mut self, anim_pose: &[PoseTransform]) {
+        let b1 = anim_pose
+            .get(self.def.bone1_idx)
+            .copied()
+            .unwrap_or(PoseTransform::IDENTITY);
+        let new_rot = (b1.rot * self.def.local_rot).normalize();
+        let new_pos = b1.pos + b1.rot * self.def.local_pos;
+
+        if !self.initialized {
+            self.prev_rot = new_rot;
+            self.prev_pos = new_pos;
+            self.initialized = true;
+        } else {
+            self.prev_rot = self.cur_rot;
+            self.prev_pos = self.cur_pos;
+        }
+        self.inv_prev_rot = self.prev_rot.conjugate();
+        self.inv_prev_pos = -(self.inv_prev_rot * self.prev_pos);
+        self.cur_rot = new_rot;
+        self.cur_pos = new_pos;
+
+        let r = Vec3::splat(self.def.radius);
+        match self.def.collider_type {
+            ColliderType::Plane => {
+                self.p0 = new_pos;
+                self.p1 = new_pos;
+                self.plane_normal = (new_rot * Vec3::Y).normalize_or_zero();
+                self.aabb_min = Vec3::splat(-1e6);
+                self.aabb_max = Vec3::splat(1e6);
+            }
+            ColliderType::Sphere => {
+                self.p0 = new_pos;
+                self.p1 = new_pos;
+                self.aabb_min = new_pos - r;
+                self.aabb_max = new_pos + r;
+            }
+            ColliderType::Capsule => {
+                let half = new_rot * Vec3::new(0.0, self.def.height * 0.5, 0.0);
+                self.p0 = new_pos + half;
+                self.p1 = new_pos - half;
+                self.height = self.def.height;
+                self.aabb_min = self.p0.min(self.p1) - r;
+                self.aabb_max = self.p0.max(self.p1) + r;
+            }
+            ColliderType::DualCapsule => {
+                let b2 = self
+                    .def
+                    .bone2_idx
+                    .and_then(|idx| anim_pose.get(idx).copied())
+                    .unwrap_or(PoseTransform::IDENTITY);
+                self.p0 = new_pos;
+                self.p1 = b2.pos + b2.rot * self.def.local_pos;
+                self.height = (self.p1 - self.p0).length();
+                self.aabb_min = self.p0.min(self.p1) - r;
+                self.aabb_max = self.p0.max(self.p1) + r;
+            }
+        }
+    }
+}
+
+/// Live simulation state for one cloth piece.
+#[derive(Debug, Clone)]
+pub struct ClothSim {
+    pub def: ClothDef,
+    /// Current particle positions in `.gr2` units (skeleton space).
+    pub pos: Vec<Vec3>,
+    /// Previous substep particle positions in `.gr2` units (skeleton space).
+    pub prev_pos: Vec<Vec3>,
+    /// Runtime angle constraints (with `cos_half_rest_angle` recomputed on `init`).
+    angle_constraints: Vec<ClothAngleDef>,
+    /// Runtime colliders (clamped to [`MAX_COLLIDERS`]).
+    colliders: Vec<RuntimeCollider>,
+    /// Per-particle bitmask of colliders hit during the current substep.
+    hit_mask_cur: Vec<u32>,
+    /// Per-particle bitmask of colliders hit during the previous substep.
+    hit_mask_prev: Vec<u32>,
+    /// Active level of detail.
+    lod: ClothLod,
+    /// Fixed timestep accumulator in seconds.
+    accum: f32,
+    /// Whether `init` has run.
+    initialized: bool,
+    /// Character world transform from the previous frame.
+    prev_world: PoseTransform,
+    /// Animated pose from the previous frame.
+    prev_anim_pose: Vec<PoseTransform>,
+    /// Reusable force buffer (zero heap allocations per substep).
+    scratch_forces: Vec<Vec3>,
+    /// Reusable interpolated animated pose buffer.
+    scratch_pose: Vec<PoseTransform>,
+    /// Reusable write-back target direction per particle.
+    scratch_writeback_dir: Vec<Option<(Vec3, Vec3)>>,
+}
+
+impl ClothSim {
+    /// Creates a new uninitialized cloth simulator from `def`.
+    pub fn new(def: ClothDef) -> Self {
+        let n = def.particles.len();
+        let angle_constraints = def.angle_constraints.clone();
+        let colliders = def
+            .colliders
+            .iter()
+            .take(MAX_COLLIDERS)
+            .copied()
+            .map(RuntimeCollider::new)
+            .collect();
+        Self {
+            def,
+            pos: vec![Vec3::ZERO; n],
+            prev_pos: vec![Vec3::ZERO; n],
+            angle_constraints,
+            colliders,
+            hit_mask_cur: vec![0; n],
+            hit_mask_prev: vec![0; n],
+            lod: ClothLod::Lod0,
+            accum: 0.0,
+            initialized: false,
+            prev_world: PoseTransform::IDENTITY,
+            prev_anim_pose: Vec::new(),
+            scratch_forces: vec![Vec3::ZERO; n],
+            scratch_pose: Vec::new(),
+            scratch_writeback_dir: vec![None; n],
+        }
+    }
+
+    /// Returns the currently active level of detail.
+    pub fn lod(&self) -> ClothLod {
+        self.lod
+    }
+
+    /// Selects the level of detail from the squared camera distance (in `.gr2` units squared).
+    /// Returns `None` when the cloth is too far away to simulate.
+    pub fn select_lod(&self, cam_dist_sq: f32) -> Option<ClothLod> {
+        if self.def.has_custom_lod_distances {
+            if cam_dist_sq < self.def.lod_dist_sq[0] {
+                Some(ClothLod::Lod0)
+            } else if cam_dist_sq < self.def.lod_dist_sq[1] {
+                Some(ClothLod::Lod1)
+            } else if cam_dist_sq < self.def.lod_dist_sq[2] {
+                Some(ClothLod::Lod2)
+            } else if cam_dist_sq < self.def.lod_dist_sq[3] {
+                Some(ClothLod::Lod3)
+            } else {
+                None
+            }
+        } else {
+            let ratio = self.def.lod_scale / cam_dist_sq.max(1e-12);
+            if ratio > 0.003 {
+                Some(ClothLod::Lod0)
+            } else if ratio > 0.0015 {
+                Some(ClothLod::Lod1)
+            } else if ratio > 0.0008 {
+                Some(ClothLod::Lod2)
+            } else if ratio > 0.0003 {
+                Some(ClothLod::Lod3)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Sets the active level of detail directly.
+    pub fn set_lod(&mut self, lod: ClothLod) {
+        self.lod = lod;
+    }
+
+    /// Initializes particle positions from `anim_pose` and recomputes rest half-angles.
+    pub fn init(&mut self, anim_pose: &[PoseTransform], world: PoseTransform) {
+        for (i, p) in self.def.particles.iter().enumerate() {
+            let pos = anim_pose
+                .get(p.bone_idx)
+                .map(|t| t.pos)
+                .unwrap_or(Vec3::ZERO);
+            self.pos[i] = pos;
+            self.prev_pos[i] = pos;
+            self.hit_mask_cur[i] = 0;
+            self.hit_mask_prev[i] = 0;
+        }
+        for ang in &mut self.angle_constraints {
+            if let (Some(&pa), Some(&pb), Some(&pc)) = (
+                self.pos.get(ang.node_a),
+                self.pos.get(ang.node_b),
+                self.pos.get(ang.node_c),
+            ) {
+                let va = (pa - pb).normalize_or_zero();
+                let vc = (pc - pb).normalize_or_zero();
+                if va.length_squared() > 0.0 && vc.length_squared() > 0.0 {
+                    let half_angle = 0.5 * va.dot(vc).clamp(-1.0, 1.0).acos();
+                    ang.cos_half_rest_angle = half_angle.cos();
+                }
+            }
+        }
+        for c in &mut self.colliders {
+            c.initialized = false;
+        }
+        self.prev_world = world;
+        self.prev_anim_pose.clear();
+        self.prev_anim_pose.extend_from_slice(anim_pose);
+        self.accum = 0.0;
+        self.initialized = true;
+    }
+
+    /// Locks every particle directly to its animated bone pose with zero velocity.
+    pub fn snap_to_pose(&mut self, anim_pose: &[PoseTransform], world: PoseTransform) {
+        self.init(anim_pose, world);
+    }
+
+    /// Resets particle positions by transporting them from the previous pose into the
+    /// current pose with zero velocity (used on teleport, sharp turns, or frame spikes).
+    pub fn reset(&mut self, anim_pose: &[PoseTransform], world: PoseTransform) {
+        for (i, p) in self.def.particles.iter().enumerate() {
+            let prev_bone = self
+                .prev_anim_pose
+                .get(p.bone_idx)
+                .copied()
+                .unwrap_or(PoseTransform::IDENTITY);
+            let cur_bone = anim_pose
+                .get(p.bone_idx)
+                .copied()
+                .unwrap_or(PoseTransform::IDENTITY);
+            let local = prev_bone.rot.conjugate() * (self.pos[i] - prev_bone.pos);
+            let new_pos = cur_bone.pos + cur_bone.rot * local;
+            self.pos[i] = new_pos;
+            self.prev_pos[i] = new_pos;
+            self.hit_mask_cur[i] = 0;
+            self.hit_mask_prev[i] = 0;
+        }
+        for c in &mut self.colliders {
+            c.initialized = false;
+        }
+        self.prev_world = world;
+        self.prev_anim_pose.clear();
+        self.prev_anim_pose.extend_from_slice(anim_pose);
+        self.accum = self.lod.fixed_dt() + 0.0001;
+    }
+
+    /// Advances the simulation by `dt` seconds given the current animated skeleton
+    /// pose, character world transform, and optional squared camera distance (in
+    /// `.gr2` units squared) for automatic LOD selection.
+    pub fn update(
+        &mut self,
+        anim_pose: &[PoseTransform],
+        world: PoseTransform,
+        dt: f32,
+        cam_dist_sq: Option<f32>,
+    ) {
+        if self.pos.is_empty() || !(dt > 0.0 && dt.is_finite()) {
+            return;
+        }
+        if let Some(dist_sq) = cam_dist_sq {
+            match self.select_lod(dist_sq) {
+                Some(lod) => self.lod = lod,
+                None => {
+                    self.snap_to_pose(anim_pose, world);
+                    return;
+                }
+            }
+        }
+        if !self.initialized || self.prev_anim_pose.len() != anim_pose.len() {
+            self.init(anim_pose, world);
+            return;
+        }
+
+        let fixed_dt = self.lod.fixed_dt();
+        self.accum += dt;
+
+        // Check teleport, sharp rotation, or accumulator overflow reset conditions.
+        let dist_sq = (world.pos - self.prev_world.pos).length_squared();
+        let rot_dot = world.rot.dot(self.prev_world.rot).abs().min(1.0);
+        let rot_angle = 2.0 * rot_dot.acos();
+        if dist_sq > RESET_DIST_SQ || rot_angle > RESET_ANGLE_RAD || self.accum > fixed_dt * 8.0 {
+            self.reset(anim_pose, world);
+        }
+
+        let steps = (self.accum / fixed_dt).floor() as usize;
+        if steps == 0 {
+            return;
+        }
+        self.accum -= steps as f32 * fixed_dt;
+
+        let mut sub_prev_world = self.prev_world;
+        self.scratch_pose.resize(anim_pose.len(), PoseTransform::IDENTITY);
+
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let sub_world = self.prev_world.lerp(world, t);
+            for (dst, (a, b)) in self
+                .scratch_pose
+                .iter_mut()
+                .zip(self.prev_anim_pose.iter().zip(anim_pose.iter()))
+            {
+                *dst = a.lerp(*b, t);
+            }
+
+            // Stage 1: Update colliders.
+            for c in &mut self.colliders {
+                c.update(&self.scratch_pose);
+            }
+
+            // Stage 2: Force accumulation and damped Verlet integration.
+            self.forces_and_verlet(fixed_dt, sub_prev_world, sub_world);
+
+            // Stage 3: Edge distance projection and collision resolution.
+            self.constraints_and_collisions();
+
+            sub_prev_world = sub_world;
+        }
+
+        self.prev_world = world;
+        self.prev_anim_pose.clear();
+        self.prev_anim_pose.extend_from_slice(anim_pose);
+    }
+
+    fn forces_and_verlet(
+        &mut self,
+        fixed_dt: f32,
+        sub_prev_world: PoseTransform,
+        sub_world: PoseTransform,
+    ) {
+        self.scratch_forces.fill(Vec3::ZERO);
+
+        // Edge springs.
+        for edge in &self.def.edges {
+            let p1 = self.pos[edge.node1];
+            let p2 = self.pos[edge.node2];
+            let delta = p2 - p1;
+            let len = delta.length();
+            if len <= 1e-6 {
+                continue;
+            }
+            let dir = delta / len;
+            let force = dir * ((len.min(1.0) - edge.rest_length) * edge.spring_strength);
+            let (w1, w2) = SPRING_WEIGHTS[(edge.weight_mode as usize).min(5)];
+            self.scratch_forces[edge.node1] += force * w1;
+            self.scratch_forces[edge.node2] += force * w2;
+        }
+
+        // Angle springs.
+        for ang in &self.angle_constraints {
+            let pb = self.pos[ang.node_b];
+            let da = self.pos[ang.node_a] - pb;
+            let dc = self.pos[ang.node_c] - pb;
+            if da.length_squared() <= ANGLE_ARM_LEN_SQ_EPS
+                || dc.length_squared() <= ANGLE_ARM_LEN_SQ_EPS
+            {
+                continue;
+            }
+            let va = da.normalize();
+            let vc = dc.normalize();
+            let d = va.dot(vc);
+            let ta = (va * d - vc).normalize_or_zero();
+            let tc = (vc * d - va).normalize_or_zero();
+            let bisector = ((va + vc) * 0.5).normalize_or_zero();
+            let mag = (bisector.dot(va) - ang.cos_half_rest_angle) * ang.spring_strength;
+            self.scratch_forces[ang.node_a] += ta * (mag * ang.weight_a);
+            self.scratch_forces[ang.node_c] += tc * (mag * ang.weight_c);
+        }
+
+        // Per-particle damped Verlet integration.
+        let dt_sq = fixed_dt * fixed_dt;
+        let inv_dt = 1.0 / fixed_dt;
+        let inv_cur_world_rot = sub_world.rot.conjugate();
+
+        for i in 0..self.def.particles.len() {
+            let p = self.def.particles[i];
+            let cur = self.pos[i];
+            let prev = self.prev_pos[i];
+
+            self.hit_mask_prev[i] = self.hit_mask_cur[i];
+            self.hit_mask_cur[i] = 0;
+
+            if p.is_pinned {
+                let anim_pos = self
+                    .scratch_pose
+                    .get(p.bone_idx)
+                    .map(|t| t.pos)
+                    .unwrap_or(cur);
+                self.prev_pos[i] = cur;
+                self.pos[i] = anim_pos;
+                continue;
+            }
+
+            // Character movement inertia.
+            let prev_world_of_old = sub_prev_world.transform_point(prev);
+            let cur_world_of_old = sub_world.transform_point(prev);
+            let inertia = (inv_cur_world_rot * (prev_world_of_old - cur_world_of_old))
+                * (4.0 * inv_dt * p.movement_force_factor);
+
+            let mut accel = self.def.gravity + self.scratch_forces[i] + inertia;
+
+            // Collider tangential friction for colliders contacted on the previous substep.
+            let disp_sq = (cur - prev).length_squared();
+            let hit_prev = self.hit_mask_prev[i];
+            if disp_sq > FRICTION_DISP_SQ_EPS && hit_prev != 0 {
+                for (ci, coll) in self.colliders.iter().enumerate() {
+                    if (hit_prev & (1u32 << ci)) == 0 {
+                        continue;
+                    }
+                    // Transform `prev` into collider's previous local frame, then into its current model frame.
+                    let prev_local = coll.inv_prev_rot * prev + coll.inv_prev_pos;
+                    let carried = coll.cur_pos + coll.cur_rot * prev_local;
+                    let rel = cur - carried;
+                    let normal = collider_outward_normal(coll, cur);
+                    let tangent = rel - normal * rel.dot(normal);
+                    accel += tangent * (-10.0 * inv_dt * coll.def.friction);
+                }
+            }
+
+            let k = 1.0 - p.damping;
+            let mut next = cur * (1.0 + k) - prev * k + accel * dt_sq;
+
+            if !p.is_fully_simulated {
+                let anim_pos = self
+                    .scratch_pose
+                    .get(p.bone_idx)
+                    .map(|t| t.pos)
+                    .unwrap_or(next);
+                next = next * (1.0 - p.inv_sim_weight) + anim_pos * p.inv_sim_weight;
+            }
+
+            self.prev_pos[i] = cur;
+            self.pos[i] = next;
+        }
+    }
+
+    fn constraints_and_collisions(&mut self) {
+        // 1. Edge distance projection.
+        let iters = self.lod.constraint_iters();
+        for _ in 0..iters {
+            for edge in &self.def.edges {
+                let p1 = self.pos[edge.node1];
+                let p2 = self.pos[edge.node2];
+                let delta = p2 - p1;
+                let dist_sq = delta.length_squared();
+                let max_sq = edge.max_length * edge.max_length;
+                let min_sq = edge.min_length * edge.min_length;
+                let target_sq = if dist_sq > max_sq {
+                    max_sq
+                } else if dist_sq < min_sq {
+                    min_sq
+                } else {
+                    continue;
+                };
+                if dist_sq <= 1e-12 {
+                    continue;
+                }
+                let corr = delta * (1.0 - (target_sq / dist_sq).sqrt());
+                let (w1, w2) = PROJ_WEIGHTS[(edge.weight_mode as usize).min(5)];
+                self.pos[edge.node1] = p1 + corr * w1;
+                self.pos[edge.node2] = p2 + corr * w2;
+            }
+        }
+
+        // 2. Triangle collision (LOD 0 / 1) or analytic particle collision (LOD 2 / 3).
+        if !self.colliders.is_empty() {
+            if self.lod.use_particle_collision() {
+                self.resolve_particle_collisions();
+            } else {
+                self.resolve_triangle_collisions();
+            }
+        }
+
+        // 3. Particle-radius collision (all LODs).
+        if !self.def.collidable_particles.is_empty() && !self.colliders.is_empty() {
+            self.resolve_collidable_particle_collisions();
+        }
+    }
+
+    fn resolve_triangle_collisions(&mut self) {
+        for tri in &self.def.triangles {
+            let mask = tri.collider_mask;
+            if mask == 0 {
+                continue;
+            }
+            let idxs = [tri.p0, tri.p1, tri.p2];
+            let unpinned = [
+                !self.def.particles[idxs[0]].is_pinned,
+                !self.def.particles[idxs[1]].is_pinned,
+                !self.def.particles[idxs[2]].is_pinned,
+            ];
+            let unpinned_count = unpinned.iter().filter(|&&u| u).count();
+            if unpinned_count == 0 {
+                continue;
+            }
+
+            let mut a = self.pos[idxs[0]];
+            let mut b = self.pos[idxs[1]];
+            let mut c = self.pos[idxs[2]];
+            let tri_min = a.min(b).min(c);
+            let tri_max = a.max(b).max(c);
+
+            for (ci, coll) in self.colliders.iter().enumerate() {
+                let bit = 1u32 << ci;
+                if (mask & bit) == 0 {
+                    continue;
+                }
+                if tri_max.cmplt(coll.aabb_min).any() || tri_min.cmpgt(coll.aabb_max).any() {
+                    continue;
+                }
+                if let Some(push) = triangle_vs_collider_push(a, b, c, coll) {
+                    let share = push / unpinned_count as f32;
+                    for (slot, &idx) in idxs.iter().enumerate() {
+                        if unpinned[slot] {
+                            self.pos[idx] += share;
+                            self.hit_mask_cur[idx] |= bit;
+                        }
+                    }
+                    a = self.pos[idxs[0]];
+                    b = self.pos[idxs[1]];
+                    c = self.pos[idxs[2]];
+                }
+            }
+        }
+    }
+
+    fn resolve_particle_collisions(&mut self) {
+        for i in 0..self.def.particles.len() {
+            let p = self.def.particles[i];
+            if p.is_pinned || p.collider_mask == 0 {
+                continue;
+            }
+            let mut pos = self.pos[i];
+            for (ci, coll) in self.colliders.iter().enumerate() {
+                let bit = 1u32 << ci;
+                if (p.collider_mask & bit) == 0 {
+                    continue;
+                }
+                if pos.cmplt(coll.aabb_min).any() || pos.cmpgt(coll.aabb_max).any() {
+                    continue;
+                }
+                if let Some(push) = point_vs_collider_push(pos, coll, coll.def.radius) {
+                    pos += push;
+                    self.hit_mask_cur[i] |= bit;
+                }
+            }
+            self.pos[i] = pos;
+        }
+    }
+
+    fn resolve_collidable_particle_collisions(&mut self) {
+        for cp in &self.def.collidable_particles {
+            let idx = cp.particle_idx;
+            if self.def.particles[idx].is_pinned || cp.collider_mask == 0 {
+                continue;
+            }
+            let mut pos = self.pos[idx];
+            let pr = Vec3::splat(cp.radius);
+            for (ci, coll) in self.colliders.iter().enumerate() {
+                let bit = 1u32 << ci;
+                if (cp.collider_mask & bit) == 0 {
+                    continue;
+                }
+                if (pos + pr).cmplt(coll.aabb_min).any() || (pos - pr).cmpgt(coll.aabb_max).any() {
+                    continue;
+                }
+                let combined_r = cp.radius + coll.def.radius;
+                if let Some(push) = point_vs_collider_push(pos, coll, combined_r) {
+                    pos += push;
+                    self.hit_mask_cur[idx] |= bit;
+                }
+            }
+            self.pos[idx] = pos;
+        }
+    }
+
+    /// Computes the final model-space `(rot, pos)` transform for every particle's
+    /// driven cloth bone, applying shortest-arc orientation write-back for each
+    /// cloth bone that names a `start_particle` and `end_particle`.
+    pub fn bone_transforms(&mut self, anim_pose: &[PoseTransform]) -> Vec<(usize, PoseTransform)> {
+        self.scratch_writeback_dir.fill(None);
+        for bone in &self.def.bones {
+            if let (Some(sp), Some(ep)) = (bone.start_particle, bone.end_particle)
+                && sp < self.pos.len()
+                && ep < self.pos.len()
+            {
+                let sim_dir = (self.pos[ep] - self.pos[sp]).normalize_or_zero();
+                if sim_dir.length_squared() > 0.0 {
+                    self.scratch_writeback_dir[sp] = Some((sim_dir, bone.rest_dir_local));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(self.def.particles.len());
+        for (i, p) in self.def.particles.iter().enumerate() {
+            let anim = anim_pose
+                .get(p.bone_idx)
+                .copied()
+                .unwrap_or(PoseTransform::IDENTITY);
+            let mut rot = anim.rot;
+            if let Some((sim_dir, rest_dir_local)) = self.scratch_writeback_dir[i] {
+                let expected_dir = (rot * rest_dir_local).normalize_or_zero();
+                if expected_dir.length_squared() > 0.0 && expected_dir.dot(sim_dir) < 0.9999 {
+                    let delta = Quat::from_rotation_arc(expected_dir, sim_dir);
+                    rot = (delta * rot).normalize();
+                }
+            }
+            out.push((
+                p.bone_idx,
+                PoseTransform {
+                    rot,
+                    pos: self.pos[i],
+                },
+            ));
+        }
+        out
+    }
+}
+
+/// Outward surface normal of `coll` at point `p`, used to project tangential friction.
+fn collider_outward_normal(coll: &RuntimeCollider, p: Vec3) -> Vec3 {
+    match coll.def.collider_type {
+        ColliderType::Plane => coll.plane_normal,
+        ColliderType::Sphere => (p - coll.p0).normalize_or_zero(),
+        ColliderType::Capsule | ColliderType::DualCapsule => {
+            let on = closest_point_on_segment(p, coll.p0, coll.p1);
+            (p - on).normalize_or_zero()
+        }
+    }
+}
+
+/// Analytic push-out vector for a single point against a collider with effective radius `radius`.
+fn point_vs_collider_push(p: Vec3, coll: &RuntimeCollider, radius: f32) -> Option<Vec3> {
+    match coll.def.collider_type {
+        ColliderType::Plane => {
+            let dist = (p - coll.p0).dot(coll.plane_normal);
+            if dist < radius {
+                Some(coll.plane_normal * (radius - dist))
+            } else {
+                None
+            }
+        }
+        ColliderType::Sphere => {
+            let delta = p - coll.p0;
+            let dist_sq = delta.length_squared();
+            if dist_sq < radius * radius {
+                let dist = dist_sq.sqrt();
+                let dir = if dist > 1e-6 { delta / dist } else { Vec3::Y };
+                Some(dir * (radius - dist))
+            } else {
+                None
+            }
+        }
+        ColliderType::Capsule | ColliderType::DualCapsule => {
+            let on = closest_point_on_segment(p, coll.p0, coll.p1);
+            let delta = p - on;
+            let dist_sq = delta.length_squared();
+            if dist_sq < radius * radius {
+                let dist = dist_sq.sqrt();
+                let dir = if dist > 1e-6 { delta / dist } else { Vec3::Y };
+                Some(dir * (radius - dist))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Closest-point push-out vector for triangle `(a, b, c)` against `coll`.
+fn triangle_vs_collider_push(a: Vec3, b: Vec3, c: Vec3, coll: &RuntimeCollider) -> Option<Vec3> {
+    let radius = coll.def.radius;
+    match coll.def.collider_type {
+        ColliderType::Plane => {
+            let da = (a - coll.p0).dot(coll.plane_normal);
+            let db = (b - coll.p0).dot(coll.plane_normal);
+            let dc = (c - coll.p0).dot(coll.plane_normal);
+            let min_d = da.min(db).min(dc);
+            if min_d < radius {
+                Some(coll.plane_normal * (radius - min_d))
+            } else {
+                None
+            }
+        }
+        ColliderType::Sphere => {
+            let on_tri = closest_point_on_triangle(coll.p0, a, b, c);
+            let delta = on_tri - coll.p0;
+            let dist_sq = delta.length_squared();
+            if dist_sq < radius * radius {
+                let dist = dist_sq.sqrt();
+                let dir = if dist > 1e-6 { delta / dist } else { Vec3::Y };
+                Some(dir * (radius - dist))
+            } else {
+                None
+            }
+        }
+        ColliderType::Capsule | ColliderType::DualCapsule => {
+            let (on_tri, on_seg) = closest_triangle_segment(a, b, c, coll.p0, coll.p1);
+            let delta = on_tri - on_seg;
+            let dist_sq = delta.length_squared();
+            if dist_sq < radius * radius {
+                let dist = dist_sq.sqrt();
+                let dir = if dist > 1e-6 { delta / dist } else { Vec3::Y };
+                Some(dir * (radius - dist))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[inline]
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b - a;
-    let length = ab.dot(ab);
-    if length < 1e-10 {
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-12 {
         return a;
     }
-    let t = ((p - a).dot(ab) / length).clamp(0.0, 1.0);
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     a + ab * t
 }
 
-/// The closest points `(c1, c2)` on segments `(p1, q1)` and `(p2, q2)`.
+/// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
+/// Closest points `(on_seg1, on_seg2)` between two line segments.
 fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     let d1 = q1 - p1;
     let d2 = q2 - p2;
@@ -146,18 +1055,18 @@ fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     let a = d1.dot(d1);
     let e = d2.dot(d2);
     let f = d2.dot(r);
-    let (s, t) = if a <= 1e-10 && e <= 1e-10 {
+    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
         (0.0, 0.0)
-    } else if a <= 1e-10 {
+    } else if a <= 1e-12 {
         (0.0, (f / e).clamp(0.0, 1.0))
     } else {
         let c = d1.dot(r);
-        if e <= 1e-10 {
+        if e <= 1e-12 {
             ((-c / a).clamp(0.0, 1.0), 0.0)
         } else {
             let b = d1.dot(d2);
             let denom = a * e - b * b;
-            let mut s = if denom != 0.0 {
+            let mut s = if denom.abs() > 1e-12 {
                 ((b * f - c * e) / denom).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -176,613 +1085,242 @@ fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     (p1 + d1 * s, p2 + d2 * t)
 }
 
-/// Rotate a direction vector by the linear 3x3 part of a row-vector `Mat4`.
-fn rot_vec(m: &Mat4, v: Vec3) -> Vec3 {
-    Vec3::new(
-        m[0][0] * v.x + m[1][0] * v.y + m[2][0] * v.z,
-        m[0][1] * v.x + m[1][1] * v.y + m[2][1] * v.z,
-        m[0][2] * v.x + m[1][2] * v.y + m[2][2] * v.z,
-    )
-}
-
-/// The row-vector matrix that turns direction `from` onto direction `to` by
-/// the shortest arc. Both must be of length 1.
-fn swing(from: Vec3, to: Vec3) -> Mat4 {
-    let axis = from.cross(to);
-    let cos = from.dot(to).clamp(-1.0, 1.0);
-    let sin = axis.length();
-    if sin < 1e-6 {
-        return IDENTITY;
-    }
-    let k = axis * (1.0 / sin);
-    let c1 = 1.0 - cos;
-    let (x, y, z) = (k.x, k.y, k.z);
-    let r = [
-        [cos + x * x * c1, x * y * c1 - z * sin, x * z * c1 + y * sin],
-        [y * x * c1 + z * sin, cos + y * y * c1, y * z * c1 - x * sin],
-        [z * x * c1 - y * sin, z * y * c1 + x * sin, cos + z * z * c1],
-    ];
-    let mut m = IDENTITY;
-    for (i, row) in m.iter_mut().take(3).enumerate() {
-        for (j, slot) in row.iter_mut().take(3).enumerate() {
-            *slot = r[j][i];
-        }
-    }
-    m
-}
-
-/// One cloth being stepped: where each particle is, and where it was.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sim {
-    pub cloth: Cloth,
-    /// Each particle's place now, in world metres.
-    pub pos: Vec<Vec3>,
-    vel: Vec<Vec3>,
-    /// The body's model-to-world place at the last step, and its inverse.
-    world: Mat4,
-    to_model: Mat4,
-    started: bool,
-    /// Each particle's target at the last step, in world metres.
-    last: Vec<Vec3>,
-    /// How hard a particle with a full hold is pulled to its parent's place,
-    /// per s².
-    pub spring: f32,
-    /// How quickly a particle's own motion dies away, per second.
-    pub damping: f32,
-    /// Constraint passes each step.
-    pub passes: usize,
-    /// The longest single step, in seconds; a longer frame is split.
-    pub max_step: f32,
-    /// How far a particle may trail its target before it is pulled straight
-    /// back, in metres. Stops a teleport from flinging the cloth.
-    pub max_lag: f32,
-    /// Precomputed per-bone values: parent rest origin (for `Anchor::Bone`),
-    /// inverse-mass weight, and `(cos, sin)` of `max_angle`.
-    parent_rest_origin: Vec<Vec3>,
-    inv_weight: Vec<f32>,
-    angle_cos_sin: Vec<(f32, f32)>,
-    /// Precomputed max reach radius per body capsule.
-    capsule_reaches: Vec<f32>,
-    /// Reusable per-frame scratch buffers (zero heap allocations in `step`).
-    scratch_targets: Vec<Vec3>,
-    scratch_old_targets: Vec<Vec3>,
-    scratch_predicted: Vec<Vec3>,
-    scratch_base_vel: Vec<Vec3>,
-    scratch_ends: Vec<(Vec3, Vec3)>,
-    scratch_carried: Vec<Option<Vec3>>,
-}
-
-impl Sim {
-    pub fn new(cloth: Cloth) -> Sim {
-        let pos: Vec<Vec3> = cloth
-            .bones
-            .iter()
-            .map(|b| Vec3::from_array(b.rest))
-            .collect();
-        // Hair is short and light: a tip that trails a hand's width off its
-        // target reads as hair floating away from the head, so it may lag
-        // only a few centimetres. A cape or a robe may swing further, but a
-        // metre of lag let it pass through the body during a fast turn.
-        let (spring, damping, max_lag) = if cloth.is_hair {
-            (260.0, 26.0, 0.06)
-        } else {
-            (200.0, 20.0, 0.3)
-        };
-        let n = pos.len();
-        let parent_rest_origin: Vec<Vec3> = cloth
-            .bones
-            .iter()
-            .map(|b| {
-                let parent_rest = inverse_mat4(&b.parent_inverse).unwrap_or(IDENTITY);
-                origin(&parent_rest)
-            })
-            .collect();
-        let inv_weight: Vec<f32> = cloth
-            .bones
-            .iter()
-            .map(|b| {
-                if b.pinned {
-                    0.0
-                } else {
-                    (1.0 - b.hold * 0.8).max(0.05)
-                }
-            })
-            .collect();
-        let angle_cos_sin: Vec<(f32, f32)> = cloth
-            .bones
-            .iter()
-            .map(|b| (b.max_angle.cos(), b.max_angle.sin()))
-            .collect();
-        let capsule_reaches: Vec<f32> = cloth
-            .capsules
-            .iter()
-            .map(|c| c.per_particle.iter().copied().fold(0.0, f32::max))
-            .collect();
-        let cap_len = cloth.capsules.len();
-        Sim {
-            vel: vec![Vec3::ZERO; n],
-            pos,
-            cloth,
-            world: IDENTITY,
-            to_model: IDENTITY,
-            started: false,
-            last: Vec::new(),
-            spring,
-            damping,
-            passes: 4,
-            max_step: 1.0 / 120.0,
-            max_lag,
-            parent_rest_origin,
-            inv_weight,
-            angle_cos_sin,
-            capsule_reaches,
-            scratch_targets: Vec::with_capacity(n),
-            scratch_old_targets: Vec::with_capacity(n),
-            scratch_predicted: vec![Vec3::ZERO; n],
-            scratch_base_vel: vec![Vec3::ZERO; n],
-            scratch_ends: Vec::with_capacity(cap_len),
-            scratch_carried: Vec::with_capacity(n),
-        }
-    }
-
-    /// The joint matrix for each cloth bone under `posed`, in the model's
-    /// own frame.
-    pub fn joint_places(&self, posed: &[Mat4]) -> Vec<Mat4> {
-        let model: Vec<Vec3> = self
-            .pos
-            .iter()
-            .map(|p| point(&self.to_model, p.to_array()))
-            .collect();
-        self.cloth
-            .bones
-            .iter()
-            .enumerate()
-            .map(|(i, bone)| {
-                let carried = mul_mat4(&posed[bone.parent], &bone.parent_inverse);
-                let (rest_from, now_from) = match bone.anchor {
-                    Anchor::Particle(a) => (Vec3::from_array(self.cloth.bones[a].rest), model[a]),
-                    Anchor::Bone => (self.parent_rest_origin[i], origin(&posed[bone.parent])),
-                };
-                let rest_dir = Vec3::from_array(bone.rest) - rest_from;
-                let c = &carried;
-                let carried_dir = Vec3::new(
-                    c[0][0] * rest_dir.x + c[1][0] * rest_dir.y + c[2][0] * rest_dir.z,
-                    c[0][1] * rest_dir.x + c[1][1] * rest_dir.y + c[2][1] * rest_dir.z,
-                    c[0][2] * rest_dir.x + c[1][2] * rest_dir.y + c[2][2] * rest_dir.z,
-                );
-                let now_dir = model[i] - now_from;
-                let long_arm = matches!(bone.anchor, Anchor::Particle(_))
-                    || rest_dir.length_squared() >= 0.05 * 0.05;
-                let mut joint = if long_arm {
-                    match (
-                        carried_dir
-                            .try_normalize()
-                            .filter(|v| v.length_squared() > 0.0),
-                        now_dir.try_normalize().filter(|v| v.length_squared() > 0.0),
-                    ) {
-                        (Some(from), Some(to)) => mul_mat4(&carried, &swing(from, to)),
-                        _ => carried,
-                    }
-                } else {
-                    carried
-                };
-                let at = model[i];
-                joint[3] = [at.x, at.y, at.z, 1.0];
-                joint
-            })
-            .collect()
-    }
-
-    /// Where every particle's parent puts it under this pose, in the model's
-    /// own frame.
-    pub fn targets(&self, posed: &[Mat4]) -> Vec<Vec3> {
-        self.cloth
-            .bones
-            .iter()
-            .map(|b| point(&posed[b.parent], b.local))
-            .collect()
-    }
-
-    /// Locks every cloth particle rigidly to its parent bone's current pose
-    /// with no physics, gravity, or collision push.
-    pub fn snap_to_pose(&mut self, posed: &[Mat4], world: &Mat4) {
-        if self.pos.is_empty() {
-            return;
-        }
-        let to_model = inverse_mat4(world).unwrap_or(IDENTITY);
-        let targets: Vec<Vec3> = self
-            .targets(posed)
-            .iter()
-            .map(|t| point(world, t.to_array()))
-            .collect();
-        self.pos = targets.clone();
-        self.vel.fill(Vec3::ZERO);
-        self.last = targets;
-        self.world = *world;
-        self.to_model = to_model;
-        self.started = true;
-    }
-
-    /// Advances `seconds` of simulation under `posed`, a skeleton's bone
-    /// places in metres, with the body placed in the world by `world`.
-    pub fn step(&mut self, posed: &[Mat4], world: &Mat4, seconds: f32) {
-        // A time that is not positive, or is not a number, steps nothing.
-        if self.pos.is_empty() || seconds.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return;
-        }
-        let to_model = inverse_mat4(world).unwrap_or(IDENTITY);
-        self.scratch_targets.clear();
-        for b in &self.cloth.bones {
-            let model_t = point(&posed[b.parent], b.local);
-            self.scratch_targets.push(point(world, model_t.to_array()));
-        }
-        if !self.started {
-            self.pos.clear();
-            self.pos.extend_from_slice(&self.scratch_targets);
-            self.vel.fill(Vec3::ZERO);
-            self.started = true;
-        }
-        self.scratch_ends.clear();
-        for c in &self.cloth.capsules {
-            self.scratch_ends.push((
-                point(world, origin(&posed[c.a]).to_array()),
-                point(world, origin(&posed[c.b]).to_array()),
-            ));
-        }
-
-        self.scratch_carried.clear();
-        for bone in &self.cloth.bones {
-            let dir = match bone.anchor {
-                Anchor::Particle(a) if !bone.pinned && bone.max_angle < std::f32::consts::PI => {
-                    let rest_dir =
-                        Vec3::from_array(bone.rest) - Vec3::from_array(self.cloth.bones[a].rest);
-                    let carried = mul_mat4(&posed[bone.parent], &bone.parent_inverse);
-                    let in_model = rot_vec(&carried, rest_dir);
-                    let in_world = rot_vec(world, in_model);
-                    in_world.try_normalize()
-                }
-                _ => None,
-            };
-            self.scratch_carried.push(dir);
-        }
-
-        let total = seconds.min(0.1);
-        // A step may run 2% past `max_step`, so a 60 Hz frame that lasts a
-        // hair over 1/60 s takes two steps instead of three.
-        let count = (total / (self.max_step * 1.02)).ceil().max(1.0) as usize;
-        let dt = total / count as f32;
-        let effective_damping = self.damping + self.cloth.drag.max(0.0);
-        let keep = (-effective_damping * dt).exp();
-        let fall = Vec3::new(0.0, -self.cloth.gravity, 0.0);
-        self.scratch_old_targets.clear();
-        if self.last.len() == self.scratch_targets.len() {
-            self.scratch_old_targets.extend_from_slice(&self.last);
-        } else {
-            self.scratch_old_targets
-                .extend_from_slice(&self.scratch_targets);
-        }
-        self.scratch_predicted.resize(self.pos.len(), Vec3::ZERO);
-        self.scratch_base_vel.resize(self.pos.len(), Vec3::ZERO);
-        for n in 1..=count {
-            let s = n as f32 / count as f32;
-            for i in 0..self.pos.len() {
-                let target = self.scratch_old_targets[i].lerp(self.scratch_targets[i], s);
-                let target_vel =
-                    (self.scratch_targets[i] - self.scratch_old_targets[i]) * (1.0 / total);
-                let bone = &self.cloth.bones[i];
-                if bone.pinned {
-                    self.pos[i] = target;
-                    self.scratch_predicted[i] = target;
-                    self.scratch_base_vel[i] = target_vel;
-                    self.vel[i] = target_vel;
-                    continue;
-                }
-                let p = self.pos[i];
-                let rel = self.vel[i] - target_vel;
-                let damped = target_vel + rel * keep;
-                let hold = bone.hold;
-                let gravity_pull = if self.cloth.is_hair {
-                    fall * ((1.0 - hold) * 0.35).max(0.08)
-                } else {
-                    fall
-                };
-                let accel = (target - p) * (self.spring * hold) + gravity_pull;
-                let v_pred = damped + accel * dt;
-                let mut next = p + v_pred * dt;
-                let lag = next - target;
-                let lag_len = lag.length();
-                if lag_len > self.max_lag * 3.0 {
-                    next = target;
-                    self.scratch_base_vel[i] = target_vel;
-                } else if lag_len > self.max_lag {
-                    next = target + lag * (self.max_lag / lag_len);
-                    self.scratch_base_vel[i] = v_pred;
-                } else {
-                    self.scratch_base_vel[i] = v_pred;
-                }
-                self.scratch_predicted[i] = next;
-                self.pos[i] = next;
-            }
-            for _ in 0..self.passes {
-                for link in &self.cloth.links {
-                    let wa = self.inv_weight[link.a];
-                    let wb = self.inv_weight[link.b];
-                    let sum = wa + wb;
-                    if sum < 1e-6 {
-                        continue;
-                    }
-                    let delta = self.pos[link.b] - self.pos[link.a];
-                    let length = delta.length();
-                    if length < 1e-5 {
-                        continue;
-                    }
-                    let goal = if length > link.max {
-                        link.max
-                    } else {
-                        link.rest
-                    };
-                    let share = if length > link.max {
-                        1.0
-                    } else {
-                        link.stiffness
-                    };
-                    let fix = delta * ((length - goal) / length * share / sum);
-                    self.pos[link.a] += fix * wa;
-                    self.pos[link.b] -= fix * wb;
-                }
-                for (i, bone) in self.cloth.bones.iter().enumerate() {
-                    let (Anchor::Particle(a), Some(dir0)) =
-                        (bone.anchor, self.scratch_carried[i])
-                    else {
-                        continue;
-                    };
-                    let delta = self.pos[i] - self.pos[a];
-                    let len = delta.length();
-                    if len < 1e-5 {
-                        continue;
-                    }
-                    let dir = delta / len;
-                    let cos_a = dir.dot(dir0).clamp(-1.0, 1.0);
-                    let (cos_limit, sin_limit) = self.angle_cos_sin[i];
-                    if cos_a < cos_limit {
-                        let perp = (dir - dir0 * cos_a).try_normalize().unwrap_or_else(|| {
-                            let up = if dir0.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-                            dir0.cross(up).normalize()
-                        });
-                        let clamped = dir0 * cos_limit + perp * sin_limit;
-                        self.pos[i] = self.pos[a] + clamped * len;
-                    }
-                }
-                // The cloth's box, rebuilt after any capsule moves a particle.
-                let mut bounds: Option<(Vec3, Vec3)> = None;
-                for ((c, &(ca, cb)), &reach) in self
-                    .cloth
-                    .capsules
-                    .iter()
-                    .zip(&self.scratch_ends)
-                    .zip(&self.capsule_reaches)
-                {
-                    // A capsule whose box, grown by the widest radius it
-                    // meets, misses the cloth's box cannot touch a particle
-                    // or a link (a link lies inside the particles' box), so
-                    // its tests are skipped: hair never reaches the knees.
-                    let (lo, hi) = *bounds.get_or_insert_with(|| {
-                        self.pos.iter().fold(
-                            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                            |(lo, hi), p| (lo.min(*p), hi.max(*p)),
-                        )
-                    });
-                    let grow = Vec3::splat(reach);
-                    if lo.cmpgt(ca.max(cb) + grow).any() || hi.cmplt(ca.min(cb) - grow).any() {
-                        continue;
-                    }
-                    bounds = None;
-                    for (i, p) in self.pos.iter_mut().enumerate() {
-                        if self.cloth.bones[i].pinned {
-                            continue;
-                        }
-                        let r = c.per_particle[i];
-                        let on = closest_on_segment(*p, ca, cb);
-                        let out = *p - on;
-                        let d = out.length();
-                        if d < r && d > 1e-6 {
-                            *p = on + out * (r / d);
-                        }
-                    }
-                    for link in &self.cloth.links {
-                        if link.stiffness < 0.5 {
-                            continue;
-                        }
-                        let wa = self.inv_weight[link.a];
-                        let wb = self.inv_weight[link.b];
-                        if wa + wb < 1e-6 {
-                            continue;
-                        }
-                        let r = c.per_particle[link.a].min(c.per_particle[link.b]);
-                        if r <= 1e-4 {
-                            continue;
-                        }
-                        let (pa, pb) = (self.pos[link.a], self.pos[link.b]);
-                        // A link whose box misses the capsule's box grown by
-                        // `r` is farther than `r` from it.
-                        let grow = Vec3::splat(r);
-                        if pa.min(pb).cmpgt(ca.max(cb) + grow).any()
-                            || pa.max(pb).cmplt(ca.min(cb) - grow).any()
-                        {
-                            continue;
-                        }
-                        let (on_link, on_cap) = closest_segments(pa, pb, ca, cb);
-                        let out = on_link - on_cap;
-                        let d = out.length();
-                        if d < r && d > 1e-6 {
-                            let push = out * ((r - d) / d);
-                            let seg_len = (pb - pa).length();
-                            let t = if seg_len > 1e-5 {
-                                ((on_link - pa).length() / seg_len).clamp(0.0, 1.0)
-                            } else {
-                                0.5
-                            };
-                            let w0 = (1.0 - t) * wa;
-                            let w1 = t * wb;
-                            let wsum = w0 + w1;
-                            if wsum > 1e-6 {
-                                self.pos[link.a] += push * (w0 / wsum);
-                                self.pos[link.b] += push * (w1 / wsum);
-                            }
-                        }
-                    }
-                }
-            }
-            for i in 0..self.pos.len() {
-                if !self.cloth.bones[i].pinned {
-                    let corr = self.pos[i] - self.scratch_predicted[i];
-                    self.vel[i] = self.scratch_base_vel[i] + (corr / dt) * 0.25;
-                }
+/// Closest points `(on_triangle, on_segment)` between triangle `(a, b, c)` and segment `(s0, s1)`.
+fn closest_triangle_segment(a: Vec3, b: Vec3, c: Vec3, s0: Vec3, s1: Vec3) -> (Vec3, Vec3) {
+    // Check if the segment intersects the triangle interior first.
+    let seg = s1 - s0;
+    let ab = b - a;
+    let ac = c - a;
+    let n = ab.cross(ac);
+    let denom = n.dot(seg);
+    if denom.abs() > 1e-12 {
+        let t = n.dot(a - s0) / denom;
+        if (0.0..=1.0).contains(&t) {
+            let hit = s0 + seg * t;
+            let on_tri = closest_point_on_triangle(hit, a, b, c);
+            if (on_tri - hit).length_squared() < 1e-10 {
+                return (hit, hit);
             }
         }
-        self.world = *world;
-        self.to_model = to_model;
-        self.last.clear();
-        self.last.extend_from_slice(&self.scratch_targets);
     }
+
+    // Compare closest pairs: segment endpoints vs triangle, and segment vs all 3 triangle edges.
+    let mut best_tri = closest_point_on_triangle(s0, a, b, c);
+    let mut best_seg = s0;
+    let mut best_d2 = (best_tri - best_seg).length_squared();
+
+    let t1 = closest_point_on_triangle(s1, a, b, c);
+    let d2 = (t1 - s1).length_squared();
+    if d2 < best_d2 {
+        best_d2 = d2;
+        best_tri = t1;
+        best_seg = s1;
+    }
+
+    for (e0, e1) in [(a, b), (b, c), (c, a)] {
+        let (on_e, on_s) = closest_segments(e0, e1, s0, s1);
+        let d2 = (on_e - on_s).length_squared();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_tri = on_e;
+            best_seg = on_s;
+        }
+    }
+
+    (best_tri, best_seg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn two_bone_hair(max_angle: f32) -> Cloth {
-        Cloth {
-            bones: vec![
-                Bone {
-                    name: "root".into(),
-                    parent: 0,
-                    parent_inverse: IDENTITY,
-                    local: [0.0, 1.0, 0.0],
-                    rest: [0.0, 1.0, 0.0],
-                    hold: 1.0,
-                    pinned: true,
-                    anchor: Anchor::Bone,
-                    max_angle,
+    fn two_particle_strand() -> (ClothDef, Vec<PoseTransform>) {
+        let def = ClothDef {
+            gravity: Vec3::new(0.0, -2.5, 0.0),
+            lod_scale: 0.01,
+            has_custom_lod_distances: false,
+            lod_dist_sq: [-1.0; 4],
+            bones: vec![ClothBoneDef {
+                bone_idx: 0,
+                rest_dir_local: Vec3::NEG_Y,
+                start_particle: Some(0),
+                end_particle: Some(1),
+            }],
+            particles: vec![
+                ClothParticleDef {
+                    bone_idx: 0,
+                    damping: 0.2,
+                    movement_force_factor: 0.5,
+                    inv_sim_weight: 1.0,
+                    is_pinned: true,
+                    is_fully_simulated: false,
+                    collider_mask: 0,
                 },
-                Bone {
-                    name: "tip".into(),
-                    parent: 0,
-                    parent_inverse: IDENTITY,
-                    local: [0.0, 0.8, 0.0],
-                    rest: [0.0, 0.8, 0.0],
-                    hold: 0.1,
-                    pinned: false,
-                    anchor: Anchor::Particle(0),
-                    max_angle,
+                ClothParticleDef {
+                    bone_idx: 1,
+                    damping: 0.2,
+                    movement_force_factor: 0.5,
+                    inv_sim_weight: 0.0,
+                    is_pinned: false,
+                    is_fully_simulated: true,
+                    collider_mask: 0,
                 },
             ],
-            links: vec![Link {
-                a: 0,
-                b: 1,
-                rest: 0.2,
-                max: 0.22,
-                stiffness: 1.0,
+            collidable_particles: vec![],
+            edges: vec![ClothEdgeDef {
+                node1: 0,
+                node2: 1,
+                rest_length: 0.02,
+                min_length: 0.015,
+                max_length: 0.025,
+                spring_strength: 4.0,
+                weight_mode: 0,
             }],
-            capsules: vec![],
-            gravity: 9.8,
-            drag: 0.0,
-            is_hair: true,
-        }
+            colliders: vec![],
+            angle_constraints: vec![],
+            triangles: vec![],
+        };
+        let pose = vec![
+            PoseTransform {
+                rot: Quat::IDENTITY,
+                pos: Vec3::new(0.0, 0.1, 0.0),
+            },
+            PoseTransform {
+                rot: Quat::IDENTITY,
+                pos: Vec3::new(0.0, 0.08, 0.0),
+            },
+        ];
+        (def, pose)
     }
 
     #[test]
-    fn pinned_root_stays_locked_and_tip_respects_cone_limit() {
-        let max_angle = 0.5_f32;
-        let mut sim = Sim::new(two_bone_hair(max_angle));
-        let posed = vec![IDENTITY];
-        sim.step(&posed, &IDENTITY, 1.0 / 60.0);
-        // Shove the tip sideways (90 degrees from straight down).
-        sim.pos[1] = Vec3::new(0.2, 1.0, 0.0);
-        sim.vel[1] = Vec3::ZERO;
-        sim.step(&posed, &IDENTITY, 1.0 / 60.0);
-
-        assert!((sim.pos[0] - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-6);
-        let dir = (sim.pos[1] - sim.pos[0]).normalize();
-        let angle = dir.dot(Vec3::NEG_Y).clamp(-1.0, 1.0).acos();
+    fn pinned_root_holds_and_edge_projection_clamps_length() {
+        let (def, pose) = two_particle_strand();
+        let mut sim = ClothSim::new(def);
+        sim.init(&pose, PoseTransform::IDENTITY);
+        for _ in 0..60 {
+            sim.update(&pose, PoseTransform::IDENTITY, 1.0 / 60.0, None);
+        }
+        assert!((sim.pos[0] - pose[0].pos).length() < 1e-6);
+        let len = (sim.pos[1] - sim.pos[0]).length();
         assert!(
-            angle <= max_angle + 0.02,
-            "tip angle {angle:.3} exceeded cone {max_angle:.3}"
+            len >= 0.0149 && len <= 0.0251,
+            "edge length {len} outside [0.015, 0.025]"
         );
     }
 
     #[test]
-    fn a_quick_move_does_not_let_a_hair_tip_trail_far_from_its_target() {
-        let mut sim = Sim::new(two_bone_hair(0.75));
-        sim.step(&[IDENTITY], &IDENTITY, 1.0 / 120.0);
-        // The body jumps half a metre in one frame, as a cutscene turn can.
-        let mut jolted = IDENTITY;
-        jolted[3][1] = 0.5;
-        sim.step(&[jolted], &IDENTITY, 1.0 / 60.0);
-        let target = sim.targets(&[jolted])[1];
-        let lag = (sim.pos[1] - target).length();
-        assert!(lag <= 0.06 + 1e-4, "the tip trailed {lag:.3} m");
+    fn character_forward_movement_trails_free_particle_behind() {
+        let (def, pose) = two_particle_strand();
+        let mut sim = ClothSim::new(def);
+        let mut world = PoseTransform::IDENTITY;
+        sim.init(&pose, world);
+        // Move character along -Z in skeleton space (forward in model space).
+        for _ in 0..10 {
+            world.pos.z -= 0.01;
+            sim.update(&pose, world, 1.0 / 60.0, None);
+        }
+        // Particle 1 should trail toward +Z in skeleton space.
+        assert!(
+            sim.pos[1].z > 0.001,
+            "expected particle to trail toward +Z, got {:?}",
+            sim.pos[1]
+        );
     }
 
     #[test]
-    fn segment_vs_capsule_pushes_link_out() {
-        let cloth = Cloth {
-            bones: vec![
-                Bone {
-                    name: "a".into(),
-                    parent: 0,
-                    parent_inverse: IDENTITY,
-                    local: [-0.2, 0.0, 0.0],
-                    rest: [-0.2, 0.0, 0.0],
-                    hold: 0.0,
-                    pinned: false,
-                    anchor: Anchor::Bone,
-                    max_angle: std::f32::consts::PI,
-                },
-                Bone {
-                    name: "b".into(),
-                    parent: 0,
-                    parent_inverse: IDENTITY,
-                    local: [0.2, 0.0, 0.0],
-                    rest: [0.2, 0.0, 0.0],
-                    hold: 0.0,
-                    pinned: false,
-                    anchor: Anchor::Bone,
-                    max_angle: std::f32::consts::PI,
-                },
-            ],
-            links: vec![Link {
-                a: 0,
-                b: 1,
-                rest: 0.4,
-                max: 0.44,
-                stiffness: 1.0,
-            }],
-            capsules: vec![Capsule {
-                a: 0,
-                b: 0,
-                radius: 0.1,
-                per_particle: vec![0.1, 0.1],
-                full: false,
-            }],
-            gravity: 0.0,
-            drag: 0.0,
-            is_hair: false,
+    fn teleport_resets_particles_without_explosion() {
+        let (def, pose) = two_particle_strand();
+        let mut sim = ClothSim::new(def);
+        sim.init(&pose, PoseTransform::IDENTITY);
+        let far = PoseTransform {
+            rot: Quat::IDENTITY,
+            pos: Vec3::new(5.0, 0.0, 0.0),
         };
-        let mut sim = Sim::new(cloth);
-        let posed = vec![IDENTITY];
-        sim.step(&posed, &IDENTITY, 1.0 / 60.0);
-        // Move both endpoints outside the 0.1 m sphere at origin, but with
-        // their connecting segment passing close to the origin at z = 0.02.
-        sim.pos[0] = Vec3::new(-0.2, 0.0, 0.02);
-        sim.vel[0] = Vec3::ZERO;
-        sim.pos[1] = Vec3::new(0.2, 0.0, 0.02);
-        sim.vel[1] = Vec3::ZERO;
-        sim.step(&posed, &IDENTITY, 1.0 / 60.0);
-        let (on_link, _) = closest_segments(sim.pos[0], sim.pos[1], Vec3::ZERO, Vec3::ZERO);
+        sim.update(&pose, far, 1.0 / 60.0, None);
         assert!(
-            on_link.length() >= 0.095,
-            "link still inside capsule: {on_link:?}"
+            (sim.pos[1] - pose[1].pos).length() < 0.01,
+            "teleport flung particle to {:?}",
+            sim.pos[1]
+        );
+    }
+
+    #[test]
+    fn capsule_collider_pushes_cloth_triangle_out() {
+        let def = ClothDef {
+            gravity: Vec3::ZERO,
+            lod_scale: 0.01,
+            has_custom_lod_distances: false,
+            lod_dist_sq: [-1.0; 4],
+            bones: vec![],
+            particles: (0..3)
+                .map(|i| ClothParticleDef {
+                    bone_idx: i,
+                    damping: 0.2,
+                    movement_force_factor: 0.0,
+                    inv_sim_weight: 0.0,
+                    is_pinned: false,
+                    is_fully_simulated: true,
+                    collider_mask: 0x1,
+                })
+                .collect(),
+            collidable_particles: vec![],
+            edges: vec![],
+            colliders: vec![ClothColliderDef {
+                local_rot: Quat::IDENTITY,
+                local_pos: Vec3::ZERO,
+                bone1_idx: 3,
+                bone2_idx: None,
+                collider_type: ColliderType::Capsule,
+                radius: 0.02,
+                height: 0.04,
+                friction: 0.5,
+            }],
+            angle_constraints: vec![],
+            triangles: vec![ClothTriangleDef {
+                p0: 0,
+                p1: 1,
+                p2: 2,
+                collider_mask: 0x1,
+            }],
+        };
+        let pose = vec![
+            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(-0.02, 0.0, 0.005) },
+            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(0.02, 0.0, 0.005) },
+            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(0.0, 0.02, 0.005) },
+            PoseTransform::IDENTITY,
+        ];
+        let mut sim = ClothSim::new(def);
+        sim.init(&pose, PoseTransform::IDENTITY);
+        for _ in 0..10 {
+            sim.update(&pose, PoseTransform::IDENTITY, 1.0 / 60.0, None);
+        }
+        let (on_tri, on_seg) = closest_triangle_segment(
+            sim.pos[0],
+            sim.pos[1],
+            sim.pos[2],
+            Vec3::new(0.0, 0.02, 0.0),
+            Vec3::new(0.0, -0.02, 0.0),
+        );
+        assert!(
+            (on_tri - on_seg).length() >= 0.019,
+            "triangle still inside capsule: dist={}",
+            (on_tri - on_seg).length()
+        );
+    }
+
+    #[test]
+    fn writeback_rotates_bone_to_face_simulated_end_particle() {
+        let (def, pose) = two_particle_strand();
+        let mut sim = ClothSim::new(def);
+        sim.init(&pose, PoseTransform::IDENTITY);
+        // Swing particle 1 to +X (90 degrees from -Y).
+        sim.pos[1] = sim.pos[0] + Vec3::new(0.02, 0.0, 0.0);
+        let out = sim.bone_transforms(&pose);
+        let rotated_dir = out[0].1.rot * Vec3::NEG_Y;
+        assert!(
+            (rotated_dir - Vec3::X).length() < 1e-4,
+            "expected bone dir +X, got {rotated_dir:?}"
         );
     }
 }

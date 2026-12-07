@@ -87,7 +87,31 @@ pub fn parse(text: &str) -> Result<FxSpec, String> {
     Ok(spec)
 }
 
-/// A HeroEngine numeric range (`<min,max,mid,bias>`) or fixed scalar.
+/// HeroEngine's linear congruential generator used by `ValueParameter`
+/// Gaussian sampling (`seed = seed * 0x343fd + 0x269ec3`).
+#[inline]
+pub fn lcg_next(seed: &mut u32) -> f32 {
+    *seed = seed.wrapping_mul(0x0003_43fd).wrapping_add(0x0026_9ec3);
+    ((*seed & 0x7fff) as f32) / 32767.0
+}
+
+/// Abramowitz and Stegun 26.2.23 rational approximation to the inverse standard
+/// normal CDF (`p` in `(0.0, 1.0)`).
+#[inline]
+pub fn inv_normal_cdf(p: f32) -> f32 {
+    let p = p.clamp(0.001, 0.999);
+    let q = p.min(1.0 - p);
+    let t = (1.0 / (q * q)).ln().sqrt();
+    let num = 2.515517 + 0.802853 * t + 0.010328 * t * t;
+    let den = 1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t;
+    let z = t - num / den;
+    if p < 0.5 { -z } else { z }
+}
+
+/// A HeroEngine numeric range (`<min,max,sigma,bias>`) or fixed scalar.
+///
+/// The third field (`mid`) stores HeroEngine's Gaussian standard deviation
+/// `sigma`, and `bias` shifts the median in `[-1.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Range {
     pub min: f32,
@@ -102,7 +126,7 @@ impl Range {
         Self {
             min: value,
             max: value,
-            mid: value,
+            mid: 0.5,
             bias: 0.0,
         }
     }
@@ -112,24 +136,49 @@ impl Range {
         (self.min + self.max) * 0.5
     }
 
-    /// Samples a value in `[min, max]` for a normalized parameter `u` in `0.0..=1.0`,
-    /// applying HeroEngine's `bias` (`-1..1`) skew when non-zero.
+    /// Evaluates HeroEngine's `ValueParameter` Gaussian sampler with an LCG
+    /// seed, `shift = 0.5 * bias^5`, Abramowitz-Stegun 26.2.23 inverse-normal
+    /// CDF, and up to two rejection retries before uniform fallback.
+    pub fn sample_gaussian(&self, seed: &mut u32) -> f32 {
+        if (self.max - self.min).abs() < 1e-6 {
+            return self.min;
+        }
+        let sigma = self.mid.abs();
+        let bias = self.bias.clamp(-1.0, 1.0);
+        let shift = 0.5 * bias.powi(5);
+        let p_lo = shift.max(0.0);
+        let p_hi = (1.0 + shift).min(1.0);
+        for _ in 0..3 {
+            let r = lcg_next(seed);
+            let p = (p_lo + r * (p_hi - p_lo)).clamp(0.001, 0.999);
+            let z = inv_normal_cdf(p);
+            let x = z * sigma + bias;
+            if x > -1.0 && x < 1.0 {
+                return self.min + (self.max - self.min) * ((x + 1.0) * 0.5);
+            }
+        }
+        self.min + (self.max - self.min) * lcg_next(seed)
+    }
+
+    /// Deterministically samples a value in `[min, max]` for a normalized
+    /// probability `u` in `0.0..=1.0` using HeroEngine's Gaussian distribution.
     pub fn sample(&self, u: f32) -> f32 {
         if (self.max - self.min).abs() < 1e-6 {
             return self.min;
         }
-        let t = u.clamp(0.0, 1.0);
-        let b = self.bias.clamp(-0.95, 0.95);
-        let skewed = if b.abs() > 1e-4 {
-            let exp = ((1.0 - b) / (1.0 + b)).clamp(0.1, 10.0);
-            t.powf(exp)
-        } else {
-            t
-        };
-        self.min + (self.max - self.min) * skewed
+        let sigma = self.mid.abs();
+        let bias = self.bias.clamp(-1.0, 1.0);
+        let shift = 0.5 * bias.powi(5);
+        let p_lo = shift.max(0.0);
+        let p_hi = (1.0 + shift).min(1.0);
+        let p = (p_lo + u.clamp(0.0, 1.0) * (p_hi - p_lo)).clamp(0.001, 0.999);
+        let z = inv_normal_cdf(p);
+        let x = (z * sigma + bias).clamp(-1.0, 1.0);
+        self.min + (self.max - self.min) * ((x + 1.0) * 0.5)
     }
 
-    /// Transforms `min`, `max`, and `mid` by a monotonic mapping function.
+    /// Transforms `min` and `max` by a monotonic mapping function, preserving
+    /// `sigma` (`mid`) and `bias`.
     pub fn map(self, f: impl Fn(f32) -> f32) -> Self {
         let a = f(self.min);
         let b = f(self.max);
@@ -137,21 +186,296 @@ impl Range {
         Self {
             min,
             max,
-            mid: f(self.mid),
+            mid: self.mid,
             bias: self.bias,
         }
     }
 }
 
-/// Interpolation mode for a HeroEngine keyframe (`L`, `S`, `I`, `O`, `H`).
+/// Three independent scalar Gaussian `ValueParameter` ranges (`X`, `Y`, `Z`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianVectorParameter {
+    pub axes: [Range; 3],
+}
+
+impl GaussianVectorParameter {
+    pub const fn fixed(v: [f32; 3]) -> Self {
+        Self {
+            axes: [Range::fixed(v[0]), Range::fixed(v[1]), Range::fixed(v[2])],
+        }
+    }
+
+    pub fn sample_gaussian(&self, seed: &mut u32) -> [f32; 3] {
+        [
+            self.axes[0].sample_gaussian(seed),
+            self.axes[1].sample_gaussian(seed),
+            self.axes[2].sample_gaussian(seed),
+        ]
+    }
+}
+
+/// 3D gradient Perlin noise procedural parameter (`PerlinParameter`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerlinParameter {
+    pub octaves: i32,
+    pub min: f32,
+    pub max: f32,
+    pub scale: [f32; 3],
+    pub use_time: [bool; 3],
+    pub start_time: f32,
+}
+
+impl Default for PerlinParameter {
+    fn default() -> Self {
+        Self {
+            octaves: 1,
+            min: 0.0,
+            max: 1.0,
+            scale: [1.0; 3],
+            use_time: [true; 3],
+            start_time: 0.0,
+        }
+    }
+}
+
+impl PerlinParameter {
+    /// Evaluates the parameter at `clock` seconds and optional `world_pos`.
+    pub fn get(&self, clock: f32, world_pos: Option<[f32; 3]>) -> f32 {
+        let t = clock - self.start_time;
+        let wp = world_pos.unwrap_or([0.0; 3]);
+        let mut coord = [0.0f32; 3];
+        for i in 0..3 {
+            coord[i] = if self.use_time[i] {
+                t * self.scale[i]
+            } else {
+                wp[i] * self.scale[i]
+            };
+        }
+        let u = if self.octaves > 0 {
+            perlin_fbm_3d(coord, self.octaves as u32) + 0.5
+        } else {
+            let oct = (-self.octaves).max(1) as u32;
+            2.0 * perlin_fbm_3d(coord, oct).abs()
+        };
+        self.min + (self.max - self.min) * u
+    }
+}
+
+fn perlin_hash(x: i32, y: i32, z: i32) -> u32 {
+    let mut h = (x as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((y as u32).wrapping_mul(668_265_263))
+        .wrapping_add((z as u32).wrapping_mul(2_147_483_647));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+fn perlin_grad(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+    let h = hash & 15;
+    let u = if h < 8 { x } else { y };
+    let v = if h < 4 {
+        y
+    } else if h == 12 || h == 14 {
+        x
+    } else {
+        z
+    };
+    (if (h & 1) == 0 { u } else { -u }) + (if (h & 2) == 0 { v } else { -v })
+}
+
+fn perlin_fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn perlin_noise_3d(p: [f32; 3]) -> f32 {
+    let xi = p[0].floor() as i32;
+    let yi = p[1].floor() as i32;
+    let zi = p[2].floor() as i32;
+    let xf = p[0] - xi as f32;
+    let yf = p[1] - yi as f32;
+    let zf = p[2] - zi as f32;
+    let u = perlin_fade(xf);
+    let v = perlin_fade(yf);
+    let w = perlin_fade(zf);
+
+    let c000 = perlin_grad(perlin_hash(xi, yi, zi), xf, yf, zf);
+    let c100 = perlin_grad(perlin_hash(xi + 1, yi, zi), xf - 1.0, yf, zf);
+    let c010 = perlin_grad(perlin_hash(xi, yi + 1, zi), xf, yf - 1.0, zf);
+    let c110 = perlin_grad(perlin_hash(xi + 1, yi + 1, zi), xf - 1.0, yf - 1.0, zf);
+    let c001 = perlin_grad(perlin_hash(xi, yi, zi + 1), xf, yf, zf - 1.0);
+    let c101 = perlin_grad(perlin_hash(xi + 1, yi, zi + 1), xf - 1.0, yf, zf - 1.0);
+    let c011 = perlin_grad(perlin_hash(xi, yi + 1, zi + 1), xf, yf - 1.0, zf - 1.0);
+    let c111 = perlin_grad(perlin_hash(xi + 1, yi + 1, zi + 1), xf - 1.0, yf - 1.0, zf - 1.0);
+
+    let x00 = c000 + (c100 - c000) * u;
+    let x10 = c010 + (c110 - c010) * u;
+    let x01 = c001 + (c101 - c001) * u;
+    let x11 = c011 + (c111 - c011) * u;
+    let y0 = x00 + (x10 - x00) * v;
+    let y1 = x01 + (x11 - x01) * v;
+    y0 + (y1 - y0) * w
+}
+
+fn perlin_fbm_3d(p: [f32; 3], octaves: u32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut freq = 1.0f32;
+    let mut norm = 0.0f32;
+    for _ in 0..octaves.clamp(1, 8) {
+        sum += perlin_noise_3d([p[0] * freq, p[1] * freq, p[2] * freq]) * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Sinusoidal procedural parameter (`TrigonometricParameter`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrigonometricParameter {
+    pub phase: f32,
+    pub period: f32,
+    pub frequency: f32,
+    pub amplitude: f32,
+    pub offset: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl Default for TrigonometricParameter {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            period: 0.0,
+            frequency: 1.0,
+            amplitude: 1.0,
+            offset: 0.0,
+            min: -1.0,
+            max: 1.0,
+        }
+    }
+}
+
+impl TrigonometricParameter {
+    /// Evaluates `clamp(sin(angle) * amplitude + offset, min, max)`.
+    pub fn get(&self, t: f32) -> f32 {
+        let mut angle = t * self.frequency * std::f32::consts::TAU;
+        if self.period != 0.0 {
+            angle /= self.period;
+        }
+        angle = (angle + self.phase).rem_euclid(std::f32::consts::TAU);
+        (angle.sin() * self.amplitude + self.offset).clamp(self.min, self.max)
+    }
+}
+
+/// Procedural HSB color driven by three Perlin sub-parameters (`HSBPerlinColorParameter`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HsbPerlinColorParameter {
+    pub hue: PerlinParameter,
+    pub saturation: PerlinParameter,
+    pub brightness: PerlinParameter,
+}
+
+impl HsbPerlinColorParameter {
+    /// Evaluates H, S, B, converts HSB to RGB, and returns `[r, g, b, 1.0]`.
+    pub fn get(&self, clock: f32, world_pos: Option<[f32; 3]>) -> [f32; 4] {
+        let h = self.hue.get(clock, world_pos).rem_euclid(1.0);
+        let s = self.saturation.get(clock, world_pos).clamp(0.0, 1.0);
+        let b = self.brightness.get(clock, world_pos).clamp(0.0, 1.0);
+        let (r, g, bl) = hsb_to_rgb(h, s, b);
+        [r, g, bl, 1.0]
+    }
+}
+
+fn hsb_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h6 = h * 6.0;
+    let sector = h6.floor() as i32;
+    let f = h6 - sector as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match sector.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+/// Interpolation mode for a HeroEngine keyframe (`L`, `H`, `I`, `O`, `S`, `T`, `Q`, `P`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Interp {
     #[default]
     Linear,
-    Smooth,
+    Hold,
     EaseIn,
     EaseOut,
-    Hold,
+    Smooth,
+    Twist,
+    Square,
+    InvSquare,
+}
+
+impl Interp {
+    /// Parses either a single-letter HeroEngine abbreviation (`L`, `H`, `I`, `O`,
+    /// `S`, `T`, `Q`, `P`) or a named curve string (`LINEAR`, `EASE_IN`, etc.).
+    pub fn parse(raw: &str) -> Self {
+        let s = raw.trim();
+        if s.len() == 1 {
+            return match s.chars().next() {
+                Some('H' | 'h') => Self::Hold,
+                Some('I' | 'i') => Self::EaseIn,
+                Some('O' | 'o') => Self::EaseOut,
+                Some('S' | 's') => Self::Smooth,
+                Some('T' | 't') => Self::Twist,
+                Some('Q' | 'q') => Self::Square,
+                Some('P' | 'p') => Self::InvSquare,
+                _ => Self::Linear,
+            };
+        }
+        let u = s.to_ascii_uppercase();
+        if u.contains("HOLD") {
+            Self::Hold
+        } else if u.contains("EASE_IN") || u.contains("EASEIN") {
+            Self::EaseIn
+        } else if u.contains("EASE_OUT") || u.contains("EASEOUT") {
+            Self::EaseOut
+        } else if u.contains("SMOOTH") {
+            Self::Smooth
+        } else if u.contains("TWIST") {
+            Self::Twist
+        } else if u.contains("INV_SQUARE") || u.contains("INVSQUARE") || u.contains("INV_SQ") {
+            Self::InvSquare
+        } else if u.contains("SQUARE") {
+            Self::Square
+        } else {
+            Self::Linear
+        }
+    }
+}
+
+/// Evaluates HeroEngine's exact 8-mode curve interpolation (`EvalCurve`).
+///
+/// HeroEngine's `EaseIn` (`I`) and `Square` (`Q`) decelerate into `b`, while
+/// `EaseOut` (`O`) and `InvSquare` (`P`) accelerate out of `a`.
+#[inline]
+pub fn eval_curve(mode: Interp, a: f32, b: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    match mode {
+        Interp::Linear => a + (b - a) * t,
+        Interp::Hold => a,
+        Interp::EaseIn => b + (a - b) * u * u * u,
+        Interp::EaseOut => a + (b - a) * t * t * t,
+        Interp::Smooth => a + (b - a) * (3.0 * t * t - 2.0 * t * t * t),
+        Interp::Twist => {
+            a * u * u * u + 3.0 * b * u * u * t + 3.0 * a * u * t * t + b * t * t * t
+        }
+        Interp::Square => b + (a - b) * u * u,
+        Interp::InvSquare => a + (b - a) * t * t,
+    }
 }
 
 /// Loop mode after the final `]` of a HeroEngine curve (`O`, `L`, `P`).
@@ -267,18 +591,120 @@ fn sample_curve<T: Copy>(
                 return Some(a.value);
             }
             let raw_u = ((t - a.t) / span).clamp(0.0, 1.0);
-            let u = match a.interp {
-                Interp::Linear => raw_u,
-                Interp::Smooth => raw_u * raw_u * (3.0 - 2.0 * raw_u),
-                // Cubic, as the engine's EASE_IN and EASE_OUT curves are.
-                Interp::EaseIn => raw_u * raw_u * raw_u,
-                Interp::EaseOut => 1.0 - (1.0 - raw_u) * (1.0 - raw_u) * (1.0 - raw_u),
-                Interp::Hold => 0.0,
-            };
-            return Some(lerp(a.value, b.value, u));
+            let w = eval_curve(a.interp, 0.0, 1.0, raw_u);
+            return Some(lerp(a.value, b.value, w));
         }
     }
     Some(last.value)
+}
+
+/// A HeroEngine 2D curve (`2[t_emit:[t_part:val:interp]...]`) whose outer axis
+/// is normalized emitter age and inner axis is normalized particle age.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Curve2D<T> {
+    pub slices: Vec<Keyframe<Curve<T>>>,
+    pub loop_mode: CurveLoopMode,
+    pub cycle_duration: Option<f32>,
+}
+
+impl<T> Curve2D<T> {
+    /// Wraps a 1D curve as a constant-over-emitter-age 2D curve.
+    pub fn from_1d(inner: Curve<T>) -> Self {
+        let loop_mode = inner.loop_mode;
+        let cycle_duration = inner.cycle_duration;
+        Self {
+            slices: vec![Keyframe {
+                t: 0.0,
+                value: inner,
+                interp: Interp::Linear,
+            }],
+            loop_mode,
+            cycle_duration,
+        }
+    }
+
+    pub fn normalized_emit_time(&self, elapsed: f32, fallback_duration: f32) -> f32 {
+        let period = self
+            .cycle_duration
+            .filter(|&d| d > 1e-4)
+            .unwrap_or_else(|| fallback_duration.max(1e-4));
+        let raw = (elapsed / period).max(0.0);
+        match self.loop_mode {
+            CurveLoopMode::Once => raw.clamp(0.0, 1.0),
+            CurveLoopMode::Loop => raw.fract(),
+            CurveLoopMode::PingPong => {
+                let phase = raw % 2.0;
+                if phase <= 1.0 { phase } else { 2.0 - phase }
+            }
+        }
+    }
+}
+
+impl Curve2D<f32> {
+    pub fn sample(&self, emit_t: f32, part_t: f32) -> f32 {
+        sample_curve_2d(&self.slices, emit_t, |c| c.sample(part_t), |a, b, w| {
+            a + (b - a) * w
+        })
+        .unwrap_or(0.0)
+    }
+}
+
+impl Curve2D<[f32; 3]> {
+    pub fn sample(&self, emit_t: f32, part_t: f32) -> [f32; 3] {
+        sample_curve_2d(&self.slices, emit_t, |c| c.sample(part_t), |a, b, w| {
+            [
+                a[0] + (b[0] - a[0]) * w,
+                a[1] + (b[1] - a[1]) * w,
+                a[2] + (b[2] - a[2]) * w,
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0])
+    }
+}
+
+impl Curve2D<[f32; 4]> {
+    pub fn sample(&self, emit_t: f32, part_t: f32) -> [f32; 4] {
+        sample_curve_2d(&self.slices, emit_t, |c| c.sample(part_t), |a, b, w| {
+            [
+                a[0] + (b[0] - a[0]) * w,
+                a[1] + (b[1] - a[1]) * w,
+                a[2] + (b[2] - a[2]) * w,
+                a[3] + (b[3] - a[3]) * w,
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0, 1.0])
+    }
+}
+
+fn sample_curve_2d<T: Copy>(
+    slices: &[Keyframe<Curve<T>>],
+    emit_t: f32,
+    eval_inner: impl Fn(&Curve<T>) -> T,
+    lerp: impl Fn(T, T, f32) -> T,
+) -> Option<T> {
+    let first = slices.first()?;
+    if slices.len() == 1 || emit_t <= first.t {
+        return Some(eval_inner(&first.value));
+    }
+    let last = slices.last()?;
+    if emit_t >= last.t {
+        return Some(eval_inner(&last.value));
+    }
+    for pair in slices.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if emit_t <= b.t {
+            let span = b.t - a.t;
+            let va = eval_inner(&a.value);
+            if span <= 0.0 || a.interp == Interp::Hold {
+                return Some(va);
+            }
+            let vb = eval_inner(&b.value);
+            let raw_u = ((emit_t - a.t) / span).clamp(0.0, 1.0);
+            let w = eval_curve(a.interp, 0.0, 1.0, raw_u);
+            return Some(lerp(va, vb, w));
+        }
+    }
+    Some(eval_inner(&last.value))
 }
 
 /// Parses a `(x,y,z)` or bare `x,y,z` vector string.
@@ -426,13 +852,7 @@ pub fn parse_range(raw: &str) -> Option<Range> {
 }
 
 fn parse_interp(code: &str) -> Interp {
-    match code.trim().chars().next() {
-        Some('S' | 's') => Interp::Smooth,
-        Some('I' | 'i') => Interp::EaseIn,
-        Some('O' | 'o') => Interp::EaseOut,
-        Some('H' | 'h') => Interp::Hold,
-        _ => Interp::Linear,
-    }
+    Interp::parse(code)
 }
 
 fn split_curve_tokens(raw: &str) -> Vec<&str> {
@@ -495,6 +915,66 @@ pub fn parse_scalar_curve(raw: &str) -> Option<Curve<f32>> {
     Some(Curve::constant(r.midpoint()))
 }
 
+fn parse_curve_2d_with<T>(
+    raw: &str,
+    parse_1d: impl Fn(&str) -> Option<Curve<T>>,
+) -> Option<Curve2D<T>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(body) = s.strip_prefix('2')
+        && body.trim_start().starts_with('[')
+    {
+        let (loop_mode, cycle_duration) = parse_curve_tail(body);
+        let mut slices = Vec::new();
+        for tok in split_curve_tokens(body) {
+            let (t_str, rest) = tok.split_once(':')?;
+            let t = t_str.trim().parse::<f32>().ok()?;
+            let (inner_str, outer_interp) = if let Some(last_br) = rest.rfind(']') {
+                let tail = &rest[last_br + 1..];
+                if let Some((inner_tail, interp_str)) = tail.rsplit_once(':') {
+                    let combined = format!("{}{}", &rest[..=last_br], inner_tail);
+                    (combined, parse_interp(interp_str))
+                } else {
+                    (rest.to_string(), Interp::Linear)
+                }
+            } else {
+                (rest.to_string(), Interp::Linear)
+            };
+            let inner = parse_1d(&inner_str)?;
+            slices.push(Keyframe {
+                t,
+                value: inner,
+                interp: outer_interp,
+            });
+        }
+        if !slices.is_empty() {
+            return Some(Curve2D {
+                slices,
+                loop_mode,
+                cycle_duration,
+            });
+        }
+    }
+    parse_1d(s).map(Curve2D::from_1d)
+}
+
+/// Parses a HeroEngine 2D scalar curve (`2[t_emit:[t_part:val:interp]...]`) or 1D scalar curve.
+pub fn parse_scalar_curve_2d(raw: &str) -> Option<Curve2D<f32>> {
+    parse_curve_2d_with(raw, parse_scalar_curve)
+}
+
+/// Parses a HeroEngine 2D vec3 curve (`2[t_emit:[t_part:(x,y,z):interp]...]`) or 1D vec3 curve.
+pub fn parse_vec3_curve_2d(raw: &str) -> Option<Curve2D<[f32; 3]>> {
+    parse_curve_2d_with(raw, parse_vec3_curve)
+}
+
+/// Parses a HeroEngine 2D RGBA colour curve (`2[t_emit:[t_part:#r,g,b,a:interp]...]`) or 1D colour curve.
+pub fn parse_color_curve_2d(raw: &str) -> Option<Curve2D<[f32; 4]>> {
+    parse_curve_2d_with(raw, parse_color_curve)
+}
+
 /// Parses a HeroEngine RGBA colour curve (`[t:#r,g,b,a:interp]...`), nested
 /// timeline (`2[0:[0:#...]]`), or flat `#r,g,b,a` colour.
 pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
@@ -503,16 +983,17 @@ pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
         return None;
     }
     let (loop_mode, cycle_duration) = parse_curve_tail(s);
-    // Nested particle timelines look like `2[0:[0:#...:O][1:#...:O]O:O]...`.
-    let flat = if let Some(idx) = s.find("[[") {
-        let inner = &s[idx + 1..];
-        inner
-    } else if let Some(first_bracket) = s.find('[')
-        && s[first_bracket + 1..].contains('[')
+    // Nested 2D particle timelines look like `2[0:[0:#...:O][1:#...:O]O:O]...`.
+    let flat = if let Some(body) = s.strip_prefix('2')
+        && body.trim_start().starts_with('[')
     {
-        let after = &s[first_bracket + 1..];
-        let inner_start = after.find('[')?;
-        &after[inner_start..]
+        if let Some(first_tok) = split_curve_tokens(body).into_iter().next()
+            && let Some((_, rest)) = first_tok.split_once(':')
+        {
+            rest
+        } else {
+            body
+        }
     } else {
         s
     };
@@ -663,6 +1144,7 @@ pub struct FxLightning {
     pub attach_to: String,
     pub attach_bone: String,
     pub target_name: String,
+    pub target_bone_name: String,
     pub when_to_start: String,
     pub start_fx_name: String,
     pub when_to_stop: String,
@@ -705,6 +1187,9 @@ pub struct FxLightning {
     pub envelope_width_amt: f32,
     pub envelope_height_amt: f32,
     pub envelope_depth_amt: f32,
+    pub envelope_width_curve: Option<Curve<f32>>,
+    pub envelope_height_curve: Option<Curve<f32>>,
+    pub envelope_depth_curve: Option<Curve<f32>>,
     pub eval_uv_scroll_per_frame: bool,
     pub eval_random_width_per_frame: bool,
     pub eval_cpoint_rotate_per_frame: bool,
@@ -746,12 +1231,17 @@ pub struct FxModel {
     pub facing: bool,
     pub color: Option<Curve<[f32; 4]>>,
     pub ambient_color: Option<[f32; 4]>,
+    pub ambient_type: String,
+    pub use_hue: Option<bool>,
+    pub collidable: bool,
     pub offset_scale_influence: f32,
     pub uniform_offset_scale: bool,
     pub use_body_type_scale: bool,
     pub use_group_scale: bool,
     pub ignore_external_projectors: bool,
     pub cast_shadows: bool,
+    pub directional_shadow_casting_style: String,
+    pub omni_shadow_casting_style: String,
 }
 
 /// Second decal layer (`_layer1`) on a projector in `_fxProjectorList`.
@@ -772,6 +1262,7 @@ pub struct FxProjectorLayer {
     pub falloff_angle_start: f32,
     pub falloff_angle_stop: f32,
     pub additive: bool,
+    pub blend_mode: String,
     pub u_scroll_rate: f32,
     pub v_scroll_rate: f32,
     pub u_tile_rate: f32,
@@ -843,11 +1334,18 @@ pub struct FxTransformer {
     pub when_to_start: String,
     pub start_fx_name: String,
     pub start_delay: f32,
+    pub tr_delay: f32,
     pub duration: f32,
     pub repeat_count: u32,
     pub reverse: bool,
     pub curve_type: String,
     pub use_one_curve_type: bool,
+    pub apply_curve_all: bool,
+    pub make_frame_callbacks: bool,
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub target_loc: String,
+    pub target_loc_bone: String,
     pub curve_pos: [String; 3],
     pub curve_rot: [String; 3],
     pub curve_scale: [String; 3],
@@ -901,12 +1399,14 @@ pub struct FxAttacher {
     pub owner_name: String,
     pub attach_this: String,
     pub attach_to: String,
+    pub attach_bone: String,
     pub when_to_start: String,
     pub start_fx_name: String,
     pub start_delay: f32,
     pub attach_position: [f32; 3],
     pub attach_rotation: [f32; 3],
     pub attach_relative: bool,
+    pub attach_delay: f32,
 }
 
 /// A model alpha-fader action in `_fxModelFaderList`.
@@ -918,6 +1418,7 @@ pub struct FxModelFader {
     pub when_to_start: String,
     pub start_fx_name: String,
     pub start_delay: f32,
+    pub mf_delay: f32,
     pub duration: f32,
     pub start: f32,
     pub target: f32,
@@ -925,6 +1426,7 @@ pub struct FxModelFader {
     pub reverse: bool,
     pub curve_type: String,
     pub reverse_curve_type: String,
+    pub make_frame_callbacks: bool,
 }
 
 /// A lifecycle group in `_fxList` inside an `_FxSpec` XML file.
@@ -932,6 +1434,14 @@ pub struct FxModelFader {
 pub struct FxGroup {
     pub name: String,
     pub owner_name: String,
+    pub resource: String,
+    pub critical: bool,
+    pub check_dyn_data: bool,
+    pub timer_type: String,
+    pub fire_rate: f32,
+    pub multi_target_behavior: String,
+    pub clone_start_method: String,
+    pub clone_start_delay: f32,
     pub when_to_start: String,
     pub start_fx_name: String,
     pub when_to_stop: String,
@@ -941,6 +1451,17 @@ pub struct FxGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
+    pub start_if: String,
+    pub start_anim_note: String,
+    pub start_if_note_interrupted: bool,
+    pub stop_anim_note: String,
+    pub stop_if_note_interrupted: bool,
+    pub collide_event: String,
+    pub expire_event: String,
+    pub use_expired_position: bool,
+    pub position: [f32; 3],
+    pub start_offset: [f32; 3],
+    pub ambient_type: String,
 }
 
 /// A sound entry in `_fx3DSoundList` or `_fxSoundList` inside an `_FxSpec`.
@@ -966,6 +1487,9 @@ pub struct FxSound {
     pub min_distance: f32,
     pub max_distance: f32,
     pub cutoff_distance: f32,
+    pub fade_sound_in: bool,
+    pub fade_sound_out: bool,
+    pub volume_outside_cones: f32,
 }
 
 /// A homing/lazy follower entry in `_fxFollowerList` inside an `_FxSpec`.
@@ -991,6 +1515,7 @@ pub struct FxFollower {
     pub use_velocity_curve: [bool; 3],
     pub velocity_curve: [String; 3],
     pub velocity_curve_radius: f32,
+    pub velocity_curve_radii: [f32; 3],
     pub rotation_speed: f32,
     pub when_to_start: String,
     pub start_fx_name: String,
@@ -1011,10 +1536,14 @@ pub struct FxFollower {
 pub struct FxSpecXml {
     pub display_name: String,
     pub master_name: String,
+    pub master_resource: String,
+    pub master_critical: bool,
+    pub master_check_dyn_data: bool,
     pub master_timeout: f32,
     pub master_timer_type: String,
     pub master_fire_rate: f32,
     pub master_control_script: String,
+    pub master_multi_target_behavior: String,
     pub master_multi_target_chained: bool,
     pub master_clone_start_delay: f32,
     pub master_clone_start_method: String,
@@ -1030,6 +1559,12 @@ pub struct FxSpecXml {
     pub followers: Vec<FxFollower>,
     pub groups: Vec<FxGroup>,
     pub sounds: Vec<FxSound>,
+    pub animation_cmds: Vec<FxGroup>,
+    pub asset_list: Vec<String>,
+    pub attach_names: Vec<String>,
+    pub flares: Vec<FxGroup>,
+    pub mirrors: Vec<FxGroup>,
+    pub zaps: Vec<FxGroup>,
 }
 
 fn field_map(el: &crate::mat::Element) -> BTreeMap<&str, &str> {
@@ -1208,6 +1743,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         attach_to: str_field(&m, "_fxAttachTo"),
                         attach_bone: str_field(&m, "_fxAttachBone"),
                         target_name: str_field(&m, "_fxTargetName"),
+                        target_bone_name: str_field(&m, "_fxTargetBoneName"),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         when_to_stop: str_field(&m, "_fxWhenToStop"),
@@ -1322,6 +1858,15 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .and_then(|s| parse_scalar_curve(s))
                             .map(|c| c.sample(0.5))
                             .unwrap_or(1.0),
+                        envelope_width_curve: m
+                            .get("_fxEnvelopeWidthAmt")
+                            .and_then(|s| parse_scalar_curve(s)),
+                        envelope_height_curve: m
+                            .get("_fxEnvelopeHeightAmt")
+                            .and_then(|s| parse_scalar_curve(s)),
+                        envelope_depth_curve: m
+                            .get("_fxEnvelopeDepthAmt")
+                            .and_then(|s| parse_scalar_curve(s)),
                         eval_uv_scroll_per_frame: m
                             .get("_fxEvalUVScrollRatePerFrame")
                             .is_none_or(|s| s.eq_ignore_ascii_case("true")),
@@ -1381,6 +1926,19 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         color: m.get("_fxDiffuseColor").and_then(|s| parse_color_curve(s)),
                         ambient_color: m.get("_fxAmbientColor").and_then(|s| parse_color(s)),
+                        ambient_type: str_field(&m, "_fxAmbientType"),
+                        use_hue: m.get("_fxUseHue").and_then(|s| {
+                            if s.eq_ignore_ascii_case("true") {
+                                Some(true)
+                            } else if s.eq_ignore_ascii_case("false") {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }),
+                        collidable: m
+                            .get("_fxCollidable")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         offset_scale_influence: m
                             .get("_fxOffsetScaleInfluence")
                             .and_then(|s| s.parse::<f32>().ok())
@@ -1401,12 +1959,24 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .get("_fxDirectionalShadowCastingStyle")
                             .or_else(|| m.get("_fxOmniShadowCastingStyle"))
                             .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS")),
+                        directional_shadow_casting_style: str_field(
+                            &m,
+                            "_fxDirectionalShadowCastingStyle",
+                        ),
+                        omni_shadow_casting_style: str_field(&m, "_fxOmniShadowCastingStyle"),
                     });
                 }
             }
             "_fxMasterGroup" => {
                 let m = field_map(field);
                 out.master_name = str_field(&m, "_fxName");
+                out.master_resource = str_field(&m, "_fxResourceName");
+                out.master_critical = m
+                    .get("_fxCritical")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                out.master_check_dyn_data = m
+                    .get("_fxCheckDynData")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
                 out.master_timeout = m
                     .get("_fxTimeOut")
                     .and_then(|s| parse_duration(s))
@@ -1420,8 +1990,9 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 if !ctrl.is_empty() && !ctrl.eq_ignore_ascii_case("testingSkippyOKtodelete") {
                     out.master_control_script = ctrl;
                 }
+                out.master_multi_target_behavior = str_field(&m, "_fxMultiTargetBehavior");
                 out.master_multi_target_chained =
-                    str_field(&m, "_fxMultiTargetBehavior").eq_ignore_ascii_case("CHAINED");
+                    out.master_multi_target_behavior.eq_ignore_ascii_case("CHAINED");
                 out.master_clone_start_delay = m
                     .get("_fxCloneStartDelay")
                     .and_then(|s| parse_duration(s))
@@ -1598,6 +2169,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                                         .and_then(|s| s.parse::<f32>().ok())
                                         .unwrap_or(60.0),
                                     additive: additive1,
+                                    blend_mode: str_field(&m, "_fxBlendMode_layer1"),
                                     u_scroll_rate: m
                                         .get("_fxUScrollRate_layer1")
                                         .and_then(|s| s.parse::<f32>().ok())
@@ -1629,6 +2201,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        tr_delay: m.get("_trDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         duration: m.get("_trDuration").and_then(|s| parse_duration(s)).unwrap_or(0.5),
                         repeat_count: m.get("_trRepeatCount").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1),
                         reverse: m.get("_trReverse").is_some_and(|s| s.eq_ignore_ascii_case("true")),
@@ -1636,6 +2209,16 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         use_one_curve_type: m
                             .get("_trUseOneCurveType")
                             .is_none_or(|s| !s.eq_ignore_ascii_case("false")),
+                        apply_curve_all: m
+                            .get("_trApplyCurveToAllAxes")
+                            .is_none_or(|s| !s.eq_ignore_ascii_case("false")),
+                        make_frame_callbacks: m
+                            .get("_trMakeFrameCallbacks")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                        start_loc_bone: str_field(&m, "_fxStartLocBone"),
+                        target_loc: str_field(&m, "_fxTargetLoc"),
+                        target_loc_bone: str_field(&m, "_fxTargetLocBone"),
                         curve_pos: [
                             str_field(&m, "_trCurvePosition_X"),
                             str_field(&m, "_trCurvePosition_Y"),
@@ -1721,12 +2304,14 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         owner_name: str_field(&m, "_fxOwnerName"),
                         attach_this: str_field(&m, "_fxAttachThis"),
                         attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        attach_delay: m.get("_fxAttachDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                     });
                 }
             }
@@ -1806,6 +2391,17 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .or_else(|| m.get("Z_Velocity_Curve_Radius"))
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(0.0),
+                        velocity_curve_radii: [
+                            m.get("X_Velocity_Curve_Radius")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            m.get("Y_Velocity_Curve_Radius")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            m.get("Z_Velocity_Curve_Radius")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                        ],
                         rotation_speed: m.get("Rotation_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
@@ -1840,6 +2436,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        mf_delay: m.get("_mfDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         duration: m.get("_mfDuration").and_then(|s| parse_duration(s)).unwrap_or(0.25),
                         start: m.get("_mfStart").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         target: m.get("_mfTarget").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
@@ -1847,15 +2444,43 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         reverse: m.get("_mfReverse").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         curve_type: str_field(&m, "_mfCurveType"),
                         reverse_curve_type: str_field(&m, "_mfReverseCurve"),
+                        make_frame_callbacks: m
+                            .get("_mfMakeFrameCallbacks")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }
-            "_fxList" => {
+            "_fxList" | "_fxAnimationCmdList" | "_fxFlareList" | "_fxMirrorList" | "_fxZapList" => {
+                let target_vec = match fname {
+                    "_fxAnimationCmdList" => &mut out.animation_cmds,
+                    "_fxFlareList" => &mut out.flares,
+                    "_fxMirrorList" => &mut out.mirrors,
+                    "_fxZapList" => &mut out.zaps,
+                    _ => &mut out.groups,
+                };
                 for e in &field.children {
                     let m = field_map(e);
-                    out.groups.push(FxGroup {
+                    target_vec.push(FxGroup {
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
+                        resource: str_field(&m, "_fxResourceName"),
+                        critical: m
+                            .get("_fxCritical")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        check_dyn_data: m
+                            .get("_fxCheckDynData")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        timer_type: str_field(&m, "_fxTimerType"),
+                        fire_rate: m
+                            .get("_fxFireRate")
+                            .and_then(|s| parse_duration(s))
+                            .unwrap_or(0.0),
+                        multi_target_behavior: str_field(&m, "_fxMultiTargetBehavior"),
+                        clone_start_method: str_field(&m, "_fxCloneStartMethod"),
+                        clone_start_delay: m
+                            .get("_fxCloneStartDelay")
+                            .and_then(|s| parse_duration(s))
+                            .unwrap_or(0.0),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         when_to_stop: str_field(&m, "_fxWhenToStop"),
@@ -1865,7 +2490,34 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         time_out: m.get("_fxTimeOut").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_if: str_field(&m, "_fxStartIF"),
+                        start_anim_note: str_field(&m, "_fxStartAnimNote"),
+                        start_if_note_interrupted: m.get("_fxStartIfNoteInterrupted").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        stop_anim_note: str_field(&m, "_fxStopAnimNote"),
+                        stop_if_note_interrupted: m.get("_fxStopIfNoteInterrupted").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        collide_event: str_field(&m, "_fxCollideEvent"),
+                        expire_event: str_field(&m, "_fxExpireEvent"),
+                        use_expired_position: m.get("_fxUseExpiredPosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        position: m.get("_fxPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        start_offset: m.get("_fxStartOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        ambient_type: str_field(&m, "_fxAmbientType"),
                     });
+                }
+            }
+            "_fxAssetList" | "_fxAssetList_DEPRECATED" => {
+                for e in &field.children {
+                    let s = e.text.trim();
+                    if !s.is_empty() {
+                        out.asset_list.push(s.to_string());
+                    }
+                }
+            }
+            "_fxAttachNameList" => {
+                for e in &field.children {
+                    let s = e.text.trim();
+                    if !s.is_empty() {
+                        out.attach_names.push(s.to_string());
+                    }
                 }
             }
             "_fx3DSoundList" | "_fxSoundList" => {
@@ -1892,6 +2544,9 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         min_distance: m.get("_fxMinDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         max_distance: m.get("_fxMaxDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0),
                         cutoff_distance: m.get("_fxCutoffDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(6.0),
+                        fade_sound_in: m.get("_fxFadeSoundIn").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        fade_sound_out: m.get("_fxFadeSoundOut").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        volume_outside_cones: m.get("_fxVolumeOutsideCones").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                     });
                 }
             }
@@ -1995,5 +2650,80 @@ EmitSpec=fx_smoke.prt
         let parsed16 = read_fxspec_xml(&utf16_no_bom).unwrap();
         assert_eq!(parsed16.emitters.len(), 1);
         assert_eq!(parsed16.lights.len(), 1);
+    }
+
+    #[test]
+    fn eval_curve_matches_all_eight_heroengine_modes() {
+        let (a, b, t) = (2.0f32, 10.0f32, 0.25f32);
+        let u = 1.0 - t;
+        assert!((eval_curve(Interp::Linear, a, b, t) - (a + (b - a) * t)).abs() < 1e-6);
+        assert!((eval_curve(Interp::Hold, a, b, t) - a).abs() < 1e-6);
+        assert!((eval_curve(Interp::EaseIn, a, b, t) - (b + (a - b) * u.powi(3))).abs() < 1e-6);
+        assert!((eval_curve(Interp::EaseOut, a, b, t) - (a + (b - a) * t.powi(3))).abs() < 1e-6);
+        assert!(
+            (eval_curve(Interp::Smooth, a, b, t) - (a + (b - a) * (3.0 * t * t - 2.0 * t.powi(3))))
+                .abs()
+                < 1e-6
+        );
+        let expected_twist =
+            a * u.powi(3) + 3.0 * b * u * u * t + 3.0 * a * u * t * t + b * t.powi(3);
+        assert!((eval_curve(Interp::Twist, a, b, t) - expected_twist).abs() < 1e-6);
+        assert!((eval_curve(Interp::Square, a, b, t) - (b + (a - b) * u * u)).abs() < 1e-6);
+        assert!((eval_curve(Interp::InvSquare, a, b, t) - (a + (b - a) * t * t)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn curve_2d_evaluates_emitter_and_particle_axes() {
+        let c2 = parse_color_curve_2d(
+            "2[0:[0:#1,0,0,1:L][1:#0,1,0,1:L]O:L][1:[0:#0,0,1,1:L][1:#0,0,0,0:L]O:L]O",
+        )
+        .unwrap();
+        assert_eq!(c2.slices.len(), 2);
+        let at_start = c2.sample(0.0, 0.5);
+        assert!((at_start[0] - 0.5).abs() < 1e-5 && (at_start[1] - 0.5).abs() < 1e-5);
+        let at_mid = c2.sample(0.5, 0.0);
+        assert!((at_mid[0] - 0.5).abs() < 1e-5 && (at_mid[2] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn procedural_parameters_and_gaussian_sampler_are_bounded() {
+        let range = parse_range("<1.0,5.0,0.4,0.2>").unwrap();
+        let mut seed = 12345u32;
+        for _ in 0..64 {
+            let v = range.sample_gaussian(&mut seed);
+            assert!((1.0..=5.0).contains(&v), "sample out of range: {v}");
+        }
+        let gvec = GaussianVectorParameter {
+            axes: [range, Range::fixed(2.0), range],
+        };
+        let s = gvec.sample_gaussian(&mut seed);
+        assert!((s[1] - 2.0).abs() < 1e-6);
+
+        let perlin = PerlinParameter {
+            octaves: 2,
+            min: 0.0,
+            max: 10.0,
+            scale: [1.0, 1.0, 1.0],
+            use_time: [true, false, false],
+            start_time: 0.0,
+        };
+        let p_val = perlin.get(1.25, Some([0.5, 1.5, -0.5]));
+        assert!(p_val.is_finite());
+
+        let trig = TrigonometricParameter {
+            phase: 0.0,
+            period: 2.0,
+            frequency: 1.0,
+            amplitude: 5.0,
+            offset: 2.0,
+            min: 0.0,
+            max: 6.0,
+        };
+        assert!((trig.get(0.0) - 2.0).abs() < 1e-5);
+        assert!((trig.get(0.5) - 6.0).abs() < 1e-5);
+
+        let hsb = HsbPerlinColorParameter::default();
+        let rgba = hsb.get(0.5, Some([0.1, 0.2, 0.3]));
+        assert!((rgba[3] - 1.0).abs() < 1e-6);
     }
 }

@@ -1,0 +1,411 @@
+//! Pointer hit-testing, hotkeys, and keyboard forwarding for the Flash HUD.
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use flash_hud::Value;
+
+use super::{
+    bevy_char_sheet, commands as hud_commands, flytext_ui, inventory_ui, menubar_ui, Overlay,
+    SavedProfiles,
+};
+use super::panels_sync::{build_dialog, build_hotkeys, build_options, options_fingerprint};
+use super::render::{SharedHudGpuBridge, SOLID_ALPHA};
+
+/// tells the viewer's own mouse handling to leave them alone. The HUD
+/// always gets the cursor's moves, so its buttons can light up and go dark.
+/// While the cursor is hidden for mouse look, the HUD is told it left.
+pub(super) fn pointer(
+    mut commands: Commands,
+    mut overlay: ResMut<Overlay>,
+    mut game: ResMut<crate::Game>,
+    images: Res<Assets<Image>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
+    profiles: Option<Res<SavedProfiles>>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+    mut flytext: ResMut<flytext_ui::FlytextState>,
+    mut inventory: ResMut<inventory_ui::PlayerInventory>,
+    mut virtual_room: Option<ResMut<crate::portrait::VirtualRoomState>>,
+) {
+    let main_menu_blocking = main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs);
+    if main_menu_blocking {
+        game.hud_pointer = false;
+        return;
+    }
+    let opts_hash = options_fingerprint(&game, overlay.bevy_char_sheet_enabled);
+    if overlay.last_options_hash != Some(opts_hash) {
+        overlay.last_options_hash = Some(opts_hash);
+        let opts = build_options(&game, overlay.bevy_char_sheet_enabled);
+        if overlay.last_options.as_ref() != Some(&opts) {
+            overlay.thread.set_options(opts.clone());
+            overlay.last_options = Some(opts);
+        }
+    }
+    let talk_active = game.talk.is_some();
+    if talk_active || overlay.last_dialog_active {
+        let dialog = build_dialog(&game);
+        if overlay.last_dialog != dialog {
+            overlay.thread.set_dialog(dialog.clone());
+            overlay.last_dialog = dialog;
+        }
+        overlay.last_dialog_active = talk_active;
+    }
+    if overlay.hotkeys_dirty || game.flash_prefs_open || game.menu.open {
+        overlay.hotkeys_dirty = false;
+        let hotkeys = build_hotkeys(&game);
+        for (i, hash) in hotkeys.iter().enumerate() {
+            if overlay.last_hotkeys[i] != *hash {
+                let key_name = format!("Quickslot{}", i + 1);
+                overlay.thread.invoke(
+                    &key_name,
+                    vec![Value::String(hash.clone()), Value::String(key_name.clone())],
+                );
+                overlay.last_hotkeys[i] = hash.clone();
+            }
+        }
+    }
+    if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
+        overlay.thread.skip_dialog(true);
+    }
+    let free_keys = game.talk.is_none()
+        && !game.creating
+        && !game.flash_prefs_open
+        && !game.menu.open
+        && picker.is_none()
+        && enemy_list.is_none();
+    let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
+    let action_just_pressed = |action: input::Action| -> bool {
+        kb_profile.binds.iter().any(|(binding, &act)| {
+            if act != action {
+                return false;
+            }
+            let input::Source::Key(ref name) = binding.source else {
+                return false;
+            };
+            keys.get_just_pressed()
+                .any(|k| format!("{k:?}") == *name)
+        })
+    };
+    if free_keys {
+        let schedule_sync = |overlay: &mut Overlay| {
+            overlay.schedule_panel_sync();
+        };
+        if keys.just_pressed(KeyCode::KeyC) {
+            overlay.char_sheet_open = !overlay.char_sheet_open;
+            overlay.thread.invoke(
+                "onChangedCharacterSheetEnabled",
+                vec![Value::Bool(overlay.char_sheet_open)],
+            );
+            if let Some(ref mut vr) = virtual_room {
+                if overlay.char_sheet_open {
+                    vr.activate("rtt_csheet_pc", None);
+                } else {
+                    vr.deactivate();
+                }
+            }
+            if overlay.char_sheet_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
+            overlay.inventory_open = !overlay.inventory_open;
+            overlay.thread.invoke(
+                "onChangedGuiInventoryEnabled",
+                vec![Value::Bool(overlay.inventory_open)],
+            );
+            if overlay.inventory_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyL) {
+            overlay.mission_log_open = !overlay.mission_log_open;
+            overlay.thread.invoke(
+                "onChangedMissionLogEnabled",
+                vec![Value::Bool(overlay.mission_log_open)],
+            );
+            if overlay.mission_log_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if action_just_pressed(input::Action::Map) || keys.just_pressed(KeyCode::KeyM) {
+            overlay.map_open = !overlay.map_open;
+            overlay
+                .thread
+                .invoke("showWorldMap", vec![Value::Bool(overlay.map_open)]);
+            if overlay.map_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyP) {
+            overlay.abilities_open = !overlay.abilities_open;
+            overlay.thread.invoke(
+                "onChangedAbilityPageEnabled",
+                vec![Value::Bool(overlay.abilities_open)],
+            );
+            if overlay.abilities_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::F9) {
+            overlay.layout_editor_open = !overlay.layout_editor_open;
+            overlay.thread.invoke(
+                "asInvokeOnToggleEditMode",
+                vec![Value::Bool(overlay.layout_editor_open)],
+            );
+        }
+    }
+    if keys.just_pressed(KeyCode::F10) {
+        game.flash_prefs_open = !game.flash_prefs_open;
+    }
+    if overlay.prefs_open != game.flash_prefs_open {
+        overlay.prefs_open = game.flash_prefs_open;
+        overlay.thread.invoke(
+            "onChangedPreferencesWindowEnabled",
+            vec![Value::Bool(overlay.prefs_open)],
+        );
+    } else {
+        let dock_open = overlay.thread.prefs_dock().open;
+        if dock_open != overlay.dock_open {
+            overlay.dock_open = dock_open;
+            if dock_open != game.flash_prefs_open {
+                game.flash_prefs_open = dock_open;
+                overlay.prefs_open = dock_open;
+            }
+        }
+    }
+    let o = &mut *overlay;
+    hud_commands::drain_hud_commands(
+        &mut commands,
+        o,
+        &mut game,
+        profiles.as_deref(),
+        &mut flytext,
+        &mut inventory,
+        &mut virtual_room,
+    );
+    if o.synthetic_mouse_until.is_some_and(|t| std::time::Instant::now() < t) {
+        return;
+    }
+    let Ok((window, cursor)) = windows.single() else {
+        return;
+    };
+    let sx = f64::from(o.size.0) / f64::from(window.width().max(1.0));
+    let sy = f64::from(o.size.1) / f64::from(window.height().max(1.0));
+    let at = window
+        .cursor_position()
+        .filter(|_| cursor.visible && o.shown)
+        .map(|p| (f64::from(p.x) * sx, f64::from(p.y) * sy));
+    let Some((x, y)) = at else {
+        if o.cursor.take().is_some() {
+            o.thread.mouse(flash_hud::Mouse::Leave);
+        }
+        o.held = false;
+        game.hud_pointer = false;
+        return;
+    };
+    let dock = o.thread.prefs_dock();
+    let in_menubar_dock = dock.open
+        && dock.menubar_page_active
+        && dock.rect.is_some_and(|[x0, y0, x1, y1]| {
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    let in_issue_dock = dock.open
+        && dock.testing_page_active
+        && dock.rect.is_some_and(|rect| {
+            let [x0, y0, x1, y1] = menubar_ui::issue_button_rect(rect, o.size);
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    let in_bevy_char_sheet = o.bevy_char_sheet_enabled
+        && dock.char_sheet_open
+        && dock.char_sheet_rect.is_some_and(|rect| {
+            let [x0, y0, x1, y1] = bevy_char_sheet::inset_char_sheet_rect(rect);
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    let in_dock = in_menubar_dock || in_issue_dock || in_bevy_char_sheet;
+    if in_dock && !o.held {
+        if o.cursor.take().is_some() {
+            o.thread.mouse(flash_hud::Mouse::Leave);
+        }
+        game.hud_pointer = true;
+        return;
+    }
+    if o.cursor != Some((x, y)) {
+        o.thread.mouse(flash_hud::Mouse::Move { x, y });
+        o.cursor = Some((x, y));
+    }
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let solid = if using_shared_gpu {
+        o.thread.cursor_over()
+    } else {
+        images.get(&o.image).is_some_and(|image| {
+            let (w, h) = (image.width() as usize, image.height() as usize);
+            let (px, py) = (x as usize, y as usize);
+            px < w
+                && py < h
+                && image
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get((py * w + px) * 4 + 3))
+                    .is_some_and(|&a| a >= SOLID_ALPHA)
+        })
+    };
+    let over = solid || o.held;
+    for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
+        if over && mouse.just_pressed(button) {
+            o.thread.mouse(flash_hud::Mouse::Down { x, y, right });
+            o.held = true;
+        }
+        if o.held && mouse.just_released(button) {
+            o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
+        }
+    }
+    if over && mouse.just_pressed(MouseButton::Middle) {
+        o.thread.mouse(flash_hud::Mouse::MiddleDown { x, y });
+        o.held = true;
+    }
+    if o.held && mouse.just_released(MouseButton::Middle) {
+        o.thread.mouse(flash_hud::Mouse::MiddleUp { x, y });
+    }
+    if over && wheel.delta.y != 0.0 {
+        o.thread
+            .mouse(flash_hud::Mouse::Wheel(f64::from(wheel.delta.y)));
+    }
+    // The world gets the mouse back once every button is up.
+    game.hud_pointer = over;
+    if !mouse.pressed(MouseButton::Left)
+        && !mouse.pressed(MouseButton::Right)
+        && !mouse.pressed(MouseButton::Middle)
+    {
+        o.held = false;
+    }
+}
+
+/// Forward keyboard, character (`CharEvent`), and clipboard (`Ctrl+V`/`C`/`X`/`A`)
+/// input to the Scaleform HUD movie (`SF_GFx_GUIControl` key/char slots).
+pub(super) fn forward_keyboard(
+    overlay: Res<Overlay>,
+    game: Res<crate::Game>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut events: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+) {
+    if !overlay.shown
+        || game.creating
+        || game.menu.open
+        || picker.is_some()
+        || enemy_list.is_some()
+        || main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs)
+    {
+        events.clear();
+        return;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    for ev in events.read() {
+        let pressed = ev.state == bevy::input::ButtonState::Pressed;
+        if pressed && ctrl {
+            match ev.key_code {
+                KeyCode::KeyV => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Paste));
+                    continue;
+                }
+                KeyCode::KeyC => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Copy));
+                    continue;
+                }
+                KeyCode::KeyX => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Cut));
+                    continue;
+                }
+                KeyCode::KeyA => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::SelectAll,
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if pressed {
+            match ev.key_code {
+                KeyCode::Backspace => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Backspace,
+                    ));
+                }
+                KeyCode::Delete => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Delete,
+                    ));
+                }
+                KeyCode::ArrowLeft => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveLeft,
+                    ));
+                }
+                KeyCode::ArrowRight => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveRight,
+                    ));
+                }
+                KeyCode::Home => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveLeftLine,
+                    ));
+                }
+                KeyCode::End => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveRightLine,
+                    ));
+                }
+                _ => {}
+            }
+            if !ctrl
+                && let Some(ref text) = ev.text
+            {
+                for ch in text.chars() {
+                    if !ch.is_control() {
+                        overlay.thread.key(flash_hud::KeyInput::Text(ch));
+                    }
+                }
+            }
+        }
+        let desc = match ev.key_code {
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Enter,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Enter),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            KeyCode::Escape => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Escape,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Escape),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            KeyCode::Tab => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Tab,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Tab),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            _ => None,
+        };
+        if let Some(d) = desc {
+            overlay.thread.key(if pressed {
+                flash_hud::KeyInput::Down(d)
+            } else {
+                flash_hud::KeyInput::Up(d)
+            });
+        }
+    }
+}

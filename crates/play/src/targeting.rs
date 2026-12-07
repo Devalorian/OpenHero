@@ -179,6 +179,109 @@ pub fn cycle(
     Some(list[i as usize].1)
 }
 
+/// Default forward cone half-angle for SWTOR tab-targeting (`60°` = `pi / 3`).
+pub const TAB_CONE_HALF_RAD: f32 = std::f32::consts::FRAC_PI_3;
+
+/// SWTOR cone-weighted tab targeting: prioritizes visible hostiles inside
+/// `cone_rad` of `forward` (sorted by distance) before cycling remaining
+/// hostiles within `range` outside the cone.
+pub fn cycle_cone(
+    me: [f32; 3],
+    forward: [f32; 3],
+    cands: &[Candidate],
+    current: Option<EntityId>,
+    range: f32,
+    cone_rad: f32,
+    step: i32,
+) -> Option<EntityId> {
+    let mut in_cone: Vec<(f32, EntityId)> = Vec::new();
+    let mut outside: Vec<(f32, EntityId)> = Vec::new();
+    for c in cands.iter().filter(|c| c.hostile && c.visible) {
+        let d = sub(c.position, me);
+        let dist = len(d);
+        if dist > range {
+            continue;
+        }
+        let angle = if dist > 0.0 {
+            (dot(d, forward) / dist).clamp(-1.0, 1.0).acos()
+        } else {
+            0.0
+        };
+        if angle <= cone_rad {
+            in_cone.push((dist, c.id));
+        } else {
+            outside.push((dist, c.id));
+        }
+    }
+    in_cone.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    outside.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let list: Vec<EntityId> = in_cone
+        .into_iter()
+        .chain(outside)
+        .map(|(_, id)| id)
+        .collect();
+    if list.is_empty() {
+        return None;
+    }
+    let n = list.len() as i32;
+    let at = current.and_then(|c| list.iter().position(|id| *id == c));
+    let i = match at {
+        Some(i) => (i as i32 + step).rem_euclid(n),
+        None => {
+            if step >= 0 {
+                0
+            } else {
+                n - 1
+            }
+        }
+    };
+    Some(list[i as usize])
+}
+
+/// Auto-target closest enemy: returns the nearest visible hostile within
+/// `range`, preferring targets in front of `forward`.
+pub fn nearest_hostile(
+    me: [f32; 3],
+    forward: [f32; 3],
+    cands: &[Candidate],
+    range: f32,
+) -> Option<EntityId> {
+    cycle_cone(me, forward, cands, None, range, TAB_CONE_HALF_RAD, 1)
+}
+
+/// Cycles visible friendly units within `range`, nearest first.
+pub fn cycle_friendly(
+    me: [f32; 3],
+    cands: &[Candidate],
+    current: Option<EntityId>,
+    range: f32,
+    step: i32,
+) -> Option<EntityId> {
+    let mut list: Vec<_> = cands
+        .iter()
+        .filter(|c| !c.hostile && c.visible)
+        .map(|c| (len(sub(c.position, me)), c.id))
+        .filter(|(d, _)| *d <= range)
+        .collect();
+    list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    if list.is_empty() {
+        return None;
+    }
+    let n = list.len() as i32;
+    let at = current.and_then(|c| list.iter().position(|(_, id)| *id == c));
+    let i = match at {
+        Some(i) => (i as i32 + step).rem_euclid(n),
+        None => {
+            if step >= 0 {
+                0
+            } else {
+                n - 1
+            }
+        }
+    };
+    Some(list[i as usize].1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

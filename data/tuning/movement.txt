@@ -28,7 +28,7 @@ sprint_clip_speedup 1.0
 camera_follow_rate 2.0
 
 # The mouse wheel zooms the camera between these distances, in metres.
-# The game's own limits are not in its data, so these are set by eye.
+# Restored to 1.5..12.0 (binary pass used 0.0..25.0; see docs/CAMERA-AND-INTERACTION-SPEC.md).
 camera_zoom_min 1.5
 camera_zoom_max 12.0
 
@@ -39,6 +39,10 @@ camera_zoom_step 0.15
 # it gets most of the way in a quarter of a second. 0 jumps at once.
 camera_zoom_rate 12.0
 
+# 1: Smart Camera swings back behind the character when moving without a mouse
+# button held. 0: camera yaw stays where the player placed it.
+smart_camera 1
+
 # 1: in the classic camera the body turns toward the way it moves, as in
 # SWTOR (a strafe runs sideways, a back-diagonal backs away). 0: the body
 # keeps facing forward and plays side-steps built from the walk.
@@ -47,8 +51,16 @@ strafe_body_turn 1
 # How fast the body turns toward the way it moves, as a rate a second.
 body_turn_rate 12.0
 
-# Jump launch speed (m/s) and gravity (m/s^2). Together they set the time
-# in the air: 2 x 5.0 / 10.3 = 0.97 s, the length of the game's own mid-air
-# jump clip (mv_jump_mid), about 1.2 m high.
-jump_speed 5.0
-gravity 10.3
+# Jump launch speed (m/s) and gravity (m/s^2). Gravity matches SWTOR's native
+# freefall integrator (-2.5 world units/s^2 = -25.0 m/s^2).
+jump_speed 9.0
+gravity 25.0
+
+# Ability queue window in milliseconds (SWTOR options: 0, 250, 500, 750, 1000).
+ability_queue_ms 500
+
+# 1: activating an ability automatically turns to face the target.
+auto_face_target 1
+
+# 1: activating an offensive ability with no target acquires the closest enemy.
+auto_target_closest 1

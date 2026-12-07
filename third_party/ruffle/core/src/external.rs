@@ -397,6 +397,9 @@ pub struct ExternalInterface<'gc> {
     fs_commands: Box<dyn FsCommandProvider>,
     /// Live `img://rtt_*` BitmapData handles keyed by lowercase base address (before `:w,h`).
     rtt_bitmaps: BTreeMap<String, Vec<crate::bitmap::bitmap_data::BitmapData<'gc>>>,
+    /// Per-movie creation timestamp used by `_root.getTimerExt`.
+    #[collect(require_static)]
+    movie_start: std::time::Instant,
 }
 
 impl<'gc> ExternalInterface<'gc> {
@@ -409,7 +412,12 @@ impl<'gc> ExternalInterface<'gc> {
             callbacks: Default::default(),
             fs_commands,
             rtt_bitmaps: BTreeMap::new(),
+            movie_start: std::time::Instant::now(),
         }
+    }
+
+    pub fn elapsed_ms_f64(&self) -> f64 {
+        self.movie_start.elapsed().as_secs_f64() * 1000.0
     }
 
     pub fn register_rtt_bitmap(
@@ -430,7 +438,18 @@ impl<'gc> ExternalInterface<'gc> {
         height: u32,
         rgba: &[u8],
     ) -> bool {
-        let key = base_address.to_ascii_lowercase();
+        let rest = base_address.strip_prefix("img://").unwrap_or(base_address);
+        let raw_path = match rest.rsplit_once(':') {
+            Some((path, size)) if size.contains(',') => path,
+            _ => rest,
+        };
+        let key = format!(
+            "img://{}",
+            raw_path
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
+        );
         let Some(list) = self.rtt_bitmaps.get_mut(&key) else {
             return false;
         };
@@ -649,6 +668,76 @@ pub struct PrefsDockState {
     pub menubar_page_active: bool,
     pub testing_page_active: bool,
     pub rect: Option<[f32; 4]>,
+    pub char_sheet_open: bool,
+    pub char_sheet_rect: Option<[f32; 4]>,
+}
+
+fn find_character_sheet_rect<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<[f32; 4]> {
+    use crate::display_object::{TDisplayObject as _, TDisplayObjectContainer as _};
+    let root = activation.context.stage.root_clip()?.as_container()?;
+    let mut found_content = None;
+    for child in root.iter_render_list() {
+        if !child.visible() {
+            continue;
+        }
+        let Some(raw_name) = child.name() else {
+            continue;
+        };
+        let name = raw_name.to_utf8_lossy();
+        if !name.starts_with("panelwindow") {
+            continue;
+        }
+        // Walk `panelwindow -> windowContainer -> window -> content -> panelBase -> container -> bwaui_layout_charactersheet`.
+        let mut cur = child;
+        let mut content_dobj = None;
+        for step in [
+            "panelwindow",
+            "windowContainer",
+            "window",
+            "content",
+            "panelBase",
+            "container",
+            "bwaui_layout_charactersheet",
+        ] {
+            let Some(container) = cur.as_container() else {
+                content_dobj = None;
+                break;
+            };
+            let Some(next) = container.child_by_name(
+                crate::string::WStr::from_units(step.as_bytes()),
+                false,
+            ) else {
+                content_dobj = None;
+                break;
+            };
+            if !next.visible() {
+                content_dobj = None;
+                break;
+            }
+            if step == "content" {
+                content_dobj = Some(next);
+            }
+            cur = next;
+        }
+        if let Some(content) = content_dobj {
+            found_content = Some(content);
+            break;
+        }
+    }
+    let dobj = found_content?;
+    let b = dobj.world_bounds(crate::display_object::BoundsMode::Engine);
+    let vm = activation.context.stage.view_matrix();
+    let p0 = vm * swf::Point::new(b.x_min, b.y_min);
+    let p1 = vm * swf::Point::new(b.x_max, b.y_max);
+    let x0 = p0.x.to_pixels() as f32;
+    let y0 = p0.y.to_pixels() as f32;
+    let x1 = p1.x.to_pixels() as f32;
+    let y1 = p1.y.to_pixels() as f32;
+    if (x1 - x0) > 40.0 && (y1 - y0) > 40.0 {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
 }
 
 fn find_prefs_window<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<Avm1Object<'gc>> {
@@ -754,15 +843,25 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
         Avm1ActivationIdentifier::root("[PrefsDockState]"),
         base_clip,
     );
+    let char_sheet_rect = find_character_sheet_rect(&mut activation);
+    let char_sheet_open = char_sheet_rect.is_some();
     let Some(win) = find_prefs_window(&mut activation) else {
-        return PrefsDockState::default();
+        return PrefsDockState {
+            char_sheet_open,
+            char_sheet_rect,
+            ..PrefsDockState::default()
+        };
     };
     let is_vis_key = AvmString::new_utf8(activation.gc(), "isVisible");
     let open = win
         .call_method(is_vis_key, &[], &mut activation, crate::avm1::ExecutionReason::Special)
         .is_ok_and(|v| v.as_bool(activation.swf_version()));
     if !open {
-        return PrefsDockState::default();
+        return PrefsDockState {
+            char_sheet_open,
+            char_sheet_rect,
+            ..PrefsDockState::default()
+        };
     }
 
     // Populate the left-hand category list if ScrollingList wiped dataProvider
@@ -925,7 +1024,72 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
         menubar_page_active: page_active,
         testing_page_active: testing_active,
         rect,
+        char_sheet_open,
+        char_sheet_rect,
     }
+}
+
+/// Expand simple `<<N>>` and Lingoona conditional/plural `<<N[a/b]>>` tokens.
+fn expand_lingoona_tokens(template: &str, tokens: &[String]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("<<") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find(">>") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let tag = &after_open[..close];
+        rest = &after_open[close + 2..];
+
+        let digits = tag.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            out.push_str("<<");
+            out.push_str(tag);
+            out.push_str(">>");
+            continue;
+        }
+        let Ok(idx) = tag[..digits].parse::<usize>() else {
+            continue;
+        };
+        let tok = idx
+            .checked_sub(1)
+            .and_then(|i| tokens.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let suffix = &tag[digits..];
+        if let Some(inner) = suffix
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let branches: Vec<&str> = inner.split('/').collect();
+            let chosen = if branches.len() >= 2 {
+                let numeric = tok.trim().replace(',', "").parse::<f64>().ok();
+                if let Some(n) = numeric {
+                    if (n - 1.0).abs() < 1e-6 {
+                        branches[0]
+                    } else {
+                        branches[1]
+                    }
+                } else {
+                    branches[0]
+                }
+            } else {
+                branches.first().copied().unwrap_or("")
+            };
+            let formatted = chosen
+                .replace("$d", tok)
+                .replace("%d", tok)
+                .replace("$s", tok)
+                .replace("%s", tok);
+            out.push_str(&formatted);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn localize_with_tokens_fn<'gc>(
@@ -943,22 +1107,23 @@ fn localize_with_tokens_fn<'gc>(
         .and_then(|v| v.coerce_to_f64(activation).ok())
         .map(|n| n as u64)
         .unwrap_or(0);
-    let key = format!("loc:{id}:{table}");
-    let mut text = TEXT_TRANSLATOR
-        .get()
-        .and_then(|f| f(&key))
-        .unwrap_or_else(|| {
-            args.get(2)
-                .and_then(|v| v.coerce_to_string(activation).ok())
-                .map(|s| s.to_utf8_lossy().into_owned())
-                .unwrap_or_default()
-        });
-    for (i, arg) in args.iter().skip(2).enumerate() {
-        if let Ok(tok) = arg.coerce_to_string(activation) {
-            let needle = format!("<<{}>>", i + 1);
-            text = text.replace(&needle, &tok.to_utf8_lossy());
-        }
+    let key = if table.is_empty() {
+        format!("loc:{id}")
+    } else {
+        format!("loc:{id}:{table}")
+    };
+    let Some(template) = TEXT_TRANSLATOR.get().and_then(|f| f(&key)) else {
+        return Ok(Avm1Value::String(AvmString::new_utf8(activation.gc(), "")));
+    };
+    let mut tokens = Vec::with_capacity(args.len().saturating_sub(2));
+    for arg in args.iter().skip(2) {
+        let tok = arg
+            .coerce_to_string(activation)
+            .map(|s| s.to_utf8_lossy().into_owned())
+            .unwrap_or_default();
+        tokens.push(tok);
     }
+    let text = expand_lingoona_tokens(&template, &tokens);
     Ok(Avm1Value::String(AvmString::new_utf8(
         activation.gc(),
         text,
@@ -1052,12 +1217,11 @@ fn root_delete_gui_profile<'gc>(
 }
 
 fn root_get_timer_ext<'gc>(
-    _activation: &mut Avm1Activation<'_, 'gc>,
+    activation: &mut Avm1Activation<'_, 'gc>,
     _this: Avm1Object<'gc>,
     _args: &[Avm1Value<'gc>],
 ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as f64;
+    let ms = activation.context.external_interface.elapsed_ms_f64();
     Ok(Avm1Value::Number(ms))
 }
 
@@ -1097,6 +1261,9 @@ fn root_decode_hyperlink<'gc>(
     _this: Avm1Object<'gc>,
     args: &[Avm1Value<'gc>],
 ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    if args.len() != 1 || !matches!(args.first(), Some(Avm1Value::String(_))) {
+        return Ok(Avm1Value::Undefined);
+    }
     forward_root_native(act, "openhero_decodeHyperlink", args)
 }
 
@@ -1105,6 +1272,9 @@ fn root_decode_hyperlink_aux<'gc>(
     _this: Avm1Object<'gc>,
     args: &[Avm1Value<'gc>],
 ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    if args.len() != 1 || !matches!(args.first(), Some(Avm1Value::String(_))) {
+        return Ok(Avm1Value::Undefined);
+    }
     forward_root_native(act, "openhero_decodeHyperlinkAux", args)
 }
 
@@ -1113,6 +1283,9 @@ fn root_decode_hyperlink_format<'gc>(
     _this: Avm1Object<'gc>,
     args: &[Avm1Value<'gc>],
 ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    if args.len() != 1 || !matches!(args.first(), Some(Avm1Value::String(_))) {
+        return Ok(Avm1Value::Undefined);
+    }
     forward_root_native(act, "openhero_decodeHyperlinkFormat", args)
 }
 
@@ -1200,8 +1373,8 @@ fn root_update_icons_round<'gc>(
         .unwrap_or(0);
     let edge_radius = avm1_get_f64(activation, container, "m_edgeRadius").unwrap_or(0.0);
 
-    let scale_x = scaled_w / x_range;
-    let scale_y = scaled_h / y_range;
+    let scale_x = (1.0 / x_range) * scaled_w;
+    let scale_y = (1.0 / y_range) * scaled_h;
     let mut gutter_count = 0usize;
 
     let k_x = AvmString::new_utf8(activation.gc(), "x");
@@ -1338,10 +1511,10 @@ fn root_update_icons_round<'gc>(
     Ok(Avm1Value::Undefined)
 }
 
-/// Bind all SWTOR native `_root.*` host functions (GUI profile manager,
-/// localization, timer, circular minimap icon projection, email validation,
-/// hyperlink decoders, and nameplate screen scale). Returns `true` when `_root`
-/// was present and bound.
+/// Bind the 13 standard SWTOR native `_root.*` host functions (GUI profile
+/// manager, localization, timer, circular minimap icon projection, email
+/// validation, and hyperlink decoders). Returns `true` when `_root` was
+/// present and bound.
 pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
     let Some(base_clip) = context.stage.root_clip() else {
         return false;
@@ -1361,7 +1534,7 @@ pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
         Avm1Object<'gc>,
         &[Avm1Value<'gc>],
     ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
-    let bindings: [(&str, NativeFn); 14] = [
+    let bindings: [(&str, NativeFn); 13] = [
         ("enumerateProfiles", root_enumerate_profiles),
         ("profileExist", root_profile_exist),
         ("setGUIOption", root_set_gui_option),
@@ -1375,7 +1548,6 @@ pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
         ("decodeHyperlink", root_decode_hyperlink),
         ("decodeHyperlinkAux", root_decode_hyperlink_aux),
         ("decodeHyperlinkFormat", root_decode_hyperlink_format),
-        ("setNameplatesScreenScale", root_set_nameplates_screen_scale),
     ];
     for (name, f) in bindings {
         let cb = crate::avm1::FunctionObject::native(f).build(
@@ -1386,6 +1558,31 @@ pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
         let key = AvmString::new_utf8(activation.gc(), name);
         let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
     }
+    true
+}
+
+/// Bind `_root.setNameplatesScreenScale` exclusively on the nameplate movie.
+pub fn bind_nameplate_host_functions(context: &mut UpdateContext<'_>) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[BindNameplateHostFunctions]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    let cb = crate::avm1::FunctionObject::native(root_set_nameplates_screen_scale).build(
+        activation.strings(),
+        fn_proto,
+        None,
+    );
+    let key = AvmString::new_utf8(activation.gc(), "setNameplatesScreenScale");
+    let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
     true
 }
 
@@ -1427,6 +1624,29 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
     if bind_root_host_functions(context) {
         let _ = invoke_custom_functions_ready(context);
     }
+}
+
+/// Parse and apply `fscommand("setVarAndCache", "<path>;;<type>;;<value>")`
+/// synchronously onto the active movie.
+pub fn apply_set_var_and_cache(context: &mut UpdateContext<'_>, args: &str) -> bool {
+    let Some((var_path, rest)) = args.split_once(";;") else {
+        return false;
+    };
+    let Some((type_tag, raw_val)) = rest.split_once(";;") else {
+        return false;
+    };
+    let var_path = var_path.trim();
+    if var_path.is_empty() {
+        return false;
+    }
+    let val = if type_tag.trim().eq_ignore_ascii_case("number") {
+        Value::Number(raw_val.trim().parse::<f64>().unwrap_or(0.0))
+    } else if type_tag.trim().eq_ignore_ascii_case("boolean") {
+        Value::Bool(raw_val.trim().eq_ignore_ascii_case("true") || raw_val.trim() == "1")
+    } else {
+        Value::String(raw_val.to_string())
+    };
+    set_avm1_variable_path(context, var_path, val)
 }
 
 /// Set a dot-separated AVM1 variable path (such as `_root.foo.bar` or
@@ -1500,6 +1720,7 @@ pub fn sync_nameplate(
     x: f64,
     y: f64,
     scale_pct: f64,
+    depth_order: i32,
     visible: bool,
     name: &str,
     title: &str,
@@ -1645,6 +1866,15 @@ pub fn sync_nameplate(
         let _ = mc.set(k_xs, Avm1Value::Number(scale_pct), &mut activation);
         let _ = mc.set(k_ys, Avm1Value::Number(scale_pct), &mut activation);
         let _ = mc.set(k_vis, Avm1Value::Bool(visible), &mut activation);
+        if depth_order >= 0 {
+            let swap_k = AvmString::new_utf8(activation.gc(), "swapDepths");
+            let _ = mc.call_method(
+                swap_k,
+                &[Avm1Value::Number(f64::from(depth_order))],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
         // Keep health bar fill scaled to `health_ratio` when the clip exposes one.
         if let Some(bar) = avm1_get_obj(&mut activation, mc, "healthBarMC")
             .or_else(|| avm1_get_obj(&mut activation, mc, "mc_healthBar"))
@@ -1688,14 +1918,103 @@ pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
         crate::avm1::ExecutionReason::Special,
     );
     let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
-    let _ = root_obj.call_method(
-        destroy_k,
-        &[Avm1Value::Object(np)],
-        &mut activation,
-        crate::avm1::ExecutionReason::Special,
-    );
+    let destroyed_on_root = root_obj
+        .get(destroy_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .is_some();
+    if destroyed_on_root {
+        let _ = root_obj.call_method(
+            destroy_k,
+            &[Avm1Value::Object(np)],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    } else if let Some(loader) = avm1_object_at_path(&mut activation, "as.Loader.NameplateLoader") {
+        let get_k = AvmString::new_utf8(activation.gc(), "getNameplateLoader");
+        if let Ok(inst_val) = loader.call_method(
+            get_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) && let Some(inst) = inst_val.as_object(&mut activation)
+        {
+            let _ = inst.call_method(
+                destroy_k,
+                &[Avm1Value::Object(np)],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
     let _ = registry.delete(&mut activation, id_k);
     true
+}
+
+/// Clear all active floating nameplates inside `bwaui_nameplates.gfx`.
+pub fn clear_nameplates(context: &mut UpdateContext<'_>) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ClearNameplates]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let clear_k = AvmString::new_utf8(activation.gc(), "clear");
+    if root_obj
+        .get(clear_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .is_some()
+    {
+        let _ = root_obj.call_method(
+            clear_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    } else if let Some(loader) = avm1_object_at_path(&mut activation, "as.Loader.NameplateLoader") {
+        let get_k = AvmString::new_utf8(activation.gc(), "getNameplateLoader");
+        if let Ok(inst_val) = loader.call_method(
+            get_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) && let Some(inst) = inst_val.as_object(&mut activation)
+        {
+            let _ = inst.call_method(
+                clear_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
+    let reg_k = AvmString::new_utf8(activation.gc(), "__openhero_nameplates");
+    let obj_proto = activation.prototypes().object;
+    let fresh = Avm1Object::new(&activation.context.strings, Some(obj_proto));
+    let _ = root_obj.set(reg_k, Avm1Value::Object(fresh), &mut activation);
+    true
+}
+
+/// Read the movie's `_isDragging` flag, if defined on `_root`.
+pub fn movie_is_dragging(context: &mut UpdateContext<'_>) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[IsDragging]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    avm1_get_bool(&mut activation, root_obj, "_isDragging")
 }
 
 /// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
@@ -2894,23 +3213,54 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
             return;
         }
         if let Some(et) = dobj.as_edit_text() {
+            let align = et.new_text_format().align;
             let m = dobj.local_to_global_matrix();
             if m.b.abs() < 0.01 && m.c.abs() < 0.01 && m.a > 0.02 && m.d > 0.02 {
                 let ratio = f64::from(m.a) / f64::from(m.d);
+                let bounds = et.self_bounds(crate::display_object::BoundsMode::Script);
+                let local_w = bounds.width().to_pixels();
+                let x_min = bounds.x_min.to_pixels();
                 if (ratio - 1.0).abs() > 0.02 && (0.08..=12.0).contains(&ratio) {
                     let old_scale_x = dobj.scale_x().unit();
-                    let bounds = et.self_bounds(crate::display_object::BoundsMode::Script);
-                    let local_w = bounds.width().to_pixels();
-                    let x_min = bounds.x_min.to_pixels();
                     if old_scale_x > 0.01 && local_w > 1.0 {
-                        dobj.set_scale_x(crate::types::Percent::from_unit(old_scale_x / ratio));
-                        if x_min.abs() > 1.0 {
-                            let old_x = dobj.x().to_pixels();
-                            dobj.set_x(swf::Twips::from_pixels(
-                                old_x + x_min * old_scale_x * (1.0 - 1.0 / ratio),
-                            ));
+                        let new_scale_x = old_scale_x / ratio;
+                        dobj.set_scale_x(crate::types::Percent::from_unit(new_scale_x));
+                        let pad = 8.0;
+                        let old_x = dobj.x().to_pixels();
+                        let x_shift = if x_min.abs() > 1.0 {
+                            x_min * old_scale_x * (1.0 - 1.0 / ratio)
+                        } else {
+                            0.0
+                        };
+                        let align_shift = match align {
+                            Some(swf::TextAlign::Center) => -(pad * 0.5) * new_scale_x,
+                            Some(swf::TextAlign::Right) => -pad * new_scale_x,
+                            _ => 0.0,
+                        };
+                        dobj.set_x(swf::Twips::from_pixels(old_x + x_shift + align_shift));
+                        et.set_width(context, local_w * ratio + pad);
+                    }
+                } else if !et.is_editable()
+                    && !et.is_multiline()
+                    && !et.is_word_wrap()
+                    && local_w > 10.0
+                    && et.text_length() >= 6
+                {
+                    let (measured_w, _) = et.measure_text(context);
+                    let text_w = measured_w.to_pixels();
+                    if text_w > local_w + 1.0 && text_w <= local_w + 64.0 {
+                        let grow = (text_w - local_w) + 6.0;
+                        let old_x = dobj.x().to_pixels();
+                        let scale_x = dobj.scale_x().unit();
+                        let align_shift = match align {
+                            Some(swf::TextAlign::Center) => -(grow * 0.5) * scale_x,
+                            Some(swf::TextAlign::Right) => -grow * scale_x,
+                            _ => 0.0,
+                        };
+                        if align_shift.abs() > 0.01 {
+                            dobj.set_x(swf::Twips::from_pixels(old_x + align_shift));
                         }
-                        et.set_width(context, local_w * ratio);
+                        et.set_width(context, local_w + grow);
                     }
                 }
             }

@@ -27,7 +27,7 @@ pub struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Queue {
-            window: 400,
+            window: 500,
             held: None,
         }
     }
@@ -66,6 +66,24 @@ impl Queue {
     pub fn held(&self) -> Option<Press> {
         self.held.map(|(p, _)| p)
     }
+
+    /// Returns the specific ability currently queued, if any.
+    pub fn queued_ability(&self) -> Option<crate::AbilityId> {
+        match self.held {
+            Some((Press::Ability(id), _)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Sets the queue window in milliseconds (SWTOR supports 0..=1000 ms).
+    pub fn set_window(&mut self, ms: u64) {
+        self.window = ms.min(1_000);
+    }
+
+    /// Clears any held press.
+    pub fn clear(&mut self) {
+        self.held = None;
+    }
 }
 
 #[cfg(test)]
@@ -101,7 +119,7 @@ mod tests {
         let mut q = Queue::default();
         q.press(Press::Rotation, 1_200, 1_500);
         // Something kept us busy long past the window (a long cast started).
-        assert_eq!(q.ready(2_000, 3_000), None);
+        assert_eq!(q.ready(2_100, 3_000), None);
         assert_eq!(q.held(), None);
     }
 }

@@ -11,6 +11,7 @@ pub mod dds;
 pub mod display;
 pub mod drawn;
 pub mod eye;
+pub mod force_ghost;
 pub mod garment;
 pub mod hair;
 pub mod hologram;
@@ -156,6 +157,54 @@ pub fn camera_view(rig: &Rig, feet: Vec3, collision: &collision::Collision) -> (
     } else {
         let at = |v: V3| Vec3::new(v.x, v.y, v.z);
         (at(shot.eye), at(shot.look), false)
+    }
+}
+
+/// Camera pose with SWTOR vertical focus height smoothing (`HeightSmoother`)
+/// and immediate-pull-in / smooth-pull-out boom collision (`BoomState`).
+pub fn camera_view_smoothed(
+    rig: &Rig,
+    feet: Vec3,
+    collision: &collision::Collision,
+    height: &mut play::camera::HeightSmoother,
+    boom: &mut play::camera::BoomState,
+    dt: f32,
+) -> (Vec3, Vec3, bool) {
+    let smooth_y = height.update(feet.y, dt);
+    let smooth_feet = Vec3::new(feet.x, smooth_y, feet.z);
+    let (eye, look) = camera_pose(rig, smooth_feet);
+    let forward = (look - eye).normalize_or_zero();
+    let pulled = |shoulder: f32| {
+        camera_pose(
+            &Rig {
+                distance: 0.0,
+                shoulder,
+                ..*rig
+            },
+            smooth_feet,
+        )
+        .0
+    };
+    let (line, head) = (pulled(rig.shoulder), pulled(0.0));
+    let to = |v: Vec3| V3::new(v.x, v.y, v.z);
+    let shot = collision.camera(
+        to(line),
+        to(forward),
+        rig.distance,
+        collision::CAMERA_COLLISION_RADIUS,
+    );
+    let available = if shot.first_person {
+        0.0
+    } else {
+        let eye_v = Vec3::new(shot.eye.x, shot.eye.y, shot.eye.z);
+        (eye_v - line).length()
+    };
+    let dist = boom.update(rig.distance, available, dt);
+    if dist < collision::FIRST_PERSON {
+        (head, head + forward, true)
+    } else {
+        let pos = line - forward * dist;
+        (pos, pos + forward, false)
     }
 }
 

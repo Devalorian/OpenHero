@@ -122,12 +122,69 @@ pub struct Event {
     pub name: String,
 }
 
-/// The event id a melee strike fires when it lands.
-pub const RIGHT_WEAPON_HIT: u32 = 12;
-
 /// The event id a gun fires when a shot leaves its muzzle. A burst clip
 /// fires it once a shot.
 pub const RIGHT_WEAPON_FIRE: u32 = 7;
+
+/// Locomotion footstep and landing event ids from `am_humanoid.xml`.
+pub const FS_LEFT_TOE_RUN: u32 = 8;
+pub const FS_RIGHT_TOE_RUN: u32 = 9;
+pub const FS_LEFT_TOE_WALK: u32 = 10;
+pub const FS_RIGHT_TOE_WALK: u32 = 11;
+
+/// The event id a melee strike fires when it lands.
+pub const RIGHT_WEAPON_HIT: u32 = 12;
+
+/// Jump landing and launch event ids.
+pub const LAND: u32 = 13;
+pub const LAUNCH: u32 = 14;
+
+/// Paired saberlock clip event ids.
+pub const LOCK_END: u32 = 15;
+pub const LOCK_START: u32 = 16;
+
+/// Armor movement foley event id.
+pub const ARMOR_MOVEMENT_FOLEY: u32 = 17;
+
+/// Right-hand weapon swing, draw, ignition, extinguishing, and stow event ids.
+pub const RIGHT_WEAPON_SWING_START: u32 = 18;
+pub const RIGHT_WEAPON_SWING_STOP: u32 = 19;
+pub const RIGHT_WEAPON_DRAWN: u32 = 22;
+pub const RIGHT_WEAPON_OFF: u32 = 23;
+pub const RIGHT_WEAPON_ON: u32 = 24;
+pub const RIGHT_WEAPON_STOWED: u32 = 25;
+
+/// Combat vocalization, bodyfall, knockdown, stun, and dropped-weapon event ids.
+pub const SOUND_VOC_DEATH: u32 = 27;
+pub const SOUND_VOC_HIT_LIGHT: u32 = 28;
+pub const SOUND_BODYFALL_HEAD_ARMS: u32 = 29;
+pub const SOUND_BODYFALL_LEGS: u32 = 30;
+pub const SOUND_BODYFALL_TORSO: u32 = 31;
+pub const KNOCKDOWN_BACK: u32 = 34;
+pub const KNOCKDOWN_FRONT: u32 = 35;
+pub const STUN_FORWARD: u32 = 36;
+pub const STUN_BACK: u32 = 37;
+pub const SOUND_RIGHT_WEAPON_FALL: u32 = 38;
+pub const SOUND_LEFT_WEAPON_FALL: u32 = 39;
+pub const SOUND_VOC_HIT_HEAVY: u32 = 40;
+pub const SOUND_VOC_ATTACK_LIGHT: u32 = 41;
+pub const SOUND_VOC_ATTACK_HEAVY: u32 = 42;
+pub const SOUND_VOC_VOCALIZE: u32 = 43;
+
+/// Left-hand weapon swing, hit, ignition, extinguishing, foley, draw, and stow event ids.
+pub const LEFT_WEAPON_SWING_START: u32 = 64;
+pub const LEFT_WEAPON_HIT: u32 = 65;
+pub const LEFT_WEAPON_OFF: u32 = 66;
+pub const LEFT_WEAPON_ON: u32 = 67;
+pub const LEFT_WEAPON_SLOW_SWING_START: u32 = 69;
+pub const RIGHT_WEAPON_SLOW_SWING_START: u32 = 70;
+pub const RIGHT_WEAPON_HANDLING_FOLEY: u32 = 71;
+pub const LEFT_WEAPON_HANDLING_FOLEY: u32 = 72;
+pub const SOUND_CHOKE: u32 = 74;
+pub const LEFT_WEAPON_DRAWN: u32 = 75;
+pub const LEFT_WEAPON_STOWED: u32 = 76;
+pub const SFX_ROLL: u32 = 77;
+pub const SFX_WEAPON_MOVEMENT_FOLEY: u32 = 78;
 
 /// A whole action table.
 #[derive(Debug, Clone, PartialEq, Default)]

@@ -32,6 +32,18 @@ pub enum Row {
     ClothPhysics,
     /// How many placed props an area draws at once ([`PROP_DETAIL`]).
     PropDetail,
+    /// Combat FX relevance quality tier (`0` unlimited through `4` very high).
+    FxQuality,
+    /// Target active combat FX cap (`5` to `50`).
+    FxLimit,
+    /// Whether Smart Camera swings behind the character while moving.
+    SmartCamera,
+    /// Ability queue window in milliseconds (`0`, `250`, `500`, `750`, `1000`).
+    AbilityQueue,
+    /// Whether activating an ability automatically faces the target.
+    AutoFaceTarget,
+    /// Whether activating an offensive ability with no target acquires the nearest hostile.
+    AutoTargetClosest,
     /// Whether the player takes no damage in combat.
     GodMode,
     /// Whether a simple AI plays the player's character, so a fight can be
@@ -76,6 +88,12 @@ pub const ROWS: &[Row] = &[
     Row::HudScale,
     Row::ClothPhysics,
     Row::PropDetail,
+    Row::FxQuality,
+    Row::FxLimit,
+    Row::SmartCamera,
+    Row::AbilityQueue,
+    Row::AutoFaceTarget,
+    Row::AutoTargetClosest,
     Row::GodMode,
     Row::Autoplay,
     Row::SpawnEnemy,
@@ -498,6 +516,18 @@ pub struct Gameplay {
     pub cloth_physics: bool,
     /// Index into [`PROP_DETAIL`].
     pub prop_detail: usize,
+    /// Combat FX relevance tier (`0` = Unlimited, `1` = Very Low, `2` = Low, `3` = High, `4` = Very High).
+    pub fx_quality: usize,
+    /// Target active combat FX cap (`5` to `50`).
+    pub fx_limit: i32,
+    /// When true, Smart Camera swings behind the character while moving without a mouse button held.
+    pub smart_camera: bool,
+    /// Ability queue window in milliseconds (`0`, `250`, `500`, `750`, or `1000`).
+    pub ability_queue_ms: u32,
+    /// When true, activating an ability automatically turns to face the target.
+    pub auto_face_target: bool,
+    /// When true, activating an offensive ability with no target selects the closest hostile.
+    pub auto_target_closest: bool,
     /// When true, the player cannot lose health or die in combat.
     pub god_mode: bool,
     /// When true, a simple AI picks the player's targets, walks the player
@@ -512,6 +542,12 @@ impl Default for Gameplay {
             discipline: 0,
             cloth_physics: true,
             prop_detail: DEFAULT_PROP_DETAIL,
+            fx_quality: 4,
+            fx_limit: 25,
+            smart_camera: true,
+            ability_queue_ms: 500,
+            auto_face_target: true,
+            auto_target_closest: true,
             god_mode: false,
             autoplay: false,
         }
@@ -568,6 +604,17 @@ impl Gameplay {
         PROP_DETAIL[self.prop_detail.min(PROP_DETAIL.len() - 1)].1
     }
 
+    /// The combat FX quality tier's label on screen.
+    pub fn fx_quality_name(self) -> &'static str {
+        match self.fx_quality.min(4) {
+            0 => "Unlimited",
+            1 => "Very Low",
+            2 => "Low",
+            3 => "High",
+            _ => "Very High",
+        }
+    }
+
     /// How many props the prop detail level draws at once (0: no cap).
     pub fn prop_budget(self) -> usize {
         PROP_DETAIL[self.prop_detail.min(PROP_DETAIL.len() - 1)].2
@@ -576,11 +623,17 @@ impl Gameplay {
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\nprop_detail {}\ngod_mode {}\nautoplay {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\nprop_detail {}\nfx_quality {}\nfx_limit {}\nsmart_camera {}\nability_queue_ms {}\nauto_face_target {}\nauto_target_closest {}\ngod_mode {}\nautoplay {}\n",
             self.loadout_key(),
             self.discipline_key(),
             u8::from(self.cloth_physics),
             self.prop_detail_key(),
+            self.fx_quality.min(4),
+            self.fx_limit.clamp(5, 50),
+            u8::from(self.smart_camera),
+            self.ability_queue_ms.min(1000),
+            u8::from(self.auto_face_target),
+            u8::from(self.auto_target_closest),
             u8::from(self.god_mode),
             u8::from(self.autoplay)
         )
@@ -609,6 +662,24 @@ impl Gameplay {
                         out.prop_detail = i;
                     }
                 }
+                "fx_quality" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        out.fx_quality = v.min(4);
+                    }
+                }
+                "fx_limit" => {
+                    if let Ok(v) = value.parse::<i32>() {
+                        out.fx_limit = v.clamp(5, 50);
+                    }
+                }
+                "smart_camera" => out.smart_camera = value == "1" || value == "true",
+                "ability_queue_ms" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        out.ability_queue_ms = ((v + 125) / 250 * 250).min(1000);
+                    }
+                }
+                "auto_face_target" => out.auto_face_target = value == "1" || value == "true",
+                "auto_target_closest" => out.auto_target_closest = value == "1" || value == "true",
                 "god_mode" => out.god_mode = value == "1" || value == "true",
                 "autoplay" => out.autoplay = value == "1" || value == "true",
                 _ => {}
@@ -913,6 +984,56 @@ impl Menu {
                 );
                 return Outcome::PropDetailChanged;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::FxQuality => {
+                let cur = self.gameplay.fx_quality.min(4);
+                self.gameplay.fx_quality = if sign > 0.0 { (cur + 1) % 5 } else { (cur + 4) % 5 };
+                self.dirty = true;
+                self.note = format!("Combat FX quality: {}.", self.gameplay.fx_quality_name());
+                return Outcome::Stay;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::FxLimit => {
+                let step = if sign > 0.0 { 5 } else { -5 };
+                self.gameplay.fx_limit = (self.gameplay.fx_limit + step).clamp(5, 50);
+                self.dirty = true;
+                self.note = format!("Combat FX limit: {}.", self.gameplay.fx_limit);
+                return Outcome::Stay;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::SmartCamera => {
+                self.gameplay.smart_camera = !self.gameplay.smart_camera;
+                self.dirty = true;
+                self.note = if self.gameplay.smart_camera {
+                    "Smart Camera swings behind the character while moving.".into()
+                } else {
+                    "Smart Camera off: camera stays where you point it.".into()
+                };
+                return Outcome::Stay;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::AbilityQueue => {
+                let cur = self.gameplay.ability_queue_ms as i32;
+                let next = (cur + if sign > 0.0 { 250 } else { -250 }).clamp(0, 1000) as u32;
+                self.gameplay.ability_queue_ms = next;
+                self.dirty = true;
+                self.note = format!("Ability action queue window: {next} ms.");
+                return Outcome::Stay;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::AutoFaceTarget => {
+                self.gameplay.auto_face_target = !self.gameplay.auto_face_target;
+                self.dirty = true;
+                self.note = format!(
+                    "Auto-face target: {}.",
+                    if self.gameplay.auto_face_target { "On" } else { "Off" }
+                );
+                return Outcome::Stay;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::AutoTargetClosest => {
+                self.gameplay.auto_target_closest = !self.gameplay.auto_target_closest;
+                self.dirty = true;
+                self.note = format!(
+                    "Auto-target closest enemy: {}.",
+                    if self.gameplay.auto_target_closest { "On" } else { "Off" }
+                );
+                return Outcome::Stay;
+            }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::GodMode => {
                 self.gameplay.god_mode = !self.gameplay.god_mode;
                 self.dirty = true;
@@ -1001,6 +1122,12 @@ impl Menu {
                 | Row::Loadout
                 | Row::ClothPhysics
                 | Row::PropDetail
+                | Row::FxQuality
+                | Row::FxLimit
+                | Row::SmartCamera
+                | Row::AbilityQueue
+                | Row::AutoFaceTarget
+                | Row::AutoTargetClosest
                 | Row::GodMode
                 | Row::Autoplay
                 | Row::ConversationSharpen
@@ -1106,6 +1233,30 @@ impl Menu {
             Row::PropDetail => (
                 "Prop detail".into(),
                 self.gameplay.prop_detail_name().into(),
+            ),
+            Row::FxQuality => (
+                "Combat FX quality".into(),
+                self.gameplay.fx_quality_name().into(),
+            ),
+            Row::FxLimit => (
+                "Combat FX limit".into(),
+                format!("{}", self.gameplay.fx_limit.clamp(5, 50)),
+            ),
+            Row::SmartCamera => (
+                "Smart camera".into(),
+                on_off(self.gameplay.smart_camera).into(),
+            ),
+            Row::AbilityQueue => (
+                "Ability queue window".into(),
+                format!("{} ms", self.gameplay.ability_queue_ms.min(1000)),
+            ),
+            Row::AutoFaceTarget => (
+                "Auto-face target".into(),
+                on_off(self.gameplay.auto_face_target).into(),
+            ),
+            Row::AutoTargetClosest => (
+                "Auto-target closest".into(),
+                on_off(self.gameplay.auto_target_closest).into(),
             ),
             Row::GodMode => (
                 "God mode (player)".into(),

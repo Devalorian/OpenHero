@@ -64,6 +64,10 @@ pub(crate) fn threats(w: &World) -> Vec<String> {
         .collect()
 }
 
+/// Base ID for non-combat area NPCs (`game.npcs`) in Flash HUD unit frames
+/// and 3D nameplates, kept distinct from simulation `EntityId`s.
+pub(crate) const NPC_TARGET_ID_BASE: u64 = 0x4000_0000;
+
 fn percent(value: i64, max: i64) -> u32 {
     if max <= 0 {
         return 0;
@@ -214,7 +218,27 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
     };
     let target_unit = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
     let target = target_unit
-        .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+        .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))))
+        .or_else(|| {
+            let idx = g.picked_npc?;
+            let npc = g.npcs.get(idx)?;
+            Some(flash::Unit {
+                sim_id: NPC_TARGET_ID_BASE + idx as u64,
+                name: npc.name.clone(),
+                level: 1,
+                hp: 100.0,
+                max_hp: 100.0,
+                resource: 0.0,
+                max_resource: 0.0,
+                resource_style: 2.0,
+                npc: true,
+                class: String::new(),
+                distance: Some(f64::from(hud::distance(me.position, npc.position))),
+                cast: None,
+                cast_end_outcome: None,
+                effects: Vec::new(),
+            })
+        });
     let target_of_target = target_unit
         .and_then(|t| t.target)
         .and_then(|tt| w.unit(tt))
@@ -447,19 +471,26 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 slots,
             });
         }
+        let queued_ability = g.queue.queued_ability();
         cache
             .as_ref()
             .unwrap()
             .slots
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(idx, slot)| {
                 let in_range = match target_distance {
-                    Some(dist) if slot.range_cm > 0 => dist <= slot.range_cm as f64 / 100.0,
+                    Some(dist) if slot.range_cm > 0 => {
+                        dist <= slot.range_cm as f64 / 100.0
+                            && dist >= f64::from(slot.ability.range_min)
+                    }
                     _ => true,
                 };
+                let is_queued = queued_ability.is_some_and(|qa| g.bar.get(idx).copied() == Some(qa));
                 flash::Slot {
                     id: slot.id,
                     in_range,
+                    is_queued,
                     ability: slot.ability.clone(),
                 }
             })
@@ -636,16 +667,30 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
     };
 
     let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
-    m.target = target.map(|t| hud::Target {
-        name: unit_name(t, &g.foe_names),
-        level: g.foe_levels.get(&t.id).copied(),
-        hp_percent: percent(t.hp, t.max_hp),
-        hp_text: format!("{}%", percent(t.hp, t.max_hp)),
-        locked: g.soft.locked,
-        distance: format!("{:.0} m", hud::distance(me.position, t.position)),
-        cast: cast_of(w, t),
-        debuffs: effects_line(w, t.id),
-    });
+    m.target = target
+        .map(|t| hud::Target {
+            name: unit_name(t, &g.foe_names),
+            level: g.foe_levels.get(&t.id).copied(),
+            hp_percent: percent(t.hp, t.max_hp),
+            hp_text: format!("{}%", percent(t.hp, t.max_hp)),
+            locked: g.soft.locked,
+            distance: format!("{:.0} m", hud::distance(me.position, t.position)),
+            cast: cast_of(w, t),
+            debuffs: effects_line(w, t.id),
+        })
+        .or_else(|| {
+            let npc = g.picked_npc.and_then(|i| g.npcs.get(i))?;
+            Some(hud::Target {
+                name: npc.name.clone(),
+                level: None,
+                hp_percent: 100,
+                hp_text: "100%".into(),
+                locked: false,
+                distance: format!("{:.0} m", hud::distance(me.position, npc.position)),
+                cast: None,
+                debuffs: String::new(),
+            })
+        });
 
     m.cast = cast_of(w, me).or_else(|| {
         let left = me.gcd_until.saturating_sub(w.now);
@@ -813,13 +858,30 @@ pub(crate) fn hud(
 }
 
 pub(crate) fn cursor(
+    mut commands: Commands,
     game: Res<Game>,
     main_menu: Option<Res<main_menu::MainMenuState>>,
-    mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut CursorOptions), With<PrimaryWindow>>,
+    mut cursors: Option<ResMut<crate::cursor_art::SwtorCursors>>,
 ) {
-    let Ok(mut c) = windows.single_mut() else {
+    let Ok((window_entity, mut c)) = windows.single_mut() else {
         return;
     };
+    let ui_blocking = game.hud_pointer
+        || game.menu.open
+        || game.flash_prefs_open
+        || game.creating
+        || main_menu.as_deref().is_some_and(|m| m.open)
+        || game.talk.is_some();
+    if let Some(cur) = cursors.as_deref_mut() {
+        crate::cursor_art::sync_native_cursor(
+            ui_blocking,
+            game.hover.as_ref(),
+            window_entity,
+            cur,
+            &mut commands,
+        );
+    }
     // The action camera keeps the cursor; the classic camera hides and holds
     // it while a mouse button turns the camera, as SWTOR does.
     let grab = ((game.rig.mode == Mode::Action && !game.rig.cursor_free)

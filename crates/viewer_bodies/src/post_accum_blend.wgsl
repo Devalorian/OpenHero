@@ -1,0 +1,65 @@
+// Full-screen motion trail accumulation blend shader (`PostAccumBlend`).
+//
+// Samples the live back-buffer transmission texture along radial motion-streak
+// offsets weighted by the active accumulation decay rate and blend weight.
+
+#import bevy_pbr::{
+    pbr_fragment::pbr_input_from_standard_material,
+    forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::view,
+}
+
+struct PostAccumBlendUniform {
+    tint: vec4<f32>,
+    decay_rate: f32,
+    blend_weight: f32,
+    enabled: u32,
+    _pad0: u32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> accum_ext: PostAccumBlendUniform;
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    let _pbr_input = pbr_input_from_standard_material(vertex_output, is_front);
+    var out: FragmentOutput;
+    if accum_ext.enabled == 0u || accum_ext.blend_weight <= 0.004 {
+        discard;
+    }
+    let w = clamp(accum_ext.decay_rate, 0.0, 0.99) * clamp(accum_ext.blend_weight, 0.0, 1.0);
+    let screen_uv = vertex_output.position.xy / max(view.viewport.zw, vec2<f32>(1.0, 1.0));
+    let from_center = screen_uv - vec2<f32>(0.5, 0.5);
+    let radial = length(from_center);
+#ifdef SCREEN_SPACE_TRANSMISSION
+    var accum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    let step_scale = 0.018 * w;
+    for (var i = 1; i <= 5; i = i + 1) {
+        let fi = f32(i);
+        let tap_w = pow(max(accum_ext.decay_rate, 0.1), fi);
+        let tap_uv = clamp(
+            screen_uv - from_center * (fi * step_scale),
+            vec2<f32>(0.001, 0.001),
+            vec2<f32>(0.999, 0.999),
+        );
+        accum += textureSampleLevel(
+            bevy_pbr::mesh_view_bindings::view_transmission_texture,
+            bevy_pbr::mesh_view_bindings::view_transmission_sampler,
+            tap_uv,
+            0.0,
+        ).rgb * tap_w;
+        weight_sum += tap_w;
+    }
+    let trail_rgb = (accum / max(weight_sum, 0.001)) * accum_ext.tint.rgb;
+    let alpha = clamp(w * (0.28 + 0.52 * smoothstep(0.08, 0.65, radial)), 0.0, 0.85);
+    out.color = vec4<f32>(trail_rgb, alpha);
+#else
+    let alpha = clamp(w * 0.25 * smoothstep(0.15, 0.75, radial), 0.0, 0.45);
+    out.color = vec4<f32>(accum_ext.tint.rgb * 0.4, alpha);
+#endif
+    return out;
+}

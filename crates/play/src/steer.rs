@@ -11,6 +11,22 @@
 //! movement. A yaw of 0 looks along +y, and a positive yaw turns toward +x,
 //! as in [`crate::camera`].
 
+/// Bearing angle threshold (degrees) separating forward locomotion from
+/// backpedaling.
+pub const BACKPEDAL_BEARING_DEG: f32 = 95.0;
+/// Standard locomotion yaw turn rate (degrees per second).
+pub const LOCO_TURN_RATE_DEG: f32 = 360.0;
+/// Fast locomotion yaw turn rate (degrees per second).
+pub const LOCO_FAST_TURN_RATE_DEG: f32 = 1440.0;
+
+/// Returns whether a relative movement bearing in degrees (`-180..=180`,
+/// where `0` is straight ahead) counts as backpedaling under SWTOR's
+/// `95.0` degree threshold.
+pub fn bearing_is_backpedal(bearing_deg: f32) -> bool {
+    let wrapped = (bearing_deg + 180.0).rem_euclid(360.0) - 180.0;
+    wrapped.abs() > BACKPEDAL_BEARING_DEG
+}
+
 /// The held movement keys, each from -1 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Keys {
@@ -199,5 +215,15 @@ mod tests {
         let (x, y) = local_move(1.0, -1.0, 0.6);
         assert!(near((x * x + y * y).sqrt(), 0.6));
         assert_eq!(local_move(1.0, 0.0, 0.6), (1.0, 0.0));
+    }
+
+    #[test]
+    fn backpedal_bearing_splits_at_95_degrees() {
+        assert!(!bearing_is_backpedal(0.0));
+        assert!(!bearing_is_backpedal(90.0));
+        assert!(!bearing_is_backpedal(95.0));
+        assert!(bearing_is_backpedal(96.0));
+        assert!(bearing_is_backpedal(-96.0));
+        assert!(bearing_is_backpedal(180.0));
     }
 }

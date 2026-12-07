@@ -113,6 +113,8 @@ pub struct ScriptPlays {
     pub voice_cues: Vec<epp::VoiceCue>,
     /// Weighted random rolls (`ROLL`) from the script.
     pub rolls: Vec<epp::RollCmd>,
+    /// Steps guaranteed to fire if their trigger never arrives (`TRIGGERS_GUARANTEED`).
+    pub guaranteed_steps: Vec<usize>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -141,6 +143,7 @@ pub fn plays(
                     weapon_events: script.weapon_events,
                     voice_cues: script.voice_cues,
                     rolls: script.rolls,
+                    guaranteed_steps: script.guaranteed_steps,
                 }
             }
             Err(e) => ScriptPlays {
@@ -155,6 +158,7 @@ pub fn plays(
                 weapon_events: vec![],
                 voice_cues: vec![],
                 rolls: vec![],
+                guaranteed_steps: vec![],
             },
         })
         .collect()

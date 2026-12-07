@@ -1422,6 +1422,67 @@ fn compute_9slice_axis(
     }
 }
 
+fn contains_text(d: DisplayObject<'_>) -> bool {
+    if matches!(
+        d,
+        DisplayObject::EditText(_) | DisplayObject::Text(_) | DisplayObject::TextLine(_)
+    ) {
+        return true;
+    }
+    if let Some(c) = d.as_container() {
+        return c.iter_render_list().any(contains_text);
+    }
+    false
+}
+
+// Upstream's text-only pass; the OpenHero patch's `render_scale9_pass`
+// keeps every child clip, text included, out of the slices instead.
+#[allow(dead_code)]
+fn render_non_text_self<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+) {
+    if let Some(mc) = this.as_movie_clip()
+        && let Some(drawing) = mc.drawing()
+    {
+        drawing.render(context);
+    }
+    let Some(container) = this.as_container() else {
+        this.render_self(context);
+        return;
+    };
+    let mut clip_depth = 0;
+    let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
+    for child in container.iter_render_list() {
+        let depth = child.depth();
+        if child.clip_depth() == 0 && contains_text(child) {
+            continue;
+        }
+        child.pre_render(context);
+        while clip_depth > 0 && depth > clip_depth {
+            let (prev_clip_depth, clip_child) = clip_depth_stack.pop().unwrap();
+            clip_depth = prev_clip_depth;
+            context.commands.deactivate_mask();
+            clip_child.render(context);
+            context.commands.pop_mask();
+        }
+        if child.clip_depth() > 0 && child.allow_as_mask() {
+            clip_depth_stack.push((clip_depth, child));
+            clip_depth = child.clip_depth();
+            context.commands.push_mask();
+            child.render(context);
+            context.commands.activate_mask();
+        } else if child.visible() || context.commands.drawing_mask() {
+            child.render(context);
+        }
+    }
+    while let Some((_, clip_child)) = clip_depth_stack.pop() {
+        context.commands.deactivate_mask();
+        clip_child.render(context);
+        context.commands.pop_mask();
+    }
+}
+
 fn render_self_with_scaling_grid<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
@@ -1448,7 +1509,38 @@ fn render_self_with_scaling_grid<'gc>(
         return;
     }
 
-    let bounds = this.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine);
+    // In Flash/Scaleform, 9-slice scaling applies to vector/bitmap backgrounds
+    // and never distorts child text fields (`EditText` / `Text` / `TextLine`).
+    let text_children: Vec<DisplayObject<'gc>> = this
+        .as_container()
+        .map(|c| {
+            c.iter_render_list()
+                .filter(|ch| ch.clip_depth() == 0 && contains_text(*ch))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let bounds = if text_children.is_empty() {
+        this.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine)
+    } else {
+        let mut b = this.self_bounds(BoundsMode::Engine);
+        if let Some(c) = this.as_container() {
+            for ch in c.iter_render_list() {
+                if ch.clip_depth() == 0 && contains_text(ch) {
+                    continue;
+                }
+                let cb = ch.bounds_with_transform(&ch.base().matrix(), BoundsMode::Engine);
+                if cb.is_valid() {
+                    b = b.union(&cb);
+                }
+            }
+        }
+        if b.is_valid() {
+            b
+        } else {
+            this.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine)
+        }
+    };
     if !bounds.is_valid() || bounds.width() <= Twips::ZERO || bounds.height() <= Twips::ZERO {
         this.render_self(context);
         return;

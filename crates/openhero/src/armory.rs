@@ -226,6 +226,29 @@ pub(crate) fn register_kit_clips(
             println!("ability clips {name} ({weapon}): {}", names.join(", "));
         }
         viewer_bodies::driven::set_ability_clips(def.id, clips);
+        // Extract `PlayStunAnim` and knockdown actions from the ability's `epp`
+        // scripts so stuns and knockdowns play their authored SWTOR animations.
+        if let Ok(rec_fields) = catalog.fields_by_name(install, name) {
+            let scripts = swtor_world::abilities::Ability::from_record(name, &rec_fields)
+                .with_effects(source)
+                .scripts;
+            'script_scan: for script_name in &scripts {
+                let Ok(sfields) = catalog.fields_by_name(install, script_name) else {
+                    continue;
+                };
+                let parsed = fmt_swtor::gom::epp::read(&sfields.fields);
+                for act in &parsed.actions {
+                    let low = act.action.to_ascii_lowercase();
+                    if low.contains("knockdown") || low.contains("knock_down") {
+                        viewer_bodies::driven::set_ability_knockdown(def.id);
+                    }
+                    if let Some(kind) = swtor_world::clipset::IncapKind::from_action_name(&act.action) {
+                        viewer_bodies::driven::set_ability_stun(def.id, kind);
+                        break 'script_scan;
+                    }
+                }
+            }
+        }
         let fx_total = fx_use.len() + fx_hit.len();
         if fx_total > 0 && std::env::var("OPENHERO_FX_LOG").is_ok() {
             println!("ability fx {name}: {} use, {} hit", fx_use.len(), fx_hit.len());
@@ -375,6 +398,7 @@ pub(crate) struct ClipsBuild(
 pub(crate) fn finish_clips_build(mut commands: Commands, build: Option<ResMut<ClipsBuild>>) {
     let Some(mut build) = build else { return };
     if let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        info!("perf: ClipsBuild finished on worker");
         commands.insert_resource(viewer_bodies::PreparedAnimations(answer));
         commands.remove_resource::<ClipsBuild>();
     }
@@ -389,6 +413,7 @@ pub(crate) struct SoundsRead {
         Vec<Vec<swtor_world::sfx::SoundRef>>,
         Vec<Vec<swtor_world::sfx::SoundRef>>,
     )>,
+    pub(crate) combat_events: Vec<(String, Vec<swtor_world::sfx::SoundRef>)>,
     pub(crate) files: Vec<(swtor_world::sfx::SoundRef, Option<Vec<u8>>)>,
     pub(crate) started: std::time::Instant,
 }
@@ -444,7 +469,25 @@ pub(crate) fn start_sounds_build(
             }
             abilities.push((id, used, hit));
         }
-        Ok(SoundsRead { banks, abilities, files, started })
+        // Preload verified built-in combat and footstep Wwise events (up to 16
+        // variants each) so clashes, deflections, saber ignite/hum/extinguish,
+        // bodyfalls, and footsteps have full SWTOR variation with zero decode hitch.
+        let mut combat_events = Vec::new();
+        for &ev_name in swtor_world::combat_audio::ALL_COMBAT_EVENTS {
+            let mut refs = Vec::new();
+            for s in banks.event(ev_name).into_iter().flatten().take(16) {
+                if !refs.contains(&s) {
+                    refs.push(s);
+                }
+                if seen_file.insert(s) {
+                    files.push((s, banks.ogg(&install, s).ok()));
+                }
+            }
+            if !refs.is_empty() {
+                combat_events.push((ev_name.to_ascii_lowercase(), refs));
+            }
+        }
+        Ok(SoundsRead { banks, abilities, combat_events, files, started })
     });
     commands.insert_resource(SoundsBuild(task));
 }
@@ -491,6 +534,15 @@ pub(crate) fn finish_sounds_build(
         };
         let entry = (to_handles(used), to_handles(hit));
         sounds.by_ability.insert(id, entry);
+    }
+    for (ev_key, refs) in read.combat_events {
+        let handles: Vec<Handle<AudioSource>> = refs
+            .into_iter()
+            .filter_map(|s| sounds.files.get(&s).cloned().flatten())
+            .collect();
+        if !handles.is_empty() {
+            sounds.by_event.insert(ev_key, handles);
+        }
     }
     let voiced = sounds.by_ability.values().filter(|(u, h)| !u.is_empty() || !h.is_empty()).count();
     let line = format!(
@@ -879,6 +931,7 @@ pub(crate) fn start_arm_build(
     let (install, catalog) = (install.0.clone(), catalog.0.clone());
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key().to_string();
+    info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
     commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         prepare_arm(install, catalog, loadout, discipline)
     })));
@@ -888,6 +941,7 @@ pub(crate) fn start_arm_build(
 pub(crate) fn finish_arm_build(mut commands: Commands, build: Option<ResMut<ArmBuild>>) {
     let Some(mut build) = build else { return };
     if let Some(prep) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        info!("perf: ArmBuild finished in {:.1} ms", prep.started.elapsed().as_secs_f64() * 1000.0);
         commands.insert_resource(ArmReady(std::sync::Mutex::new(Some(prep))));
         commands.remove_resource::<ArmBuild>();
     }
@@ -967,28 +1021,23 @@ pub(crate) fn arm(
 /// table's weapon value (`Saber`, `Rifle`).
 /// Finds the seconds into a caster animation clip when `trigger_id` fires,
 /// using the humanoid `anim_library.mph` event track and `.jba` clip length.
-pub(crate) fn clip_trigger_times(
+/// Finds the seconds into a caster animation clip when `trigger_id` fires for
+/// a specific actor body type (e.g. `"bmn"`, `"bfn"`, `"bma"`), synthesizing
+/// built-in `*BEGIN` (`0`), `*END` (`1`), and `blendout` (`2`) notes when absent
+/// from `anim_library.mph`.
+pub(crate) fn clip_trigger_times_for_body(
     install: &tor_vfs::Install,
+    body_type: &str,
     clip_candidates: &[String],
     trigger_id: u32,
 ) -> Vec<f32> {
-    let folder = swtor_world::clips::body_folder(install, "bmn")
+    let folder = swtor_world::clips::body_folder(install, body_type)
+        .or_else(|| swtor_world::clips::body_folder(install, "bmn"))
         .unwrap_or_else(|| "/resources/anim/humanoid/bmnnew".to_string());
     let Some(lib) = swtor_world::clips::library(install, &folder) else {
         return Vec::new();
     };
     for clip_name in clip_candidates {
-        let Some(events) = lib.events_for(clip_name) else {
-            continue;
-        };
-        let fracs: Vec<f32> = events
-            .iter()
-            .filter(|ev| ev.id == trigger_id)
-            .map(|ev| ev.start.clamp(0.0, 1.0))
-            .collect();
-        if fracs.is_empty() {
-            continue;
-        }
         let jba_path = format!("{folder}/{}.jba", clip_name.trim_end_matches(".jba"));
         let length = install
             .read(&jba_path)
@@ -996,9 +1045,33 @@ pub(crate) fn clip_trigger_times(
             .and_then(|bytes| fmt_swtor::jba::read(&bytes).ok())
             .map(|c| c.length)
             .unwrap_or(1.0);
-        return fracs.into_iter().map(|f| f * length).collect();
+        if let Some(events) = lib.events_for(clip_name) {
+            let fracs: Vec<f32> = events
+                .iter()
+                .filter(|ev| ev.id == trigger_id)
+                .map(|ev| ev.start.clamp(0.0, 1.0))
+                .collect();
+            if !fracs.is_empty() {
+                return fracs.into_iter().map(|f| f * length).collect();
+            }
+        }
+        // Synthesize built-in AnimMetadataSpec clip event IDs (0=*BEGIN, 1=*END, 2=blendout).
+        match trigger_id {
+            0 => return vec![0.0],
+            1 => return vec![length],
+            2 => return vec![(length * 0.85).max(0.0)],
+            _ => {}
+        }
     }
     Vec::new()
+}
+
+pub(crate) fn clip_trigger_times(
+    install: &tor_vfs::Install,
+    clip_candidates: &[String],
+    trigger_id: u32,
+) -> Vec<f32> {
+    clip_trigger_times_for_body(install, "bmn", clip_candidates, trigger_id)
 }
 
 pub(crate) fn clip_length(install: &tor_vfs::Install, clip_candidates: &[String]) -> Option<f32> {
@@ -1122,6 +1195,17 @@ pub(crate) fn ability_clips_and_fx(
             continue;
         }
         let mut script_clips: Vec<String> = Vec::new();
+        let is_passive_proc = s_lower.contains(".skill.")
+            || s_lower.contains("flash_grenade")
+            || s_lower.contains("resonating_restitution")
+            || s_lower.contains("forbidding_fervor");
+        if is_passive_proc {
+            continue;
+        }
+        let is_self_shield = s_lower.contains("force_armor")
+            || s_lower.contains("static_barrier")
+            || s_lower.contains("force_wall")
+            || s_lower.contains("force_barrier");
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -1190,9 +1274,29 @@ pub(crate) fn ability_clips_and_fx(
                 _ => None,
             }
         };
-        let landing = !own_scripts
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&script.script));
+        let is_caster_script = s_lower.contains(".cast_instant")
+            || s_lower.contains(".cast_loop")
+            || s_lower.contains(".channel_")
+            || s_lower.ends_with(".loop")
+            || s_lower.contains(".loop_player")
+            || s_lower.ends_with(".ground")
+            || s_lower.ends_with(".aoe")
+            || s_lower.contains(".gtaoe_reticle.")
+            || s_lower.ends_with(".choke_start")
+            || s_lower.ends_with("_cast")
+            || s_lower.ends_with("_real")
+            || s_lower.ends_with(".jet_engage");
+        let landing = !is_caster_script
+            && !own_scripts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&script.script));
+        let script_proj_travel = script.effects.iter().find_map(|o| {
+            o.projectile_constant_time.or_else(|| {
+                o.projectile_speed
+                    .filter(|&s| s > 0.01)
+                    .map(|s| (12.0 / (s * 10.0)).clamp(0.15, 0.9))
+            })
+        });
         let mut cached_clip_len: Option<Option<f32>> = None;
         let mut cached_triggers: std::collections::HashMap<u32, Vec<f32>> =
             std::collections::HashMap::new();
@@ -1219,8 +1323,17 @@ pub(crate) fn ability_clips_and_fx(
             {
                 continue;
             }
-            let on_hit =
-                landing || fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
+            if fx.fx.to_ascii_lowercase().contains("target_reticle_gtaoe") {
+                continue;
+            }
+            let is_channel_beam = s_lower.contains(".channel_loop") && !fx.on_projectile_hit;
+            let on_hit = if is_self_shield {
+                false
+            } else {
+                landing
+                    || fx.on_projectile_hit
+                    || (!is_channel_beam && swtor_world::sfx::plays_on_hit(fx.trigger))
+            };
             let (bucket, seen) = if on_hit {
                 (&mut fx_hit, &mut seen_hit)
             } else {
@@ -1248,6 +1361,14 @@ pub(crate) fn ability_clips_and_fx(
             resolved.apply_params(&fx.params);
             resolved.is_looping = fx.is_looping;
             resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
+            resolved.projectile_near_distance =
+                (fx.projectile_near_distance.unwrap_or(0.0) * 10.0).clamp(0.0, 40.0);
+            if fx.projectile_name.is_some() {
+                resolved.projectile_name = fx.projectile_name.clone();
+            }
+            if fx.fx.to_ascii_lowercase().contains("blaster") {
+                resolved.is_blaster_bolt = true;
+            }
             if fx.projectile_trajectory == fmt_swtor::gom::epp::ProjectileTrajectory::Straight {
                 for arc in &mut resolved.arcs {
                     arc.arc_size = 0.0;
@@ -1285,8 +1406,18 @@ pub(crate) fn ability_clips_and_fx(
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
                 fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
             };
-            resolved.caster_override = fx.fx_caster.map(map_who);
-            resolved.target_override = fx.fx_target.map(map_who);
+            if is_self_shield {
+                resolved.caster_override = Some(swtor_world::fx::AttachTarget::Caster);
+                resolved.target_override = Some(swtor_world::fx::AttachTarget::Caster);
+            } else {
+                resolved.caster_override = fx.fx_caster.map(map_who);
+                resolved.target_override = fx.fx_target.map(map_who);
+            }
+            if fx.on_projectile_hit
+                && let Some(pt) = script_proj_travel
+            {
+                resolved.instance_start_delay += pt;
+            }
             if fx.on_appearance_end {
                 let len = *cached_clip_len.get_or_insert_with(|| clip_length(install, &script_clips));
                 resolved.instance_start_delay += len.unwrap_or(0.6);
@@ -1344,6 +1475,16 @@ pub(crate) fn ability_clips_and_fx(
                 trigger_delays.push(hn_delay);
             }
             if trigger_delays.is_empty() {
+                // Skip effects gated on a non-built-in animation/hit note trigger (> 2)
+                // that never fired on the clip and is not listed in `TRIGGERS_GUARANTEED`
+                // (e.g., Force Lightning step 4 `effect 250` on note 48).
+                if let Some(t) = fx.trigger
+                    && t > 2
+                    && !on_hit
+                    && !script.guaranteed_steps.contains(&fx.step)
+                {
+                    continue;
+                }
                 if !seen.iter().any(|(n, co, to, cb, tb, d)| {
                     n.eq_ignore_ascii_case(&resolved.name)
                         && *co == resolved.caster_override
@@ -1387,11 +1528,20 @@ pub(crate) fn ability_clips_and_fx(
                 }
             }
         }
-        let shakes: Vec<(f32, f32)> = script
+        let actor_role_u8 = |r: Option<fmt_swtor::gom::epp::ActorRole>| -> u8 {
+            use fmt_swtor::gom::epp::ActorRole;
+            match r {
+                Some(ActorRole::Global) => 2,
+                Some(ActorRole::Caster) => 3,
+                Some(ActorRole::Target) => 4,
+                _ => 2,
+            }
+        };
+        let shakes: Vec<(f32, f32, u8)> = script
             .camera_shakes
             .iter()
-            .filter(|sh| step_passes(sh.step) && sh.magnitude > 0.01 && sh.duration > 0.01)
-            .map(|sh| (sh.magnitude, sh.duration))
+            .filter(|sh| step_passes(sh.step) && sh.magnitude > 0.0001 && sh.duration > 0.01)
+            .map(|sh| (sh.magnitude, sh.duration, actor_role_u8(sh.actor)))
             .collect();
         if !shakes.is_empty() {
             if let Some(first) = fx_hit.first_mut().or_else(|| fx_use.first_mut()) {
@@ -1401,7 +1551,7 @@ pub(crate) fn ability_clips_and_fx(
                     name: format!("shake:{}", script.script),
                     master_timeout: shakes
                         .iter()
-                        .map(|(_, d)| *d)
+                        .map(|(_, d, _)| *d)
                         .fold(0.5f32, f32::max),
                     camera_shakes: shakes,
                     ..Default::default()
@@ -1429,7 +1579,7 @@ pub(crate) fn ability_clips_and_fx(
                 (we.kind, d)
             })
             .collect();
-        let vcues: Vec<(String, f32)> = script
+        let vcues: Vec<(String, f32, u8, bool)> = script
             .voice_cues
             .iter()
             .filter(|vc| step_passes(vc.step))
@@ -1445,7 +1595,13 @@ pub(crate) fn ability_clips_and_fx(
                         _ => return None,
                     }
                 } else {
-                    return None;
+                    let cnv = vc.bark_cnv.as_deref()?.trim();
+                    let line = vc.bark_line?;
+                    if cnv.is_empty() || line <= 0 {
+                        return None;
+                    }
+                    let short = cnv.rsplit('.').next().unwrap_or(cnv);
+                    format!("Play_vo_{short}_{line}")
                 };
                 let d = vc
                     .trigger
@@ -1458,7 +1614,9 @@ pub(crate) fn ability_clips_and_fx(
                             .copied()
                     })
                     .unwrap_or(0.0);
-                Some((evt, d))
+                // Broadcast filter `1` (self/local) or `AlwaysPlaySound` bypasses 3D culling.
+                let always_play = vc.always_play_sound || vc.bark_broadcast_filter == Some(1);
+                Some((evt, d, actor_role_u8(vc.actor), always_play))
             })
             .collect();
         let rolled_bones: Vec<(String, i64)> = script
@@ -1482,13 +1640,34 @@ pub(crate) fn ability_clips_and_fx(
     (out, fx_use, fx_hit)
 }
 
-/// Smoothly ramps volume for 3D-attenuated FX sound cues with `fade_in` / `fade_out`.
+/// Smoothly ramps volume for FX sound cues with `fade_in` and stop-event-driven `fade_out`.
 #[derive(Component)]
 pub(crate) struct FxSoundFade {
     pub(crate) age: f32,
     pub(crate) target_vol: f32,
     pub(crate) fade_in: f32,
     pub(crate) fade_out: f32,
+    pub(crate) stopping: bool,
+    pub(crate) stop_age: f32,
+}
+
+/// Live per-frame 3D attenuation state for a playing FX sound.
+#[derive(Component)]
+pub(crate) struct FxSound3d {
+    pub(crate) base_vol: f32,
+    pub(crate) world_pos: Vec3,
+    pub(crate) source_entity: Option<EntityId>,
+    pub(crate) min_distance: f32,
+    pub(crate) max_distance: f32,
+    pub(crate) cutoff_distance: f32,
+    pub(crate) volume_outside_cones: f32,
+}
+
+/// Delayed FX sound waiting on `@audiostartdelay` or `_fxStartDelay`.
+#[derive(Component)]
+pub(crate) struct DelayedFxSound {
+    pub(crate) remaining: f32,
+    pub(crate) ev: viewer_bodies::fx::AttenuatedSoundEvent,
 }
 
 /// Tags a playing FX sound with its Wwise `stop_event` so it can be stopped early.
@@ -1533,6 +1712,22 @@ pub(crate) fn spawn_fx_sound_entity(
             target_vol,
             fade_in: ev.fade_in,
             fade_out: ev.fade_out,
+            stopping: false,
+            stop_age: 0.0,
+        });
+    }
+    if ev.is_3d
+        && !ev.always_play
+        && let Some(world_pos) = ev.world_pos
+    {
+        ec.insert(FxSound3d {
+            base_vol: target_vol,
+            world_pos,
+            source_entity: ev.source_entity,
+            min_distance: ev.min_distance,
+            max_distance: ev.max_distance,
+            cutoff_distance: ev.cutoff_distance,
+            volume_outside_cones: ev.volume_outside_cones,
         });
     }
     true
@@ -1551,16 +1746,28 @@ fn split_event_pair(event: &str) -> Option<(String, String)> {
 
 pub(crate) fn play_fx_sounds(
     mut commands: Commands,
+    time: Res<Time>,
     mut queue: ResMut<viewer_bodies::fx::FxSoundQueue>,
     install: Option<Res<viewer::SharedInstall>>,
     banks: Option<Res<viewer_music::sfx::SfxBanks>>,
     sounds: Option<ResMut<viewer_music::sfx::AbilitySounds>>,
     mut audio: ResMut<Assets<AudioSource>>,
     playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
-    tagged: Query<(Entity, &FxSoundTag)>,
+    mut tagged: Query<(Entity, &FxSoundTag, Option<&mut FxSoundFade>)>,
+    mut delayed: Query<(Entity, &mut DelayedFxSound)>,
     mut pending: Query<(Entity, &mut PendingFxSound)>,
 ) {
     let _slow = SlowSystem::new("play_fx_sounds");
+    let dt = time.delta_secs();
+    for (ent, mut d) in &mut delayed {
+        d.remaining -= dt;
+        if d.remaining <= 0.0 {
+            let mut ev = d.ev.clone();
+            ev.delay = 0.0;
+            queue.0.push(ev);
+            commands.entity(ent).try_despawn();
+        }
+    }
     let tune = viewer::tune::Music::current();
     let mut count = playing.iter().count();
 
@@ -1608,12 +1815,38 @@ pub(crate) fn play_fx_sounds(
                 }
                 ev.start_event = start;
             }
+            if ev.delay > 0.01 && !ev.start_event.is_empty() {
+                commands.spawn(DelayedFxSound {
+                    remaining: ev.delay,
+                    ev,
+                });
+                continue;
+            }
             // Stop-only cue emitted when an FxInstance ends or is cancelled.
             if ev.start_event.is_empty() {
                 if !ev.stop_event.is_empty() {
-                    for (ent, tag) in &tagged {
+                    for (ent, tag, fade_opt) in &mut tagged {
                         if tag.stop_event.eq_ignore_ascii_case(&ev.stop_event) {
-                            commands.entity(ent).try_despawn();
+                            if let Some(mut fade) = fade_opt {
+                                let fo = ev.fade_out.max(fade.fade_out);
+                                if fo > 0.02 {
+                                    fade.stopping = true;
+                                    fade.fade_out = fo;
+                                } else {
+                                    commands.entity(ent).try_despawn();
+                                }
+                            } else if ev.fade_out > 0.02 {
+                                commands.entity(ent).insert(FxSoundFade {
+                                    age: 0.0,
+                                    target_vol: tune.effects_volume.clamp(0.05, 2.0),
+                                    fade_in: 0.0,
+                                    fade_out: ev.fade_out,
+                                    stopping: true,
+                                    stop_age: 0.0,
+                                });
+                            } else {
+                                commands.entity(ent).try_despawn();
+                            }
                         }
                     }
                 }
@@ -1681,28 +1914,201 @@ pub(crate) fn play_fx_sounds(
 pub(crate) fn step_fx_sound_fades(
     mut commands: Commands,
     time: Res<Time>,
-    mut sinks: Query<(Entity, &mut FxSoundFade, &mut AudioSink)>,
+    cameras: Query<&GlobalTransform, With<MainCamera>>,
+    bodies: Query<(&Body, &GlobalTransform)>,
+    mut sinks: Query<(
+        Entity,
+        Option<&mut FxSoundFade>,
+        Option<&FxSound3d>,
+        &mut AudioSink,
+    )>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut fade, mut sink) in &mut sinks {
-        fade.age += dt;
-        let mut vol = fade.target_vol;
-        let fading_in = fade.fade_in > 0.02 && fade.age < fade.fade_in;
-        let has_fade_out = fade.fade_out > 0.02;
-        if fading_in {
-            vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
-        } else if has_fade_out && fade.age > fade.fade_in + 0.5 {
-            let fo_t = ((fade.age - (fade.fade_in + 0.5)) / fade.fade_out).clamp(0.0, 1.0);
-            vol *= 1.0 - fo_t;
-            if fo_t >= 1.0 {
-                commands.entity(entity).try_despawn();
+    let cam_pos = cameras.iter().next().map(|xf| xf.translation());
+    for (entity, fade_opt, sound3d_opt, mut sink) in &mut sinks {
+        if fade_opt.is_none() && sound3d_opt.is_none() {
+            continue;
+        }
+        let mut atten = 1.0f32;
+        if let (Some(s3d), Some(cp)) = (sound3d_opt, cam_pos) {
+            let (sp, sfwd) = s3d
+                .source_entity
+                .and_then(|id| {
+                    bodies
+                        .iter()
+                        .find(|(b, _)| b.0 == id)
+                        .map(|(_, xf)| (xf.translation(), Some(xf.forward().as_vec3())))
+                })
+                .unwrap_or((s3d.world_pos, None));
+            let dist = cp.distance(sp);
+            let cut = if s3d.cutoff_distance > 0.1 {
+                s3d.cutoff_distance
+            } else if s3d.max_distance > 0.1 {
+                s3d.max_distance
+            } else {
+                60.0
+            };
+            if dist >= cut {
+                atten = 0.0;
+            } else if dist > s3d.min_distance {
+                let span = (cut - s3d.min_distance).max(1.0);
+                atten = (1.0 - (dist - s3d.min_distance) / span).clamp(0.0, 1.0);
+            }
+            if s3d.volume_outside_cones < 0.999
+                && let Some(fwd) = sfwd
+            {
+                let to_cam = (cp - sp).normalize_or_zero();
+                let cone_t = ((fwd.normalize_or_zero().dot(to_cam) + 0.25) / 0.75).clamp(0.0, 1.0);
+                atten *= s3d.volume_outside_cones + (1.0 - s3d.volume_outside_cones) * cone_t;
+            }
+        }
+        let mut vol = sound3d_opt.map_or(1.0, |s| s.base_vol);
+        if let Some(mut fade) = fade_opt {
+            fade.age += dt;
+            vol = fade.target_vol;
+            if fade.stopping && fade.fade_out > 0.02 {
+                fade.stop_age += dt;
+                let fo_t = (fade.stop_age / fade.fade_out).clamp(0.0, 1.0);
+                vol *= 1.0 - fo_t;
+                if fo_t >= 1.0 {
+                    commands.entity(entity).try_despawn();
+                    continue;
+                }
+            } else if fade.fade_in > 0.02 && fade.age < fade.fade_in {
+                vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
+            } else if fade.fade_out <= 0.02 {
+                commands.entity(entity).remove::<FxSoundFade>();
+            }
+        }
+        sink.set_volume(bevy::audio::Volume::Linear((vol * atten).clamp(0.0, 2.0)));
+    }
+}
+
+/// Marks a looping combat audio entity (lightsaber hum or saberlock clash loop)
+/// so it can be cleanly despawned when the blade extinguishes or the lock ends.
+#[derive(Component)]
+pub(crate) struct CombatLoopSound {
+    pub(crate) owner: EntityId,
+    pub(crate) kind: viewer_bodies::driven::LoopKind,
+}
+
+/// Drains `viewer_bodies::driven::CombatSoundQueue` and plays 3D-attenuated
+/// combat and footstep Wwise events (including looping saber hum and saberlock
+/// clash loops).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn play_combat_sounds(
+    mut commands: Commands,
+    mut queue: ResMut<viewer_bodies::driven::CombatSoundQueue>,
+    sounds: Option<Res<viewer_music::sfx::AbilitySounds>>,
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
+    loops: Query<(Entity, &CombatLoopSound)>,
+    mut rng: Local<u64>,
+    mut last_pick: Local<std::collections::HashMap<String, usize>>,
+) {
+    if queue.0.is_empty() {
+        return;
+    }
+    let events = std::mem::take(&mut queue.0);
+    let Some(sounds) = sounds else {
+        return;
+    };
+    if !viewer_music::music_enabled() {
+        return;
+    }
+    let tune = viewer::tune::Music::current();
+    let ear = camera.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
+    let mut count = playing.iter().count();
+    if *rng == 0 {
+        *rng = 0x9e37_79b9_7f4a_7c15;
+    }
+    for ev in events {
+        if let Some((owner, kind)) = ev.stop_loop {
+            for (ent, tag) in &loops {
+                if tag.owner == owner && tag.kind == kind {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            if ev.event.is_empty() {
                 continue;
             }
         }
-        sink.set_volume(bevy::audio::Volume::Linear(vol));
-        if !fading_in && !has_fade_out {
-            commands.entity(entity).remove::<FxSoundFade>();
+        if ev.event.is_empty() || count >= viewer_music::sfx::MOST_SOUNDS {
+            continue;
         }
+        let key = ev.event.to_ascii_lowercase();
+        let Some(choices) = sounds.by_event.get(&key) else {
+            continue;
+        };
+        if choices.is_empty() {
+            continue;
+        }
+        let is_loco = matches!(
+            ev.event,
+            swtor_world::combat_audio::FOOTSTEP_RUN
+                | swtor_world::combat_audio::FOOTSTEP_WALK
+                | swtor_world::combat_audio::ARMOR_FOLEY
+                | swtor_world::combat_audio::BODY_LAND
+        );
+        let reach = if is_loco {
+            tune.footstep_reach.max(1.0)
+        } else {
+            tune.effects_reach.max(1.0)
+        };
+        let loco_scale = if is_loco {
+            tune.footstep_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let dist = ev.at.distance(ear);
+        let fade = (1.0 - dist / reach).clamp(0.0, 1.0);
+        let vol = (tune.effects_volume * ev.gain * loco_scale * fade * fade).clamp(0.0, 1.5);
+        if vol <= 0.01 {
+            continue;
+        }
+        *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let mut pick = ((*rng >> 32) as usize) % choices.len();
+        if choices.len() > 1 && last_pick.get(&key).copied() == Some(pick) {
+            pick = (pick + 1) % choices.len();
+        }
+        last_pick.insert(key, pick);
+        let handle = choices[pick].clone();
+        // Match SWTOR's authored +-80 cents pitch variation and subtle gain
+        // jitter on locomotion footsteps and foley so strides do not sound
+        // repetitive.
+        let (speed, jitter_vol) = if is_loco {
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u1 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u2 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            let speed = 0.955 + u1 * 0.092;
+            let v = (vol * (0.88 + u2 * 0.24)).clamp(0.0, 1.5);
+            (speed, v)
+        } else {
+            (1.0, vol)
+        };
+        if let Some((owner, kind)) = ev.start_loop {
+            for (ent, tag) in &loops {
+                if tag.owner == owner && tag.kind == kind {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            commands.spawn((
+                viewer_music::sfx::AbilitySound,
+                CombatLoopSound { owner, kind },
+                AudioPlayer(handle),
+                PlaybackSettings::LOOP.with_volume(bevy::audio::Volume::Linear(jitter_vol)),
+            ));
+        } else {
+            commands.spawn((
+                viewer_music::sfx::AbilitySound,
+                AudioPlayer(handle),
+                PlaybackSettings::DESPAWN
+                    .with_volume(bevy::audio::Volume::Linear(jitter_vol))
+                    .with_speed(speed),
+            ));
+        }
+        count += 1;
     }
 }
 
@@ -1846,6 +2252,29 @@ pub(crate) fn spawn_enemy(
                 ability_clips_and_fx(install, &armory.catalog, &source, table, name, weapon);
             if !clips.is_empty() {
                 viewer_bodies::driven::set_ability_clips(def.id, clips);
+            }
+            if let Ok(rec_fields) = armory.catalog.fields_by_name(install, name) {
+                let scripts = swtor_world::abilities::Ability::from_record(name, &rec_fields)
+                    .with_effects(&source)
+                    .scripts;
+                'script_scan: for script_name in &scripts {
+                    let Ok(sfields) = armory.catalog.fields_by_name(install, script_name) else {
+                        continue;
+                    };
+                    let parsed = fmt_swtor::gom::epp::read(&sfields.fields);
+                    for act in &parsed.actions {
+                        let low = act.action.to_ascii_lowercase();
+                        if low.contains("knockdown") || low.contains("knock_down") {
+                            viewer_bodies::driven::set_ability_knockdown(def.id);
+                        }
+                        if let Some(kind) =
+                            swtor_world::clipset::IncapKind::from_action_name(&act.action)
+                        {
+                            viewer_bodies::driven::set_ability_stun(def.id, kind);
+                            break 'script_scan;
+                        }
+                    }
+                }
             }
             viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
             viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
@@ -2013,9 +2442,29 @@ pub(crate) fn ability_sounds(
             continue;
         };
         let landing = !own.contains(&script);
-        for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
+        let parsed = fmt_swtor::gom::epp::read(&fields.fields);
+        for fx in &parsed.effects {
             let on_hit = landing || swtor_world::sfx::plays_on_hit(fx.trigger);
-            for event in swtor_world::sfx::effect_sounds(install, &fx) {
+            let conds = parsed
+                .step_conditions
+                .iter()
+                .find(|(s, _)| *s == fx.step)
+                .map(|(_, c)| c.as_slice())
+                .unwrap_or(&[]);
+            let bucket = swtor_world::combat_audio::outcome_bucket(conds, on_hit);
+            // Outcome-gated deflection, parry, dodge, and resist sounds are
+            // played when those outcomes actually happen rather than on every
+            // ordinary hit or cast.
+            if matches!(
+                bucket,
+                swtor_world::combat_audio::OutcomeBucket::Parry
+                    | swtor_world::combat_audio::OutcomeBucket::Deflect
+                    | swtor_world::combat_audio::OutcomeBucket::Dodge
+                    | swtor_world::combat_audio::OutcomeBucket::Resist
+            ) {
+                continue;
+            }
+            for event in swtor_world::sfx::effect_sounds(install, fx) {
                 // The same event in two scripts (Force Leap's charged and
                 // uncharged copies) plays once.
                 if !seen.insert((event.to_ascii_lowercase(), on_hit)) {
@@ -2162,6 +2611,7 @@ pub(crate) fn arm_player(
         // cooldowns to the player, as SWTOR's own helper does.
         .filter(|(d, _)| {
             kit.bar.contains(&d.id)
+                && Some(d.id) != kit.basic
                 && d.interrupts == 0
                 && d.guard.is_none()
                 && d.regen == 0

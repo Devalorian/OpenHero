@@ -11,10 +11,17 @@
 //! [`BodiesPlugin`] adds the resources the bodies need and puts the body
 //! systems in the animation stage, and lip sync in the audio stage.
 
+pub mod accum_trails;
+pub mod blaster;
+pub mod distortion;
 pub mod driven;
 pub mod fx;
+pub mod fx_batches;
+pub mod fx_budget;
+pub mod fx_eval;
+pub mod projectile_oracle;
+pub mod saberlock;
 
-use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use play::EntityId;
 use play::camera::Mode;
@@ -33,16 +40,32 @@ impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "soft_particle.wgsl");
         bevy::asset::embedded_asset!(app, "projector_decal.wgsl");
+        bevy::asset::embedded_asset!(app, "blaster_bolt.wgsl");
+        bevy::asset::embedded_asset!(app, "post_accum_blend.wgsl");
+        bevy::asset::embedded_asset!(app, "distortion.wgsl");
         app.add_plugins(MaterialPlugin::<fx::SoftParticleMaterial>::default())
             .add_plugins(MaterialPlugin::<fx::ProjectorDecalMaterial>::default())
+            .add_plugins(MaterialPlugin::<blaster::BlasterBoltMaterial>::default())
+            .add_plugins(MaterialPlugin::<accum_trails::PostAccumBlendMaterial>::default())
+            .add_plugins(MaterialPlugin::<distortion::DistortionMaterial>::default())
             .insert_resource(LookPreview::from_env())
             .init_resource::<driven::ClipBank>()
             .init_resource::<driven::Asks>()
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
+            .init_resource::<driven::CombatSoundQueue>()
+            .init_resource::<saberlock::SaberLocks>()
+            .init_resource::<blaster::BlasterBatchSystem>()
+            .init_resource::<fx_batches::FxTrailBatches>()
+            .init_resource::<fx_batches::FxLightningBatches>()
+            .init_resource::<fx_batches::FxModelBatches>()
+            .init_resource::<fx_batches::FxAccumTrailState>()
+            .init_resource::<fx_budget::FxRelevanceBudget>()
+            .init_resource::<projectile_oracle::ProjectileOracle>()
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
             .init_resource::<fx::FxCameraShake>()
+            .init_resource::<fx::FxAreaWind>()
             .init_resource::<fx::FxSoundQueue>()
             .init_resource::<fx::FxTextureCache>()
             .init_resource::<fx::FxParticleBatches>()
@@ -70,7 +93,14 @@ impl Plugin for BodiesPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (fx::mirror_body_ids, fx::step_fx_instances, fx::step_fx, fx::step_decal_shells)
+                (
+                    fx::mirror_body_ids,
+                    fx::step_fx_instances,
+                    fx::sync_stealth_and_interact_vfx,
+                    fx::step_fx,
+                    fx::step_decal_shells,
+                    accum_trails::sync_post_accum_blend,
+                )
                     .chain()
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
@@ -295,24 +325,22 @@ pub const WEAPON_SLOTS: [&str; 3] = ["mainhand", "offhand", "ranged"];
 pub struct OutfitAssets {
     pub parts: Vec<OutfitPart>,
     pub notes: Vec<String>,
-    /// Each cloth model's particles, bound to the skeleton.
+    /// Each cloth model's bound `.clo` definition and its joint indices.
     pub cloth: Vec<ClothPiece>,
-    /// The rest place of every cloth joint, appended after the skeleton's.
-    pub cloth_rests: Vec<[f32; 3]>,
+    /// The inverse bind matrix (in metres) of every cloth joint, appended after the skeleton's.
+    pub cloth_inverse_binds: Vec<fmt_swtor::gr2::Mat4>,
 }
 
-/// A cloth model's particles and the joint each one was given in the body's
-/// joint list. A name two models share keeps one joint.
+/// A cloth model's bound definition and the joint each cloth bone was given in
+/// the body's joint list. A name two models share keeps one joint.
 pub struct ClothPiece {
     pub joints: Vec<usize>,
-    pub cloth: swtor_world::cloth::Cloth,
+    pub cloth: swtor_world::cloth::BoundCloth,
 }
 
 /// Reads the `.clo` beside a cloth model and binds it to `skeleton`, adding
-/// its particles to the body's joint list. A model that is not cloth, or a
+/// its cloth bones to the body's joint list. A model that is not cloth, or a
 /// file that cannot be read, leaves the look as it was and says why.
-// One model's cloth job: the model, its reader, the skeleton it binds to, and
-// the lists it fills.
 #[allow(clippy::too_many_arguments)]
 pub fn take_cloth(
     model: &fmt_swtor::gr2::Model,
@@ -320,7 +348,7 @@ pub fn take_cloth(
     read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     skeleton: &fmt_swtor::gr2::Model,
     joints_at: &mut std::collections::HashMap<String, usize>,
-    rests: &mut Vec<[f32; 3]>,
+    inverse_binds: &mut Vec<fmt_swtor::gr2::Mat4>,
     pieces: &mut Vec<ClothPiece>,
     notes: &mut Vec<String>,
 ) {
@@ -356,15 +384,15 @@ pub fn take_cloth(
             return;
         }
     };
-    let mut joints = Vec::with_capacity(bound.bones.len());
-    for bone in &bound.bones {
+    let mut joints = Vec::with_capacity(bound.attached_bones.len());
+    for bone in &bound.attached_bones {
         if let Some(&at) = joints_at.get(&bone.name) {
             joints.push(at);
             continue;
         }
-        let at = skeleton.skeleton.len() + rests.len();
+        let at = skeleton.skeleton.len() + inverse_binds.len();
         joints_at.insert(bone.name.clone(), at);
-        rests.push(bone.rest);
+        inverse_binds.push(bone.inverse_bind_metres);
         joints.push(at);
     }
     pieces.push(ClothPiece {
@@ -448,7 +476,7 @@ pub fn outfit_assets_cached(
         parts: vec![],
         notes: vec![],
         cloth: vec![],
-        cloth_rests: vec![],
+        cloth_inverse_binds: vec![],
     };
     let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for part in &outfit.parts {
@@ -477,7 +505,7 @@ pub fn outfit_assets_cached(
                     &read,
                     &set.skeleton,
                     &mut cloth_at,
-                    &mut assets.cloth_rests,
+                    &mut assets.cloth_inverse_binds,
                     &mut assets.cloth,
                     &mut assets.notes,
                 );
@@ -509,7 +537,7 @@ pub fn outfit_assets_cached(
                 &read,
                 &set.skeleton,
                 &mut cloth_at,
-                &mut assets.cloth_rests,
+                &mut assets.cloth_inverse_binds,
                 &mut assets.cloth,
                 &mut assets.notes,
             );
@@ -820,7 +848,7 @@ pub fn attach_outfit(
         parts,
         notes: _,
         cloth,
-        cloth_rests,
+        cloth_inverse_binds,
     } = outfit;
     // One entity a skeleton joint, under the root. The GPU skins every
     // piece of the body from these; [`animate_skinned_bodies`] poses them.
@@ -838,25 +866,22 @@ pub fn attach_outfit(
             joint
         })
         .collect();
-    // A cloth joint follows the skeleton's own, one a particle, in the order
-    // `cloth_rests` was built. It starts at the particle's rest place with no
-    // turn, which is the same place the simulation starts from.
+    // A cloth joint follows the skeleton's own, one per cloth bone, starting at
+    // the inverse of its `root_to_bone` bind matrix so frame 0 skins at rest.
     let skeleton_joints = joints.len();
-    let cloth_joints: Vec<Entity> = cloth_rests
+    let cloth_joints: Vec<Entity> = cloth_inverse_binds
         .iter()
-        .map(|at| {
+        .map(|inv| {
+            let m = bevy::math::Mat4::from_cols_array_2d(inv).inverse();
             let joint = commands
-                .spawn((
-                    Transform::from_translation(Vec3::from(*at)),
-                    Visibility::Inherited,
-                ))
+                .spawn((Transform::from_matrix(m), Visibility::Inherited))
                 .id();
             commands.entity(root).add_child(joint);
             joint
         })
         .collect();
     joints.extend(cloth_joints.iter().copied());
-    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_rests);
+    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_inverse_binds);
     let cloth: Vec<ClothRun> = cloth
         .into_iter()
         .map(|piece| ClothRun {
@@ -865,7 +890,7 @@ pub fn attach_outfit(
                 .iter()
                 .map(|at| cloth_joints[at - skeleton_joints])
                 .collect(),
-            sim: swtor_world::cloth::Sim::new(piece.cloth),
+            sim: swtor_world::cloth::ClothInstance::new(piece.cloth),
         })
         .collect();
     let head = set
@@ -1546,11 +1571,11 @@ pub fn dress_area_npc_cached(
         println!("{line}");
         game.log.push(line);
     }
-    if !assets.cloth_rests.is_empty() {
+    if !assets.cloth_inverse_binds.is_empty() {
         let line = format!(
             "look {}: {} cloth joints for its hair and skirts",
             spawner.name,
-            assets.cloth_rests.len()
+            assets.cloth_inverse_binds.len()
         );
         println!("{line}");
         game.log.push(line);
@@ -1946,12 +1971,12 @@ pub fn dress_unit(
             Tint(paint, colour),
         ))
         .id();
-    if !assets.cloth_rests.is_empty() {
+    if !assets.cloth_inverse_binds.is_empty() {
         say(
             game,
             format!(
                 "{who} {name}: {} cloth joints for its hair and skirts",
-                assets.cloth_rests.len()
+                assets.cloth_inverse_binds.len()
             ),
         );
     }
@@ -2886,9 +2911,9 @@ pub struct SkinnedBody {
     pub cloth: Vec<ClothRun>,
 }
 
-/// One cloth model bound to a body: its simulation and one joint a particle.
+/// One cloth model bound to a body: its simulation and one joint per cloth bone.
 pub struct ClothRun {
-    pub sim: swtor_world::cloth::Sim,
+    pub sim: swtor_world::cloth::ClothInstance,
     pub joints: Vec<Entity>,
 }
 
@@ -3445,17 +3470,30 @@ pub fn animate_skinned_bodies(
     mut locked: ResMut<driven::PlayerLocked>,
     walk: Res<Walk>,
     mut pending: Local<driven::Pending>,
-    // Each attacker's weapon kind (whether it shoots), the clip of its
-    // latest ability, and whether that clip strikes with the weapon (it has
-    // a blow or a shot), which a defender's choice of defence reads.
-    mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>, bool)>>,
-    mut bolts: ResMut<driven::Bolts>,
+    // Each attacker's weapon kind (whether it shoots, whether it is a blade),
+    // the clip of its latest ability, and whether that clip strikes with the
+    // weapon (it has a blow or a shot), which a defender's choice of defence reads.
+    mut attackers: Local<std::collections::HashMap<EntityId, (bool, bool, Option<String>, bool)>>,
+    (mut bolts, mut saber_locks, mut combat_sounds): (
+        ResMut<driven::Bolts>,
+        ResMut<saberlock::SaberLocks>,
+        ResMut<driven::CombatSoundQueue>,
+    ),
     mut stats: Local<AnimStats>,
 ) {
     static STATS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let stats_on =
         *STATS_ON.get_or_init(|| std::env::var("OPENHERO_ANIM_STATS").is_ok_and(|v| v == "1"));
     let t_all = std::time::Instant::now();
+    let dt_frame = time.delta_secs().clamp(0.0, 0.1);
+    for (a, b) in saber_locks.tick(dt_frame) {
+        combat_sounds
+            .0
+            .push(driven::CombatSoundEvent::stop_loop(a, driven::LoopKind::SaberLock));
+        combat_sounds
+            .0
+            .push(driven::CombatSoundEvent::stop_loop(b, driven::LoopKind::SaberLock));
+    }
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
     let asked = pending.due(std::mem::take(&mut asks.0), time.delta_secs());
@@ -3584,33 +3622,183 @@ pub fn animate_skinned_bodies(
             && !in_cutscene
         {
             let id = sim.map(|b| b.0);
+            let my_pos = transform.translation;
+            let my_fwd = transform.rotation * Vec3::Z;
+            let my_yaw = my_fwd.x.atan2(my_fwd.z);
+            let is_blade = matches!(
+                d.driver.weapon,
+                swtor_world::clipset::Weapon::Saber
+                    | swtor_world::clipset::Weapon::DualSaber
+                    | swtor_world::clipset::Weapon::Staff
+            );
+            let quadrant_from = |by: EntityId| -> Option<swtor_world::clipset::ImpactQuadrant> {
+                let attacker = game.world.unit(by)?;
+                let atk_pos = to_bevy(attacker.position);
+                let delta = atk_pos - my_pos;
+                if delta.xz().length_squared() < 1e-4 {
+                    return None;
+                }
+                let atk_yaw = delta.x.atan2(delta.z);
+                Some(swtor_world::clipset::ImpactQuadrant::from_relative_yaw(
+                    atk_yaw - my_yaw,
+                ))
+            };
             for (who, ask, lands_in) in &asked {
+                if Some(*who) == id
+                    && let driven::Ask::Block { by, crit } = *ask
+                {
+                    let (ranged, _, attack, _) = attackers
+                        .get(&by)
+                        .cloned()
+                        .unwrap_or((false, false, None, true));
+                    let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
+                    let chosen = d
+                        .block(&mut bank, install, &body.set, lands_in, crit)
+                        .or_else(|| {
+                            d.defend_with_quadrant(
+                                &mut bank,
+                                install,
+                                &body.set,
+                                lands_in,
+                                attack.as_deref(),
+                                ranged,
+                                quadrant_from(by),
+                            )
+                        });
+                    if chosen.is_some() {
+                        for (ev, gain) in swtor_world::combat_audio::defence_outcome_sounds(
+                            d.driver.weapon,
+                            ranged,
+                            true,
+                        ) {
+                            combat_sounds
+                                .0
+                                .push(driven::CombatSoundEvent::one_shot(ev, my_pos, gain));
+                        }
+                    }
+                    continue;
+                }
                 if Some(*who) == id
                     && let driven::Ask::Defend { by, hit } = *ask
                 {
-                    let (ranged, attack, weapon_blow) =
-                        attackers.get(&by).cloned().unwrap_or((false, None, true));
+                    let (ranged, attacker_blade, attack, weapon_blow) = attackers
+                        .get(&by)
+                        .cloned()
+                        .unwrap_or((false, false, None, true));
                     let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
                     // A critical blow always shows, and so does a Force or
-                    // tech attack, which has no blade or bolt to meet. Any
-                    // other blow is met by the blade when the body has a
-                    // defence to play.
-                    let chosen = if hit == Some(true) || !weapon_blow {
+                    // tech attack, which has no blade or bolt to meet. A true
+                    // `Event::Defended` (`hit.is_none()`) always plays a parry,
+                    // deflect, or dodge for any weapon.
+                    let can_defend =
+                        hit.is_none() || (hit != Some(true) && weapon_blow && is_blade);
+                    // Paired saberlock between two lightsaber fighters in melee.
+                    let anim_tune = viewer::tune::Animation::current();
+                    let in_melee = game
+                        .world
+                        .unit(by)
+                        .is_some_and(|u| to_bevy(u.position).distance(my_pos) <= 3.5);
+                    if can_defend
+                        && !ranged
+                        && is_blade
+                        && attacker_blade
+                        && in_melee
+                        && !d.driver.dead()
+                        && !d.driver.stunned()
+                        && let Some(variant) = saber_locks.try_start(
+                            by,
+                            *who,
+                            anim_tune.saberlock_chance,
+                            anim_tune.saberlock_cooldown,
+                            anim_tune.saberlock_duration,
+                        )
+                    {
+                        let hold = anim_tune.saberlock_duration.max(0.4);
+                        let lock_wait = driven::Wait::Seconds((lands_in - 0.05).max(0.0));
+                        asks.0.push((
+                            by,
+                            driven::Ask::SaberLock {
+                                side_a: true,
+                                variant,
+                                hold,
+                            },
+                            lock_wait,
+                        ));
+                        asks.0.push((
+                            *who,
+                            driven::Ask::SaberLock {
+                                side_a: false,
+                                variant,
+                                hold,
+                            },
+                            lock_wait,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                            swtor_world::combat_audio::SABER_CLASH,
+                            my_pos,
+                            0.9,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::start_loop(
+                            *who,
+                            driven::LoopKind::SaberLock,
+                            swtor_world::combat_audio::SABER_LOCK_LOOP,
+                            my_pos,
+                            0.65,
+                        ));
+                        continue;
+                    }
+                    let chosen = if !can_defend {
                         None
                     } else {
-                        d.defend(
+                        d.defend_with_quadrant(
                             &mut bank,
                             install,
                             &body.set,
                             lands_in,
                             attack.as_deref(),
                             ranged,
+                            quadrant_from(by),
                         )
                     };
-                    if chosen.is_none()
-                        && let Some(crit) = hit
-                    {
-                        asks.0.push((*who, driven::Ask::Hurt { crit }, driven::Wait::Seconds(lands_in)));
+                    if chosen.is_some() {
+                        for (ev, gain) in swtor_world::combat_audio::defence_outcome_sounds(
+                            d.driver.weapon,
+                            ranged,
+                            false,
+                        ) {
+                            combat_sounds
+                                .0
+                                .push(driven::CombatSoundEvent::one_shot(ev, my_pos, gain));
+                        }
+                        // Visually ricochet deflected blaster bolts off the blade.
+                        if ranged && is_blade {
+                            let from_blade = my_pos + Vec3::Y * 1.25 + my_fwd * 0.45;
+                            let side = if by.0.wrapping_add(who.0).is_multiple_of(2) {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            let right = Vec3::new(my_fwd.z, 0.0, -my_fwd.x);
+                            let ricochet_dir =
+                                (my_fwd * 0.65 + right * (0.65 * side) + Vec3::Y * 0.35)
+                                    .normalize_or_zero();
+                            bolts.0.push(driven::BoltRequest {
+                                muzzle: None,
+                                fallback_from: from_blade,
+                                to: from_blade + ricochet_dir * 16.0,
+                                wait_secs: lands_in,
+                                config_id: blaster::DEFAULT_BLASTER_CONFIG_ID,
+                                caster: None,
+                                target: None,
+                                ability: None,
+                            });
+                        }
+                    } else if let Some(crit) = hit {
+                        asks.0.push((
+                            *who,
+                            driven::Ask::Hurt { crit },
+                            driven::Wait::Seconds(lands_in),
+                        ));
                     }
                     if driven::driver_log_enabled() {
                         match chosen {
@@ -3630,6 +3818,26 @@ pub fn animate_skinned_bodies(
                     continue;
                 }
                 if Some(*who) == id {
+                    if matches!(
+                        ask,
+                        driven::Ask::Die | driven::Ask::Stun { .. } | driven::Ask::KnockDown { .. }
+                    ) && let Some((a, b)) = saber_locks.break_for(*who)
+                    {
+                        let other = if a == *who { b } else { a };
+                        asks.0.push((
+                            other,
+                            driven::Ask::BreakSaberLock,
+                            driven::Wait::Seconds(0.0),
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                            a,
+                            driven::LoopKind::SaberLock,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                            b,
+                            driven::LoopKind::SaberLock,
+                        ));
+                    }
                     d.ask(*ask, &mut bank, install, &body.set);
                     if matches!(ask, driven::Ask::Ability(_)) {
                         pending.strike(*who, d.strike);
@@ -3637,13 +3845,16 @@ pub fn animate_skinned_bodies(
                             *who,
                             (
                                 driven::shoots(d.driver.weapon),
+                                is_blade,
                                 d.ability_clip.clone(),
                                 // A gun's fire clip is a shot even when it marks no
                                 // firing frame (`cb_rifle_fire_2` marks none).
                                 d.strike.is_some()
                                     || d.fire.is_some()
                                     || (driven::shoots(d.driver.weapon)
-                                        && d.ability_clip.as_deref().is_some_and(|c| c.contains("_fire"))),
+                                        && d.ability_clip
+                                            .as_deref()
+                                            .is_some_and(|c| c.contains("_fire"))),
                             ),
                         );
                         if driven::driver_log_enabled() {
@@ -3684,7 +3895,21 @@ pub fn animate_skinned_bodies(
                         };
                         let start = from + (to - from).normalize_or_zero() * 0.6;
                         let fire = d.fire.unwrap_or(0.0);
-                        bolts.0.push((body.muzzle, start, to, fire));
+                        let config_id = if *who == PLAYER {
+                            blaster::BLUE_BLASTER_CONFIG_ID
+                        } else {
+                            blaster::DEFAULT_BLASTER_CONFIG_ID
+                        };
+                        bolts.0.push(driven::BoltRequest {
+                            muzzle: body.muzzle,
+                            fallback_from: start,
+                            to,
+                            wait_secs: fire,
+                            config_id,
+                            caster: Some(*who),
+                            target: me.target,
+                            ability: None,
+                        });
                         // A shot's blow lands when its bolt arrives, unless
                         // its clip marks a blow of its own.
                         if d.strike.is_none() {
@@ -3728,6 +3953,95 @@ pub fn animate_skinned_bodies(
             // The drawn body's yaw, so a turn in place follows what is seen.
             let facing = player.then_some(game.body_yaw);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
+            // Emit clip-event combat and landing sounds from full/upper layers.
+            for ev_id in d.drain_layer_events(&mut bank, install, &body.set) {
+                if let Some((w_ev, gain)) =
+                    swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
+                {
+                    combat_sounds
+                        .0
+                        .push(driven::CombatSoundEvent::one_shot(w_ev, my_pos, gain));
+                }
+            }
+            // Emit locomotion footsteps when moving on the ground without a
+            // full-body override clip.
+            if motion.moving
+                && motion.grounded
+                && !d.driver.dead()
+                && d.pose.as_ref().is_none_or(|p| p.full.is_none())
+            {
+                let role = if motion.running {
+                    swtor_world::clipset::Role::RunForward
+                } else {
+                    swtor_world::clipset::Role::WalkForward
+                };
+                let clip_name = d
+                    .sets()
+                    .clip(d.driver.stance(), role)
+                    .unwrap_or("mv_run_forward")
+                    .to_string();
+                let loaded = bank.clip(install, &body.set.folder, &body.set.skeleton, &clip_name);
+                let clip_len = loaded
+                    .as_ref()
+                    .map_or(0.8, |l| l.clip.length.max(0.1));
+                let cur_t = body.phase * clip_len;
+                let prev_t = match &d.prev_loco_time {
+                    Some((prev_name, t)) if prev_name == &clip_name => *t,
+                    _ => cur_t,
+                };
+                let mut fired_fs = false;
+                if let Some(loaded) = loaded.as_ref() {
+                    let has_fs = loaded.events.iter().any(|(id, _)| {
+                        matches!(
+                            *id,
+                            fmt_swtor::aam::FS_LEFT_TOE_RUN
+                                | fmt_swtor::aam::FS_RIGHT_TOE_RUN
+                                | fmt_swtor::aam::FS_LEFT_TOE_WALK
+                                | fmt_swtor::aam::FS_RIGHT_TOE_WALK
+                        )
+                    });
+                    if has_fs {
+                        for ev_id in loaded.events_between(prev_t, cur_t, true) {
+                            if let Some((w_ev, gain)) =
+                                swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
+                            {
+                                combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                                    w_ev, my_pos, gain,
+                                ));
+                                fired_fs = true;
+                            }
+                        }
+                    } else {
+                        // Fallback phase-based footsteps at 25% and 75% of stride.
+                        let p0 = prev_t / clip_len;
+                        let p1 = cur_t / clip_len;
+                        let crossed = |mark: f32| {
+                            if p1 >= p0 {
+                                p0 < mark && p1 >= mark
+                            } else {
+                                p0 < mark || p1 >= mark
+                            }
+                        };
+                        if crossed(0.25) || crossed(0.75) {
+                            let (ev, gain) = if motion.running {
+                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.10)
+                            } else {
+                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.06)
+                            };
+                            combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                                ev,
+                                my_pos,
+                                gain,
+                            ));
+                            fired_fs = true;
+                        }
+                    }
+                }
+                let _ = fired_fs;
+                d.prev_loco_time = Some((clip_name, cur_t));
+            } else {
+                d.prev_loco_time = None;
+            }
             // What each due defence did, for the log.
             let done = std::mem::take(&mut d.driver.defences);
             if !done.is_empty() && driven::driver_log_enabled() {
@@ -3761,6 +4075,11 @@ pub fn animate_skinned_bodies(
                 1.0 + (ratio - 1.0).max(0.0) * viewer::tune::Movement::current().sprint_clip_speedup
             });
             body.phase = (body.phase + dt * pace / length) % 1.0;
+        } else if sim.is_some() || driven.is_some() {
+            // Combat units and driven NPCs blend between idle (~3 s) and run
+            // (~0.7 s) clips; integrating phase incrementally avoids dividing
+            // total elapsed `clock.phase` by a changing `length`.
+            body.phase = (body.phase + dt / length) % 1.0;
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }
@@ -3965,15 +4284,29 @@ pub fn animate_skinned_bodies(
             // sets for one run.
             let cloth_physics = game.menu.gameplay.cloth_physics;
             let dt = time.delta_secs();
-            let placed = transform.to_matrix().to_cols_array_2d();
-            let model_posed = swtor_world::cloth::model_pose(world_ref);
+            let world_rot = swtor_world::cloth::Quat::from_xyzw(
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.rotation.z,
+                transform.rotation.w,
+            );
+            let world_pos = swtor_world::cloth::Vec3::new(
+                transform.translation.x,
+                transform.translation.y,
+                transform.translation.z,
+            );
+            let cam_dist = player_pos.map(|p| transform.translation.distance(p));
             for run in &mut body.cloth {
                 if cloth_physics {
-                    run.sim.step(&model_posed, &placed, dt);
+                    run.sim.step(world_ref, world_rot, world_pos, dt, cam_dist);
                 } else {
-                    run.sim.snap_to_pose(&model_posed, &placed);
+                    run.sim.snap_to_pose(world_ref, world_rot, world_pos);
                 }
-                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(&model_posed)) {
+                for (joint, place) in run
+                    .joints
+                    .iter()
+                    .zip(run.sim.joint_matrices_metres(world_ref))
+                {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);
                     }
@@ -4286,6 +4619,42 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
         log.push(line.clone());
         println!("{line}");
     };
+    // Fast path: check direct `/resources/anim/humanoid/<query>.jba` paths
+    // before falling back to scanning the entire archive for animation lists.
+    let mut resolved = [idle.to_string(), walk.to_string()];
+    let mut unresolved = [clips::searches(idle), clips::searches(walk)];
+    if let Some(install) = tor_vfs::Install::find().and_then(|r| tor_vfs::Install::open(&r).ok()) {
+        for (i, value) in values.iter().enumerate() {
+            if !unresolved[i] {
+                continue;
+            }
+            for query in clips::queries(value) {
+                let candidates = if query.starts_with('/') {
+                    vec![format!("{query}.jba"), query.to_string()]
+                } else {
+                    vec![
+                        format!("/resources/anim/humanoid/{query}.jba"),
+                        format!("/resources/anim/humanoid/{query}"),
+                        format!("/resources/anim/{query}.jba"),
+                        format!("/resources/anim/{query}"),
+                    ]
+                };
+                if let Some(path) = candidates
+                    .into_iter()
+                    .find(|p| install.locate(p).is_some())
+                {
+                    say(log, format!("clips: {value} -> {path}"));
+                    resolved[i] = path;
+                    unresolved[i] = false;
+                    break;
+                }
+            }
+        }
+    }
+    if !unresolved.iter().any(|&u| u) {
+        let [idle, walk] = resolved;
+        return (idle, walk);
+    }
     // A dictionary file wins when one is named or found. Without one, the
     // install's own animation lists name its clips.
     let dictionary = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref());
@@ -4299,18 +4668,23 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
     let names = match names {
         Ok(names) => names,
         Err(error) => {
-            for value in values.iter().filter(|value| clips::searches(value)) {
-                say(log, format!("clips: {value}: {error}; {}", clips::HINT));
+            for (i, value) in values.iter().enumerate() {
+                if unresolved[i] {
+                    say(log, format!("clips: {value}: {error}; {}", clips::HINT));
+                }
             }
-            return (idle.to_string(), walk.to_string());
+            let [idle, walk] = resolved;
+            return (idle, walk);
         }
     };
     say(log, format!("clips: names from {source}"));
-    let mut resolved = [idle.to_string(), walk.to_string()];
     for (i, answer) in clips::resolve(&values, |query| names.find(query))
         .into_iter()
         .enumerate()
     {
+        if !unresolved[i] {
+            continue;
+        }
         match answer {
             Ok(path) => {
                 if clips::searches(values[i]) {
@@ -5179,24 +5553,58 @@ impl TestPlayers {
 pub fn saber_blades(
     time: Res<Time>,
     game: Res<Game>,
-    bodies: Query<(&SkinnedBody, &driven::Driven)>,
+    bodies: Query<(Entity, &SkinnedBody, Option<&Body>, &GlobalTransform, &driven::Driven)>,
     mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
+    mut combat_sounds: ResMut<driven::CombatSoundQueue>,
+    mut was_lit: Local<std::collections::HashMap<Entity, bool>>,
 ) {
     if game.talk.is_some() {
         return;
     }
     let dt = time.delta_secs();
-    for (body, d) in &bodies {
+    for (ent, body, sim, xf, d) in &bodies {
         let on = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
             && !d.driver.dead();
+        let mut has_blade = false;
         for piece in &body.melee_pieces {
             if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                has_blade = true;
                 let shows = blade.step(on, dt, &mut transform);
                 *visibility = if shows {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
                 };
+            }
+        }
+        if has_blade {
+            let prev = was_lit.insert(ent, on).unwrap_or(false);
+            if on != prev {
+                let pos = xf.translation();
+                let owner = sim.map_or(EntityId(0), |b| b.0);
+                if on {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::SABER_IGNITE,
+                        pos,
+                        0.75,
+                    ));
+                    combat_sounds.0.push(driven::CombatSoundEvent::start_loop(
+                        owner,
+                        driven::LoopKind::SaberHum,
+                        swtor_world::combat_audio::SABER_HUM_LOOP,
+                        pos,
+                        0.126,
+                    ));
+                } else {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::SABER_EXTINGUISH,
+                        pos,
+                        0.70,
+                    ));
+                    combat_sounds
+                        .0
+                        .push(driven::CombatSoundEvent::stop_loop(owner, driven::LoopKind::SaberHum));
+                }
             }
         }
     }
@@ -5210,107 +5618,39 @@ pub fn fly_bolts(
     mut commands: Commands,
     time: Res<Time>,
     mut bolts: ResMut<driven::Bolts>,
-    mut flying: Query<(Entity, &mut driven::Bolt, &mut Transform)>,
+    mut blaster_sys: ResMut<blaster::BlasterBatchSystem>,
+    mut oracle: ResMut<projectile_oracle::ProjectileOracle>,
     places: Query<&GlobalTransform>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut look: Local<
-        Option<(
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-        )>,
-    >,
-    mut waiting: Local<Vec<(Option<Entity>, Vec3, Vec3, f32)>>,
+    mut materials: ResMut<Assets<blaster::BlasterBoltMaterial>>,
 ) {
-    let (mesh, material, inner_mesh, inner_mat, outer_mesh, outer_mat) = look
-        .get_or_insert_with(|| {
+    for req in bolts.0.drain(..) {
+        let oracle_meta = req.caster.map(|c| {
             (
-                meshes.add(Mesh::from(Capsule3d::new(0.010, 0.55))),
-                materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    emissive: LinearRgba::rgb(12.0, 6.0, 4.0),
-                    unlit: true,
-                    ..default()
-                }),
-                meshes.add(Mesh::from(Capsule3d::new(0.022, 0.60))),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgba(1.0, 0.25, 0.15, 0.45),
-                    emissive: LinearRgba::rgb(6.0, 0.8, 0.4),
-                    unlit: true,
-                    alpha_mode: AlphaMode::Add,
-                    ..default()
-                }),
-                meshes.add(Mesh::from(Capsule3d::new(0.042, 0.66))),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgba(1.0, 0.15, 0.10, 0.14),
-                    emissive: LinearRgba::rgb(2.0, 0.25, 0.15),
-                    unlit: true,
-                    alpha_mode: AlphaMode::Add,
-                    ..default()
-                }),
+                c,
+                req.target,
+                req.ability.unwrap_or(play::AbilityId(0)),
+                1.5f32,
             )
-        })
-        .clone();
-    // A bolt waits for its clip's shot before it leaves the muzzle.
-    waiting.extend(bolts.0.drain(..));
-    let frame = time.delta_secs();
-    let mut due = Vec::new();
-    waiting.retain_mut(|(muzzle, fallback, to, wait)| {
-        *wait -= frame;
-        if *wait <= 0.0 {
-            due.push((*muzzle, *fallback, *to));
-            false
-        } else {
-            true
-        }
-    });
-    for (muzzle, fallback, to) in due {
-        // A gun's muzzle where its model marks one; else in front of the
-        // shooter's chest.
-        let from = muzzle
-            .and_then(|m| places.get(m).ok())
-            .map_or(fallback, GlobalTransform::translation);
-        let way = (to - from).normalize_or_zero();
-        commands
-            .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
-                Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
-                NotShadowCaster,
-                driven::Bolt {
-                    from,
-                    to,
-                    travelled: 0.0,
-                },
-            ))
-            .with_children(|c| {
-                c.spawn((
-                    Mesh3d(inner_mesh.clone()),
-                    MeshMaterial3d(inner_mat.clone()),
-                    NotShadowCaster,
-                ));
-                c.spawn((
-                    Mesh3d(outer_mesh.clone()),
-                    MeshMaterial3d(outer_mat.clone()),
-                    NotShadowCaster,
-                ));
-            });
+        });
+        blaster_sys.fire_bolt(
+            req.config_id,
+            req.muzzle,
+            req.fallback_from,
+            req.to,
+            req.wait_secs,
+            Some(driven::BOLT_SPEED),
+            oracle_meta,
+            Some(&mut oracle),
+        );
     }
-    let step = driven::BOLT_SPEED * time.delta_secs();
-    for (entity, mut bolt, mut transform) in &mut flying {
-        bolt.travelled += step;
-        let length = bolt.from.distance(bolt.to);
-        if bolt.travelled >= length {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        let way = (bolt.to - bolt.from).normalize_or_zero();
-        transform.translation = bolt.from + way * bolt.travelled;
-    }
+    blaster_sys.step(
+        time.delta_secs(),
+        &places,
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+    );
 }
 
 /// Moves a driven body's weapon between its hands and its sockets: in hand

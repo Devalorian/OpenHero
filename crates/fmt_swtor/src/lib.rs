@@ -42,6 +42,7 @@ pub mod animsettings;
 pub mod appearance;
 pub mod appearance_xml;
 pub mod area;
+pub mod body_bounds;
 pub mod charspec;
 pub mod clo;
 pub mod cnv;

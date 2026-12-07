@@ -39,30 +39,47 @@ pub enum EmitterShape {
     Capsule,
 }
 
-/// Ground/surface collision behaviour for billboard particles.
+/// Ground/surface collision behaviour for billboard particles (`1..5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollisionResponse {
     #[default]
     None,
-    Bounce,
-    Stop,
     Die,
+    Stop,
+    Bounce,
+    BounceDie,
 }
 
 fn parse_collision_response(raw: Option<&str>, collidable: bool) -> CollisionResponse {
     if let Some(s) = raw.map(str::trim) {
-        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE") || s.eq_ignore_ascii_case("BOUNCE") {
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE_DIE")
+            || s.eq_ignore_ascii_case("BOUNCE_DIE")
+            || s == "5"
+        {
+            return CollisionResponse::BounceDie;
+        }
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE")
+            || s.eq_ignore_ascii_case("BOUNCE")
+            || s == "4"
+        {
             return CollisionResponse::Bounce;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_STOP") || s.eq_ignore_ascii_case("STOP") {
+        if s.eq_ignore_ascii_case("COLLIDE_STOP")
+            || s.eq_ignore_ascii_case("STOP")
+            || s == "3"
+        {
             return CollisionResponse::Stop;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_DIE") || s.eq_ignore_ascii_case("DIE") {
+        if s.eq_ignore_ascii_case("COLLIDE_DIE")
+            || s.eq_ignore_ascii_case("DIE")
+            || s == "2"
+        {
             return CollisionResponse::Die;
         }
         if s.eq_ignore_ascii_case("COLLIDE_IGNORE")
             || s.eq_ignore_ascii_case("IGNORE")
             || s.eq_ignore_ascii_case("NONE")
+            || s == "1"
         {
             return CollisionResponse::None;
         }
@@ -213,6 +230,27 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
+    pub start_if: String,
+}
+
+/// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
+/// `2 = velocity-limited follow`, `3 = offset/delta-relative follow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowAxisMode {
+    Off = 0,
+    Snap = 1,
+    #[default]
+    VelocityFollow = 2,
+    OffsetFollow = 3,
+}
+
+fn parse_follow_axis_mode(raw: &str) -> FollowAxisMode {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "NONE" | "OFF" | "0" => FollowAxisMode::Off,
+        "MATCH" | "SNAP" | "1" => FollowAxisMode::Snap,
+        "OFFSET" | "DELTA" | "3" => FollowAxisMode::OffsetFollow,
+        _ => FollowAxisMode::VelocityFollow,
+    }
 }
 
 /// A resolved live dummy scene-graph node (`DUMMY_EMITTER` or `fxtemplate_dummy_*.prt`).
@@ -231,12 +269,16 @@ pub struct ResolvedDummy {
     pub tolerance: f32,
     pub move_speed: [f32; 3],
     pub move_mode_none: [bool; 3],
+    pub move_modes: [FollowAxisMode; 3],
     pub max_drift_distance: [f32; 3],
     pub drift_min: [f32; 3],
     pub drift_max: [f32; 3],
     pub rotation_mode_none: bool,
+    pub rot_modes: [FollowAxisMode; 3],
     pub velocity_curve: Option<TransformCurve>,
+    pub velocity_curves: [Option<TransformCurve>; 3],
     pub velocity_curve_radius: f32,
+    pub velocity_curve_radii: [f32; 3],
     pub rotation_speed: f32,
     pub offset: [f32; 3],
     pub rotation: [f32; 3],
@@ -259,6 +301,7 @@ pub struct ResolvedAttacher {
     pub owner_name: String,
     pub attach_this: String,
     pub attach_to: String,
+    pub attach_bone: String,
     pub when_to_start: FxTrigger,
     pub start_fx_name: String,
     pub start_delay: f32,
@@ -347,6 +390,8 @@ pub struct ResolvedEmitter {
     pub lifespan_range: Range,
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
+    pub source_blend: u32,
+    pub dest_blend: u32,
     pub additive: bool,
     pub src_one: bool,
     pub lie_flat: bool,
@@ -362,22 +407,37 @@ pub struct ResolvedEmitter {
     pub y_scale: Curve<f32>,
     pub color: Curve<[f32; 4]>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub particle_hues: [[f32; 4]; 4],
+    pub bloom_mode: u8,
     pub bloom_boost: f32,
-    pub use_weapon_color: bool,
     /// Per-crystal-color texture overrides when `.SpecifyTexturePerWeaponColor=true`
     /// (pairs of lowercase color name `"red"`, `"blue"`, etc. and normalized `.dds` path).
     pub weapon_color_textures: Vec<(String, String)>,
-    /// Per-crystal-color RGBA tints from `.WeaponColor_*` when `.UseWeaponColor=true`.
-    pub weapon_color_tints: Vec<(String, [f32; 4])>,
     pub use_chase_target: bool,
+    pub fast: bool,
+    pub fast_grass: bool,
+    pub run_up_cycles: u32,
+    pub area_guid: String,
+    pub folder: String,
+    pub prt_name: String,
     pub trajectory: [f32; 3],
     pub trajectory_range: [Range; 3],
+    pub trajectory_curve: Option<Curve<[f32; 3]>>,
     pub motion: Option<Curve<[f32; 3]>>,
     pub buoyancy: f32,
+    pub buoyancy_curve: Curve<f32>,
     pub drag: f32,
+    pub drag_curve: Curve<f32>,
     pub attractor_position: [f32; 3],
     pub attractor_strength: f32,
     pub collide_with_attractor: bool,
+    pub texture2_anim_blend: bool,
+    pub number_to_plant: u32,
+    pub wind_color_variation: f32,
+    pub color_influence: f32,
+    pub min_emit_alpha: f32,
+    pub max_emit_alpha: f32,
+    pub suppression: f32,
     pub death_burst_texture: Option<String>,
     pub death_burst_additive: bool,
     pub death_burst_lifespan: f32,
@@ -385,6 +445,10 @@ pub struct ResolvedEmitter {
     pub death_burst_color: [f32; 4],
     pub shape: EmitterShape,
     pub emitter_radius: [f32; 3],
+    pub within_radius: bool,
+    pub capsule_pos_z_radius: f32,
+    pub capsule_neg_z_radius: f32,
+    pub capsule_dome_amount: f32,
     pub shell_thickness: f32,
     pub spray_angle: f32,
     pub initial_speed: f32,
@@ -425,6 +489,8 @@ pub struct ResolvedEmitter {
     pub anim_speed: f32,
     pub u_pivot_offset: f32,
     pub v_pivot_offset: f32,
+    pub u_pivot_curve: Curve<f32>,
+    pub v_pivot_curve: Curve<f32>,
     pub hide_on_stop: bool,
     pub animated_tint: Option<Curve<[f32; 4]>>,
     pub do_trail: bool,
@@ -437,6 +503,10 @@ pub struct ResolvedEmitter {
     pub trail_color_tail: [f32; 4],
     pub trail_width: f32,
     pub secondary_trail_width: f32,
+    pub trail_vertex1: Option<[f32; 3]>,
+    pub trail_vertex2: Option<[f32; 3]>,
+    pub secondary_trail_vertex1: Option<[f32; 3]>,
+    pub secondary_trail_vertex2: Option<[f32; 3]>,
     /// Soft-particle intersection fade distance in metres (from `.SoftParticle_MaxDepth`).
     pub soft_particle_depth: f32,
     /// Soft-particle contrast/sharpness exponent (from `.SoftParticle_Sharpness`).
@@ -496,6 +566,10 @@ pub struct ResolvedTransformer {
     pub start_scale: [f32; 3],
     pub target_scale: [f32; 3],
     pub offset_scale: [f32; 3],
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub target_loc: String,
+    pub target_loc_bone: String,
 }
 
 /// A resolved `_fxTransformArcList` parabolic arc from caster to target.
@@ -618,6 +692,8 @@ pub struct ResolvedProjectorLayer {
     pub color: Curve<[f32; 4]>,
     pub color_intensity: f32,
     pub additive: bool,
+    /// Layer 1 blend mode (`0 = ADD`, `1 = ALPHABLEND`, `2 = MULT`).
+    pub blend_mode: u32,
     pub u_scroll: f32,
     pub v_scroll: f32,
     pub u_tile: f32,
@@ -737,6 +813,8 @@ pub struct ResolvedLightning {
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub width: f32,
+    pub min_width: f32,
+    pub max_width: f32,
     pub width_shape: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
     pub color_ramp_start: f32,
@@ -802,6 +880,8 @@ pub struct ResolvedSound {
     pub min_distance: f32,
     pub max_distance: f32,
     pub cutoff_distance: f32,
+    /// Attenuation multiplier outside the directional sound cone (`_fxVolumeOutsideCones`).
+    pub volume_outside_cones: f32,
 }
 
 /// All visual components and scene-graph rules resolved from one `.fxspec` file.
@@ -820,6 +900,12 @@ pub struct ResolvedFx {
     pub is_looping: bool,
     /// Forward launch offset in metres (from `epp` `projectileStartOffset`).
     pub projectile_start_offset: f32,
+    /// Proximity trigger radius in metres (from `epp` `NearDistance`, key 49).
+    pub projectile_near_distance: f32,
+    /// Optional named projectile handle (from `epp` `ProjectileName`, key 53).
+    pub projectile_name: Option<String>,
+    /// True when this effect represents a blaster bolt that can use the batched blaster fast path.
+    pub is_blaster_bolt: bool,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
@@ -848,12 +934,13 @@ pub struct ResolvedFx {
     pub model_faders: Vec<ResolvedModelFader>,
     pub sub_spawners: Vec<ResolvedSubFxSpawner>,
     pub sounds: Vec<ResolvedSound>,
-    /// Camera shake cues `(magnitude, duration_sec)` from `epp::CAMERA_SHAKE`.
-    pub camera_shakes: Vec<(f32, f32)>,
+    /// Camera shake cues `(magnitude, duration_sec, actor_role_id)` from `epp::CAMERA_SHAKE`.
+    /// `actor_role_id`: `2 = Global`, `3 = Caster`, `4 = Target`.
+    pub camera_shakes: Vec<(f32, f32, u8)>,
     /// Mid-ability weapon state cues `(epp_kind, delay_sec)` (`DRAW`/`STOW`/`TURN_ON`/`TURN_OFF`/`POP_OUT`/`POP_IN`).
     pub weapon_events: Vec<(i64, f32)>,
-    /// Combat grunt / bark cues `(wwise_event_name, delay_sec)` from `PLAY_GRUNT` / `PLAY_BARK`.
-    pub voice_cues: Vec<(String, f32)>,
+    /// Combat grunt / bark cues `(wwise_event_name, delay_sec, actor_role_id, always_play)` from `PLAY_GRUNT` / `PLAY_BARK`.
+    pub voice_cues: Vec<(String, f32, u8, bool)>,
     /// Weighted random target-bone choices from `epp::ROLL` (`varTargetBone`).
     pub rolled_target_bones: Vec<(String, i64)>,
 }
@@ -875,6 +962,53 @@ impl ResolvedFx {
                         && d > 0.0
                     {
                         self.instance_start_delay += d;
+                    }
+                }
+                "@audio" => {
+                    let (start_ev, stop_ev) = match val.split_once(',') {
+                        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+                        None => (val.to_string(), String::new()),
+                    };
+                    if !start_ev.is_empty() {
+                        if self.sounds.is_empty() {
+                            self.sounds.push(ResolvedSound {
+                                name: "epp_audio".to_string(),
+                                owner_name: self.master_name.clone(),
+                                audio_start_event: start_ev,
+                                audio_stop_event: stop_ev,
+                                attach_target: self.caster_override.unwrap_or(AttachTarget::Caster),
+                                attach_bone: String::new(),
+                                when_to_start: FxTrigger::OnFxStart,
+                                start_delay: 0.0,
+                                volume: 1.0,
+                                is_3d: true,
+                                sound_size: "MEDIUM".to_string(),
+                                listener: String::new(),
+                                fade_in_length: 0.0,
+                                fade_out_length: 0.0,
+                                min_distance: 10.0,
+                                max_distance: 50.0,
+                                cutoff_distance: 60.0,
+                                volume_outside_cones: 1.0,
+                            });
+                        } else {
+                            for snd in &mut self.sounds {
+                                snd.audio_start_event = start_ev.clone();
+                                if !stop_ev.is_empty() {
+                                    snd.audio_stop_event = stop_ev.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                "@audiostartdelay" => {
+                    if let Some(d) = fxspec::parse_duration(val)
+                        .or_else(|| val.parse::<f32>().ok())
+                        && d >= 0.0
+                    {
+                        for snd in &mut self.sounds {
+                            snd.start_delay = d;
+                        }
                     }
                 }
                 "@stop_delay" | "@fxstopdelay" | "@fxduration" | "@duration" | "@timeout"
@@ -1108,29 +1242,53 @@ impl ResolvedFx {
         }
     }
 
-    /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
-    /// using actual runtime travel time, target range (in HeroEngine units), and
-    /// weapon crystal color.
-    pub fn apply_implicit_bindings(
+    /// Resolves all 12 `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
+    /// using actual runtime travel time, target range (in HeroEngine units), weapon crystal color,
+    /// and optional extended combat context (`effect_charges`, `melee_socket`, `ranged_socket`,
+    /// `result_number`, `trooper_ammo_type`, `seeker_droid_range_scale`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_implicit_bindings_full(
         &mut self,
         bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
         travel_time: Option<f32>,
         target_range_he: Option<f32>,
         weapon_color: Option<&str>,
+        effect_charges: Option<u32>,
+        melee_socket: Option<&str>,
+        ranged_socket: Option<&str>,
+        result_number: Option<u32>,
+        trooper_ammo_type: Option<&str>,
+        seeker_droid_range_scale: Option<f32>,
     ) {
         use fmt_swtor::gom::epp::ImplicitVar;
         let mut resolved_params = Vec::new();
         for (name, var) in bindings {
             match var {
+                ImplicitVar::EffectCharges => {
+                    if let Some(c) = effect_charges {
+                        resolved_params.push((name.clone(), c.to_string()));
+                    }
+                }
                 ImplicitVar::TargetRange => {
                     if let Some(r) = target_range_he.filter(|&r| r > 0.01) {
                         resolved_params.push((name.clone(), format!("{r:.3}")));
                     }
                 }
+                ImplicitVar::WeaponSocketMelee => {
+                    resolved_params.push((
+                        name.clone(),
+                        melee_socket.unwrap_or("rightweapon").to_string(),
+                    ));
+                }
+                ImplicitVar::WeaponSocketRanged => {
+                    resolved_params.push((
+                        name.clone(),
+                        ranged_socket.unwrap_or("fx_muzzle").to_string(),
+                    ));
+                }
                 ImplicitVar::ServerTravelTime => {
                     if let Some(t) = travel_time.filter(|&t| t > 0.01) {
                         resolved_params.push((name.clone(), format!("{t:.3}")));
-                        // Also apply directly to transformers and arcs when `@trDuration` is bound.
                         if name.to_ascii_lowercase().contains("trduration") {
                             for tr in &mut self.transformers {
                                 tr.duration = t;
@@ -1167,12 +1325,50 @@ impl ResolvedFx {
                         resolved_params.push((name.clone(), col.to_string()));
                     }
                 }
-                _ => {}
+                ImplicitVar::ResultNumber => {
+                    if let Some(rn) = result_number {
+                        resolved_params.push((name.clone(), rn.to_string()));
+                    }
+                }
+                ImplicitVar::TrooperAmmoType => {
+                    if let Some(ammo) = trooper_ammo_type {
+                        resolved_params.push((name.clone(), ammo.to_string()));
+                    }
+                }
+                ImplicitVar::SeekerDroidRangeScale => {
+                    if let Some(sc) = seeker_droid_range_scale {
+                        resolved_params.push((name.clone(), format!("{sc:.3}")));
+                    }
+                }
             }
         }
         if !resolved_params.is_empty() {
             self.apply_params(&resolved_params);
         }
+    }
+
+    /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
+    /// using actual runtime travel time, target range (in HeroEngine units), and
+    /// weapon crystal color.
+    pub fn apply_implicit_bindings(
+        &mut self,
+        bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
+        travel_time: Option<f32>,
+        target_range_he: Option<f32>,
+        weapon_color: Option<&str>,
+    ) {
+        self.apply_implicit_bindings_full(
+            bindings,
+            travel_time,
+            target_range_he,
+            weapon_color,
+            Some(1),
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
     }
 
     /// Applies optional `epp` `casterBone` / `targetBone` overrides to nodes
@@ -1296,6 +1492,8 @@ pub fn resolve_projectile_fallback(
         name: format!("proj:{kind}"),
         master_name: "epp_proj_master".to_string(),
         master_timeout: 1.5,
+        projectile_name: Some(kind.to_string()),
+        is_blaster_bolt: lower.contains("blaster"),
         ..Default::default()
     };
     out.dummies.push(ResolvedDummy {
@@ -1312,12 +1510,16 @@ pub fn resolve_projectile_fallback(
         tolerance: 0.15,
         move_speed: [0.0; 3],
         move_mode_none: [false; 3],
+        move_modes: [FollowAxisMode::VelocityFollow; 3],
         max_drift_distance: [0.0; 3],
         drift_min: [0.0; 3],
         drift_max: [0.0; 3],
         rotation_mode_none: false,
+        rot_modes: [FollowAxisMode::VelocityFollow; 3],
         velocity_curve: None,
+        velocity_curves: [None; 3],
         velocity_curve_radius: 0.0,
+        velocity_curve_radii: [0.0; 3],
         rotation_speed: 0.0,
         offset: [0.0; 3],
         rotation: [0.0; 3],
@@ -1380,16 +1582,18 @@ pub fn resolve_projectile_fallback(
         link_children: true,
         count: 1,
         count_range: Range::fixed(1.0),
-        max_active_emissions: 0,
+        max_active_emissions: 1000,
         emit_frequency: 0.04,
         lifespan: 0.14,
         lifespan_range: Range::fixed(0.14),
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
+        source_blend: 5,
+        dest_blend: 2,
         additive: true,
         src_one: true,
         lie_flat: false,
-        orientation: OrientationAxis::Xyz,
+        orientation: OrientationAxis::None,
         align_to_trajectory: false,
         initial_rot_2d: 0.0,
         initial_rot_2d_range: Range::fixed(0.0),
@@ -1408,19 +1612,40 @@ pub fn resolve_projectile_fallback(
         y_scale: Curve::constant(0.035),
         color: Curve::constant(tint),
         hue_ramp: None,
+        particle_hues: [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.75, 0.75, 0.75, 0.75],
+        ],
+        bloom_mode: 2,
         bloom_boost: 1.6,
-        use_weapon_color: false,
         weapon_color_textures: Vec::new(),
-        weapon_color_tints: Vec::new(),
         use_chase_target: false,
+        fast: false,
+        fast_grass: false,
+        run_up_cycles: 0,
+        area_guid: String::new(),
+        folder: String::new(),
+        prt_name: String::new(),
         trajectory: [0.0; 3],
         trajectory_range: [Range::fixed(0.0); 3],
+        trajectory_curve: None,
         motion: None,
         buoyancy: 0.0,
+        buoyancy_curve: Curve::constant(1.0),
         drag: 0.0,
+        drag_curve: Curve::constant(0.0),
         attractor_position: [0.0; 3],
         attractor_strength: 0.0,
         collide_with_attractor: false,
+        texture2_anim_blend: false,
+        number_to_plant: 0,
+        wind_color_variation: 80.0,
+        color_influence: 1.0,
+        min_emit_alpha: 0.0,
+        max_emit_alpha: 1.0,
+        suppression: 0.0,
         death_burst_texture: None,
         death_burst_additive: true,
         death_burst_lifespan: 0.2,
@@ -1428,7 +1653,11 @@ pub fn resolve_projectile_fallback(
         death_burst_color: tint,
         shape: EmitterShape::Point,
         emitter_radius: [0.0; 3],
-        shell_thickness: 0.0,
+        within_radius: false,
+        capsule_pos_z_radius: 0.0,
+        capsule_neg_z_radius: 0.0,
+        capsule_dome_amount: 1.0,
+        shell_thickness: 1.0,
         spray_angle: 30.0,
         initial_speed: 0.0,
         initial_speed_range: Range::fixed(0.0),
@@ -1441,7 +1670,7 @@ pub fn resolve_projectile_fallback(
         children_inherit_momentum: false,
         resize_each_update: true,
         scale_each_update: true,
-        distance_scale_adj: 0.0,
+        distance_scale_adj: 1.0,
         scale_clamp_distance: 0.0,
         distance_rate_adj: 1.0,
         update_rate_mult: 1.0,
@@ -1464,10 +1693,12 @@ pub fn resolve_projectile_fallback(
         texture_number: 0,
         start_frame: 0.0,
         random_start_frame: false,
-        frame_move_dir: 1,
+        frame_move_dir: 0,
         anim_speed: 0.0,
         u_pivot_offset: 0.0,
         v_pivot_offset: 0.0,
+        u_pivot_curve: Curve::constant(0.0),
+        v_pivot_curve: Curve::constant(0.0),
         hide_on_stop: false,
         animated_tint: None,
         do_trail: false,
@@ -1480,6 +1711,10 @@ pub fn resolve_projectile_fallback(
         trail_color_tail: tint,
         trail_width: 0.12,
         secondary_trail_width: 0.0,
+        trail_vertex1: None,
+        trail_vertex2: None,
+        secondary_trail_vertex1: None,
+        secondary_trail_vertex2: None,
         soft_particle_depth: 0.0,
         soft_particle_sharpness: 0.5,
         draw_order: 0,
@@ -1695,11 +1930,34 @@ fn parse_emitter_shape(raw: Option<&str>) -> EmitterShape {
 
 fn parse_orientation_axis(raw: Option<&str>) -> OrientationAxis {
     match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("Y") => OrientationAxis::Y,
-        Some(s) if s.eq_ignore_ascii_case("X") => OrientationAxis::X,
-        Some(s) if s.eq_ignore_ascii_case("Z") => OrientationAxis::Z,
-        Some(s) if s.eq_ignore_ascii_case("NONE") => OrientationAxis::None,
-        _ => OrientationAxis::Xyz,
+        Some(s) if s.eq_ignore_ascii_case("X") || s == "2" => OrientationAxis::X,
+        Some(s) if s.eq_ignore_ascii_case("Y") || s == "3" => OrientationAxis::Y,
+        Some(s) if s.eq_ignore_ascii_case("Z") || s == "4" => OrientationAxis::Z,
+        Some(s) if s.eq_ignore_ascii_case("XYZ") || s == "5" => OrientationAxis::Xyz,
+        _ => OrientationAxis::None,
+    }
+}
+
+fn parse_d3d_blend(raw: Option<&str>, default: u32) -> u32 {
+    let Some(s) = raw.map(str::trim) else {
+        return default;
+    };
+    if let Ok(n) = s.parse::<u32>() {
+        return n;
+    }
+    match s.to_ascii_uppercase().as_str() {
+        "D3DBLEND_ZERO" | "ZERO" => 1,
+        "D3DBLEND_ONE" | "ONE" => 2,
+        "D3DBLEND_SRCCOLOR" | "SRCCOLOR" => 3,
+        "D3DBLEND_INVSRCCOLOR" | "INVSRCCOLOR" => 4,
+        "D3DBLEND_SRCALPHA" | "SRCALPHA" => 5,
+        "D3DBLEND_INVSRCALPHA" | "INVSRCALPHA" => 6,
+        "D3DBLEND_DESTALPHA" | "DESTALPHA" => 7,
+        "D3DBLEND_INVDESTALPHA" | "INVDESTALPHA" => 8,
+        "D3DBLEND_DESTCOLOR" | "DESTCOLOR" => 9,
+        "D3DBLEND_INVDESTCOLOR" | "INVDESTCOLOR" => 10,
+        "D3DBLEND_SRCALPHASAT" | "SRCALPHASAT" => 11,
+        _ => default,
     }
 }
 
@@ -1741,7 +1999,7 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         asset_name: tr.asset_name.clone(),
         when_to_start: parse_trigger(&tr.when_to_start),
         start_fx_name: tr.start_fx_name.clone(),
-        start_delay: tr.start_delay,
+        start_delay: tr.start_delay + tr.tr_delay,
         duration: tr.duration.max(0.05),
         repeat_count: tr.repeat_count.max(1),
         reverse: tr.reverse,
@@ -1768,6 +2026,10 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         start_scale: tr.start_scale,
         target_scale: tr.target_scale,
         offset_scale: tr.offset_scale,
+        start_loc: tr.start_loc.clone(),
+        start_loc_bone: tr.start_loc_bone.clone(),
+        target_loc: tr.target_loc.clone(),
+        target_loc_bone: tr.target_loc_bone.clone(),
     }
 }
 
@@ -1887,7 +2149,7 @@ where
     out
 }
 
-fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
+fn parse_radius_vec(spec: &FxSpec, shape: EmitterShape) -> [f32; 3] {
     if let Some(s) = prop(spec, ".EmitterRadius") {
         if let Some(v) = fxspec::parse_vec3(s) {
             return v;
@@ -1930,7 +2192,10 @@ fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
         let h = r.midpoint().abs();
         return [0.0, h, 0.0];
     }
-    [0.0; 3]
+    match shape {
+        EmitterShape::Box | EmitterShape::Ellipsoid => [1.0, 1.0, 1.0],
+        _ => [0.0; 3],
+    }
 }
 
 fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
@@ -2059,6 +2324,7 @@ where
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
+            start_if: g.start_if.clone(),
         });
     }
 
@@ -2107,9 +2373,10 @@ where
                 owner_name: att.owner_name.clone(),
                 attach_this: att.attach_this.clone(),
                 attach_to: att.attach_to.clone(),
+                attach_bone: att.attach_bone.clone(),
                 when_to_start: trig,
                 start_fx_name: att.start_fx_name.clone(),
-                start_delay: att.start_delay,
+                start_delay: att.start_delay + att.attach_delay,
                 attach_position: mul_scale3(att.attach_position, FX_TO_METRES),
                 attach_rotation: att.attach_rotation,
                 attach_relative: att.attach_relative,
@@ -2126,7 +2393,7 @@ where
                 asset_name: mf.asset_name.clone(),
                 when_to_start: trig,
                 start_fx_name: mf.start_fx_name.clone(),
-                start_delay: mf.start_delay,
+                start_delay: mf.start_delay + mf.mf_delay,
                 duration: mf.duration.max(0.05),
                 start: mf.start,
                 target: mf.target,
@@ -2181,6 +2448,13 @@ where
                 } else {
                     attach_target
                 };
+                let dummy_offset = if e.attach_to.eq_ignore_ascii_case("NOTHING")
+                    && start_loc_node.is_some()
+                {
+                    mul_scale3(e.start_loc_offset, FX_TO_METRES)
+                } else {
+                    raw_local_pos
+                };
                 out.dummies.push(ResolvedDummy {
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
@@ -2195,14 +2469,18 @@ where
                     tolerance: (e.tolerance * FX_TO_METRES).max(0.15),
                     move_speed: [0.0; 3],
                     move_mode_none: [false; 3],
+                    move_modes: [FollowAxisMode::VelocityFollow; 3],
                     max_drift_distance: [0.0; 3],
                     drift_min: [0.0; 3],
                     drift_max: [0.0; 3],
                     rotation_mode_none: false,
+                    rot_modes: [FollowAxisMode::VelocityFollow; 3],
                     velocity_curve: None,
+                    velocity_curves: [None; 3],
                     velocity_curve_radius: 0.0,
+                    velocity_curve_radii: [0.0; 3],
                     rotation_speed: 0.0,
-                    offset: raw_local_pos,
+                    offset: dummy_offset,
                     rotation: raw_local_rot,
                     scale: e.scale,
                     facing: e.facing,
@@ -2222,8 +2500,11 @@ where
             continue;
         };
         if let Some(sub_name) = find_nested_fxspec(&emitter_prt, 0, read_file) {
+            let fx_lower = fx_name.to_ascii_lowercase();
             let sub_target = if default_target == AttachTarget::Target
                 || e.attach_to.eq_ignore_ascii_case("TARGET")
+                || fx_lower.contains("targetarea")
+                || fx_lower.contains("aoe")
             {
                 AttachTarget::Target
             } else {
@@ -2234,7 +2515,8 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().max(0.0))
                     .unwrap_or(0.0);
-                let radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
+                let sub_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
+                let radius = mul_scale3(parse_radius_vec(&emitter_prt, sub_shape), FX_TO_METRES);
                 let group_timeout = group_timeouts
                     .get(e.owner_name.as_str())
                     .copied()
@@ -2317,7 +2599,8 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint() * FX_TO_METRES)
                     .unwrap_or(0.0);
-                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
+                let g_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
+                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt, g_shape), FX_TO_METRES);
                 let mut g_initial_rot_3d = prop(particle, ".InitialRotation3D")
                     .or_else(|| prop(&emitter_prt, ".InitialRotation3D"))
                     .and_then(parse_vec3_ranges)
@@ -2360,10 +2643,10 @@ where
                 let g_cast_shadows = prop(particle, ".DirectionalShadowCastingStyle")
                     .or_else(|| prop(particle, ".OmniShadowCastingStyle"))
                     .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS"));
-                // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
+                // Buoyancy neutral is 1.0: accel = (1.0 - buoyancy) * (-5.0 m/s²).
                 let g_buoyancy = prop(particle, ".Buoyancy")
                     .and_then(fxspec::parse_range)
-                    .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
+                    .map(|r| ((r.midpoint() - 1.0) * 5.0).clamp(-30.0, 30.0))
                     .unwrap_or(0.0);
                 let g_drag = prop(particle, ".Drag")
                     .and_then(fxspec::parse_range)
@@ -2434,7 +2717,7 @@ where
         let count = count_range.midpoint().round().max(1.0) as u32;
         let max_active_emissions = prop(&emitter_prt, ".MaxActiveEmissions")
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
+            .unwrap_or(1000);
         let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
@@ -2487,10 +2770,10 @@ where
                     && !lower.contains("defaultassets\\black")
             })
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
-        let additive = prop(particle, ".DestBlend")
-            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
-        let src_one = prop(particle, ".SourceBlend")
-            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
+        let source_blend = parse_d3d_blend(prop(particle, ".SourceBlend"), 5);
+        let dest_blend = parse_d3d_blend(prop(particle, ".DestBlend"), 2);
+        let additive = dest_blend == 2;
+        let src_one = source_blend == 2;
         let lie_flat = prop(particle, ".LieFlat")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let orientation = parse_orientation_axis(prop(particle, ".OrientationAxis"));
@@ -2519,7 +2802,7 @@ where
             .unwrap_or_else(|| Curve::constant(1.0));
         let y_scale = prop(particle, ".YScale2D")
             .and_then(fxspec::parse_scalar_curve)
-            .unwrap_or_else(|| x_scale.clone());
+            .unwrap_or_else(|| Curve::constant(1.0));
         let sx = x_scale.sample(0.25).max(0.01);
         let sy = y_scale.sample(0.25).max(0.01);
 
@@ -2548,41 +2831,69 @@ where
         let animated_tint = prop(particle, ".AnimatedTintColor")
             .and_then(fxspec::parse_color_curve);
 
-        let bloom_boost = match prop(particle, ".BloomMode")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase()
-            .as_str()
+        let particle_hues = [
+            prop(particle, ".ParticleHue0")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.0, 0.0, 0.0, 0.0]),
+            prop(particle, ".ParticleHue1")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.25, 0.25, 0.25, 0.25]),
+            prop(particle, ".ParticleHue2")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.5, 0.5, 0.5, 0.5]),
+            prop(particle, ".ParticleHue3")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.75, 0.75, 0.75, 0.75]),
+        ];
+        let bloom_mode = match prop(particle, ".BloomMode")
+            .map(str::trim)
+            .map(str::to_ascii_uppercase)
+            .as_deref()
         {
-            "GLOWONLY" => 2.0,
-            "HIGH" => 1.75,
-            "FULLBASE_MEDIUM" => 1.45,
-            "MEDIUM" => 1.25,
-            "LOW" => 1.1,
+            Some("NONE" | "0") => 0,
+            Some("LOW" | "1") => 1,
+            Some("MEDIUM" | "2") | None => 2,
+            Some("HIGH" | "3") => 3,
+            Some("GLOWONLY" | "4") => 4,
+            Some("FULLBASE_MEDIUM" | "5") => 5,
+            Some(_) => 2,
+        };
+        let bloom_boost = match bloom_mode {
+            4 => 2.0,
+            3 => 1.75,
+            5 => 1.45,
+            2 => 1.25,
+            1 => 1.1,
             _ => 1.0,
         };
-        let use_weapon_color = prop(particle, ".UseWeaponColor")
-            .or_else(|| prop(&emitter_prt, ".UseWeaponColor"))
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-        let mut weapon_color_tints = Vec::new();
-        if use_weapon_color {
-            for (color_name, key) in [
-                ("red", ".WeaponColor_Red"),
-                ("orange", ".WeaponColor_Orange"),
-                ("yellow", ".WeaponColor_Yellow"),
-                ("green", ".WeaponColor_Green"),
-                ("blue", ".WeaponColor_Blue"),
-                ("purple", ".WeaponColor_Purple"),
-                ("white", ".WeaponColor_White"),
-            ] {
-                if let Some(c) = prop(particle, key).and_then(fxspec::parse_color) {
-                    weapon_color_tints.push((color_name.to_string(), c));
-                }
-            }
-        }
         let use_chase_target = prop(particle, ".UseChaseTarget")
             .or_else(|| prop(&emitter_prt, ".UseChaseTarget"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let fast = prop(particle, ".Fast")
+            .or_else(|| prop(&emitter_prt, ".Fast"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let fast_grass = prop(particle, ".FastGrass")
+            .or_else(|| prop(&emitter_prt, ".FastGrass"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let run_up_cycles = prop(&emitter_prt, ".RunUpCycles")
+            .or_else(|| prop(particle, ".RunUpCycles"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let area_guid = prop(&emitter_prt, ".AreaGUID")
+            .or_else(|| prop(particle, ".AreaGUID"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let folder = prop(&emitter_prt, ".Folder")
+            .or_else(|| prop(particle, ".Folder"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let prt_name = prop(&emitter_prt, ".Name")
+            .or_else(|| prop(particle, ".Name"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
 
         let trajectory_range = prop(particle, ".Trajectory")
             .map(parse_trajectory_ranges)
@@ -2592,17 +2903,48 @@ where
             trajectory_range[1].midpoint(),
             trajectory_range[2].midpoint(),
         ];
+        let trajectory_curve = prop(particle, ".Trajectory").and_then(fxspec::parse_vec3_curve);
         let motion = prop(particle, ".Motion").and_then(|s| {
             fxspec::parse_vec3_curve(s).or_else(|| fxspec::parse_vec3(s).map(Curve::constant))
         });
-        // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
-        let buoyancy = prop(particle, ".Buoyancy")
-            .and_then(fxspec::parse_range)
-            .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
+        // Buoyancy neutral is 1.0: vertical accel is (1.0 - buoyancy(age, lifespan)) * (-5.0 m/s²).
+        let buoyancy_curve = prop(particle, ".Buoyancy")
+            .and_then(|s| {
+                fxspec::parse_scalar_curve(s)
+                    .or_else(|| fxspec::parse_range(s).map(|r| Curve::constant(r.midpoint())))
+            })
+            .unwrap_or_else(|| Curve::constant(1.0));
+        let buoyancy = ((buoyancy_curve.sample(0.0) - 1.0) * 5.0).clamp(-30.0, 30.0);
+        let drag_curve = prop(particle, ".Drag")
+            .and_then(|s| {
+                fxspec::parse_scalar_curve(s)
+                    .or_else(|| fxspec::parse_range(s).map(|r| Curve::constant(r.midpoint())))
+            })
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let drag = drag_curve.sample(0.0).clamp(0.0, 1.0);
+        let texture2_anim_blend = prop(particle, ".Texture2AnimBlend")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let number_to_plant = prop(&emitter_prt, ".NumberToPlant")
+            .or_else(|| prop(particle, ".NumberToPlant"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let wind_color_variation = prop(particle, ".WindColorVariation")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(80.0);
+        let color_influence = prop(particle, ".ColorInfluence")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let min_emit_alpha = prop(&emitter_prt, ".MinEmitAlpha")
+            .or_else(|| prop(particle, ".MinEmitAlpha"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.0);
-        let drag = prop(particle, ".Drag")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(0.0, 10.0))
+        let max_emit_alpha = prop(&emitter_prt, ".MaxEmitAlpha")
+            .or_else(|| prop(particle, ".MaxEmitAlpha"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let suppression = prop(&emitter_prt, ".Suppression")
+            .or_else(|| prop(particle, ".Suppression"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.0);
         let attractor_position = prop(&emitter_prt, ".AttractorPosition")
             .or_else(|| prop(particle, ".AttractorPosition"))
@@ -2660,21 +3002,35 @@ where
             .map(|c| c.sample(0.25))
             .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-        let raw_radius = parse_radius_vec(&emitter_prt);
+        let raw_radius = parse_radius_vec(&emitter_prt, shape);
         let within_radius = prop(&emitter_prt, ".WithinRadius")
             .or_else(|| prop(particle, ".WithinRadius"))
+            .is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("true")
+                    || fxspec::parse_range(t).is_some_and(|r| r.midpoint().abs() > 1e-4)
+            });
+        let capsule_pos_z_radius = prop(&emitter_prt, ".PosZRadius")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(0.05, 4.0))
+            .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+            .unwrap_or(0.0);
+        let capsule_neg_z_radius = prop(&emitter_prt, ".NegZRadius")
+            .and_then(fxspec::parse_range)
+            .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+            .unwrap_or(0.0);
+        let capsule_dome_amount = prop(&emitter_prt, ".DomeAmount")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.0, 2.0))
             .unwrap_or(1.0);
         let emitter_radius = [
-            (raw_radius[0] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[1] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[2] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 12.0),
         ];
         let shell_thickness = prop(&emitter_prt, ".ShellThickness")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(0.0, 1.0))
-            .unwrap_or(0.0);
+            .unwrap_or(1.0);
         let lock_rotation = prop(&emitter_prt, ".LockRotation")
             .or_else(|| prop(particle, ".LockRotation"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -2700,7 +3056,7 @@ where
             .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let distance_scale_adj = prop(particle, ".DistanceScaleAdjustment")
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(1.0);
         let scale_clamp_distance = prop(particle, ".ScaleClampDistance")
             .and_then(|s| s.parse::<f32>().ok())
             .map(|v| (v * FX_TO_METRES).max(0.0))
@@ -2709,15 +3065,19 @@ where
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
         let update_rate_mult = match prop(&emitter_prt, ".UpdateRate")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase()
-            .as_str()
+            .map(str::trim)
         {
-            "HIGH" => 0.8,
-            "LOWNORMAL" => 1.25,
-            "LOW" => 1.6,
-            _ => 1.0,
+            Some(s) if s.parse::<f32>().is_ok() => {
+                let sec = s.parse::<f32>().unwrap_or(0.04).max(0.005);
+                sec / 0.04
+            }
+            Some(s) => match s.to_ascii_uppercase().as_str() {
+                "HIGH" => 0.8,
+                "LOWNORMAL" => 1.25,
+                "LOW" => 1.6,
+                _ => 1.0,
+            },
+            None => 1.0,
         };
         let use_lighting = prop(particle, ".UseLighting")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -2812,20 +3172,20 @@ where
         let start_frame = raw_start_frame.max(0.0);
         let frame_move_dir = prop(particle, ".FrameMoveDirection")
             .and_then(|s| s.parse::<i8>().ok())
-            .map(|d| if d < 0 { -1 } else { 1 })
-            .unwrap_or(1);
+            .map(|d| d.signum())
+            .unwrap_or(0);
         let anim_speed = prop(particle, ".AnimationSpeed")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
             .unwrap_or(0.0);
-        let u_pivot_offset = prop(particle, ".UPivotOffset")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(-1.0, 1.0))
-            .unwrap_or(0.0);
-        let v_pivot_offset = prop(particle, ".VPivotOffset")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(-1.0, 1.0))
-            .unwrap_or(0.0);
+        let u_pivot_curve = prop(particle, ".UPivotOffset")
+            .and_then(fxspec::parse_scalar_curve)
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let v_pivot_curve = prop(particle, ".VPivotOffset")
+            .and_then(fxspec::parse_scalar_curve)
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let u_pivot_offset = u_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
+        let v_pivot_offset = v_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
 
         let lifespan_range = lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
         let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
@@ -2884,9 +3244,9 @@ where
             .map(|c| c.sample(0.25))
             .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01);
         let fallback_trail = color.sample(0.25);
-        // In HeroEngine `.prt` files, TrailColor1/2 are the tail (alpha 0) and TrailColor3/4 are the head (bright).
-        let head_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
-        let tail_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
+        // In `TrailNode`, TrailColor1/2 are the head colors and TrailColor3/4 are the tail colors.
+        let head_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
+        let tail_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
         let trail_color = [
             head_src[0] * trail_tint[0],
             head_src[1] * trail_tint[1],
@@ -2899,6 +3259,36 @@ where
             tail_src[2] * trail_tint[2],
             tail_src[3] * trail_tint[3],
         ];
+        let trail_vertex1 = prop(particle, ".TrailVertex1")
+            .and_then(parse_vec3_ranges)
+            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+        let trail_vertex2 = prop(particle, ".TrailVertex2")
+            .and_then(parse_vec3_ranges)
+            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+        let secondary_trail_vertex1 = if do_secondary_trail {
+            prop(particle, ".SecondaryTrailVertex1")
+                .and_then(parse_vec3_ranges)
+                .map(|r| {
+                    mul_scale3(
+                        [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                        FX_TO_METRES,
+                    )
+                })
+        } else {
+            None
+        };
+        let secondary_trail_vertex2 = if do_secondary_trail {
+            prop(particle, ".SecondaryTrailVertex2")
+                .and_then(parse_vec3_ranges)
+                .map(|r| {
+                    mul_scale3(
+                        [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                        FX_TO_METRES,
+                    )
+                })
+        } else {
+            None
+        };
         let trail_width = parse_trail_vertex_span(
             prop(particle, ".TrailVertex1"),
             prop(particle, ".TrailVertex2"),
@@ -2914,7 +3304,7 @@ where
             0.0
         };
         let use_soft_particles = prop(particle, ".UseSoftParticles")
-            .is_none_or(|s| s.eq_ignore_ascii_case("true"));
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let soft_particle_depth = if use_soft_particles {
             prop(particle, ".SoftParticle_MaxDepth")
                 .and_then(|s| s.parse::<f32>().ok())
@@ -3019,6 +3409,8 @@ where
             lifespan_range,
             texture,
             mask_texture,
+            source_blend,
+            dest_blend,
             additive,
             src_one,
             lie_flat,
@@ -3034,19 +3426,35 @@ where
             y_scale,
             color,
             hue_ramp,
+            particle_hues,
+            bloom_mode,
             bloom_boost,
-            use_weapon_color,
             weapon_color_textures,
-            weapon_color_tints,
             use_chase_target,
+            fast,
+            fast_grass,
+            run_up_cycles,
+            area_guid,
+            folder,
+            prt_name,
             trajectory,
             trajectory_range,
+            trajectory_curve,
             motion,
             buoyancy,
+            buoyancy_curve,
             drag,
+            drag_curve,
             attractor_position,
             attractor_strength,
             collide_with_attractor,
+            texture2_anim_blend,
+            number_to_plant,
+            wind_color_variation,
+            color_influence,
+            min_emit_alpha,
+            max_emit_alpha,
+            suppression,
             death_burst_texture,
             death_burst_additive,
             death_burst_lifespan,
@@ -3054,6 +3462,10 @@ where
             death_burst_color,
             shape,
             emitter_radius,
+            within_radius,
+            capsule_pos_z_radius,
+            capsule_neg_z_radius,
+            capsule_dome_amount,
             shell_thickness,
             spray_angle,
             initial_speed,
@@ -3094,6 +3506,8 @@ where
             anim_speed,
             u_pivot_offset,
             v_pivot_offset,
+            u_pivot_curve,
+            v_pivot_curve,
             hide_on_stop: e.hide_on_stop,
             animated_tint,
             do_trail,
@@ -3106,6 +3520,10 @@ where
             trail_color_tail,
             trail_width,
             secondary_trail_width,
+            trail_vertex1,
+            trail_vertex2,
+            secondary_trail_vertex1,
+            secondary_trail_vertex2,
             soft_particle_depth,
             soft_particle_sharpness,
             draw_order: e.draw_order,
@@ -3395,6 +3813,12 @@ where
                     color: col1,
                     color_intensity: int1,
                     additive: l1.additive,
+                    blend_mode: match l1.blend_mode.trim().to_ascii_uppercase().as_str() {
+                        "ADD" | "ADDITIVE" | "0" => 0,
+                        "MULT" | "MULTIPLY" | "2" => 2,
+                        "ALPHA" | "ALPHABLEND" | "BLEND" | "1" => 1,
+                        _ => if l1.additive { 0 } else { 1 },
+                    },
                     u_scroll: l1.u_scroll_rate,
                     v_scroll: l1.v_scroll_rate,
                     u_tile: l1.u_tile_rate.max(0.01),
@@ -3542,7 +3966,7 @@ where
         );
         let (dest_target, dest_bone, _, _, _) = resolve_chain(
             &zap.target_name,
-            "",
+            &zap.target_bone_name,
             [0.0; 3],
             [0.0; 3],
             false,
@@ -3592,6 +4016,8 @@ where
             texture,
             hue_ramp,
             width: (zap.min_width + zap.max_width) * 0.5,
+            min_width: zap.min_width * FX_TO_METRES,
+            max_width: zap.max_width * FX_TO_METRES,
             width_shape: zap.width_shape.clone(),
             color,
             color_ramp_start: zap
@@ -3735,6 +4161,11 @@ where
                 f.move_mode[1].eq_ignore_ascii_case("NONE"),
                 f.move_mode[2].eq_ignore_ascii_case("NONE"),
             ],
+            move_modes: [
+                parse_follow_axis_mode(&f.move_mode[0]),
+                parse_follow_axis_mode(&f.move_mode[1]),
+                parse_follow_axis_mode(&f.move_mode[2]),
+            ],
             max_drift_distance: [
                 if f.limit_drift[0] { f.max_drift_distance[0] * FX_TO_METRES } else { 0.0 },
                 if f.limit_drift[1] { f.max_drift_distance[1] * FX_TO_METRES } else { 0.0 },
@@ -3746,13 +4177,28 @@ where
                 .rotation_mode
                 .iter()
                 .all(|m| m.eq_ignore_ascii_case("NONE")),
+            rot_modes: [
+                parse_follow_axis_mode(&f.rotation_mode[0]),
+                parse_follow_axis_mode(&f.rotation_mode[1]),
+                parse_follow_axis_mode(&f.rotation_mode[2]),
+            ],
             velocity_curve: f
                 .use_velocity_curve
                 .iter()
                 .enumerate()
                 .find(|&(_, &used)| used)
                 .map(|(idx, _)| parse_transform_curve(&f.velocity_curve[idx])),
+            velocity_curves: [
+                f.use_velocity_curve[0].then(|| parse_transform_curve(&f.velocity_curve[0])),
+                f.use_velocity_curve[1].then(|| parse_transform_curve(&f.velocity_curve[1])),
+                f.use_velocity_curve[2].then(|| parse_transform_curve(&f.velocity_curve[2])),
+            ],
             velocity_curve_radius: (f.velocity_curve_radius * FX_TO_METRES).max(0.0),
+            velocity_curve_radii: [
+                (f.velocity_curve_radii[0] * FX_TO_METRES).max(0.0),
+                (f.velocity_curve_radii[1] * FX_TO_METRES).max(0.0),
+                (f.velocity_curve_radii[2] * FX_TO_METRES).max(0.0),
+            ],
             rotation_speed: f.rotation_speed,
             offset: chained_offset,
             rotation: chained_rot,
@@ -3774,10 +4220,20 @@ where
         if when_to_start == FxTrigger::Never {
             continue;
         }
+        // `_fxResourceName` frequently packs `"Play_...,Stop_..."` into one comma-separated string.
+        let (res_start, res_stop) = match s.resource.trim().split_once(',') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (s.resource.trim(), ""),
+        };
         let start_event = if !s.audio_start_event.trim().is_empty() {
             s.audio_start_event.trim().to_string()
         } else {
-            s.resource.trim().to_string()
+            res_start.to_string()
+        };
+        let stop_event = if !s.audio_stop_event.trim().is_empty() {
+            s.audio_stop_event.trim().to_string()
+        } else {
+            res_stop.to_string()
         };
         if start_event.is_empty() {
             continue;
@@ -3786,7 +4242,7 @@ where
             name: s.name.clone(),
             owner_name: s.owner_name.clone(),
             audio_start_event: start_event,
-            audio_stop_event: s.audio_stop_event.trim().to_string(),
+            audio_stop_event: stop_event,
             attach_target: default_target,
             attach_bone: String::new(),
             when_to_start,
@@ -3795,12 +4251,55 @@ where
             is_3d: s.is_3d,
             sound_size: s.sound_size.clone(),
             listener: s.listener.clone(),
-            fade_in_length: s.fade_in_length.max(0.0),
-            fade_out_length: s.fade_out_length.max(0.0),
+            fade_in_length: if s.fade_sound_in || s.fade_in_length > 0.0 {
+                s.fade_in_length.max(0.0)
+            } else {
+                0.0
+            },
+            fade_out_length: if s.fade_sound_out || s.fade_out_length > 0.0 {
+                s.fade_out_length.max(0.0)
+            } else {
+                0.0
+            },
             min_distance: s.min_distance.max(0.0) * FX_TO_METRES,
             max_distance: s.max_distance.max(0.0) * FX_TO_METRES,
             cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
+            volume_outside_cones: s.volume_outside_cones.clamp(0.0, 2.0),
         });
+    }
+
+    // Topologically sort dummies so any dummy referenced by another dummy's
+    // `attach_to_node` or `start_loc_node` (e.g. Telekinetic Throw's `d_BaseOffset`
+    // before `d_BaseLookAt`) always spawns first.
+    if out.dummies.len() > 1 {
+        let mut ordered: Vec<ResolvedDummy> = Vec::with_capacity(out.dummies.len());
+        let mut remaining: Vec<ResolvedDummy> = std::mem::take(&mut out.dummies);
+        let mut spawned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..remaining.len() {
+            let mut progressed = false;
+            let mut next = Vec::new();
+            for d in remaining {
+                let dep_att = d.attach_to_node.as_deref().map(str::to_ascii_lowercase);
+                let dep_src = d.start_loc_node.as_deref().map(str::to_ascii_lowercase);
+                let att_ok = dep_att.as_deref().is_none_or(|n| spawned.contains(n));
+                let src_ok = dep_src.as_deref().is_none_or(|n| spawned.contains(n));
+                if att_ok && src_ok {
+                    if !d.name.is_empty() {
+                        spawned.insert(d.name.to_ascii_lowercase());
+                    }
+                    ordered.push(d);
+                    progressed = true;
+                } else {
+                    next.push(d);
+                }
+            }
+            remaining = next;
+            if !progressed || remaining.is_empty() {
+                break;
+            }
+        }
+        ordered.extend(remaining);
+        out.dummies = ordered;
     }
 
     out
@@ -3993,5 +4492,121 @@ mod tests {
         assert_eq!(arc.target_loc, AttachTarget::Caster);
         assert_eq!(arc.target_loc_bone, "vfx_hand_left");
         assert!((arc.target_offset[1] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn traces_five_live_abilities_end_to_end() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = crate::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = crate::catalog::InstallSource {
+            install: &install,
+            catalog: &catalog,
+        };
+        let table = crate::actions::table_for_body(&install, "bfnnew")
+            .unwrap_or_else(|_| fmt_swtor::aam::ActionTable::default());
+
+        // Five representative combat abilities spanning lightning, leap/melee,
+        // AoE shockwave, ranged blaster channel, and multi-hit saber flurry.
+        let abilities = [
+            "abl.sith_inquisitor.force_lightning",
+            "abl.jedi_knight.force_leap",
+            "abl.jedi_consular.force_wave",
+            "abl.trooper.full_auto",
+            "abl.sith_warrior.ravage",
+        ];
+
+        let mut traced_abilities = 0usize;
+        let mut total_fx = 0usize;
+        for abl_name in abilities {
+            let Ok(fields) = catalog.fields_by_name(&install, abl_name) else {
+                continue;
+            };
+            let abl = crate::abilities::Ability::from_record(abl_name, &fields)
+                .with_effects(&source);
+            let scripts = crate::actions::plays(&install, &catalog, &abl.scripts, &table, None);
+            assert!(
+                !scripts.is_empty(),
+                "expected epp scripts for live ability {abl_name}"
+            );
+            let mut abl_fx_count = 0usize;
+            let mut abl_emitters = 0usize;
+            let mut abl_lightning = 0usize;
+            let mut abl_projectors = 0usize;
+            let mut abl_lights = 0usize;
+            let mut abl_sounds = 0usize;
+            for sc in &scripts {
+                for cmd in &sc.effects {
+                    if let Some(mut resolved) = resolve(&install, &cmd.fx, false) {
+                        resolved.apply_params(&cmd.params);
+                        abl_fx_count += 1;
+                        abl_emitters += resolved.emitters.len();
+                        abl_lightning += resolved.lightning.len();
+                        abl_projectors += resolved.projectors.len();
+                        abl_lights += resolved.lights.len();
+                        abl_sounds += resolved.sounds.len();
+                        for e in &resolved.emitters {
+                            assert!(e.scale.iter().all(|v| v.is_finite()));
+                            assert!(e.grid[0] >= 1 && e.grid[1] >= 1);
+                            assert!(e.lifespan.is_finite() && e.lifespan >= 0.0);
+                            let s0 = e.size.sample(0.0);
+                            assert!(s0.is_finite(), "non-finite size on {abl_name}:{}", cmd.fx);
+                        }
+                        for z in &resolved.lightning {
+                            assert!(z.min_width.is_finite() && z.max_width.is_finite());
+                            assert!(z.cpoint_spacing.is_finite() && z.cpoint_spacing > 0.0);
+                        }
+                        for l in &resolved.lights {
+                            assert!(l.range.is_finite() && l.intensity.is_finite());
+                        }
+                        for s in &resolved.sounds {
+                            assert!(!s.audio_start_event.is_empty());
+                            assert!(s.volume.is_finite() && s.volume_outside_cones.is_finite());
+                        }
+                    }
+                }
+            }
+            assert!(
+                abl_fx_count > 0,
+                "expected at least one resolved .fxspec for {abl_name}"
+            );
+            eprintln!(
+                "trace {abl_name}: scripts={} fx={abl_fx_count} emitters={abl_emitters} lightning={abl_lightning} projectors={abl_projectors} lights={abl_lights} sounds={abl_sounds}",
+                scripts.len()
+            );
+            traced_abilities += 1;
+            total_fx += abl_fx_count;
+        }
+        assert!(
+            traced_abilities >= 3 && total_fx >= 5,
+            "expected at least 3 live abilities traced, got {traced_abilities} ({total_fx} fx)"
+        );
+    }
+
+    #[test]
+    fn decodes_live_scpt_vfx_and_camera_shake_scripts() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        for (id, expect_str) in [
+            (0xd000_1a16_0801_4e08u64, "Missing return."),
+            (0xd000_f534_bd0c_832du64, "Missing return."),
+        ] {
+            let path = format!("/resources/systemgenerated/compilednative/{id:016x}.scpt");
+            let Some(Ok(bytes)) = install.read(&path) else {
+                continue;
+            };
+            let dec = fmt_swtor::scpt::decode(&bytes).expect("decode live SCPT");
+            assert_eq!(dec.script_id, id);
+            assert!(
+                dec.strings.iter().any(|s| s == expect_str),
+                "expected string {expect_str:?} in 0x{id:016x}, got first 5: {:?}",
+                &dec.strings[..dec.strings.len().min(5)]
+            );
+            assert!(dec.code_offset.is_some(), "expected AOT code in 0x{id:016x}");
+        }
     }
 }

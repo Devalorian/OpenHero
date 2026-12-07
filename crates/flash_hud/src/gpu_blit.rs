@@ -189,6 +189,9 @@ impl GpuBlitter {
             .as_ref()
             .is_none_or(|pair| pair[0].width != width || pair[0].height != height);
         if needs_alloc {
+            // Release previous render targets before allocating the new pair
+            // so rapid window resizes do not spike VRAM into Out of Memory.
+            self.outputs = None;
             self.outputs = Some([
                 OutputSlot::new(&self.device, width, height),
                 OutputSlot::new(&self.device, width, height),

@@ -1154,6 +1154,7 @@ pub(crate) fn begin_load_at(commands: &mut Commands, drawn: u32, choice: AreaCho
         (None, Some(name)) => format!("Loading {name}..."),
         (_, None) => format!("Loading area {}...", choice.id),
     };
+    info!("loading screen: begin_load id={} title={title:?}", choice.id);
     let camera = commands
         .spawn((
             Camera2d,
@@ -1228,13 +1229,33 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
     // drawing until it is done.
     // The abilities are read on a worker too (`ArmBuild`), started once
     // the catalog is ready: with an install, wait for its answer.
-    if world.contains_resource::<CatalogBuild>()
-        || world.contains_resource::<ClipsBuild>()
-        || world.contains_resource::<ArmBuild>()
-        || (world.contains_resource::<viewer::SharedInstall>()
-            && !world.contains_resource::<ArmReady>()
-            && !world.contains_resource::<crate::armory::Armory>())
-    {
+    let waiting_catalog = world.contains_resource::<CatalogBuild>();
+    let waiting_clips = world.contains_resource::<ClipsBuild>();
+    let waiting_arm = world.contains_resource::<ArmBuild>();
+    // A later area of the run (`area_switch`) arms from the armory kept.
+    let waiting_arm_ready = world.contains_resource::<viewer::SharedInstall>()
+        && !world.contains_resource::<ArmReady>()
+        && !world.contains_resource::<crate::armory::Armory>();
+    if waiting_catalog || waiting_clips || waiting_arm || waiting_arm_ready {
+        if let Some(load) = world.get_resource::<AreaLoad>()
+            && load.since.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            if let Ok(mut last) = LAST_WARN.lock()
+                && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+            {
+                *last = Some(std::time::Instant::now());
+                warn!(
+                    "loading screen waiting after {:.1}s: catalog={} clips={} arm={} arm_ready_missing={}",
+                    load.since.elapsed().as_secs_f32(),
+                    waiting_catalog,
+                    waiting_clips,
+                    waiting_arm,
+                    waiting_arm_ready,
+                );
+            }
+        }
         return;
     }
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
@@ -1503,6 +1524,51 @@ pub(crate) fn show_area(
                 };
                 let (mut models, missing) =
                     swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let infos = swtor_world::placeables::placeable_infos(&source, spawners);
+                game.interactables = infos
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, info)| {
+                        let lower = info.record.to_ascii_lowercase();
+                        let kind = if info.is_door {
+                            play::interact::InteractableKind::Door
+                        } else if lower.contains("mail") {
+                            play::interact::InteractableKind::Mailbox
+                        } else if lower.contains("bank") || lower.contains("cargo") || lower.contains("vault") {
+                            play::interact::InteractableKind::CargoHold
+                        } else if lower.contains("taxi") || lower.contains("speeder") {
+                            play::interact::InteractableKind::Taxi
+                        } else if lower.contains("vendor") || lower.contains("merchant") {
+                            play::interact::InteractableKind::Vendor
+                        } else if lower.contains("terminal") || lower.contains("console") || lower.contains("holo") {
+                            play::interact::InteractableKind::Terminal
+                        } else {
+                            play::interact::InteractableKind::MissionObject
+                        };
+                        let short = info
+                            .record
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&info.record)
+                            .replace('_', " ");
+                        play::interact::Interactable {
+                            id: 1_000_000 + idx as u64,
+                            name: short,
+                            record: info.record,
+                            kind,
+                            position: info.position,
+                            reach_m: play::interact::DEFAULT_INTERACT_REACH_M,
+                            channel_ms: if kind == play::interact::InteractableKind::Terminal {
+                                1_500
+                            } else {
+                                0
+                            },
+                            restricted: false,
+                            closed: info.is_door,
+                            collider_index: None,
+                        }
+                    })
+                    .collect();
                 let area_paths = if let Some(parsed) = parsed_area.as_deref()
                     && parsed.0.area_id == id
                 {

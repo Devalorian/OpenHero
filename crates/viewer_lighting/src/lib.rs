@@ -252,8 +252,14 @@ pub struct RoomLamp {
     pub strength: f32,
     /// Per-lamp inner-cone multiplier derived from the `.lit` `falloff` curve.
     pub falloff_inner_scale: f32,
-    /// Optional authored outer cone half-angle in radians from `.lit` `0xea6e4f13`.
+    /// Optional authored inner cone half-angle in radians from `.lit` `0xcf95209d`.
+    pub authored_inner_angle: Option<f32>,
+    /// Optional authored outer cone half-angle in radians from `.lit` `0x8fbc0a98`.
     pub authored_outer_angle: Option<f32>,
+    /// Whether this lamp is restricted to its owning room (`0x279a7732`).
+    pub restrict_to_room: bool,
+    /// Whether this lamp is allowed to cast shadows (`0xdbcfd77f`).
+    pub casts_shadows: bool,
     /// Smooth fade factor (`0.0` = hidden, `1.0` = full brightness) so lamps
     /// never pop in or out when entering or leaving active range.
     pub fade: f32,
@@ -281,7 +287,7 @@ pub struct ArenaSun;
 pub fn retune_lights(
     tune: Res<Tuned<Lighting>>,
     area_lighting: Option<Res<AreaLighting>>,
-    mut lamps: Query<(&RoomLamp, &mut SpotLight)>,
+    mut lamps: Query<(&RoomLamp, Option<&mut SpotLight>, Option<&mut PointLight>)>,
     mut camera: Query<(&mut ClusterConfig, &mut AmbientLight), With<MainCamera>>,
     mut gradings: Query<&mut bevy::render::view::ColorGrading>,
     mut suns: Query<&mut DirectionalLight, With<ArenaSun>>,
@@ -293,15 +299,21 @@ pub fn retune_lights(
     for mut grading in &mut gradings {
         grading.global.post_saturation = post_saturation;
     }
-    for (lamp, mut light) in &mut lamps {
-        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
-        let outer_raw = lamp.authored_outer_angle.unwrap_or(tune.lamp_outer_angle);
-        let (inner, outer) = lamp_cone(
-            (tune.lamp_inner_angle * lamp.falloff_inner_scale).min(outer_raw),
-            outer_raw,
-        );
-        light.inner_angle = inner;
-        light.outer_angle = outer;
+    for (lamp, spot, point) in &mut lamps {
+        let intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
+        if let Some(mut light) = spot {
+            light.intensity = intensity;
+            let outer_raw = lamp.authored_outer_angle.unwrap_or(tune.lamp_outer_angle);
+            let inner_raw = lamp
+                .authored_inner_angle
+                .unwrap_or(tune.lamp_inner_angle * lamp.falloff_inner_scale);
+            let (inner, outer) = lamp_cone(inner_raw.min(outer_raw), outer_raw);
+            light.inner_angle = inner;
+            light.outer_angle = outer;
+        }
+        if let Some(mut light) = point {
+            light.intensity = intensity;
+        }
     }
     for mut sun in &mut suns {
         sun.illuminance = tune.arena_sun * light_scale();
@@ -579,7 +591,8 @@ pub fn shadow_near_lamps(
         (
             Entity,
             &GlobalTransform,
-            &mut SpotLight,
+            Option<&mut SpotLight>,
+            Option<&mut PointLight>,
             &mut Visibility,
             &mut RoomLamp,
         ),
@@ -648,23 +661,34 @@ pub fn shadow_near_lamps(
             .as_deref()
             .and_then(|r| area_lighting.as_deref()?.portals.get(r));
 
-        for (entity, transform, light, _, lamp) in &lights {
+        for (entity, transform, spot, point, _, lamp) in &lights {
+            let light_range = spot
+                .as_ref()
+                .map(|s| s.range)
+                .or_else(|| point.as_ref().map(|p| p.range))
+                .unwrap_or(12.0);
+            let was_shadow = spot
+                .as_ref()
+                .map(|s| s.shadow_maps_enabled)
+                .or_else(|| point.as_ref().map(|p| p.shadow_maps_enabled))
+                .unwrap_or(false);
             let delta = transform.translation() - eye;
             let d = delta.length();
             let same_room = active_room_lower
                 .as_deref()
                 .is_none_or(|room| lamp.room == room);
             let portal_adjacent = !same_room
+                && !lamp.restrict_to_room
                 && connected_rooms.is_some_and(|set| set.contains(&lamp.room));
             // When the area has explicit `\engine\portal.p` doorways, rooms
             // with no portal link to the active room are behind solid walls
             // and should not bleed light into the active room.
-            if !same_room && !portal_adjacent && has_portals {
+            if !same_room && !portal_adjacent && (has_portals || lamp.restrict_to_room) {
                 continue;
             }
             let (fade_start, limit) = if same_room || portal_adjacent {
                 if active_reach > 0.0 {
-                    let lim = active_reach + light.range;
+                    let lim = active_reach + light_range;
                     (lim * 0.75, lim)
                 } else {
                     (f32::INFINITY, f32::INFINITY)
@@ -696,7 +720,7 @@ pub fn shadow_near_lamps(
                 } else {
                     0.0
                 };
-            candidates.push((active_score, d, dist_fade, light.shadow_maps_enabled, entity));
+            candidates.push((active_score, d, dist_fade, was_shadow, entity));
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         if active_reach > 0.0 && candidates.len() > DEFAULT_MAX_ACTIVE_LAMPS {
@@ -724,15 +748,22 @@ pub fn shadow_near_lamps(
             casters.extend(ranked.into_iter().take(count).map(|(_, entity)| entity));
         }
 
-        for (entity, _, mut light, _, mut lamp) in &mut lights {
+        for (entity, _, spot, point, _, mut lamp) in &mut lights {
             let target = active_fades.get(&entity).copied().unwrap_or(0.0);
             lamp.target_fade = target;
             if initial_pass {
                 lamp.fade = target;
             }
-            let wanted_shadow = target > 0.01 && casters.contains(&entity);
-            if light.shadow_maps_enabled != wanted_shadow {
-                light.shadow_maps_enabled = wanted_shadow;
+            let wanted_shadow = target > 0.01 && lamp.casts_shadows && casters.contains(&entity);
+            if let Some(mut light) = spot {
+                if light.shadow_maps_enabled != wanted_shadow {
+                    light.shadow_maps_enabled = wanted_shadow;
+                }
+            }
+            if let Some(mut light) = point {
+                if light.shadow_maps_enabled != wanted_shadow {
+                    light.shadow_maps_enabled = wanted_shadow;
+                }
             }
         }
     }
@@ -746,7 +777,7 @@ pub fn shadow_near_lamps(
     let lumens_changed = (*last_lumens_scale - lumens_scale).abs() > 1e-3;
     *last_lumens_scale = lumens_scale;
 
-    for (_, _, mut light, mut visibility, mut lamp) in &mut lights {
+    for (_, _, spot, point, mut visibility, mut lamp) in &mut lights {
         let fading = (lamp.fade - lamp.target_fade).abs() > 0.002;
         if !initial_pass && !fading && lamp.fade == lamp.target_fade && !lumens_changed {
             continue;
@@ -770,7 +801,14 @@ pub fn shadow_near_lamps(
         } else {
             0.0
         };
-        if (light.intensity - wanted_intensity).abs() > 1.0 {
+        if let Some(mut light) = spot
+            && (light.intensity - wanted_intensity).abs() > 1.0
+        {
+            light.intensity = wanted_intensity;
+        }
+        if let Some(mut light) = point
+            && (light.intensity - wanted_intensity).abs() > 1.0
+        {
             light.intensity = wanted_intensity;
         }
     }

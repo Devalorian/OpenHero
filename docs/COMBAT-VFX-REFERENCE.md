@@ -261,3 +261,40 @@ All 72 `.aam` files define `<header>`, `<events>` (clip event IDs that fire `epp
    - `_fxModelList`: `_fxHowToStartModel`/`StopModel`, `_fxFadeInCurve`/`OutCurve`, `_fxAmbientColor`.
    - `_fx3DSoundList`: `_fxAudioStartEvent`, `_fxAudioStopEvent`, comma-separated `Play,Stop` in `_fxResourceName`.
 10. **Missing `.prt` properties**: `.UPivotOffset`/`.VPivotOffset`, `.StartFrame = -1` (random start frame), `.FrameMoveDirection` (`-1` reverse), `.AnimatedTintColor`, `.TrailColor1..4` (4-corner head/tail gradient), `.TrailLengthModifier`, `.SpecifyTrailTexturePerWeaponColor` + `.TrailTexture_*`, `.SoftParticle_Sharpness`, `.AlphaFalloff`/`.FarAlphaFalloff`.
+
+---
+
+## 7. Runtime Contracts and Format Details
+
+### 7.1 Curves and Procedural Parameters
+
+- **Interpolation modes**: `LINEAR`, `HOLD`, cubic inverted `EASE_IN` (`1 - (1 - t)^3`), cubic `EASE_OUT` (`t^3`), `SMOOTH` (`t^2 * (3 - 2t)`), cubic Bezier `TWIST`, inverted quadratic `SQUARE` (`1 - (1 - t)^2`), and quadratic `INV_SQUARE` (`t^2`).
+- **2D emitter-by-particle curves**: `2[t_emit:[t_part:value:interp]...]` evaluates the inner particle-age curve at neighboring outer emitter-age slices and blends linearly between them.
+- **Gaussian ranges**: `<min,max,mid,bias>` maps a uniform draw through a `0.5 * bias^5` shaping term and inverse normal CDF.
+- **Procedural parameters**: `GaussianVectorParameter`, `PerlinParameter`, `TrigonometricParameter`, and `HsbPerlinColorParameter` evaluate time-varying scalars, vectors, and HSB colors.
+
+### 7.2 Particle Physics, Collisions, and Emitter Shapes
+
+- **Collision modes**: `COLLIDE_IGNORE`, `COLLIDE_BOUNCE`, `COLLIDE_STOP`, `COLLIDE_DIE`, and `COLLIDE_BOUNCEDIE` apply `0.5` restitution, `-0.15 m/s` rest threshold, and `-0.03 m` ground offset, with buoyancy folded into vertical acceleration.
+- **Emitter shapes**: `POINT` respects `WithinRadius`, `CAPSULE` supports asymmetric `PosZRadius`/`NegZRadius` and `DomeAmount`, and `SPRAY` with `ShellThickness = 0.0` emits on the hollow cone surface.
+- **Distance scaling and falloff**: `DistanceScaleAdjustment`, `DistanceRateAdjustment`, and `AlphaFalloff`/`FarAlphaFalloff` evaluate camera distance (using planar distance when `OrientationAxis = XYZ`).
+
+### 7.3 Stateful Lightning, 3D Trails, and Followers
+
+- **Lightning**: Control points are allocated at `CPointSpacing`, aborting when arc length is below `0.01 m`. Living control points travel along the arc, rise in world Y, rotate, blend by tension, and tessellate with Catmull-Rom splines while scrolling UVs by `-dt * UVScrollRate`.
+- **3D trails**: Primary and secondary ribbons use full 3D `TrailVertex1`/`TrailVertex2` endpoints and four-corner head/tail vertex colors (`TrailColor1..4`).
+- **Followers**: Per-axis movement supports `Off`, `Snap`, `VelocityFollow`, and `OffsetFollow` with shortest-angle clamping (`atan2(sin, cos)`) and optional velocity curves.
+
+### 7.4 Shaders, Projectors, Placed Lights, and Post-Process
+
+- **Bloom modes**: All six `BloomMode` levels (`NONE`, `LOW`, `MEDIUM`, `HIGH`, `GLOWONLY`, `FULLBASE_MEDIUM`) map to calibrated base and bloom weights, folding `0.25 * bloom` into base when bloom is disabled.
+- **Particles and blasters**: Soft particles support four-stop hue ramps with authored stop positions, `Texture2AnimBlend`, radial `NormalCurvature` ramp shading (`NdotL * 0.484375 + 0.5`), lit RGB discard below `0.0078125`, and `0.75` additive fog attenuation.
+- **Projectors**: Dual-layer projectors support `ADD`, `ALPHABLEND`, and `MULT` on `_layer1`, per-frame `_layer1` UV scrolling, separate view Fresnel and surface-normal falloff, `IgnoreExternalProjectors`, and surface masks.
+- **Placed `.lit` lights**: All 24 primary `.lit` properties (`LightType`, `Color`, `Range`, `Intensity`, `InnerAngle`, `OuterAngle`, `RampMap`, `IlluminationMap`, `Falloff`, `RestrictToRoom`, `Reflect`, `Do*` flags, `CastsShadows`, `ShadowAngle` clamped `[0.7853982, 1.5707964]`, `ShadowDeadZone >= 0.01`, `ShadowDepthBiasModifier`, `CubeShadows`, and `SourceOffset`) dispatch `OMNI` lights as point lights and `SPOT`/`PROJECTED` lights as spotlights.
+- **Overlays and post-process**: Live depth-tested distortion refracts the screen-space transmission back-buffer; `PostAccumBlend` renders a decaying multi-tap motion-trail overlay; `Hologram` evaluates a three-stop `projectorHue0/1/3` luminance ramp; `ForceGhost` binds the gloss map with a configurable Gaussian kernel; and `MainCamera` runs explicit `DepthPrepass`, `DepthOfField`, cinematic lighting overrides, and colorblind Daltonization.
+
+### 7.5 Camera Shake, Audio Side Effects, and `SCPT` Containers
+
+- **Camera shake**: Supports continuous 3D random-jitter linear decay and frequency-stepped 2D target interpolation in HeroEngine 10-meter `Magnitude` units, scoped by `Actor` (`Global`, `Caster`, `Target`).
+- **Audio**: `_fx3DSoundList`, `_fxSoundList`, `PlaySound` (`@audio`, `@audiostartdelay`), `PlayGrunt` (`Actor`, `AlwaysPlaySound`), and `PlayBark` (`ConversationFQN`, `ConversationLine`, `BarkBroadcastFilter`) support delayed start, live per-frame 3D distance and `_fxVolumeOutsideCones` attenuation, and stop-event-driven `_fxFadeOutLength` ramp-down.
+- **`SCPT` containers**: `fmt_swtor::scpt` and `tor scpt` decode the 37-byte header, XOR payload stream `(0x43 + i * 0x0b) & 0xff`, big-endian varint string pool, 32-bit uppercase FNV-1a function hashes, 64-bit GOM IDs, and AOT code section metadata.

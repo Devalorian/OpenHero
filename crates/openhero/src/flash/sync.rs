@@ -1,0 +1,522 @@
+//! Per-frame unit, quickbar, buff/debuff, and 3D nameplate sync to `HudThread`.
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use flash_hud::{HudThread, Value};
+
+use super::{
+    Clock, EffectSlot, Feed, LayoutRequest, Overlay, SavedProfiles, ScaleRequest, Slot, Unit,
+    CAST_STOPPED, MAIN_BAR, PLAYER_ID, SLOT_ABILITY, SLOT_EFFECT, TARGET_BASE,
+    TIMER_ABILITY_COOLDOWN,
+};
+
+/// Send the HUD what changed since the last frame.
+pub(super) fn send(
+    mut commands: Commands,
+    mut overlay: ResMut<Overlay>,
+    feed: Res<Feed>,
+    mut game: Option<ResMut<viewer::Game>>,
+    profiles: Option<Res<SavedProfiles>>,
+    layout_req: Option<Res<LayoutRequest>>,
+    scale_req: Option<Res<ScaleRequest>>,
+) {
+    if let (Some(g), Some(profiles)) = (game.as_deref_mut(), profiles.as_deref())
+        && g.menu.hud_profiles.is_empty()
+    {
+        let mut names = vec!["Default".to_string()];
+        names.extend(profiles.0.iter().map(|p| p.name.clone()));
+        let active_idx = tor_vfs::Install::find()
+            .and_then(|root| flash_hud::game::discover_profiles(&root).1)
+            .and_then(|cur| names.iter().position(|n| n == &cur))
+            .unwrap_or(0);
+        g.menu.hud_profiles = names;
+        g.menu.hud_profile = active_idx;
+    }
+    if let Some(req) = layout_req {
+        commands.remove_resource::<LayoutRequest>();
+        let xml = req
+            .0
+            .checked_sub(1)
+            .and_then(|idx| profiles.as_deref().and_then(|p| p.0.get(idx)))
+            .and_then(|p| std::fs::read_to_string(&p.path).ok());
+        overlay.thread.set_profile(xml);
+    }
+    if let Some(req) = scale_req {
+        commands.remove_resource::<ScaleRequest>();
+        overlay.thread.set_scale(f64::from(req.0));
+    }
+    // A key press is an event, not a state: the same press on two frames
+    // in a row is two presses, so keys skip the comparison below.
+    if feed.is_changed() {
+        for &(slot, down) in &feed.keys {
+            overlay.thread.invoke(
+                "onPlayerQuickslotInputEvent",
+                vec![
+                    Value::Number(MAIN_BAR),
+                    Value::Number(f64::from(slot)),
+                    Value::Bool(down),
+                ],
+            );
+        }
+        for (color, text) in &feed.chat_lines {
+            overlay.thread.invoke(
+                "addChatMessage",
+                vec![
+                    Value::Number(0.0),
+                    Value::Number(f64::from(*color)),
+                    Value::String(text.clone()),
+                ],
+            );
+            if text.ends_with(" was defeated.") && !text.starts_with("You ") {
+                overlay.player_xp += 150;
+                let needed = overlay.player_level * 1000;
+                if overlay.player_xp >= needed {
+                    overlay.player_xp -= needed;
+                    overlay.player_level += 1;
+                    overlay.thread.invoke_function(
+                        "setPlayerLevel",
+                        vec![Value::Number(f64::from(overlay.player_level))],
+                    );
+                    overlay.thread.invoke(
+                        "setCharacterLevel",
+                        vec![
+                            Value::Number(PLAYER_ID),
+                            Value::Number(f64::from(overlay.player_level)),
+                        ],
+                    );
+                }
+                overlay.thread.invoke_function(
+                    "setPlayerXp",
+                    vec![Value::Number(f64::from(overlay.player_xp))],
+                );
+                overlay.thread.invoke_function(
+                    "setPlayerXpNeeded",
+                    vec![Value::Number(f64::from(overlay.player_level * 1000))],
+                );
+            }
+        }
+    }
+    if *feed == overlay.sent {
+        return;
+    }
+    let before = overlay.sent.clone();
+    let thread = &overlay.thread;
+    if let Some(player) = &feed.player {
+        let style_changed = before
+            .player
+            .as_ref()
+            .is_none_or(|old| (old.resource_style - player.resource_style).abs() > 0.01);
+        if before.player.is_none() {
+            thread.invoke_function("setPlayerId", vec![Value::Number(PLAYER_ID)]);
+        }
+        if style_changed {
+            let style = if player.resource_style > 0.0 {
+                player.resource_style
+            } else {
+                2.0
+            };
+            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(style)]);
+            thread.invoke(
+                "setCharacterResourceStyle",
+                vec![Value::Number(PLAYER_ID), Value::Number(style)],
+            );
+        }
+        send_unit(
+            thread,
+            PLAYER_ID,
+            player,
+            before.player.as_ref(),
+            feed.clock,
+        );
+        if before.player.is_none() {
+            thread.invoke_function(
+                "setPlayerLevel",
+                vec![Value::Number(f64::from(overlay.player_level))],
+            );
+            thread.invoke_function(
+                "setPlayerXp",
+                vec![Value::Number(f64::from(overlay.player_xp))],
+            );
+            thread.invoke_function(
+                "setPlayerXpNeeded",
+                vec![Value::Number(f64::from(overlay.player_level * 1000))],
+            );
+            thread.invoke_function("setPlayerRestXp", vec![Value::Number(0.0)]);
+        }
+    }
+    let target_id = |u: &Unit| {
+        if u.sim_id == viewer::PLAYER.0 as u64 {
+            PLAYER_ID
+        } else {
+            TARGET_BASE + u.sim_id as f64
+        }
+    };
+    match (&feed.target, &before.target) {
+        (Some(target), old) => {
+            let changed_target = old.as_ref().is_none_or(|o| o.sim_id != target.sim_id);
+            if changed_target {
+                thread.invoke("onChangedTargetId", vec![Value::Number(target_id(target))]);
+            }
+            let old = old.as_ref().filter(|_| !changed_target);
+            send_unit(thread, target_id(target), target, old, feed.clock);
+            if let Some(d) = target.distance
+                && old
+                    .and_then(|o| o.distance)
+                    .is_none_or(|o| (o - d).abs() >= 0.01)
+            {
+                thread.invoke("onChangedTargetRange", vec![Value::Number(d)]);
+            }
+        }
+        (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
+        (None, None) => {}
+    }
+    match (&feed.target_of_target, &before.target_of_target) {
+        (Some(tot), old) => {
+            let changed = old.as_ref().is_none_or(|o| o.sim_id != tot.sim_id);
+            let tid = target_id(tot);
+            if changed {
+                thread.invoke("onChangedTargetOfTargetId", vec![Value::Number(tid)]);
+                thread.invoke(
+                    "onChangedTargetOfTargetLevel",
+                    vec![Value::Number(f64::from(tot.level))],
+                );
+            }
+            if tid != PLAYER_ID && feed.target.as_ref().is_none_or(|t| t.sim_id != tot.sim_id) {
+                let old = old.as_ref().filter(|_| !changed);
+                send_unit(thread, tid, tot, old, feed.clock);
+            }
+        }
+        (None, Some(_)) => {
+            thread.invoke("onChangedTargetOfTargetId", vec![Value::Number(0.0)]);
+        }
+        (None, None) => {}
+    }
+    if feed.bar != before.bar {
+        send_bar(thread, &feed.bar, &before.bar);
+    }
+    // A sim time in ms turns into a wall-clock end, the sim running at
+    // real speed.
+    let timer = |ends: i64, length: i64| flash_hud::game::Timer {
+        ends: std::time::Instant::now()
+            + std::time::Duration::from_millis((ends - feed.clock.0).max(0) as u64),
+        duration: length as f64 / 1000.0,
+    };
+    if feed.cooldowns != before.cooldowns {
+        for &(id, ends, length) in &feed.cooldowns {
+            if !before.cooldowns.contains(&(id, ends, length)) {
+                let t = timer(ends, length);
+                thread.set_timer(id, Some(t));
+                // The HUD's timers learn of a cooldown from the game, which
+                // calls this with the time left and the whole length.
+                thread.invoke_function(
+                    "updatePlayerAbilityTimers",
+                    vec![
+                        Value::Number(f64::from(id)),
+                        Value::Number(TIMER_ABILITY_COOLDOWN),
+                        Value::Number(t.remaining()),
+                        Value::Number(t.duration),
+                    ],
+                );
+            }
+        }
+        for &(id, _, length) in &before.cooldowns {
+            if !feed.cooldowns.iter().any(|c| c.0 == id) {
+                thread.set_timer(id, None);
+                thread.invoke_function(
+                    "updatePlayerAbilityTimers",
+                    vec![
+                        Value::Number(f64::from(id)),
+                        Value::Number(TIMER_ABILITY_COOLDOWN),
+                        Value::Number(0.0),
+                        Value::Number(length as f64 / 1000.0),
+                    ],
+                );
+            }
+        }
+    }
+    if feed.gcd != before.gcd {
+        match feed.gcd {
+            Some((ends, length)) => {
+                thread.set_gcd(Some(timer(ends, length)));
+                thread.invoke(
+                    "setGlobalCooldownTime",
+                    vec![Value::Number(length as f64 / 1000.0)],
+                );
+            }
+            None => thread.set_gcd(None),
+        }
+    }
+    overlay.sent = feed.clone();
+}
+
+/// Sync Mission Tracker / Log, World Map / Minimap, Character Sheet tooltips,
+
+/// 72-slot wipes and icon re-lookups whenever `in_range` flips).
+fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
+    let n = Value::Number;
+    let full_reset = old.is_empty() || bar.len() < old.len();
+    if full_reset {
+        // Slot 0, or no type, empties every slot of every bar.
+        thread.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
+    }
+    for (i, slot) in bar.iter().enumerate() {
+        let prev = if full_reset { None } else { old.get(i) };
+        if prev == Some(slot) {
+            continue;
+        }
+        if prev.is_none_or(|p| p.id != slot.id || p.ability != slot.ability) {
+            thread.set_ability(slot.id, slot.ability.clone());
+        }
+        thread.invoke(
+            "onChangedQuickSlot",
+            vec![
+                n(i as f64 + 1.0),
+                n(SLOT_ABILITY),
+                n(f64::from(slot.id)), // abilityID
+                n(if slot.in_range { 0.0 } else { 1.0 }), // rangeEnum: 0 in range, 1 out of range
+                Value::Bool(false),    // isInUse
+                n(f64::from(slot.id)), // timerID: the ability's own
+                n(0.0),                // timerChargeID
+                n(0.0),                // quantity
+                n(0.0),                // maxQuantity
+                n(0.0),                // containerID
+                n(1.0),                // rank
+                Value::Bool(slot.is_queued), // isQueued
+                Value::Bool(false),    // isAutoCastOn
+                n(PLAYER_ID),          // abilityOwner
+            ],
+        );
+    }
+}
+
+/// One unit's fields, each sent only when it differs from `old`.
+fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock: Clock) {
+    let n = Value::Number;
+    let differs = |f: &dyn Fn(&Unit) -> f64| old.is_none_or(|o| f(o) != f(unit));
+    if old.is_none_or(|o| o.name != unit.name) {
+        thread.invoke(
+            "setCharacterName",
+            vec![n(id), Value::String(unit.name.clone())],
+        );
+    }
+    if old.is_none_or(|o| o.class != unit.class) {
+        thread.invoke(
+            "setCharacterClass",
+            vec![n(id), Value::String(unit.class.clone())],
+        );
+    }
+    let old_cast = old.and_then(|o| o.cast.as_ref());
+    if unit.cast.as_ref() != old_cast {
+        if let Some(c) = old_cast {
+            let outcome = match unit.cast_end_outcome {
+                Some((ab, code)) if ab == c.ability => code,
+                _ => CAST_STOPPED,
+            };
+            thread.set_cast_timer(id as u32, None);
+            thread.invoke(
+                "setCharacterCastState",
+                vec![n(id), n(f64::from(c.ability)), n(outcome)],
+            );
+        }
+        if let Some(c) = &unit.cast {
+            let left_ms = (c.ends - clock.0).max(0) as u64;
+            thread.set_cast_timer(
+                id as u32,
+                Some(flash_hud::game::Timer {
+                    ends: std::time::Instant::now() + std::time::Duration::from_millis(left_ms),
+                    duration: c.length as f64 / 1000.0,
+                }),
+            );
+            thread.invoke(
+                "setCharacterCast",
+                vec![
+                    n(id),
+                    n(f64::from(c.ability)),
+                    Value::String(c.name.clone()),
+                    Value::String(c.icon.clone()),
+                    n(c.length as f64 / 1000.0),
+                    n(left_ms as f64 / 1000.0),
+                    Value::Bool(c.channel),
+                ],
+            );
+        }
+    }
+    if old.is_none_or(|o| o.effects != unit.effects) {
+        send_effects(thread, id, &unit.effects, clock);
+    }
+    if old.is_none_or(|o| o.npc != unit.npc) {
+        thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);
+    }
+    for (event, get) in [
+        (
+            "setCharacterLevel",
+            (&|u: &Unit| f64::from(u.level)) as &dyn Fn(&Unit) -> f64,
+        ),
+        ("setCharacterMaxHealth", &|u: &Unit| u.max_hp),
+        ("setCharacterHealth", &|u: &Unit| u.hp),
+        ("setCharacterMaxResource", &|u: &Unit| u.max_resource),
+        ("setCharacterResource", &|u: &Unit| u.resource),
+    ] {
+        if differs(get) {
+            thread.invoke(event, vec![n(id), n(get(unit))]);
+        }
+    }
+}
+
+/// Populate the positive (buff) and negative (debuff) effect trays for `id`.
+fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Clock) {
+    let n = Value::Number;
+    let is_player = (id - PLAYER_ID).abs() < 0.5;
+    let pos_event = if is_player {
+        "onChangedPlayerEffectPositiveSlot"
+    } else {
+        "onChangedTargetEffectPositiveSlot"
+    };
+    let neg_event = if is_player {
+        "onChangedPlayerEffectNegativeSlot"
+    } else {
+        "onChangedTargetEffectNegativeSlot"
+    };
+    // Clear both trays first: slot 0 with type=null and ownerID at arg 3.
+    thread.invoke(pos_event, vec![n(0.0), Value::Null, Value::Null, n(id)]);
+    thread.invoke(neg_event, vec![n(0.0), Value::Null, Value::Null, n(id)]);
+    let mut pos_slot = 0u32;
+    let mut neg_slot = 0u32;
+    for eff in effects {
+        let remaining_ms = (eff.ends - clock.0).max(0) as u64;
+        let duration_s = (eff.length.max(1) as f64) / 1000.0;
+        let timer = flash_hud::game::Timer {
+            ends: std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms),
+            duration: duration_s,
+        };
+        thread.set_effect(
+            eff.id,
+            Some(flash_hud::game::Effect {
+                icon: eff.icon.clone(),
+                name: eff.name.clone(),
+                description: eff.description.clone(),
+                timer,
+            }),
+        );
+        let (event, slot_idx) = if eff.positive {
+            let s = pos_slot;
+            pos_slot += 1;
+            (pos_event, s)
+        } else {
+            let s = neg_slot;
+            neg_slot += 1;
+            (neg_event, s)
+        };
+        let caster_id = if eff.caster_is_player { PLAYER_ID } else { id };
+        thread.invoke(
+            event,
+            vec![
+                n(f64::from(slot_idx)),
+                n(SLOT_EFFECT),
+                n(f64::from(eff.id)),
+                n(duration_s),
+                n(f64::from(eff.stacks.max(1))),
+                Value::Bool(false),
+                n(id),
+                n(caster_id),
+                Value::Bool(!eff.positive),
+                Value::Bool(eff.positive),
+                Value::Bool(false),
+            ],
+        );
+    }
+}
+
+/// Project live actors onto the screen and feed SWTOR's `bwaui_nameplates.gfx`
+/// movie on `HudThread`.
+pub(super) fn sync_nameplates(
+    overlay: Res<Overlay>,
+    game: Res<crate::Game>,
+    creating: Option<Res<crate::creator::CreatorScreen>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+) {
+    if !overlay.shown {
+        return;
+    }
+    let suppressed = creating.is_some()
+        || main_menu.is_some_and(|m| m.open)
+        || overlay.last_dialog_active;
+    if suppressed {
+        overlay.thread.set_nameplates(Vec::new());
+        return;
+    }
+    let Ok((camera, cam_gt)) = cameras.single() else {
+        return;
+    };
+    let (sx, sy) = windows
+        .single()
+        .map(|w| {
+            (
+                overlay.size.0 as f32 / w.width().max(1.0),
+                overlay.size.1 as f32 / w.height().max(1.0),
+            )
+        })
+        .unwrap_or((1.0, 1.0));
+    let cam_pos = cam_gt.translation();
+    let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
+    let max_dist = overlay.thread.nameplate_max_distance();
+    let mut entries = Vec::new();
+    for u in &game.world.units {
+        if u.id == crate::PLAYER || !u.alive() {
+            continue;
+        }
+        let head = crate::to_bevy(u.position) + Vec3::Y * 2.15;
+        let distance = cam_pos.distance(head);
+        if distance > max_dist {
+            continue;
+        }
+        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
+            continue;
+        };
+        let health_ratio = if u.max_hp > 0 {
+            (u.hp as f32 / u.max_hp as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        entries.push(flash_hud::nameplates::NameplateEntry {
+            id: u.id.0 as u64,
+            name: crate::unit_name(u, &game.foe_names),
+            title: String::new(),
+            health_ratio,
+            screen_x: viewport_pos.x * sx,
+            screen_y: viewport_pos.y * sy,
+            distance,
+            hostile: u.hostile,
+            selected: Some(u.id) == selected_id,
+            visible: true,
+        });
+    }
+    for (idx, npc) in game.npcs.iter().enumerate() {
+        if npc.name.is_empty() {
+            continue;
+        }
+        let head = crate::to_bevy(npc.position) + Vec3::Y * 2.15;
+        let distance = cam_pos.distance(head);
+        if distance > max_dist {
+            continue;
+        }
+        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
+            continue;
+        };
+        entries.push(flash_hud::nameplates::NameplateEntry {
+            id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
+            name: npc.name.clone(),
+            title: String::new(),
+            health_ratio: 1.0,
+            screen_x: viewport_pos.x * sx,
+            screen_y: viewport_pos.y * sy,
+            distance,
+            hostile: false,
+            selected: selected_id.is_none() && game.picked_npc == Some(idx),
+            visible: true,
+        });
+    }
+    overlay.thread.set_nameplates(entries);
+}

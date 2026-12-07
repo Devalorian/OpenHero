@@ -433,17 +433,76 @@ impl Lighting {
 /// one file; the instance's own properties say what the light is.
 pub const LIGHT_ASSET: &str = "\\engine\\light.lit";
 
-/// The property ids a `.lit` instance carries: its colour, its strength, the
-/// light ramp it shines with, the curve its light falls off along, its lens
-/// mask, and its cone half-angle in radians (`0xea6e4f13`).
+/// Placed `.lit` light type enum (`0x36a29a30`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum LightType {
+    #[default]
+    Undefined = 0,
+    Directional = 1,
+    Omni = 2,
+    Spot = 3,
+    Projected = 4,
+    Unknown = 5,
+    EndValue = 6,
+}
+
+impl LightType {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Directional,
+            2 => Self::Omni,
+            3 => Self::Spot,
+            4 => Self::Projected,
+            5 => Self::Unknown,
+            6 => Self::EndValue,
+            _ => Self::Undefined,
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "DIRECTIONAL" | "1" => Self::Directional,
+            "OMNI" | "2" => Self::Omni,
+            "SPOT" | "3" => Self::Spot,
+            "PROJECTED" | "4" => Self::Projected,
+            "UNKNOWN" | "5" => Self::Unknown,
+            "END_VALUE" | "6" => Self::EndValue,
+            _ => Self::Undefined,
+        }
+    }
+}
+
+/// The property ids a `.lit` instance carries (all 24 primary properties plus
+/// three auxiliary hashes).
+pub const LAMP_LIGHT_TYPE: u32 = 0x36a2_9a30;
 pub const LAMP_COLOUR: u32 = 0xa67a_e663;
+pub const LAMP_RANGE: u32 = 0x16e9_29fd;
 pub const LAMP_INTENSITY: u32 = 0xbc68_cff3;
+pub const LAMP_INNER_ANGLE: u32 = 0xcf95_209d;
+pub const LAMP_OUTER_ANGLE: u32 = 0x8fbc_0a98;
 pub const LAMP_PROFILE: u32 = 0x429c_878a;
 pub const LAMP_FALLOFF: u32 = 0x3b92_d7b4;
 pub const LAMP_LENS: u32 = 0x6c84_a1cd;
-pub const LAMP_CONE_ANGLE: u32 = 0xea6e_4f13;
-pub const LAMP_PENUMBRA: u32 = 0x6cb2_80ce;
-pub const LAMP_SECONDARY_INTENSITY: u32 = 0x16e9_29fd;
+pub const LAMP_RESTRICT_TO_ROOM: u32 = 0x279a_7732;
+pub const LAMP_REFLECT: u32 = 0x01cd_b4fd;
+pub const LAMP_DO_BUMP: u32 = 0x2679_4861;
+pub const LAMP_DO_SPECULAR: u32 = 0x3ee0_998e;
+pub const LAMP_DO_HEIGHTMAPS: u32 = 0xc5b2_9609;
+pub const LAMP_DO_GRANNY: u32 = 0x9252_24ae;
+pub const LAMP_DO_CHARACTERS: u32 = 0x0d59_b255;
+pub const LAMP_DO_SPEED_TREE: u32 = 0x3902_c81a;
+pub const LAMP_DO_WATER: u32 = 0xb37c_b64c;
+pub const LAMP_CASTS_SHADOWS: u32 = 0xdbcf_d77f;
+pub const LAMP_SHADOW_ANGLE: u32 = 0xea6e_4f13;
+pub const LAMP_SHADOW_DEAD_ZONE: u32 = 0x1be9_d670;
+pub const LAMP_SHADOW_DEPTH_BIAS_MODIFIER: u32 = 0x00e2_72d3;
+pub const LAMP_CUBE_SHADOWS: u32 = 0x373e_229e;
+pub const LAMP_SOURCE_OFFSET: u32 = 0x6cb2_80ce;
+/// Auxiliary `.lit` property hashes.
+pub const LAMP_AUX_IGNORED_FLOAT: u32 = 0xb437_5ba7;
+pub const LAMP_AUX_ENUM_3BIT: u32 = 0x71a3_1565;
+pub const LAMP_AUX_SECONDARY_COLOUR: u32 = 0x94ee_4662;
 
 /// The asset a placed area FX node uses (`\engine\fxplaceable.fxp`) and its
 /// `.fxspec` name property (`0xc2676f38`).
@@ -481,13 +540,37 @@ pub struct Lamp {
     /// direction points down for 92% of its 121 lamps. [verify] that the turn
     /// means the same thing on other areas.
     pub rotation: [f32; 3],
-    /// The lamp's authored outer cone half-angle in radians (`0xea6e4f13`),
-    /// when present and within `(0.15..=1.45)`.
-    pub cone_angle: Option<f32>,
-    /// Softness / penumbra ratio (`0x6cb280ce`) when non-zero (`0.05..=1.0`).
-    pub penumbra: Option<f32>,
-    /// Secondary intensity multiplier (`0x16e929fd`) when present as a string.
-    pub secondary_intensity: f32,
+    /// Authored light type (`0x36a29a30`).
+    pub light_type: LightType,
+    /// Authored inner cone half-angle in radians (`0xcf95209d`), when present.
+    pub inner_angle: Option<f32>,
+    /// Authored outer cone half-angle in radians (`0x8fbc0a98`), when present.
+    pub outer_angle: Option<f32>,
+    /// Shadow frustum angle in radians (`0xea6e4f13`), clamped `[0.7853982, 1.5707964]`.
+    pub shadow_angle: Option<f32>,
+    /// Shadow dead-zone distance (`0x1be9d670`), clamped to at least `0.01`.
+    pub shadow_dead_zone: f32,
+    /// Shadow depth-bias modifier (`0x00e272d3`).
+    pub shadow_depth_bias_modifier: f32,
+    /// Light source offset (`0x6cb280ce`).
+    pub source_offset: f32,
+    /// Whether the light casts shadows (`0xdbcfd77f`).
+    pub casts_shadows: bool,
+    /// Whether the light is restricted to its owning room (`0x279a7732`).
+    pub restrict_to_room: bool,
+    /// Whether the light contributes to reflections (`0x01cdb4fd`).
+    pub reflect: bool,
+    pub do_bump: bool,
+    pub do_specular: bool,
+    pub do_heightmaps: bool,
+    pub do_granny: bool,
+    pub do_characters: bool,
+    pub do_speed_tree: bool,
+    pub do_water: bool,
+    /// Auxiliary 3-bit enum (`0x71a31565`, masked to `0..=7`).
+    pub aux_enum_3bit: u8,
+    /// Optional secondary colour alias (`0x94ee4662`).
+    pub secondary_colour: Option<[f32; 3]>,
 }
 
 /// Default reach of a lamp in metres when its instance carries no scale.
@@ -517,54 +600,77 @@ impl Lamp {
             return None;
         }
         let position = instance.position()?.map(|value| value * GR2_TO_METRES);
-        let range = instance
-            .scale()
-            .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) * GR2_TO_METRES)
+        let prop_range = f32_prop(instance, LAMP_RANGE)
             .filter(|r| r.is_finite() && *r > 0.01)
-            .map(|r| r.clamp(2.0, 90.0))
+            .map(|r| (r * GR2_TO_METRES).clamp(2.0, 90.0));
+        let range = prop_range
+            .or_else(|| {
+                instance
+                    .scale()
+                    .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) * GR2_TO_METRES)
+                    .filter(|r| r.is_finite() && *r > 0.01)
+                    .map(|r| r.clamp(2.0, 90.0))
+            })
             .unwrap_or(DEFAULT_LAMP_RANGE);
+        let light_type = match prop(instance, LAMP_LIGHT_TYPE) {
+            Some(area::Prop::Str(text)) => LightType::from_str_name(text),
+            Some(area::Prop::Int(v)) => LightType::from_u32(*v as u32),
+            Some(area::Prop::Long(v)) => LightType::from_u32(*v as u32),
+            Some(area::Prop::Word(bytes)) => LightType::from_u32(u32::from_le_bytes(*bytes)),
+            _ => LightType::Undefined,
+        };
+        let secondary_colour = colour_prop(instance, LAMP_AUX_SECONDARY_COLOUR);
+        let colour = colour_prop(instance, LAMP_COLOUR)
+            .or(secondary_colour)
+            .unwrap_or([1.0; 3]);
+        // Auxiliary hash `0xb4375ba7` is an ignored float property; `CubeShadows` is disabled.
+        let _ = prop(instance, LAMP_AUX_IGNORED_FLOAT);
+        let _ = prop(instance, LAMP_CUBE_SHADOWS);
         Some(Lamp {
             room: room.to_string(),
             position,
             range,
-            colour: match prop(instance, LAMP_COLOUR) {
-                Some(area::Prop::Vec4(colour)) => [colour[0], colour[1], colour[2]],
-                Some(area::Prop::Vec3(colour)) => *colour,
-                _ => [1.0; 3],
-            },
-            intensity: match prop(instance, LAMP_INTENSITY) {
-                Some(area::Prop::Str(text)) => text.trim().parse().unwrap_or(1.0),
-                Some(area::Prop::Int(value)) => *value as f32,
-                Some(area::Prop::Long(value)) => *value as f32,
-                _ => 1.0,
-            },
+            colour,
+            intensity: f32_prop(instance, LAMP_INTENSITY).unwrap_or(1.0),
             profile: text_prop(instance, LAMP_PROFILE),
             falloff: text_prop(instance, LAMP_FALLOFF),
             lens: text_prop(instance, LAMP_LENS),
             rotation: instance.rotation().unwrap_or([0.0; 3]),
-            cone_angle: match prop(instance, LAMP_CONE_ANGLE) {
-                Some(area::Prop::Word(bytes)) => {
-                    let rad = f32::from_le_bytes(*bytes);
-                    (rad.is_finite() && (0.15..=1.45).contains(&rad)).then_some(rad)
-                }
-                _ => None,
+            light_type,
+            inner_angle: f32_prop(instance, LAMP_INNER_ANGLE)
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= std::f32::consts::FRAC_PI_2),
+            outer_angle: f32_prop(instance, LAMP_OUTER_ANGLE)
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= std::f32::consts::FRAC_PI_2),
+            shadow_angle: f32_prop(instance, LAMP_SHADOW_ANGLE)
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.785_398_2, 1.570_796_4)),
+            shadow_dead_zone: f32_prop(instance, LAMP_SHADOW_DEAD_ZONE)
+                .filter(|v| v.is_finite())
+                .map(|v| v.max(0.01))
+                .unwrap_or(0.01),
+            shadow_depth_bias_modifier: f32_prop(instance, LAMP_SHADOW_DEPTH_BIAS_MODIFIER)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            source_offset: f32_prop(instance, LAMP_SOURCE_OFFSET)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            casts_shadows: bool_prop(instance, LAMP_CASTS_SHADOWS).unwrap_or(false),
+            restrict_to_room: bool_prop(instance, LAMP_RESTRICT_TO_ROOM).unwrap_or(false),
+            reflect: bool_prop(instance, LAMP_REFLECT).unwrap_or(false),
+            do_bump: bool_prop(instance, LAMP_DO_BUMP).unwrap_or(true),
+            do_specular: bool_prop(instance, LAMP_DO_SPECULAR).unwrap_or(true),
+            do_heightmaps: bool_prop(instance, LAMP_DO_HEIGHTMAPS).unwrap_or(true),
+            do_granny: bool_prop(instance, LAMP_DO_GRANNY).unwrap_or(true),
+            do_characters: bool_prop(instance, LAMP_DO_CHARACTERS).unwrap_or(true),
+            do_speed_tree: bool_prop(instance, LAMP_DO_SPEED_TREE).unwrap_or(true),
+            do_water: bool_prop(instance, LAMP_DO_WATER).unwrap_or(true),
+            aux_enum_3bit: match prop(instance, LAMP_AUX_ENUM_3BIT) {
+                Some(area::Prop::Int(v)) => (*v as u8) & 7,
+                Some(area::Prop::Long(v)) => (*v as u8) & 7,
+                Some(area::Prop::Word(bytes)) => (u32::from_le_bytes(*bytes) as u8) & 7,
+                _ => 0,
             },
-            penumbra: match prop(instance, LAMP_PENUMBRA) {
-                Some(area::Prop::Word(bytes)) => {
-                    let v = f32::from_le_bytes(*bytes);
-                    (v.is_finite() && (0.05..=1.0).contains(&v)).then_some(v)
-                }
-                _ => None,
-            },
-            secondary_intensity: match prop(instance, LAMP_SECONDARY_INTENSITY) {
-                Some(area::Prop::Str(text)) => text
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite() && (0.05..=2.0).contains(v))
-                    .unwrap_or(1.0),
-                _ => 1.0,
-            },
+            secondary_colour,
         })
     }
 }
@@ -575,6 +681,39 @@ fn prop(instance: &area::Instance, id: u32) -> Option<&area::Prop> {
         .iter()
         .find(|(key, _)| *key == id)
         .map(|(_, value)| value)
+}
+
+fn colour_prop(instance: &area::Instance, id: u32) -> Option<[f32; 3]> {
+    match prop(instance, id) {
+        Some(area::Prop::Vec4(colour)) => Some([colour[0], colour[1], colour[2]]),
+        Some(area::Prop::Vec3(colour)) => Some(*colour),
+        _ => None,
+    }
+}
+
+fn f32_prop(instance: &area::Instance, id: u32) -> Option<f32> {
+    match prop(instance, id) {
+        Some(area::Prop::Word(bytes)) => Some(f32::from_le_bytes(*bytes)),
+        Some(area::Prop::Str(text)) => text.trim().parse::<f32>().ok(),
+        Some(area::Prop::Int(v)) => Some(*v as f32),
+        Some(area::Prop::Long(v)) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn bool_prop(instance: &area::Instance, id: u32) -> Option<bool> {
+    match prop(instance, id) {
+        Some(area::Prop::Bool(v)) => Some(*v),
+        Some(area::Prop::Int(v)) => Some(*v != 0),
+        Some(area::Prop::Long(v)) => Some(*v != 0),
+        Some(area::Prop::Word(bytes)) => Some(u32::from_le_bytes(*bytes) != 0),
+        Some(area::Prop::Str(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn text_prop(instance: &area::Instance, id: u32) -> Option<String> {

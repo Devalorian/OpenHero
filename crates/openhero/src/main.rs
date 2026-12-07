@@ -96,7 +96,10 @@ mod cast;
 #[cfg(unix)]
 mod control;
 mod creator;
+mod cursor_art;
 mod portrait;
+#[allow(dead_code)]
+mod epp_runtime;
 mod spawner;
 mod story;
 use swtor_prep::combat::Refused;
@@ -270,6 +273,7 @@ fn main() {
     .add_plugins(viewer::garment::GarmentPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::animated_uv::AnimatedUvPlugin)
+    .add_plugins(viewer::force_ghost::ForceGhostPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
     .add_plugins(viewer::terrain_splat::TerrainSplatPlugin)
@@ -290,7 +294,7 @@ fn main() {
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
     .add_systems(
         Update,
-        (play_fx_sounds, step_fx_sound_fades)
+        (play_fx_sounds, play_combat_sounds, step_fx_sound_fades)
             .chain()
             .in_set(Stage::Audio)
             .after(MusicSet),
@@ -318,11 +322,20 @@ fn main() {
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
+    .init_resource::<scene_setup::CinematicDepthOfField>()
+    .init_resource::<scene_setup::CinematicLightData>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
     .add_systems(Startup, (setup_base, choose_start).chain())
-    .add_systems(Update, story_start_progress)
+    .add_systems(
+        Update,
+        (
+            story_start_progress,
+            scene_setup::sync_cinematic_dof,
+            scene_setup::sync_cinematic_light_data,
+        ),
+    )
     .add_systems(Update, area_switch::cycle_for_testing)
     .add_systems(
         AreaStartup,
@@ -521,7 +534,7 @@ fn main() {
             .before(sync),
     )
     .init_resource::<main_menu::MainMenuState>()
-    .add_systems(Startup, main_menu::setup)
+    .add_systems(Startup, (main_menu::setup, cursor_art::setup))
     .add_systems(Update, main_menu::update.in_set(Stage::Hud))
     .add_systems(
         Update,

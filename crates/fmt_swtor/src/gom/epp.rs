@@ -10,6 +10,8 @@ use super::fields::{Field, Value};
 
 /// The field holding a script's steps (`effAppearanceSubSchedules`).
 pub const STEPS: u64 = 0x4000_0000_e9ae_6b7a;
+/// Explicit step count (`stepCount`).
+pub const STEP_COUNT: u64 = 0x4000_0000_8e8e_2ce6;
 /// One-shot caster animation note trigger map (note id -> step numbers).
 pub const TRIGGERS: u64 = 0x4000_0000_e9ae_6b74;
 /// Steps guaranteed to fire if their trigger never arrives before end.
@@ -274,6 +276,8 @@ pub struct StepCondition {
     pub values: Vec<String>,
     /// Optional integer IDs (weapon types `62`, body types `63`, effect results `59`, etc.).
     pub int_values: Vec<i64>,
+    /// Optional float parameters (e.g. `PercentChance` key `80`).
+    pub float_values: Vec<(i64, f32)>,
 }
 
 /// A camera shake command (`COMMAND_KIND = 2`).
@@ -401,8 +405,10 @@ pub struct WeaponEvent {
 pub struct VoiceCue {
     pub is_bark: bool,
     pub grunt_event: Option<i64>,
+    pub always_play_sound: bool,
     pub bark_cnv: Option<String>,
     pub bark_line: Option<i64>,
+    pub bark_broadcast_filter: Option<i64>,
     pub actor: Option<ActorRole>,
     pub step: usize,
     pub trigger: Option<u32>,
@@ -437,6 +443,19 @@ pub struct DyeOverrideCmd {
     pub trigger: Option<u32>,
 }
 
+/// An area-effect warning FX command (`COMMAND_KIND = 27`, `PLAY_AOE_WARNING_FX`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AoeWarningCmd {
+    pub fx: String,
+    pub caster: Option<ActorRole>,
+    pub target: Option<ActorRole>,
+    pub dynamic_data: Vec<(String, String)>,
+    pub duration_ms: Option<i64>,
+    pub warning_duration_ms: Option<i64>,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
 /// What an effect script plays, in step order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Script {
@@ -445,6 +464,8 @@ pub struct Script {
     pub effects: Vec<PlayFx>,
     /// Explicit `StopFX` commands referencing a handle name.
     pub stop_effects: Vec<StopFx>,
+    /// Area-effect warning FX commands (`PLAY_AOE_WARNING_FX`, kind `27`).
+    pub aoe_warnings: Vec<AoeWarningCmd>,
     /// Camera shake commands.
     pub camera_shakes: Vec<CameraShake>,
     /// Hit-note trigger commands (`SetHitNote`).
@@ -465,8 +486,24 @@ pub struct Script {
     pub result_queue_ops: u32,
     /// Step conditions indexed by 1-based step number.
     pub step_conditions: Vec<(usize, Vec<StepCondition>)>,
-    /// The trigger map: trigger number and the step numbers it starts.
+    /// Per-step `effAppearanceSubScheduleHasTrigger` flag (`1`-based step -> bool).
+    pub step_has_trigger: Vec<(usize, bool)>,
+    /// Combined trigger map (legacy convenience view across caster/repeatable/target maps).
     pub triggers: Vec<(u32, Vec<usize>)>,
+    /// One-shot caster animation note trigger map (`TRIGGERS`).
+    pub triggers_oneshot: Vec<(u32, Vec<usize>)>,
+    /// Repeatable caster animation note trigger map (`TRIGGERS_REPEATABLE`).
+    pub triggers_repeatable: Vec<(u32, Vec<usize>)>,
+    /// Target animation note trigger map (`TRIGGERS_TARGET_NOTE`).
+    pub triggers_target_note: Vec<(u32, Vec<usize>)>,
+    /// Projectile collide trigger map keyed by `ProjectileName`.
+    pub projectile_collide_by_name: Vec<(String, Vec<usize>)>,
+    /// Projectile near trigger map keyed by `ProjectileName`.
+    pub projectile_near_by_name: Vec<(String, Vec<usize>)>,
+    /// Projectile timeout trigger map keyed by `ProjectileName`.
+    pub projectile_timeout_by_name: Vec<(String, Vec<usize>)>,
+    /// Steps executed when the appearance script ends (`TRIGGERS_ON_END`).
+    pub on_appearance_end_steps: Vec<usize>,
     /// Steps guaranteed to fire before script end.
     pub guaranteed_steps: Vec<usize>,
     /// How many steps the script has.
@@ -573,11 +610,20 @@ fn read_conditions(step_fields: &[Field]) -> Vec<StepCondition> {
                 }
             }
         }
+        let mut float_values = Vec::new();
+        if let Some(Value::Map(entries)) = field(cf, COMMAND_FLOATS) {
+            for (k, v) in entries {
+                if let (Some(ki), Value::Float(fv)) = (key(k), v) {
+                    float_values.push((ki, *fv));
+                }
+            }
+        }
         out.push(StepCondition {
             kind,
             var_name,
             values,
             int_values,
+            float_values,
         });
     }
     out
@@ -586,7 +632,11 @@ fn read_conditions(step_fields: &[Field]) -> Vec<StepCondition> {
 /// Reads a script's fields.
 pub fn read(fields: &[Field]) -> Script {
     let mut script = Script::default();
-    for trig_field in [TRIGGERS, TRIGGERS_REPEATABLE, TRIGGERS_TARGET_NOTE] {
+    for (trig_field, bucket) in [
+        (TRIGGERS, 0u8),
+        (TRIGGERS_REPEATABLE, 1u8),
+        (TRIGGERS_TARGET_NOTE, 2u8),
+    ] {
         if let Some(Value::Map(entries)) = field(fields, trig_field) {
             for (k, v) in entries {
                 let (Some(trigger), Value::List(steps)) = (key(k), v) else {
@@ -598,6 +648,11 @@ pub fn read(fields: &[Field]) -> Script {
                     .filter_map(|s| usize::try_from(s).ok())
                     .collect();
                 if let Ok(trigger) = u32::try_from(trigger) {
+                    match bucket {
+                        0 => script.triggers_oneshot.push((trigger, steps.clone())),
+                        1 => script.triggers_repeatable.push((trigger, steps.clone())),
+                        _ => script.triggers_target_note.push((trigger, steps.clone())),
+                    }
                     script.triggers.push((trigger, steps));
                 }
             }
@@ -615,21 +670,33 @@ pub fn read(fields: &[Field]) -> Script {
         }
     }
     let mut proj_hit_steps: Vec<usize> = Vec::new();
-    for proj_field in [
-        TRIGGERS_PROJECTILE_COLLIDE,
-        TRIGGERS_PROJECTILE_NEAR,
-        TRIGGERS_PROJECTILE_TIMEOUT,
+    for (proj_field, bucket) in [
+        (TRIGGERS_PROJECTILE_COLLIDE, 0u8),
+        (TRIGGERS_PROJECTILE_NEAR, 1u8),
+        (TRIGGERS_PROJECTILE_TIMEOUT, 2u8),
     ] {
         if let Some(Value::Map(entries)) = field(fields, proj_field) {
-            for (_, v) in entries {
+            for (k, v) in entries {
+                let proj_name = match k {
+                    Value::Str(s) => s.trim().to_string(),
+                    _ => String::new(),
+                };
                 if let Value::List(steps) = v {
-                    for s in steps
+                    let parsed: Vec<usize> = steps
                         .iter()
                         .filter_map(key)
                         .filter_map(|s| usize::try_from(s).ok())
-                    {
+                        .collect();
+                    for &s in &parsed {
                         if !proj_hit_steps.contains(&s) {
                             proj_hit_steps.push(s);
+                        }
+                    }
+                    if !proj_name.is_empty() && !parsed.is_empty() {
+                        match bucket {
+                            0 => script.projectile_collide_by_name.push((proj_name, parsed)),
+                            1 => script.projectile_near_by_name.push((proj_name, parsed)),
+                            _ => script.projectile_timeout_by_name.push((proj_name, parsed)),
                         }
                     }
                 }
@@ -648,10 +715,20 @@ pub fn read(fields: &[Field]) -> Script {
             }
         }
     }
+    script.on_appearance_end_steps = end_steps.clone();
     let Some(Value::List(steps)) = field(fields, STEPS) else {
         return script;
     };
-    script.steps = steps.len();
+    script.steps = field(fields, STEP_COUNT)
+        .and_then(key)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(steps.len());
+    for (idx, step) in steps.iter().enumerate() {
+        if let Value::Object(sf) = step {
+            let has_trig = matches!(field(sf, STEP_HAS_TRIGGER), Some(Value::Bool(true)));
+            script.step_has_trigger.push((idx + 1, has_trig));
+        }
+    }
     let mut script_vars: Vec<(String, String)> = Vec::new();
     for step in steps {
         let Value::Object(step_fields) = step else {
@@ -900,11 +977,17 @@ pub fn read(fields: &[Field]) -> Script {
                     });
                 }
                 Some(PLAY_GRUNT) => {
+                    let always_play_sound = matches!(
+                        map_get(c, COMMAND_BOOLS, 82),
+                        Some(Value::Bool(true))
+                    );
                     script.voice_cues.push(VoiceCue {
                         is_bark: false,
                         grunt_event: map_get(c, COMMAND_INTS, KEY_GRUNT_EVENT).and_then(key),
+                        always_play_sound,
                         bark_cnv: None,
                         bark_line: None,
+                        bark_broadcast_filter: None,
                         actor: role(KEY_ACTOR),
                         step: number,
                         trigger: None,
@@ -914,8 +997,10 @@ pub fn read(fields: &[Field]) -> Script {
                     script.voice_cues.push(VoiceCue {
                         is_bark: true,
                         grunt_event: None,
+                        always_play_sound: false,
                         bark_cnv: text(91),
                         bark_line: map_get(c, COMMAND_INTS, 92).and_then(key),
+                        bark_broadcast_filter: map_get(c, COMMAND_INTS, 101).and_then(key),
                         actor: role(KEY_ACTOR),
                         step: number,
                         trigger: None,
@@ -982,6 +1067,30 @@ pub fn read(fields: &[Field]) -> Script {
                         source: role(KEY_FX_CASTER),
                         target: role(KEY_FX_TARGET),
                         dye_id: map_get(c, COMMAND_INTS, 99).and_then(key).unwrap_or(0),
+                        step: number,
+                        trigger: None,
+                    });
+                }
+                Some(PLAY_AOE_WARNING_FX) => {
+                    let fx_name = text(KEY_FX)
+                        .unwrap_or_else(|| "aoe_warning_default".to_string());
+                    let mut dyn_pairs = Vec::new();
+                    if let Some(Value::List(items)) = map_get(c, COMMAND_STRING_LISTS, 31) {
+                        for pair in items.chunks_exact(2) {
+                            if let (Value::Str(k), Value::Str(v)) = (&pair[0], &pair[1]) {
+                                dyn_pairs.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                        }
+                    }
+                    let duration_ms = map_get(c, COMMAND_TIMES, KEY_DURATION).and_then(key);
+                    let warning_duration_ms = map_get(c, COMMAND_TIMES, 102).and_then(key);
+                    script.aoe_warnings.push(AoeWarningCmd {
+                        fx: fx_name,
+                        caster: role(KEY_FX_CASTER),
+                        target: role(KEY_FX_TARGET),
+                        dynamic_data: dyn_pairs,
+                        duration_ms,
+                        warning_duration_ms,
                         step: number,
                         trigger: None,
                     });

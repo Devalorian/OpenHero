@@ -1,0 +1,626 @@
+//! World-projected floating combat and status text (`SF_GFx_TextRenderer` / `RSS_GUIFlyText`).
+//!
+//! Consumes live `sim::Event` combat outcomes into [`flash_hud::flytext::FlytextQueue`],
+//! projects each active entry's 3D world anchor onto the viewport, and renders
+//! it through a fixed pool of Bevy UI text nodes layered above floating
+//! nameplates (`GlobalZIndex(-3)`) and behind the main Flash HUD
+//! (`GlobalZIndex(-1)`).
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use flash_hud::flytext::{FlytextKind, FlytextQueue};
+use sim::Event;
+
+use super::{GameUiFont, Overlay};
+
+/// Maximum number of simultaneous floating combat text labels rendered on screen.
+const MAX_FLYTEXT_SLOTS: usize = 32;
+
+/// Fixed width of each centered flytext label container in logical pixels.
+const SLOT_WIDTH: f32 = 280.0;
+
+/// World-space vertical offset above a unit's feet where combat text spawns.
+const FLYTEXT_HEIGHT_OFFSET: f32 = 1.9;
+
+/// Experience awarded on defeating a hostile NPC (matches `flash.rs`).
+const KILL_XP_REWARD: u32 = 150;
+
+/// A ranged combat hit waiting for its visual projectile to arrive before popping flytext.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingImpactFlytext {
+    pub caster: play::EntityId,
+    pub target: play::EntityId,
+    pub ability: play::AbilityId,
+    pub label: String,
+    pub kind: FlytextKind,
+    pub fallback_pos: [f32; 3],
+    pub age: f32,
+}
+
+/// Runtime state and queue for floating combat text.
+#[derive(Resource, Debug)]
+pub(crate) struct FlytextState {
+    pub queue: FlytextQueue,
+    pub pending_impacts: Vec<PendingImpactFlytext>,
+    pub enabled: bool,
+    pub scale: f32,
+    last_sim_now: Option<u64>,
+}
+
+impl Default for FlytextState {
+    fn default() -> Self {
+        Self {
+            queue: FlytextQueue::new(),
+            pending_impacts: Vec::new(),
+            enabled: true,
+            scale: 1.0,
+            last_sim_now: None,
+        }
+    }
+}
+
+/// Marker for the full-screen non-interactive container holding flytext slots.
+#[derive(Component)]
+pub(crate) struct FlytextRoot;
+
+/// Marker for one pooled flytext text node, indexed `0..MAX_FLYTEXT_SLOTS`.
+#[derive(Component)]
+pub(crate) struct FlytextSlot(usize);
+
+/// Spawn the flytext overlay root and its fixed pool of hidden text nodes.
+pub(crate) fn setup_flytext(mut commands: Commands, ui_font: Res<GameUiFont>) {
+    let font = ui_font
+        .0
+        .clone()
+        .map(bevy::text::FontSource::Handle)
+        .unwrap_or_default();
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            // Above floating nameplates (-3) and behind the main Flash HUD (-1).
+            GlobalZIndex(-2),
+            FlytextRoot,
+        ))
+        .with_children(|parent| {
+            for idx in 0..MAX_FLYTEXT_SLOTS {
+                parent.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.0),
+                        top: Val::Px(0.0),
+                        width: Val::Px(SLOT_WIDTH),
+                        ..default()
+                    },
+                    Text::new(""),
+                    TextFont {
+                        font: font.clone(),
+                        font_size: FontSize::Px(22.0),
+                        ..default()
+                    },
+                    TextLayout::justify(Justify::Center),
+                    TextColor(Color::NONE),
+                    TextShadow {
+                        offset: Vec2::new(1.5, 1.5),
+                        color: Color::NONE,
+                    },
+                    Visibility::Hidden,
+                    FlytextSlot(idx),
+                ));
+            }
+        });
+}
+
+/// Format a centi-HP amount (hundredths of a hit point) as a whole-number display value.
+fn display_amount(centi: i64) -> i64 {
+    if centi <= 0 {
+        0
+    } else {
+        (centi / 100).max(1)
+    }
+}
+
+/// Convert a batch of `sim::Event` combat outcomes into `FlytextQueue` entries.
+pub(crate) fn ingest_combat_events(
+    queue: &mut FlytextQueue,
+    events: &[Event],
+    unit_pos: impl Fn(play::EntityId) -> Option<[f32; 3]>,
+    is_hostile: impl Fn(play::EntityId) -> bool,
+    player_id: play::EntityId,
+) {
+    for event in events {
+        match *event {
+            Event::Hit {
+                on,
+                amount,
+                critical,
+                shielded,
+                ..
+            } => {
+                let pts = display_amount(amount);
+                if pts <= 0 {
+                    continue;
+                }
+                let Some(pos) = unit_pos(on) else {
+                    continue;
+                };
+                let is_incoming = on == player_id;
+                let kind = if is_incoming {
+                    FlytextKind::IncomingDamage
+                } else if critical {
+                    FlytextKind::CriticalDamage
+                } else {
+                    FlytextKind::Damage
+                };
+                let mut label = if is_incoming {
+                    format!("-{pts}")
+                } else {
+                    pts.to_string()
+                };
+                if shielded {
+                    label.push_str(" (Shielded)");
+                }
+                if critical {
+                    label.push('!');
+                }
+                queue.spawn(label, kind, pos);
+            }
+            Event::Healed {
+                on,
+                amount,
+                critical,
+                ..
+            } => {
+                let pts = display_amount(amount);
+                if pts <= 0 {
+                    continue;
+                }
+                let Some(pos) = unit_pos(on) else {
+                    continue;
+                };
+                let label = if critical {
+                    format!("+{pts}!")
+                } else {
+                    format!("+{pts}")
+                };
+                queue.spawn(label, FlytextKind::Heal, pos);
+            }
+            Event::Defended { on, .. } => {
+                if let Some(pos) = unit_pos(on) {
+                    queue.spawn("Deflected", FlytextKind::Mitigated, pos);
+                }
+            }
+            Event::Resisted { on, .. } => {
+                if let Some(pos) = unit_pos(on) {
+                    queue.spawn("Resisted", FlytextKind::Mitigated, pos);
+                }
+            }
+            Event::Blocked { on, amount, .. } => {
+                if let Some(pos) = unit_pos(on) {
+                    let pts = display_amount(amount);
+                    let label = if pts > 0 {
+                        format!("{pts} (Blocked)")
+                    } else {
+                        "Blocked".to_string()
+                    };
+                    queue.spawn(label, FlytextKind::Mitigated, pos);
+                }
+            }
+            Event::Interrupted { who, .. } => {
+                if let Some(pos) = unit_pos(who) {
+                    queue.spawn("Interrupted!", FlytextKind::Status, pos);
+                }
+            }
+            Event::Stunned { who, .. } => {
+                if let Some(pos) = unit_pos(who) {
+                    queue.spawn("Stunned", FlytextKind::Status, pos);
+                }
+            }
+            Event::Slowed { who, .. } => {
+                if let Some(pos) = unit_pos(who) {
+                    queue.spawn("Slowed", FlytextKind::Status, pos);
+                }
+            }
+            Event::Taunted { who, .. } => {
+                if let Some(pos) = unit_pos(who) {
+                    queue.spawn("Taunted", FlytextKind::Status, pos);
+                }
+            }
+            Event::StealthChanged { who, stealthed } => {
+                if let Some(pos) = unit_pos(who) {
+                    let label = if stealthed { "Stealth" } else { "Revealed" };
+                    queue.spawn(label, FlytextKind::Status, pos);
+                }
+            }
+            Event::CoverChanged { who, in_cover } => {
+                if in_cover
+                    && let Some(pos) = unit_pos(who)
+                {
+                    queue.spawn("In Cover", FlytextKind::Status, pos);
+                }
+            }
+            Event::Died { who } => {
+                if who != player_id
+                    && is_hostile(who)
+                    && let Some(pos) = unit_pos(player_id)
+                {
+                    queue.spawn(
+                        format!("+{KILL_XP_REWARD} XP"),
+                        FlytextKind::Experience,
+                        pos,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ingest combat events, advance flytext animations, and position pooled UI labels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_flytext(
+    time: Res<Time>,
+    mut state: ResMut<FlytextState>,
+    mut oracle: Option<ResMut<viewer_bodies::projectile_oracle::ProjectileOracle>>,
+    game: Res<crate::Game>,
+    overlay: Option<Res<Overlay>>,
+    creating: Option<Res<crate::creator::CreatorScreen>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut slots: Query<(
+        &FlytextSlot,
+        &mut Node,
+        &mut Text,
+        &mut TextFont,
+        &mut TextColor,
+        &mut TextShadow,
+        &mut Visibility,
+    )>,
+) {
+    let suppressed = !state.enabled
+        || creating.is_some()
+        || main_menu.is_some_and(|m| m.open)
+        || game.talk.is_some()
+        || overlay.as_ref().is_some_and(|o| o.last_dialog_active)
+        || game.menu.open;
+
+    if suppressed {
+        if !state.queue.is_empty() {
+            state.queue.clear();
+        }
+        state.pending_impacts.clear();
+        if let Some(ref mut o) = oracle {
+            let _ = o.drain_impacts();
+        }
+        state.last_sim_now = Some(game.world.now);
+        for (_, _, _, _, _, _, mut vis) in &mut slots {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    }
+
+    // Clear stale world-space numbers if the simulation clock reset (for example on area load).
+    if state.last_sim_now.is_some_and(|prev| game.world.now < prev) {
+        state.queue.clear();
+        state.pending_impacts.clear();
+    }
+
+    let unit_pos = |id: play::EntityId| -> Option<[f32; 3]> {
+        game.world.unit(id).map(|u| {
+            let p = crate::to_bevy(u.position) + Vec3::Y * FLYTEXT_HEIGHT_OFFSET;
+            [p.x, p.y, p.z]
+        })
+    };
+
+    // Only ingest `game.world.events` when the simulation clock actually moved
+    // so paused frames never duplicate the previous tick's events.
+    if state.last_sim_now != Some(game.world.now) {
+        state.last_sim_now = Some(game.world.now);
+        let world = &game.world;
+        let mut immediate_events = Vec::with_capacity(world.events.len());
+        for ev in &world.events {
+            if let Event::Hit {
+                by,
+                on,
+                ability,
+                amount,
+                critical,
+                shielded,
+            } = *ev
+                && oracle.as_ref().is_some_and(|o| o.has_active_for(by, on, ability))
+            {
+                let pts = display_amount(amount);
+                if pts > 0
+                    && let Some(pos) = unit_pos(on)
+                {
+                    let is_incoming = on == crate::PLAYER;
+                    let kind = if is_incoming {
+                        FlytextKind::IncomingDamage
+                    } else if critical {
+                        FlytextKind::CriticalDamage
+                    } else {
+                        FlytextKind::Damage
+                    };
+                    let mut label = if is_incoming {
+                        format!("-{pts}")
+                    } else {
+                        pts.to_string()
+                    };
+                    if shielded {
+                        label.push_str(" (Shielded)");
+                    }
+                    if critical {
+                        label.push('!');
+                    }
+                    state.pending_impacts.push(PendingImpactFlytext {
+                        caster: by,
+                        target: on,
+                        ability,
+                        label,
+                        kind,
+                        fallback_pos: pos,
+                        age: 0.0,
+                    });
+                }
+                continue;
+            }
+            immediate_events.push(ev.clone());
+        }
+        ingest_combat_events(
+            &mut state.queue,
+            &immediate_events,
+            unit_pos,
+            |id| world.unit(id).is_some_and(|u| u.hostile),
+            crate::PLAYER,
+        );
+    }
+
+    let dt = time.delta_secs();
+    if let Some(ref mut o) = oracle {
+        let impacts = o.drain_impacts();
+        if !impacts.is_empty() && !state.pending_impacts.is_empty() {
+            let mut spawned: Vec<(String, FlytextKind, [f32; 3])> = Vec::new();
+            state.pending_impacts.retain(|p| {
+                let matched = impacts.iter().any(|ev| {
+                    ev.caster == p.caster
+                        && ev.ability == p.ability
+                        && ev.target.is_none_or(|t| t == p.target)
+                });
+                if matched {
+                    let pos = unit_pos(p.target).unwrap_or(p.fallback_pos);
+                    spawned.push((p.label.clone(), p.kind, pos));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (label, kind, pos) in spawned {
+                state.queue.spawn(label, kind, pos);
+            }
+        }
+    }
+    if !state.pending_impacts.is_empty() {
+        let mut flushed: Vec<(String, FlytextKind, [f32; 3])> = Vec::new();
+        state.pending_impacts.retain_mut(|p| {
+            p.age += dt;
+            let still_flying = oracle
+                .as_ref()
+                .is_some_and(|o| o.has_active_for(p.caster, p.target, p.ability));
+            if p.age >= 1.5 || (!still_flying && p.age >= 0.12) {
+                let pos = unit_pos(p.target).unwrap_or(p.fallback_pos);
+                flushed.push((p.label.clone(), p.kind, pos));
+                false
+            } else {
+                true
+            }
+        });
+        for (label, kind, pos) in flushed {
+            state.queue.spawn(label, kind, pos);
+        }
+    }
+
+    state.queue.tick(dt);
+
+    if state.queue.is_empty() {
+        for (_, _, _, _, _, _, mut vis) in &mut slots {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    }
+
+    let Ok((camera, cam_gt)) = cameras.single() else {
+        for (_, _, _, _, _, _, mut vis) in &mut slots {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    };
+
+    let (win_w, win_h) = windows
+        .single()
+        .map(|w| (w.width(), w.height()))
+        .unwrap_or((1920.0, 1080.0));
+
+    let evaluated = state.queue.evaluate();
+    let scale = state.scale.clamp(0.5, 2.0);
+    let mut visible_items = Vec::with_capacity(evaluated.len().min(MAX_FLYTEXT_SLOTS));
+    // Iterate newest-first when more than MAX_FLYTEXT_SLOTS exist so fresh hits stay visible.
+    let start = evaluated.len().saturating_sub(MAX_FLYTEXT_SLOTS);
+    for item in &evaluated[start..] {
+        let Ok(vp) = camera.world_to_viewport(cam_gt, Vec3::from_array(item.world_pos)) else {
+            continue;
+        };
+        if !vp.x.is_finite() || !vp.y.is_finite() {
+            continue;
+        }
+        let sx = vp.x + item.screen_offset_x;
+        let sy = vp.y + item.screen_offset_y;
+        if sx < -SLOT_WIDTH || sx > win_w + SLOT_WIDTH || sy < -80.0 || sy > win_h + 80.0 {
+            continue;
+        }
+        visible_items.push((item, sx, sy));
+    }
+
+    for (slot, mut node, mut text, mut font, mut color, mut shadow, mut vis) in &mut slots {
+        if let Some((item, sx, sy)) = visible_items.get(slot.0) {
+            node.left = Val::Px(sx - SLOT_WIDTH * 0.5);
+            node.top = Val::Px(*sy);
+            if text.0 != item.text {
+                text.0.clone_from(&item.text);
+            }
+            font.font_size = FontSize::Px((item.font_size * scale).max(10.0));
+            let [r, g, b, a] = item.color;
+            color.0 = Color::srgba(r, g, b, a);
+            shadow.color = Color::srgba(0.0, 0.0, 0.0, a * 0.85);
+            *vis = Visibility::Inherited;
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use play::{AbilityId, EntityId};
+
+    fn fake_pos(id: EntityId) -> Option<[f32; 3]> {
+        Some([id.0 as f32, 1.9, 0.0])
+    }
+
+    #[test]
+    fn ingests_hits_heals_mitigation_status_and_xp() {
+        let player = EntityId(1);
+        let enemy = EntityId(2);
+        let ab = AbilityId(10);
+        let events = vec![
+            Event::Hit {
+                by: player,
+                on: enemy,
+                ability: ab,
+                amount: 12_500,
+                critical: false,
+                shielded: false,
+            },
+            Event::Hit {
+                by: player,
+                on: enemy,
+                ability: ab,
+                amount: 25_000,
+                critical: true,
+                shielded: true,
+            },
+            Event::Hit {
+                by: enemy,
+                on: player,
+                ability: ab,
+                amount: 8_000,
+                critical: false,
+                shielded: false,
+            },
+            Event::Healed {
+                by: player,
+                on: player,
+                ability: ab,
+                amount: 15_000,
+                critical: true,
+            },
+            Event::Defended {
+                by: enemy,
+                on: player,
+                ability: ab,
+            },
+            Event::Resisted {
+                by: player,
+                on: enemy,
+                ability: ab,
+            },
+            Event::Blocked {
+                by: enemy,
+                on: player,
+                ability: ab,
+                amount: 3_000,
+            },
+            Event::Interrupted {
+                who: enemy,
+                ability: ab,
+                by: player,
+            },
+            Event::Stunned {
+                who: enemy,
+                by: player,
+                ability: ab,
+                until: 4_000,
+            },
+            Event::Slowed {
+                who: enemy,
+                by: player,
+                ability: ab,
+                percent: 50,
+                until: 4_000,
+            },
+            Event::Died { who: enemy },
+        ];
+
+        let mut q = FlytextQueue::new();
+        ingest_combat_events(&mut q, &events, fake_pos, |id| id == enemy, player);
+        let eval = q.evaluate();
+        let texts: Vec<&str> = eval.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "125",
+                "250 (Shielded)!",
+                "-80",
+                "+150!",
+                "Deflected",
+                "Resisted",
+                "30 (Blocked)",
+                "Interrupted!",
+                "Stunned",
+                "Slowed",
+                "+150 XP",
+            ]
+        );
+        // XP flytext spawns at the player's anchor position.
+        assert_eq!(eval.last().unwrap().world_pos, [1.0, 1.9, 0.0]);
+    }
+
+    #[test]
+    fn skips_zero_amount_hits_and_player_death_xp() {
+        let player = EntityId(1);
+        let enemy = EntityId(2);
+        let ab = AbilityId(10);
+        let friendly = EntityId(3);
+        let events = vec![
+            Event::Hit {
+                by: player,
+                on: enemy,
+                ability: ab,
+                amount: 0,
+                critical: false,
+                shielded: false,
+            },
+            Event::Healed {
+                by: player,
+                on: player,
+                ability: ab,
+                amount: 0,
+                critical: false,
+            },
+            Event::Died { who: player },
+            Event::Died { who: friendly },
+        ];
+
+        let mut q = FlytextQueue::new();
+        ingest_combat_events(&mut q, &events, fake_pos, |id| id == enemy, player);
+        assert!(q.is_empty());
+    }
+}
