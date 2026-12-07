@@ -1084,7 +1084,122 @@ impl Bridge {
             | "getsItemIsUpgrade"
             | "getsItemIsBuyBack"
             | "getsItemIsReputation"
-            | "getsItemCanPreview" => Value::Bool(false),
+            | "getsItemCanPreview"
+            | "getsDelayedForSellback"
+            | "getsItemResearchAvailable"
+            | "getsHasDuelWieldProficiency"
+            | "getsHasShipCompanions"
+            | "getsPlayerHasShip"
+            | "getsPlayerIsDarksideCorruptionShown"
+            | "getsPlayerIsMountColorMatchEnabled"
+            | "getsIsContributingToGuildConquestPoints" => Value::Bool(false),
+            "getsVanityLegacyNamePaidPermission" | "getsVanitySelectTitlePaidPermission" => {
+                Value::Bool(true)
+            }
+            // Abilities and Disciplines active-panel queries.
+            "getsAbilityContainerCount" => Value::Number(1.0),
+            "getsAbilityIconData" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or_else(
+                    || Value::List(Vec::new()),
+                    |a| Value::List(vec![Value::String(a.icon), Value::String(a.name)]),
+                ),
+            "getsDisciplineChoices"
+            | "getsDisciplineProgressionTreeInfo"
+            | "getsDisciplineTreeLevels"
+            | "getsDisciplineUtilityInfo" => Value::List(Vec::new()),
+            // Character Sheet, Companions, and Inspect active-panel queries.
+            "getsCharacterRenameState" => Value::Number(0.0),
+            "getsInspectCharacterLevel" => Value::Number(1.0),
+            "getsCompanionDamageStat" | "getsInspectDamageStat" => Value::List(vec![
+                Value::String("DAMAGE".into()),
+                Value::String("0".into()),
+            ]),
+            "getsCompanionSurvivabilityStat" | "getsInspectSurvivabilityStat" => Value::List(vec![
+                Value::String("SURVIVABILITY".into()),
+                Value::String("0".into()),
+            ]),
+            "getsCompanionSupportStat" | "getsInspectSupportStat" => Value::List(vec![
+                Value::String("SUPPORT".into()),
+                Value::String("0".into()),
+            ]),
+            "getsInspectItemRankStat" => Value::List(vec![
+                Value::String("ITEM RATING".into()),
+                Value::String("0".into()),
+            ]),
+            "getsCompanionDamageTooltip"
+            | "getsCompanionSupportTooltip"
+            | "getsCompanionSurvivabilityTooltip"
+            | "getsDeeplinkForSystemWithFQN"
+            | "getsInspectCharacterName"
+            | "getsInspectOriginClassName"
+            | "getsEnhancementItemSlotName"
+            | "getsItemAuctionSubcategory"
+            | "getsLgcPerkTooltipAwardReq"
+            | "getsLgcPerkTooltipGeneral"
+            | "getsLgcPerkTooltipPurchaseReq"
+            | "getsLgcUnlockTooltipAwardReq"
+            | "getsLgcUnlockTooltipGeneral"
+            | "getsLgcUnlockTooltipPurchaseReq"
+            | "getsStoryEraSummary"
+            | "getsSpaceCombatVehiclePortrait" => Value::String(String::new()),
+            "getsActiveEraDetails"
+            | "getsCompanionEquipmentSlotInfo"
+            | "getsCompanionEquipmentSlots"
+            | "getsCompanionUnifyColorInfo"
+            | "getsInspectEquipmentSlotInfo"
+            | "getsInspectEquipmentSlots"
+            | "getsInspectOutfitStamps"
+            | "getsLegacyTitlesData"
+            | "getsPlayerOutfitDetails"
+            | "getsPlayerTitlesData"
+            | "getsPlayerUnifyColorInfo"
+            | "getsUnlockedFlairs"
+            | "getsWardrobeInfo"
+            | "getsGUIPlayerOptions"
+            | "getsCollectionAssociatedItemBindingsDataByItem"
+            | "getsEnhancementItemColors"
+            | "getsEnhancementPipData"
+            | "getsGalacticCommandDisintegrateCurrencyTooltipData"
+            | "getsGalacticCommandDisintegrateItemTooltipData"
+            | "getsItemAmplifiers"
+            | "getsItemReputationInfo"
+            | "getsItemRestrictions"
+            | "getsItemSetBonusInfo"
+            | "getsLegacyUnlockIconData"
+            | "getsPerkIconData"
+            | "getsPerkUnockLocIDsWithPassFail"
+            | "getsAchievementTrackerDetails"
+            | "getsCodexCategories"
+            | "getsCodexCategoryCodices"
+            | "getsCodexDetails"
+            | "getsCodexPlanetaryCompletion"
+            | "getsConqueredPlanets"
+            | "getsConquestAchievementData"
+            | "getsConquestPlanetScoreboard"
+            | "getsConquestPlanets"
+            | "getsDeepLinksForAssetWithTag"
+            | "getsGuildConquestStatus"
+            | "getsGuildConquestTopMemberList"
+            | "getsMissionRewardParams"
+            | "getsPersonalStatusAndRewards"
+            | "getsStoryEras" => Value::List(Vec::new()),
+            // Codex totals, Space Combat telemetry, and scalar panel queries.
+            "getsCodexCrossTotals" | "getsCodexTotals" => {
+                Value::List(vec![Value::Number(0.0), Value::Number(0.0)])
+            }
+            "getsSpaceCombatVehicleHealth" | "getsSpaceCombatVehicleShieldEnergy" => {
+                Value::List(vec![Value::Number(100.0), Value::Number(100.0)])
+            }
+            "getsBOETime"
+            | "getsItemCartelRarity"
+            | "getsPermanentBindTime"
+            | "getsConquestEventStatus"
+            | "getsStrongholdBonus"
+            | "getsTweakableFloat"
+            | "getsTweakableInteger"
+            | "getsWorldEventBonus"
+            | "getsScaledQuestDifficultyForMember" => Value::Number(0.0),
             "openhero_enumerateProfiles" => {
                 // GUIProfileManager.getProfileList expects:
                 // [num_builtin, display0, file0, ..., num_player, pdisplay0, pfile0, ...]
