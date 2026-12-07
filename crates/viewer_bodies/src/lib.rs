@@ -4294,48 +4294,40 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
         println!("{line}");
     };
     // Fast path: check direct `/resources/anim/humanoid/<query>.jba` paths
-    // before sweeping the entire install for `.amx` clip lists (which reads
-    // hundreds of thousands of archive entries on a cold disk cache).
-    if let Some(root) = tor_vfs::Install::find()
-        && let Ok(install) = tor_vfs::Install::open(&root)
-    {
-        let mut fast = [String::new(), String::new()];
-        let mut all_found = true;
+    // before falling back to scanning the entire archive for animation lists.
+    let mut resolved = [idle.to_string(), walk.to_string()];
+    let mut unresolved = [clips::searches(idle), clips::searches(walk)];
+    if let Some(install) = tor_vfs::Install::find().and_then(|r| tor_vfs::Install::open(&r).ok()) {
         for (i, value) in values.iter().enumerate() {
-            if !clips::searches(value) {
-                fast[i] = (*value).to_string();
+            if !unresolved[i] {
                 continue;
             }
-            let found = value.split_whitespace().find_map(|tok| {
-                let q = tok.strip_prefix("find:")?;
-                let candidate = if q.starts_with('/') {
-                    if q.ends_with(".jba") {
-                        q.to_string()
-                    } else {
-                        format!("{q}.jba")
-                    }
-                } else if q.ends_with(".jba") {
-                    format!("/resources/anim/humanoid/{q}")
+            for query in clips::queries(value) {
+                let candidates = if query.starts_with('/') {
+                    vec![format!("{query}.jba"), query.to_string()]
                 } else {
-                    format!("/resources/anim/humanoid/{q}.jba")
+                    vec![
+                        format!("/resources/anim/humanoid/{query}.jba"),
+                        format!("/resources/anim/humanoid/{query}"),
+                        format!("/resources/anim/{query}.jba"),
+                        format!("/resources/anim/{query}"),
+                    ]
                 };
-                install.locate(&candidate).map(|_| candidate)
-            });
-            if let Some(path) = found {
-                fast[i] = path;
-            } else {
-                all_found = false;
-                break;
-            }
-        }
-        if all_found {
-            for (i, path) in fast.iter().enumerate() {
-                if clips::searches(values[i]) {
-                    say(log, format!("clips: {} -> {path}", values[i]));
+                if let Some(path) = candidates
+                    .into_iter()
+                    .find(|p| install.locate(p).is_some())
+                {
+                    say(log, format!("clips: {value} -> {path}"));
+                    resolved[i] = path;
+                    unresolved[i] = false;
+                    break;
                 }
             }
-            return (fast[0].clone(), fast[1].clone());
         }
+    }
+    if !unresolved.iter().any(|&u| u) {
+        let [idle, walk] = resolved;
+        return (idle, walk);
     }
     // A dictionary file wins when one is named or found. Without one, the
     // install's own animation lists name its clips.
@@ -4350,18 +4342,23 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
     let names = match names {
         Ok(names) => names,
         Err(error) => {
-            for value in values.iter().filter(|value| clips::searches(value)) {
-                say(log, format!("clips: {value}: {error}; {}", clips::HINT));
+            for (i, value) in values.iter().enumerate() {
+                if unresolved[i] {
+                    say(log, format!("clips: {value}: {error}; {}", clips::HINT));
+                }
             }
-            return (idle.to_string(), walk.to_string());
+            let [idle, walk] = resolved;
+            return (idle, walk);
         }
     };
     say(log, format!("clips: names from {source}"));
-    let mut resolved = [idle.to_string(), walk.to_string()];
     for (i, answer) in clips::resolve(&values, |query| names.find(query))
         .into_iter()
         .enumerate()
     {
+        if !unresolved[i] {
+            continue;
+        }
         match answer {
             Ok(path) => {
                 if clips::searches(values[i]) {

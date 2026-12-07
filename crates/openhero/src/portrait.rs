@@ -34,6 +34,12 @@ pub const PORTRAIT_LAYER: usize = 1;
 /// Texels a side. The disc is 72 pixels, and a large window scales the UI up.
 const SIZE: u32 = 192;
 
+/// Full-body Virtual Room render target size matching SWTOR's `SWTORVirtualRoom`
+/// aspect ratio (`rtt_csheet_pc` / `rtt_legacydressingroom`).
+pub const VIRTUAL_ROOM_WIDTH: u32 = 338;
+pub const VIRTUAL_ROOM_HEIGHT: u32 = 480;
+const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.0;
+
 /// Metres from the face to the camera: far enough back to hold the head and
 /// the top of the shoulders, which is the framing the game uses.
 const REACH: f32 = 0.62;
@@ -52,6 +58,98 @@ pub struct Portraits {
     /// Incremented each time the target portrait camera finishes a 12-frame capture.
     pub target_capture_gen: u64,
 }
+
+/// Live full-body 3D Virtual Room camera state backing `SWTORVirtualRoom`
+/// (`img://rtt_csheet_pc` and `img://rtt_legacydressingroom`).
+#[derive(Resource, Debug, Clone)]
+pub struct VirtualRoomState {
+    pub image: Option<Handle<Image>>,
+    pub width: u32,
+    pub height: u32,
+    pub active: bool,
+    pub rtt_name: String,
+    /// Turntable orbit angle in radians relative to facing the front of the player.
+    pub yaw: f32,
+    /// Camera distance from the player in meters.
+    pub zoom: f32,
+    /// Vertical look offset in meters.
+    pub pan_y: f32,
+    /// Incremented whenever a new frame is rendered for GPU readback.
+    pub capture_gen: u64,
+    desired_size: (u32, u32),
+    dirty: bool,
+    frame_counter: u32,
+}
+
+impl Default for VirtualRoomState {
+    fn default() -> Self {
+        Self {
+            image: None,
+            width: VIRTUAL_ROOM_WIDTH,
+            height: VIRTUAL_ROOM_HEIGHT,
+            active: false,
+            rtt_name: "rtt_csheet_pc".to_string(),
+            yaw: 0.0,
+            zoom: VIRTUAL_ROOM_DEFAULT_ZOOM,
+            pan_y: 0.0,
+            capture_gen: 0,
+            desired_size: (VIRTUAL_ROOM_WIDTH, VIRTUAL_ROOM_HEIGHT),
+            dirty: false,
+            frame_counter: 0,
+        }
+    }
+}
+
+impl VirtualRoomState {
+    pub fn activate(&mut self, rtt: &str, size: Option<(u32, u32)>) {
+        self.active = true;
+        if !rtt.is_empty() {
+            self.rtt_name = rtt.to_ascii_lowercase();
+        }
+        if let Some((w, h)) = size {
+            let max_dim = w.max(h).max(1) as f32;
+            let scale = (768.0 / max_dim).min(1.0);
+            let cw = ((w as f32) * scale).round().max(64.0) as u32;
+            let ch = ((h as f32) * scale).round().max(64.0) as u32;
+            self.desired_size = (cw, ch);
+        }
+        self.dirty = true;
+    }
+
+    pub fn deactivate(&mut self) {
+        self.active = false;
+    }
+
+    pub fn rotate(&mut self, delta_rad: f32) {
+        self.yaw = (self.yaw + delta_rad).rem_euclid(std::f32::consts::TAU);
+        self.dirty = true;
+    }
+
+    pub fn drag(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw + dx * 0.015).rem_euclid(std::f32::consts::TAU);
+        self.pan_y = (self.pan_y + dy * 0.004).clamp(-0.6, 0.6);
+        self.dirty = true;
+    }
+
+    pub fn scroll_zoom(&mut self, delta: f32) {
+        self.zoom = (self.zoom - delta * 0.25).clamp(0.95, 4.2);
+        self.dirty = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.yaw = 0.0;
+        self.zoom = VIRTUAL_ROOM_DEFAULT_ZOOM;
+        self.pan_y = 0.0;
+        self.dirty = true;
+    }
+
+    pub fn request_refresh(&mut self) {
+        self.dirty = true;
+    }
+}
+
+#[derive(Component)]
+struct VirtualRoomCamera;
 
 /// Which character a portrait camera draws.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +173,7 @@ struct SnapshotState {
 impl Plugin for PortraitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Portraits>()
+            .init_resource::<VirtualRoomState>()
             .init_resource::<SnapshotState>()
             .add_systems(Startup, start)
             .add_systems(
@@ -85,16 +184,16 @@ impl Plugin for PortraitPlugin {
             )
             .add_systems(
                 PostUpdate,
-                aim.after(bevy::transform::TransformSystems::Propagate),
+                (aim, aim_virtual_room).after(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
 
-fn blank(images: &mut Assets<Image>) -> Handle<Image> {
+fn blank_sized(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
     let mut image = Image::new_fill(
         Extent3d {
-            width: SIZE,
-            height: SIZE,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
@@ -109,6 +208,10 @@ fn blank(images: &mut Assets<Image>) -> Handle<Image> {
         | TextureUsages::COPY_SRC
         | TextureUsages::TEXTURE_BINDING;
     images.add(image)
+}
+
+fn blank(images: &mut Assets<Image>) -> Handle<Image> {
+    blank_sized(images, SIZE, SIZE)
 }
 
 fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Portrait) {
@@ -150,13 +253,47 @@ fn start(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut portraits: ResMut<Portraits>,
+    mut vr: ResMut<VirtualRoomState>,
 ) {
     let player = blank(&mut images);
     let target = blank(&mut images);
+    let vr_image = blank_sized(&mut images, VIRTUAL_ROOM_WIDTH, VIRTUAL_ROOM_HEIGHT);
     portraits.player = Some(player.clone());
     portraits.target = Some(target.clone());
+    vr.image = Some(vr_image.clone());
     camera(&mut commands, player, -2, Portrait::Player);
     camera(&mut commands, target, -1, Portrait::Target);
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            order: -3,
+            is_active: false,
+            clear_color: ClearColorConfig::Custom(Color::NONE),
+            ..default()
+        },
+        RenderTarget::Image(ImageRenderTarget {
+            handle: vr_image,
+            scale_factor: 1.0,
+        }),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 38f32.to_radians(),
+            near: 0.1,
+            far: 6.0,
+            ..default()
+        }),
+        Transform::default(),
+        RenderLayers::layer(PORTRAIT_LAYER),
+        Msaa::Off,
+        Tonemapping::KhronosPbrNeutral,
+        bevy::render::view::ColorGrading {
+            global: bevy::render::view::ColorGradingGlobal {
+                post_saturation: viewer::tune::Lighting::current().saturation.clamp(0.0, 2.0),
+                ..default()
+            },
+            ..default()
+        },
+        VirtualRoomCamera,
+    ));
     // The scene's own lights are on layer 0 and do not reach these cameras, so
     // without their own lights the faces would come out black.
     commands.spawn((
@@ -185,6 +322,7 @@ fn start(
 fn mark_pieces(
     mut commands: Commands,
     mut snap: ResMut<SnapshotState>,
+    mut vr: ResMut<VirtualRoomState>,
     bodies: Query<(Entity, &Body)>,
     children: Query<&Children>,
     meshes: Query<
@@ -219,6 +357,7 @@ fn mark_pieces(
         if added {
             if body.0 == viewer::PLAYER {
                 snap.player_frames_left = snap.player_frames_left.max(12);
+                vr.request_refresh();
             } else if snap.target_entity == Some(root) {
                 snap.target_frames_left = snap.target_frames_left.max(12);
             }
@@ -301,6 +440,84 @@ fn aim(
             }
         }
     }
+}
+
+/// Aims the full-body Virtual Room camera at the player while the Character
+/// Sheet or Dressing Room preview is open.
+fn aim_virtual_room(
+    mut vr: ResMut<VirtualRoomState>,
+    mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<(&mut Transform, &mut Camera, &mut Projection), With<VirtualRoomCamera>>,
+    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform)>,
+    joints: Query<&GlobalTransform>,
+) {
+    let Ok((mut transform, mut camera, mut projection)) = cameras.single_mut() else {
+        return;
+    };
+    if !vr.active {
+        camera.is_active = false;
+        return;
+    }
+    let (dw, dh) = vr.desired_size;
+    if (vr.width, vr.height) != (dw, dh)
+        && let Some(ref handle) = vr.image
+    {
+        let mut resized = Image::new_fill(
+            Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 0],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        resized.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::COPY_SRC
+            | TextureUsages::TEXTURE_BINDING;
+        let _ = images.insert(handle, resized);
+        vr.width = dw;
+        vr.height = dh;
+        vr.dirty = true;
+    }
+    let Some((_, body, root)) = bodies.iter().find(|(b, _, _)| b.0 == viewer::PLAYER) else {
+        camera.is_active = false;
+        return;
+    };
+    vr.frame_counter = vr.frame_counter.wrapping_add(1);
+    let should_render = vr.dirty || vr.frame_counter.is_multiple_of(20);
+    if !should_render {
+        camera.is_active = false;
+        return;
+    }
+    vr.dirty = false;
+
+    let turn = root.rotation() * Vec3::Z;
+    let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
+    let base_facing = if flat.length_squared() > 0.0 {
+        flat
+    } else {
+        Vec3::Z
+    };
+    let orbit = Quat::from_rotation_y(vr.yaw) * base_facing;
+
+    let foot_y = root.translation().y;
+    let head_y = head_joint(body)
+        .and_then(|j| joints.get(j).ok())
+        .map(|gt| gt.translation().y + 0.16)
+        .unwrap_or(foot_y + 1.85);
+    let center_y = (foot_y + head_y) * 0.5 + vr.pan_y;
+    let look = Vec3::new(root.translation().x, center_y, root.translation().z);
+
+    transform.translation = look + orbit * vr.zoom + Vec3::Y * 0.05;
+    transform.look_at(look, Vec3::Y);
+    if let Projection::Perspective(ref mut persp) = *projection {
+        persp.far = (vr.zoom + 1.5).max(3.0);
+    }
+    camera.is_active = true;
+    vr.capture_gen = vr.capture_gen.wrapping_add(1);
 }
 
 /// The HUD's discs draw whatever the portraits have drawn so far.

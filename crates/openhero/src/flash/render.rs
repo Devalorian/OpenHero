@@ -1,0 +1,485 @@
+//! Flash HUD startup, GPU texture blitting, font loading, resize, and presentation.
+
+use std::sync::{Arc, Mutex};
+
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::renderer::{RenderDevice, RenderQueue};
+use bevy::render::texture::GpuImage;
+use bevy::window::PrimaryWindow;
+use flash_hud::HudThread;
+
+use super::maps::{MINIMAP_SIZE, MINIMAP_ZOOM_DEFAULT, SMALLMAP_SIZE, WORLDMAP_SIZE};
+use super::{bevy_char_sheet, menubar_ui, Feed, Overlay, SavedProfiles};
+
+
+#[derive(Component)]
+pub(super) struct OverlayNode;
+
+#[derive(Component)]
+pub(super) struct NameplateOverlayNode;
+
+#[derive(Resource, Default)]
+pub(super) struct GameUiFont(pub(super) Option<Handle<Font>>);
+
+#[derive(Resource, Default)]
+pub(super) struct FontLibrarySwf(pub(super) Option<Vec<u8>>);
+
+/// Shared `wgpu` handles borrowed from Bevy's `RenderApp` during `Plugin::finish`
+/// so Ruffle renders directly on Bevy's GPU device without CPU readback.
+#[derive(Resource, Default)]
+pub(super) struct SharedRenderGpu(pub(super) Option<flash_hud::SharedGpu>);
+
+#[derive(Default)]
+pub(super) struct SharedHudGpuState {
+    pub(super) active: bool,
+    pub(super) image_id: Option<AssetId<Image>>,
+    pub(super) nameplates_image_id: Option<AssetId<Image>>,
+    /// The exact `GpuFrame` promoted by `show()` during this frame's `Update`,
+    /// waiting for `swap_hud_gpu_texture` to copy it in `RenderSystems::Prepare`.
+    pub(super) pending_frame: Option<flash_hud::GpuFrame>,
+    pub(super) pending_nameplates_frame: Option<flash_hud::GpuFrame>,
+}
+
+/// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
+/// Bevy's `RenderApp` (`swap_hud_gpu_texture`).
+#[derive(Resource, Clone, Default)]
+pub(super) struct SharedHudGpuBridge(pub(super) Arc<Mutex<SharedHudGpuState>>);
+
+pub(super) fn flash_hud_disabled() -> bool {
+    std::env::var("OPENHERO_FLASH_HUD")
+        .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
+pub(super) fn force_cpu_readback() -> bool {
+    std::env::var("OPENHERO_FLASH_CPU_READBACK")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Bevy UI's cached bind groups valid and locking docked Bevy panels to the
+/// same VSync frame as the Flash window.
+pub(super) fn swap_hud_gpu_texture(
+    bridge: Res<SharedHudGpuBridge>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+) {
+    let (image_id, np_image_id) = {
+        let Ok(guard) = bridge.0.lock() else {
+            return;
+        };
+        (guard.image_id, guard.nameplates_image_id)
+    };
+    let hud_copy = image_id.and_then(|id| {
+        let gpu_image = gpu_images.get(id)?;
+        let mut guard = bridge.0.lock().ok()?;
+        let peek = guard.pending_frame.as_ref()?;
+        let sz = gpu_image.texture_descriptor.size;
+        if sz.width != peek.width || sz.height != peek.height {
+            return None;
+        }
+        Some((gpu_image, guard.pending_frame.take()?))
+    });
+    let np_copy = np_image_id.and_then(|id| {
+        let gpu_image = gpu_images.get(id)?;
+        let mut guard = bridge.0.lock().ok()?;
+        let peek = guard.pending_nameplates_frame.as_ref()?;
+        let sz = gpu_image.texture_descriptor.size;
+        if sz.width != peek.width || sz.height != peek.height {
+            return None;
+        }
+        Some((gpu_image, guard.pending_nameplates_frame.take()?))
+    });
+    if hud_copy.is_none() && np_copy.is_none() {
+        return;
+    }
+    let mut encoder = render_device.create_command_encoder(
+        &bevy::render::render_resource::CommandEncoderDescriptor {
+            label: Some("flash_hud_gpu_copy"),
+        },
+    );
+    if let Some((gpu_image, frame)) = hud_copy {
+        encoder.copy_texture_to_texture(
+            frame.texture.as_image_copy(),
+            gpu_image.texture.as_image_copy(),
+            Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    if let Some((gpu_image, frame)) = np_copy {
+        encoder.copy_texture_to_texture(
+            frame.texture.as_image_copy(),
+            gpu_image.texture.as_image_copy(),
+            Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    render_queue.submit(Some(encoder.finish()));
+}
+
+/// Load `SWTOREuro` from `/resources/gfx/fonts/swtor_fonts.gfx` into Bevy's
+/// font assets so the viewer's own panels match the game's typography.
+pub(super) fn load_game_ui_font(
+    shared: Option<Res<viewer::SharedInstall>>,
+    mut ui_font: ResMut<GameUiFont>,
+    mut font_swf: ResMut<FontLibrarySwf>,
+    mut fonts: ResMut<Assets<Font>>,
+) {
+    let owned;
+    let install: &tor_vfs::Install = if let Some(shared) = shared.as_deref() {
+        &shared.0
+    } else {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let Ok(opened) = tor_vfs::Install::open(&root) else {
+            return;
+        };
+        owned = opened;
+        &owned
+    };
+    match flash_hud::load_game_ttf_and_swf(install, "SWTOREuro", false, false) {
+        Ok((bytes, swf)) => {
+            ui_font.0 = Some(fonts.add(Font::from_bytes(bytes)));
+            font_swf.0 = Some(swf);
+            info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
+        }
+        Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
+    }
+}
+
+/// Apply the game's UI font to every newly spawned Bevy `TextFont` that uses
+/// the default font source.
+pub(super) fn apply_game_ui_font(ui_font: Res<GameUiFont>, mut query: Query<&mut TextFont, Added<TextFont>>) {
+    let Some(handle) = &ui_font.0 else {
+        return;
+    };
+    for mut tf in &mut query {
+        if tf.font == FontSource::default() {
+            tf.font = FontSource::Handle(handle.clone());
+        }
+    }
+}
+
+pub(super) fn window_size(windows: &Query<&Window, With<PrimaryWindow>>) -> (u32, u32) {
+    windows
+        .single()
+        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
+        .unwrap_or((1920, 1080))
+}
+
+pub(super) fn start(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut game: ResMut<crate::Game>,
+    mut font_swf: ResMut<FontLibrarySwf>,
+    mut shared_gpu: ResMut<SharedRenderGpu>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
+    game.flash_hud = true;
+    let size = window_size(&windows);
+    let shared = shared_gpu.0.take();
+    let using_shared_gpu = shared.is_some();
+    let thread = HudThread::start_with_shared_gpu(
+        || {
+            let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
+            tor_vfs::Install::open(&root).map_err(|e| e.to_string())
+        },
+        size.0,
+        size.1,
+        font_swf.0.take(),
+        shared,
+    );
+    let saved_scale = game.menu.hud_scale_value();
+    if (saved_scale - 1.0).abs() > 0.001 {
+        thread.set_scale(f64::from(saved_scale));
+    }
+    // Ruffle keeps a render target at the size it first had, and one the
+    // HUD asks for before the host has drawn it is reserved at 64 by 64, so
+    // every later picture would be squeezed into that. The map targets are
+    // registered at their full sizes before the HUD's map windows load them:
+    // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
+    // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
+    for (address, width, height) in [
+        ("img://rtt_minimap", MINIMAP_SIZE, MINIMAP_SIZE),
+        ("img://rtt_worldmap", WORLDMAP_SIZE, WORLDMAP_SIZE),
+        ("img://rtt_smallmap", SMALLMAP_SIZE, SMALLMAP_SIZE),
+        (
+            "img://rtt_csheet_pc",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
+        (
+            "img://rtt_legacydressingroom",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
+    ] {
+        thread.set_dynamic_image(
+            address,
+            flash_hud::game::Image {
+                width,
+                height,
+                rgba: vec![0; (width * height * 4) as usize],
+            },
+        );
+    }
+    let image = images.add(blank(size.0, size.1));
+    let nameplates_image = images.add(blank(size.0, size.1));
+    if using_shared_gpu
+        && let Ok(mut guard) = gpu_bridge.0.lock()
+    {
+        guard.active = true;
+        guard.image_id = Some(image.id());
+        guard.nameplates_image_id = Some(nameplates_image.id());
+    }
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(nameplates_image.clone()),
+        // Behind floating combat text (-2) and the main Flash HUD (-1) so
+        // damage numbers and HUD windows stay on top of floating nameplates.
+        GlobalZIndex(-3),
+        Visibility::Hidden,
+        NameplateOverlayNode,
+    ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(image.clone()),
+        // Behind the viewer's own panels, which stay on top.
+        GlobalZIndex(-1),
+        Visibility::Hidden,
+        OverlayNode,
+    ));
+    let saved = tor_vfs::Install::find()
+        .map(|root| flash_hud::game::discover_profiles(&root))
+        .unwrap_or_default();
+    commands.insert_resource(SavedProfiles(saved.0));
+    menubar_ui::setup_dock(&mut commands);
+    bevy_char_sheet::setup_dock(&mut commands);
+    commands.insert_resource(Overlay {
+        thread,
+        image,
+        nameplates_image,
+        size,
+        pending_resize: None,
+        sent: Feed::default(),
+        shown: false,
+        nameplates_shown: false,
+        reported: false,
+        logged: None,
+        cursor: None,
+        held: false,
+        prefs_open: false,
+        dock_open: false,
+        frame_dock: flash_hud::PrefsDockState::default(),
+        frame_size: size,
+        bevy_char_sheet_enabled: false,
+        last_options: None,
+        last_options_hash: None,
+        last_dialog: flash_hud::dialog::DialogState::default(),
+        last_dialog_active: false,
+        last_hotkeys: std::array::from_fn(|_| String::new()),
+        hotkeys_dirty: true,
+        last_missions_hash: None,
+        last_char_sheet_key: None,
+        drag_source: None,
+        untracked_quests: std::collections::HashSet::new(),
+        player_xp: 0,
+        player_level: 1,
+        last_missions: Vec::new(),
+        last_map_info: flash_hud::panels::MapInfo::default(),
+        last_pos: None,
+        last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
+        char_sheet_open: false,
+        inventory_open: false,
+        mission_log_open: false,
+        abilities_open: false,
+        map_open: false,
+        layout_editor_open: false,
+        ship_open: false,
+        crew_skills_open: false,
+        inventory_init_sent: false,
+        area_map: None,
+        area_map_rx: None,
+        map_page: None,
+        minimap_zoom: MINIMAP_ZOOM_DEFAULT,
+        last_minimap: None,
+        panel_sync_due: None,
+        panel_sync_follow_up: None,
+        last_codex_area: None,
+        last_discipline_loadout: None,
+        area_map_notes: Vec::new(),
+        last_map_notes_hash: 0,
+        synthetic_mouse_until: None,
+    });
+}
+
+/// Below this alpha (of 255) a HUD pixel counts as see-through, so a click
+/// there reaches the world.
+pub(super) const SOLID_ALPHA: u8 = 16;
+
+/// Passes the mouse to the SWTOR HUD and takes back what the HUD sent.
+///
+/// The cursor counts as over the HUD where the HUD's last drawn frame is
+/// not see-through. While it is, or while a button that went down there is
+
+
+pub(super) fn blank(width: u32, height: u32) -> Image {
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![0; (width * height * 4) as usize],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+pub(super) fn resize(
+    mut overlay: ResMut<Overlay>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
+    let size = window_size(&windows);
+    if size != overlay.size {
+        let now = std::time::Instant::now();
+        match overlay.pending_resize {
+            Some((pending, since)) if pending == size => {
+                // Wait 120 ms for windowed -> fullscreen transitions to settle
+                // before reallocating Ruffle and nameplate GPU render targets.
+                if now.duration_since(since) >= std::time::Duration::from_millis(120) {
+                    overlay.pending_resize = None;
+                    overlay.size = size;
+                    if let Ok(mut guard) = gpu_bridge.0.lock() {
+                        guard.pending_frame = None;
+                        guard.pending_nameplates_frame = None;
+                    }
+                    overlay.thread.resize(size.0, size.1);
+                }
+            }
+            _ => {
+                overlay.pending_resize = Some((size, now));
+            }
+        }
+    } else {
+        overlay.pending_resize = None;
+    }
+}
+
+
+
+/// Copy the newest drawn frame into the overlay image.
+pub(super) fn show(
+    mut overlay: ResMut<Overlay>,
+    mut images: ResMut<Assets<Image>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
+    let status = overlay.thread.status();
+    if let Some(error) = status.failed.as_ref()
+        && !overlay.reported
+    {
+        warn!("SWTOR HUD did not start: {error}");
+        overlay.reported = true;
+    }
+    // The HUD's cost, every 15 seconds, so a slow HUD shows in the log.
+    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 15) {
+        info!(
+            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
+            status.tick_ms, status.render_ms
+        );
+        overlay.logged = Some(std::time::Instant::now());
+    }
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    if using_shared_gpu {
+        if let Some(frame) = overlay.thread.take_gpu_frame() {
+            let (w, h) = (frame.width, frame.height);
+            overlay.frame_dock = frame.dock.clone();
+            overlay.frame_size = (w, h);
+            let handle = overlay.image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h));
+            }
+            if let Ok(mut guard) = gpu_bridge.0.lock() {
+                guard.pending_frame = Some(frame);
+            }
+            if !overlay.shown {
+                overlay.shown = true;
+                info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
+            }
+        }
+        if let Some(np_frame) = overlay.thread.take_nameplates_gpu_frame() {
+            let (w, h) = (np_frame.width, np_frame.height);
+            let handle = overlay.nameplates_image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h));
+            }
+            if let Ok(mut guard) = gpu_bridge.0.lock() {
+                guard.pending_nameplates_frame = Some(np_frame);
+            }
+            overlay.nameplates_shown = true;
+        }
+        return;
+    }
+    if let Some(np_frame) = overlay.thread.take_nameplates_frame() {
+        let handle = overlay.nameplates_image.clone();
+        let mut image = blank(np_frame.width, np_frame.height);
+        image.data = Some(np_frame.rgba);
+        let _ = images.insert(&handle, image);
+        overlay.nameplates_shown = true;
+    }
+    let Some(frame) = overlay.thread.take_frame() else {
+        return;
+    };
+    let handle = overlay.image.clone();
+    let fits = images
+        .get(&handle)
+        .is_some_and(|i| i.width() == frame.width && i.height() == frame.height);
+    if fits {
+        if let Some(mut image) = images.get_mut(&handle)
+            && let Some(old) = image.data.replace(frame.rgba)
+        {
+            overlay.thread.recycle_buffer(old);
+        }
+    } else {
+        let mut image = blank(frame.width, frame.height);
+        image.data = Some(frame.rgba);
+        let _ = images.insert(&handle, image);
+    }
+    if !overlay.shown {
+        overlay.shown = true;
+        info!("SWTOR HUD is drawing ({} by {})", frame.width, frame.height);
+    }
+}
+

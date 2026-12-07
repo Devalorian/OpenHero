@@ -38,6 +38,8 @@ enum Command {
         Vec<crate::panels::CodexEntry>,
     ),
     Disciplines(Vec<crate::panels::DisciplineEntry>),
+    Currencies(Vec<crate::panels::CurrencyEntry>),
+    AbilityTabs(Vec<crate::panels::AbilityTabEntry>),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     Effect(u32, Option<crate::game::Effect>),
@@ -307,6 +309,16 @@ impl HudThread {
         let _ = self.commands.send(Command::Disciplines(list));
     }
 
+    /// Update Currency tab entries for `getsGuiCurrency`.
+    pub fn set_currencies(&self, list: Vec<crate::panels::CurrencyEntry>) {
+        let _ = self.commands.send(Command::Currencies(list));
+    }
+
+    /// Update Ability window tabs for `getsAbilityTabNames` and `getsAbilityListByTab`.
+    pub fn set_ability_tabs(&self, tabs: Vec<crate::panels::AbilityTabEntry>) {
+        let _ = self.commands.send(Command::AbilityTabs(tabs));
+    }
+
     /// Start, restart or end (`None`) cooldown timer `id`.
     pub fn set_timer(&self, id: u32, timer: Option<crate::game::Timer>) {
         let _ = self.commands.send(Command::Timer(id, timer));
@@ -487,6 +499,7 @@ fn run(
     loop {
         let mut discrete_event = false;
         let mut any_command = false;
+        let mut pending_resize: Option<(u32, u32)> = None;
         let mut first = queued_cmd.take();
         loop {
             let cmd = match first.take() {
@@ -535,6 +548,12 @@ fn run(
                 }
                 Ok(Command::Disciplines(list)) => {
                     hud.set_disciplines(list);
+                }
+                Ok(Command::Currencies(list)) => {
+                    hud.set_currencies(list);
+                }
+                Ok(Command::AbilityTabs(tabs)) => {
+                    hud.set_ability_tabs(tabs);
                 }
                 Ok(Command::Timer(id, timer)) => {
                     hud.game().set_timer(id, timer);
@@ -605,13 +624,9 @@ fn run(
                     pending_nameplates = Some(entries);
                 }
                 Ok(Command::Resize(w, h)) => {
-                    width = w;
-                    height = h;
-                    hud.resize(w, h);
-                    if let Some(np) = nameplates.as_mut() {
-                        np.resize(w, h);
-                    }
-                    discrete_event = true;
+                    // Coalesce rapid resize bursts so we only reallocate render
+                    // targets once for the final dimensions.
+                    pending_resize = Some((w, h));
                 }
                 Ok(Command::Inspect(filter, tx)) => {
                     let items = hud.inspect_ui(filter.as_deref());
@@ -620,6 +635,17 @@ fn run(
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }
+        }
+        if let Some((w, h)) = pending_resize
+            && (w != width || h != height)
+        {
+            width = w;
+            height = h;
+            hud.resize(w, h);
+            if let Some(np) = nameplates.as_mut() {
+                np.resize(w, h);
+            }
+            discrete_event = true;
         }
         if any_command {
             last_activity = Instant::now();

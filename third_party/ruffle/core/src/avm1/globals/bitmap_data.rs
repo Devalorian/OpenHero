@@ -1371,10 +1371,19 @@ fn load_bitmap<'gc>(
             .rsplit_once(':')
             .and_then(|(_, sz)| sz.split_once(','))
             .and_then(|(ws, hs)| {
-                Some((
-                    ws.trim().parse::<u32>().ok()?,
-                    hs.trim().parse::<u32>().ok()?,
-                ))
+                let w = ws
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)?
+                    .round() as u32;
+                let h = hs
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)?
+                    .round() as u32;
+                Some((w, h))
             })
             .filter(|&(w, h)| w > 0 && h > 0 && w <= 4096 && h <= 4096)
             .unwrap_or(default_size);
