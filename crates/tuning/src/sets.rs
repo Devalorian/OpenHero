@@ -115,6 +115,14 @@ crate::tunables! {
         /// How far the player's chest turns toward a target before it stops,
         /// in degrees.
         aim_limit_degrees: f32 = 60.0,
+        /// Chance (0 to 1) that a melee parry between two lightsaber fighters
+        /// enters a paired saberlock.
+        saberlock_chance: f32 = 0.50,
+        /// Minimum seconds between saberlocks for the same fighter.
+        saberlock_cooldown: f32 = 5.0,
+        /// How long a paired saberlock holds its clash loop before breaking,
+        /// in seconds.
+        saberlock_duration: f32 = 1.2,
     }
 }
 
@@ -156,6 +164,10 @@ crate::tunables! {
         effects_volume: f32 = 0.7,
         /// How far away, in metres, an ability's sound fades to silence.
         effects_reach: f32 = 40.0,
+        /// Multiplier on locomotion footsteps and armor foley loudness (0 to 2).
+        footstep_volume: f32 = 0.45,
+        /// How far away, in metres, footsteps and armor foley fade to silence.
+        footstep_reach: f32 = 14.0,
     }
 }
 

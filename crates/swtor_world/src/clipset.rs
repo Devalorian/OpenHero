@@ -455,36 +455,310 @@ pub fn folder_clips(paths: &str, folder: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Incoming attack direction relative to the defender's facing, using SWTOR's
+/// 45° (front) and 135° (rear) impact quadrant thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpactQuadrant {
+    Front,
+    Left,
+    Right,
+    Rear,
+}
+
+impl ImpactQuadrant {
+    /// Classifies a relative yaw angle in radians (attacker direction minus
+    /// defender facing, where positive is left and 0 is directly in front).
+    pub fn from_relative_yaw(rad: f32) -> Self {
+        let deg = ((rad.to_degrees() + 180.0).rem_euclid(360.0)) - 180.0;
+        let abs = deg.abs();
+        if abs <= 45.0 {
+            ImpactQuadrant::Front
+        } else if abs >= 135.0 {
+            ImpactQuadrant::Rear
+        } else if deg > 0.0 {
+            ImpactQuadrant::Left
+        } else {
+            ImpactQuadrant::Right
+        }
+    }
+}
+
+/// SWTOR incapacitation and stun clip families (`Damage|Incapacitations`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IncapKind {
+    #[default]
+    Stun,
+    StunKneel,
+    Choke,
+    Shock,
+    Carbonize,
+    Lift,
+    Burn,
+    Blind,
+    Aural,
+    Drain,
+    Cower,
+    ForceCrush,
+    Net,
+    Neural,
+    Sick,
+}
+
+impl IncapKind {
+    /// Maps an `epp` `PlayStunAnim` action name (`DamageShock`, `SpecialDamageChoke`,
+    /// `DamageCarbonize`, etc.) to its clip family.
+    pub fn from_action_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if lower.contains("choke") {
+            Some(IncapKind::Choke)
+        } else if lower.contains("shock") || lower.contains("elect") {
+            Some(IncapKind::Shock)
+        } else if lower.contains("carbon") || lower.contains("freeze") {
+            Some(IncapKind::Carbonize)
+        } else if lower.contains("lift") || lower.contains("cyclone") || lower.contains("whirlwind") {
+            Some(IncapKind::Lift)
+        } else if lower.contains("burn") {
+            Some(IncapKind::Burn)
+        } else if lower.contains("blind") {
+            Some(IncapKind::Blind)
+        } else if lower.contains("aural") {
+            Some(IncapKind::Aural)
+        } else if lower.contains("drain") {
+            Some(IncapKind::Drain)
+        } else if lower.contains("cower") || lower.contains("fear") {
+            Some(IncapKind::Cower)
+        } else if lower.contains("crush") {
+            Some(IncapKind::ForceCrush)
+        } else if lower.contains("net") || lower.contains("ensnare") {
+            Some(IncapKind::Net)
+        } else if lower.contains("neural") || lower.contains("mind") || lower.contains("sleep") {
+            Some(IncapKind::Neural)
+        } else if lower.contains("sick") {
+            Some(IncapKind::Sick)
+        } else if lower.contains("kneel") {
+            Some(IncapKind::StunKneel)
+        } else if lower.contains("stun") || lower.contains("incap") {
+            Some(IncapKind::Stun)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the `(start, loop, end)` clip names in `humanoid/*` for `kind`.
+pub fn incap_clips(kind: IncapKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        IncapKind::Stun => ("dg_incap_stun_start", "dg_incap_stun_loop", "dg_incap_stun_end"),
+        IncapKind::StunKneel => (
+            "dg_incap_stun_kneel_enter",
+            "dg_incap_stun_kneel_loop",
+            "dg_incap_stun_kneel_end",
+        ),
+        IncapKind::Choke => (
+            "dg_incap_choke_start",
+            "dg_incap_choke_loop",
+            "dg_incap_choke_exit",
+        ),
+        IncapKind::Shock => (
+            "dg_incap_shock_start",
+            "dg_incap_shock_loop",
+            "dg_incap_shock_end",
+        ),
+        IncapKind::Carbonize => (
+            "dg_incap_carbonize_start",
+            "dg_incap_carbonize_loop",
+            "dg_incap_carbonize_end",
+        ),
+        IncapKind::Lift => (
+            "dg_incap_lift_start",
+            "dg_incap_lift_loop",
+            "dg_incap_lift_end_1",
+        ),
+        IncapKind::Burn => (
+            "dg_incap_burn_start",
+            "dg_incap_burn_loop",
+            "dg_incap_burn_end",
+        ),
+        IncapKind::Blind => (
+            "dg_incap_blind_start",
+            "dg_incap_blind_loop",
+            "dg_incap_blind_end",
+        ),
+        IncapKind::Aural => (
+            "dg_incap_aural_start",
+            "dg_incap_aural_loop",
+            "dg_incap_aural_end",
+        ),
+        IncapKind::Drain => (
+            "dg_incap_drain_start",
+            "dg_incap_drain_loop",
+            "dg_incap_drain_end",
+        ),
+        IncapKind::Cower => (
+            "dg_incap_cower_start",
+            "dg_incap_cower_loop",
+            "dg_incap_cower_end",
+        ),
+        IncapKind::ForceCrush => (
+            "dg_incap_force_crush_start",
+            "dg_incap_force_crush_loop",
+            "dg_incap_force_crush_end",
+        ),
+        IncapKind::Net => (
+            "dg_incap_net_start",
+            "dg_incap_net_loop",
+            "dg_incap_net_end",
+        ),
+        IncapKind::Neural => (
+            "dg_incap_neural_start",
+            "dg_incap_neural_loop",
+            "dg_incap_neural_end",
+        ),
+        IncapKind::Sick => (
+            "dg_incap_sick_loop",
+            "dg_incap_sick_loop",
+            "dg_incap_sick_end",
+        ),
+    }
+}
+
+/// Returns the `(start, loop, end)` clip names for a paired lightsaber lock.
+/// `side_a` selects fighter A (`a`) versus fighter B (`b`), and `variant`
+/// selects variant 1 or 2. `start` is intentionally empty because SWTOR's
+/// shipping `cb_saber_lock_start_*` files are frozen T-pose stubs; the driver
+/// blends directly into the real `loop` clip and exits via `end`.
+pub fn saber_lock_clips(side_a: bool, variant: u8) -> (String, String, String) {
+    let side = if side_a { "a" } else { "b" };
+    let v = if variant % 2 == 0 { 1 } else { 2 };
+    (
+        String::new(),
+        format!("cb_saber_lock_loop_{side}_right_{v}"),
+        format!("cb_saber_lock_end_{side}_right_{v}"),
+    )
+}
+
+/// Returns weapon block clips for active blocking (`Event::Blocked`) and
+/// shielded hits (`Event::Hit { shielded: true }`).
+pub fn block_clips(weapon: Weapon, crit: bool) -> Vec<String> {
+    let token = match weapon {
+        Weapon::Saber | Weapon::DualSaber | Weapon::Staff => weapon.token(),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if crit {
+        out.push(format!("cb_{token}_crit_block_right_1"));
+    }
+    out.push(format!("cb_{token}_block_high_right_1"));
+    out.push(format!("cb_{token}_block_low_right_1"));
+    out
+}
+
+/// Returns evade and dodge clips for ranged weapons and unarmed fighters.
+pub fn dodge_clips(weapon: Weapon, left: bool) -> Vec<String> {
+    match weapon {
+        Weapon::Pistol | Weapon::DualPistol => vec![
+            "ev_pistol_dodge_1".to_string(),
+            "ev_dodge_right_1".to_string(),
+        ],
+        Weapon::Cannon => vec![
+            "ev_bfg_dodge_right_1".to_string(),
+            "ev_dodge_right_1".to_string(),
+        ],
+        Weapon::Rifle | Weapon::Unarmed => {
+            let side = if left { "ev_dodge_normal_left" } else { "ev_dodge_normal_right" };
+            vec![
+                "ev_dodge_right_1".to_string(),
+                side.to_string(),
+            ]
+        }
+        Weapon::Saber | Weapon::DualSaber | Weapon::Staff => vec![
+            "ev_dodge_right_1".to_string(),
+        ],
+    }
+}
+
+/// Returns cover crouch idle clip for ranged weapons when taking cover.
+pub fn cover_idle_clips(weapon: Weapon) -> Vec<String> {
+    match weapon {
+        Weapon::DualPistol => vec![
+            "cb_2pistol_cover_crouch_hide_idle_1".to_string(),
+            "cb_2pistol_cover_idle_right_1".to_string(),
+        ],
+        Weapon::Pistol => vec![
+            "cb_pistol_cover_crouch_hide_idle_1".to_string(),
+            "cb_pistol_cover_idle_right_1".to_string(),
+        ],
+        Weapon::Rifle => vec![
+            "cb_rifle_cover_crouch_hide_idle_1".to_string(),
+            "cb_rifle_cover_idle_right_1".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// The clips a body holding `weapon` may defend with, best first, against
 /// an attack that played `attack` (the attacker's clip, when known).
 ///
 /// A blade parries a melee blow (`cb_saber_parry_high_right_1`) and
 /// deflects a blaster bolt (`cb_saber_deflect_high_right_1`). Bare hands
-/// parry but cannot deflect, and a gun has no defence clip at all. The
-/// game's parries and deflects are named by direction: high, low, north,
-/// south, east and west. Some attacks are named by direction too
-/// (`cb_saber_attack_east_right`). Such an attack is met by the defence of
-/// the same direction, and any other attack by a high one. [verify] that
-/// the game pairs them this way; the names are the only evidence.
+/// parry melee blows and dodge ranged shots, and gun users dodge incoming
+/// attacks with their weapon's `ev_*_dodge_*` clips.
 pub fn defence_clips(weapon: Weapon, attack: Option<&str>, ranged: bool) -> Vec<String> {
+    defence_clips_with_quadrant(weapon, attack, ranged, None)
+}
+
+/// Like [`defence_clips`], additionally using the defender's [`ImpactQuadrant`]
+/// when the attacker's clip does not name a compass direction.
+pub fn defence_clips_with_quadrant(
+    weapon: Weapon,
+    attack: Option<&str>,
+    ranged: bool,
+    quadrant: Option<ImpactQuadrant>,
+) -> Vec<String> {
     let token = match weapon {
         Weapon::Saber | Weapon::DualSaber | Weapon::Staff => weapon.token(),
         Weapon::Unarmed if !ranged => weapon.token(),
-        _ => return Vec::new(),
+        _ => {
+            let left = matches!(quadrant, Some(ImpactQuadrant::Left));
+            return dodge_clips(weapon, left);
+        }
     };
     let kind = if ranged { "deflect" } else { "parry" };
     let mut out = Vec::new();
-    let direction = attack.and_then(|clip| {
-        ["north", "south", "east", "west"]
-            .into_iter()
-            .find(|d| clip.contains(&format!("_{d}_")))
-    });
+    let direction = attack
+        .and_then(|clip| {
+            ["north", "south", "east", "west"]
+                .into_iter()
+                .find(|d| clip.contains(&format!("_{d}_")))
+        })
+        .or_else(|| match quadrant {
+            Some(ImpactQuadrant::Left) => Some("west"),
+            Some(ImpactQuadrant::Right) => Some("east"),
+            Some(ImpactQuadrant::Rear) => Some("south"),
+            _ => None,
+        });
     if let Some(d) = direction {
         out.push(format!("cb_{token}_{kind}_{d}_right"));
         out.push(format!("cb_{token}_{kind}_{d}_right_1"));
     }
     out.push(format!("cb_{token}_{kind}_high_right_1"));
     out.push(format!("cb_{token}_{kind}_low_right_1"));
+    if !ranged {
+        match weapon {
+            Weapon::Saber => {
+                out.push("cb_knight_saber_parry_1".to_string());
+                out.push("cb_consular_saber_parry_1".to_string());
+                out.push("cb_inquisitor_saber_parry_1".to_string());
+            }
+            Weapon::Staff => {
+                out.push("cb_inquisitor_pole_parry_1".to_string());
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -618,7 +892,57 @@ mod tests {
             defence_clips(Weapon::Unarmed, None, false)[0],
             "cb_unarmed_parry_high_right_1"
         );
-        assert!(defence_clips(Weapon::Unarmed, None, true).is_empty());
-        assert!(defence_clips(Weapon::Rifle, None, false).is_empty());
+        assert_eq!(
+            defence_clips(Weapon::Unarmed, None, true)[0],
+            "ev_dodge_right_1"
+        );
+        assert_eq!(
+            defence_clips(Weapon::Rifle, None, false)[0],
+            "ev_dodge_right_1"
+        );
+        assert_eq!(
+            defence_clips(Weapon::Pistol, None, true)[0],
+            "ev_pistol_dodge_1"
+        );
+        assert_eq!(
+            defence_clips(Weapon::Cannon, None, false)[0],
+            "ev_bfg_dodge_right_1"
+        );
+        assert_eq!(
+            block_clips(Weapon::Saber, true)[0],
+            "cb_saber_crit_block_right_1"
+        );
+        assert_eq!(
+            saber_lock_clips(true, 0),
+            (
+                String::new(),
+                "cb_saber_lock_loop_a_right_1".to_string(),
+                "cb_saber_lock_end_a_right_1".to_string(),
+            )
+        );
+        assert_eq!(
+            IncapKind::from_action_name("SpecialDamageChoke"),
+            Some(IncapKind::Choke)
+        );
+        assert_eq!(
+            incap_clips(IncapKind::Shock),
+            ("dg_incap_shock_start", "dg_incap_shock_loop", "dg_incap_shock_end")
+        );
+        assert_eq!(
+            ImpactQuadrant::from_relative_yaw(0.0),
+            ImpactQuadrant::Front
+        );
+        assert_eq!(
+            ImpactQuadrant::from_relative_yaw(std::f32::consts::FRAC_PI_2),
+            ImpactQuadrant::Left
+        );
+        assert_eq!(
+            ImpactQuadrant::from_relative_yaw(-std::f32::consts::FRAC_PI_2),
+            ImpactQuadrant::Right
+        );
+        assert_eq!(
+            ImpactQuadrant::from_relative_yaw(std::f32::consts::PI),
+            ImpactQuadrant::Rear
+        );
     }
 }

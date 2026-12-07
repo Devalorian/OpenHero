@@ -226,6 +226,29 @@ pub(crate) fn register_kit_clips(
             println!("ability clips {name} ({weapon}): {}", names.join(", "));
         }
         viewer_bodies::driven::set_ability_clips(def.id, clips);
+        // Extract `PlayStunAnim` and knockdown actions from the ability's `epp`
+        // scripts so stuns and knockdowns play their authored SWTOR animations.
+        if let Ok(rec_fields) = catalog.fields_by_name(install, name) {
+            let scripts = swtor_world::abilities::Ability::from_record(name, &rec_fields)
+                .with_effects(source)
+                .scripts;
+            'script_scan: for script_name in &scripts {
+                let Ok(sfields) = catalog.fields_by_name(install, script_name) else {
+                    continue;
+                };
+                let parsed = fmt_swtor::gom::epp::read(&sfields.fields);
+                for act in &parsed.actions {
+                    let low = act.action.to_ascii_lowercase();
+                    if low.contains("knockdown") || low.contains("knock_down") {
+                        viewer_bodies::driven::set_ability_knockdown(def.id);
+                    }
+                    if let Some(kind) = swtor_world::clipset::IncapKind::from_action_name(&act.action) {
+                        viewer_bodies::driven::set_ability_stun(def.id, kind);
+                        break 'script_scan;
+                    }
+                }
+            }
+        }
         let fx_total = fx_use.len() + fx_hit.len();
         if fx_total > 0 && std::env::var("OPENHERO_FX_LOG").is_ok() {
             println!("ability fx {name}: {} use, {} hit", fx_use.len(), fx_hit.len());
@@ -390,6 +413,7 @@ pub(crate) struct SoundsRead {
         Vec<Vec<swtor_world::sfx::SoundRef>>,
         Vec<Vec<swtor_world::sfx::SoundRef>>,
     )>,
+    pub(crate) combat_events: Vec<(String, Vec<swtor_world::sfx::SoundRef>)>,
     pub(crate) files: Vec<(swtor_world::sfx::SoundRef, Option<Vec<u8>>)>,
     pub(crate) started: std::time::Instant,
 }
@@ -445,7 +469,25 @@ pub(crate) fn start_sounds_build(
             }
             abilities.push((id, used, hit));
         }
-        Ok(SoundsRead { banks, abilities, files, started })
+        // Preload verified built-in combat and footstep Wwise events (up to 16
+        // variants each) so clashes, deflections, saber ignite/hum/extinguish,
+        // bodyfalls, and footsteps have full SWTOR variation with zero decode hitch.
+        let mut combat_events = Vec::new();
+        for &ev_name in swtor_world::combat_audio::ALL_COMBAT_EVENTS {
+            let mut refs = Vec::new();
+            for s in banks.event(ev_name).into_iter().flatten().take(16) {
+                if !refs.contains(&s) {
+                    refs.push(s);
+                }
+                if seen_file.insert(s) {
+                    files.push((s, banks.ogg(&install, s).ok()));
+                }
+            }
+            if !refs.is_empty() {
+                combat_events.push((ev_name.to_ascii_lowercase(), refs));
+            }
+        }
+        Ok(SoundsRead { banks, abilities, combat_events, files, started })
     });
     commands.insert_resource(SoundsBuild(task));
 }
@@ -492,6 +534,15 @@ pub(crate) fn finish_sounds_build(
         };
         let entry = (to_handles(used), to_handles(hit));
         sounds.by_ability.insert(id, entry);
+    }
+    for (ev_key, refs) in read.combat_events {
+        let handles: Vec<Handle<AudioSource>> = refs
+            .into_iter()
+            .filter_map(|s| sounds.files.get(&s).cloned().flatten())
+            .collect();
+        if !handles.is_empty() {
+            sounds.by_event.insert(ev_key, handles);
+        }
     }
     let voiced = sounds.by_ability.values().filter(|(u, h)| !u.is_empty() || !h.is_empty()).count();
     let line = format!(
@@ -1703,6 +1754,134 @@ pub(crate) fn step_fx_sound_fades(
     }
 }
 
+/// Marks a looping combat audio entity (lightsaber hum or saberlock clash loop)
+/// so it can be cleanly despawned when the blade extinguishes or the lock ends.
+#[derive(Component)]
+pub(crate) struct CombatLoopSound {
+    pub(crate) owner: EntityId,
+    pub(crate) kind: viewer_bodies::driven::LoopKind,
+}
+
+/// Drains `viewer_bodies::driven::CombatSoundQueue` and plays 3D-attenuated
+/// combat and footstep Wwise events (including looping saber hum and saberlock
+/// clash loops).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn play_combat_sounds(
+    mut commands: Commands,
+    mut queue: ResMut<viewer_bodies::driven::CombatSoundQueue>,
+    sounds: Option<Res<viewer_music::sfx::AbilitySounds>>,
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
+    loops: Query<(Entity, &CombatLoopSound)>,
+    mut rng: Local<u64>,
+    mut last_pick: Local<std::collections::HashMap<String, usize>>,
+) {
+    if queue.0.is_empty() {
+        return;
+    }
+    let events = std::mem::take(&mut queue.0);
+    let Some(sounds) = sounds else {
+        return;
+    };
+    if !viewer_music::music_enabled() {
+        return;
+    }
+    let tune = viewer::tune::Music::current();
+    let ear = camera.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
+    let mut count = playing.iter().count();
+    if *rng == 0 {
+        *rng = 0x9e37_79b9_7f4a_7c15;
+    }
+    for ev in events {
+        if let Some((owner, kind)) = ev.stop_loop {
+            for (ent, tag) in &loops {
+                if tag.owner == owner && tag.kind == kind {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            if ev.event.is_empty() {
+                continue;
+            }
+        }
+        if ev.event.is_empty() || count >= viewer_music::sfx::MOST_SOUNDS {
+            continue;
+        }
+        let key = ev.event.to_ascii_lowercase();
+        let Some(choices) = sounds.by_event.get(&key) else {
+            continue;
+        };
+        if choices.is_empty() {
+            continue;
+        }
+        let is_loco = matches!(
+            ev.event,
+            swtor_world::combat_audio::FOOTSTEP_RUN
+                | swtor_world::combat_audio::FOOTSTEP_WALK
+                | swtor_world::combat_audio::ARMOR_FOLEY
+                | swtor_world::combat_audio::BODY_LAND
+        );
+        let reach = if is_loco {
+            tune.footstep_reach.max(1.0)
+        } else {
+            tune.effects_reach.max(1.0)
+        };
+        let loco_scale = if is_loco {
+            tune.footstep_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let dist = ev.at.distance(ear);
+        let fade = (1.0 - dist / reach).clamp(0.0, 1.0);
+        let vol = (tune.effects_volume * ev.gain * loco_scale * fade * fade).clamp(0.0, 1.5);
+        if vol <= 0.01 {
+            continue;
+        }
+        *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let mut pick = ((*rng >> 32) as usize) % choices.len();
+        if choices.len() > 1 && last_pick.get(&key).copied() == Some(pick) {
+            pick = (pick + 1) % choices.len();
+        }
+        last_pick.insert(key, pick);
+        let handle = choices[pick].clone();
+        // Match SWTOR's authored +-80 cents pitch variation and subtle gain
+        // jitter on locomotion footsteps and foley so strides do not sound
+        // repetitive.
+        let (speed, jitter_vol) = if is_loco {
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u1 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u2 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            let speed = 0.955 + u1 * 0.092;
+            let v = (vol * (0.88 + u2 * 0.24)).clamp(0.0, 1.5);
+            (speed, v)
+        } else {
+            (1.0, vol)
+        };
+        if let Some((owner, kind)) = ev.start_loop {
+            for (ent, tag) in &loops {
+                if tag.owner == owner && tag.kind == kind {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            commands.spawn((
+                viewer_music::sfx::AbilitySound,
+                CombatLoopSound { owner, kind },
+                AudioPlayer(handle),
+                PlaybackSettings::LOOP.with_volume(bevy::audio::Volume::Linear(jitter_vol)),
+            ));
+        } else {
+            commands.spawn((
+                viewer_music::sfx::AbilitySound,
+                AudioPlayer(handle),
+                PlaybackSettings::DESPAWN
+                    .with_volume(bevy::audio::Volume::Linear(jitter_vol))
+                    .with_speed(speed),
+            ));
+        }
+        count += 1;
+    }
+}
+
 /// Reads the sounds of every ability in `kit` that has none yet, turning
 /// each sound file into an audio asset once.
 pub(crate) fn load_kit_sounds(
@@ -1843,6 +2022,29 @@ pub(crate) fn spawn_enemy(
                 ability_clips_and_fx(install, &armory.catalog, &source, table, name, weapon);
             if !clips.is_empty() {
                 viewer_bodies::driven::set_ability_clips(def.id, clips);
+            }
+            if let Ok(rec_fields) = armory.catalog.fields_by_name(install, name) {
+                let scripts = swtor_world::abilities::Ability::from_record(name, &rec_fields)
+                    .with_effects(&source)
+                    .scripts;
+                'script_scan: for script_name in &scripts {
+                    let Ok(sfields) = armory.catalog.fields_by_name(install, script_name) else {
+                        continue;
+                    };
+                    let parsed = fmt_swtor::gom::epp::read(&sfields.fields);
+                    for act in &parsed.actions {
+                        let low = act.action.to_ascii_lowercase();
+                        if low.contains("knockdown") || low.contains("knock_down") {
+                            viewer_bodies::driven::set_ability_knockdown(def.id);
+                        }
+                        if let Some(kind) =
+                            swtor_world::clipset::IncapKind::from_action_name(&act.action)
+                        {
+                            viewer_bodies::driven::set_ability_stun(def.id, kind);
+                            break 'script_scan;
+                        }
+                    }
+                }
             }
             viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
             viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
@@ -2010,9 +2212,29 @@ pub(crate) fn ability_sounds(
             continue;
         };
         let landing = !own.contains(&script);
-        for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
+        let parsed = fmt_swtor::gom::epp::read(&fields.fields);
+        for fx in &parsed.effects {
             let on_hit = landing || swtor_world::sfx::plays_on_hit(fx.trigger);
-            for event in swtor_world::sfx::effect_sounds(install, &fx) {
+            let conds = parsed
+                .step_conditions
+                .iter()
+                .find(|(s, _)| *s == fx.step)
+                .map(|(_, c)| c.as_slice())
+                .unwrap_or(&[]);
+            let bucket = swtor_world::combat_audio::outcome_bucket(conds, on_hit);
+            // Outcome-gated deflection, parry, dodge, and resist sounds are
+            // played when those outcomes actually happen rather than on every
+            // ordinary hit or cast.
+            if matches!(
+                bucket,
+                swtor_world::combat_audio::OutcomeBucket::Parry
+                    | swtor_world::combat_audio::OutcomeBucket::Deflect
+                    | swtor_world::combat_audio::OutcomeBucket::Dodge
+                    | swtor_world::combat_audio::OutcomeBucket::Resist
+            ) {
+                continue;
+            }
+            for event in swtor_world::sfx::effect_sounds(install, fx) {
                 // The same event in two scripts (Force Leap's charged and
                 // uncharged copies) plays once.
                 if !seen.insert((event.to_ascii_lowercase(), on_hit)) {

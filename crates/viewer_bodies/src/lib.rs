@@ -20,6 +20,7 @@ pub mod fx_batches;
 pub mod fx_budget;
 pub mod fx_eval;
 pub mod projectile_oracle;
+pub mod saberlock;
 
 use bevy::prelude::*;
 use play::EntityId;
@@ -52,6 +53,8 @@ impl Plugin for BodiesPlugin {
             .init_resource::<driven::Asks>()
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
+            .init_resource::<driven::CombatSoundQueue>()
+            .init_resource::<saberlock::SaberLocks>()
             .init_resource::<blaster::BlasterBatchSystem>()
             .init_resource::<fx_batches::FxTrailBatches>()
             .init_resource::<fx_batches::FxLightningBatches>()
@@ -3431,17 +3434,30 @@ pub fn animate_skinned_bodies(
     mut locked: ResMut<driven::PlayerLocked>,
     walk: Res<Walk>,
     mut pending: Local<driven::Pending>,
-    // Each attacker's weapon kind (whether it shoots), the clip of its
-    // latest ability, and whether that clip strikes with the weapon (it has
-    // a blow or a shot), which a defender's choice of defence reads.
-    mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>, bool)>>,
-    mut bolts: ResMut<driven::Bolts>,
+    // Each attacker's weapon kind (whether it shoots, whether it is a blade),
+    // the clip of its latest ability, and whether that clip strikes with the
+    // weapon (it has a blow or a shot), which a defender's choice of defence reads.
+    mut attackers: Local<std::collections::HashMap<EntityId, (bool, bool, Option<String>, bool)>>,
+    (mut bolts, mut saber_locks, mut combat_sounds): (
+        ResMut<driven::Bolts>,
+        ResMut<saberlock::SaberLocks>,
+        ResMut<driven::CombatSoundQueue>,
+    ),
     mut stats: Local<AnimStats>,
 ) {
     static STATS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let stats_on =
         *STATS_ON.get_or_init(|| std::env::var("OPENHERO_ANIM_STATS").is_ok_and(|v| v == "1"));
     let t_all = std::time::Instant::now();
+    let dt_frame = time.delta_secs().clamp(0.0, 0.1);
+    for (a, b) in saber_locks.tick(dt_frame) {
+        combat_sounds
+            .0
+            .push(driven::CombatSoundEvent::stop_loop(a, driven::LoopKind::SaberLock));
+        combat_sounds
+            .0
+            .push(driven::CombatSoundEvent::stop_loop(b, driven::LoopKind::SaberLock));
+    }
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
     let asked = pending.due(std::mem::take(&mut asks.0), time.delta_secs());
@@ -3563,33 +3579,183 @@ pub fn animate_skinned_bodies(
             && !in_cutscene
         {
             let id = sim.map(|b| b.0);
+            let my_pos = transform.translation;
+            let my_fwd = transform.rotation * Vec3::Z;
+            let my_yaw = my_fwd.x.atan2(my_fwd.z);
+            let is_blade = matches!(
+                d.driver.weapon,
+                swtor_world::clipset::Weapon::Saber
+                    | swtor_world::clipset::Weapon::DualSaber
+                    | swtor_world::clipset::Weapon::Staff
+            );
+            let quadrant_from = |by: EntityId| -> Option<swtor_world::clipset::ImpactQuadrant> {
+                let attacker = game.world.unit(by)?;
+                let atk_pos = to_bevy(attacker.position);
+                let delta = atk_pos - my_pos;
+                if delta.xz().length_squared() < 1e-4 {
+                    return None;
+                }
+                let atk_yaw = delta.x.atan2(delta.z);
+                Some(swtor_world::clipset::ImpactQuadrant::from_relative_yaw(
+                    atk_yaw - my_yaw,
+                ))
+            };
             for (who, ask, lands_in) in &asked {
+                if Some(*who) == id
+                    && let driven::Ask::Block { by, crit } = *ask
+                {
+                    let (ranged, _, attack, _) = attackers
+                        .get(&by)
+                        .cloned()
+                        .unwrap_or((false, false, None, true));
+                    let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
+                    let chosen = d
+                        .block(&mut bank, install, &body.set, lands_in, crit)
+                        .or_else(|| {
+                            d.defend_with_quadrant(
+                                &mut bank,
+                                install,
+                                &body.set,
+                                lands_in,
+                                attack.as_deref(),
+                                ranged,
+                                quadrant_from(by),
+                            )
+                        });
+                    if chosen.is_some() {
+                        for (ev, gain) in swtor_world::combat_audio::defence_outcome_sounds(
+                            d.driver.weapon,
+                            ranged,
+                            true,
+                        ) {
+                            combat_sounds
+                                .0
+                                .push(driven::CombatSoundEvent::one_shot(ev, my_pos, gain));
+                        }
+                    }
+                    continue;
+                }
                 if Some(*who) == id
                     && let driven::Ask::Defend { by, hit } = *ask
                 {
-                    let (ranged, attack, weapon_blow) =
-                        attackers.get(&by).cloned().unwrap_or((false, None, true));
+                    let (ranged, attacker_blade, attack, weapon_blow) = attackers
+                        .get(&by)
+                        .cloned()
+                        .unwrap_or((false, false, None, true));
                     let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
                     // A critical blow always shows, and so does a Force or
-                    // tech attack, which has no blade or bolt to meet. Any
-                    // other blow is met by the blade when the body has a
-                    // defence to play.
-                    let chosen = if hit == Some(true) || !weapon_blow {
+                    // tech attack, which has no blade or bolt to meet. A true
+                    // `Event::Defended` (`hit.is_none()`) always plays a parry,
+                    // deflect, or dodge for any weapon.
+                    let can_defend =
+                        hit.is_none() || (hit != Some(true) && weapon_blow && is_blade);
+                    // Paired saberlock between two lightsaber fighters in melee.
+                    let anim_tune = viewer::tune::Animation::current();
+                    let in_melee = game
+                        .world
+                        .unit(by)
+                        .is_some_and(|u| to_bevy(u.position).distance(my_pos) <= 3.5);
+                    if can_defend
+                        && !ranged
+                        && is_blade
+                        && attacker_blade
+                        && in_melee
+                        && !d.driver.dead()
+                        && !d.driver.stunned()
+                        && let Some(variant) = saber_locks.try_start(
+                            by,
+                            *who,
+                            anim_tune.saberlock_chance,
+                            anim_tune.saberlock_cooldown,
+                            anim_tune.saberlock_duration,
+                        )
+                    {
+                        let hold = anim_tune.saberlock_duration.max(0.4);
+                        let lock_wait = driven::Wait::Seconds((lands_in - 0.05).max(0.0));
+                        asks.0.push((
+                            by,
+                            driven::Ask::SaberLock {
+                                side_a: true,
+                                variant,
+                                hold,
+                            },
+                            lock_wait,
+                        ));
+                        asks.0.push((
+                            *who,
+                            driven::Ask::SaberLock {
+                                side_a: false,
+                                variant,
+                                hold,
+                            },
+                            lock_wait,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                            swtor_world::combat_audio::SABER_CLASH,
+                            my_pos,
+                            0.9,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::start_loop(
+                            *who,
+                            driven::LoopKind::SaberLock,
+                            swtor_world::combat_audio::SABER_LOCK_LOOP,
+                            my_pos,
+                            0.65,
+                        ));
+                        continue;
+                    }
+                    let chosen = if !can_defend {
                         None
                     } else {
-                        d.defend(
+                        d.defend_with_quadrant(
                             &mut bank,
                             install,
                             &body.set,
                             lands_in,
                             attack.as_deref(),
                             ranged,
+                            quadrant_from(by),
                         )
                     };
-                    if chosen.is_none()
-                        && let Some(crit) = hit
-                    {
-                        asks.0.push((*who, driven::Ask::Hurt { crit }, driven::Wait::Seconds(lands_in)));
+                    if chosen.is_some() {
+                        for (ev, gain) in swtor_world::combat_audio::defence_outcome_sounds(
+                            d.driver.weapon,
+                            ranged,
+                            false,
+                        ) {
+                            combat_sounds
+                                .0
+                                .push(driven::CombatSoundEvent::one_shot(ev, my_pos, gain));
+                        }
+                        // Visually ricochet deflected blaster bolts off the blade.
+                        if ranged && is_blade {
+                            let from_blade = my_pos + Vec3::Y * 1.25 + my_fwd * 0.45;
+                            let side = if by.0.wrapping_add(who.0).is_multiple_of(2) {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            let right = Vec3::new(my_fwd.z, 0.0, -my_fwd.x);
+                            let ricochet_dir =
+                                (my_fwd * 0.65 + right * (0.65 * side) + Vec3::Y * 0.35)
+                                    .normalize_or_zero();
+                            bolts.0.push(driven::BoltRequest {
+                                muzzle: None,
+                                fallback_from: from_blade,
+                                to: from_blade + ricochet_dir * 16.0,
+                                wait_secs: lands_in,
+                                config_id: blaster::DEFAULT_BLASTER_CONFIG_ID,
+                                caster: None,
+                                target: None,
+                                ability: None,
+                            });
+                        }
+                    } else if let Some(crit) = hit {
+                        asks.0.push((
+                            *who,
+                            driven::Ask::Hurt { crit },
+                            driven::Wait::Seconds(lands_in),
+                        ));
                     }
                     if driven::driver_log_enabled() {
                         match chosen {
@@ -3609,6 +3775,26 @@ pub fn animate_skinned_bodies(
                     continue;
                 }
                 if Some(*who) == id {
+                    if matches!(
+                        ask,
+                        driven::Ask::Die | driven::Ask::Stun { .. } | driven::Ask::KnockDown { .. }
+                    ) && let Some((a, b)) = saber_locks.break_for(*who)
+                    {
+                        let other = if a == *who { b } else { a };
+                        asks.0.push((
+                            other,
+                            driven::Ask::BreakSaberLock,
+                            driven::Wait::Seconds(0.0),
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                            a,
+                            driven::LoopKind::SaberLock,
+                        ));
+                        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                            b,
+                            driven::LoopKind::SaberLock,
+                        ));
+                    }
                     d.ask(*ask, &mut bank, install, &body.set);
                     if matches!(ask, driven::Ask::Ability(_)) {
                         pending.strike(*who, d.strike);
@@ -3616,13 +3802,16 @@ pub fn animate_skinned_bodies(
                             *who,
                             (
                                 driven::shoots(d.driver.weapon),
+                                is_blade,
                                 d.ability_clip.clone(),
                                 // A gun's fire clip is a shot even when it marks no
                                 // firing frame (`cb_rifle_fire_2` marks none).
                                 d.strike.is_some()
                                     || d.fire.is_some()
                                     || (driven::shoots(d.driver.weapon)
-                                        && d.ability_clip.as_deref().is_some_and(|c| c.contains("_fire"))),
+                                        && d.ability_clip
+                                            .as_deref()
+                                            .is_some_and(|c| c.contains("_fire"))),
                             ),
                         );
                         if driven::driver_log_enabled() {
@@ -3721,6 +3910,95 @@ pub fn animate_skinned_bodies(
             // The drawn body's yaw, so a turn in place follows what is seen.
             let facing = player.then_some(game.body_yaw);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
+            // Emit clip-event combat and landing sounds from full/upper layers.
+            for ev_id in d.drain_layer_events(&mut bank, install, &body.set) {
+                if let Some((w_ev, gain)) =
+                    swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
+                {
+                    combat_sounds
+                        .0
+                        .push(driven::CombatSoundEvent::one_shot(w_ev, my_pos, gain));
+                }
+            }
+            // Emit locomotion footsteps when moving on the ground without a
+            // full-body override clip.
+            if motion.moving
+                && motion.grounded
+                && !d.driver.dead()
+                && d.pose.as_ref().is_none_or(|p| p.full.is_none())
+            {
+                let role = if motion.running {
+                    swtor_world::clipset::Role::RunForward
+                } else {
+                    swtor_world::clipset::Role::WalkForward
+                };
+                let clip_name = d
+                    .sets()
+                    .clip(d.driver.stance(), role)
+                    .unwrap_or("mv_run_forward")
+                    .to_string();
+                let loaded = bank.clip(install, &body.set.folder, &body.set.skeleton, &clip_name);
+                let clip_len = loaded
+                    .as_ref()
+                    .map_or(0.8, |l| l.clip.length.max(0.1));
+                let cur_t = body.phase * clip_len;
+                let prev_t = match &d.prev_loco_time {
+                    Some((prev_name, t)) if prev_name == &clip_name => *t,
+                    _ => cur_t,
+                };
+                let mut fired_fs = false;
+                if let Some(loaded) = loaded.as_ref() {
+                    let has_fs = loaded.events.iter().any(|(id, _)| {
+                        matches!(
+                            *id,
+                            fmt_swtor::aam::FS_LEFT_TOE_RUN
+                                | fmt_swtor::aam::FS_RIGHT_TOE_RUN
+                                | fmt_swtor::aam::FS_LEFT_TOE_WALK
+                                | fmt_swtor::aam::FS_RIGHT_TOE_WALK
+                        )
+                    });
+                    if has_fs {
+                        for ev_id in loaded.events_between(prev_t, cur_t, true) {
+                            if let Some((w_ev, gain)) =
+                                swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
+                            {
+                                combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                                    w_ev, my_pos, gain,
+                                ));
+                                fired_fs = true;
+                            }
+                        }
+                    } else {
+                        // Fallback phase-based footsteps at 25% and 75% of stride.
+                        let p0 = prev_t / clip_len;
+                        let p1 = cur_t / clip_len;
+                        let crossed = |mark: f32| {
+                            if p1 >= p0 {
+                                p0 < mark && p1 >= mark
+                            } else {
+                                p0 < mark || p1 >= mark
+                            }
+                        };
+                        if crossed(0.25) || crossed(0.75) {
+                            let (ev, gain) = if motion.running {
+                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.10)
+                            } else {
+                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.06)
+                            };
+                            combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                                ev,
+                                my_pos,
+                                gain,
+                            ));
+                            fired_fs = true;
+                        }
+                    }
+                }
+                let _ = fired_fs;
+                d.prev_loco_time = Some((clip_name, cur_t));
+            } else {
+                d.prev_loco_time = None;
+            }
             // What each due defence did, for the log.
             let done = std::mem::take(&mut d.driver.defences);
             if !done.is_empty() && driven::driver_log_enabled() {
@@ -3754,6 +4032,11 @@ pub fn animate_skinned_bodies(
                 1.0 + (ratio - 1.0).max(0.0) * viewer::tune::Movement::current().sprint_clip_speedup
             });
             body.phase = (body.phase + dt * pace / length) % 1.0;
+        } else if sim.is_some() || driven.is_some() {
+            // Combat units and driven NPCs blend between idle (~3 s) and run
+            // (~0.7 s) clips; integrating phase incrementally avoids dividing
+            // total elapsed `clock.phase` by a changing `length`.
+            body.phase = (body.phase + dt / length) % 1.0;
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }
@@ -5227,24 +5510,58 @@ impl TestPlayers {
 pub fn saber_blades(
     time: Res<Time>,
     game: Res<Game>,
-    bodies: Query<(&SkinnedBody, &driven::Driven)>,
+    bodies: Query<(Entity, &SkinnedBody, Option<&Body>, &GlobalTransform, &driven::Driven)>,
     mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
+    mut combat_sounds: ResMut<driven::CombatSoundQueue>,
+    mut was_lit: Local<std::collections::HashMap<Entity, bool>>,
 ) {
     if game.talk.is_some() {
         return;
     }
     let dt = time.delta_secs();
-    for (body, d) in &bodies {
+    for (ent, body, sim, xf, d) in &bodies {
         let on = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
             && !d.driver.dead();
+        let mut has_blade = false;
         for piece in &body.melee_pieces {
             if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                has_blade = true;
                 let shows = blade.step(on, dt, &mut transform);
                 *visibility = if shows {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
                 };
+            }
+        }
+        if has_blade {
+            let prev = was_lit.insert(ent, on).unwrap_or(false);
+            if on != prev {
+                let pos = xf.translation();
+                let owner = sim.map_or(EntityId(0), |b| b.0);
+                if on {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::SABER_IGNITE,
+                        pos,
+                        0.75,
+                    ));
+                    combat_sounds.0.push(driven::CombatSoundEvent::start_loop(
+                        owner,
+                        driven::LoopKind::SaberHum,
+                        swtor_world::combat_audio::SABER_HUM_LOOP,
+                        pos,
+                        0.126,
+                    ));
+                } else {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::SABER_EXTINGUISH,
+                        pos,
+                        0.70,
+                    ));
+                    combat_sounds
+                        .0
+                        .push(driven::CombatSoundEvent::stop_loop(owner, driven::LoopKind::SaberHum));
+                }
             }
         }
     }

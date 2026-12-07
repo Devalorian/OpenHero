@@ -282,7 +282,7 @@ fn main() {
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
     .add_systems(
         Update,
-        (play_fx_sounds, step_fx_sound_fades)
+        (play_fx_sounds, play_combat_sounds, step_fx_sound_fades)
             .chain()
             .in_set(Stage::Audio)
             .after(MusicSet),
