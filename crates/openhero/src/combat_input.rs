@@ -1806,7 +1806,7 @@ pub(crate) fn step(
             } else {
                 collision.step(body, &mut fw.motion, bevy_to_area(delta), time.delta_secs());
             }
-            fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 1e-3;
+            fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 0.02;
             let feet = area_to_bevy(fw.motion.feet);
             u.position = viewer::from_bevy(feet).map(|x| x.round() as i32);
         }
