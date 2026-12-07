@@ -2740,6 +2740,7 @@ impl FlashHud {
         if !player.needs_render() {
             return None;
         }
+        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
@@ -2757,6 +2758,7 @@ impl FlashHud {
         if !player.needs_render() {
             return None;
         }
+        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
