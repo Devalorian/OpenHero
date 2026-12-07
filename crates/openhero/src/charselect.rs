@@ -340,6 +340,8 @@ fn save(toon: &Toon) {
 
 fn delete(toon: &Toon) {
     if let Some(path) = toon_path(toon.id) {
+        // Their quest log goes with them.
+        let _ = std::fs::remove_file(path.with_extension("quests"));
         let _ = std::fs::remove_file(path);
     }
     // A look kept in the roster folder goes with its character; the
