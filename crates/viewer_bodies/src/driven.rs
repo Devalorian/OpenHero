@@ -973,7 +973,10 @@ impl Driven {
                 hold,
             } => {
                 let (s, l, e) = swtor_world::clipset::saber_lock_clips(side_a, variant);
-                extra_clips.extend([s.clone(), l.clone(), e.clone()]);
+                if !s.is_empty() {
+                    extra_clips.push(s.clone());
+                }
+                extra_clips.extend([l.clone(), e.clone()]);
                 Request::SaberLock {
                     start: s,
                     loop_clip: l,
