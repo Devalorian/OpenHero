@@ -184,6 +184,7 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         crate::area_stream::PendingAreaBuild,
         crate::area_stream::RevealArea,
         crate::area_stream::AreaChoice,
+        crate::grass::GrassField,
     );
     world.insert_resource(viewer::Walk::default());
     // Resources every run keeps that the area filled: emptied, not taken.
@@ -234,6 +235,31 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
     gone
 }
 
+/// Takes the current area away before another loads, and says so.
+fn leave_area(world: &mut World, next: &str) {
+    let before = world.entities().len();
+    let gone = unload_area(world);
+    world.get_resource_or_insert_with(AreaGeneration::default).0 += 1;
+    eprintln!(
+        "area switch: {gone} of the old area's entities taken away ({before} -> {} in all), loading {next}",
+        world.entities().len(),
+    );
+    if debug() {
+        report(world, "after unload");
+    }
+}
+
+/// Leaves the current area for the start of `class`'s story, which is read
+/// behind the loading screen and then loaded, as a run started with
+/// `OPENHERO_STORY` does.
+pub(crate) fn switch_to_story(world: &mut World, class: String) {
+    leave_area(world, &format!("the {class} story"));
+    let mut queue = bevy::ecs::world::CommandQueue::default();
+    let mut commands = Commands::new(&mut queue, world);
+    crate::area_stream::begin_story(&mut commands, class);
+    queue.apply(world);
+}
+
 /// Leaves the current area for `choice`: takes the old one away, then loads
 /// the new one through the loading screen, as the first area loaded.
 pub(crate) fn switch_area(
@@ -241,17 +267,7 @@ pub(crate) fn switch_area(
     choice: crate::area_stream::AreaChoice,
     name: Option<String>,
 ) {
-    let before = world.entities().len();
-    let gone = unload_area(world);
-    world.get_resource_or_insert_with(AreaGeneration::default).0 += 1;
-    eprintln!(
-        "area switch: {gone} of the old area's entities taken away ({before} -> {} in all), loading {}",
-        world.entities().len(),
-        choice.id
-    );
-    if debug() {
-        report(world, "after unload");
-    }
+    leave_area(world, &choice.id);
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
     let mut queue = bevy::ecs::world::CommandQueue::default();
     let mut commands = Commands::new(&mut queue, world);

@@ -23,7 +23,7 @@
 //! character select's list under the name typed, and starts them.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use bevy::prelude::*;
@@ -53,6 +53,59 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Counts the times the creator has opened this run. Its systems keep what
+/// they last showed and sent, and start again when it changes.
+static SESSION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the creator opened again since `seen` (which is brought up to
+/// date): the caller forgets what it kept.
+fn new_session(seen: &mut u32) -> bool {
+    let now = SESSION.load(Ordering::Relaxed);
+    let changed = *seen != now;
+    *seen = now;
+    changed
+}
+
+/// Opens SWTOR's creator in this run, from nothing: no picks, no crawl
+/// waiting. The caller loads the front end and starts the creator's movie.
+pub(crate) fn activate() {
+    if let Ok(mut p) = PICKS.lock() {
+        *p = None;
+    }
+    if let Ok(mut i) = INBOX.lock() {
+        i.clear();
+    }
+    if let Ok(mut c) = CRAWL.lock() {
+        *c = None;
+    }
+    CRAWLING.store(false, Ordering::Relaxed);
+    ZOOM.store(false, Ordering::Relaxed);
+    TURN.store_f32(0.0);
+    SESSION.fetch_add(1, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Relaxed);
+    // The install is read off the main thread while the area loads.
+    std::thread::spawn(|| {
+        data();
+    });
+    flash_hud::set_answerer(answer);
+}
+
+/// Leaves the creator: its screen closes and the movie's calls are no
+/// longer answered here.
+pub(crate) fn deactivate(world: &mut World) {
+    ACTIVE.store(false, Ordering::Relaxed);
+    CRAWLING.store(false, Ordering::Relaxed);
+    if let Ok(mut i) = INBOX.lock() {
+        i.clear();
+    }
+    flash_hud::clear_answerer();
+    world.remove_resource::<creator::CreatorRequest>();
+    world.remove_resource::<creator::CreatorScreen>();
+    if let Some(mut game) = world.get_resource_mut::<Game>() {
+        game.creating = false;
+    }
 }
 
 /// One origin story, as the movie lists it. Its texts are entries of the
@@ -1089,12 +1142,7 @@ pub(crate) fn prepare(_ship: &str) -> bool {
         std::env::remove_var("OPENHERO_PLAYER");
         std::env::remove_var("OPENHERO_STORY");
     }
-    ACTIVE.store(true, Ordering::Relaxed);
-    // The install is read off the main thread while the area loads.
-    std::thread::spawn(|| {
-        data();
-    });
-    flash_hud::set_answerer(answer);
+    activate();
     flash_hud::use_root(flash_hud::CHARACTER_CREATE_ROOT);
     eprintln!("character creator: SWTOR's creator");
     true
@@ -1120,9 +1168,8 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
 
 /// Asks for the creator screen once, so the preview is built as soon as
 /// the area is in.
-pub(crate) fn open(mut commands: Commands, mut asked: Local<bool>) {
-    if active() && !*asked {
-        *asked = true;
+pub(crate) fn open(mut commands: Commands, mut seen: Local<u32>) {
+    if active() && new_session(&mut seen) {
         commands.insert_resource(creator::CreatorRequest);
     }
 }
@@ -1264,15 +1311,18 @@ pub(crate) fn act(
     overlay: Option<Res<Overlay>>,
     mut screen: Option<ResMut<creator::CreatorScreen>>,
     time: Res<Time>,
-    mut exit: MessageWriter<AppExit>,
     mut synced: Local<Option<(u32, u32, u32, usize, usize)>>,
     mut faces: Local<Option<(u64, Draft)>>,
     mut commands: Commands,
     mut audio: ResMut<Assets<AudioSource>>,
     mut voice: Local<Option<Entity>>,
+    mut seen: Local<u32>,
 ) {
     if !active() {
         return;
+    }
+    if new_session(&mut seen) {
+        (*synced, *faces, *voice) = (None, None, None);
     }
     let inbox: Vec<(String, Vec<Value>)> = INBOX
         .lock()
@@ -1295,9 +1345,7 @@ pub(crate) fn act(
                 }
             }
             "ccsRequestCancel" => {
-                if crate::charselect::restart_to_select() {
-                    exit.write(AppExit::Success);
-                }
+                commands.queue(|world: &mut World| crate::charselect::creator_to_select(world));
             }
             // A slider moved: the value (from 1), then the slider.
             "cmdFrSliderChanged" | "ccsSliderChanged" | "ccsBodyTypeSliderChanged" => {
@@ -1762,10 +1810,14 @@ pub(crate) fn film(
     mut glide: Local<Option<Glide>>,
     mut aimed: Local<Option<(u32, u32, u32, bool)>>,
     mut logged_facing: Local<Option<usize>>,
+    mut seen: Local<u32>,
 ) {
     let (true, Some(screen)) = (active(), screen.as_deref_mut()) else {
         return;
     };
+    if new_session(&mut seen) {
+        (*glide, *aimed, *logged_facing) = (None, None, None);
+    }
     let p = picks();
     let now = time.elapsed_secs();
     let view = ZOOM.load(Ordering::Relaxed);
@@ -2283,10 +2335,15 @@ pub(crate) fn preview(
     places: Query<&GlobalTransform>,
     mut aims: Query<&mut Transform, With<PreviewTarget>>,
     mut aim: Local<Option<Entity>>,
+    mut seen: Local<u32>,
 ) {
     let (true, Some(screen)) = (active(), screen) else {
         return;
     };
+    if new_session(&mut seen) {
+        *showing = Showing::default();
+        *aim = None;
+    }
     let p = picks();
     let now = time.elapsed_secs();
     let Some((entity, _, mut body)) = bodies.iter_mut().find(|(_, b, _)| b.0 == sim::demo::PLAYER)
@@ -2573,7 +2630,6 @@ pub(crate) fn crawl(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     time: Res<Time>,
-    mut exit: MessageWriter<AppExit>,
     mut playing: Local<Option<Crawl>>,
     sounding: Query<Entity, With<AudioPlayer>>,
     mut music: ResMut<viewer_music::MusicPlayer>,
@@ -2612,9 +2668,7 @@ pub(crate) fn crawl(
             }
             other => {
                 eprintln!("character creator: no crawl ({:?})", other.map(|r| r.err()));
-                if crate::charselect::launch_id(toon) {
-                    exit.write(AppExit::Success);
-                }
+                crate::charselect::play_id(&mut commands, toon);
                 return;
             }
         };
@@ -2759,8 +2813,7 @@ pub(crate) fn crawl(
             commands.entity(p).try_despawn();
         }
         *playing = None;
-        if crate::charselect::launch_id(toon) {
-            exit.write(AppExit::Success);
-        }
+        CRAWLING.store(false, Ordering::Relaxed);
+        crate::charselect::play_id(&mut commands, toon);
     }
 }

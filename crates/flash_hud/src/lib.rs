@@ -777,6 +777,13 @@ pub fn set_answerer(answerer: impl FnMut(&str, &[Value]) -> Option<Value> + Send
     }
 }
 
+/// Stops answering the movie's calls with the host's answerer.
+pub fn clear_answerer() {
+    if let Ok(mut slot) = ANSWERER.lock() {
+        *slot = None;
+    }
+}
+
 fn host_answer(name: &str, args: &[Value]) -> Option<Value> {
     if let Ok(mut slot) = ANSWERER.lock()
         && let Some(answer) = slot.as_mut().and_then(|f| f(name, args))
@@ -1550,7 +1557,7 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, None, chosen_root())
+        Self::new_internal(Some(install), width, height, font_swf, None, chosen_root())
     }
 
     /// Start another of the game's root movies instead of the HUD: the
@@ -1563,7 +1570,7 @@ impl FlashHud {
         font_swf: Option<Vec<u8>>,
         root: &str,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, None, root)
+        Self::new_internal(Some(install), width, height, font_swf, None, root)
     }
 
     /// [`FlashHud::new_root`] on the host's shared `wgpu` device.
@@ -1575,7 +1582,20 @@ impl FlashHud {
         gpu: SharedGpu,
         root: &str,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, Some(gpu), root)
+        Self::new_internal(Some(install), width, height, font_swf, Some(gpu), root)
+    }
+
+    /// Another root movie in a process that has started one already (the
+    /// game's data is read once and shared): how the front end changes
+    /// from character select to the creator or the HUD while it runs.
+    pub fn reopen_root(
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        gpu: Option<SharedGpu>,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(None, width, height, font_swf, gpu, root)
     }
 
     /// Start the HUD on a host-provided shared `wgpu` device so rendered
@@ -1587,11 +1607,11 @@ impl FlashHud {
         font_swf: Option<Vec<u8>>,
         gpu: SharedGpu,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, Some(gpu), chosen_root())
+        Self::new_internal(Some(install), width, height, font_swf, Some(gpu), chosen_root())
     }
 
     fn new_internal(
-        install: tor_vfs::Install,
+        install: Option<tor_vfs::Install>,
         width: u32,
         height: u32,
         font_swf: Option<Vec<u8>>,
@@ -1605,6 +1625,7 @@ impl FlashHud {
         let game = match HOOKED.get() {
             Some(game) => game.clone(),
             None => {
+                let install = install.ok_or("no HUD has started yet to share its game data")?;
                 let game = GameData::new(install);
                 install_hooks(&game)?;
                 let _ = HOOKED.set(game.clone());

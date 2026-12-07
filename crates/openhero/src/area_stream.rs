@@ -1015,6 +1015,41 @@ pub(crate) fn start_choice() -> Option<AreaChoice> {
 /// size.
 pub(crate) const SKY_DEPTH: f32 = 7000.0;
 
+/// A spot written as `x,y,z[,yaw]` (metres, degrees), as a saved
+/// character's place and `OPENHERO_SPAWN_AT` are, to arrive at.
+pub(crate) fn saved_spot(at: &str) -> Option<swtor_world::areas::TaxiPoint> {
+    let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (v.len() >= 3).then(|| swtor_world::areas::TaxiPoint {
+        name: "saved spot".into(),
+        position: [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0],
+        rotation: [0.0, v.get(3).copied().unwrap_or(0.0), 0.0],
+    })
+}
+
+/// Starts a new character of `class` at their story's intro: where it
+/// starts is read on a worker behind a loading screen
+/// ([`story_start_progress`]), which then loads the area.
+pub(crate) fn begin_story(commands: &mut Commands, class: String) {
+    let camera = commands
+        .spawn((
+            Camera2d,
+            Camera {
+                order: 1,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            story::StoryWait,
+        ))
+        .id();
+    let screen = spawn_loading_screen(
+        commands,
+        camera,
+        format!("Reading the {} story...", swtor_world::story::words(&class)),
+    );
+    commands.entity(screen).insert(story::StoryWait);
+    commands.insert_resource(story::StoryStart { class, task: None });
+}
+
 pub(crate) fn choose_start(
     mut commands: Commands,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -1031,24 +1066,7 @@ pub(crate) fn choose_start(
     if let Some(class) = story::requested_class()
         && open_or_shared_install(&mut commands, shared_install.as_deref()).is_some()
     {
-        let camera = commands
-            .spawn((
-                Camera2d,
-                Camera {
-                    order: 1,
-                    clear_color: ClearColorConfig::None,
-                    ..default()
-                },
-                story::StoryWait,
-            ))
-            .id();
-        let screen = spawn_loading_screen(
-            &mut commands,
-            camera,
-            format!("Reading the {} story...", swtor_world::story::words(&class)),
-        );
-        commands.entity(screen).insert(story::StoryWait);
-        commands.insert_resource(story::StoryStart { class, task: None });
+        begin_story(&mut commands, class);
         let _ = (shared_catalog, catalog_build, &mut index, &mut stories);
         return;
     }
@@ -1060,13 +1078,7 @@ pub(crate) fn choose_start(
             if std::env::var("OPENHERO_TAXI").is_err()
                 && std::env::var("OPENHERO_SPAWN_AT").is_ok_and(|at| at.split(',').count() >= 3) =>
         {
-            let at = std::env::var("OPENHERO_SPAWN_AT").unwrap_or_default();
-            let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            let spawn = (v.len() >= 3).then(|| swtor_world::areas::TaxiPoint {
-                name: "saved spot".into(),
-                position: [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0],
-                rotation: [0.0, v.get(3).copied().unwrap_or(0.0), 0.0],
-            });
+            let spawn = saved_spot(&std::env::var("OPENHERO_SPAWN_AT").unwrap_or_default());
             begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
         }
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the

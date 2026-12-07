@@ -357,7 +357,7 @@ pub(crate) fn autosave(
     bodies: Query<(&crate::Body, &GlobalTransform)>,
     mut last: Local<f32>,
 ) {
-    if active() {
+    if active() || crate::ccs::active() {
         return;
     }
     if time.elapsed_secs() - *last < 5.0 {
@@ -390,77 +390,160 @@ fn save_place(area: Option<&viewer::AreaPlay>, bodies: &Query<(&crate::Body, &Gl
 #[derive(Resource)]
 pub(crate) struct BackToSelect;
 
-/// Saves where the character is and their quest log, then restarts on
-/// character select showing them.
+/// Saves where the character is and their quest log, then goes back to
+/// character select showing them, without starting the program again.
 pub(crate) fn back_to_select(
     mut commands: Commands,
     mut game: ResMut<Game>,
     area: Option<Res<viewer::AreaPlay>>,
     bodies: Query<(&crate::Body, &GlobalTransform)>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     commands.remove_resource::<BackToSelect>();
     save_place(area.as_deref(), &bodies);
     crate::story::save_quests(&mut game);
-    let Ok(exe) = std::env::current_exe() else { return };
-    let mut command = std::process::Command::new(exe);
-    for key in [
-        "OPENHERO_AREA",
-        "OPENHERO_SPAWN_AT",
-        "OPENHERO_STORY",
-        "OPENHERO_CREATE",
-        "OPENHERO_PLAYER",
-        "OPENHERO_CLASS",
-        "OPENHERO_TOON",
-        "OPENHERO_TAXI",
-        "OPENHERO_CNV",
-        "OPENHERO_CHARSELECT",
-        "OPENHERO_LOGOUT_AFTER",
-    ] {
-        command.env_remove(key);
+    let id = crate::story::current_toon();
+    commands.queue(move |world: &mut World| to_select(world, id));
+}
+
+/// Leaves the game for character select in this run, showing `id` (or the
+/// first character): the area changes to the front end behind the loading
+/// screen, and the HUD becomes character select's movie.
+pub(crate) fn to_select(world: &mut World, id: Option<u32>) {
+    crate::story::clear_toon();
+    world.remove_resource::<crate::story::StoryRun>();
+    world.remove_resource::<crate::story::StoryStart>();
+    if let Some(mut game) = world.get_resource_mut::<Game>() {
+        game.world.quests = Default::default();
+        game.creating = false;
     }
-    if let Some(id) = crate::story::current_toon() {
-        command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
+    let toons = roster();
+    let toon = id
+        .and_then(|id| toons.iter().find(|t| t.id == id))
+        .or(toons.first());
+    let spot = show_select(&toons, toon);
+    world.insert_resource(CharSelect::default());
+    crate::flash::change_root(world, flash_hud::CHARACTER_SELECT_ROOT);
+    let class = toon.map_or("jedi_knight", |t| t.class.as_str());
+    let choice = match spot {
+        Some(spot) => crate::area_stream::AreaChoice {
+            id: crate::ccs::FRONT_END_AREA.to_string(),
+            spawn: crate::area_stream::saved_spot(&spot_text(spot)),
+        },
+        None => crate::area_stream::AreaChoice {
+            id: class_info(class).ship.to_string(),
+            spawn: None,
+        },
+    };
+    crate::area_switch::switch_area(world, choice, None);
+}
+
+/// Leaves the creator for character select, on the character shown before
+/// it opened (its Back and Exit).
+pub(crate) fn creator_to_select(world: &mut World) {
+    crate::ccs::deactivate(world);
+    let id = SHOWN.lock().ok().and_then(|s| *s);
+    to_select(world, id);
+}
+
+/// Opens SWTOR's character creator in this run (character select's
+/// Create): the front end loads again for its studio and the movie
+/// becomes the creator's. Leaving it comes back to the character shown.
+fn select_to_creator(world: &mut World) {
+    leave_select();
+    // SAFETY: the area's start-up reads these from the environment; Rust's
+    // own environment calls are serialised and nothing of ours reads them
+    // from outside Rust while the area changes.
+    unsafe {
+        std::env::set_var("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
+        for key in ["OPENHERO_PLAYER", "OPENHERO_CLASS", "OPENHERO_STORY", "OPENHERO_SPAWN_AT", "OPENHERO_TAXI"] {
+            std::env::remove_var(key);
+        }
     }
-    if command.spawn().is_ok() {
-        exit.write(AppExit::Success);
-    } else {
-        game.menu.note = "Could not return to character select.".into();
+    crate::ccs::activate();
+    crate::flash::change_root(world, flash_hud::CHARACTER_CREATE_ROOT);
+    let choice = crate::area_stream::AreaChoice {
+        id: crate::ccs::FRONT_END_AREA.to_string(),
+        spawn: None,
+    };
+    crate::area_switch::switch_area(world, choice, None);
+}
+
+/// Starts `toon`'s game in this run: where they were last, with their
+/// quest log, or at the start of their class story when they have not
+/// played yet. The HUD becomes the in-game HUD.
+pub(crate) fn play(world: &mut World, toon: &Toon) {
+    leave_select();
+    if crate::ccs::active() {
+        crate::ccs::deactivate(world);
+    }
+    let mut played = toon.clone();
+    played.played = now();
+    save(&played);
+    crate::story::set_toon(toon.id);
+    // SAFETY: as in `select_to_creator`.
+    unsafe {
+        for key in [
+            "OPENHERO_AREA",
+            "OPENHERO_SPAWN_AT",
+            "OPENHERO_STORY",
+            "OPENHERO_TAXI",
+            "OPENHERO_CHARSELECT_TOON",
+            "OPENHERO_CREATE",
+            "OPENHERO_CHARCREATE",
+            "OPENHERO_PLAYER",
+        ] {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("OPENHERO_TOON", toon.id.to_string());
+        std::env::set_var("OPENHERO_CLASS", &toon.class);
+        if let Some(record) = toon.record() {
+            std::env::set_var("OPENHERO_PLAYER", record);
+        }
+    }
+    // Their own quest log is read as the area starts.
+    if let Some(mut game) = world.get_resource_mut::<Game>() {
+        game.world.quests = Default::default();
+    }
+    crate::flash::change_root(world, flash_hud::HUD_ROOT);
+    eprintln!("character select: playing {} ({})", toon.name, toon.class);
+    match (&toon.area, toon.at.as_deref().and_then(crate::area_stream::saved_spot)) {
+        (Some(area), Some(spawn)) => {
+            let choice = crate::area_stream::AreaChoice {
+                id: area.clone(),
+                spawn: Some(spawn),
+            };
+            crate::area_switch::switch_area(world, choice, None);
+        }
+        _ => crate::area_switch::switch_to_story(world, toon.class.clone()),
     }
 }
 
-/// Starts a second viewer playing `toon`: where they were last, with their
-/// quest log, or at the start of their class story when they have not
-/// played yet.
-fn launch(toon: &Toon) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut command = std::process::Command::new(exe);
-    for key in [
-        "OPENHERO_AREA",
-        "OPENHERO_SPAWN_AT",
-        "OPENHERO_STORY",
-        "OPENHERO_CHARSELECT_TOON",
-        "OPENHERO_CREATE",
-        "OPENHERO_CHARCREATE",
-        "OPENHERO_PLAYER",
-    ] {
-        command.env_remove(key);
-    }
-    command.env("OPENHERO_TOON", toon.id.to_string());
-    command.env("OPENHERO_CLASS", &toon.class);
-    if let Some(record) = toon.record() {
-        command.env("OPENHERO_PLAYER", record);
-    }
-    match (&toon.area, &toon.at) {
-        (Some(area), Some(at)) => {
-            command.env("OPENHERO_AREA", area);
-            command.env("OPENHERO_SPAWN_AT", at);
+/// Starts a listed character's game ([`play`]) once this frame's systems
+/// have run.
+pub(crate) fn play_id(commands: &mut Commands, id: u32) {
+    commands.queue(move |world: &mut World| {
+        if let Some(toon) = roster().into_iter().find(|t| t.id == id) {
+            play(world, &toon);
         }
-        _ => {
-            command.env("OPENHERO_STORY", &toon.class);
-        }
+    });
+}
+
+/// Character select is no longer up: its systems stop, and its room is
+/// forgotten.
+fn leave_select() {
+    ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut s) = SHOWN_SPOT.lock() {
+        *s = None;
     }
-    command.spawn().is_ok()
+    TURN.store(0, Ordering::Relaxed);
+    if let Ok(mut i) = INBOX.lock() {
+        i.clear();
+    }
+}
+
+/// A spot as `OPENHERO_SPAWN_AT` takes it.
+fn spot_text(spot: Spot) -> String {
+    format!("{},{},{}", spot.at.x, spot.at.y, spot.at.z)
 }
 
 /// Whether this run is the front end's character select.
@@ -551,8 +634,18 @@ pub(crate) fn prepare() {
     if crate::ccs::prepare(class_info(class).ship) {
         return;
     }
-    // SAFETY: this runs at the top of `main`, before the app (or anything
-    // else of ours) starts a thread that could read the environment.
+    show_select(&toons, toon);
+    flash_hud::use_root(flash_hud::CHARACTER_SELECT_ROOT);
+}
+
+/// Sets character select up showing `toon`: the area and spot the next area
+/// load reads from the environment, their look and class, and what the
+/// movie is told as it loads. Answers their room's spot in the front end.
+fn show_select(toons: &[Toon], toon: Option<&Toon>) -> Option<Spot> {
+    let class = toon.map_or("jedi_knight", |t| t.class.as_str());
+    if let Ok(mut shown) = SHOWN.lock() {
+        *shown = toon.map(|t| t.id);
+    }
     // SWTOR shows every character in one area, the front end's "Character
     // Selection", each class in a room of its own: picking another moves
     // there at once. Without its rooms, the character's own ship.
@@ -560,30 +653,39 @@ pub(crate) fn prepare() {
     if let Ok(mut shown) = SHOWN_SPOT.lock() {
         *shown = spot;
     }
+    TURN.store(0, Ordering::Relaxed);
+    // SAFETY: at the top of `main`, before the app (or anything else of
+    // ours) starts a thread that could read the environment; later, Rust's
+    // own environment calls are serialised and nothing of ours reads them
+    // from outside Rust while the area changes.
     unsafe {
         match spot {
             Some(spot) => {
                 std::env::set_var("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
-                std::env::set_var("OPENHERO_SPAWN_AT", format!("{},{},{}", spot.at.x, spot.at.y, spot.at.z));
+                std::env::set_var("OPENHERO_SPAWN_AT", spot_text(spot));
                 std::env::remove_var("OPENHERO_TAXI");
             }
             None => std::env::set_var("OPENHERO_AREA", class_info(class).ship),
         }
         std::env::set_var("OPENHERO_CLASS", class);
-        if let Some(record) = toon.and_then(Toon::record) {
-            std::env::set_var("OPENHERO_PLAYER", record);
+        match toon.and_then(Toon::record) {
+            Some(record) => std::env::set_var("OPENHERO_PLAYER", record),
+            None => std::env::remove_var("OPENHERO_PLAYER"),
+        }
+        for key in ["OPENHERO_TOON", "OPENHERO_STORY"] {
+            std::env::remove_var(key);
         }
     }
     // The movie asks for the slots, the legacy and the origin stories as it
     // loads, before the list is sent.
-    flash_hud::set_front_end(front_end(&toons));
-    flash_hud::use_root(flash_hud::CHARACTER_SELECT_ROOT);
+    flash_hud::set_front_end(front_end(toons));
     ACTIVE.store(true, Ordering::Relaxed);
     eprintln!(
         "character select: {} character(s), showing {}",
         toons.len(),
         toon.map_or("none".to_string(), |t| format!("{} ({})", t.name, t.class))
     );
+    spot
 }
 
 /// What the movie has been told, so it is told once.
@@ -697,44 +799,6 @@ fn text(v: Option<&Value>) -> Option<String> {
 }
 
 /// Restarts into character select showing `id`, on its ship.
-/// Restarts into SWTOR's character creator ([`crate::ccs`]), coming back
-/// to the character shown now if it is left.
-fn start_creator() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut command = std::process::Command::new(exe);
-    for key in [
-        "OPENHERO_AREA",
-        "OPENHERO_PLAYER",
-        "OPENHERO_CLASS",
-        "OPENHERO_STORY",
-        "OPENHERO_TOON",
-    ] {
-        command.env_remove(key);
-    }
-    command.env("OPENHERO_CHARCREATE", "1");
-    if let Some(id) = SHOWN.lock().ok().and_then(|s| *s) {
-        command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
-    }
-    command.spawn().is_ok()
-}
-
-/// Leaves the creator for character select, on the character shown
-/// before it opened.
-pub(crate) fn restart_to_select() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut command = std::process::Command::new(exe);
-    for key in [
-        "OPENHERO_AREA",
-        "OPENHERO_PLAYER",
-        "OPENHERO_CLASS",
-        "OPENHERO_STORY",
-        "OPENHERO_CHARCREATE",
-    ] {
-        command.env_remove(key);
-    }
-    command.spawn().is_ok()
-}
-
 /// Adds a character made in the creator to the list, under `name`, with
 /// `look` (a saved look's text) as theirs, and starts their story.
 /// Adds a character made in the creator to the list, under `name`, with
@@ -769,11 +833,6 @@ pub(crate) fn create_toon(name: &str, class: &str, look: &str) -> Result<u32, St
         path.display()
     );
     Ok(id)
-}
-
-/// Starts a listed character's game (see [`launch`]).
-pub(crate) fn launch_id(id: u32) -> bool {
-    roster().iter().find(|t| t.id == id).is_some_and(launch)
 }
 
 /// Moves character select to `class`'s room in the front end at once: the
@@ -828,23 +887,11 @@ fn switch_ship(commands: &mut Commands, toon: &Toon) {
     commands.queue(move |world: &mut World| crate::area_switch::switch_area(world, choice, Some(name)));
 }
 
-#[allow(dead_code)]
-fn restart_showing(id: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut command = std::process::Command::new(exe);
-    command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
-    for key in ["OPENHERO_AREA", "OPENHERO_PLAYER", "OPENHERO_CLASS", "OPENHERO_STORY"] {
-        command.env_remove(key);
-    }
-    command.spawn().is_ok()
-}
-
 /// Acts on what the player did in the movie.
 pub(crate) fn act(
     mut commands: Commands,
     mut game: ResMut<Game>,
     overlay: Option<Res<Overlay>>,
-    mut menu: ResMut<crate::main_menu::MainMenuState>,
     mut players: Option<ResMut<viewer_bodies::TestPlayers>>,
     mut walk: Option<ResMut<viewer::Walk>>,
     mut exit: MessageWriter<AppExit>,
@@ -916,24 +963,13 @@ pub(crate) fn act(
                 else {
                     continue;
                 };
-                let mut played = toon.clone();
-                played.played = now();
-                save(&played);
-                if launch(toon) {
-                    exit.write(AppExit::Success);
-                } else {
-                    game.menu.note = "Could not start the game.".into();
-                }
+                let toon = toon.clone();
+                commands.queue(move |world: &mut World| play(world, &toon));
             }
             "ccsCreate" | "create" => {
-                // SWTOR's creator, in a run of its own; its Play adds the
-                // character to this list and starts them.
-                if start_creator() {
-                    exit.write(AppExit::Success);
-                } else {
-                    menu.open = true;
-                    menu.choosing_story = true;
-                }
+                // SWTOR's creator; its Play adds the character to this
+                // list and starts them.
+                commands.queue(select_to_creator);
             }
             "cssDelete" => {
                 let name = text(args.first()).unwrap_or_default();
@@ -979,7 +1015,9 @@ pub(crate) fn script(
     let Ok(text) = std::env::var("OPENHERO_CHARSELECT_SCRIPT") else {
         return;
     };
-    let (true, Some(overlay)) = (active(), overlay) else {
+    // It carries on past character select (into the creator, the game and
+    // back), to test the ways between them.
+    let Some(overlay) = overlay else {
         return;
     };
     let now = time.elapsed_secs();
@@ -1039,6 +1077,25 @@ pub(crate) fn script(
                 *drag = Some((x0, y0, v[2] * w, v[3] * h, 0));
             }
             *until = now + 0.1;
+        }
+        // `send:<name>[,<text or number>...]`: as if the movie on screen
+        // sent that command (`ccsRequestCancel`, `cssDoLoginSelectedCharacter,Ada`),
+        // or `send:logout` for the menubar's Log Out.
+        "send" => {
+            let mut parts = arg.split(',').map(str::trim);
+            let name = parts.next().unwrap_or_default().to_string();
+            let args: Vec<Value> = parts
+                .map(|p| match p.parse::<f64>() {
+                    Ok(n) => Value::Number(n),
+                    Err(_) => Value::String(p.to_string()),
+                })
+                .collect();
+            if name == "logout" {
+                commands.insert_resource(BackToSelect);
+            } else if !take_command(&name, &args) && !crate::ccs::take_command(&name, &args) {
+                eprintln!("character select script: nothing takes {name}");
+            }
+            *until = now + 0.5;
         }
         "quit" => {
             exit.write(AppExit::Success);

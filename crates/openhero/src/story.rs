@@ -565,6 +565,13 @@ pub(crate) fn set_toon(id: u32) {
     }
 }
 
+/// No saved character plays any more (back at character select).
+pub(crate) fn clear_toon() {
+    if let Ok(mut t) = TOON.lock() {
+        *t = None;
+    }
+}
+
 /// Where the quest log is kept: the character's own `characters/<id>.quests`
 /// when a saved character is played, else `quests.txt` beside the settings.
 pub(crate) fn quests_path() -> Option<std::path::PathBuf> {

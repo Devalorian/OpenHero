@@ -48,6 +48,7 @@ enum Command {
     Nameplates(Vec<crate::nameplates::NameplateEntry>),
     Resize(u32, u32),
     Inspect(Option<String>, std::sync::mpsc::SyncSender<Vec<crate::UiElement>>),
+    ChangeRoot(&'static str),
     Stop,
 }
 
@@ -347,6 +348,13 @@ impl HudThread {
     }
 
     /// Lay the HUD out for a new window size.
+    /// Replaces the movie with another of the game's root movies (the
+    /// HUD, character select, the creator), at the same size and scale.
+    /// What the host sent the old movie is not carried over.
+    pub fn change_root(&self, root: &'static str) {
+        let _ = self.commands.send(Command::ChangeRoot(root));
+    }
+
     pub fn resize(&self, width: u32, height: u32) {
         let _ = self.commands.send(Command::Resize(width, height));
     }
@@ -421,6 +429,7 @@ fn run(
     let mut pending_menubar: Option<crate::menubar::MenubarConfig> = None;
     let mut dialog_state = crate::dialog::DialogState::default();
     let mut queued_cmd: Option<Command> = None;
+    let mut global_scale: Option<f64> = None;
     loop {
         let mut discrete_event = false;
         let mut any_command = false;
@@ -509,6 +518,7 @@ fn run(
                     discrete_event = true;
                 }
                 Ok(Command::Scale(scale)) => {
+                    global_scale = Some(scale);
                     hud.set_global_scale(scale);
                     discrete_event = true;
                 }
@@ -548,6 +558,29 @@ fn run(
                 Ok(Command::Inspect(filter, tx)) => {
                     let items = hud.inspect_ui(filter.as_deref());
                     let _ = tx.send(items);
+                }
+                Ok(Command::ChangeRoot(root)) => {
+                    crate::use_root(root);
+                    match FlashHud::reopen_root(width, height, np_fonts.clone(), np_gpu.clone(), root) {
+                        Ok(next) => {
+                            hud = next;
+                            if let Some(scale) = global_scale {
+                                hud.set_global_scale(scale);
+                            }
+                            nameplates = None;
+                            nameplates_failed = false;
+                            pending_nameplates = None;
+                            pending_menubar = None;
+                            dialog_state = crate::dialog::DialogState::default();
+                            dock_open = false;
+                            if let Ok(mut d) = prefs_dock.lock() {
+                                *d = crate::PrefsDockState::default();
+                            }
+                            cursor_over.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(error) => eprintln!("flash hud: {root} did not start: {error}"),
+                    }
+                    discrete_event = true;
                 }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
