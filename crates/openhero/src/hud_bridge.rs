@@ -1,0 +1,834 @@
+//! Flash HUD feed, Bevy HUD model, combat state, and cursor management.
+
+use super::*;
+
+pub(crate) enum State {
+    Normal,
+    Staggered,
+    /// Winding up a blow that blocking turns into a stagger.
+    WindingUp,
+    /// Casting something unblockable that an interrupt stops.
+    ForceCast,
+    Blocking,
+}
+
+pub(crate) fn state(w: &World, u: &sim::Unit) -> State {
+    if u.staggered(w.now) {
+        return State::Staggered;
+    }
+    if u.blocking {
+        return State::Blocking;
+    }
+    let casting = u
+        .caster
+        .activating
+        .and_then(|a| w.abilities.get(a.ability as usize));
+    match casting {
+        Some(d) if d.defence == Defence::Staggers => State::WindingUp,
+        Some(d) if d.interruptible => State::ForceCast,
+        _ => State::Normal,
+    }
+}
+
+/// The player's interrupt, which the danger warning names.
+pub(crate) static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> = std::sync::Mutex::new(None);
+
+/// Enemies about to land something on the player, and the answer to each.
+pub(crate) fn threats(w: &World) -> Vec<String> {
+    w.units
+        .iter()
+        .filter(|u| u.alive() && u.hostile && u.target == Some(PLAYER))
+        .filter_map(|u| {
+            let a = u.caster.activating?;
+            let d = w.abilities.get(a.ability as usize)?;
+            let answer = match (w.rules.action, d.defence) {
+                (_, _) if d.interruptible => {
+                    let kick = PLAYER_INTERRUPT
+                        .lock()
+                        .ok()
+                        .and_then(|i| *i)
+                        .map_or_else(|| "the interrupt".to_string(), name_of);
+                    format!("INTERRUPT ({kick}) or get away")
+                }
+                (true, Defence::Staggers) => "BLOCK to stagger it".into(),
+                (true, Defence::Blockable) => "block".into(),
+                _ => "get out of reach".into(),
+            };
+            Some(format!(
+                "!! #{} {} {}%  -> {answer}",
+                u.id.0,
+                name_of(d.id),
+                u.caster.bar(w.now).unwrap_or(0) / 10
+            ))
+        })
+        .collect()
+}
+
+fn percent(value: i64, max: i64) -> u32 {
+    if max <= 0 {
+        return 0;
+    }
+    ((value as f32 / max as f32) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
+
+pub(crate) fn short_name(name: &str) -> String {
+    name.strip_prefix("demo.")
+        .or_else(|| name.strip_prefix("foe."))
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// The player and the target, as SWTOR's own HUD shows them.
+#[cfg(feature = "flash_hud")]
+pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
+    let w = &g.world;
+    let Some(me) = w.unit(PLAYER) else {
+        return flash::Feed::default();
+    };
+    let loadouts = &input::options::LOADOUTS;
+    let loadout_key = loadouts[g.menu.gameplay.loadout.min(loadouts.len() - 1)].0;
+    let player_resource = kit_of(loadout_key, g.menu.gameplay.discipline_key()).resource;
+    let player_resource_style = match player_resource {
+        swtor_world::arsenal::Resource::Force => 1.0,
+        swtor_world::arsenal::Resource::Energy => 2.0,
+        swtor_world::arsenal::Resource::Focus => 3.0,
+    };
+    let unit = |u: &sim::Unit, distance: Option<f64>| {
+        let mut effects = Vec::new();
+        for b in w.buffs.running.iter().filter(|b| b.target == u.id.0 && b.ends > w.now) {
+            if let Some(a) = w.abilities.get(b.ability as usize) {
+                let positive = !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
+                let length = a.slow.map(|(_, ms)| ms).unwrap_or(10_000) as i64;
+                effects.push(flash::EffectSlot {
+                    id: (a.id.0 as u32).max(1) ^ ((u.id.0 as u32).wrapping_mul(2654435761)),
+                    name: name_of(a.id),
+                    description: game_description(a.id),
+                    icon: icon_of(a.id).unwrap_or_default(),
+                    positive,
+                    stacks: b.stacks,
+                    ends: b.ends as i64,
+                    length,
+                    caster_is_player: b.source == PLAYER.0,
+                });
+            }
+        }
+        if let Some((guard, until)) = u.guarded
+            && until > w.now
+        {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0001 ^ (u.id.0 as u32),
+                name: "Defensive Guard".into(),
+                description: format!(
+                    "Reduces incoming weapon damage by {}% and Force/Tech damage by {}%.",
+                    guard.weapon_cut, guard.force_cut
+                ),
+                icon: "saberward".into(),
+                positive: true,
+                stacks: 1,
+                ends: until as i64,
+                length: guard.ms as i64,
+                caster_is_player: u.id == PLAYER,
+            });
+        }
+        if u.stunned_until > w.now {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0002 ^ (u.id.0 as u32),
+                name: "Stunned".into(),
+                description: "Incapacitated and unable to act.".into(),
+                icon: "forcestasis".into(),
+                positive: false,
+                stacks: 1,
+                ends: u.stunned_until as i64,
+                length: 4000,
+                caster_is_player: u.id != PLAYER,
+            });
+        }
+        if u.staggered_until > w.now {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0003 ^ (u.id.0 as u32),
+                name: "Staggered".into(),
+                description: "Off balance and unable to act briefly.".into(),
+                icon: "forcepush".into(),
+                positive: false,
+                stacks: 1,
+                ends: u.staggered_until as i64,
+                length: 1200,
+                caster_is_player: u.id != PLAYER,
+            });
+        }
+        let cast_end_outcome = w.events.iter().find_map(|e| match *e {
+            Event::Interrupted { who, ability, .. } if who == u.id => {
+                Some(((ability.0 as u32).max(1), flash::CAST_INTERRUPTED))
+            }
+            Event::CastBroken { by, ability } if by == u.id => {
+                Some(((ability.0 as u32).max(1), flash::CAST_CANCELLED))
+            }
+            _ => None,
+        });
+        let level = if u.id == PLAYER {
+            1
+        } else {
+            g.foe_levels.get(&u.id).copied().map(u32::from).unwrap_or(1)
+        };
+        flash::Unit {
+            sim_id: u.id.0 as u64,
+            name: unit_name(u, &g.foe_names),
+            level,
+            hp: (u.hp as f64 / 100.0).round(),
+            max_hp: (u.max_hp as f64 / 100.0).round(),
+            resource: (u.resource.current as f64 / 100.0).round(),
+            max_resource: (u.resource.max as f64 / 100.0).round(),
+            resource_style: if u.id == PLAYER {
+                player_resource_style
+            } else {
+                2.0
+            },
+            npc: u.id != PLAYER,
+            // The line under the name. The player's is the advanced class of
+            // the discipline chosen in the play settings, as the game shows it.
+            // An ally has none yet, and a blank string leaves the line empty.
+            class: if u.id == PLAYER {
+                g.menu.gameplay.chosen().advanced_name.into()
+            } else if u.hostile {
+                "Enemy".into()
+            } else {
+                String::new()
+            },
+            distance,
+            cast: u.caster.activating.as_ref().and_then(|a| {
+                let def = w.abilities.get(a.ability as usize)?;
+                Some(flash::Cast {
+                    ability: (def.id.0 as u32).max(1),
+                    name: name_of(def.id),
+                    icon: icon_of(def.id).unwrap_or_default(),
+                    ends: a.ends as i64,
+                    length: (a.ends - a.started) as i64,
+                    channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
+                })
+            }),
+            cast_end_outcome,
+            effects,
+        }
+    };
+    let target_unit = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
+    let target = target_unit
+        .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+    let target_of_target = target_unit
+        .and_then(|t| t.target)
+        .and_then(|tt| w.unit(tt))
+        .filter(|tt| tt.alive())
+        .map(|tt| unit(tt, None));
+    let mut chat_lines = Vec::new();
+    for e in &w.events {
+        match *e {
+            Event::Hit {
+                by,
+                on,
+                ability,
+                amount,
+                critical,
+                ..
+            } => {
+                let who = w
+                    .unit(by)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", by.0));
+                let whom = w
+                    .unit(on)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", on.0));
+                let crit = if critical { " (Critical!)" } else { "" };
+                let color = if by == PLAYER { 0xFFD966 } else { 0xFF7070 };
+                chat_lines.push((
+                    color,
+                    format!(
+                        "{who}'s {} hits {whom} for {}{crit}.",
+                        name_of(ability),
+                        amount / 100
+                    ),
+                ));
+            }
+            Event::Healed {
+                by,
+                on,
+                ability,
+                amount,
+                critical,
+            } => {
+                let who = w
+                    .unit(by)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", by.0));
+                let whom = w
+                    .unit(on)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", on.0));
+                let crit = if critical { " (Critical!)" } else { "" };
+                chat_lines.push((
+                    0x66FF88,
+                    format!(
+                        "{who}'s {} heals {whom} for {}{crit}.",
+                        name_of(ability),
+                        amount / 100
+                    ),
+                ));
+            }
+            Event::Interrupted { who, ability, .. } => {
+                let whom = w
+                    .unit(who)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", who.0));
+                chat_lines.push((
+                    0x66CCFF,
+                    format!("{whom}'s {} was interrupted!", name_of(ability)),
+                ));
+            }
+            Event::Died { who } => {
+                let whom = w
+                    .unit(who)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", who.0));
+                chat_lines.push((0xFFAA44, format!("{whom} was defeated.")));
+            }
+            _ => {}
+        }
+    }
+    // The HUD knows each ability by a small whole number. The low half of
+    // its install id is whole, above 0 for any real ability, and stays the
+    // same for the same ability. Static ability metadata (names, icons,
+    // formatted descriptions, costs, cast times) is cached per `(bar, loadout,
+    // discipline)` so per-frame HUD feeds avoid locking global ability tables
+    // or reformatting descriptions every frame.
+    let target_distance = target.as_ref().and_then(|t| t.distance);
+    #[derive(Clone)]
+    struct CachedBarSlot {
+        id: u32,
+        range_cm: i32,
+        ability: flash_hud::game::Ability,
+    }
+    struct BarCache {
+        key: (Vec<play::AbilityId>, usize, usize, u64),
+        slots: Vec<CachedBarSlot>,
+    }
+    thread_local! {
+        static BAR_CACHE: std::cell::RefCell<Option<BarCache>> = const { std::cell::RefCell::new(None) };
+    }
+    let bar_key = (
+        g.bar.clone(),
+        g.menu.gameplay.loadout,
+        g.menu.gameplay.discipline,
+        ABILITY_META_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+    );
+    let bar = BAR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let needs_rebuild = cache.as_ref().is_none_or(|c| c.key != bar_key);
+        if needs_rebuild {
+            let slots = g
+                .bar
+                .iter()
+                .map(|&a| {
+                    let def = w.ability(a);
+                    let (
+                        gcd,
+                        cooldown,
+                        range_cm,
+                        range_max,
+                        energy_cost,
+                        force_cost,
+                        action_point_cost,
+                        cast_time,
+                        channel_time,
+                        damage_type,
+                    ) = match def {
+                        Some(d) => {
+                            let (cast, chan) = match d.activation {
+                                Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                                    (ms as f64 / 1000.0, 0.0)
+                                }
+                                Some(swtor_prep::combat::Activation::Channel {
+                                    interval,
+                                    ticks,
+                                }) => (0.0, (interval * u64::from(ticks)) as f64 / 1000.0),
+                                None => (0.0, 0.0),
+                            };
+                            let dtype = match d.damage_type {
+                                sim::resolve::DamageType::Kinetic => "Kinetic",
+                                sim::resolve::DamageType::Energy => "Energy",
+                                sim::resolve::DamageType::Internal => "Internal",
+                                sim::resolve::DamageType::Elemental => "Elemental",
+                            };
+                            let cost = d.cost as f64 / 100.0;
+                            let (energy_cost, force_cost, action_point_cost) = match player_resource
+                            {
+                                swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
+                                swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
+                                swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
+                            };
+                            (
+                                if d.on_gcd {
+                                    sim::GCD as f64 / 1000.0
+                                } else {
+                                    0.0
+                                },
+                                d.cooldown as f64 / 1000.0,
+                                d.range,
+                                // IconButtonIdAbility multiplies range by 10 to show metres.
+                                d.range as f64 / 1000.0,
+                                energy_cost,
+                                force_cost,
+                                action_point_cost,
+                                cast,
+                                chan,
+                                dtype.to_string(),
+                            )
+                        }
+                        None => (0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new()),
+                    };
+                    let resolved_desc = {
+                        let raw = game_description(a);
+                        let (dmg, heal, dur) = match def {
+                            Some(d) => {
+                                let dmg = (d.damage > 0).then_some(d.damage / 100);
+                                let heal = d
+                                    .heal
+                                    .as_ref()
+                                    .map(|h| (h.standard_health * 100.0).round() as i64);
+                                let dur = d
+                                    .guard
+                                    .map(|g| g.ms as f64 / 1000.0)
+                                    .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
+                                    .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
+                                (dmg, heal, dur)
+                            }
+                            None => (None, None, None),
+                        };
+                        let tokens = desc_tokens_of(a);
+                        swtor_world::abilities::format_description(
+                            &raw,
+                            &tokens,
+                            dmg,
+                            heal,
+                            dur,
+                            (cooldown > 0.0).then_some(cooldown),
+                        )
+                    };
+                    CachedBarSlot {
+                        id: (a.0 as u32).max(1),
+                        range_cm,
+                        ability: flash_hud::game::Ability {
+                            icon: icon_of(a).unwrap_or_default(),
+                            name: name_of(a),
+                            description: resolved_desc,
+                            level: 0,
+                            damage_type,
+                            gcd,
+                            cooldown,
+                            cooldown_charge: 0.0,
+                            range_min: 0.0,
+                            range_max,
+                            energy_cost,
+                            force_cost,
+                            action_point_cost,
+                            is_passive: false,
+                            cast_time,
+                            channel_time,
+                            is_modal: false,
+                            is_auto_cast: false,
+                            on_equip: String::new(),
+                            has_effect_proc_visuals: false,
+                        },
+                    }
+                })
+                .collect();
+            *cache = Some(BarCache {
+                key: bar_key,
+                slots,
+            });
+        }
+        cache
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .map(|slot| {
+                let in_range = match target_distance {
+                    Some(dist) if slot.range_cm > 0 => dist <= slot.range_cm as f64 / 100.0,
+                    _ => true,
+                };
+                flash::Slot {
+                    id: slot.id,
+                    in_range,
+                    ability: slot.ability.clone(),
+                }
+            })
+            .collect()
+    });
+    flash::Feed {
+        player: Some(unit(me, None)),
+        target,
+        target_of_target,
+        chat_lines,
+        bar,
+        keys: g.bar_keys.clone(),
+        cooldowns: g
+            .bar
+            .iter()
+            .filter_map(|&a| {
+                let (ends, length) = w.cooldown_of(PLAYER, a)?;
+                Some(((a.0 as u32).max(1), ends as i64, length as i64))
+            })
+            .collect(),
+        gcd: w
+            .gcd_of(PLAYER)
+            .map(|(ends, length)| (ends as i64, length as i64)),
+        clock: flash::Clock(w.now as i64),
+    }
+}
+
+pub(crate) fn unit_name(u: &sim::Unit, foes: &std::collections::HashMap<EntityId, String>) -> String {
+    if u.id == PLAYER {
+        "You".into()
+    } else if let Some(name) = foes.get(&u.id) {
+        name.clone()
+    } else if u.hostile {
+        format!("Practice droid #{}", u.id.0)
+    } else {
+        format!("Unit #{}", u.id.0)
+    }
+}
+
+/// Timed buffs or debuffs on one character, as one short line.
+pub(crate) fn effects_line(w: &World, who: EntityId) -> String {
+    let mut listed: Vec<String> = w
+        .buffs
+        .running
+        .iter()
+        .filter(|b| b.target == who.0)
+        .filter_map(|b| {
+            let a = w.abilities.get(b.ability as usize)?;
+            let left = b.ends.saturating_sub(w.now) as f32 / 1000.0;
+            let stacks = if b.stacks > 1 {
+                format!(" x{}", b.stacks)
+            } else {
+                String::new()
+            };
+            Some(format!("{} {left:.1}s{stacks}", short_name(&name_of(a.id))))
+        })
+        .collect();
+    listed.sort();
+    listed.join("   ")
+}
+
+/// A cast or channel now running, for the player's or a target's bar.
+pub(crate) fn cast_of(w: &World, u: &sim::Unit) -> Option<hud::Cast> {
+    let a = u.caster.activating?;
+    let def = w.abilities.get(a.ability as usize)?;
+    let total = a.ends.saturating_sub(a.started).max(1);
+    let elapsed = w.now.saturating_sub(a.started).min(total);
+    let kind = if u.id == PLAYER {
+        hud::CastKind::Player
+    } else if a.interruptible {
+        hud::CastKind::Interruptible
+    } else {
+        hud::CastKind::Unavoidable
+    };
+    Some(hud::Cast {
+        name: short_name(&name_of(def.id)),
+        percent: ((elapsed * 100) / total).min(100) as u32,
+        left: hud::seconds(a.ends.saturating_sub(w.now)),
+        kind,
+    })
+}
+
+pub(crate) fn slot_model(g: &Game, id: AbilityId, action: Action, suggestion: Option<AbilityId>) -> hud::Slot {
+    let w = &g.world;
+    let me = w.unit(PLAYER);
+    let def = w.ability(id);
+    let state = match w.check(PLAYER, id, me.and_then(|m| m.target)) {
+        Err(Refusal::Cooling | Refusal::Locked) => hud::SlotState::Cooling,
+        Err(Refusal::Cost) => hud::SlotState::Unaffordable,
+        Err(Refusal::OutOfRange) => hud::SlotState::OutOfRange,
+        Err(Refusal::Gcd | Refusal::Busy) => hud::SlotState::Gcd,
+        _ => hud::SlotState::Ready,
+    };
+    let cooldown = me.and_then(|m| {
+        let idx = w.abilities.iter().position(|a| a.id == id)? as u32;
+        match m.caster.ready_at(idx, w.now)? {
+            Refused::Cooling { ready_at } | Refused::Locked { until: ready_at } => {
+                let left = ready_at.saturating_sub(w.now);
+                Some((left, def.map_or(left, |d| d.cooldown.max(left))))
+            }
+            Refused::Busy => None,
+        }
+    });
+    let pad = g.frame.last_device == Device::Gamepad;
+    let profile = if pad { PAD } else { KEYBOARD };
+    let key = bound(&g.mapper.profiles[profile], action)
+        .split(',')
+        .next()
+        .unwrap_or("-")
+        .trim()
+        .to_string();
+    hud::Slot {
+        key,
+        name: short_name(&name_of(id)),
+        cost: def.map_or(0, |d| d.cost / 100),
+        cooldown,
+        state,
+        suggested: suggestion == Some(id),
+    }
+}
+
+pub(crate) fn controls_text(action: bool, pad: bool) -> &'static str {
+    match (action, pad) {
+        (true, true) => {
+            "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT: blast, kick), \
+             LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
+        }
+        (true, false) => {
+            "Keys: WASD move, left mouse hold attack, 1 to 0, minus and equals abilities (the last \
+             one interrupts), R rotation, Q or right mouse block, Tab target, V action camera, \
+             Shift dodge. Esc: options"
+        }
+        (false, true) => {
+            "Pad: L stick move, R stick look, A/B/X/Y abilities (LT, RT, both: more bars), \
+             D-pad up rotation, bumpers target. Menu: options (combat style)"
+        }
+        (false, false) => {
+            "Keys: W and S move, A and D turn (strafe with right mouse held), Q and E strafe, \
+             right mouse look, Shift sprint, Z walk, 1 to 0, minus and equals abilities (the last \
+             one interrupts), Tab or left click target, R one-button rotation. Esc: options (loadout, combat style)"
+        }
+    }
+}
+
+/// What the HUD draws this frame, from the sim and the viewer's own state.
+pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
+    let w = &g.world;
+    let pad = g.frame.last_device == Device::Gamepad;
+    let mut m = hud::Model::default();
+    let Some(me) = w.unit(PLAYER) else {
+        return m;
+    };
+    m.hp_percent = percent(me.hp, me.max_hp);
+    m.hp_text = format!("{}%", m.hp_percent);
+    m.defeat = g.defeat.map(|d| hud::Defeat {
+        title: "Defeated".to_string(),
+        line: format!(
+            "You fell in the fight. The way back opens in {:.0} seconds.",
+            (d.remaining(w.now) as f32 / 1000.0).ceil()
+        ),
+        hint: "Space or Enter goes back now.".to_string(),
+    });
+    m.resource_percent = percent(me.resource.current, me.resource.max);
+    m.resource_text = format!(
+        "Resource   {:.0} / {:.0}",
+        me.resource.current as f32 / 100.0,
+        me.resource.max as f32 / 100.0
+    );
+    m.player_buffs = effects_line(w, PLAYER);
+    m.state = match state(w, me) {
+        State::Blocking => "BLOCKING".into(),
+        State::Staggered => "STAGGERED".into(),
+        _ => String::new(),
+    };
+
+    let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
+    m.target = target.map(|t| hud::Target {
+        name: unit_name(t, &g.foe_names),
+        level: g.foe_levels.get(&t.id).copied(),
+        hp_percent: percent(t.hp, t.max_hp),
+        hp_text: format!("{}%", percent(t.hp, t.max_hp)),
+        locked: g.soft.locked,
+        distance: format!("{:.0} m", hud::distance(me.position, t.position)),
+        cast: cast_of(w, t),
+        debuffs: effects_line(w, t.id),
+    });
+
+    m.cast = cast_of(w, me).or_else(|| {
+        let left = me.gcd_until.saturating_sub(w.now);
+        (left > 0).then(|| {
+            let total = sim::GCD.max(1);
+            hud::Cast {
+                name: "Global cooldown".into(),
+                percent: (((total.saturating_sub(left)) * 100) / total).min(100) as u32,
+                left: hud::seconds(left),
+                kind: hud::CastKind::Gcd,
+            }
+        })
+    });
+
+    let suggestion = g.rotation.next(&w.view(PLAYER));
+    let mut slots = Vec::with_capacity(hud::SLOTS);
+    for (i, id) in g.bar.iter().take(hud::SLOTS - 1).enumerate() {
+        slots.push(slot_model(
+            g,
+            *id,
+            Action::Slot {
+                bar: 0,
+                slot: i as u8,
+            },
+            suggestion,
+        ));
+    }
+    slots.push(slot_model(g, g.basic, Action::Attack, suggestion));
+    m.slots = slots;
+    m.threats = threats(w);
+    m.log = g.log.iter().rev().take(6).rev().cloned().collect();
+    m.help = controls_text(w.rules.action, pad).into();
+    let interact_key = bound(
+        &g.mapper.profiles[if pad { PAD } else { KEYBOARD }],
+        Action::Interact,
+    )
+    .split(',')
+    .next()
+    .unwrap_or("-")
+    .trim()
+    .to_string();
+    m.interact = near_npc(g).map(|npc| format!("{interact_key}   Talk to {}", npc.name));
+
+    let mode = match g.rig.mode {
+        Mode::Classic => "Classic (tab targeting)",
+        Mode::Action => "Action (reticle targeting)",
+    };
+    m.status.push(format!(
+        "{}  |  {}",
+        mode,
+        if pad { "gamepad" } else { "keyboard & mouse" }
+    ));
+    if !g.caption.is_empty() {
+        m.status.push(g.caption.clone());
+    }
+    m.status.push(format!(
+        "Rotation suggests: {}",
+        suggestion.map_or_else(|| "(waiting)".to_string(), |a| short_name(&name_of(a)))
+    ));
+    if !m.state.is_empty() {
+        m.status.push(m.state.clone());
+    }
+    let quests: Vec<String> = w
+        .quests
+        .iter()
+        .take(4)
+        .map(|(q, p)| match p {
+            sim::quests::Progress::At(s) => format!("{q:016x} step {s}"),
+            sim::quests::Progress::Done => format!("{q:016x} done"),
+        })
+        .collect();
+    if !quests.is_empty() {
+        m.status.push(format!("Quests: {}", quests.join(", ")));
+    }
+    m.talk = if g.flash_hud {
+        None
+    } else {
+        g.talk.as_ref().map(Talk::scene)
+    };
+    m.fade_alpha = g.talk.as_ref().map_or(0.0, Talk::fade_alpha);
+    m.subtitle = g.menu.subtitle;
+    m.menu = g.menu.open.then(|| hud::Menu {
+        rows: g.menu.lines(&g.mapper.profiles),
+    });
+    m.picker = picker.map(|p| hud::PickList {
+        title: p.title(),
+        rows: p.lines(),
+        hint: p.hint().into(),
+    });
+    m
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hud(
+    game: Res<Game>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    mut text: Query<(&hud::Part, &mut Text)>,
+    mut node: Query<(&hud::Part, &mut Node)>,
+    mut background: Query<(&hud::Part, &mut BackgroundColor)>,
+    mut border: Query<(&hud::Part, &mut BorderColor)>,
+    mut visibility: Query<(&hud::Part, &mut Visibility)>,
+    mut colour: Query<(&hud::Part, &mut TextColor)>,
+    mut photos: Query<(&hud::Part, &mut ImageNode)>,
+    mut fonts: Query<(&hud::Part, &mut TextFont)>,
+    mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+    portraits: Res<portrait::Portraits>,
+    creating: Option<Res<creator::CreatorScreen>>,
+    enemy_picker: Option<Res<spawner::EnemyPicker>>,
+    #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
+    #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
+) {
+    let g = &*game;
+    #[cfg(feature = "flash_hud")]
+    if let Some(mut feed) = feed {
+        let next = flash_feed(g);
+        if *feed != next {
+            *feed = next;
+        }
+    }
+    let mut model = build_hud(g, picker.as_deref());
+    #[cfg(feature = "flash_hud")]
+    {
+        model.hide_combat = overlay.as_deref().is_some_and(|o| o.shown);
+    }
+    portrait::faces(&portraits, &mut model);
+    if let Some(enemies) = enemy_picker.as_deref() {
+        model.picker = Some(spawner::pick_list(enemies));
+    }
+    model.creator = creating.as_deref().map(creator::CreatorScreen::panel);
+    hud::apply(
+        &model,
+        &mut text,
+        &mut node,
+        &mut background,
+        &mut border,
+        &mut visibility,
+        &mut colour,
+        &mut photos,
+        &mut fonts,
+    );
+    if let Ok(mut v) = reticle.single_mut() {
+        let target_vis = if g.rig.mode == Mode::Action
+            && !g.menu.open
+            && !g.flash_prefs_open
+            && !g.creating
+            && g.talk.is_none()
+        {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if *v != target_vis {
+            *v = target_vis;
+        }
+    }
+}
+
+pub(crate) fn cursor(
+    game: Res<Game>,
+    main_menu: Option<Res<main_menu::MainMenuState>>,
+    mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    let Ok(mut c) = windows.single_mut() else {
+        return;
+    };
+    // The action camera keeps the cursor; the classic camera hides and holds
+    // it while a mouse button turns the camera, as SWTOR does.
+    let grab = ((game.rig.mode == Mode::Action && !game.rig.cursor_free)
+        || (game.rig.mode == Mode::Classic && game.orbit))
+        && !game.menu.open
+        && !game.flash_prefs_open
+        && !game.creating
+        && !main_menu.as_deref().is_some_and(|m| m.open)
+        && game.talk.is_none();
+    let (mode, visible) = if grab {
+        (CursorGrabMode::Locked, false)
+    } else {
+        (CursorGrabMode::None, true)
+    };
+    if c.grab_mode != mode {
+        c.grab_mode = mode;
+    }
+    if c.visible != visible {
+        c.visible = visible;
+    }
+}

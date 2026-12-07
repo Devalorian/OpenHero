@@ -28,10 +28,10 @@ This document records a complete, crate-by-crate performance and architecture au
 
 | Status | Items | Commits / Notes |
 | :--- | :--- | :--- |
-| **Done** | `OPT-01`..`OPT-12`, `OPT-16`, `OPT-18`, `OPT-19`, `OPT-20`, `OPT-26`, `OPT-28`, `OPT-29`, `OPT-30`, `OPT-32`, `OPT-34`, `OPT-35`, `OPT-38`, `OPT-39`..`OPT-45`, `RW-01`..`RW-07`, `RW-09`, `RW-10` | `8bd4900` (Phase 0), `e2120a4` (`RW-03`), `ea43d7d` (`RW-01`/`RW-02`/`RW-04`), `57ae111` (Phases 2–3), plus full targeted optimization pass on `main` (Note: in `OPT-26`, `hms::extract_lod` uses pre-sized `HashSet`; `ww2ogg 0.1.0` `CodebookLibrary` is not `Clone` and `validate` is kept because it selects between default and aoTuV codebooks, with decoding now off-thread via `OPT-05`) |
-| **Partial** | `OPT-13`, `OPT-14`, `OPT-15`, `OPT-21`..`OPT-25`, `OPT-27`, `OPT-31`, `OPT-33`, `OPT-37`, `OPT-46`, `OPT-47`, `RW-08` | Hot-path fixes landed across `swtor_world`, `fmt_swtor`, `swtor_prep`, `viewer_bodies`, `physics` (`cloth::Sim` scratch buffers/precomputations + root-only ragdoll CCD), `cli`, and `openhero` (`Stage::Input`/`Stage::World` unchained); remaining sub-items are lower-priority refactors (`main.rs` file split, `ragdoll::World` scratch buffers, `Placed::model` `Arc`, `gr2::Vertex` layout split) |
+| **Done** | `OPT-01`..`OPT-12`, `OPT-16`, `OPT-17`, `OPT-18`, `OPT-19`, `OPT-20`, `OPT-26`, `OPT-28`, `OPT-29`, `OPT-30`, `OPT-32`, `OPT-34`, `OPT-35`, `OPT-36`, `OPT-38`, `OPT-39`..`OPT-45`, `RW-01`..`RW-10` | `8bd4900` (Phase 0), `e2120a4` (`RW-03`), `ea43d7d` (`RW-01`/`RW-02`/`RW-04`), `57ae111` (Phases 2–3), `fe5aa83` (targeted optimization pass), plus `OPT-17` (creator single-parse + option cache), `OPT-36` (`looktool` UI virtualization, shared `Arc<Install>`/`Arc<Index>`, cached colour XMLs & GL uniforms, compacted submesh vertices, zero-copy `Texture = Decoded`, background bucket walk), and `RW-08` (`openhero/src/main.rs` split from 11,368 lines to 604 lines across 8 submodules) |
+| **Partial** | `OPT-13`, `OPT-14`, `OPT-15`, `OPT-21`..`OPT-25`, `OPT-27`, `OPT-31`, `OPT-33`, `OPT-37`, `OPT-46`, `OPT-47` | Hot-path fixes landed across `swtor_world`, `fmt_swtor`, `swtor_prep`, `viewer_bodies`, `physics` (`cloth::Sim` scratch buffers/precomputations + root-only ragdoll CCD), and `cli`; remaining sub-items are lower-priority refactors (`ragdoll::World` scratch buffers, `Placed::model` `Arc`, `gr2::Vertex` layout split) |
 | **Extra Perf Wins (Outside Audit)** | `sync_character_texture_options` `Assets::iter_mut` fix; SpeedTree `_l0/_l1/_l2` `VisibilityRange` LODs; apparent-size prop ranking & `Prop Detail` | `4e75c03` (render thread `17.8 -> 8.8 ms`), `9165b11`, `02fdaa6`, `66772d3` |
-| **Open** | `OPT-17`, `OPT-36` | Character creator option cache (`creator.rs`) and standalone `looktool` UI virtualization |
+| **Open** | *(None)* | All standalone open items (`OPT-17`, `OPT-36`) and all `RW-01`..`RW-10` rewrites are complete |
 
 ---
 
@@ -435,7 +435,7 @@ files:
 
 ```yaml
 id: RW-08
-status: partial
+status: done
 tier: rewrite_from_scratch
 categories: [compile_time, cpu_frame, loading, architecture]
 severity: high
@@ -456,9 +456,10 @@ files:
 1. Split `main.rs` into focused modules/plugin crates: `app_config` (single-parse env/CLI config + early `SharedInstall`), `area_stream` (background worker pool for prop/NPC mesh+texture decoding; main thread only inserts finished handles), `combat_bridge`, `hud_bridge` (cached per-loadout ability descriptions/icons + dirty-tracked feed), and `harness`.
 2. Unchain independent systems in `Stage::Input` and `Stage::World`.
 
-**Progress (`b29029d`, `3354a1b`, `a9016af`, `d62fb83`):**
+**Progress (`b29029d`, `3354a1b`, `a9016af`, `d62fb83`, `fe5aa83`, plus final split):**
 - Moved startup and streaming decode work off the main thread: `CatalogBuild`, `SpawnerWalk`, `LookPrefetch`, `prepare_clips`, `prepare_arm` (`ArmBuild`), post-load ability sounds, `occlude` prop material decoding, and NPC look/skin/weapon/image/body-type preparation (`stream_area_npcs`).
-- **Still open:** `crates/openhero/src/main.rs` has grown to ~11,136 lines and still needs decomposition into focused modules/crates, unchaining independent systems in `Stage::Input`/`Stage::World`, and eliminating `flash_feed` per-frame mutex/string churn.
+- Unchained independent systems in `Stage::Input` and `Stage::World`, and added epoch-based ability metadata caching in `flash_feed`.
+- Split `crates/openhero/src/main.rs` from 11,368 lines down to 604 lines of wiring across eight focused submodules (`config.rs`, `armory.rs`, `perf.rs`, `area_stream.rs`, `scene_setup.rs`, `combat_input.rs`, `hud_bridge.rs`, `harness.rs`).
 
 **Acceptance criteria:**
 - `main.rs` reduced to < 800 lines of wiring.

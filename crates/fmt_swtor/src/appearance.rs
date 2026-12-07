@@ -785,10 +785,15 @@ impl Index {
     /// relative paths are relative to.
     pub fn read(folder: &str, xml: &str) -> Result<Self, MatError> {
         let root = read_xml(xml)?;
+        Ok(Self::read_element(folder, &root))
+    }
+
+    /// Reads an `index.xml` from an already-parsed XML tree.
+    pub fn read_element(folder: &str, root: &crate::mat::Element) -> Self {
         let folder = folder.trim_end_matches('/').to_ascii_lowercase();
         let mut found: Vec<IndexEntry> = vec![];
-        collect(&root, &mut vec![], &mut found);
-        attachment_only(&root, &mut found);
+        collect(root, &mut vec![], &mut found);
+        attachment_only(root, &mut found);
         let mut entries: Vec<IndexEntry> = Vec::with_capacity(found.len());
         let mut seen_models = std::collections::HashSet::with_capacity(found.len());
         for entry in found {
@@ -797,16 +802,16 @@ impl Index {
             }
         }
         let mut attachments = vec![];
-        attachment_attributes(&root, &mut attachments);
+        attachment_attributes(root, &mut attachments);
         // An asset's attachment list is written under every asset that can
         // take it, so the same id arrives more than once.
         let mut seen = std::collections::HashSet::new();
         attachments.retain(|(id, _)| seen.insert(*id));
-        Ok(Self {
+        Self {
             folder,
             entries,
             attachments,
-        })
+        }
     }
 
     /// The install path of an attachment piece: what a slot's attachment id

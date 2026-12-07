@@ -305,29 +305,17 @@ impl Inner {
             gl.depth_func(glow::LEQUAL);
             gl.front_face(glow::CCW);
             gl.use_program(Some(programs.mesh));
-            gl.uniform_matrix_4_f32_slice(
-                gl.get_uniform_location(programs.mesh, "u_mvp").as_ref(),
-                false,
-                &mvp,
-            );
-            let has_texture = gl.get_uniform_location(programs.mesh, "u_has_texture");
-            let has_normal = gl.get_uniform_location(programs.mesh, "u_has_normal");
-            let has_roughness = gl.get_uniform_location(programs.mesh, "u_has_roughness");
-            let unlit = gl.get_uniform_location(programs.mesh, "u_unlit");
-            let cut = gl.get_uniform_location(programs.mesh, "u_cut");
-            let texture = gl.get_uniform_location(programs.mesh, "u_texture");
-            let normal = gl.get_uniform_location(programs.mesh, "u_normal");
-            let roughness = gl.get_uniform_location(programs.mesh, "u_roughness");
+            gl.uniform_matrix_4_f32_slice(programs.u_mvp.as_ref(), false, &mvp);
+            let has_texture = &programs.u_has_texture;
+            let has_normal = &programs.u_has_normal;
+            let has_roughness = &programs.u_has_roughness;
+            let unlit = &programs.u_unlit;
+            let cut = &programs.u_cut;
             let eye = self.camera.eye();
-            gl.uniform_3_f32(
-                gl.get_uniform_location(programs.mesh, "u_eye").as_ref(),
-                eye[0],
-                eye[1],
-                eye[2],
-            );
-            gl.uniform_1_i32(texture.as_ref(), 0);
-            gl.uniform_1_i32(normal.as_ref(), 1);
-            gl.uniform_1_i32(roughness.as_ref(), 2);
+            gl.uniform_3_f32(programs.u_eye.as_ref(), eye[0], eye[1], eye[2]);
+            gl.uniform_1_i32(programs.u_texture.as_ref(), 0);
+            gl.uniform_1_i32(programs.u_normal.as_ref(), 1);
+            gl.uniform_1_i32(programs.u_roughness.as_ref(), 2);
             gl.active_texture(glow::TEXTURE0);
             // Solid pieces first, then the see-through ones. A blended
             // piece does not write depth, so anything drawn after it would
@@ -399,10 +387,7 @@ impl Inner {
             gl.use_program(Some(programs.blit));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(frame.colour));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(programs.blit, "u_image").as_ref(),
-                0,
-            );
+            gl.uniform_1_i32(programs.u_image.as_ref(), 0);
             gl.bind_vertex_array(Some(programs.quad));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
@@ -655,6 +640,17 @@ struct Programs {
     /// The quad's own vertices, held so the buffer outlives the array that
     /// reads it.
     _quad_vbo: glow::Buffer,
+    u_mvp: Option<glow::UniformLocation>,
+    u_has_texture: Option<glow::UniformLocation>,
+    u_has_normal: Option<glow::UniformLocation>,
+    u_has_roughness: Option<glow::UniformLocation>,
+    u_unlit: Option<glow::UniformLocation>,
+    u_cut: Option<glow::UniformLocation>,
+    u_texture: Option<glow::UniformLocation>,
+    u_normal: Option<glow::UniformLocation>,
+    u_roughness: Option<glow::UniformLocation>,
+    u_eye: Option<glow::UniformLocation>,
+    u_image: Option<glow::UniformLocation>,
 }
 
 impl Programs {
@@ -662,6 +658,17 @@ impl Programs {
         unsafe {
             let mesh = program(gl, MESH_VERTEX, MESH_FRAGMENT)?;
             let blit = program(gl, BLIT_VERTEX, BLIT_FRAGMENT)?;
+            let u_mvp = gl.get_uniform_location(mesh, "u_mvp");
+            let u_has_texture = gl.get_uniform_location(mesh, "u_has_texture");
+            let u_has_normal = gl.get_uniform_location(mesh, "u_has_normal");
+            let u_has_roughness = gl.get_uniform_location(mesh, "u_has_roughness");
+            let u_unlit = gl.get_uniform_location(mesh, "u_unlit");
+            let u_cut = gl.get_uniform_location(mesh, "u_cut");
+            let u_texture = gl.get_uniform_location(mesh, "u_texture");
+            let u_normal = gl.get_uniform_location(mesh, "u_normal");
+            let u_roughness = gl.get_uniform_location(mesh, "u_roughness");
+            let u_eye = gl.get_uniform_location(mesh, "u_eye");
+            let u_image = gl.get_uniform_location(blit, "u_image");
             let quad = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let quad_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             gl.bind_vertex_array(Some(quad));
@@ -675,6 +682,17 @@ impl Programs {
                 blit,
                 quad,
                 _quad_vbo: quad_vbo,
+                u_mvp,
+                u_has_texture,
+                u_has_normal,
+                u_has_roughness,
+                u_unlit,
+                u_cut,
+                u_texture,
+                u_normal,
+                u_roughness,
+                u_eye,
+                u_image,
             })
         }
     }

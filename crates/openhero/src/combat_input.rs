@@ -1,0 +1,1953 @@
+//! Player input, menu/picker actions, target picking, missions, combat step, and sync.
+
+use super::*;
+
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_input(
+    mut game: ResMut<Game>,
+    (picker, main_menu): (
+        Option<Res<viewer::chooser::Picker>>,
+        Option<Res<main_menu::MainMenuState>>,
+    ),
+    mut commands: Commands,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    bodies: Query<(Entity, &Body)>,
+    mut exit: MessageWriter<AppExit>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    (motion, scroll): (
+        Res<AccumulatedMouseMotion>,
+        Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    ),
+    pads: Query<&Gamepad>,
+    time: Res<Time>,
+) {
+    let g = &mut *game;
+    if main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs) {
+        return;
+    }
+    // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
+    // over the HUD (which scrolls its own lists and the minimap's zoom).
+    if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
+        let tuned = viewer::tune::Movement::current();
+        let notches = match scroll.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => scroll.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+        };
+        let step = (1.0 + tuned.camera_zoom_step.max(0.0)).powf(-notches);
+        g.zoom_target = (g.zoom_target * step).clamp(
+            tuned.camera_zoom_min.max(0.0),
+            tuned.camera_zoom_max.max(tuned.camera_zoom_min),
+        );
+    }
+    if g.creating {
+        // The creator reads its own keys ([`creator::update`]).
+        return;
+    }
+    if g.menu.open {
+        menu_input(
+            g,
+            &keys,
+            &mouse,
+            &pads,
+            &mut commands,
+            players.as_deref_mut(),
+            builder.as_deref_mut(),
+            area.as_deref(),
+            &bodies,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &mut exit,
+        );
+        return;
+    }
+    if picker.is_some() {
+        // While the area list is up, its keys are typing, not play: a filter
+        // that reads "carrick" must not also walk the arena's placeholder.
+        return;
+    }
+    if g.flash_prefs_open {
+        g.mapper.release_all();
+        let released = g.mapper.finish(0.0);
+        act(
+            g,
+            &Frame {
+                released: released.released,
+                ..default()
+            },
+        );
+        g.movement = (0.0, 0.0);
+        g.orbit = false;
+        return;
+    }
+    if let Some(t) = &mut g.talk {
+        let closed = talk_input(t, &keys, &pads);
+        if closed || keys.just_pressed(KeyCode::Escape) {
+            g.talk = None;
+        }
+        return;
+    }
+    for k in keys.get_just_pressed() {
+        g.mapper.press(Source::Key(key_name(*k)));
+    }
+    for k in keys.get_just_released() {
+        g.mapper.release(Source::Key(key_name(*k)));
+    }
+    for (b, i) in [
+        (MouseButton::Left, 0),
+        (MouseButton::Right, 1),
+        (MouseButton::Middle, 2),
+    ] {
+        // A click on the SWTOR HUD is the HUD's, not an attack or a turn.
+        if mouse.just_pressed(b) && !g.hud_pointer {
+            g.mapper.press(Source::Mouse(i));
+        }
+        if mouse.just_released(b) {
+            g.mapper.release(Source::Mouse(i));
+        }
+    }
+    let axis =
+        |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
+    // In the classic camera the keys steer the way SWTOR's do (`play::steer`):
+    // W and S move along the facing, A and D turn, and Q and E strafe. Q is
+    // the block key in the action style, so it strafes only in the classic
+    // style.
+    if g.rig.mode == Mode::Classic {
+        g.steer_keys = play::steer::Keys {
+            forward: axis(KeyCode::KeyS, KeyCode::KeyW),
+            turn: axis(KeyCode::KeyA, KeyCode::KeyD),
+            strafe: if g.world.rules.action {
+                0.0
+            } else {
+                axis(KeyCode::KeyQ, KeyCode::KeyE)
+            },
+        };
+        // `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the keys for
+        // a test run without a keyboard, such as "-1 0 0" for a backpedal.
+        static SHOT_KEYS: std::sync::OnceLock<Option<play::steer::Keys>> =
+            std::sync::OnceLock::new();
+        if let Some(held) = *SHOT_KEYS.get_or_init(|| {
+            let text = std::env::var("OPENHERO_SHOT_KEYS").ok()?;
+            let v: Vec<f32> = text
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if let [forward, turn, strafe] = v[..] {
+                Some(play::steer::Keys {
+                    forward,
+                    turn,
+                    strafe,
+                })
+            } else {
+                None
+            }
+        }) {
+            g.steer_keys = held;
+        }
+        g.mapper.key_movement(0.0, 0.0);
+    } else {
+        g.steer_keys = play::steer::Keys::default();
+        g.mapper.key_movement(
+            axis(KeyCode::KeyA, KeyCode::KeyD),
+            axis(KeyCode::KeyS, KeyCode::KeyW),
+        );
+    }
+    if motion.delta != Vec2::ZERO {
+        g.mapper.mouse_motion(motion.delta.x, motion.delta.y);
+    }
+    for pad in &pads {
+        for b in pad.digital().get_just_pressed() {
+            if let Some(p) = pad_button(*b) {
+                g.mapper.press(Source::Pad(p));
+            }
+        }
+        for b in pad.digital().get_just_released() {
+            if let Some(p) = pad_button(*b) {
+                g.mapper.release(Source::Pad(p));
+            }
+        }
+        let get = |a: GamepadAxis| pad.get(a).unwrap_or(0.0);
+        g.mapper.axis(PadAxis::LeftX, get(GamepadAxis::LeftStickX));
+        g.mapper.axis(PadAxis::LeftY, get(GamepadAxis::LeftStickY));
+        g.mapper
+            .axis(PadAxis::RightX, get(GamepadAxis::RightStickX));
+        // Stick up looks up; the rig's pitch takes "down" as positive, as the mouse gives it.
+        g.mapper
+            .axis(PadAxis::RightY, -get(GamepadAxis::RightStickY));
+        g.mapper.axis(
+            PadAxis::LeftTrigger,
+            pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0),
+        );
+        g.mapper.axis(
+            PadAxis::RightTrigger,
+            pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
+        );
+    }
+    // SWTOR's mouse in the classic camera: the right button turns the
+    // camera and the character with it (the turn keys strafe), the left
+    // button turns only the camera, and both together run forward. A press
+    // that began on the HUD stays the HUD's.
+    let held = |b: MouseButton| mouse.pressed(b) && !g.hud_pointer;
+    let (left, right) = (held(MouseButton::Left), held(MouseButton::Right));
+    g.mouse_steer = right;
+    if g.rig.mode == Mode::Classic {
+        g.orbit = left || right;
+        g.mouse_run = left && right;
+    } else {
+        g.orbit = right;
+        g.mouse_run = false;
+    }
+    let frame = g.mapper.finish(time.delta_secs());
+    act(g, &frame);
+    // A slot clicked on the SWTOR HUD fires like its key. The HUD already
+    // played the press, so it is not sent back as a key.
+    for slot in std::mem::take(&mut g.hud_clicks) {
+        if let Some(id) = g.bar.get(slot as usize).copied() {
+            press(g, Press::Ability(id));
+        }
+    }
+    steer(g, &frame, time.delta_secs());
+    g.frame = frame;
+    if g.menu.open || g.flash_prefs_open {
+        // The menu takes over: let go of everything held (running,
+        // blocking, a held attack) as if each button were released.
+        g.mapper.release_all();
+        let released = g.mapper.finish(0.0);
+        act(
+            g,
+            &Frame {
+                released: released.released,
+                ..default()
+            },
+        );
+        g.movement = (0.0, 0.0);
+    }
+}
+
+/// Keys and buttons while the options screen is open: they move through
+/// it, or (rebinding) become the new binding. None reach the game.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_input(
+    g: &mut Game,
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+    pads: &Query<&Gamepad>,
+    commands: &mut Commands,
+    mut players: Option<&mut TestPlayers>,
+    mut builder: Option<&mut TestBodyBuilder>,
+    area: Option<&AreaMaterials>,
+    bodies: &Query<(Entity, &Body)>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    exit: &mut MessageWriter<AppExit>,
+) {
+    // Only presses after the rebind began count, not the one that began it.
+    let awaiting = g.menu.awaiting.is_some();
+    let mut navs = vec![];
+    let mut captured = None;
+    for k in keys.get_just_pressed() {
+        let nav = match k {
+            KeyCode::ArrowUp => Some(Nav::Up),
+            KeyCode::ArrowDown => Some(Nav::Down),
+            KeyCode::ArrowLeft => Some(Nav::Left),
+            KeyCode::ArrowRight => Some(Nav::Right),
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(Nav::Select),
+            KeyCode::Escape => Some(Nav::Back),
+            _ => None,
+        };
+        match (awaiting, nav) {
+            (true, Some(Nav::Back)) | (false, Some(_)) => navs.extend(nav),
+            (true, _) => {
+                captured = captured.or(Some((Source::Key(key_name(*k)), Modifiers::default())))
+            }
+            _ => {}
+        }
+    }
+    if awaiting {
+        for (b, i) in [
+            (MouseButton::Left, 0),
+            (MouseButton::Right, 1),
+            (MouseButton::Middle, 2),
+        ] {
+            if mouse.just_pressed(b) {
+                captured = captured.or(Some((Source::Mouse(i), Modifiers::default())));
+            }
+        }
+    }
+    for pad in pads {
+        let lt = pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0) > 0.5;
+        let rt = pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0) > 0.5;
+        for b in pad.digital().get_just_pressed() {
+            let nav = match b {
+                GamepadButton::DPadUp => Some(Nav::Up),
+                GamepadButton::DPadDown => Some(Nav::Down),
+                GamepadButton::DPadLeft => Some(Nav::Left),
+                GamepadButton::DPadRight => Some(Nav::Right),
+                GamepadButton::South => Some(Nav::Select),
+                GamepadButton::East => Some(Nav::Back),
+                GamepadButton::Start => Some(Nav::Back),
+                _ => None,
+            };
+            if awaiting {
+                // Start cancels a rebind; every other button can be bound.
+                if *b == GamepadButton::Start {
+                    navs.push(Nav::Back);
+                } else if let Some(p) = pad_button(*b) {
+                    captured = captured.or(Some((Source::Pad(p), Modifiers { lt, rt })));
+                } else if *b == GamepadButton::RightTrigger2 {
+                    captured = captured.or(Some((
+                        Source::Pad(input::PadButton::RightTrigger),
+                        Modifiers::default(),
+                    )));
+                }
+            } else {
+                navs.extend(nav);
+            }
+        }
+    }
+    if let Some((source, held)) = captured {
+        g.menu.capture(source, held, &mut g.mapper.profiles);
+    }
+    let mut starting = false;
+    for n in navs {
+        match g.menu.nav(n, &mut g.mapper.profiles) {
+            Outcome::Closed => {
+                close_menu(g);
+                return;
+            }
+            Outcome::StyleChanged => {
+                let action = g.menu.action_style;
+                set_style(g, action, true);
+            }
+            Outcome::PlayerChanged => {
+                switch_test_player(
+                    commands,
+                    players.as_deref_mut(),
+                    builder.as_deref_mut(),
+                    area,
+                    bodies,
+                    g,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+            Outcome::AreaChanged if !starting => {
+                starting = spawn_bounty_hunter(g, players.as_deref());
+                if starting {
+                    exit.write(AppExit::Success);
+                }
+            }
+            Outcome::AreaChanged => {}
+            Outcome::OpenCreator => {
+                close_menu(g);
+                commands.insert_resource(creator::CreatorRequest);
+                return;
+            }
+            Outcome::OpenSpawner => {
+                close_menu(g);
+                commands.insert_resource(spawner::OpenRequest);
+                return;
+            }
+            Outcome::RemoveEnemies => {
+                commands.insert_resource(spawner::RemoveRequest);
+            }
+            // The cloth step reads the setting from the menu every frame.
+            Outcome::ClothChanged => {}
+            // `occlude` reads the level from the menu.
+            Outcome::PropDetailChanged => {}
+            // The sim step reads the setting from the menu every tick.
+            Outcome::AutoplayChanged => {
+                if !g.menu.gameplay.autoplay {
+                    g.movement = (0.0, 0.0);
+                }
+            }
+            Outcome::GodModeChanged => {
+                let god = g.menu.gameplay.god_mode;
+                if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+                    me.god_mode = god;
+                    if god {
+                        me.hp = me.max_hp;
+                    }
+                }
+            }
+            Outcome::LoadoutChanged => {
+                let loadout = g.menu.gameplay.loadout_key();
+                g.log.push(format!("loadout: {loadout}"));
+                commands.insert_resource(LoadoutRequest);
+            }
+            Outcome::HudLayoutChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::LayoutRequest(g.menu.hud_profile));
+            }
+            Outcome::HudScaleChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::ScaleRequest(g.menu.hud_scale_value()));
+            }
+            Outcome::Stay => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swap_player_model(
+    mut commands: Commands,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    bodies: Query<(Entity, &Body)>,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    commands.remove_resource::<PlayerModelRequest>();
+    switch_test_player(
+        &mut commands,
+        players.as_deref_mut(),
+        builder.as_deref_mut(),
+        area.as_deref(),
+        &bodies,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+    );
+}
+
+/// The Preferences story button: a second viewer starts in the class's
+/// story with the chosen body, and this one exits.
+pub(crate) fn restart_into_story(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    request: Res<story::StoryTestRequest>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let class = request.0;
+    commands.remove_resource::<story::StoryTestRequest>();
+    // The class's own fighting kit, kept for later runs too.
+    let loadout = story::loadout_of_class(class);
+    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == loadout) {
+        game.menu.gameplay.loadout = i;
+        game.menu.gameplay.discipline = 0;
+        save_gameplay(&mut game);
+    }
+    let player = players.as_deref().and_then(TestPlayers::record);
+    if story::restart_into(&mut game, class, player) {
+        exit.write(AppExit::Success);
+    }
+}
+
+pub(crate) fn handle_open_picker(
+    mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    mut game: ResMut<Game>,
+) {
+    commands.remove_resource::<main_menu::OpenPickerRequest>();
+    open_picker(&mut commands, shared_install.as_deref(), &mut game);
+}
+
+pub(crate) fn restart_test_area(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    commands.remove_resource::<TestAreaRequest>();
+    if spawn_bounty_hunter(&mut game, players.as_deref()) {
+        exit.write(AppExit::Success);
+    }
+}
+
+/// Shows the options screen's chosen body at the player's feet and hides
+/// whichever body carried `Body(PLAYER)` before, test model or placeholder.
+// One body swap's job: the record, the two body resources, and the asset
+// collections it fills.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_test_player(
+    commands: &mut Commands,
+    players: Option<&mut TestPlayers>,
+    builder: Option<&mut TestBodyBuilder>,
+    area: Option<&AreaMaterials>,
+    bodies: &Query<(Entity, &Body)>,
+    g: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let index = g.menu.player;
+    let Some(players) = players else {
+        g.menu.note = "Player models are only built in an area.".into();
+        return;
+    };
+    if players.active == Some(index) {
+        return;
+    }
+    let Some(slot) = players.slots.get(index) else {
+        return;
+    };
+    let label = slot.label.clone();
+    let record = slot.record.clone();
+    let entity = match slot.body {
+        Some(entity) => entity,
+        None => {
+            let (Some(builder), Some(area)) = (builder, area) else {
+                g.menu.note = "Test models need an area the viewer has loaded.".into();
+                return;
+            };
+            let TestBodyBuilder {
+                catalog,
+                sets,
+                clip_names,
+                library,
+            } = builder;
+            let Some(entity) = dress_player(
+                commands,
+                g,
+                &area.install,
+                catalog,
+                sets,
+                clip_names,
+                library,
+                meshes,
+                materials,
+                images,
+                &record,
+            ) else {
+                g.menu.note = format!("Could not build {label}.");
+                return;
+            };
+            players.slots[index].body = Some(entity);
+            entity
+        }
+    };
+    for (old, body) in bodies {
+        if body.0 == PLAYER && old != entity {
+            commands.entity(old).remove::<Body>();
+            commands.entity(old).insert(Visibility::Hidden);
+        }
+    }
+    let feet = g
+        .world
+        .unit(PLAYER)
+        .map(|unit| to_bevy(unit.position))
+        .unwrap_or(Vec3::ZERO);
+    commands.entity(entity).insert((
+        Body(PLAYER),
+        Visibility::Inherited,
+        Transform::from_translation(feet),
+    ));
+    players.active = Some(index);
+    g.log.push(format!("player model: {label}"));
+}
+
+/// The area picker's keys: typing part of a name narrows the list, Backspace
+/// erases a letter, up and down choose, PageUp and PageDown move a page, Home
+/// and End go to the ends, and Enter loads the map the cursor is on. Loading
+/// starts a second viewer with `OPENHERO_AREA` set and leaves, the way the
+/// options screen starts the bounty hunter's ship. Esc clears the filter, and
+/// quits once there is nothing to clear.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn picker(
+    mut commands: Commands,
+    picker: Option<ResMut<viewer::chooser::Picker>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut typed: MessageReader<KeyboardInput>,
+    mut game: ResMut<Game>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+    mut exit: MessageWriter<AppExit>,
+    mut frames: Local<u32>,
+) {
+    let Some(mut picker) = picker else { return };
+    // `OPENHERO_PICKER_CHOOSE=<text>`: a test run types the text into the
+    // filter on the picker's 30th frame and presses Enter on the first row.
+    *frames += 1;
+    let scripted = *frames == 30
+        && match std::env::var("OPENHERO_PICKER_CHOOSE") {
+            Ok(text) if !text.is_empty() => {
+                picker.clear();
+                picker.type_text(&text);
+                true
+            }
+            _ => false,
+        };
+    for input in typed.read() {
+        if input.state != ButtonState::Pressed {
+            continue;
+        }
+        // A key that carries text has a character to add; Enter and Tab carry
+        // control characters only, which the filter drops.
+        if let Some(text) = &input.text {
+            picker.type_text(text);
+        }
+    }
+    if keys.just_pressed(KeyCode::Backspace) {
+        picker.erase();
+    }
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        picker.step(-1);
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        picker.step(1);
+    }
+    if keys.just_pressed(KeyCode::PageUp) {
+        picker.page(-1);
+    }
+    if keys.just_pressed(KeyCode::PageDown) {
+        picker.page(1);
+    }
+    if keys.just_pressed(KeyCode::Home) {
+        picker.first();
+    }
+    if keys.just_pressed(KeyCode::End) {
+        picker.last();
+    }
+    if keys.just_pressed(KeyCode::Escape) && !picker.clear() && !picker.close_spawn_menu() {
+        exit.write(AppExit::Success);
+    }
+    if scripted || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        if picker.in_spawn_menu() {
+            if let Some((area, taxi)) = picker.chosen_spawn() {
+                commands.remove_resource::<viewer::chooser::Picker>();
+                commands.remove_resource::<Picking>();
+                let line = match &taxi {
+                    Some(t) => format!("Opening {} at {}", area.label(), t.name),
+                    None => format!("Opening {}", area.label()),
+                };
+                game.log.push(line);
+                begin_load(
+                    &mut commands,
+                    &drawn,
+                    AreaChoice {
+                        id: area.id,
+                        spawn: taxi,
+                    },
+                    Some(&area.name),
+                );
+            }
+        } else if let Some(area) = picker.chosen().cloned() {
+            if !scripted {
+                let taxis = shared_install
+                    .as_deref()
+                    .map(|install| swtor_world::areas::taxi_points(&install.0, &area.id))
+                    .unwrap_or_default();
+                if !taxis.is_empty() {
+                    picker.open_spawn_menu(area, taxis);
+                    return;
+                }
+            }
+            // The pick loads in this window: the picker goes, and the loading
+            // screen comes up in its place.
+            commands.remove_resource::<viewer::chooser::Picker>();
+            commands.remove_resource::<Picking>();
+            let choice = AreaChoice {
+                id: area.id.clone(),
+                spawn: None,
+            };
+            game.log.push(format!("Opening {}", area.label()));
+            begin_load(&mut commands, &drawn, choice, Some(&area.name));
+        }
+    }
+}
+
+/// Starts a second viewer in the bounty hunter's ship, carrying the chosen
+/// body and class over. The caller exits once this returns true.
+pub(crate) fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            g.menu.note = format!("Could not find the viewer: {error}");
+            return false;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command.env("OPENHERO_AREA", BOUNTY_HUNTER_SHIP);
+    command.env("OPENHERO_CLASS", "bounty_hunter");
+    if let Some(record) = players.and_then(TestPlayers::record) {
+        command.env("OPENHERO_PLAYER", record);
+    }
+    // The ship is a test scene, so it opens clean: no conversation, no demo
+    // preset, no screenshot run carried in from the viewer that started it.
+    for key in [
+        "OPENHERO_CNV",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_SHOT",
+        "OPENHERO_SHOT_FRAME",
+        "OPENHERO_SHOT_ACTION",
+        "OPENHERO_SHOT_WALK",
+        "OPENHERO_SHOT_RUN",
+        "OPENHERO_SHOT_BACK",
+        "OPENHERO_SHOT_STRAFE",
+        "OPENHERO_SHOT_DIAGONAL",
+        "OPENHERO_AIM",
+        "OPENHERO_APPEARANCE",
+    ] {
+        command.env_remove(key);
+    }
+    match command.spawn() {
+        Ok(_) => {
+            g.menu.note = "Starting the bounty hunter ship...".into();
+            true
+        }
+        Err(error) => {
+            g.menu.note = format!("Could not start the viewer: {error}");
+            false
+        }
+    }
+}
+
+pub(crate) fn close_menu(g: &mut Game) {
+    g.menu.open = false;
+    if std::mem::take(&mut g.menu.dirty) {
+        save_profiles(g);
+    }
+}
+
+/// The nearest conversational spawner anchor within interaction reach.
+pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
+    let me = g.world.unit(PLAYER)?;
+    // The sim counts in centimetres.
+    let reach = (viewer::tune::Talk::current().interact_reach * 100.0) as i64;
+    let within = |n: &Npc| {
+        let d2: i64 = (0..3)
+            .map(|i| (i64::from(n.position[i]) - i64::from(me.position[i])).pow(2))
+            .sum();
+        d2 <= reach * reach
+    };
+    // The one the player clicked goes first, when it is in reach.
+    if let Some(n) = g.picked_npc.and_then(|i| g.npcs.get(i))
+        && n.conversation.is_some()
+        && within(n)
+    {
+        return Some(n);
+    }
+    g.npcs
+        .iter()
+        .filter(|n| n.conversation.is_some())
+        .filter_map(|n| {
+            let dx = i64::from(n.position[0]) - i64::from(me.position[0]);
+            let dy = i64::from(n.position[1]) - i64::from(me.position[1]);
+            let dz = i64::from(n.position[2]) - i64::from(me.position[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            (d2 <= reach * reach).then_some((d2, n))
+        })
+        .min_by_key(|(d2, _)| *d2)
+        .map(|(_, n)| n)
+}
+
+/// How far from the cursor's ray a click still picks something, in
+/// radians (about 2.5 degrees). This is our choice.
+pub(crate) const CLICK_PICK_ANGLE: f32 = 0.045;
+
+/// A left click in the classic camera targets what is under the cursor, as
+/// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
+/// interactable becomes the one Interact talks to. The action camera's
+/// left button attacks, so it picks nothing there.
+///
+/// The left button also turns the camera while it is held, so a click is a
+/// press and release with the mouse kept still: a drag turns the camera and
+/// picks nothing, as in SWTOR.
+pub(crate) fn click_target(
+    mut game: ResMut<Game>,
+    main_menu: Option<Res<main_menu::MainMenuState>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut press: Local<Option<f32>>,
+    walk: Res<Walk>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+) {
+    /// How far the mouse may travel during a click, in pixels.
+    const CLICK_SLOP: f32 = 6.0;
+    let g = &mut *game;
+    if mouse.just_pressed(MouseButton::Left) && !g.hud_pointer {
+        *press = Some(0.0);
+    } else if let Some(travel) = press.as_mut() {
+        *travel += motion.delta.length();
+    }
+    let clicked = mouse.just_released(MouseButton::Left)
+        && press.take().is_some_and(|travel| travel <= CLICK_SLOP);
+    if !clicked
+        || g.hud_pointer
+        || g.rig.mode != Mode::Classic
+        || g.menu.open
+        || g.flash_prefs_open
+        || g.talk.is_some()
+        || g.creating
+        || main_menu.as_deref().is_some_and(|m| m.open)
+    {
+        return;
+    }
+    let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Ok(ray) = camera.viewport_to_world(at, cursor) else {
+        return;
+    };
+    let (origin, dir) = (ray.origin, Vec3::from(ray.direction));
+    // How far off the ray a point is, as an angle, and how far along it.
+    let score = |p: Vec3| {
+        let to = p - origin;
+        let along = to.dot(dir);
+        (along > 0.0).then(|| (to.angle_between(dir), along))
+    };
+    let chest = Vec3::Y * 1.0;
+    let mut best: Option<(f32, f32, Pick)> = None;
+    let mut offer = |p: Vec3, pick: Pick| {
+        if let Some((angle, along)) = score(p)
+            && angle <= CLICK_PICK_ANGLE
+            && best.as_ref().is_none_or(|(_, d, _)| along < *d)
+        {
+            best = Some((angle, along, pick));
+        }
+    };
+    for u in g.world.units.iter().filter(|u| u.alive() && u.id != PLAYER) {
+        let feet = walk
+            .foes
+            .get(&u.id)
+            .map_or_else(|| to_bevy(u.position), |fw| area_to_bevy(fw.motion.feet));
+        offer(feet + chest, Pick::Unit(u.id));
+    }
+    for (i, n) in g.npcs.iter().enumerate() {
+        offer(to_bevy(n.position) + chest, Pick::Npc(i));
+    }
+    match best.map(|(_, _, pick)| pick) {
+        Some(Pick::Unit(id)) => {
+            g.soft.current = Some(id);
+            g.queued.push(Intent::SetTarget(Some(id)));
+        }
+        Some(Pick::Npc(i)) => {
+            g.picked_npc = Some(i);
+            if let Some(n) = g.npcs.get(i) {
+                let line = format!("targeted {}", n.name);
+                g.log.push(line);
+            }
+        }
+        None => {}
+    }
+}
+
+/// What a click picked.
+#[derive(Clone, Copy)]
+pub(crate) enum Pick {
+    Unit(EntityId),
+    Npc(usize),
+}
+
+/// Every mission the install holds, read the first time a fight or an
+/// interaction needs one. A session that never touches a quest pays
+/// nothing for the data, and the read happens once.
+#[derive(Resource, Default)]
+pub(crate) struct QuestIndex {
+    pub(crate) missions: Option<swtor_world::quests::Missions>,
+    /// The install's missions being read on a worker thread, waited for the
+    /// first time one is needed. The read is 2.2 s of the launch, and nothing
+    /// needs it until a mission ticks or a conversation asks for its step.
+    pub(crate) pending: Option<std::sync::Mutex<std::sync::mpsc::Receiver<swtor_world::quests::Missions>>>,
+}
+
+impl QuestIndex {
+    /// The install's missions, waiting for the background read when it has not
+    /// finished. `None` when none was ever started.
+    pub(crate) fn missions(&mut self) -> Option<&swtor_world::quests::Missions> {
+        if self.missions.is_none()
+            && let Some(pending) = self.pending.take()
+            && let Ok(waiting) = pending.into_inner()
+        {
+            self.missions = waiting.recv().ok();
+        }
+        self.missions.as_ref()
+    }
+
+    /// Starts reading the install's missions on a worker thread, once.
+    pub(crate) fn start(
+        &mut self,
+        install: std::sync::Arc<tor_vfs::Install>,
+        catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    ) {
+        if self.missions.is_some() || self.pending.is_some() {
+            return;
+        }
+        let (send, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(swtor_world::quests::Missions::load(
+                &install, &catalog, "en-us",
+            ));
+        });
+        self.pending = Some(std::sync::Mutex::new(waiting));
+    }
+}
+
+/// Read the install's missions while the area's loading screen is up, so a
+/// fight's first kill does not pay for it. The world's own log is read here
+/// too, because a mission's step is what a conversation's start asks for.
+pub(crate) fn prepare_missions(
+    mut index: ResMut<QuestIndex>,
+    mut game: ResMut<Game>,
+    install: Option<Res<viewer::SharedInstall>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+) {
+    let (Some(install), Some(catalog)) = (install, catalog) else {
+        return;
+    };
+    // The install's missions are read on a worker thread, so the area behind
+    // the loading screen is not waiting on them.
+    index.start(install.0.clone(), catalog.0.clone());
+    if game.world.quests.is_empty()
+        && let Some(text) =
+            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+    {
+        let (log, bad) = sim::quests::Log::from_text(&text);
+        game.world.quests = log;
+        for line in bad {
+            game.log.push(format!("quests.txt: can't read {line:?}"));
+        }
+    }
+}
+
+/// One death or interaction applied to the player's quest log, with a line
+/// for each task finished, step reached or mission completed.
+pub(crate) fn tick_missions(
+    g: &mut Game,
+    record: &str,
+    interaction: bool,
+    index: &mut QuestIndex,
+    install: Option<&std::sync::Arc<tor_vfs::Install>>,
+    catalog: Option<&std::sync::Arc<swtor_world::catalog::PrototypeCatalog>>,
+) {
+    let (Some(install), Some(catalog)) = (install, catalog) else {
+        return;
+    };
+    if index.missions.is_none() {
+        // The saved log lives beside the settings, as it does for a
+        // conversation, and is read here when no conversation opened first.
+        if g.world.quests.is_empty()
+            && let Some(text) = input::settings_dir()
+                .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+        {
+            let (log, bad) = sim::quests::Log::from_text(&text);
+            g.world.quests = log;
+            for line in bad {
+                g.log.push(format!("quests.txt: can't read {line:?}"));
+            }
+        }
+        index.start(install.clone(), catalog.clone());
+    }
+    let started = std::time::Instant::now();
+    let Some(missions) = index.missions() else {
+        return;
+    };
+    let waited = started.elapsed().as_secs_f64();
+    if waited > 0.05 {
+        info!("perf: missions waited for {:.1} ms", waited * 1000.0);
+    }
+    let changes = if interaction {
+        missions.record_interact(&mut g.world.quests, record)
+    } else {
+        missions.record_kill(&mut g.world.quests, record)
+    };
+    for change in changes {
+        let label = |mission| missions.by_index(mission).map_or("?", |m| m.label());
+        let line = match change {
+            swtor_world::quests::Change::Tick {
+                mission,
+                step,
+                key,
+                count,
+                needed,
+            } => {
+                if count < needed {
+                    continue;
+                }
+                let task = missions
+                    .task_text(mission, step, key)
+                    .unwrap_or("(no line)");
+                format!("mission {}: {task}", label(mission))
+            }
+            swtor_world::quests::Change::Advanced { mission, from, to } => {
+                format!(
+                    "mission {}: step {from} done, now at step {to}",
+                    label(mission)
+                )
+            }
+            swtor_world::quests::Change::Completed { mission } => {
+                format!("mission {}: complete", label(mission))
+            }
+        };
+        g.log.push(line);
+    }
+}
+
+/// The Interact action opens the nearest spawner's conversation when the
+/// player is close enough. No name is assumed: the area load follows the
+/// spawner -> NPC -> conversation fields and keeps the resulting spec.
+pub(crate) fn interact(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+) {
+    if !std::mem::take(&mut game.interact) {
+        return;
+    }
+    if game.menu.open || game.flash_prefs_open || game.talk.is_some() {
+        return;
+    }
+    let Some(npc) = near_npc(&game).cloned() else {
+        return;
+    };
+    // The conversation starts from the mission's step before the talk counts:
+    // a "speak to" task ticks when it closes (`story::follow_conversations`),
+    // or now when there is nothing to say.
+    viewer_talk::open_npc_conversation_with(
+        &mut game,
+        &npc.name,
+        npc.conversation.as_deref(),
+        shared_install.as_deref().map(|s| &*s.0),
+        shared_catalog.as_deref().map(|c| &*c.0),
+    );
+    if game.talk.is_none() {
+        tick_missions(
+            &mut game,
+            &npc.record,
+            true,
+            &mut index,
+            shared_install.as_deref().map(|s| &s.0),
+            shared_catalog.as_deref().map(|c| &c.0),
+        );
+        story::save_quests(&mut game);
+    }
+}
+
+/// A frame's actions, as intents and camera changes.
+pub(crate) fn act(g: &mut Game, f: &Frame) {
+    g.bar_keys.clear();
+    for a in &f.pressed {
+        match *a {
+            // The action camera belongs to the action style.
+            Action::ToggleActionCamera if g.world.rules.action => g.rig.toggle(),
+            Action::Interact => g.interact = true,
+            Action::Menu => {
+                if g.flash_hud {
+                    g.flash_prefs_open = !g.flash_prefs_open;
+                } else {
+                    g.menu.toggle();
+                }
+            }
+            Action::Rotation => press(g, Press::Rotation),
+            Action::Attack => g.repeat.press(),
+            Action::Slot { bar, slot } => {
+                // Keyboard bar 0 has 12 slots; the pad's bars have 4 each.
+                let i = if bar == 0 {
+                    slot as usize
+                } else {
+                    bar as usize * 4 + slot as usize
+                };
+                if bar == 0 {
+                    g.bar_keys.push((slot + 1, true));
+                }
+                if let Some(id) = g.bar.get(i).copied() {
+                    press(g, Press::Ability(id));
+                }
+            }
+            Action::TargetNext | Action::TargetPrevious | Action::TargetNearest => {
+                let me = g
+                    .world
+                    .unit(PLAYER)
+                    .map_or([0.0; 3], |u| u.position.map(|v| v as f32));
+                let step = if *a == Action::TargetPrevious { -1 } else { 1 };
+                let current = if *a == Action::TargetNearest {
+                    None
+                } else {
+                    g.soft.current
+                };
+                let t = targeting::cycle(me, &candidates(&g.world), current, 4_000.0, step);
+                g.soft.current = t;
+                g.queued.push(Intent::SetTarget(t));
+            }
+            Action::LockTarget => g.soft.toggle_lock(),
+            Action::ClearTarget => {
+                g.soft.current = None;
+                g.soft.locked = false;
+                g.queued.push(Intent::SetTarget(None));
+            }
+            Action::Dodge => {
+                let (x, y) = if g.movement == (0.0, 0.0) {
+                    camera_relative(0.0, -1.0, g.rig.yaw)
+                } else {
+                    g.movement
+                };
+                g.queued.push(Intent::Dodge { x, y });
+            }
+            Action::Jump => g.queued.push(Intent::Jump),
+            Action::Walk => {
+                g.walking = !g.walking;
+                g.log
+                    .push(if g.walking { "walk on" } else { "walk off" }.into());
+            }
+            Action::Sprint => {
+                g.sprinting = !g.sprinting;
+                g.log.push(
+                    if g.sprinting {
+                        "sprint on"
+                    } else {
+                        "sprint off"
+                    }
+                    .into(),
+                );
+            }
+            // In the classic camera the right mouse button orbits; it only
+            // blocks in the action camera (Q blocks in both).
+            Action::Block if !(g.rig.mode == Mode::Classic && g.orbit) => {
+                g.queued.push(Intent::Block(true))
+            }
+            _ => {}
+        }
+    }
+    for a in &f.released {
+        match *a {
+            Action::Attack => g.repeat.release(),
+            Action::Block => g.queued.push(Intent::Block(false)),
+            Action::Slot { bar: 0, slot } => g.bar_keys.push((slot + 1, false)),
+            _ => {}
+        }
+    }
+    if g.rig.mode == Mode::Action {
+        g.rig.cursor_free = f.held.contains(&Action::ShowCursor);
+    }
+    let from_pad = f.last_device == Device::Gamepad;
+    g.rig.look(f.look.0, f.look.1, g.orbit, from_pad);
+}
+
+/// Turns this frame's movement input into the player's movement, facing and
+/// camera yaw. A gamepad stick moves relative to the camera, and the body
+/// turns to where it goes. The keys in the classic camera steer the way
+/// SWTOR's do (`play::steer`). In the action camera the body faces the
+/// camera, so a move toward the camera is a backpedal at its slower pace.
+pub(crate) fn steer(g: &mut Game, f: &Frame, dt: f32) {
+    use play::steer::{Rates, local_move, steer as steer_keys};
+    // Autoplay moves and turns the player itself, in the sim step.
+    if g.menu.gameplay.autoplay && g.talk.is_none() {
+        return;
+    }
+    let tuned = viewer::tune::Movement::current();
+    // The camera eases to the distance the wheel asked for.
+    let k = if tuned.camera_zoom_rate > 0.0 {
+        1.0 - (-tuned.camera_zoom_rate * dt).exp()
+    } else {
+        1.0
+    };
+    g.rig.distance += (g.zoom_target - g.rig.distance) * k;
+    let rates = Rates {
+        turn: tuned.keyboard_turn_degrees.to_radians(),
+        backpedal: tuned.backpedal_share,
+        // While a mouse button turns the camera, the player holds it where
+        // they put it; it does not swing back behind the character.
+        follow: if g.orbit { 0.0 } else { tuned.camera_follow_rate },
+    };
+    g.steered = false;
+    g.turn_rate = 0.0;
+    let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
+    if g.rig.mode == Mode::Classic && !from_pad {
+        let mut keys = g.steer_keys;
+        // Both mouse buttons run forward.
+        if g.mouse_run && keys.forward == 0.0 {
+            keys.forward = 1.0;
+        }
+        let s = steer_keys(keys, g.mouse_steer, g.facing, g.rig.yaw, rates, dt);
+        g.facing = s.facing;
+        g.rig.yaw = s.camera_yaw;
+        g.movement = s.movement;
+        g.turn_rate = s.turn_rate;
+        g.steered = true;
+        static STEER_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STEER_LOG
+            .get_or_init(|| std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1"))
+        {
+            let at = g.world.unit(PLAYER).map(|u| u.position);
+            info!(
+                "steer: facing {:.2} camera {:.2} movement ({:.2}, {:.2}) turn {:.2} at {at:?}",
+                g.facing, g.rig.yaw, g.movement.0, g.movement.1, g.turn_rate
+            );
+        }
+    } else if g.rig.mode == Mode::Action {
+        let (x, y) = local_move(f.movement.0, f.movement.1, rates.backpedal);
+        g.movement = camera_relative(x, y, g.rig.yaw);
+    } else {
+        g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+    }
+}
+
+/// Turns the drawn body toward the way the player moves, as SWTOR's
+/// classic controls do: a strafe or a forward diagonal runs that way, and a
+/// backward diagonal backs away facing the opposite way. The steering
+/// facing (`g.facing`) is left alone, so the keys keep steering as before.
+/// The action camera, and `strafe_body_turn 0`, keep the body on the facing
+/// and play the synthesized side-steps instead.
+pub(crate) fn update_body_yaw(g: &mut Game, dt: f32) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let tuned = viewer::tune::Movement::current();
+    let moving = g.movement != (0.0, 0.0);
+    let turns = g.rig.mode == Mode::Classic && tuned.strafe_body_turn > 0.5 && g.talk.is_none();
+    let target = if turns && moving {
+        let way = g.movement.0.atan2(g.movement.1);
+        if wrap(way - g.facing).abs() <= FRAC_PI_2 + 0.01 {
+            way
+        } else {
+            way + PI
+        }
+    } else {
+        g.facing
+    };
+    // Following the facing itself (standing, turning in place, running
+    // straight) tracks it exactly, so those stay as they were; only turning
+    // into and out of a strafe or a diagonal eases.
+    let on_facing = wrap(target - g.facing).abs() < 1e-3;
+    if !turns
+        || tuned.body_turn_rate <= 0.0
+        || (on_facing && wrap(target - g.body_yaw).abs() < 0.5)
+    {
+        g.body_yaw = target.rem_euclid(TAU);
+        return;
+    }
+    let k = 1.0 - (-tuned.body_turn_rate * dt).exp();
+    g.body_yaw = (g.body_yaw + wrap(target - g.body_yaw) * k).rem_euclid(TAU);
+}
+
+/// When the player is next free to use an ability on the GCD: the end of
+/// the global cooldown or of a cast, whichever is later.
+pub(crate) fn busy_until(w: &World) -> u64 {
+    w.unit(PLAYER).map_or(0, |u| {
+        u.gcd_until.max(u.caster.activating.map_or(0, |a| a.ends))
+    })
+}
+
+/// A press, through the ability queue: used now if free, held if the GCD
+/// is about to end.
+pub(crate) fn press(g: &mut Game, p: Press) {
+    let (now, busy) = (g.world.now, busy_until(&g.world));
+    if let Some(p) = g.queue.press(p, now, busy) {
+        fire(g, p);
+    }
+}
+
+pub(crate) fn fire(g: &mut Game, p: Press) {
+    let ability = match p {
+        Press::Ability(a) => Some(a),
+        Press::Rotation => g.rotation.next(&g.world.view(PLAYER)),
+    };
+    if let Some(ability) = ability {
+        let aim = aim_for(g, ability);
+        g.queued.push(Intent::Use { ability, aim });
+    }
+}
+
+/// Where an ability goes. The classic camera: the current target. The
+/// action camera: a locked target, or the reticle's target if it is in the
+/// ability's reach, else straight ahead, where it may strike something on
+/// the way or nothing at all.
+pub(crate) fn aim_for(g: &Game, ability: AbilityId) -> Aim {
+    if g.rig.mode == Mode::Classic {
+        return Aim::None;
+    }
+    let w = &g.world;
+    let reach = w.ability(ability).map_or(0, |a| a.range) as i64;
+    let in_reach = |t: EntityId| {
+        let (Some(me), Some(u)) = (w.unit(PLAYER), w.unit(t)) else {
+            return false;
+        };
+        let d: i64 = (0..3)
+            .map(|i| ((me.position[i] - u.position[i]) as i64).pow(2))
+            .sum();
+        u.alive() && d <= reach * reach
+    };
+    match g.soft.current {
+        Some(t) if g.soft.locked => Aim::Target(t),
+        Some(t) if in_reach(t) => Aim::Target(t),
+        _ => {
+            let (s, c) = g.rig.yaw.sin_cos();
+            Aim::Facing([s, c, 0.0])
+        }
+    }
+}
+
+pub(crate) fn candidates(w: &World) -> Vec<Candidate> {
+    w.units
+        .iter()
+        .filter(|u| u.alive())
+        .map(|u| Candidate {
+            id: u.id,
+            // The chest, not the feet: what the reticle is aimed at.
+            position: [
+                u.position[0] as f32,
+                u.position[1] as f32,
+                u.position[2] as f32 + 100.0,
+            ],
+            hostile: u.hostile,
+            visible: true,
+        })
+        .collect()
+}
+
+/// The action camera's reticle picks the target, every frame.
+pub(crate) fn aim(mut game: ResMut<Game>, walk: Res<Walk>) {
+    let g = &mut *game;
+    if g.rig.mode != Mode::Action {
+        return;
+    }
+    let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+    let (eye, _, _) = camera_view(&g.rig, feet, &walk.collision);
+    let before = g.soft.current;
+    let now = g
+        .soft
+        .update(from_bevy(eye), g.rig.forward(), &candidates(&g.world));
+    if now != before {
+        g.queued.push(Intent::SetTarget(now));
+    }
+}
+
+/// The Autoplay option's turn: the autopilot (`sim::autopilot`) picks the
+/// player's target, walks the player into reach and uses the ability the
+/// player's rotation suggests, through the same intents the keys make.
+pub(crate) fn autoplay(g: &mut Game, locked: bool) {
+    let suggested = g.rotation.next(&g.world.view(PLAYER));
+    let plan = sim::autopilot::plan(&g.world, PLAYER, suggested, g.basic);
+    let current = g.world.unit(PLAYER).and_then(|u| u.target);
+    if plan.target != current {
+        g.queued.push(Intent::SetTarget(plan.target));
+    }
+    g.movement = match plan.heading {
+        Some(heading) if !locked => heading,
+        _ => (0.0, 0.0),
+    };
+    if let (Some(me), Some(t)) = (
+        g.world.unit(PLAYER),
+        plan.target.and_then(|t| g.world.unit(t)),
+    ) {
+        let to = |p: [i32; 3]| p.map(|v| v as f32);
+        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+        // The classic camera follows the body round.
+        if g.rig.mode == Mode::Classic && !g.orbit {
+            g.rig.yaw = g.facing;
+        }
+    }
+    if let (Some(ability), Some(t)) = (plan.ability, plan.target) {
+        g.queued.push(Intent::Use {
+            ability,
+            aim: Aim::Target(t),
+        });
+    }
+}
+
+/// One sim tick: queued intents, movement, hold-to-attack, respawns.
+pub(crate) fn step(
+    mut game: ResMut<Game>,
+    mut walk: ResMut<Walk>,
+    time: Res<Time<Fixed>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    pending: Option<Res<PendingAreaBuild>>,
+    mut asks: ResMut<driven::Asks>,
+    mut fx_cues: ResMut<viewer_bodies::fx::FxCues>,
+    mut fx_stops: ResMut<viewer_bodies::fx::FxStops>,
+    locked: Res<driven::PlayerLocked>,
+    mut index: ResMut<QuestIndex>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+) {
+    if pending.is_some() {
+        return;
+    }
+    let g = &mut *game;
+    if g.talk.is_some() {
+        return;
+    }
+    // A defeated player is out of the fight until the way back opens.
+    let defeated = g.defeat.is_some();
+    let (now, busy) = (g.world.now, busy_until(&g.world));
+    // Where the sim has the player, to hand the area the step it takes.
+    let before = g.world.unit(PLAYER).map(|u| u.position);
+    // And every foe the area placed, for theirs.
+    let foes_before: Vec<(EntityId, [i32; 3])> = walk
+        .foes
+        .keys()
+        .filter_map(|id| g.world.unit(*id).map(|u| (*id, u.position)))
+        .collect();
+    if let Some(p) = g.queue.ready(now, busy) {
+        fire(g, p);
+    }
+    if g.menu.gameplay.autoplay {
+        autoplay(g, locked.0);
+    }
+    let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
+    // A full-body attack, a hard landing or a death holds the player still.
+    if g.movement != (0.0, 0.0) && !locked.0 && !defeated {
+        intents.push((
+            PLAYER,
+            Intent::Move {
+                x: g.movement.0,
+                y: g.movement.1,
+            },
+        ));
+    }
+    if defeated {
+        // Nothing the player holds reaches the sim while they are down.
+        intents.clear();
+        g.queued.clear();
+    }
+    let basic = g.basic;
+    let attack_aim = aim_for(g, basic);
+    let ready = g.world.check_aim(PLAYER, basic, attack_aim).is_ok();
+    // A button press this tick goes first; the held attack waits for the next GCD.
+    let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
+    if g.repeat.tick(ready && !pressed_use && !defeated) {
+        intents.push((
+            PLAYER,
+            Intent::Use {
+                ability: basic,
+                aim: attack_aim,
+            },
+        ));
+    }
+    // Using an ability on a target turns you to face it.
+    let aimed_at = intents.iter().find_map(|(_, i)| match i {
+        Intent::Use {
+            aim: Aim::Target(t),
+            ..
+        } => Some(*t),
+        Intent::Use { aim: Aim::None, .. } => g.world.unit(PLAYER).and_then(|u| u.target),
+        _ => None,
+    });
+    if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t))) {
+        let to = |p: [i32; 3]| p.map(|v| v as f32);
+        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+    }
+    let jumping = intents.iter().any(|(_, i)| matches!(i, Intent::Jump));
+    // SWTOR Sprint adds +35% speed out of combat and suspends back to base run
+    // speed while any living hostile enemy has the player engaged.
+    let in_combat = g
+        .world
+        .units
+        .iter()
+        .any(|u| u.hostile && u.alive() && u.target == Some(PLAYER));
+    if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+        me.god_mode = g.menu.gameplay.god_mode;
+        if me.god_mode && me.hp < me.max_hp {
+            me.hp = me.max_hp;
+        }
+        let sprint = viewer::tune::Movement::current().sprint_share;
+        me.speed = if g.walking {
+            sim::WALK_SPEED
+        } else if g.sprinting && !in_combat {
+            (sim::BASE_RUN_SPEED as f32 * sprint).round() as i32
+        } else {
+            sim::BASE_RUN_SPEED
+        };
+    }
+    g.world.step(&intents);
+    // The sim moves the player in the plane; the area decides how much of
+    // that it allows, and where the floor is under the feet.
+    if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
+        let here = to_bevy(at);
+        if walk.collision.is_empty() {
+            walk.motion.feet = bevy_to_area(here);
+        } else {
+            let delta = here - to_bevy(before.unwrap_or(at));
+            if delta.length() > 2.0 {
+                // A respawn or a teleport: the capsule goes with it.
+                walk.motion = viewer::collision::Motion {
+                    feet: bevy_to_area(here),
+                    ..Default::default()
+                };
+            } else {
+                // The jump's speed and gravity are tuning values, set so the
+                // time in the air matches the game's own jump clips.
+                let tuned = viewer::tune::Movement::current();
+                walk.body.jump = tuned.jump_speed.max(0.0);
+                walk.body.gravity = tuned.gravity.max(0.1);
+                if jumping {
+                    walk.jump();
+                }
+                walk.step(delta, time.delta_secs());
+            }
+            if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+                // Keep all three coordinates (including capsule floor height in
+                // centimetres) in sync so `near_npc` works across decks/stairs.
+                me.position[0] = (walk.motion.feet.x * 100.0).round() as i32;
+                me.position[1] = (-walk.motion.feet.z * 100.0).round() as i32;
+                me.position[2] = (walk.motion.feet.y * 100.0).round() as i32;
+            }
+        }
+    }
+    // Each placed foe's step goes through its own capsule, so it walks on the
+    // floor and around walls instead of through them.
+    {
+        let Walk {
+            collision,
+            body,
+            foes,
+            ..
+        } = &mut *walk;
+        for (id, was) in foes_before {
+            let (Some(fw), Some(u)) = (
+                foes.get_mut(&id),
+                g.world.units.iter_mut().find(|u| u.id == id),
+            ) else {
+                continue;
+            };
+            let delta = to_bevy(u.position) - to_bevy(was);
+            if delta.length() > 2.0 {
+                // A respawn: the capsule goes home with it.
+                fw.motion = viewer::collision::Motion {
+                    feet: bevy_to_area(to_bevy(u.position)),
+                    ..Default::default()
+                };
+            } else {
+                collision.step(body, &mut fw.motion, bevy_to_area(delta), time.delta_secs());
+            }
+            fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 1e-3;
+            let feet = area_to_bevy(fw.motion.feet);
+            u.position = viewer::from_bevy(feet).map(|x| x.round() as i32);
+        }
+    }
+    let now = g.world.now;
+    driven::asks_from_events(&g.world.events, &mut asks);
+    for e in &g.world.events {
+        match *e {
+            Event::CastBroken { by, ability } => {
+                fx_stops.0.push((by, Some(ability)));
+            }
+            Event::Interrupted { who, ability, .. } => {
+                fx_stops.0.push((who, Some(ability)));
+            }
+            Event::Died { who } => {
+                fx_stops.0.push((who, None));
+            }
+            _ => {}
+        }
+        let cue = match *e {
+            Event::Used { by, ability, .. } => {
+                let target = g.world.unit(by).and_then(|u| u.target);
+                Some((by, target, ability, false))
+            }
+            Event::Hit {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true)),
+            Event::Healed {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true)),
+            _ => None,
+        };
+        if let Some((caster, target, ability, on_hit)) = cue {
+            let ground_pos = if caster == PLAYER && target.is_none() {
+                g.world.unit(PLAYER).map(|u| {
+                    let p = to_bevy(u.position);
+                    let dist = if g.rig.pitch < -0.08 {
+                        (2.4 / (-g.rig.pitch).tan()).clamp(3.0, 22.0)
+                    } else {
+                        10.0
+                    };
+                    let dir = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
+                    Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist)
+                })
+            } else {
+                None
+            };
+            fx_cues.0.push(viewer_bodies::fx::FxCue {
+                caster,
+                target,
+                ability,
+                on_hit,
+                ground_pos,
+            });
+            let unit = if on_hit { target.unwrap_or(caster) } else { caster };
+            if let Some(u) = g.world.unit(unit) {
+                g.sound_cues.push(viewer::SoundCue {
+                    ability,
+                    on_hit,
+                    at: u.position,
+                });
+            }
+        }
+    }
+    for e in g.world.events.clone() {
+        let line = match e {
+            Event::Used { ability, .. } => format!("used {}", name_of(ability)),
+            Event::Refused { ability, why, .. } => format!("{} refused: {why:?}", name_of(ability)),
+            Event::Hit {
+                on,
+                ability,
+                amount,
+                critical,
+                shielded,
+                ..
+            } => format!(
+                "{} hit #{} for {}{}{}",
+                name_of(ability),
+                on.0,
+                amount / 100,
+                if critical { " (critical)" } else { "" },
+                if shielded { " (shielded)" } else { "" }
+            ),
+            Event::Healed {
+                on,
+                ability,
+                amount,
+                critical,
+                ..
+            } => format!(
+                "{} healed #{} for {}{}",
+                name_of(ability),
+                on.0,
+                amount / 100,
+                if critical { " (critical)" } else { "" }
+            ),
+            Event::Defended { on, ability, .. } => {
+                format!("{} defended by #{}", name_of(ability), on.0)
+            }
+            Event::Resisted { on, ability, .. } => {
+                format!("{} resisted by #{}", name_of(ability), on.0)
+            }
+            Event::CastBroken { by, ability } => {
+                format!("#{} {} broken off", by.0, name_of(ability))
+            }
+            Event::Whiffed { ability, .. } => format!("{} hit nothing", name_of(ability)),
+            Event::Blocked {
+                on,
+                ability,
+                amount,
+                ..
+            } => {
+                format!(
+                    "#{} BLOCKED {} ({} got through)",
+                    on.0,
+                    name_of(ability),
+                    amount / 100
+                )
+            }
+            Event::Staggered { who, .. } => format!("#{} STAGGERED", who.0),
+            Event::Stunned {
+                who,
+                ability,
+                until,
+                ..
+            } => format!(
+                "#{} STUNNED by {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Guarded {
+                who,
+                ability,
+                until,
+            } => format!(
+                "#{} raised {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Slowed {
+                who,
+                ability,
+                percent,
+                until,
+                ..
+            } => format!(
+                "#{} SLOWED to {percent}% by {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Interrupted { who, ability, .. } => {
+                format!("#{} INTERRUPTED: {} locked out", who.0, name_of(ability))
+            }
+            Event::Died { who } => {
+                if who == PLAYER {
+                    // The player's defeat is the fight ending: a countdown
+                    // and the way in, rather than the practice respawn.
+                    g.defeat = Some(sim::defeat::Defeat::start(PLAYER, now, g.return_to));
+                } else {
+                    g.respawn.push((who, now + 5_000));
+                }
+                if g.soft.current == Some(who) {
+                    g.soft.current = None;
+                    g.soft.locked = false;
+                }
+                // A foe that a mission names advances the player's log.
+                if who != PLAYER
+                    && let Some(record) = g.foe_records.get(&who).cloned()
+                {
+                    tick_missions(
+                        g,
+                        &record,
+                        false,
+                        &mut index,
+                        shared_install.as_deref().map(|s| &s.0),
+                        shared_catalog.as_deref().map(|c| &c.0),
+                    );
+                }
+                if who == PLAYER {
+                    "you were defeated".to_string()
+                } else {
+                    format!("#{} defeated", who.0)
+                }
+            }
+        };
+        g.log.push(line);
+    }
+    // A defeated player waits out the countdown, or takes the way back at
+    // once with a key.
+    {
+        let pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
+        if sim::defeat::tick(&mut g.world, &mut g.defeat, pressed) {
+            g.log.push("you came back at the way in".to_string());
+            g.repeat.release();
+            g.queued.clear();
+        }
+    }
+    let keep = g.log.len().saturating_sub(6);
+    g.log.drain(..keep);
+    let due: Vec<EntityId> = g
+        .respawn
+        .iter()
+        .filter(|(_, at)| *at <= now)
+        .map(|(w, _)| *w)
+        .collect();
+    g.respawn.retain(|(_, at)| *at > now);
+    for who in due {
+        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == who) {
+            u.hp = u.max_hp;
+            u.target = None;
+            u.blocking = false;
+            // Back where it started: its post, or the arena's centre.
+            u.position = u.brain.as_ref().map_or([0, 0, 0], |b| b.home);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync(
+    mut game: ResMut<Game>,
+    time: Res<Time>,
+    walk: Res<Walk>,
+    cutscene: Res<CutsceneState>,
+    creating: Option<Res<creator::CreatorScreen>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut bodies: Query<
+        (
+            &Body,
+            &Tint,
+            &mut Transform,
+            &mut Visibility,
+            Option<&AnimatedBody>,
+            Option<&SkinnedBody>,
+        ),
+        Without<MainCamera>,
+    >,
+    mut camera: Query<&mut Transform, (With<MainCamera>, Without<Body>, Without<TargetMarker>)>,
+    mut projection: Query<&mut Projection, With<MainCamera>>,
+    mut marker: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<TargetMarker>,
+            Without<Body>,
+            Without<MainCamera>,
+            Without<PlaceableMarker>,
+        ),
+    >,
+    mut placeable_markers: Query<
+        &mut Visibility,
+        (With<PlaceableMarker>, Without<Body>, Without<TargetMarker>),
+    >,
+) {
+    let g = &mut *game;
+    let moving = g.movement != (0.0, 0.0);
+    if g.talk.is_none() && !g.steered {
+        if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
+            g.facing = g.rig.yaw;
+        } else if moving {
+            g.facing = g.movement.0.atan2(g.movement.1);
+        }
+    }
+    update_body_yaw(g, time.delta_secs());
+    let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+    // A conversation films itself from its cutscene director's camera shot
+    // (or the older stage fallback when no director shot exists), and the
+    // player's camera takes over again when it closes.
+    let director_shot = g
+        .talk
+        .as_ref()
+        .and_then(|t| t.director.as_ref())
+        .and_then(|d| d.shot);
+    let legacy_shot = g.talk.as_ref().and_then(|t| {
+        let (shot, started) = t.shot.as_ref()?;
+        Some(shot.pose_at(time.elapsed_secs() - started))
+    });
+    // The creator films the character from in front, so the body is never
+    // hidden for first person while it is open.
+    let filming =
+        director_shot.is_some() || legacy_shot.is_some() || g.talk.is_some() || creating.is_some();
+    let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
+    let first_person = head && !filming;
+    for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
+        let Some(u) = g.world.unit(body.0) else {
+            continue;
+        };
+        // A capsule is centred on the body; a skeleton root stands at the
+        // feet, where its joint blocks already carry the height. During a
+        // cutscene the player stands on the stage's PC mark; otherwise the
+        // area's collision places the feet.
+        let lift = if animated.is_some() || skinned.is_some() {
+            0.0
+        } else {
+            0.9
+        };
+        let at = if u.id == PLAYER {
+            if creating.is_some() {
+                creator::STUDIO_ORIGIN
+            } else {
+                cutscene
+                    .player_pose
+                    .map_or(feet, |pose| Vec3::from(pose.position))
+            }
+        } else if let Some(fw) = walk.foes.get(&u.id) {
+            area_to_bevy(fw.motion.feet)
+        } else {
+            to_bevy(u.position)
+        };
+        t.translation = at + Vec3::Y * lift;
+        if u.id == PLAYER {
+            if let Some(pose) = cutscene.player_pose {
+                t.rotation = Quat::from_rotation_y(pose.model_yaw());
+            } else {
+                // The character models face +Z in their rest pose, while the
+                // sim's facing and the camera measure forward as -Z.
+                t.rotation = Quat::from_rotation_y(-g.body_yaw + std::f32::consts::PI);
+            }
+        } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t))
+            && u.alive()
+        {
+            let to = |p: [i32; 3]| p.map(|v| v as f32);
+            // A dressed body faces +Z at rest, as the player's does.
+            let turn = if skinned.is_some() {
+                std::f32::consts::PI
+            } else {
+                0.0
+            };
+            t.rotation = Quat::from_rotation_y(
+                -targeting::face_yaw(to(u.position), to(goal.position)) + turn,
+            );
+        }
+        let colour = match state(&g.world, u) {
+            State::Staggered => Color::srgb(0.55, 0.55, 0.6),
+            State::WindingUp => Color::srgb(1.0, 0.55, 0.1),
+            State::ForceCast => Color::srgb(0.65, 0.3, 0.95),
+            State::Blocking => Color::srgb(0.7, 0.85, 1.0),
+            State::Normal => tint.1,
+        };
+        if materials
+            .get(&tint.0)
+            .is_some_and(|m| m.base_color != colour)
+            && let Some(mut m) = materials.get_mut(&tint.0)
+        {
+            m.base_color = colour;
+        }
+        // In first person the player's own body is in the camera's way. A
+        // dressed body stays on show while dead, so its death clip and pose
+        // can be seen; the shapes vanish as before.
+        let shown = u.alive() || skinned.is_some();
+        let wanted_vis = if shown && !(u.id == PLAYER && first_person) {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != wanted_vis {
+            *vis = wanted_vis;
+        }
+    }
+    let mut fov = 0.0;
+    if let Some(screen) = creating.as_deref() {
+        if let Ok(mut c) = camera.single_mut() {
+            *c = screen.camera(creator::STUDIO_ORIGIN);
+        }
+    } else if let Some(shot) = director_shot {
+        let turn = viewer::model::bevy_turn(shot.rotation);
+        if let Ok(mut c) = camera.single_mut() {
+            *c = Transform::from_translation(Vec3::from(shot.eye)).with_rotation(turn);
+        }
+        fov = shot.fov_degrees;
+    } else if let Some(pose) = legacy_shot {
+        let (eye, turn, shot_fov) = talk_camera(&pose);
+        if let Ok(mut c) = camera.single_mut() {
+            *c = Transform::from_translation(eye).with_rotation(turn);
+        }
+        fov = shot_fov;
+    } else if let Ok(mut c) = camera.single_mut() {
+        *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    }
+    if let Ok(mut p) = projection.single_mut() {
+        set_fov(&mut p, fov);
+    }
+    let target = g
+        .world
+        .unit(PLAYER)
+        .and_then(|u| u.target)
+        .and_then(|t| g.world.unit(t))
+        .filter(|t| t.alive());
+    if let Ok((mut t, mut vis)) = marker.single_mut() {
+        match target {
+            Some(u) => {
+                t.translation = to_bevy(u.position) + Vec3::Y * 0.03;
+                if *vis != Visibility::Visible {
+                    *vis = Visibility::Visible;
+                }
+            }
+            None => {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+            }
+        }
+    }
+    let placeable_vis = if g.talk.is_some() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut vis in &mut placeable_markers {
+        if *vis != placeable_vis {
+            *vis = placeable_vis;
+        }
+    }
+}
+
+/// A conversation shot's vertical field of view, in degrees (0 when the
+/// mark stored none, which keeps the viewer's own).
+pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
+    let want = if degrees > 1.0 {
+        degrees.to_radians()
+    } else {
+        FOV_Y.to_radians()
+    };
+    if let Projection::Perspective(p) = projection
+        && (p.fov - want).abs() > 1e-4
+    {
+        p.fov = want;
+    }
+}

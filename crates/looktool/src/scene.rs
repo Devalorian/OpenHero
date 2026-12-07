@@ -22,12 +22,7 @@ use swtor_world::spawners::GR2_TO_METRES;
 use tor_vfs::Install;
 
 /// A colour map the install holds, decoded.
-#[derive(Debug)]
-pub struct Texture {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+pub type Texture = Decoded;
 
 /// How one slot's pieces are drawn: the maps and flags of one resolved
 /// material, the same ones the viewer turns into a `StandardMaterial`, so
@@ -130,11 +125,18 @@ impl Scene {
 /// The look an appearance describes, from the indexes already read: one
 /// [`Outfit`] naming each slot's mesh, material and attachments. A slot
 /// with no index is kept in the outfit's `no_index` rather than guessed at.
-pub fn outfit(appearance: &Appearance, indexes: &HashMap<String, Option<Index>>) -> Outfit {
+pub fn outfit<I: std::borrow::Borrow<Index>>(
+    appearance: &Appearance,
+    indexes: &HashMap<String, Option<I>>,
+) -> Outfit {
     let found: Vec<Index> = appearance
         .slots
         .iter()
-        .filter_map(|slot| indexes.get(&slot.slot).and_then(|index| index.clone()))
+        .filter_map(|slot| {
+            indexes
+                .get(&slot.slot)
+                .and_then(|index| index.as_ref().map(|i| i.borrow().clone()))
+        })
         .collect();
     fmt_swtor::appearance::outfit_from(appearance, &found)
 }
@@ -273,17 +275,7 @@ const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
 /// ships. The scaling is [`swtor_world::materials::tinted_skin`]'s, so the
 /// preview and the viewer paint a character the same way.
 fn tinted(map: &Texture, colour: [u8; 3]) -> Texture {
-    let decoded = Decoded {
-        width: map.width,
-        height: map.height,
-        rgba: map.rgba.clone(),
-    };
-    let tinted = swtor_world::materials::tinted_skin(&decoded, colour);
-    Texture {
-        width: tinted.width,
-        height: tinted.height,
-        rgba: tinted.rgba,
-    }
+    swtor_world::materials::tinted_skin(map, colour)
 }
 
 /// The slots whose pieces lie on another piece's surface: a face, its hair
@@ -348,9 +340,9 @@ pub fn look_of_at(install: &Install, library: &mut Library, path: &str, cap: u32
 
 fn look_from(resolved: &Resolved) -> Look {
     Look {
-        texture: resolved.diffuse.as_deref().map(texture),
-        normal: resolved.normal.as_deref().map(texture),
-        roughness: resolved.roughness.as_deref().map(texture),
+        texture: resolved.diffuse.clone(),
+        normal: resolved.normal.clone(),
+        roughness: resolved.roughness.clone(),
         cut: match resolved.alpha {
             Alpha::Mask(cut) => Some(cut),
             _ => None,
@@ -359,14 +351,6 @@ fn look_from(resolved: &Resolved) -> Look {
         two_sided: resolved.two_sided,
         unlit: resolved.unlit,
     }
-}
-
-fn texture(decoded: &Decoded) -> Arc<Texture> {
-    Arc::new(Texture {
-        width: decoded.width,
-        height: decoded.height,
-        rgba: decoded.rgba.clone(),
-    })
 }
 
 /// A model's drawn meshes as pieces, all of them drawn with `look`: each
@@ -412,27 +396,54 @@ fn piece_of(
     look: &Look,
     counter_clockwise: bool,
 ) -> Option<Piece> {
-    let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
-    let mut normals = Vec::with_capacity(mesh.vertices.len() * 3);
-    let mut uvs = Vec::with_capacity(mesh.vertices.len() * 2);
-    for vertex in &mesh.vertices {
-        for axis in 0..3 {
-            positions.push(vertex.position[axis] * GR2_TO_METRES);
-            normals.push(vertex.normal[axis]);
+    if indices.len() < 3 {
+        return None;
+    }
+    // Compact each submesh to only the vertices its triangles reference while
+    // preserving original vertex order so multi-submesh models do not duplicate
+    // unreferenced vertices per piece.
+    let mut used = vec![false; mesh.vertices.len()];
+    for triangle in indices.as_chunks::<3>().0 {
+        if triangle.iter().all(|&v| usize::from(v) < mesh.vertices.len()) {
+            for &v in triangle {
+                used[usize::from(v)] = true;
+            }
         }
+    }
+    let mut remap = vec![u32::MAX; mesh.vertices.len()];
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut next_vert = 0u32;
+    for (orig, &keep) in used.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        remap[orig] = next_vert;
+        next_vert += 1;
+        let vertex = &mesh.vertices[orig];
+        positions.push(vertex.position[0] * GR2_TO_METRES);
+        positions.push(vertex.position[1] * GR2_TO_METRES);
+        positions.push(vertex.position[2] * GR2_TO_METRES);
+        normals.push(vertex.normal[0]);
+        normals.push(vertex.normal[1]);
+        normals.push(vertex.normal[2]);
         uvs.push(vertex.uv[0][0]);
         uvs.push(vertex.uv[0][1]);
     }
     let mut faces = Vec::with_capacity(indices.len());
     for triangle in indices.as_chunks::<3>().0 {
-        let [a, b, c] = if counter_clockwise {
+        let tri = if counter_clockwise {
             [triangle[0], triangle[1], triangle[2]]
         } else {
             [triangle[0], triangle[2], triangle[1]]
         };
-        faces.push(u32::from(a));
-        faces.push(u32::from(b));
-        faces.push(u32::from(c));
+        if tri.iter().any(|&v| usize::from(v) >= mesh.vertices.len()) {
+            continue;
+        }
+        for orig in tri {
+            faces.push(remap[usize::from(orig)]);
+        }
     }
     if faces.is_empty() {
         return None;

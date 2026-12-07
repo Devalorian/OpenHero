@@ -17,9 +17,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui;
-use fmt_swtor::appearance::Index;
+use fmt_swtor::appearance::{Colours, Index};
 use swtor_world::catalog::PrototypeCatalog;
 use swtor_world::materials::Library;
 use tor_vfs::Install;
@@ -70,16 +71,22 @@ fn main() -> Result<(), eframe::Error> {
 /// and the changes waiting to be saved.
 struct Tool {
     dir: String,
-    install: Option<Install>,
-    /// The next bucket the NPC list has to read, while it is being read:
-    /// the walk runs a few buckets a frame so the window stays live.
-    walking: Option<usize>,
+    install: Option<Arc<Install>>,
+    /// Background worker reading the install's buckets for the NPC list.
+    walking: Option<std::sync::mpsc::Receiver<WalkMsg>>,
     npcs: Vec<Npc>,
+    /// Precomputed lowercased NPC names matching `npcs` 1:1.
+    npc_lower: Vec<String>,
     filter: String,
+    /// Cached filter result for `npc_panel`, refreshed only when `filter` or `npcs` changes.
+    filtered_key: Option<String>,
+    filtered_npcs: Vec<usize>,
     selected: Option<usize>,
     detail: Option<Detail>,
-    /// Each slot's model list, read from the install once and kept.
-    indexes: HashMap<String, Option<Index>>,
+    /// Each slot's model list, read from the install once and kept behind `Arc`.
+    indexes: HashMap<String, Option<Arc<Index>>>,
+    /// Cached colour tables (`skincolor`, `garmenthue`), parsed once per install.
+    colours: HashMap<&'static str, Option<Colours>>,
     /// The picker's small pictures, by the hash of the files each is drawn
     /// from, uploaded once each and kept for the run.
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
@@ -114,10 +121,19 @@ struct Tool {
     written: Vec<String>,
 }
 
+enum WalkMsg {
+    Progress(usize),
+    Done(Vec<Npc>, Vec<String>),
+}
+
+enum PictureMsg {
+    Total(usize),
+    OneDone,
+}
+
 /// A sweep drawing a picture for every model in the install.
 struct Pictures {
-    /// One name per picture as it is finished.
-    rx: std::sync::mpsc::Receiver<String>,
+    rx: std::sync::mpsc::Receiver<PictureMsg>,
     total: usize,
     done: usize,
     finished: bool,
@@ -154,6 +170,8 @@ struct Picker {
     attachments: Vec<u32>,
     hues: Hues,
     filter: String,
+    filtered_key: Option<String>,
+    filtered_entries: Vec<usize>,
 }
 
 /// One thumbnail to draw: its cache key, the mesh, the material if any, and
@@ -169,10 +187,14 @@ impl Tool {
             install: None,
             walking: None,
             npcs: vec![],
+            npc_lower: vec![],
             filter: String::new(),
+            filtered_key: None,
+            filtered_npcs: vec![],
             selected: None,
             detail: None,
             indexes: HashMap::new(),
+            colours: HashMap::new(),
             thumbs: HashMap::new(),
             pictures: None,
             preview: Preview::new(),
@@ -218,9 +240,12 @@ impl Tool {
         self.dir = root.display().to_string();
         match Install::open(&root) {
             Ok(install) => {
+                let install = Arc::new(install);
                 // The records, read once: a look's own appearance comes
                 // from them rather than from the tool's copy of its slots.
                 self.catalog = Some(PrototypeCatalog::new(&install));
+                self.indexes.clear();
+                self.colours.clear();
                 self.install = Some(install);
                 self.start_walk(ctx);
                 self.start_pictures();
@@ -230,98 +255,86 @@ impl Tool {
     }
 
     /// Starts drawing a picture for every model in the install that has none
-    /// yet, on its own thread, and keeps them for the next launch.
-    ///
-    /// The sweep reads the art indexes on this thread, which is quick, then
-    /// hands the files to a worker with its own install and material cache, so
-    /// the preview keeps its library and the window keeps answering. The
-    /// worker sends back only a picture's name; the window reads the file when
-    /// a row first needs it, so a sweep of thousands does not fill video
-    /// memory with pictures nobody is looking at.
+    /// yet, on background threads sharing the opened `Arc<Install>`, and keeps
+    /// them for the next launch.
     fn start_pictures(&mut self) {
-        let Some(install) = &self.install else {
+        let Some(install) = self.install.as_ref().map(Arc::clone) else {
             return;
         };
-        let mut work: Vec<PictureJob> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        // `bmn` and `bfn` are the two bodies whose paths carry `[bt]`; a path
-        // without it gives the same picture once.
-        for slot in record::SLOT_NAMES {
-            let Some(index) = npcs::slot_index(install, slot) else {
-                continue;
-            };
-            for entry in &index.entries {
-                for body in ["bmn", "bfn"] {
-                    let fill = |path: String| fmt_swtor::appearance::for_body_type(&path, body);
-                    let Some(mesh) = index.mesh(entry.model) else {
-                        continue;
-                    };
-                    let mesh = fill(mesh);
-                    let material = index.material(entry.model, None).map(fill);
-                    let overrides: Vec<(i32, String)> = index
-                        .overrides(entry.model)
-                        .into_iter()
-                        .map(|(at, path)| (at, fill(path)))
-                        .collect();
-                    let key = looktool::thumbcache::key(&mesh, material.as_deref(), &overrides);
-                    if looktool::thumbcache::has(&key) || !seen.insert(key.clone()) {
-                        continue;
-                    }
-                    work.push((key, mesh, material, overrides));
-                }
-            }
-        }
-        if work.is_empty() {
-            return;
-        }
-        let total = work.len();
-        // Two workers at most. Each opens its own install and
-        // material cache, so the workers share nothing and the sweep is
-        // limited by the work rather than by a lock.
-        let threads = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(2)
-            .clamp(1, 2)
-            .min(total);
-        let mut queues: Vec<Vec<PictureJob>> = (0..threads).map(|_| Vec::new()).collect();
-        for (index, item) in work.into_iter().enumerate() {
-            queues[index % threads].push(item);
-        }
-        let dir = self.dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        for queue in queues {
-            if queue.is_empty() {
-                continue;
-            }
-            let tx = tx.clone();
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                let Ok(install) = Install::open(std::path::Path::new(&dir)) else {
-                    return;
+        std::thread::spawn(move || {
+            let mut work: Vec<PictureJob> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for slot in record::SLOT_NAMES {
+                let Some(index) = npcs::slot_index(&install, slot) else {
+                    continue;
                 };
-                let mut library = Library::default();
-                for (key, mesh, material, overrides) in queue {
-                    let image = looktool::thumbs::image_at(
-                        &install,
-                        &mesh,
-                        material.as_deref(),
-                        &overrides,
-                        &mut library,
-                        looktool::thumbs::CAP,
-                    );
-                    if let Some(image) = &image {
-                        looktool::thumbcache::write(&key, image);
-                    }
-                    if tx.send(key).is_err() {
-                        break;
+                for entry in &index.entries {
+                    for body in ["bmn", "bfn"] {
+                        let fill =
+                            |path: String| fmt_swtor::appearance::for_body_type(&path, body);
+                        let Some(mesh) = index.mesh(entry.model) else {
+                            continue;
+                        };
+                        let mesh = fill(mesh);
+                        let material = index.material(entry.model, None).map(fill);
+                        let overrides: Vec<(i32, String)> = index
+                            .overrides(entry.model)
+                            .into_iter()
+                            .map(|(at, path)| (at, fill(path)))
+                            .collect();
+                        let key =
+                            looktool::thumbcache::key(&mesh, material.as_deref(), &overrides);
+                        if looktool::thumbcache::has(&key) || !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        work.push((key, mesh, material, overrides));
                     }
                 }
-            });
-        }
-        drop(tx);
+            }
+            let total = work.len();
+            if total == 0 || tx.send(PictureMsg::Total(total)).is_err() {
+                return;
+            }
+            let threads = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(2)
+                .clamp(1, 2)
+                .min(total);
+            let mut queues: Vec<Vec<PictureJob>> = (0..threads).map(|_| Vec::new()).collect();
+            for (index, item) in work.into_iter().enumerate() {
+                queues[index % threads].push(item);
+            }
+            for queue in queues {
+                if queue.is_empty() {
+                    continue;
+                }
+                let tx = tx.clone();
+                let install = Arc::clone(&install);
+                std::thread::spawn(move || {
+                    let mut library = Library::default();
+                    for (key, mesh, material, overrides) in queue {
+                        let image = looktool::thumbs::image_at(
+                            &install,
+                            &mesh,
+                            material.as_deref(),
+                            &overrides,
+                            &mut library,
+                            looktool::thumbs::CAP,
+                        );
+                        if let Some(image) = &image {
+                            looktool::thumbcache::write(&key, image);
+                        }
+                        if tx.send(PictureMsg::OneDone).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
         self.pictures = Some(Pictures {
             rx,
-            total,
+            total: 0,
             done: 0,
             finished: false,
         });
@@ -335,7 +348,11 @@ impl Tool {
         let mut got = 0;
         while got < 256 {
             match pictures.rx.try_recv() {
-                Ok(_key) => {
+                Ok(PictureMsg::Total(total)) => {
+                    pictures.total = total;
+                    got += 1;
+                }
+                Ok(PictureMsg::OneDone) => {
                     pictures.done += 1;
                     got += 1;
                 }
@@ -346,7 +363,10 @@ impl Tool {
                 }
             }
         }
-        if pictures.finished || pictures.done >= pictures.total {
+        if pictures.finished && pictures.total == 0 {
+            return;
+        }
+        if pictures.finished || (pictures.total > 0 && pictures.done >= pictures.total) {
             pictures.finished = true;
             pictures.done = pictures.total;
         }
@@ -361,6 +381,9 @@ impl Tool {
         let Some(pictures) = &self.pictures else {
             return;
         };
+        if pictures.total == 0 {
+            return;
+        }
         ui.horizontal(|ui| {
             let total = pictures.total.max(1);
             let progress = pictures.done as f32 / total as f32;
@@ -382,56 +405,81 @@ impl Tool {
         });
     }
 
-    /// Starts reading every bucket for the NPC list. The buckets are read a
-    /// few at a time in [`Tool::poll_walk`], not in one go, so the window
-    /// answers while the install is read.
+    /// Starts reading every bucket for the NPC list on a background thread.
     fn start_walk(&mut self, ctx: &egui::Context) {
         self.npcs.clear();
+        self.npc_lower.clear();
+        self.filtered_key = None;
+        self.filtered_npcs.clear();
         self.selected = None;
         self.detail = None;
-        self.walking = Some(0);
+        let Some(install) = self.install.as_ref().map(Arc::clone) else {
+            self.walking = None;
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut found = Vec::new();
+            for number in 0..looktool::npcs::BUCKETS {
+                found.extend(looktool::npcs::bucket(&install, number));
+                if (number + 1) % 32 == 0
+                    && tx.send(WalkMsg::Progress(number + 1)).is_err()
+                {
+                    return;
+                }
+            }
+            let list = looktool::npcs::finish(found);
+            let lower = list.iter().map(|n| n.name.to_ascii_lowercase()).collect();
+            let _ = tx.send(WalkMsg::Done(list, lower));
+        });
+        self.walking = Some(rx);
         self.status = "Reading the install's buckets…".into();
         ctx.request_repaint();
     }
 
-    /// Reads the next few buckets, and the rest next frame.
+    /// Polls the background bucket walk without blocking the UI thread.
     fn poll_walk(&mut self, ui: &mut egui::Ui) {
-        let Tool {
-            install,
-            npcs,
-            walking,
-            status,
-            ..
-        } = self;
-        let Some(next) = *walking else {
+        let Some(rx) = self.walking.take() else {
             return;
         };
-        let Some(install) = install.as_ref() else {
-            *walking = None;
-            return;
-        };
-        const PER_FRAME: usize = 40;
-        let end = (next + PER_FRAME).min(looktool::npcs::BUCKETS);
-        for number in next..end {
-            npcs.extend(looktool::npcs::bucket(install, number));
+        let mut latest_progress = None;
+        let mut done = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(WalkMsg::Progress(n)) => latest_progress = Some(n),
+                Ok(WalkMsg::Done(list, lower)) => {
+                    done = Some((list, lower));
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        if end >= looktool::npcs::BUCKETS {
-            let list = looktool::npcs::finish(std::mem::take(npcs));
-            *status = if list.is_empty() {
+        if let Some((list, lower)) = done {
+            self.status = if list.is_empty() {
                 "No NPC records were found in the install. If the game is patching, try again."
                     .to_string()
             } else {
                 format!("{} NPCs in the install", list.len())
             };
-            *npcs = list;
-            *walking = None;
-        } else {
-            *walking = Some(end);
-            *status = format!(
+            self.npcs = list;
+            self.npc_lower = lower;
+            self.filtered_key = None;
+            return;
+        }
+        if let Some(n) = latest_progress {
+            self.status = format!(
                 "Reading the install's buckets… {} of {}",
-                end,
+                n,
                 looktool::npcs::BUCKETS
             );
+        }
+        if !disconnected {
+            self.walking = Some(rx);
             ui.ctx().request_repaint();
         }
     }
@@ -461,7 +509,7 @@ impl Tool {
         for slot in record::slots(&payload) {
             let name = record::slot_name(slot.number);
             if !indexes.contains_key(&name) {
-                indexes.insert(name.clone(), npcs::slot_index(install, &name));
+                indexes.insert(name.clone(), npcs::slot_index(install, &name).map(Arc::new));
             }
         }
         let rows = rows(&payload, indexes);
@@ -523,21 +571,27 @@ impl Tool {
                 }
             };
         let outfit = looktool::scene::outfit(&appearance, &self.indexes);
-        // A head's colour map is painted in one neutral tone and the game
-        // paints the character's own skin over it, so the record's skin
-        // colour slot is read and drawn with the head.
+        // Cache `skincolor` and `garmenthue` colour tables per install so
+        // selecting or editing an NPC never re-parses their XMLs.
+        if !self.colours.contains_key("skincolor") {
+            let table = npcs::colours(install, "skincolor");
+            self.colours.insert("skincolor", table);
+        }
+        if !self.colours.contains_key("garmenthue") {
+            let table = npcs::colours(install, "garmenthue");
+            self.colours.insert("garmenthue", table);
+        }
         let skin = record::slots(&payload)
             .iter()
             .find(|slot| record::slot_name(slot.number) == "skincolor")
             .and_then(|slot| {
-                npcs::colours(install, "skincolor").and_then(|table| table.get(slot.model))
+                self.colours
+                    .get("skincolor")
+                    .and_then(|t| t.as_ref())
+                    .and_then(|table| table.get(slot.model))
             });
-        // A garment's dye is two hue ids per slot, and each one names a
-        // colour in the garment hue table. A slot with both is painted in
-        // its primary and secondary colours; one with a single hue wears
-        // that colour twice.
         let mut dyes: HashMap<String, swtor_world::materials::Dye> = HashMap::new();
-        if let Some(table) = npcs::colours(install, "garmenthue") {
+        if let Some(table) = self.colours.get("garmenthue").and_then(|t| t.as_ref()) {
             for slot in record::slots(&payload) {
                 let colour = |id: Option<&u32>| id.and_then(|id| table.get(*id));
                 let primary = colour(slot.hues.first());
@@ -546,7 +600,7 @@ impl Tool {
                     // The game's own numbers for each hue, when the install
                     // has the hue's file.
                     let numbers = |id: Option<&u32>| {
-                        id.and_then(|id| swtor_world::appearance::dye_palette(install, &table, *id))
+                        id.and_then(|id| swtor_world::appearance::dye_palette(install, table, *id))
                     };
                     let first = numbers(slot.hues.first());
                     let second = if slot.hues.len() > 1 {
@@ -739,33 +793,42 @@ impl Tool {
                     egui::TextEdit::singleline(&mut self.filter).hint_text("Find an NPC by name"),
                 );
                 let filter = self.filter.trim().to_ascii_lowercase();
-                let matching: Vec<usize> = self
-                    .npcs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, npc)| {
-                        filter.is_empty() || npc.name.to_ascii_lowercase().contains(&filter)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                ui.label(format!("{} of {} NPCs", matching.len(), self.npcs.len()));
+                if self.filtered_key.as_deref() != Some(filter.as_str()) {
+                    self.filtered_npcs.clear();
+                    if filter.is_empty() {
+                        self.filtered_npcs.extend(0..self.npcs.len());
+                    } else {
+                        for (index, lower) in self.npc_lower.iter().enumerate() {
+                            if lower.contains(&filter) {
+                                self.filtered_npcs.push(index);
+                            }
+                        }
+                    }
+                    self.filtered_key = Some(filter);
+                }
+                ui.label(format!(
+                    "{} of {} NPCs",
+                    self.filtered_npcs.len(),
+                    self.npcs.len()
+                ));
                 ui.separator();
                 let mut open = None;
+                let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for index in matching {
+                    .show_rows(ui, row_height, self.filtered_npcs.len(), |ui, row_range| {
+                        for &index in &self.filtered_npcs[row_range] {
                             let name = &self.npcs[index].name;
                             let changed = self.pending.contains_key(name);
-                            let text = if changed {
-                                format!("✎ {name}")
+                            let response = if changed {
+                                ui.selectable_label(
+                                    self.selected == Some(index),
+                                    format!("✎ {name}"),
+                                )
                             } else {
-                                name.clone()
+                                ui.selectable_label(self.selected == Some(index), name.as_str())
                             };
-                            if ui
-                                .selectable_label(self.selected == Some(index), text)
-                                .clicked()
-                            {
+                            if response.clicked() {
                                 open = Some(index);
                             }
                         }
@@ -885,6 +948,8 @@ impl Tool {
                     attachments: row.slot.attachments.clone(),
                     hues: Hues::Keep,
                     filter: String::new(),
+                    filtered_key: None,
+                    filtered_entries: Vec::new(),
                 });
             }
         });
@@ -912,7 +977,7 @@ impl Tool {
             return;
         };
         let slot_name = record::slot_name(picker.slot);
-        let index = indexes.get(&slot_name).and_then(|index| index.clone());
+        let index = indexes.get(&slot_name).and_then(|index| index.as_ref().map(Arc::clone));
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -1011,63 +1076,70 @@ impl Tool {
                 });
                 let filter = picker.filter.trim().to_ascii_lowercase();
                 let body = detail.body.clone();
+                if let Some(index) = &index
+                    && picker.filtered_key.as_deref() != Some(filter.as_str())
+                {
+                    picker.filtered_entries.clear();
+                    if filter.is_empty() {
+                        picker.filtered_entries.extend(0..index.entries.len());
+                    } else {
+                        for (i, entry) in index.entries.iter().enumerate() {
+                            if entry.mesh.to_ascii_lowercase().contains(&filter) {
+                                picker.filtered_entries.push(i);
+                            }
+                        }
+                    }
+                    picker.filtered_key = Some(filter);
+                }
                 // A few pictures a frame keeps the list responsive while it
                 // fills in.
                 let mut budget = 3;
                 let mut waiting = false;
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        let Some(index) = &index else {
-                            ui.label(
-                                "This slot has no model list in the install: type the id it takes.",
-                            );
-                            return;
-                        };
-                        let mut shown = 0;
-                        for entry in &index.entries {
-                            if !filter.is_empty()
-                                && !entry.mesh.to_ascii_lowercase().contains(&filter)
-                            {
-                                continue;
+                if let Some(index) = &index {
+                    let count = picker.filtered_entries.len();
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show_rows(ui, 46.0, count, |ui, row_range| {
+                            for &entry_idx in &picker.filtered_entries[row_range] {
+                                let entry = &index.entries[entry_idx];
+                                ui.horizontal(|ui| {
+                                    thumbnail(
+                                        ui,
+                                        &body,
+                                        entry.model,
+                                        index,
+                                        install.as_deref(),
+                                        library,
+                                        thumbs,
+                                        &mut budget,
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            picker.model == entry.model,
+                                            format!("{}  {}", entry.model, short(&entry.mesh)),
+                                        )
+                                        .clicked()
+                                    {
+                                        picker.model = entry.model;
+                                        picker.material =
+                                            entry.materials.first().map(|(id, _)| *id);
+                                        picker.attachments.clear();
+                                        picker.hues = Hues::Keep;
+                                    }
+                                    if ui.small_button("+ accessory").clicked()
+                                        && !picker.attachments.contains(&entry.model)
+                                    {
+                                        picker.attachments.push(entry.model);
+                                    }
+                                });
                             }
-                            if shown == 400 {
-                                ui.label("… narrow the search to see the rest");
-                                break;
-                            }
-                            shown += 1;
-                            ui.horizontal(|ui| {
-                                thumbnail(
-                                    ui,
-                                    &body,
-                                    entry.model,
-                                    index,
-                                    install.as_ref(),
-                                    library,
-                                    thumbs,
-                                    &mut budget,
-                                );
-                                if ui
-                                    .selectable_label(
-                                        picker.model == entry.model,
-                                        format!("{}  {}", entry.model, short(&entry.mesh)),
-                                    )
-                                    .clicked()
-                                {
-                                    picker.model = entry.model;
-                                    picker.material = entry.materials.first().map(|(id, _)| *id);
-                                    picker.attachments.clear();
-                                    picker.hues = Hues::Keep;
-                                }
-                                if ui.small_button("+ accessory").clicked()
-                                    && !picker.attachments.contains(&entry.model)
-                                {
-                                    picker.attachments.push(entry.model);
-                                }
-                            });
-                        }
-                        waiting = budget == 0 && !index.entries.is_empty();
-                    });
+                        });
+                    waiting = budget == 0 && count > 0;
+                } else {
+                    ui.label(
+                        "This slot has no model list in the install: type the id it takes.",
+                    );
+                }
                 if waiting {
                     ui.ctx().request_repaint();
                 }
@@ -1246,7 +1318,7 @@ impl Tool {
 
 /// The slot table's rows for a payload: each slot with the mesh, material
 /// and accessories its own index names, as short file names.
-fn rows(payload: &[u8], indexes: &HashMap<String, Option<Index>>) -> Vec<Row> {
+fn rows(payload: &[u8], indexes: &HashMap<String, Option<Arc<Index>>>) -> Vec<Row> {
     record::slots(payload)
         .into_iter()
         .map(|slot| {

@@ -735,13 +735,17 @@ impl Catalog {
                         return vec![];
                     }
                 };
-                let mut assets = read_assets(&xml).unwrap_or_else(|e| {
-                    problems.push(format!("{path}: {e}"));
-                    vec![]
-                });
-                if *part == Part::Head
-                    && let Ok(index) = fmt_swtor::appearance::Index::read("head", &xml)
-                {
+                let root = match read_xml(&xml) {
+                    Ok(root) => root,
+                    Err(e) => {
+                        problems.push(format!("{path}: {e}"));
+                        return vec![];
+                    }
+                };
+                let mut assets = vec![];
+                collect_assets(&root, &mut assets);
+                if *part == Part::Head {
+                    let index = fmt_swtor::appearance::Index::read_element("head", &root);
                     // Drop heads or variants whose mesh or material is missing
                     // from the archives, so the creator never offers a flat
                     // untextured face.
@@ -933,6 +937,9 @@ pub struct Creator {
     /// A pending race change waiting for confirmation when the player has
     /// unsaved face customizations.
     pub pending_species: Option<usize>,
+    /// Cached per-part options for `(body_idx, species_idx)` so UI redraws do
+    /// not re-filter and re-sort every part on every frame.
+    options_cache: Option<((usize, usize), [(Vec<usize>, bool); PARTS.len()])>,
 }
 
 impl Creator {
@@ -954,9 +961,26 @@ impl Creator {
             seed: 0x9e37_79b9_7f4a_7c15,
             face_baseline: ([0; PARTS.len()], 0),
             pending_species: None,
+            options_cache: None,
         };
+        creator.refresh_options_cache();
         creator.reset_face();
         creator
+    }
+
+    fn cache_key(&self) -> (usize, usize) {
+        (self.body % BODY_TYPES.len(), self.species % SPECIES.len())
+    }
+
+    fn refresh_options_cache(&mut self) {
+        let key = self.cache_key();
+        if self.options_cache.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let body = BODY_TYPES[key.0].code;
+        let species = &SPECIES[key.1];
+        let lists = std::array::from_fn(|i| self.catalog.options(PARTS[i], body, species));
+        self.options_cache = Some((key, lists));
     }
 
     /// Resets all face customizations to the default face for the current
@@ -990,8 +1014,9 @@ impl Creator {
     fn apply_species(&mut self, next: usize) {
         self.species = next;
         self.pending_species = None;
+        self.refresh_options_cache();
         self.reset_face();
-        if self.options(Part::Head).0.is_empty() {
+        if self.options_cached(Part::Head).0.is_empty() {
             self.note = format!(
                 "The install has no player heads for a {} {}.",
                 self.species_now().label,
@@ -1008,15 +1033,29 @@ impl Creator {
         &SPECIES[self.species % SPECIES.len()]
     }
 
-    /// The options a part offers the current body and species.
-    pub fn options(&self, part: Part) -> (Vec<usize>, bool) {
-        self.catalog
-            .options(part, self.body_type().code, self.species_now())
+    /// Borrows the cached options when `(body, species)` matches the cache, or
+    /// computes them on demand if public fields were mutated directly.
+    fn options_cached(&self, part: Part) -> (std::borrow::Cow<'_, [usize]>, bool) {
+        let key = self.cache_key();
+        if let Some((cached_key, lists)) = &self.options_cache
+            && *cached_key == key
+        {
+            let (ref list, own) = lists[part.position()];
+            return (std::borrow::Cow::Borrowed(list.as_slice()), own);
+        }
+        let (list, own) = self
+            .catalog
+            .options(part, self.body_type().code, self.species_now());
+        (std::borrow::Cow::Owned(list), own)
     }
 
-    /// The asset a part has chosen, if any.
-    pub fn chosen(&self, part: Part) -> Option<&Asset> {
-        let (options, _) = self.options(part);
+    /// The options a part offers the current body and species.
+    pub fn options(&self, part: Part) -> (Vec<usize>, bool) {
+        let (list, own) = self.options_cached(part);
+        (list.into_owned(), own)
+    }
+
+    fn chosen_from<'a>(&'a self, part: Part, options: &[usize]) -> Option<&'a Asset> {
         let pick = self.picks[part.position()];
         let at = if part.optional() {
             pick.checked_sub(1)?
@@ -1027,12 +1066,18 @@ impl Creator {
         self.catalog.assets(part).get(index)
     }
 
+    /// The asset a part has chosen, if any.
+    pub fn chosen(&self, part: Part) -> Option<&Asset> {
+        let (options, _) = self.options_cached(part);
+        self.chosen_from(part, &options)
+    }
+
     /// Keeps every pick inside its options after the body type or species
     /// changed the lists.
     fn clamp(&mut self) {
+        self.refresh_options_cache();
         for part in PARTS {
-            let (options, _) = self.options(part);
-            let count = options.len() + usize::from(part.optional());
+            let count = self.options_cached(part).0.len() + usize::from(part.optional());
             let pick = &mut self.picks[part.position()];
             if count == 0 {
                 *pick = 0;
@@ -1050,8 +1095,8 @@ impl Creator {
     }
 
     fn step_part(&mut self, part: Part, by: isize) {
-        let (options, _) = self.options(part);
-        let count = options.len() + usize::from(part.optional());
+        self.refresh_options_cache();
+        let count = self.options_cached(part).0.len() + usize::from(part.optional());
         if count == 0 {
             self.note = format!(
                 "The install has no {} for a {} {}.",
@@ -1173,7 +1218,7 @@ impl Creator {
             Row::Randomise | Row::Save | Row::Cancel => return Outcome::Stay,
         }
         self.clamp();
-        if matches!(row, Row::Body | Row::Species) && self.options(Part::Head).0.is_empty() {
+        if matches!(row, Row::Body | Row::Species) && self.options_cached(Part::Head).0.is_empty() {
             self.note = format!(
                 "The install has no player heads for a {} {}.",
                 self.species_now().label,
@@ -1186,14 +1231,14 @@ impl Creator {
     /// A random face for the current body type and species: every part,
     /// the head's variant and the outfit stay within their options.
     pub fn randomise(&mut self) {
+        self.refresh_options_cache();
         for part in PARTS {
             // Implants are a deliberate choice, so a random face has none.
             if part == Part::Cybernetics {
                 self.picks[part.position()] = 0;
                 continue;
             }
-            let (options, _) = self.options(part);
-            let count = options.len() + usize::from(part.optional());
+            let count = self.options_cached(part).0.len() + usize::from(part.optional());
             if count > 0 {
                 self.picks[part.position()] = (self.next_random() % count as u64) as usize;
             }
@@ -1282,6 +1327,7 @@ impl Creator {
                 self.species = at;
             }
         }
+        self.refresh_options_cache();
         for part in PARTS {
             let Some(slot) = record.slots.iter().find(|s| s.slot == part.slot()) else {
                 if part.optional() {
@@ -1289,18 +1335,33 @@ impl Creator {
                 }
                 continue;
             };
-            let (options, _) = self.options(part);
-            let assets = self.catalog.assets(part);
-            if let Some(at) = options.iter().position(|i| assets[*i].id == slot.model) {
+            let found = {
+                let (options, _) = self.options_cached(part);
+                let assets = self.catalog.assets(part);
+                options
+                    .iter()
+                    .position(|i| assets[*i].id == slot.model)
+                    .map(|at| {
+                        let variant = if part == Part::Head
+                            && let Some(material) = slot.material
+                        {
+                            Some(
+                                assets[options[at]]
+                                    .materials
+                                    .iter()
+                                    .position(|m| *m == material)
+                                    .unwrap_or(0),
+                            )
+                        } else {
+                            None
+                        };
+                        (at, variant)
+                    })
+            };
+            if let Some((at, variant)) = found {
                 self.picks[part.position()] = at + usize::from(part.optional());
-                if part == Part::Head
-                    && let Some(material) = slot.material
-                {
-                    self.variant = assets[options[at]]
-                        .materials
-                        .iter()
-                        .position(|m| *m == material)
-                        .unwrap_or(0);
+                if let Some(variant) = variant {
+                    self.variant = variant;
                 }
             }
         }
@@ -1331,9 +1392,9 @@ impl Creator {
                 Row::Body => format!("{:<14}< {} >", "Body type", self.body_type().label),
                 Row::Species => format!("{:<14}< {} >", "Species", self.species_now().label),
                 Row::Part(part) => {
-                    let (options, own) = self.options(*part);
+                    let (options, own) = self.options_cached(*part);
                     let pick = self.picks[part.position()];
-                    let shown = match self.chosen(*part) {
+                    let shown = match self.chosen_from(*part, &options) {
                         Some(asset) => {
                             let at = pick + usize::from(!part.optional());
                             format!(

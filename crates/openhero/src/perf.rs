@@ -1,0 +1,314 @@
+//! Frame hitch, draw stats, per-stage timing, and FPS logging.
+
+use super::*;
+
+/// With `OPENHERO_HITCHES=1`, logs every frame that took longer than 40 ms,
+/// with the frame number and what the fight was doing.
+pub(crate) fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
+    *frame += 1;
+    let ms = time.delta_secs_f64() * 1000.0;
+    if ms > 40.0 && *frame > 5 {
+        let me = game.world.units.iter().find(|u| u.id == viewer::PLAYER);
+        eprintln!(
+            "hitch: frame {} took {:.0} ms (player has a target: {}, sim time {} ms)",
+            *frame,
+            ms,
+            me.is_some_and(|u| u.target.is_some()),
+            game.world.now,
+        );
+    }
+}
+
+/// Every five seconds with `OPENHERO_RENDER_STATS=1`: how many meshes the
+/// frame can see, and how many distinct meshes, materials and (mesh,
+/// material) pairs they use. Bevy batches draws of one pair, so the pair
+/// count is roughly the draw count; a prop with its own copy of a mesh or a
+/// material breaks its batch.
+pub(crate) fn log_draw_stats(
+    time: Res<Time<Real>>,
+    mut last: Local<f32>,
+    standard: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>, &ViewVisibility)>,
+    vegetation: Query<(&Mesh3d, &MeshMaterial3d<viewer::vegetation::VegetationMaterial>, &ViewVisibility)>,
+    props: Query<&ViewVisibility, With<AreaProp>>,
+) {
+    let now = time.elapsed_secs();
+    if now - *last < 5.0 {
+        return;
+    }
+    *last = now;
+    let mut meshes = std::collections::HashSet::new();
+    let mut materials = std::collections::HashSet::new();
+    let mut pairs = std::collections::HashSet::new();
+    let mut visible = 0usize;
+    for (mesh, material, seen) in &standard {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("s{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("s{:?}", material.0.id())));
+        }
+    }
+    for (mesh, material, seen) in &vegetation {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("v{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("v{:?}", material.0.id())));
+        }
+    }
+    let props_seen = props.iter().filter(|v| v.get()).count();
+    info!(
+        "draw stats: {visible} visible meshes (standard + vegetation; {props_seen} area props), {} distinct meshes, {} distinct materials, {} distinct mesh+material pairs",
+        meshes.len(),
+        materials.len(),
+        pairs.len()
+    );
+}
+
+/// With `OPENHERO_HITCHES=1`, a system that took more than 12 ms in one
+/// frame says so when it returns (`let _slow = SlowSystem::new("name");`
+/// at its top), so a hitch while walking names its cause.
+pub(crate) struct SlowSystem(&'static str, std::time::Instant);
+
+impl SlowSystem {
+    pub(crate) fn new(name: &'static str) -> Self {
+        SlowSystem(name, std::time::Instant::now())
+    }
+}
+
+impl Drop for SlowSystem {
+    fn drop(&mut self) {
+        if viewer_bodies::hitch_log() {
+            let ms = self.1.elapsed().as_secs_f64() * 1000.0;
+            if ms > 12.0 {
+                eprintln!("slow: {} took {ms:.0} ms", self.0);
+            }
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct StageTimings {
+    pub(crate) last_end: Option<std::time::Instant>,
+    pub(crate) last_mark: Option<std::time::Instant>,
+    pub(crate) gap_ms: f64,
+    pub(crate) pre_ms: f64,
+    pub(crate) world_ms: f64,
+    pub(crate) anim_ms: f64,
+    pub(crate) light_ms: f64,
+    pub(crate) hud_ms: f64,
+    pub(crate) audio_ms: f64,
+    pub(crate) post_xform_ms: f64,
+    pub(crate) post_vis_ms: f64,
+    pub(crate) post_light_ms: f64,
+    pub(crate) post_ms: f64,
+    pub(crate) samples: u32,
+}
+
+pub(crate) fn fps_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OPENHERO_FPS_LOG").is_some())
+}
+
+pub(crate) fn stage_mark_start(mut commands: Commands, timings: Option<ResMut<StageTimings>>) {
+    let now = std::time::Instant::now();
+    if let Some(mut t) = timings {
+        if let Some(prev_end) = t.last_end {
+            t.gap_ms += now.duration_since(prev_end).as_secs_f64() * 1000.0;
+        }
+        t.last_mark = Some(now);
+    } else {
+        commands.insert_resource(StageTimings {
+            last_mark: Some(now),
+            ..Default::default()
+        });
+    }
+}
+
+pub(crate) fn stage_mark_pre(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.pre_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_world(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.world_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_anim(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.anim_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_audio(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.audio_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_post_xform(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_xform_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_post_vis(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_vis_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_post_light(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_light_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_light(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.light_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn stage_mark_hud(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.hud_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+pub(crate) fn log_fps(
+    time: Res<Time<Real>>,
+    props: Query<&Visibility, With<AreaProp>>,
+    chunks: Option<Res<PropChunks>>,
+    terrains: Query<(&TerrainTile, &Visibility)>,
+    lamps: Query<&Visibility, With<viewer_lighting::RoomLamp>>,
+    mut timings: Option<ResMut<StageTimings>>,
+    mut accum: Local<(f64, u32, f64)>,
+) {
+    let dt = time.delta_secs_f64();
+    if dt <= 0.0 {
+        return;
+    }
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_end = Some(now);
+        t.samples += 1;
+    }
+    accum.0 += dt;
+    accum.1 += 1;
+    accum.2 = accum.2.max(dt * 1000.0);
+    if accum.0 >= 1.0 {
+        let fps = accum.1 as f64 / accum.0;
+        let avg_ms = (accum.0 / accum.1 as f64) * 1000.0;
+        let max_ms = accum.2;
+        let mut props_vis = 0usize;
+        let mut props_tot = 0usize;
+        for v in &props {
+            props_tot += 1;
+            if *v != Visibility::Hidden {
+                props_vis += 1;
+            }
+        }
+        let mut terr_vis = 0usize;
+        let mut terr_coarse = 0usize;
+        let mut terr_tot = 0usize;
+        for (t, v) in &terrains {
+            terr_tot += 1;
+            if *v != Visibility::Hidden {
+                terr_vis += 1;
+                if t.using_coarse {
+                    terr_coarse += 1;
+                }
+            }
+        }
+        let mut lamps_vis = 0usize;
+        let mut lamps_tot = 0usize;
+        for v in &lamps {
+            lamps_tot += 1;
+            if *v != Visibility::Hidden {
+                lamps_vis += 1;
+            }
+        }
+        let stage_str = if let Some(t) = timings.as_deref_mut()
+            && t.samples > 0
+        {
+            let n = t.samples as f64;
+            let s = format!(
+                " | gap {:.1} pre {:.1} world {:.1} light {:.1} hud {:.1} anim {:.1} audio {:.1} | pxform {:.1} pvis {:.1} plight {:.1} prest {:.1}ms",
+                t.gap_ms / n,
+                t.pre_ms / n,
+                t.world_ms / n,
+                t.light_ms / n,
+                t.hud_ms / n,
+                t.anim_ms / n,
+                t.audio_ms / n,
+                t.post_xform_ms / n,
+                t.post_vis_ms / n,
+                t.post_light_ms / n,
+                t.post_ms / n,
+            );
+            t.gap_ms = 0.0;
+            t.pre_ms = 0.0;
+            t.world_ms = 0.0;
+            t.anim_ms = 0.0;
+            t.light_ms = 0.0;
+            t.hud_ms = 0.0;
+            t.audio_ms = 0.0;
+            t.post_xform_ms = 0.0;
+            t.post_vis_ms = 0.0;
+            t.post_light_ms = 0.0;
+            t.post_ms = 0.0;
+            t.samples = 0;
+            s
+        } else {
+            String::new()
+        };
+        let streamed = chunks.as_deref().map_or(0, |c| c.total_streamed_props);
+        println!(
+            "fps: {fps:.1} (avg {avg_ms:.1} ms, max {max_ms:.1} ms){stage_str} | props {props_vis}/{props_tot} (streamed {streamed}) | terrain {terr_vis}/{terr_tot} (coarse {terr_coarse}) | lamps {lamps_vis}/{lamps_tot}"
+        );
+        *accum = (0.0, 0, 0.0);
+    }
+}
