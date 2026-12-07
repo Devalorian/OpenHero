@@ -643,7 +643,7 @@ impl Plugin for FlashHudPlugin {
             )
             .add_systems(
                 PreUpdate,
-                pointer
+                (pointer, forward_keyboard)
                     .after(bevy::input::InputSystems)
                     .run_if(resource_exists::<Overlay>),
             )
@@ -1757,14 +1757,149 @@ fn pointer(
             o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
         }
     }
+    if over && mouse.just_pressed(MouseButton::Middle) {
+        o.thread.mouse(flash_hud::Mouse::MiddleDown { x, y });
+        o.held = true;
+    }
+    if o.held && mouse.just_released(MouseButton::Middle) {
+        o.thread.mouse(flash_hud::Mouse::MiddleUp { x, y });
+    }
     if over && wheel.delta.y != 0.0 {
         o.thread
             .mouse(flash_hud::Mouse::Wheel(f64::from(wheel.delta.y)));
     }
     // The world gets the mouse back once every button is up.
     game.hud_pointer = over;
-    if !mouse.pressed(MouseButton::Left) && !mouse.pressed(MouseButton::Right) {
+    if !mouse.pressed(MouseButton::Left)
+        && !mouse.pressed(MouseButton::Right)
+        && !mouse.pressed(MouseButton::Middle)
+    {
         o.held = false;
+    }
+}
+
+/// Forward keyboard, character (`CharEvent`), and clipboard (`Ctrl+V`/`C`/`X`/`A`)
+/// input to the Scaleform HUD movie (`SF_GFx_GUIControl` key/char slots).
+fn forward_keyboard(
+    overlay: Res<Overlay>,
+    game: Res<crate::Game>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut events: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+) {
+    if !overlay.shown
+        || game.creating
+        || game.menu.open
+        || picker.is_some()
+        || enemy_list.is_some()
+        || main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs)
+    {
+        events.clear();
+        return;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    for ev in events.read() {
+        let pressed = ev.state == bevy::input::ButtonState::Pressed;
+        if pressed && ctrl {
+            match ev.key_code {
+                KeyCode::KeyV => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Paste));
+                    continue;
+                }
+                KeyCode::KeyC => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Copy));
+                    continue;
+                }
+                KeyCode::KeyX => {
+                    overlay
+                        .thread
+                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Cut));
+                    continue;
+                }
+                KeyCode::KeyA => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::SelectAll,
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if pressed {
+            match ev.key_code {
+                KeyCode::Backspace => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Backspace,
+                    ));
+                }
+                KeyCode::Delete => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Delete,
+                    ));
+                }
+                KeyCode::ArrowLeft => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveLeft,
+                    ));
+                }
+                KeyCode::ArrowRight => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveRight,
+                    ));
+                }
+                KeyCode::Home => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveLeftLine,
+                    ));
+                }
+                KeyCode::End => {
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::MoveRightLine,
+                    ));
+                }
+                _ => {}
+            }
+            if !ctrl
+                && let Some(ref text) = ev.text
+            {
+                for ch in text.chars() {
+                    if !ch.is_control() {
+                        overlay.thread.key(flash_hud::KeyInput::Text(ch));
+                    }
+                }
+            }
+        }
+        let desc = match ev.key_code {
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Enter,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Enter),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            KeyCode::Escape => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Escape,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Escape),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            KeyCode::Tab => Some(flash_hud::KeyDescriptor {
+                physical_key: flash_hud::PhysicalKey::Tab,
+                logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Tab),
+                key_location: flash_hud::KeyLocation::Standard,
+            }),
+            _ => None,
+        };
+        if let Some(d) = desc {
+            overlay.thread.key(if pressed {
+                flash_hud::KeyInput::Down(d)
+            } else {
+                flash_hud::KeyInput::Up(d)
+            });
+        }
     }
 }
 
@@ -3143,6 +3278,7 @@ fn sync_nameplates(
     };
     let cam_pos = cam_gt.translation();
     let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
+    let max_dist = overlay.thread.nameplate_max_distance();
     let mut entries = Vec::new();
     for u in &game.world.units {
         if u.id == crate::PLAYER || !u.alive() {
@@ -3150,7 +3286,7 @@ fn sync_nameplates(
         }
         let head = crate::to_bevy(u.position) + Vec3::Y * 2.15;
         let distance = cam_pos.distance(head);
-        if distance > 60.0 {
+        if distance > max_dist {
             continue;
         }
         let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {

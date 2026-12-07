@@ -8,7 +8,7 @@ pub use fluent_templates::LanguageIdentifier;
 use fluent_templates::loader::langid;
 use ruffle_macros::Avm2Enum;
 use std::{any::Any, borrow::Cow};
-use url::Url;
+pub use url::Url;
 
 pub type FullscreenError = Cow<'static, str>;
 pub static US_ENGLISH: LanguageIdentifier = langid!("en-US");

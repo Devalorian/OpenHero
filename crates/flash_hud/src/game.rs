@@ -46,7 +46,7 @@ pub struct ProfileOption {
 
 pub struct GameData {
     install: Mutex<tor_vfs::Install>,
-    language: String,
+    language: Mutex<String>,
     pictures: Mutex<HashMap<String, Option<Arc<Picture>>>>,
     movies: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     strings: Mutex<HashMap<String, Option<HashMap<u32, String>>>>,
@@ -187,7 +187,7 @@ impl GameData {
     pub fn new(install: tor_vfs::Install) -> Arc<Self> {
         Arc::new(Self {
             install: Mutex::new(install),
-            language: "en-us".into(),
+            language: Mutex::new("en-us".into()),
             pictures: Mutex::default(),
             movies: Mutex::default(),
             strings: Mutex::default(),
@@ -210,21 +210,53 @@ impl GameData {
         install.read(path)?.ok().map(|bytes| bytes.into_owned())
     }
 
-    /// A movie as SWF bytes, by the name a movie or the HUD's code asks for
-    /// (`bwaui_menubar`, `bwaui_textBox.swf`, `ui_hud.gfx`). Converted once
-    /// and cached on disk keyed by raw `.gfx` length and hash.
+    /// A movie as SWF bytes, by the name or archive path a movie or the HUD's
+    /// code asks for (`bwaui_menubar`, `bwaui_textBox.swf`, `ui_hud.gfx`,
+    /// `gfxfontlib.swf`, `/gfx/gfx_production/bwaui_space_overlay.gfx`).
+    /// Converted once and cached on disk keyed by raw `.gfx` length and hash.
     pub fn movie(&self, name: &str) -> Option<Arc<Vec<u8>>> {
-        let stem = name
-            .rsplit('/')
-            .next()
-            .unwrap_or(name)
+        let norm = name.replace('\\', "/");
+        let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+        if file_name.eq_ignore_ascii_case("gfxfontlib.swf")
+            || file_name.eq_ignore_ascii_case("swtor_fonts.gfx")
+            || file_name.eq_ignore_ascii_case("swtor_fonts.swf")
+        {
+            if let Some(found) = self.movies.lock().ok()?.get("swtor_fonts") {
+                return found.clone();
+            }
+            let font_swf = self.font_library().map(Arc::new);
+            self.movies
+                .lock()
+                .ok()?
+                .insert("swtor_fonts".to_string(), font_swf.clone());
+            return font_swf;
+        }
+        let stem = file_name
             .trim_end_matches(".gfx")
             .trim_end_matches(".swf")
             .to_ascii_lowercase();
         if let Some(found) = self.movies.lock().ok()?.get(&stem) {
             return found.clone();
         }
-        let converted = self.read(&format!("{GFX}/{stem}.gfx")).and_then(|bytes| {
+        let full_candidate = if norm.starts_with("/resources/") {
+            Some(norm.to_ascii_lowercase())
+        } else if norm.starts_with("/gfx/") {
+            Some(format!("/resources{}", norm.to_ascii_lowercase()))
+        } else {
+            None
+        };
+        let raw_bytes = full_candidate
+            .as_deref()
+            .and_then(|p| {
+                let gfx_p = if let Some(s) = p.strip_suffix(".swf") {
+                    format!("{s}.gfx")
+                } else {
+                    p.to_string()
+                };
+                self.read(&gfx_p)
+            })
+            .or_else(|| self.read(&format!("{GFX}/{stem}.gfx")));
+        let converted = raw_bytes.and_then(|bytes| {
             let cache_path = swf_cache_path(&stem, &bytes);
             if let Some(path) = cache_path.as_ref()
                 && let Ok(cached) = std::fs::read(path)
@@ -372,9 +404,11 @@ impl GameData {
         }
         let bytes = self.read(&format!("/resources/{}", parsed.path))?;
         let image = decode_texture_rgba(&bytes, &parsed.path)?;
-        Some(match parsed.explicit_size {
-            Some((w, h)) if (w, h) != (image.width, image.height) => resize(&image, w, h),
-            _ => image,
+        let (w, h) = parsed.target_size;
+        Some(if w > 0 && h > 0 && (w, h) != (image.width, image.height) {
+            resize(&image, w, h)
+        } else {
+            image
         })
     }
 
@@ -549,15 +583,46 @@ impl GameData {
             .is_some_and(|m| m.values().any(|e| e.timer.remaining() > 0.0))
     }
 
+    /// Update the active UI localization language and clear cached string tables
+    /// when the language changes.
+    pub fn set_language(&self, lang: &str) {
+        let lang = lang.trim();
+        if lang.is_empty() {
+            return;
+        }
+        let changed = if let Ok(mut cur) = self.language.lock() {
+            if cur.eq_ignore_ascii_case(lang) {
+                false
+            } else {
+                *cur = lang.to_string();
+                true
+            }
+        } else {
+            false
+        };
+        if changed && let Ok(mut strings) = self.strings.lock() {
+            strings.clear();
+        }
+    }
+
+    /// The active UI localization language code (such as `"en-us"`).
+    pub fn language(&self) -> String {
+        self.language
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "en-us".to_string())
+    }
+
     /// An interface string: entry `id` of `str/gui/<table>.stb`. The GUI
     /// tables number their strings in the low half of each entry's id.
     pub fn string(&self, table: &str, id: u32) -> Option<String> {
         let table = table.strip_prefix("str.gui.").unwrap_or(table).to_string();
+        let lang = self.language();
         let mut strings = self.strings.lock().ok()?;
         if !strings.contains_key(&table) {
             let path = format!(
                 "/resources/{}/str/gui/{}.stb",
-                self.language,
+                lang,
                 table.replace('.', "/")
             );
             let loaded = self.read(&path).and_then(|bytes| {
@@ -644,12 +709,57 @@ impl GameData {
         None
     }
 
+    /// Raw XML text for a shipped GUI profile from `/resources/gfx/profiles/<name>.xml`.
+    pub fn profile_raw(&self, name: &str) -> Option<String> {
+        let stem = name
+            .trim()
+            .strip_suffix(".xml")
+            .or_else(|| name.trim().strip_suffix(".XML"))
+            .unwrap_or(name.trim());
+        self.read(&format!("/resources/gfx/profiles/{stem}.xml"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// A GUI profile from `/resources/gfx/profiles/<name>.xml`, such as
     /// `default`: every window's anchor, offsets, scale and switches.
     pub fn profile(&self, name: &str) -> Vec<ProfileOption> {
-        self.read(&format!("/resources/gfx/profiles/{name}.xml"))
-            .map(|bytes| parse_profile(&String::from_utf8_lossy(&bytes)))
+        self.profile_raw(name)
+            .map(|xml| parse_profile(&xml))
             .unwrap_or_default()
+    }
+
+    /// Read SWTOR's six nameplate configuration values from discovered
+    /// `client_settings.ini` when present, falling back to defaults.
+    pub fn nameplate_config(&self) -> crate::nameplates::NameplateConfig {
+        let mut cfg = crate::nameplates::NameplateConfig::default();
+        let Some(root) = self.install_root() else {
+            return cfg;
+        };
+        if let Some(settings_dir) = find_swtor_settings_dir(&root)
+            && let Ok(text) = std::fs::read_to_string(settings_dir.join("client_settings.ini"))
+        {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let Ok(val) = v.trim().parse::<f32>() else {
+                    continue;
+                };
+                if !val.is_finite() {
+                    continue;
+                }
+                match k.trim() {
+                    "NameplateMinimumDistance" => cfg.minimum_distance = val.max(0.0),
+                    "NameplateMaximumDistance" => cfg.maximum_distance = val.max(1.0),
+                    "NameplateMinimumScale" => cfg.minimum_scale = val.clamp(0.1, 3.0),
+                    "NameplateMaximumScale" => cfg.maximum_scale = val.clamp(0.1, 3.0),
+                    "NameplateScaleModifier" => cfg.scale_modifier = val.clamp(0.1, 3.0),
+                    "NameplateDepth" => cfg.depth = val,
+                    _ => {}
+                }
+            }
+        }
+        cfg
     }
 
     /// Shipped GUI profiles listed in `/resources/gfx/profiles/defaultProfiles.xml`
@@ -699,9 +809,9 @@ pub struct SavedProfile {
     pub path: std::path::PathBuf,
 }
 
-/// Finds SWTOR's `GUIProfiles` XMLs and the active `GUI_Current_Profile` from
-/// `he3000_*_PlayerGUIState.ini` on this machine.
-pub fn discover_profiles(install_root: &std::path::Path) -> (Vec<SavedProfile>, Option<String>) {
+/// Locate SWTOR's `settings` directory (containing `GUIProfiles/` and
+/// `client_settings.ini`) on this machine.
+pub fn find_swtor_settings_dir(install_root: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Some(steamapps) = install_root.parent().and_then(|p| p.parent()) {
         candidates.push(steamapps.join(
@@ -720,11 +830,13 @@ pub fn discover_profiles(install_root: &std::path::Path) -> (Vec<SavedProfile>, 
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         candidates.push(std::path::PathBuf::from(local).join("SWTOR/swtor/settings"));
     }
+    candidates.into_iter().find(|p| p.join("GUIProfiles").is_dir())
+}
 
-    let Some(settings) = candidates
-        .into_iter()
-        .find(|p| p.join("GUIProfiles").is_dir())
-    else {
+/// Finds SWTOR's `GUIProfiles` XMLs and the active `GUI_Current_Profile` from
+/// `he3000_*_PlayerGUIState.ini` on this machine.
+pub fn discover_profiles(install_root: &std::path::Path) -> (Vec<SavedProfile>, Option<String>) {
+    let Some(settings) = find_swtor_settings_dir(install_root) else {
         return (Vec::new(), None);
     };
 
@@ -816,12 +928,12 @@ pub fn parse_profile(xml: &str) -> Vec<ProfileOption> {
             };
             if let (Some(kind), Some(value)) = (attribute("Type"), attribute("Value")) {
                 let value = match kind.as_str() {
+                    "1" | "3" => OptionValue::Number(value.parse().unwrap_or(0.0)),
                     "2" => OptionValue::Bool(
                         value != "0"
                             && !value.eq_ignore_ascii_case("false")
                             && !value.is_empty(),
                     ),
-                    "3" => OptionValue::Number(value.parse().unwrap_or(0.0)),
                     _ => OptionValue::Text(value),
                 };
                 out.push(ProfileOption {
@@ -958,12 +1070,12 @@ pub fn parse_profile_versions_xml(xml: &str) -> Vec<ProfileVersionMigration> {
                     xml_attr(element, "Value"),
                 ) {
                     let parsed_val = match ty.as_str() {
+                        "1" | "3" => OptionValue::Number(value.parse().unwrap_or(0.0)),
                         "2" => OptionValue::Bool(
                             value != "0"
                                 && !value.eq_ignore_ascii_case("false")
                                 && !value.is_empty(),
                         ),
-                        "3" => OptionValue::Number(value.parse().unwrap_or(0.0)),
                         _ => OptionValue::Text(value),
                     };
                     current_ops.push(ProfileMigrationOp {
@@ -1176,15 +1288,16 @@ pub struct ParsedImageAddress {
     pub is_render_target: bool,
 }
 
-fn normalize_image_key(address: &str) -> String {
-    let base = address
-        .strip_prefix("img://")
-        .unwrap_or(address)
-        .split(':')
-        .next()
-        .unwrap_or(address)
-        .replace('\\', "/");
-    let trimmed = base.trim_start_matches('/').to_ascii_lowercase();
+pub(crate) fn normalize_image_key(address: &str) -> String {
+    let rest = address.strip_prefix("img://").unwrap_or(address);
+    let base = match rest.rsplit_once(':') {
+        Some((path, size)) if size.contains(',') => path,
+        _ => rest,
+    };
+    let trimmed = base
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
     format!("img://{trimmed}")
 }
 
@@ -1193,17 +1306,15 @@ fn normalize_image_key(address: &str) -> String {
 pub fn resolve_image_address(address: &str) -> Option<ParsedImageAddress> {
     let rest = address.strip_prefix("img://")?;
     let (raw_path, explicit_size) = match rest.rsplit_once(':') {
-        Some((path, size)) => match size.split_once(',') {
-            Some((w, h)) => {
-                let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
-                (
-                    path,
-                    (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
-                )
-            }
-            None => return None,
-        },
-        None => (rest, None),
+        Some((path, size)) if size.contains(',') => {
+            let (w, h) = size.split_once(',')?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (
+                path,
+                (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
+            )
+        }
+        _ => (rest, None),
     };
     let path = raw_path
         .replace('\\', "/")
@@ -1342,10 +1453,15 @@ fn translate_with(
     Some(out)
 }
 
-/// Decode a `.dds` or `.tga` texture into RGBA8 [`Image`] pixels.
+/// Decode a `.dds`, `.tga`, or `.pvr` texture into RGBA8 [`Image`] pixels.
 fn decode_texture_rgba(bytes: &[u8], path: &str) -> Option<Image> {
     if path.ends_with(".tga") {
         if let Some(img) = decode_tga(bytes) {
+            return Some(img);
+        }
+    }
+    if path.ends_with(".pvr") {
+        if let Some(img) = decode_pvr(bytes) {
             return Some(img);
         }
     }
@@ -1356,7 +1472,130 @@ fn decode_texture_rgba(bytes: &[u8], path: &str) -> Option<Image> {
             rgba: decoded.rgba,
         });
     }
-    decode_tga(bytes)
+    decode_tga(bytes).or_else(|| decode_pvr(bytes))
+}
+
+/// Decode an uncompressed PowerVR (`.pvr`) v2 or v3 texture (RGBA8888,
+/// BGRA8888, RGB888, or L8) into RGBA8 pixels.
+pub fn decode_pvr(bytes: &[u8]) -> Option<Image> {
+    if bytes.len() < 52 {
+        return None;
+    }
+    // PVR v3 magic: `0x03525650` ("PVR\x03" little-endian).
+    let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if version == 0x0352_5650 {
+        let pixel_format = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let width = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        let meta_size = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]) as usize;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return None;
+        }
+        let data_start = 52usize.checked_add(meta_size)?;
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
+        // PVR v3 uncompressed channel encoding: low 32 bits = 4 channel ASCII bytes,
+        // high 32 bits = 4 channel bit depths.
+        let ch = pixel_format.to_le_bytes();
+        let channels = &ch[0..4];
+        let bits = &ch[4..8];
+        if channels == b"rgba" && bits == [8, 8, 8, 8] {
+            let end = data_start.checked_add(pixel_count * 4)?;
+            if end > bytes.len() {
+                return None;
+            }
+            rgba.copy_from_slice(&bytes[data_start..end]);
+            return Some(Image { width, height, rgba });
+        }
+        if channels == b"bgra" && bits == [8, 8, 8, 8] {
+            let end = data_start.checked_add(pixel_count * 4)?;
+            if end > bytes.len() {
+                return None;
+            }
+            for (i, p) in bytes[data_start..end].chunks_exact(4).enumerate() {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+            return Some(Image { width, height, rgba });
+        }
+        if channels == b"rgb\0" && bits == [8, 8, 8, 0] {
+            let end = data_start.checked_add(pixel_count * 3)?;
+            if end > bytes.len() {
+                return None;
+            }
+            for (i, p) in bytes[data_start..end].chunks_exact(3).enumerate() {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            return Some(Image { width, height, rgba });
+        }
+        if channels == b"l\0\0\0" && bits == [8, 0, 0, 0] {
+            let end = data_start.checked_add(pixel_count)?;
+            if end > bytes.len() {
+                return None;
+            }
+            for (i, &l) in bytes[data_start..end].iter().enumerate() {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
+            }
+            return Some(Image { width, height, rgba });
+        }
+        return None;
+    }
+    // PVR v2 header: 52 bytes, magic "PVR!" at offset 44.
+    if version == 52 && &bytes[44..48] == b"PVR!" {
+        let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let width = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let flags = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let pixel_type = flags & 0xff;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return None;
+        }
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
+        let data = &bytes[52..];
+        match pixel_type {
+            // OGL_RGBA_8888 (0x12)
+            0x12 => {
+                if data.len() < pixel_count * 4 {
+                    return None;
+                }
+                rgba.copy_from_slice(&data[..pixel_count * 4]);
+                return Some(Image { width, height, rgba });
+            }
+            // OGL_RGB_888 (0x15)
+            0x15 => {
+                if data.len() < pixel_count * 3 {
+                    return None;
+                }
+                for (i, p) in data[..pixel_count * 3].chunks_exact(3).enumerate() {
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                return Some(Image { width, height, rgba });
+            }
+            // OGL_I_8 (0x16)
+            0x16 => {
+                if data.len() < pixel_count {
+                    return None;
+                }
+                for (i, &l) in data[..pixel_count].iter().enumerate() {
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
+                }
+                return Some(Image { width, height, rgba });
+            }
+            // OGL_BGRA_8888 (0x1A)
+            0x1A => {
+                if data.len() < pixel_count * 4 {
+                    return None;
+                }
+                for (i, p) in data[..pixel_count * 4].chunks_exact(4).enumerate() {
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+                }
+                return Some(Image { width, height, rgba });
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Decode an uncompressed or RLE true-color (24/32-bit) or grayscale (8-bit)

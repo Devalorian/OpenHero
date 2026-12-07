@@ -19,15 +19,21 @@
 
 pub mod convert;
 pub mod dialog;
+pub mod flytext;
 pub mod game;
 pub mod gpu_blit;
 pub mod menubar;
 pub mod nameplates;
 pub mod panels;
+pub mod quad;
+pub mod space_overlay;
 pub mod thread;
 pub mod ttf;
 
 pub use gpu_blit::{GpuFrame, SharedGpu};
+pub use ruffle_core::events::{
+    KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey, TextControlCode,
+};
 pub use ruffle_core::external::{PrefsDockState, Value};
 pub use ruffle_render_wgpu::wgpu;
 use std::cell::RefCell;
@@ -708,6 +714,16 @@ pub const FORWARDED: &[&str] = &[
     "cmdSetMiniMapZoom",
 ];
 
+/// Keyboard, text, clipboard, and focus input for the HUD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyInput {
+    Down(KeyDescriptor),
+    Up(KeyDescriptor),
+    Text(char),
+    Control(TextControlCode),
+    Focus(bool),
+}
+
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mouse {
@@ -724,6 +740,14 @@ pub enum Mouse {
         x: f64,
         y: f64,
         right: bool,
+    },
+    MiddleDown {
+        x: f64,
+        y: f64,
+    },
+    MiddleUp {
+        x: f64,
+        y: f64,
     },
     /// Wheel lines, up positive.
     Wheel(f64),
@@ -1066,17 +1090,25 @@ impl Bridge {
                 // [num_builtin, display0, file0, ..., num_player, pdisplay0, pfile0, ...]
                 let builtin = self.game.default_profiles();
                 let mut player: Vec<String> = Vec::new();
-                if let Ok(entries) = std::fs::read_dir(user_profiles_dir()) {
-                    for e in entries.flatten() {
-                        let p = e.path();
-                        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
-                            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                            && !builtin.iter().any(|(_, f)| f.eq_ignore_ascii_case(stem))
-                            && !player.iter().any(|n| n.eq_ignore_ascii_case(stem))
-                        {
-                            player.push(stem.to_string());
+                let mut add_dir = |dir: std::path::PathBuf| {
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+                                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                                && !builtin.iter().any(|(_, f)| f.eq_ignore_ascii_case(stem))
+                                && !player.iter().any(|n| n.eq_ignore_ascii_case(stem))
+                            {
+                                player.push(stem.to_string());
+                            }
                         }
                     }
+                };
+                add_dir(user_profiles_dir());
+                if let Some(root) = self.game.install_root()
+                    && let Some(settings) = game::find_swtor_settings_dir(&root)
+                {
+                    add_dir(settings.join("GUIProfiles"));
                 }
                 player.sort_by_key(|s| s.to_ascii_lowercase());
                 let mut out: Vec<Value> = Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
@@ -1099,7 +1131,7 @@ impl Bridge {
                             .default_profiles()
                             .iter()
                             .any(|(d, f)| f.eq_ignore_ascii_case(name) || d.eq_ignore_ascii_case(name))
-                            || user_profiles_dir().join(format!("{name}.xml")).exists()
+                            || find_user_profile_path(&self.game, name).is_some()
                     }
                     _ => false,
                 };
@@ -1141,6 +1173,16 @@ impl Bridge {
                 let Some(Value::String(name)) = args.first() else {
                     return Value::Number(3.0);
                 };
+                let exists = self
+                    .game
+                    .default_profiles()
+                    .iter()
+                    .any(|(d, f)| f.eq_ignore_ascii_case(name) || d.eq_ignore_ascii_case(name))
+                    || self.game.profile_raw(name).is_some()
+                    || find_user_profile_path(&self.game, name).is_some();
+                if !exists {
+                    return Value::Number(3.0);
+                }
                 self.pending_profile_load = Some(name.clone());
                 Value::Number(0.0)
             }
@@ -1149,18 +1191,26 @@ impl Bridge {
                     return Value::Number(3.0);
                 };
                 let path = user_profiles_dir().join(format!("{name}.xml"));
-                if path.exists() {
-                    let _ = std::fs::remove_file(path);
+                if !path.exists() {
+                    return Value::Number(3.0);
                 }
-                Value::Number(0.0)
-            }
-            "openhero_decodeHyperlink" | "openhero_decodeHyperlinkFormat" => {
-                match args.first() {
-                    Some(Value::String(encoded)) => Value::String(encoded.clone()),
-                    _ => Value::String(String::new()),
+                match std::fs::remove_file(path) {
+                    Ok(()) => Value::Number(0.0),
+                    Err(_) => Value::Number(3.0),
                 }
             }
-            "openhero_decodeHyperlinkAux" => Value::String(String::new()),
+            "openhero_decodeHyperlink" => match args.first() {
+                Some(Value::String(encoded)) => Value::String(decode_hyperlink_payload(encoded)),
+                _ => Value::String(String::new()),
+            },
+            "openhero_decodeHyperlinkAux" => match args.first() {
+                Some(Value::String(encoded)) => Value::String(decode_hyperlink_aux(encoded)),
+                _ => Value::String(String::new()),
+            },
+            "openhero_decodeHyperlinkFormat" => match args.first() {
+                Some(Value::String(encoded)) => Value::String(decode_hyperlink_format(encoded)),
+                _ => Value::String(String::new()),
+            },
             "openhero_setNameplatesScreenScale" => {
                 if let Some(Value::Number(scale)) = args.first()
                     && scale.is_finite()
@@ -1201,6 +1251,129 @@ fn user_profiles_dir() -> std::path::PathBuf {
     base.join("openhero").join("GUIProfiles")
 }
 
+/// Locate a user-saved GUI profile XML in OpenHero's config folder or SWTOR's
+/// discovered `\settings\GUIProfiles\` directory.
+fn find_user_profile_path(game: &GameData, name: &str) -> Option<std::path::PathBuf> {
+    let stem = name
+        .trim()
+        .strip_suffix(".xml")
+        .or_else(|| name.trim().strip_suffix(".XML"))
+        .unwrap_or(name.trim());
+    let own = user_profiles_dir().join(format!("{stem}.xml"));
+    if own.exists() {
+        return Some(own);
+    }
+    if let Some(root) = game.install_root()
+        && let Some(settings) = game::find_swtor_settings_dir(&root)
+    {
+        let swtor = settings.join("GUIProfiles").join(format!("{stem}.xml"));
+        if swtor.exists() {
+            return Some(swtor);
+        }
+    }
+    None
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Decode standard Base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=` padding) into bytes.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decode a Base64 or plain SWTOR hyperlink payload into readable text.
+pub fn decode_hyperlink_payload(encoded: &str) -> String {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(bytes) = decode_base64(trimmed) {
+        if let Ok(s) = std::str::from_utf8(&bytes)
+            && s.chars().all(|c| !c.is_control() || c == '\t' || c == '\n')
+        {
+            return s.to_string();
+        }
+        if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            if let Ok(s) = String::from_utf16(&units)
+                && !s.is_empty()
+                && s.chars().all(|c| !c.is_control() || c == '\t' || c == '\n')
+            {
+                return s;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extract auxiliary metadata from a SWTOR hyperlink payload (after `|` or `;`).
+pub fn decode_hyperlink_aux(encoded: &str) -> String {
+    let decoded = decode_hyperlink_payload(encoded);
+    if let Some((_, aux)) = decoded.split_once('|') {
+        return aux.to_string();
+    }
+    if let Some((_, aux)) = decoded.split_once(';') {
+        return aux.to_string();
+    }
+    String::new()
+}
+
+/// Decode formatted display text for a SWTOR hyperlink.
+pub fn decode_hyperlink_format(encoded: &str) -> String {
+    let decoded = decode_hyperlink_payload(encoded);
+    if let Some((head, _)) = decoded.split_once('|') {
+        return head.to_string();
+    }
+    decoded
+}
+
 /// Serialize modified `(bucket, option) -> value` pairs into SWTOR's GUIProfile XML format.
 fn serialize_profile_xml(
     edits: &std::collections::BTreeMap<(String, String), String>,
@@ -1221,13 +1394,13 @@ fn serialize_profile_xml(
         out.push_str(&format!("  <{bucket}>\n"));
         for (opt, val) in opts {
             let (ty, serialized) = if val == "true" {
-                ("2", "1")
+                ("2", "1".to_string())
             } else if val == "false" {
-                ("2", "0")
+                ("2", "0".to_string())
             } else if val.parse::<f64>().is_ok() {
-                ("3", val)
+                ("3", val.to_string())
             } else {
-                ("4", val)
+                ("4", xml_escape_attr(val))
             };
             out.push_str(&format!(
                 "    <{opt} Type=\"{ty}\" Value=\"{serialized}\" />\n"
@@ -1310,6 +1483,7 @@ impl FsCommandProvider for SwtorFsCommands {
             let lang = args.trim();
             if !lang.is_empty() && !bridge.language.eq_ignore_ascii_case(lang) {
                 bridge.language = lang.to_string();
+                bridge.game.set_language(lang);
             }
         } else if command.eq_ignore_ascii_case("setVarAndCache") {
             if let Some((var_path, val)) = parse_set_var_and_cache(args) {
@@ -1318,7 +1492,7 @@ impl FsCommandProvider for SwtorFsCommands {
             }
         } else {
             if self.trace {
-                eprintln!("flash hud fscommand: {command}({args})");
+                eprintln!("[GFX] [Action] fscommand: {command}({args})");
             }
             bridge
                 .fs_commands
@@ -1328,20 +1502,137 @@ impl FsCommandProvider for SwtorFsCommands {
     }
 }
 
-/// ActionScript `trace` output and warnings go to the log only when
-/// OPENHERO_FLASH_TRACE is set; the HUD traces a lot.
+/// Scaleform `SF_GFx_TextClipboard` bridge via Ruffle's `UiBackend`.
+struct SwtorUiBackend {
+    inner: ruffle_core::backend::ui::NullUiBackend,
+    clipboard: String,
+}
+
+impl SwtorUiBackend {
+    fn new() -> Self {
+        Self {
+            inner: ruffle_core::backend::ui::NullUiBackend::new(),
+            clipboard: String::new(),
+        }
+    }
+}
+
+impl ruffle_core::backend::ui::UiBackend for SwtorUiBackend {
+    fn mouse_visible(&self) -> bool {
+        self.inner.mouse_visible()
+    }
+    fn set_mouse_visible(&mut self, visible: bool) {
+        self.inner.set_mouse_visible(visible);
+    }
+    fn set_mouse_cursor(&mut self, cursor: ruffle_core::backend::ui::MouseCursor) {
+        self.inner.set_mouse_cursor(cursor);
+    }
+    fn clipboard_content(&mut self) -> String {
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+            && out.status.success()
+            && let Ok(text) = String::from_utf8(out.stdout)
+        {
+            self.clipboard = text;
+        }
+        self.clipboard.clone()
+    }
+    fn set_clipboard_content(&mut self, content: String) {
+        self.clipboard = content.clone();
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write as _;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(content.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    fn set_fullscreen(
+        &mut self,
+        is_full: bool,
+    ) -> Result<(), ruffle_core::backend::ui::FullscreenError> {
+        self.inner.set_fullscreen(is_full)
+    }
+    fn display_root_movie_download_failed_message(&self, invalid_swf: bool, fetch_error: String) {
+        self.inner
+            .display_root_movie_download_failed_message(invalid_swf, fetch_error);
+    }
+    fn message(&self, message: &str) {
+        self.inner.message(message);
+    }
+    fn display_unsupported_video(&self, url: ruffle_core::backend::ui::Url) {
+        self.inner.display_unsupported_video(url);
+    }
+    fn load_device_font(
+        &self,
+        query: &ruffle_core::font::FontQuery,
+        register: &mut dyn FnMut(FontDefinition),
+    ) {
+        self.inner.load_device_font(query, register);
+    }
+    fn sort_device_fonts(
+        &self,
+        query: &ruffle_core::font::FontQuery,
+        register: &mut dyn FnMut(FontDefinition),
+    ) -> Vec<ruffle_core::font::FontQuery> {
+        self.inner.sort_device_fonts(query, register)
+    }
+    fn open_virtual_keyboard(&self) {
+        self.inner.open_virtual_keyboard();
+    }
+    fn close_virtual_keyboard(&self) {
+        self.inner.close_virtual_keyboard();
+    }
+    fn language(&self) -> ruffle_core::backend::ui::LanguageIdentifier {
+        self.inner.language()
+    }
+    fn display_file_open_dialog(
+        &mut self,
+        filters: Vec<ruffle_core::backend::ui::FileFilter>,
+    ) -> Option<ruffle_core::backend::ui::DialogResultFuture> {
+        self.inner.display_file_open_dialog(filters)
+    }
+    fn display_file_open_dialog_multiple(
+        &mut self,
+        filters: Vec<ruffle_core::backend::ui::FileFilter>,
+    ) -> Option<ruffle_core::backend::ui::MultiDialogResultFuture> {
+        self.inner.display_file_open_dialog_multiple(filters)
+    }
+    fn close_file_dialog(&mut self) {
+        self.inner.close_file_dialog();
+    }
+    fn display_file_save_dialog(
+        &mut self,
+        file_name: String,
+        domain: String,
+    ) -> Option<ruffle_core::backend::ui::DialogResultFuture> {
+        self.inner.display_file_save_dialog(file_name, domain)
+    }
+}
+
+/// ActionScript `trace` output and warnings formatted with Scaleform's
+/// `[GFX] [<category>] ` prefixes when `OPENHERO_FLASH_TRACE` is set.
 struct Log(bool);
 
 impl LogBackend for Log {
     fn avm_trace(&self, message: &str) {
         if self.0 {
-            eprintln!("flash hud trace: {message}");
+            eprintln!("[GFX] [Action] {message}");
         }
     }
 
     fn avm_warning(&self, message: &str) {
         if self.0 {
-            eprintln!("flash hud warning: {message}");
+            let category = if message.contains("parse") || message.contains("Parse") {
+                "Parse"
+            } else {
+                "Script"
+            };
+            eprintln!("[GFX] [{category}] {message}");
         }
     }
 }
@@ -1468,6 +1759,7 @@ impl FlashHud {
         let player = PlayerBuilder::new()
             .with_renderer(renderer)
             .with_navigator(navigator)
+            .with_ui(SwtorUiBackend::new())
             .with_log(Log(trace_enabled))
             .with_external_interface(Box::new(Game(bridge.clone())))
             .with_fs_commands(Box::new(SwtorFsCommands {
@@ -1644,10 +1936,20 @@ impl FlashHud {
             }
             let pending_load = self.bridge.borrow_mut().pending_profile_load.take();
             if let Some(name) = pending_load {
-                if name.eq_ignore_ascii_case("default") {
+                let builtin_stem = self
+                    .game
+                    .default_profiles()
+                    .into_iter()
+                    .find(|(d, f)| f.eq_ignore_ascii_case(&name) || d.eq_ignore_ascii_case(&name))
+                    .map(|(_, f)| f);
+                if let Some(stem) = builtin_stem {
+                    self.apply_profile(&stem);
+                } else if let Some(xml) = self.game.profile_raw(&name) {
                     self.apply_profile("default");
-                } else if let Ok(xml) =
-                    std::fs::read_to_string(user_profiles_dir().join(format!("{name}.xml")))
+                    self.apply_profile_xml(&xml);
+                    self.invoke("onChangedGUIProfileName", vec![Value::String(name)]);
+                } else if let Some(path) = find_user_profile_path(&self.game, &name)
+                    && let Ok(xml) = std::fs::read_to_string(path)
                 {
                     self.apply_profile("default");
                     self.apply_profile_xml(&xml);
@@ -1669,10 +1971,15 @@ impl FlashHud {
         }
     }
 
-    /// Replay a GUI profile, as the game's `loadGUIProfile` does.
+    /// Replay a shipped GUI profile (with version migrations), as the game's
+    /// `loadGUIProfile` does.
     pub fn apply_profile(&mut self, name: &str) {
         self.bridge.borrow_mut().profile_edits.clear();
-        self.apply_profile_options(self.game.profile(name));
+        if let Some(xml) = self.game.profile_raw(name) {
+            self.apply_profile_xml(&xml);
+        } else {
+            self.apply_profile_options(self.game.profile(name));
+        }
         if let Ok(mut player) = self.player.lock() {
             player.mutate_with_update_context(|ctx| {
                 ruffle_core::external::set_current_gui_profile_name(ctx, name);
@@ -2091,13 +2398,7 @@ impl FlashHud {
     /// Update a live `img://rtt_*` render target (portraits, minimap, world map)
     /// both for future `loadBitmap` calls and in-place on already-loaded bitmaps.
     pub fn set_dynamic_image(&mut self, address: &str, image: game::Image) {
-        let base = address
-            .strip_prefix("img://")
-            .unwrap_or(address)
-            .split(':')
-            .next()
-            .unwrap_or(address);
-        let key = format!("img://{}", base.to_ascii_lowercase());
+        let key = game::normalize_image_key(address);
         if let Ok(mut player) = self.player.lock() {
             player.mutate_with_update_context(|ctx| {
                 ctx.external_interface.update_rtt_bitmap(
@@ -2135,6 +2436,17 @@ impl FlashHud {
                 y,
                 button: button(right),
             },
+            Mouse::MiddleDown { x, y } => PlayerEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Middle,
+                index: None,
+            },
+            Mouse::MiddleUp { x, y } => PlayerEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Middle,
+            },
             Mouse::Wheel(lines) => PlayerEvent::MouseWheel {
                 delta: MouseWheelDelta::Lines(lines),
             },
@@ -2143,6 +2455,40 @@ impl FlashHud {
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
         }
+    }
+
+    /// Pass keyboard, character, clipboard, or focus input to the HUD.
+    pub fn key(&mut self, input: KeyInput) {
+        use ruffle_core::events::PlayerEvent;
+        let event = match input {
+            KeyInput::Down(key) => PlayerEvent::KeyDown { key },
+            KeyInput::Up(key) => PlayerEvent::KeyUp { key },
+            KeyInput::Text(codepoint) => PlayerEvent::TextInput { codepoint },
+            KeyInput::Control(code) => PlayerEvent::TextControl { code },
+            KeyInput::Focus(true) => PlayerEvent::FocusGained,
+            KeyInput::Focus(false) => PlayerEvent::FocusLost,
+        };
+        if let Ok(mut player) = self.player.lock() {
+            player.handle_event(event);
+        }
+    }
+
+    /// Read a variable cached by `fscommand("setVarAndCache", ...)`.
+    pub fn cached_var(&self, path: &str) -> Option<Value> {
+        self.bridge.borrow().cached_vars.get(path).cloned()
+    }
+
+    /// Drain unhandled `fscommand` calls (`_SF_GFx_OnFsCommand`).
+    pub fn take_fs_commands(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.bridge.borrow_mut().fs_commands)
+    }
+
+    /// Whether the movie currently reports `_isDragging == true`.
+    pub fn is_dragging(&mut self) -> bool {
+        self.player
+            .lock()
+            .map(|mut p| p.mutate_with_update_context(ruffle_core::external::movie_is_dragging))
+            .unwrap_or(false)
     }
 
     /// The commands the HUD sent since the last call that the host acts
@@ -2345,6 +2691,7 @@ pub(crate) fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Re
             vec!["SWTOREuro".to_string(), "Noto Sans".to_string()],
         );
         player.set_default_font(DefaultFont::Serif, vec!["SWTOREuro".to_string()]);
+        player.set_default_font(DefaultFont::Typewriter, vec!["SWTOREuro".to_string()]);
     }
     Ok(count)
 }
@@ -2365,6 +2712,12 @@ fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
     let files = game.clone();
     let translator = game.clone();
     let served = ruffle_core::backend::navigator::LOCAL_FILES.set(Box::new(move |path| {
+        let full = path.to_string_lossy();
+        if let Some(idx) = full.find("/gfx/")
+            && let Some(bytes) = files.movie(&full[idx..])
+        {
+            return Some(bytes.as_ref().clone());
+        }
         let name = path.file_name()?.to_str()?;
         files.movie(name).map(|bytes| bytes.as_ref().clone())
     }));

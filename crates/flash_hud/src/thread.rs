@@ -37,6 +37,7 @@ enum Command {
     Effect(u32, Option<crate::game::Effect>),
     CastTimer(u32, Option<crate::game::Timer>),
     Mouse(crate::Mouse),
+    Key(crate::KeyInput),
     Profile(Option<String>),
     Scale(f64),
     Options(crate::OpenHeroOptions),
@@ -62,6 +63,10 @@ pub struct HudThread {
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    /// Unhandled `fscommand` calls (`_SF_GFx_OnFsCommand`), oldest first.
+    fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
+    /// Cached `NameplateMaximumDistance` read from SWTOR's configuration.
+    nameplate_max_distance: Arc<Mutex<f32>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -120,7 +125,23 @@ impl HudThread {
         let cursor_over = Arc::new(AtomicBool::new(false));
         let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
-        let (slot, gpu_slot, np_slot, np_gpu_slot, pool, report, over_flag, dock_slot, mail) = (
+        let fs_outbox = Arc::new(Mutex::new(Vec::new()));
+        let nameplate_max_distance = Arc::new(Mutex::new(
+            crate::nameplates::NameplateConfig::default().maximum_distance,
+        ));
+        let (
+            slot,
+            gpu_slot,
+            np_slot,
+            np_gpu_slot,
+            pool,
+            report,
+            over_flag,
+            dock_slot,
+            mail,
+            fs_mail,
+            np_dist_slot,
+        ) = (
             latest.clone(),
             latest_gpu.clone(),
             latest_nameplates.clone(),
@@ -130,6 +151,8 @@ impl HudThread {
             cursor_over.clone(),
             prefs_dock.clone(),
             outbox.clone(),
+            fs_outbox.clone(),
+            nameplate_max_distance.clone(),
         );
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
@@ -143,23 +166,29 @@ impl HudThread {
                     None => FlashHud::new_with_fonts(install, width, height, font_swf),
                 });
                 match hud {
-                    Ok(hud) => run(
-                        hud,
-                        width,
-                        height,
-                        np_fonts,
-                        np_gpu,
-                        receiver,
-                        slot,
-                        gpu_slot,
-                        np_slot,
-                        np_gpu_slot,
-                        pool,
-                        report,
-                        over_flag,
-                        dock_slot,
-                        mail,
-                    ),
+                    Ok(hud) => {
+                        if let Ok(mut d) = np_dist_slot.lock() {
+                            *d = hud.game().nameplate_config().maximum_distance;
+                        }
+                        run(
+                            hud,
+                            width,
+                            height,
+                            np_fonts,
+                            np_gpu,
+                            receiver,
+                            slot,
+                            gpu_slot,
+                            np_slot,
+                            np_gpu_slot,
+                            pool,
+                            report,
+                            over_flag,
+                            dock_slot,
+                            mail,
+                            fs_mail,
+                        )
+                    }
                     Err(error) => {
                         eprintln!("flash hud: {error}");
                         if let Ok(mut s) = report.lock() {
@@ -180,6 +209,8 @@ impl HudThread {
             cursor_over,
             prefs_dock,
             outbox,
+            fs_outbox,
+            nameplate_max_distance,
             handle,
         }
     }
@@ -287,6 +318,27 @@ impl HudThread {
         let _ = self.commands.send(Command::Mouse(input));
     }
 
+    /// Pass keyboard, character, clipboard, or focus input to the HUD.
+    pub fn key(&self, input: crate::KeyInput) {
+        let _ = self.commands.send(Command::Key(input));
+    }
+
+    /// Active `NameplateMaximumDistance` configured for floating nameplates.
+    pub fn nameplate_max_distance(&self) -> f32 {
+        self.nameplate_max_distance
+            .lock()
+            .map(|d| *d)
+            .unwrap_or(crate::nameplates::NameplateConfig::default().maximum_distance)
+    }
+
+    /// Drain unhandled `fscommand` calls (`_SF_GFx_OnFsCommand`).
+    pub fn take_fs_commands(&self) -> Vec<(String, String)> {
+        self.fs_outbox
+            .lock()
+            .map(|mut o| std::mem::take(&mut *o))
+            .unwrap_or_default()
+    }
+
     /// Switch the HUD to `"default"` (`None`) or a saved profile XML (`Some`).
     pub fn set_profile(&self, xml: Option<String>) {
         let _ = self.commands.send(Command::Profile(xml));
@@ -389,6 +441,7 @@ fn run(
     cursor_over: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
@@ -477,6 +530,10 @@ fn run(
                         hud.mouse_hits_stage()
                     };
                     cursor_over.store(over, Ordering::Relaxed);
+                }
+                Ok(Command::Key(input)) => {
+                    hud.key(input);
+                    discrete_event = true;
                 }
                 Ok(Command::Profile(xml)) => {
                     hud.apply_profile("default");
@@ -593,6 +650,12 @@ fn run(
                 && let Ok(mut o) = outbox.lock()
             {
                 o.extend(sent);
+            }
+            let fs_sent = hud.take_fs_commands();
+            if !fs_sent.is_empty()
+                && let Ok(mut fo) = fs_outbox.lock()
+            {
+                fo.extend(fs_sent);
             }
             tick_total += now.elapsed();
             ticks += 1;

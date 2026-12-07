@@ -118,19 +118,36 @@ impl ExternalInterfaceProvider for NameplateExternal {
     }
 }
 
-struct NameplateFsCommands;
+struct NameplateFsCommands {
+    game: Arc<GameData>,
+    trace: bool,
+}
 
 impl FsCommandProvider for NameplateFsCommands {
-    fn on_fs_command(&self, _command: &str, _args: &str) -> bool {
+    fn on_fs_command(&self, command: &str, args: &str) -> bool {
+        if command.eq_ignore_ascii_case("setLanguage") {
+            self.game.set_language(args);
+        } else if self.trace && !command.eq_ignore_ascii_case("setVarAndCache") {
+            eprintln!("[GFX] [Action] nameplate fscommand: {command}({args})");
+        }
         true
     }
 }
 
-struct QuietLog;
+struct NameplateLog(bool);
 
-impl LogBackend for QuietLog {
-    fn avm_trace(&self, _message: &str) {}
-    fn avm_warning(&self, _message: &str) {}
+impl LogBackend for NameplateLog {
+    fn avm_trace(&self, message: &str) {
+        if self.0 {
+            eprintln!("[GFX] [Action] {message}");
+        }
+    }
+
+    fn avm_warning(&self, message: &str) {
+        if self.0 {
+            eprintln!("[GFX] [Script] {message}");
+        }
+    }
 }
 
 /// Hosted `bwaui_nameplates.gfx` Scaleform movie.
@@ -143,7 +160,7 @@ pub struct NameplateMovie {
     active_ids: HashSet<u64>,
     width: u32,
     height: u32,
-    custom_functions_ready: bool,
+    loaded_signaled: bool,
     dirty: bool,
 }
 
@@ -199,6 +216,8 @@ impl NameplateMovie {
         let movie = ruffle_core::tag_utils::SwfMovieData::from_data(&swf, url, None, None)
             .map_err(|e| format!("bwaui_nameplates did not read: {e}"))?;
 
+        let config = game.nameplate_config();
+        let trace_enabled = std::env::var_os("OPENHERO_FLASH_TRACE").is_some();
         let bridge = Rc::new(RefCell::new(NameplateBridge {
             game: game.clone(),
             screen_scale: 1.0,
@@ -207,9 +226,12 @@ impl NameplateMovie {
         let player = PlayerBuilder::new()
             .with_renderer(renderer)
             .with_navigator(navigator)
-            .with_log(QuietLog)
+            .with_log(NameplateLog(trace_enabled))
             .with_external_interface(Box::new(NameplateExternal(bridge.clone())))
-            .with_fs_commands(Box::new(NameplateFsCommands))
+            .with_fs_commands(Box::new(NameplateFsCommands {
+                game: game.clone(),
+                trace: trace_enabled,
+            }))
             .with_movie(movie)
             .with_viewport_dimensions(width, height, 1.0)
             .with_scale_mode(StageScaleMode::NoScale, true)
@@ -217,7 +239,7 @@ impl NameplateMovie {
             .with_autoplay(true)
             .build();
 
-        let mut custom_functions_ready = false;
+        let mut loaded_signaled = false;
         {
             let mut guard = player.lock().map_err(|_| "nameplate player is poisoned")?;
             guard.set_window_mode("transparent");
@@ -227,11 +249,7 @@ impl NameplateMovie {
                 let _ = crate::register_font_library(&mut guard, &bytes);
             }
             guard.mutate_with_update_context(|ctx| {
-                ruffle_core::external::install_localize_with_tokens(ctx);
-                if ruffle_core::external::bind_root_host_functions(ctx) {
-                    custom_functions_ready =
-                        ruffle_core::external::invoke_custom_functions_ready(ctx);
-                }
+                loaded_signaled = ruffle_core::external::bind_nameplate_host_functions(ctx);
             });
         }
 
@@ -240,13 +258,19 @@ impl NameplateMovie {
             executor,
             bridge,
             gpu_blitter,
-            config: NameplateConfig::default(),
+            config,
             active_ids: HashSet::new(),
             width,
             height,
-            custom_functions_ready,
+            loaded_signaled,
             dirty: true,
         })
+    }
+
+    /// Whether the nameplate movie has finished binding and signaled ready
+    /// (`OnNameplateLoaded`).
+    pub fn is_loaded(&self) -> bool {
+        self.loaded_signaled
     }
 
     pub fn config(&self) -> NameplateConfig {
@@ -270,24 +294,26 @@ impl NameplateMovie {
         self.executor.run();
         if let Ok(mut player) = self.player.lock() {
             player.tick(FloatDuration::from_std(dt));
-            if !self.custom_functions_ready {
+            if !self.loaded_signaled {
                 let mut ready_now = false;
                 player.mutate_with_update_context(|ctx| {
-                    ruffle_core::external::install_localize_with_tokens(ctx);
-                    if ruffle_core::external::bind_root_host_functions(ctx) {
-                        ready_now = ruffle_core::external::invoke_custom_functions_ready(ctx);
-                    }
+                    ready_now = ruffle_core::external::bind_nameplate_host_functions(ctx);
                 });
                 if ready_now {
-                    self.custom_functions_ready = true;
+                    self.loaded_signaled = true;
                 }
             }
         }
         self.executor.run();
     }
 
-    /// Reconcile the movie's active nameplates against `entries`.
+    /// Reconcile the movie's active nameplates against `entries`, sorting
+    /// back-to-front by camera distance using `NameplateDepth` as base depth.
     pub fn sync(&mut self, entries: &[NameplateEntry]) {
+        if entries.is_empty() && !self.active_ids.is_empty() {
+            self.clear();
+            return;
+        }
         let next_ids: HashSet<u64> = entries.iter().map(|e| e.id).collect();
         let removed: Vec<u64> = self
             .active_ids
@@ -295,6 +321,14 @@ impl NameplateMovie {
             .copied()
             .filter(|id| !next_ids.contains(id))
             .collect();
+        let mut sorted: Vec<&NameplateEntry> = entries.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.distance
+                .partial_cmp(&a.distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let base_depth = self.config.depth.max(1.0) as i32;
         let screen_scale = self.bridge.borrow().screen_scale;
         let config = self.config;
         if let Ok(mut player) = self.player.lock() {
@@ -302,17 +336,19 @@ impl NameplateMovie {
                 for id in &removed {
                     ruffle_core::external::destroy_nameplate(ctx, *id);
                 }
-                for entry in entries {
+                for (rank, entry) in sorted.iter().enumerate() {
                     let scale_pct = config.scale_percent(entry.distance, screen_scale);
                     let in_range = entry.visible
                         && entry.distance >= 0.0
                         && entry.distance <= config.maximum_distance;
+                    let depth_order = base_depth.saturating_add(rank as i32);
                     ruffle_core::external::sync_nameplate(
                         ctx,
                         entry.id,
                         f64::from(entry.screen_x),
                         f64::from(entry.screen_y),
                         scale_pct,
+                        depth_order,
                         in_range,
                         &entry.name,
                         &entry.title,
@@ -331,7 +367,13 @@ impl NameplateMovie {
         if self.active_ids.is_empty() {
             return;
         }
-        self.sync(&[]);
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::clear_nameplates(ctx);
+            });
+        }
+        self.active_ids.clear();
+        self.dirty = true;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
