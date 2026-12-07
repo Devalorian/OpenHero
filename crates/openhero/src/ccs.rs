@@ -495,6 +495,22 @@ fn load() -> Data {
         }
     }
     read_preview_gear(&install, &catalog, &mut data);
+    if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+        let mut keys: Vec<_> = data.styles.keys().collect();
+        keys.sort();
+        for k in keys {
+            let st = &data.styles[k];
+            let name = |id: Option<u64>| {
+                id.and_then(|id| catalog.fields_and_name_by_id(&install, id).ok().map(|(n, _)| n))
+            };
+            eprintln!(
+                "character creator: {k}: ccsMainhand {:?}, ccsOffhand {:?}, ccsCharacterRotation {:?}",
+                name(st.main),
+                name(st.off),
+                st.rotation
+            );
+        }
+    }
     eprintln!(
         "character creator: {} origins' gear, {} styles' previews",
         data.gear.len(),
@@ -1001,7 +1017,10 @@ fn species_name_roll() -> Option<String> {
             let g = {
                 let source = SOURCE.lock().ok()?;
                 let (install, catalog) = source.as_ref()?;
-                let (_, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+                let (name, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+                if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+                    eprintln!("character creator: names from {name} ({} for {})", row.species, if p.gender == FEMALE { "her" } else { "him" });
+                }
                 swtor_world::names::Generator::read(&fields)
             };
             READ.lock()
@@ -1797,6 +1816,15 @@ pub(crate) fn film(
     }
     if let Some(g) = glide.as_ref() {
         let shot = g.at(now);
+        if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+            let since = now - g.started;
+            if since <= 2.0 && (since * 4.0).floor() != ((since - time.delta_secs()) * 4.0).floor() {
+                eprintln!(
+                    "character creator: glide {since:.2} s: fov {:.1}, eye {:?}",
+                    shot.fov_degrees, shot.eye
+                );
+            }
+        }
         let turn = viewer::model::bevy_turn(shot.rotation);
         screen.stand = g.to.stand.filter(|_| stages().in_place);
         screen.shot = Some((
@@ -1948,6 +1976,7 @@ pub(crate) fn script(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
     mut state: Local<(usize, f32, bool)>,
+    mut drag: Local<Option<(f64, f64, f64, f64, usize, usize)>>,
 ) {
     let Ok(text) = std::env::var("OPENHERO_CCS_SCRIPT") else {
         return;
@@ -1956,6 +1985,19 @@ pub(crate) fn script(
         return;
     };
     let now = time.elapsed_secs();
+    // A drag in progress moves on a step each frame, then lets go.
+    if let Some((x0, y0, x1, y1, frames, done)) = *drag {
+        let t = (done + 1) as f64 / frames as f64;
+        let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+        if done + 1 >= frames {
+            overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+            *drag = None;
+        } else {
+            *drag = Some((x0, y0, x1, y1, frames, done + 1));
+        }
+        return;
+    }
     let (step, until, started) = &mut *state;
     if !*started {
         *started = true;
@@ -1998,6 +2040,23 @@ pub(crate) fn script(
                     .mouse(flash_hud::Mouse::Up { x, y, right: false });
             }
             *until = now + 0.5;
+        }
+        // `drag:x0,y0,x1,y1,frames`: held down at the first point and moved
+        // to the second over that many frames, as a hand drags.
+        "drag" => {
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if v.len() == 5 {
+                let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
+                let (x0, y0, x1, y1) = (v[0] * w, v[1] * h, v[2] * w, v[3] * h);
+                let frames = v[4].max(1.0) as usize;
+                overlay.thread.mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
+                overlay.thread.mouse(flash_hud::Mouse::Down { x: x0, y: y0, right: false });
+                *drag = Some((x0, y0, x1, y1, frames, 0));
+            }
+            *until = now + 0.1;
         }
         "hover" => {
             let v: Vec<f64> = arg
