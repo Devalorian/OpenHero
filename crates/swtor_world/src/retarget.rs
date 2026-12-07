@@ -243,12 +243,46 @@ pub fn swap_rest(clip: &mut Jba, source: &Model, target: &Model, map: &[Option<u
     turned
 }
 
-/// [`measure`], then [`retarget`] when the clip does not fit. Returns the
-/// fit that was measured, so a caller can log it.
+/// Re-anchors neck, head, and `fc_*` facial bone translation tracks to
+/// `skeleton`'s own rest offset, preserving any per-frame movement (`t - first`).
+/// Humanoid body types (`bmh`, `bms`, `bfh`, `bfs`) share `.jba` clips authored
+/// on `bmanew`/`bmnnew` whose neck/head/face offsets differ by 5–20 mm — below
+/// `OFF_BY` (2 cm) or skipped by `Fit::fits` when legs match, which otherwise
+/// elongates the skinny male neck, crushes heavy male faces inward, and pokes
+/// teeth or gums through the lips and nostrils.
+fn reanchor_head_and_face_bones(clip: &mut Jba, skeleton: &Model, map: &[Option<usize>]) {
+    for (bone, c) in skeleton.skeleton.iter().zip(map) {
+        let is_head_or_face = bone.name.starts_with("fc_")
+            || bone.name.eq_ignore_ascii_case("Neck")
+            || bone.name.eq_ignore_ascii_case("Neck1")
+            || bone.name.eq_ignore_ascii_case("Head")
+            || bone.name.eq_ignore_ascii_case("HeadTop");
+        if !is_head_or_face {
+            continue;
+        }
+        let Some(c) = *c else { continue };
+        let Some(keys) = clip.bones.get_mut(c) else {
+            continue;
+        };
+        let Some(first) = keys.translations.first().copied() else {
+            continue;
+        };
+        let rest = clip_point(rest_offset(&bone.local));
+        for t in &mut keys.translations {
+            *t = rest + (*t - first);
+        }
+    }
+}
+
+/// [`measure`], then [`retarget`] when the clip does not fit. Always
+/// re-anchors neck, head, and `fc_*` facial bone translations to `skeleton`'s
+/// own rest pose. Returns the fit that was measured, so a caller can log it.
 pub fn fit_to(clip: &mut Jba, skeleton: &Model, map: &[Option<usize>]) -> Fit {
     let fit = measure(clip, skeleton, map);
     if !fit.fits() {
         retarget(clip, skeleton, map, &fit);
+    } else {
+        reanchor_head_and_face_bones(clip, skeleton, map);
     }
     fit
 }

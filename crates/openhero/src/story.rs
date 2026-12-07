@@ -558,6 +558,17 @@ pub(crate) fn save_quests(game: &mut Game) {
 /// Starts a second viewer in the class's story and reports whether it did:
 /// the caller exits then, as the Bounty Hunter ship button does.
 pub(crate) fn restart_into(game: &mut Game, class: &str, player: Option<&str>) -> bool {
+    restart_into_with_creator(game, class, player, false)
+}
+
+/// Starts a second viewer in the class's story, optionally opening Character
+/// Creation first (`OPENHERO_CREATE=1`) before the class intro plays.
+pub(crate) fn restart_into_with_creator(
+    game: &mut Game,
+    class: &str,
+    player: Option<&str>,
+    open_creator: bool,
+) -> bool {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -568,6 +579,11 @@ pub(crate) fn restart_into(game: &mut Game, class: &str, player: Option<&str>) -
     let mut command = std::process::Command::new(exe);
     command.env(STORY_ENV, class);
     command.env("OPENHERO_CLASS", class);
+    if open_creator {
+        command.env("OPENHERO_CREATE", "1");
+    } else {
+        command.env_remove("OPENHERO_CREATE");
+    }
     if let Some(record) = player {
         command.env("OPENHERO_PLAYER", record);
     }

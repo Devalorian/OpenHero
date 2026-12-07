@@ -434,6 +434,15 @@ mod run_log {
             }
             return;
         }
+        // Keep the pipe's read end and the saved terminal fd out of child
+        // processes (such as a story restart): if a child inherits `read_fd`,
+        // the pipe never returns EPIPE after the parent exits and the child
+        // deadlocks once the 64 KiB pipe buffer fills.
+        unsafe {
+            libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(orig_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         // SAFETY: redirect `target_fd` (stdout or stderr) into the pipe.
         if unsafe { libc::dup2(write_fd, target_fd) } < 0 {
             unsafe {

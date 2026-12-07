@@ -743,7 +743,7 @@ pub fn shadow_near_lamps(
 
     for (_, _, mut light, mut visibility, mut lamp) in &mut lights {
         let fading = (lamp.fade - lamp.target_fade).abs() > 0.002;
-        if !fading && lamp.fade == lamp.target_fade && !lumens_changed {
+        if !initial_pass && !fading && lamp.fade == lamp.target_fade && !lumens_changed {
             continue;
         }
         if fading {

@@ -184,6 +184,8 @@ pub(crate) fn update(
     mut stores: Stores,
     bodies: Query<(Entity, &Body)>,
     studio_entities: Query<Entity, With<CreatorStudio>>,
+    pending_new_game: Option<Res<crate::main_menu::PendingNewGameStory>>,
+    main_menu: Option<ResMut<crate::main_menu::MainMenuState>>,
     controls: Controls,
     time: Res<Time>,
 ) {
@@ -246,6 +248,11 @@ pub(crate) fn update(
         Outcome::Save => {
             save(&mut commands, g, screen, players.as_deref_mut());
             close(&mut commands, g, &studio_entities);
+            if let Some(pending) = pending_new_game.as_deref() {
+                let class = pending.0;
+                commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
+                commands.insert_resource(crate::story::StoryTestRequest(class));
+            }
         }
         Outcome::Cancel => {
             if let Some(preview) = screen.body.take() {
@@ -258,6 +265,12 @@ pub(crate) fn update(
             }
             g.log.push("character creator: cancelled".into());
             close(&mut commands, g, &studio_entities);
+            if pending_new_game.is_some() {
+                commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
+                if let Some(mut menu) = main_menu {
+                    menu.open = true;
+                }
+            }
         }
         _ => {}
     }

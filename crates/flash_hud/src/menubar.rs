@@ -1,6 +1,7 @@
 //! Configurable top menubar layout and custom OpenHero menu items.
 
-/// One of the six top-level pulldown icons in SWTOR's `as.Menubar`.
+/// One of the seven top-level pulldown icons in SWTOR's `as.Menubar`
+/// (the six built-in categories plus OpenHero's injected `Debug` category).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenubarCategory {
     Character = 0,
@@ -9,16 +10,18 @@ pub enum MenubarCategory {
     Social = 3,
     Options = 4,
     Cartel = 5,
+    Debug = 6,
 }
 
 impl MenubarCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Character,
         Self::Content,
         Self::Exploration,
         Self::Social,
         Self::Options,
         Self::Cartel,
+        Self::Debug,
     ];
 
     pub fn key(self) -> &'static str {
@@ -29,6 +32,7 @@ impl MenubarCategory {
             Self::Social => "social",
             Self::Options => "options",
             Self::Cartel => "cartel",
+            Self::Debug => "debug",
         }
     }
 
@@ -44,6 +48,7 @@ impl MenubarCategory {
             Self::Social => "Social",
             Self::Options => "Options",
             Self::Cartel => "Cartel Market",
+            Self::Debug => "Debug",
         }
     }
 
@@ -56,6 +61,7 @@ impl MenubarCategory {
             Self::Social => "m_pulldownSocial",
             Self::Options => "m_pulldownOptions",
             Self::Cartel => "m_pulldownCartel",
+            Self::Debug => "m_pulldownDebug",
         }
     }
 
@@ -68,6 +74,7 @@ impl MenubarCategory {
             Self::Social => "onSocialPulldownSelect",
             Self::Options => "onOptionsPulldownSelect",
             Self::Cartel => "onCartelPulldownSelect",
+            Self::Debug => "onDebugPulldownSelect",
         }
     }
 }
@@ -151,9 +158,10 @@ pub const ALL_MENU_ITEMS: &[MenuItemDef] = &[
     builtin("pack_explorer", "Pack Explorer", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_PACKEXPLORER"),
     // Custom OpenHero items
     custom("openhero_creator", "Character Creator", MenubarCategory::Character),
-    custom("openhero_spawner", "Spawn an Enemy", MenubarCategory::Content),
-    custom("openhero_remove_enemies", "Remove All Enemies", MenubarCategory::Content),
-    custom("openhero_test_area", "Bounty Hunter Ship", MenubarCategory::Exploration),
+    custom("openhero_spawner", "Spawn an Enemy", MenubarCategory::Debug),
+    custom("openhero_remove_enemies", "Remove All Enemies", MenubarCategory::Debug),
+    custom("openhero_test_area", "Bounty Hunter Ship", MenubarCategory::Debug),
+    custom("openhero_reset_quests", "Reset All Quests", MenubarCategory::Debug),
 ];
 
 pub fn find_item(id: &str) -> Option<&'static MenuItemDef> {
@@ -163,18 +171,18 @@ pub fn find_item(id: &str) -> Option<&'static MenuItemDef> {
 /// Which top-bar icons are shown and which items live in each dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenubarConfig {
-    pub enabled: [bool; 6],
-    pub items: [Vec<String>; 6],
+    pub enabled: [bool; 7],
+    pub items: [Vec<String>; 7],
 }
 
 impl Default for MenubarConfig {
     fn default() -> Self {
-        let mut items: [Vec<String>; 6] = Default::default();
+        let mut items: [Vec<String>; 7] = Default::default();
         for def in ALL_MENU_ITEMS {
             items[def.default_category as usize].push(def.id.to_string());
         }
         Self {
-            enabled: [true; 6],
+            enabled: [true; 7],
             items,
         }
     }
@@ -227,10 +235,11 @@ impl MenubarConfig {
 
     pub fn from_text(text: &str) -> Self {
         let mut out = Self {
-            enabled: [true; 6],
+            enabled: [true; 7],
             items: Default::default(),
         };
         let mut saw_any = false;
+        let mut saw_debug = false;
         for line in text.lines() {
             let mut words = line.split_whitespace();
             match (words.next(), words.next(), words.next()) {
@@ -238,6 +247,9 @@ impl MenubarConfig {
                     if let Some(cat) = MenubarCategory::from_key(key) {
                         out.enabled[cat as usize] = val == "1" || val == "true";
                         saw_any = true;
+                        if cat == MenubarCategory::Debug {
+                            saw_debug = true;
+                        }
                     }
                 }
                 (Some("item"), Some(key), Some(id)) => {
@@ -246,6 +258,9 @@ impl MenubarConfig {
                     {
                         out.move_item(id, cat, None);
                         saw_any = true;
+                        if cat == MenubarCategory::Debug {
+                            saw_debug = true;
+                        }
                     }
                 }
                 _ => {}
@@ -253,6 +268,14 @@ impl MenubarConfig {
         }
         if !saw_any {
             return Self::default();
+        }
+        // Migrate older 6-category configs so the new Debug dropdown gets its defaults.
+        if !saw_debug {
+            for def in ALL_MENU_ITEMS {
+                if def.default_category == MenubarCategory::Debug {
+                    out.move_item(def.id, MenubarCategory::Debug, None);
+                }
+            }
         }
         out
     }

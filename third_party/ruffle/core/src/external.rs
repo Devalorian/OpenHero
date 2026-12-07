@@ -1843,6 +1843,136 @@ pub fn apply_avm1_menubar(
         .build(activation.strings(), fn_proto, None);
 
     let mut active_pds: Vec<Avm1Value<'_>> = Vec::new();
+
+    // Lazily inject `m_pulldownDebug` onto `as.Menubar` if requested and not yet created.
+    if categories.iter().any(|c| c.field == "m_pulldownDebug") {
+        let debug_k = AvmString::new_utf8(activation.gc(), "m_pulldownDebug");
+        let has_debug = mb
+            .get(debug_k, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+            .is_some();
+        if !has_debug
+            && let Some(pd_cls) = avm1_object_at_path(
+                &mut activation,
+                "as.UI.Component.PullDown.MenuBarPulldown",
+            )
+            && let Ok(opt_val) =
+                mb.get(AvmString::new_utf8(activation.gc(), "m_pulldownOptions"), &mut activation)
+            && let Ok(Some(opt_pd)) = opt_val.coerce_to_object(&mut activation)
+        {
+            let style = avm1_object_at_path(&mut activation, "as.UI.Component.PullDown.Pulldown")
+                .and_then(|o| {
+                    let k = AvmString::new_utf8(activation.gc(), "PULLDOWN_STYLE_TOPBAR");
+                    o.get(k, &mut activation).ok()
+                })
+                .unwrap_or(Avm1Value::Number(0.0));
+            let pd_type = opt_pd
+                .get(AvmString::new_utf8(activation.gc(), "m_pulldownType"), &mut activation)
+                .unwrap_or(Avm1Value::Undefined);
+            if let Ok(debug_val) = pd_cls.construct(&mut activation, &[style, pd_type, mb_val])
+                && let Ok(Some(debug_pd)) = debug_val.coerce_to_object(&mut activation)
+            {
+                let roll_over_k = AvmString::new_utf8(activation.gc(), "onRollOver");
+                let roll_out_k = AvmString::new_utf8(activation.gc(), "onRollOut");
+                if let Ok(cb) = mb.get(
+                    AvmString::new_utf8(activation.gc(), "onPulldownHoverCallback"),
+                    &mut activation,
+                ) {
+                    let _ = debug_pd.set(roll_over_k, cb, &mut activation);
+                }
+                if let Ok(cb) = mb.get(
+                    AvmString::new_utf8(activation.gc(), "onPulldownHoverOutCallback"),
+                    &mut activation,
+                ) {
+                    let _ = debug_pd.set(roll_out_k, cb, &mut activation);
+                }
+                if let Ok(w) =
+                    opt_pd.get(AvmString::new_utf8(activation.gc(), "m_width"), &mut activation)
+                {
+                    let set_w = AvmString::new_utf8(activation.gc(), "setWidth");
+                    let _ = debug_pd.call_method(
+                        set_w,
+                        &[w],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                if let Ok(bg_w) =
+                    opt_pd.get(AvmString::new_utf8(activation.gc(), "m_bgWidth"), &mut activation)
+                {
+                    let set_bg_w = AvmString::new_utf8(activation.gc(), "setBackgroundWidth");
+                    let _ = debug_pd.call_method(
+                        set_bg_w,
+                        &[bg_w],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                let title_font = opt_pd
+                    .get(
+                        AvmString::new_utf8(activation.gc(), "m_pulldownTitleFont"),
+                        &mut activation,
+                    )
+                    .unwrap_or(Avm1Value::Undefined);
+                let title_str = AvmString::new_utf8(activation.gc(), "DEBUG");
+                let set_title = AvmString::new_utf8(activation.gc(), "setPulldownTitle");
+                let _ = debug_pd.call_method(
+                    set_title,
+                    &[Avm1Value::String(title_str), title_font],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                // Duplicate `mc_optionPulldown` on `mb.m_movieClip` so the new
+                // Debug tab gets a real MovieClip with an icon and hover hotspot.
+                if let Ok(mb_mc_val) =
+                    mb.get(AvmString::new_utf8(activation.gc(), "m_movieClip"), &mut activation)
+                    && let Ok(Some(mb_mc)) = mb_mc_val.coerce_to_object(&mut activation)
+                    && let Ok(opt_mc_val) = mb_mc.get(
+                        AvmString::new_utf8(activation.gc(), "mc_optionPulldown"),
+                        &mut activation,
+                    )
+                    && let Ok(Some(opt_mc)) = opt_mc_val.coerce_to_object(&mut activation)
+                {
+                    let depth = mb_mc
+                        .call_method(
+                            AvmString::new_utf8(activation.gc(), "getNextHighestDepth"),
+                            &[],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        )
+                        .unwrap_or(Avm1Value::Number(100.0));
+                    let dup_name = AvmString::new_utf8(activation.gc(), "mc_debugPulldown");
+                    let dup_val = opt_mc
+                        .call_method(
+                            AvmString::new_utf8(activation.gc(), "duplicateMovieClip"),
+                            &[Avm1Value::String(dup_name), depth],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        )
+                        .ok()
+                        .filter(|v| matches!(v, Avm1Value::Object(_)))
+                        .or_else(|| mb_mc.get(dup_name, &mut activation).ok());
+                    if let Some(mc_val) = dup_val {
+                        let _ = debug_pd.call_method(
+                            AvmString::new_utf8(activation.gc(), "initializeUsingMovieClip"),
+                            &[mc_val],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                    }
+                }
+                let awake_k = AvmString::new_utf8(activation.gc(), "awake");
+                let _ = debug_pd.call_method(
+                    awake_k,
+                    &[],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                let _ = mb.set(debug_k, debug_val, &mut activation);
+            }
+        }
+    }
     let hide_k = AvmString::new_utf8(activation.gc(), "hidePulldown");
     let cleanup_k = AvmString::new_utf8(activation.gc(), "cleanupPulldownOptions");
     let set_vis_k = AvmString::new_utf8(activation.gc(), "setVisible");

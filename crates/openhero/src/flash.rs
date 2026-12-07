@@ -260,6 +260,15 @@ pub(crate) struct Overlay {
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
 }
 
+impl Overlay {
+    pub(crate) fn clear_missions_cache(&mut self) {
+        self.untracked_quests.clear();
+        self.last_missions_hash = None;
+        self.last_missions.clear();
+        self.thread.set_missions(PLAYER_ID, Vec::new());
+    }
+}
+
 /// The active area's map pages (`swtor_world::minimap`) with each page's
 /// texture decoded, in page order.
 struct AreaMapCache {
@@ -937,8 +946,14 @@ fn pointer(
     profiles: Option<Res<SavedProfiles>>,
     picker: Option<Res<viewer::chooser::Picker>>,
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
+    let main_menu_blocking = main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs);
+    if main_menu_blocking {
+        game.hud_pointer = false;
+        return;
+    }
     let opts_hash = options_fingerprint(&game);
     if overlay.last_options_hash != Some(opts_hash) {
         overlay.last_options_hash = Some(opts_hash);
@@ -1524,6 +1539,14 @@ fn pointer(
                     }
                     "openhero_test_area" => {
                         commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    "openhero_reset_quests" => {
+                        game.world.quests = sim::quests::Log::default();
+                        crate::story::save_quests(&mut game);
+                        o.clear_missions_cache();
+                        let msg = "quests: reset all quest states".to_string();
+                        println!("{msg}");
+                        game.log.push(msg);
                     }
                     "character_sheet" | "disciplines" => {
                         o.char_sheet_open = !o.char_sheet_open;
@@ -3248,19 +3271,23 @@ fn issue_dock(
 /// SWTOR HUD stays hidden so it never draws over menus or loading art.
 fn step_aside(
     overlay: Res<Overlay>,
+    game: Res<crate::Game>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
     picker: Option<Res<viewer::chooser::Picker>>,
     picking: Option<Res<crate::Picking>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     loading: Query<(), With<crate::LoadingScreen>>,
     mut node: Query<&mut Visibility, With<OverlayNode>>,
 ) {
     if !overlay.shown {
         return;
     }
-    let want = if creating.is_some()
-        || picker.is_some()
-        || picking.is_some()
-        || !loading.is_empty()
+    let want = if !game.flash_prefs_open
+        && (creating.is_some()
+            || picker.is_some()
+            || picking.is_some()
+            || main_menu.is_some_and(|m| m.open && !m.in_prefs)
+            || !loading.is_empty())
     {
         Visibility::Hidden
     } else {

@@ -115,6 +115,7 @@ use viewer_talk::*;
 mod flash;
 mod grass;
 mod loading_screen;
+mod main_menu;
 
 /// Keeps Windows from replacing the window with its greyed "Not
 /// Responding" ghost while an area builds. The build runs on the main
@@ -488,6 +489,15 @@ fn main() {
             .run_if(resource_exists::<story::StoryTestRequest>)
             .in_set(Stage::World)
             .before(sync),
+    )
+    .init_resource::<main_menu::MainMenuState>()
+    .add_systems(Startup, main_menu::setup)
+    .add_systems(Update, main_menu::update.in_set(Stage::Hud))
+    .add_systems(
+        Update,
+        handle_open_picker
+            .run_if(resource_exists::<main_menu::OpenPickerRequest>)
+            .in_set(Stage::Input),
     )
     .add_systems(
         Update,
@@ -4869,7 +4879,9 @@ fn choose_start(
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
-            open_picker(&mut commands, shared_install.as_deref(), &mut game);
+            if !main_menu::MainMenuState::should_show_at_start() {
+                open_picker(&mut commands, shared_install.as_deref(), &mut game);
+            }
             commands.insert_resource(Picking);
         }
     }
@@ -7976,7 +7988,10 @@ fn animate_materials(
 #[allow(clippy::too_many_arguments)]
 fn read_input(
     mut game: ResMut<Game>,
-    picker: Option<Res<viewer::chooser::Picker>>,
+    (picker, main_menu): (
+        Option<Res<viewer::chooser::Picker>>,
+        Option<Res<main_menu::MainMenuState>>,
+    ),
     mut commands: Commands,
     mut players: Option<ResMut<TestPlayers>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
@@ -7996,6 +8011,9 @@ fn read_input(
     time: Res<Time>,
 ) {
     let g = &mut *game;
+    if main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs) {
+        return;
+    }
     // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
     // over the HUD (which scrolls its own lists and the minimap's zoom).
     if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
@@ -8411,6 +8429,15 @@ fn restart_into_story(
     }
 }
 
+fn handle_open_picker(
+    mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    mut game: ResMut<Game>,
+) {
+    commands.remove_resource::<main_menu::OpenPickerRequest>();
+    open_picker(&mut commands, shared_install.as_deref(), &mut game);
+}
+
 fn restart_test_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -8716,6 +8743,7 @@ const CLICK_PICK_ANGLE: f32 = 0.045;
 /// picks nothing, as in SWTOR.
 fn click_target(
     mut game: ResMut<Game>,
+    main_menu: Option<Res<main_menu::MainMenuState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     mut press: Local<Option<f32>>,
@@ -8740,6 +8768,7 @@ fn click_target(
         || g.flash_prefs_open
         || g.talk.is_some()
         || g.creating
+        || main_menu.as_deref().is_some_and(|m| m.open)
     {
         return;
     }
@@ -10706,7 +10735,11 @@ fn hud(
     }
 }
 
-fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>) {
+fn cursor(
+    game: Res<Game>,
+    main_menu: Option<Res<main_menu::MainMenuState>>,
+    mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
     let Ok(mut c) = windows.single_mut() else {
         return;
     };
@@ -10717,6 +10750,7 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
         && !game.menu.open
         && !game.flash_prefs_open
         && !game.creating
+        && !main_menu.as_deref().is_some_and(|m| m.open)
         && game.talk.is_none();
     let (mode, visible) = if grab {
         (CursorGrabMode::Locked, false)
