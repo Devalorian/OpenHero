@@ -1451,7 +1451,7 @@ pub(crate) fn act(
                 .write();
                 // The new character is listed now; the class's opening
                 // crawl plays before their game starts, as in SWTOR.
-                match crate::charselect::create_toon(&name, class, &look) {
+                match crate::charselect::create_toon(&name, class, STYLES[p.style].key, &look) {
                     Ok(id) => {
                         if let Ok(mut c) = CRAWL.lock() {
                             *c = Some((id, class));
@@ -2205,6 +2205,20 @@ pub(crate) fn script(
 mod tests {
     use super::*;
     use swtor_world::creator::BODY_TYPES;
+
+    #[test]
+    fn every_combat_style_is_a_kit_of_its_own_class() {
+        for style in &STYLES {
+            let (loadout, discipline) = crate::charselect::kit_of_style(style.key)
+                .unwrap_or_else(|| panic!("{} has no kit", style.key));
+            let li = input::options::LOADOUTS.iter().position(|(k, _)| *k == loadout).unwrap();
+            let d = input::options::DISCIPLINES[li].iter().find(|d| d.key == discipline).unwrap();
+            assert_eq!(d.advanced, style.key);
+        }
+        // A Jedi Knight who picked Sorcerer fights as an Inquisitor's Sorcerer.
+        let (loadout, _) = crate::charselect::kit_of_style("sorcerer").unwrap();
+        assert_eq!(loadout, "sith_inquisitor");
+    }
 
     #[test]
     fn a_tech_origin_offers_every_tech_style_its_own_first() {

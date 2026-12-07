@@ -145,9 +145,34 @@ pub(crate) struct Toon {
     /// `OPENHERO_SPAWN_AT` takes it (`x,y,z` metres). None until played.
     pub area: Option<String>,
     pub at: Option<String>,
+    /// Their combat kit: the class loadout and the discipline
+    /// (`input::options::LOADOUTS` and `DISCIPLINES` keys), as SWTOR keeps a
+    /// combat style for each character apart from their origin story. None
+    /// for a character saved before kits were (see [`Toon::kit_indices`]).
+    pub kit: Option<(String, String)>,
 }
 
 impl Toon {
+    /// Their kit as the options' indices: (loadout, discipline). A
+    /// character saved before kits were per character keeps the one every
+    /// character shared then (the options' saved kit), and has it as their
+    /// own from then on.
+    pub(crate) fn kit_indices(&self) -> (usize, usize) {
+        let Some((loadout, discipline)) = &self.kit else {
+            let shared = crate::config::load_gameplay();
+            return (shared.loadout, shared.discipline);
+        };
+        let li = input::options::LOADOUTS
+            .iter()
+            .position(|(k, _)| *k == loadout.as_str())
+            .unwrap_or(0);
+        let di = input::options::DISCIPLINES[li]
+            .iter()
+            .position(|d| d.key == discipline.as_str())
+            .unwrap_or(0);
+        (li, di)
+    }
+
     fn info(&self) -> &'static ClassInfo {
         class_info(&self.class)
     }
@@ -171,6 +196,9 @@ impl Toon {
         if let (Some(area), Some(at)) = (&self.area, &self.at) {
             out.push_str(&format!("area {area}\nat {at}\n"));
         }
+        if let Some((loadout, discipline)) = &self.kit {
+            out.push_str(&format!("kit {loadout} {discipline}\n"));
+        }
         out
     }
 
@@ -185,6 +213,7 @@ impl Toon {
             played: 0,
             area: None,
             at: None,
+            kit: None,
         };
         for line in text.lines() {
             let line = line.trim();
@@ -202,6 +231,11 @@ impl Toon {
                 "played" => toon.played = value.parse().unwrap_or(0),
                 "area" if !value.is_empty() => toon.area = Some(value.to_string()),
                 "at" if !value.is_empty() => toon.at = Some(value.to_string()),
+                "kit" => {
+                    if let Some((l, d)) = value.split_once(' ') {
+                        toon.kit = Some((l.trim().to_string(), d.trim().to_string()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -280,6 +314,7 @@ pub(crate) fn roster() -> Vec<Toon> {
             played: now(),
             area: None,
             at: None,
+            kit: None,
         };
         save(&toon);
         toons.push(toon);
@@ -345,6 +380,7 @@ pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
         played: now(),
         area: None,
         at: None,
+        kit: None,
     });
     Some(id)
 }
@@ -355,6 +391,7 @@ pub(crate) fn autosave(
     time: Res<Time>,
     area: Option<Res<viewer::AreaPlay>>,
     bodies: Query<(&crate::Body, &GlobalTransform)>,
+    game: Res<Game>,
     mut last: Local<f32>,
 ) {
     if active() || crate::ccs::active() {
@@ -364,11 +401,34 @@ pub(crate) fn autosave(
         return;
     }
     *last = time.elapsed_secs();
-    save_place(area.as_deref(), &bodies);
+    save_place(area.as_deref(), &bodies, &game);
+}
+
+/// The options' (loadout, discipline) indices as the keys a character file
+/// keeps.
+fn kit_keys(loadout: usize, discipline: usize) -> (String, String) {
+    let li = loadout.min(input::options::LOADOUTS.len() - 1);
+    let list = input::options::DISCIPLINES[li];
+    let d = list.get(discipline).or(list.first()).map_or("", |d| d.key);
+    (input::options::LOADOUTS[li].0.to_string(), d.to_string())
+}
+
+/// The kit of a combat style (an advanced class, `sorcerer`): its class's
+/// loadout at the style's first discipline.
+pub(crate) fn kit_of_style(style: &str) -> Option<(String, String)> {
+    input::options::DISCIPLINES.iter().enumerate().find_map(|(li, list)| {
+        list.iter()
+            .position(|d| d.advanced == style)
+            .map(|di| kit_keys(li, di))
+    })
 }
 
 /// Writes the played character's area and spot to their file.
-fn save_place(area: Option<&viewer::AreaPlay>, bodies: &Query<(&crate::Body, &GlobalTransform)>) {
+fn save_place(
+    area: Option<&viewer::AreaPlay>,
+    bodies: &Query<(&crate::Body, &GlobalTransform)>,
+    game: &Game,
+) {
     let Some(id) = crate::story::current_toon() else {
         return;
     };
@@ -382,6 +442,8 @@ fn save_place(area: Option<&viewer::AreaPlay>, bodies: &Query<(&crate::Body, &Gl
     let p = body.translation();
     toon.area = Some(area.id.clone());
     toon.at = Some(format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
+    // The kit they fight with now, changed in the options or not, is theirs.
+    toon.kit = Some(kit_keys(game.menu.gameplay.loadout, game.menu.gameplay.discipline));
     toon.played = now();
     save(&toon);
 }
@@ -399,7 +461,7 @@ pub(crate) fn back_to_select(
     bodies: Query<(&crate::Body, &GlobalTransform)>,
 ) {
     commands.remove_resource::<BackToSelect>();
-    save_place(area.as_deref(), &bodies);
+    save_place(area.as_deref(), &bodies, &game);
     crate::story::save_quests(&mut game);
     let id = crate::story::current_toon();
     commands.queue(move |world: &mut World| to_select(world, id));
@@ -500,10 +562,15 @@ pub(crate) fn play(world: &mut World, toon: &Toon) {
             std::env::set_var("OPENHERO_PLAYER", record);
         }
     }
-    // Their own quest log is read as the area starts.
+    // Their own quest log is read as the area starts, and they fight with
+    // their own kit: each character keeps a combat style of their own.
+    let (loadout, discipline) = toon.kit_indices();
     if let Some(mut game) = world.get_resource_mut::<Game>() {
         game.world.quests = Default::default();
+        game.menu.gameplay.loadout = loadout;
+        game.menu.gameplay.discipline = discipline;
     }
+    world.insert_resource(crate::LoadoutRequest);
     crate::flash::change_root(world, flash_hud::HUD_ROOT);
     eprintln!("character select: playing {} ({})", toon.name, toon.class);
     match (&toon.area, toon.at.as_deref().and_then(crate::area_stream::saved_spot)) {
@@ -803,7 +870,9 @@ fn text(v: Option<&Value>) -> Option<String> {
 /// `look` (a saved look's text) as theirs, and starts their story.
 /// Adds a character made in the creator to the list, under `name`, with
 /// `look` (a saved look's text) as theirs. Answers their id.
-pub(crate) fn create_toon(name: &str, class: &str, look: &str) -> Result<u32, String> {
+/// `style` is the combat style picked on the Origin page (an advanced
+/// class, `sorcerer`), which becomes their kit.
+pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> Result<u32, String> {
     let dir = roster_dir().ok_or("no settings folder")?;
     let toons = roster();
     if toons.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
@@ -825,6 +894,7 @@ pub(crate) fn create_toon(name: &str, class: &str, look: &str) -> Result<u32, St
         played: now(),
         area: None,
         at: None,
+        kit: kit_of_style(style),
     };
     save(&toon);
     eprintln!(
