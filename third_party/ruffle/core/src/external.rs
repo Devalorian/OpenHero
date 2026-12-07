@@ -1867,14 +1867,15 @@ pub fn apply_avm1_menubar(
                     o.get(k, &mut activation).ok()
                 })
                 .unwrap_or(Avm1Value::Number(0.0));
-            let pd_type = opt_pd
-                .get(AvmString::new_utf8(activation.gc(), "m_pulldownType"), &mut activation)
-                .unwrap_or(Avm1Value::Undefined);
-            if let Ok(debug_val) = pd_cls.construct(&mut activation, &[style, pd_type, mb_val])
+            // Give Debug its own unique `m_pulldownType` (99) and register it
+            // in `mb.m_pulldownsByCategory[99]` so `onPulldownHoverCallback`
+            // opens the Debug pulldown instead of the Options pulldown.
+            let debug_type = Avm1Value::Number(99.0);
+            if let Ok(debug_val) = pd_cls.construct(&mut activation, &[style, debug_type, mb_val])
                 && let Ok(Some(debug_pd)) = debug_val.coerce_to_object(&mut activation)
             {
-                let roll_over_k = AvmString::new_utf8(activation.gc(), "onRollOver");
-                let roll_out_k = AvmString::new_utf8(activation.gc(), "onRollOut");
+                let roll_over_k = AvmString::new_utf8(activation.gc(), "m_onRollOverCallback");
+                let roll_out_k = AvmString::new_utf8(activation.gc(), "m_onRollOutCallback");
                 if let Ok(cb) = mb.get(
                     AvmString::new_utf8(activation.gc(), "onPulldownHoverCallback"),
                     &mut activation,
@@ -1886,6 +1887,16 @@ pub fn apply_avm1_menubar(
                     &mut activation,
                 ) {
                     let _ = debug_pd.set(roll_out_k, cb, &mut activation);
+                }
+                for prop in [
+                    "m_pulldownWindowXOffset",
+                    "m_pulldownWindowYOffset",
+                    "m_optionVerticalOffset",
+                ] {
+                    let k = AvmString::new_utf8(activation.gc(), prop);
+                    if let Ok(v) = opt_pd.get(k, &mut activation) {
+                        let _ = debug_pd.set(k, v, &mut activation);
+                    }
                 }
                 if let Ok(w) =
                     opt_pd.get(AvmString::new_utf8(activation.gc(), "m_width"), &mut activation)
@@ -1951,12 +1962,12 @@ pub fn apply_avm1_menubar(
                             crate::avm1::ExecutionReason::Special,
                         )
                         .ok()
-                        .filter(|v| matches!(v, Avm1Value::Object(_)))
+                        .filter(|v| v.as_object(&mut activation).is_some())
                         .or_else(|| mb_mc.get(dup_name, &mut activation).ok());
                     if let Some(mc_val) = dup_val {
                         let _ = debug_pd.call_method(
                             AvmString::new_utf8(activation.gc(), "initializeUsingMovieClip"),
-                            &[mc_val],
+                            &[mc_val, Avm1Value::Bool(true)],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
@@ -1969,6 +1980,14 @@ pub fn apply_avm1_menubar(
                     &mut activation,
                     crate::avm1::ExecutionReason::Special,
                 );
+                if let Ok(by_cat_val) = mb.get(
+                    AvmString::new_utf8(activation.gc(), "m_pulldownsByCategory"),
+                    &mut activation,
+                ) && let Ok(Some(by_cat)) = by_cat_val.coerce_to_object(&mut activation)
+                {
+                    let cat_k = AvmString::new_utf8(activation.gc(), "99");
+                    let _ = by_cat.set(cat_k, debug_val, &mut activation);
+                }
                 let _ = mb.set(debug_k, debug_val, &mut activation);
             }
         }
@@ -2075,9 +2094,24 @@ pub fn apply_avm1_menubar(
         // lazily for whichever single tab the player hovers.
     }
 
+    let active_count = active_pds.len();
     let pds_arr = Avm1ArrayBuilder::new(&mut activation).with(active_pds);
     let pds_k = AvmString::new_utf8(activation.gc(), "m_pulldowns");
     let _ = mb.set(pds_k, Avm1Value::Object(pds_arr.into()), &mut activation);
+    // `as.Menubar.doLayout` shifts every button up by -5 px whenever
+    // `m_buttonsPerRow == m_pulldowns.length + 1`, and wraps onto a second row
+    // if `m_pulldowns.length > m_buttonsPerRow`. Keep horizontal bars sized to
+    // the active count (never 1 and never `active_count + 1`).
+    let bpr_k = AvmString::new_utf8(activation.gc(), "m_buttonsPerRow");
+    let cur_bpr = mb
+        .get(bpr_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_f64(&mut activation).ok())
+        .unwrap_or(6.0);
+    if (cur_bpr - 1.0).abs() > 0.01 {
+        let cols = if active_count <= 1 { 3.0 } else { active_count as f64 };
+        let _ = mb.set(bpr_k, Avm1Value::Number(cols), &mut activation);
+    }
     let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
     let _ = mb.call_method(
         layout_k,

@@ -1118,11 +1118,7 @@ pub fn update_room_lighting(
     if let Some(mut fog) = fog {
         let c = target.zone.lighting.fog_colour;
         let f_cur = fog.color.to_srgba();
-        let max_alpha = if outdoor_sun {
-            0.45
-        } else {
-            0.65
-        };
+        let max_alpha = 0.45;
         let tgt_a = target
             .zone
             .lighting

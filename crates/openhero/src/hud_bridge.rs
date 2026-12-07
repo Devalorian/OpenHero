@@ -738,10 +738,13 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
     m
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn hud(
     game: Res<Game>,
-    picker: Option<Res<viewer::chooser::Picker>>,
+    (picker, main_menu): (
+        Option<Res<viewer::chooser::Picker>>,
+        Option<Res<main_menu::MainMenuState>>,
+    ),
     mut text: Query<(&hud::Part, &mut Text)>,
     mut node: Query<(&hud::Part, &mut Node)>,
     mut background: Query<(&hud::Part, &mut BackgroundColor)>,
@@ -758,6 +761,7 @@ pub(crate) fn hud(
     #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
 ) {
     let g = &*game;
+    let main_menu_open = main_menu.as_deref().is_some_and(|m| m.open);
     #[cfg(feature = "flash_hud")]
     if let Some(mut feed) = feed {
         let next = flash_feed(g);
@@ -766,9 +770,10 @@ pub(crate) fn hud(
         }
     }
     let mut model = build_hud(g, picker.as_deref());
+    model.hide_combat = main_menu_open || g.flash_hud;
     #[cfg(feature = "flash_hud")]
     {
-        model.hide_combat = overlay.as_deref().is_some_and(|o| o.shown);
+        model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
     }
     portrait::faces(&portraits, &mut model);
     if let Some(enemies) = enemy_picker.as_deref() {
@@ -788,6 +793,7 @@ pub(crate) fn hud(
     );
     if let Ok(mut v) = reticle.single_mut() {
         let target_vis = if g.rig.mode == Mode::Action
+            && !main_menu_open
             && !g.menu.open
             && !g.flash_prefs_open
             && !g.creating

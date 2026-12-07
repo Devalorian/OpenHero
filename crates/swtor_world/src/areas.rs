@@ -35,6 +35,9 @@ pub struct ParsedArea {
     pub area_bytes: Vec<u8>,
     pub area: Area,
     pub rooms: Vec<(String, Option<Result<Vec<area::Instance>, String>>)>,
+    /// Environment / lighting scheme name read from section 2 of each
+    /// `{room}.dat`, in the same order as `rooms`.
+    pub room_schemes: Vec<Option<String>>,
 }
 
 impl ParsedArea {
@@ -48,20 +51,27 @@ impl ParsedArea {
             .into_owned();
         let area = area::read_area(&area_bytes).map_err(|e| e.to_string())?;
         let n = area.rooms.len();
-        let mut slots: Vec<Option<(String, Option<Result<Vec<area::Instance>, String>>)>> =
-            (0..n).map(|_| None).collect();
+        type RoomSlot = (
+            String,
+            Option<Result<Vec<area::Instance>, String>>,
+            Option<String>,
+        );
+        let mut slots: Vec<Option<RoomSlot>> = (0..n).map(|_| None).collect();
         let workers = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(4)
             .min(n.max(1));
         if workers <= 1 || n <= 2 {
             for (i, room) in area.rooms.iter().enumerate() {
-                let parsed = match install.read(&format!("{base}/{room}.dat")) {
-                    Some(Ok(bytes)) => Some(area::read_room(&bytes).map_err(|e| e.to_string())),
-                    Some(Err(e)) => Some(Err(e.to_string())),
-                    None => None,
+                let (parsed, scheme) = match install.read(&format!("{base}/{room}.dat")) {
+                    Some(Ok(bytes)) => (
+                        Some(area::read_room(&bytes).map_err(|e| e.to_string())),
+                        area::read_room_meta(&bytes).ok().and_then(|m| m.scheme),
+                    ),
+                    Some(Err(e)) => (Some(Err(e.to_string())), None),
+                    None => (None, None),
                 };
-                slots[i] = Some((room.clone(), parsed));
+                slots[i] = Some((room.clone(), parsed, scheme));
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -76,14 +86,16 @@ impl ParsedArea {
                                 break;
                             }
                             let room = &area.rooms[i];
-                            let parsed = match install.read(&format!("{base}/{room}.dat")) {
-                                Some(Ok(bytes)) => {
-                                    Some(area::read_room(&bytes).map_err(|e| e.to_string()))
-                                }
-                                Some(Err(e)) => Some(Err(e.to_string())),
-                                None => None,
+                            let (parsed, scheme) = match install.read(&format!("{base}/{room}.dat"))
+                            {
+                                Some(Ok(bytes)) => (
+                                    Some(area::read_room(&bytes).map_err(|e| e.to_string())),
+                                    area::read_room_meta(&bytes).ok().and_then(|m| m.scheme),
+                                ),
+                                Some(Err(e)) => (Some(Err(e.to_string())), None),
+                                None => (None, None),
                             };
-                            out.push((i, (room.clone(), parsed)));
+                            out.push((i, (room.clone(), parsed, scheme)));
                         }
                         out
                     }));
@@ -97,11 +109,19 @@ impl ParsedArea {
                 slots[i] = Some(entry);
             }
         }
+        let mut rooms = Vec::with_capacity(n);
+        let mut room_schemes = Vec::with_capacity(n);
+        for slot in slots {
+            let (name, parsed, scheme) = slot.expect("room parsed");
+            rooms.push((name, parsed));
+            room_schemes.push(scheme);
+        }
         Ok(Self {
             area_id: area_id.to_string(),
             area_bytes,
             area,
-            rooms: slots.into_iter().map(|s| s.expect("room parsed")).collect(),
+            rooms,
+            room_schemes,
         })
     }
 }
