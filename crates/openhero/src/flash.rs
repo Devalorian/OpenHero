@@ -331,8 +331,8 @@ const SMALLMAP_SIZE: u32 = 256;
 impl Overlay {
     pub(crate) fn schedule_panel_sync(&mut self) {
         let now = std::time::Instant::now();
-        self.panel_sync_due = Some(now + std::time::Duration::from_millis(350));
-        self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(1200));
+        self.panel_sync_due = Some(now + std::time::Duration::from_millis(80));
+        self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(350));
     }
 }
 
@@ -1227,6 +1227,7 @@ fn pointer(
                 }
             }
             ("cmdDeactivateVirtualRoom", _) => {
+                o.char_sheet_open = false;
                 if let Some(ref mut vr) = virtual_room {
                     vr.deactivate();
                 }

@@ -673,41 +673,58 @@ pub struct PrefsDockState {
 }
 
 fn find_character_sheet_rect<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<[f32; 4]> {
-    let wm_cls = avm1_object_at_path(activation, "as.UI.Window.WindowManager.WindowManager")?;
-    let get_wm = AvmString::new_utf8(activation.gc(), "getWindowManager");
-    let wm_val = wm_cls
-        .call_method(
-            get_wm,
-            &[],
-            activation,
-            crate::avm1::ExecutionReason::Special,
-        )
-        .ok()?;
-    let wm = wm_val.coerce_to_object(activation).ok().flatten()?;
-    let get_win = AvmString::new_utf8(activation.gc(), "getWindow");
-    let cs_name = AvmString::new_utf8(activation.gc(), "CharacterSheet");
-    let win_val = wm
-        .call_method(
-            get_win,
-            &[Avm1Value::String(cs_name)],
-            activation,
-            crate::avm1::ExecutionReason::Special,
-        )
-        .ok()?;
-    let win = win_val.coerce_to_object(activation).ok().flatten()?;
-    let is_vis_key = AvmString::new_utf8(activation.gc(), "isVisible");
-    let visible = win
-        .call_method(
-            is_vis_key,
-            &[],
-            activation,
-            crate::avm1::ExecutionReason::Special,
-        )
-        .is_ok_and(|v| v.as_bool(activation.swf_version()));
-    if !visible {
-        return None;
+    use crate::display_object::{TDisplayObject as _, TDisplayObjectContainer as _};
+    let root = activation.context.stage.root_clip()?.as_container()?;
+    let mut found_content = None;
+    for child in root.iter_render_list() {
+        if !child.visible() {
+            continue;
+        }
+        let Some(raw_name) = child.name() else {
+            continue;
+        };
+        let name = raw_name.to_utf8_lossy();
+        if !name.starts_with("panelwindow") {
+            continue;
+        }
+        // Walk `panelwindow -> windowContainer -> window -> content -> panelBase -> container -> bwaui_layout_charactersheet`.
+        let mut cur = child;
+        let mut content_dobj = None;
+        for step in [
+            "panelwindow",
+            "windowContainer",
+            "window",
+            "content",
+            "panelBase",
+            "container",
+            "bwaui_layout_charactersheet",
+        ] {
+            let Some(container) = cur.as_container() else {
+                content_dobj = None;
+                break;
+            };
+            let Some(next) = container.child_by_name(
+                crate::string::WStr::from_units(step.as_bytes()),
+                false,
+            ) else {
+                content_dobj = None;
+                break;
+            };
+            if !next.visible() {
+                content_dobj = None;
+                break;
+            }
+            if step == "content" {
+                content_dobj = Some(next);
+            }
+            cur = next;
+        }
+        if let Some(content) = content_dobj {
+            found_content = Some(content);
+            break;
+        }
     }
-    let dobj = win.as_display_object()?;
+    let dobj = found_content?;
     let b = dobj.world_bounds(crate::display_object::BoundsMode::Engine);
     let vm = activation.context.stage.view_matrix();
     let p0 = vm * swf::Point::new(b.x_min, b.y_min);

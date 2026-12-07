@@ -48,17 +48,10 @@ pub enum CharSheetAction {
     EquipBagSlot(u32),
 }
 
-/// Compute the inner docked rect inside SWTOR's Character Sheet outer greebled frame
+/// Compute the inner docked rect inside SWTOR's Character Sheet `window.content`
 /// in HUD pixel coordinates `[left, top, right, bottom]`.
 pub fn inset_char_sheet_rect(rect: [f32; 4]) -> [f32; 4] {
-    let w = (rect[2] - rect[0]).max(1.0);
-    let h = (rect[3] - rect[1]).max(1.0);
-    [
-        rect[0] + w * 0.013,
-        rect[1] + h * 0.040,
-        rect[2] - w * 0.013,
-        rect[3] - h * 0.018,
-    ]
+    [rect[0] + 4.0, rect[1] + 4.0, rect[2] - 4.0, rect[3] - 4.0]
 }
 
 pub fn setup_dock(commands: &mut Commands) {

@@ -2938,4 +2938,146 @@ mod tests {
         assert_eq!(parse_set_var_and_cache("missing_delimiters"), None);
         assert_eq!(parse_set_var_and_cache(";;number;;1"), None);
     }
+
+    #[test]
+    #[ignore]
+    fn trace_compiled_flash_hud_vertical_pipeline() {
+        let root = tor_vfs::Install::find().expect("no SWTOR install found");
+        let install = tor_vfs::Install::open(&root).expect("open SWTOR install");
+        let t0 = std::time::Instant::now();
+        let mut hud = FlashHud::new(install, 1920, 1080).expect("boot FlashHud");
+        let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        let mut boot_ticks = 0usize;
+        for _ in 0..200 {
+            hud.tick(dt);
+            boot_ticks += 1;
+            if matches!(hud.stage(), Stage::Ready) {
+                break;
+            }
+        }
+        assert!(
+            matches!(hud.stage(), Stage::Ready),
+            "FlashHud did not reach Stage::Ready within 200 ticks"
+        );
+        eprintln!(
+            "=== COMPILED ENGINE TRACE: Stage::Ready in {:.1} ms ({boot_ticks} ticks) ===",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+
+        // Seed player identity, credits, and a real ability, then open Character Sheet.
+        hud.invoke("setPlayerId", vec![Value::Number(1.0)]);
+        hud.invoke("setPlayerName", vec![Value::String("HERO".into())]);
+        hud.invoke("setPlayerLevel", vec![Value::Number(1.0)]);
+        hud.invoke("setPlayerClass", vec![Value::String("Jedi Consular".into())]);
+        hud.invoke(
+            "setPlayerMoney",
+            vec![Value::String("10,000".into()), Value::Number(10_000.0)],
+        );
+        hud.set_ability(
+            1,
+            crate::game::Ability {
+                icon: "whirling_blow".into(),
+                name: "Blade Storm".into(),
+                description: "Strikes the target with a telekinetic blade storm.".into(),
+                level: 1,
+                damage_type: "Energy".into(),
+                gcd: 1.5,
+                cooldown: 12.0,
+                cooldown_charge: 0.0,
+                range_min: 0.0,
+                range_max: 1.0,
+                energy_cost: 0.0,
+                force_cost: 0.0,
+                action_point_cost: 0.0,
+                is_passive: false,
+                cast_time: 0.0,
+                channel_time: 0.0,
+                is_modal: false,
+                is_auto_cast: false,
+                on_equip: String::new(),
+                has_effect_proc_visuals: false,
+            },
+        );
+        hud.invoke(
+            "onChangedQuickSlot",
+            vec![
+                Value::Number(1.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Bool(false),
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Number(1.0),
+            ],
+        );
+
+        let cs_start = std::time::Instant::now();
+        hud.invoke("onChangedCharacterSheetEnabled", vec![Value::Bool(true)]);
+        let mut saw_activate_vr = None;
+        let mut cs_rect = None;
+        let mut cs_ticks = 0usize;
+        for _ in 0..45 {
+            hud.tick(dt);
+            cs_ticks += 1;
+            for (cmd, args) in hud.take_commands() {
+                if cmd == "cmdActivateVirtualRoom" {
+                    saw_activate_vr = Some(args);
+                }
+            }
+            let dock = hud.prefs_dock_state();
+            if dock.char_sheet_open && dock.char_sheet_rect.is_some() {
+                cs_rect = dock.char_sheet_rect;
+                if saw_activate_vr.is_some() {
+                    break;
+                }
+            }
+        }
+        let cs_ms = cs_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "=== COMPILED ENGINE TRACE: CharacterSheet opened in {cs_ms:.1} ms ({cs_ticks} ticks) | cmdActivateVirtualRoom={saw_activate_vr:?} | char_sheet_rect={cs_rect:?} ==="
+        );
+        if cs_rect.is_none() {
+            for el in hud.inspect_ui(Some("char")).into_iter().take(15) {
+                eprintln!("  UI: {el:?}");
+            }
+        }
+        assert!(
+            cs_rect.is_some(),
+            "CharacterSheet did not become visible with valid bounds"
+        );
+        assert!(
+            saw_activate_vr.is_some(),
+            "SWTORVirtualRoom did not emit cmdActivateVirtualRoom"
+        );
+        // Advance 10 more frames so child panels (`bwaui_panel_gear`, `bwaui_panel_inventory`)
+        // complete their `setupSlotValues` initialization.
+        for _ in 0..10 {
+            hud.tick(dt);
+        }
+        let calls = hud.calls();
+        for expected in [
+            "getsAbilityName",
+            "getsAbilityIcon",
+            "getsActiveEraDetails",
+            "getsPlayerEquipmentSlots",
+            "cmdActivateVirtualRoom",
+        ] {
+            let count = calls
+                .iter()
+                .find(|(k, _)| k == expected)
+                .map_or(0, |(_, c)| *c);
+            eprintln!("  ExternalInterface call count: {expected} = {count}");
+            assert!(
+                count > 0,
+                "expected live ui_hud.swf to call {expected} during vertical pipeline trace"
+            );
+        }
+    }
 }

@@ -1121,6 +1121,7 @@ pub(crate) fn begin_load(
         (None, Some(name)) => format!("Loading {name}..."),
         (_, None) => format!("Loading area {}...", choice.id),
     };
+    info!("loading screen: begin_load id={} title={title:?}", choice.id);
     let camera = commands
         .spawn((
             Camera2d,
@@ -1195,11 +1196,31 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
     // drawing until it is done.
     // The abilities are read on a worker too (`ArmBuild`), started once
     // the catalog is ready: with an install, wait for its answer.
-    if world.contains_resource::<CatalogBuild>()
-        || world.contains_resource::<ClipsBuild>()
-        || world.contains_resource::<ArmBuild>()
-        || (world.contains_resource::<viewer::SharedInstall>() && !world.contains_resource::<ArmReady>())
-    {
+    let waiting_catalog = world.contains_resource::<CatalogBuild>();
+    let waiting_clips = world.contains_resource::<ClipsBuild>();
+    let waiting_arm = world.contains_resource::<ArmBuild>();
+    let waiting_arm_ready =
+        world.contains_resource::<viewer::SharedInstall>() && !world.contains_resource::<ArmReady>();
+    if waiting_catalog || waiting_clips || waiting_arm || waiting_arm_ready {
+        if let Some(load) = world.get_resource::<AreaLoad>()
+            && load.since.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            if let Ok(mut last) = LAST_WARN.lock()
+                && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+            {
+                *last = Some(std::time::Instant::now());
+                warn!(
+                    "loading screen waiting after {:.1}s: catalog={} clips={} arm={} arm_ready_missing={}",
+                    load.since.elapsed().as_secs_f32(),
+                    waiting_catalog,
+                    waiting_clips,
+                    waiting_arm,
+                    waiting_arm_ready,
+                );
+            }
+        }
         return;
     }
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
