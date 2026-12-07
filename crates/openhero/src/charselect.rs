@@ -43,25 +43,93 @@ pub(crate) struct ClassInfo {
     pub republic: bool,
     /// Where character select stands them on the ship: how far to turn
     /// from the way the ship's arrival faces (degrees), and how many metres
-    /// to step out that way, picked ship by ship for an open view.
+    /// to step out that way, picked ship by ship for an open view. Used
+    /// only when the front end's own rooms cannot be read.
     pub stand: (f32, f32),
+    /// Their room in the front end's "Character Selection" area
+    /// (`Char_Select_<room>`): a set of their ship's interior where SWTOR
+    /// shows them.
+    pub room: &'static str,
 }
 
 /// The eight classes in the Origin Stories panel's order.
 pub(crate) const CLASSES: [ClassInfo; 8] = [
-    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true, stand: (0.0, 0.0) },
-    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true, stand: (0.0, 0.0) },
-    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true, stand: (0.0, 0.0) },
-    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true, stand: (270.0, 0.0) },
-    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false, stand: (90.0, 0.0) },
-    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false, stand: (90.0, 0.0) },
-    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false, stand: (180.0, 0.0) },
-    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false, stand: (270.0, 0.0) },
+    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true, stand: (0.0, 0.0), room: "Knight" },
+    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true, stand: (0.0, 0.0), room: "Consular" },
+    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true, stand: (0.0, 0.0), room: "Trooper" },
+    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true, stand: (270.0, 0.0), room: "Smuggler" },
+    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false, stand: (90.0, 0.0), room: "Warrior" },
+    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false, stand: (90.0, 0.0), room: "Inquisitor" },
+    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false, stand: (180.0, 0.0), room: "BountyHunter" },
+    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false, stand: (270.0, 0.0), room: "Agent" },
 ];
 
 pub(crate) fn class_info(key: &str) -> &'static ClassInfo {
     CLASSES.iter().find(|c| c.key == key).unwrap_or(&CLASSES[0])
 }
+
+/// Where a class's character stands in the front end, in Bevy metres, and
+/// the way they face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Spot {
+    pub at: Vec3,
+    pub facing: Vec3,
+}
+
+/// Each class's spot in the front end's "Character Selection" area, read
+/// once from its room (`Char_Select_<room>`). SWTOR names no spot outright:
+/// each room has a design marker over the place (`dbo_class_<class>`, a
+/// sign, set at no particular height) and the class's companion droid
+/// (C2-N2 or 2V-R8) on the floor behind. The character stands at the
+/// marker on the droid's floor, facing away from the droid, so the droid is
+/// in the picture behind them as in the game.
+pub(crate) fn spot(class: &str) -> Option<Spot> {
+    static SPOTS: std::sync::OnceLock<std::collections::HashMap<&'static str, Spot>> =
+        std::sync::OnceLock::new();
+    SPOTS
+        .get_or_init(|| {
+            let mut out = std::collections::HashMap::new();
+            let Some(root) = tor_vfs::Install::find() else { return out };
+            let Ok(install) = tor_vfs::Install::open(&root) else { return out };
+            let base = swtor_world::areas::area_folder(crate::ccs::FRONT_END_AREA);
+            let Some(Ok(dat)) = install.read(&format!("{base}/area.dat")) else { return out };
+            let Ok(area) = fmt_swtor::area::read_area(&dat) else { return out };
+            let assets = area.asset_map();
+            for info in &CLASSES {
+                let room = format!("Char_Select_{}", info.room);
+                let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else { continue };
+                let Ok(objects) = fmt_swtor::area::read_room(&bytes) else { continue };
+                let find = |want: &dyn Fn(&str) -> bool| {
+                    objects
+                        .iter()
+                        .find(|o| assets.get(&o.asset).is_some_and(|a| want(&a.to_ascii_lowercase())))
+                        .and_then(|o| o.position())
+                };
+                let (Some(mark), Some(droid)) = (
+                    find(&|a| a.contains("dbo_class_")),
+                    find(&|a| a.ends_with(".cos") && a.contains(r"\companion\")),
+                ) else {
+                    continue;
+                };
+                let to_m = viewer::model::GR2_TO_METRES;
+                let at = Vec3::new(mark[0], droid[1], mark[2]) * to_m;
+                let away = Vec3::new(mark[0] - droid[0], 0.0, mark[2] - droid[2]).normalize_or(Vec3::Z);
+                out.insert(info.key, Spot { at, facing: away });
+            }
+            eprintln!("character select: {} class spots in the front end", out.len());
+            out
+        })
+        .get(class)
+        .copied()
+}
+
+/// The spot shown now (the selected character's class), when character
+/// select stands in the front end.
+static SHOWN_SPOT: Mutex<Option<Spot>> = Mutex::new(None);
+
+/// How far the player has turned the character round by dragging, in
+/// thousandths of a radian (`cssDoRotate`).
+static TURN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// One saved character.
 #[derive(Debug, Clone, PartialEq)]
@@ -432,6 +500,17 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
         }
         "cssDoCreateNewCharacter" => ("ccsCreate", args.to_vec()),
         "cssDoLoginSelectedCharacter" => ("login", args.to_vec()),
+        // Dragging the character round: turned at once, nothing queued.
+        "cssDoRotate" => {
+            if let Some(by) = number(args.first()) {
+                if std::env::var_os("OPENHERO_CHARSELECT_DEBUG").is_some() {
+                    eprintln!("character select: rotate {by}");
+                }
+                // A fraction of a whole turn: 0.08 for a 200-pixel drag.
+                TURN.fetch_add((by * std::f64::consts::TAU * 1000.0) as i64, Ordering::Relaxed);
+            }
+            return true;
+        }
         "cssDoDeleteCharacter" => ("cssDelete", args.to_vec()),
         _ => (name, args.to_vec()),
     };
@@ -474,8 +553,22 @@ pub(crate) fn prepare() {
     }
     // SAFETY: this runs at the top of `main`, before the app (or anything
     // else of ours) starts a thread that could read the environment.
+    // SWTOR shows every character in one area, the front end's "Character
+    // Selection", each class in a room of its own: picking another moves
+    // there at once. Without its rooms, the character's own ship.
+    let spot = spot(class);
+    if let Ok(mut shown) = SHOWN_SPOT.lock() {
+        *shown = spot;
+    }
     unsafe {
-        std::env::set_var("OPENHERO_AREA", class_info(class).ship);
+        match spot {
+            Some(spot) => {
+                std::env::set_var("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
+                std::env::set_var("OPENHERO_SPAWN_AT", format!("{},{},{}", spot.at.x, spot.at.y, spot.at.z));
+                std::env::remove_var("OPENHERO_TAXI");
+            }
+            None => std::env::set_var("OPENHERO_AREA", class_info(class).ship),
+        }
         std::env::set_var("OPENHERO_CLASS", class);
         if let Some(record) = toon.and_then(Toon::record) {
             std::env::set_var("OPENHERO_PLAYER", record);
@@ -683,6 +776,30 @@ pub(crate) fn launch_id(id: u32) -> bool {
     roster().iter().find(|t| t.id == id).is_some_and(launch)
 }
 
+/// Moves character select to `class`'s room in the front end at once: the
+/// spot the body stands on and the camera frames, and the player there, so
+/// the room's lights and props are the ones about them. The character
+/// faces the camera again.
+fn move_to_spot(game: &mut Game, walk: Option<&mut viewer::Walk>, class: &str) {
+    let Some(spot) = spot(class) else { return };
+    if let Ok(mut shown) = SHOWN_SPOT.lock() {
+        *shown = Some(spot);
+    }
+    TURN.store(0, Ordering::Relaxed);
+    let sim = viewer::from_bevy(spot.at).map(|x| x.round() as i32);
+    if let Some(player) = game.world.units.iter_mut().find(|u| u.id == sim::demo::PLAYER) {
+        player.position = sim;
+    }
+    if let Some(walk) = walk {
+        walk.motion.feet = viewer::bevy_to_area(spot.at);
+    }
+    // SAFETY: read when the player's body is built; Rust's own environment
+    // calls are serialised.
+    unsafe {
+        std::env::set_var("OPENHERO_CLASS", class);
+    }
+}
+
 /// Shows `toon` on their own ship, which is another area than the one up:
 /// their look and class are what the next area's player is built from, and
 /// the area changes behind the loading screen (`area_switch`), without
@@ -729,6 +846,7 @@ pub(crate) fn act(
     overlay: Option<Res<Overlay>>,
     mut menu: ResMut<crate::main_menu::MainMenuState>,
     mut players: Option<ResMut<viewer_bodies::TestPlayers>>,
+    mut walk: Option<ResMut<viewer::Walk>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if !active() {
@@ -753,7 +871,11 @@ pub(crate) fn act(
                 ) else {
                     continue;
                 };
-                let same_ship = current.is_some_and(|c| class_info(&c.class).ship == toon.info().ship);
+                // In the front end every class has a room in the same area:
+                // the character is changed where they stand and moved there.
+                let in_front_end = SHOWN_SPOT.lock().ok().and_then(|s| *s).is_some();
+                let same_ship = in_front_end
+                    || current.is_some_and(|c| class_info(&c.class).ship == toon.info().ship);
                 if same_ship
                     && let Some(players) = players.as_deref_mut()
                     && let Some(record) = toon.record()
@@ -775,6 +897,9 @@ pub(crate) fn act(
                     commands.insert_resource(crate::PlayerModelRequest);
                     if let Ok(mut s) = SHOWN.lock() {
                         *s = Some(id);
+                    }
+                    if in_front_end {
+                        move_to_spot(&mut game, walk.as_deref_mut(), &toon.class);
                     }
                 } else {
                     // Another ship: the game changes areas while it runs.
@@ -849,6 +974,7 @@ pub(crate) fn script(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
     mut state: Local<(usize, f32, bool)>,
+    mut drag: Local<Option<(f64, f64, f64, f64, u32)>>,
 ) {
     let Ok(text) = std::env::var("OPENHERO_CHARSELECT_SCRIPT") else {
         return;
@@ -857,6 +983,19 @@ pub(crate) fn script(
         return;
     };
     let now = time.elapsed_secs();
+    // A drag moves a step a frame, as a hand does, then lets go.
+    if let Some((x0, y0, x1, y1, done)) = *drag {
+        let t = f64::from(done + 1) / 30.0;
+        let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+        if done + 1 >= 30 {
+            overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+            *drag = None;
+        } else {
+            *drag = Some((x0, y0, x1, y1, done + 1));
+        }
+        return;
+    }
     let (step, until, started) = &mut *state;
     if !*started {
         *started = true;
@@ -888,6 +1027,19 @@ pub(crate) fn script(
                 .observe(bevy::render::view::screenshot::save_to_disk(arg.to_string()));
             *until = now + 0.5;
         }
+        // `drag:x0,y0,x1,y1`: held down at the first point, moved to the
+        // second in twenty steps, let go.
+        "drag" => {
+            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if v.len() == 4 {
+                let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
+                let (x0, y0) = (v[0] * w, v[1] * h);
+                overlay.thread.mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
+                overlay.thread.mouse(flash_hud::Mouse::Down { x: x0, y: y0, right: false });
+                *drag = Some((x0, y0, v[2] * w, v[3] * h, 0));
+            }
+            *until = now + 0.1;
+        }
         "quit" => {
             exit.write(AppExit::Success);
         }
@@ -905,7 +1057,7 @@ pub(crate) struct KeyLight;
 pub(crate) fn frame(
     mut commands: Commands,
     mut bodies: Query<
-        (&viewer_bodies::SkinnedBody, &GlobalTransform, &mut Transform),
+        (Entity, &viewer_bodies::SkinnedBody, &viewer_bodies::Body, &GlobalTransform, &mut Transform),
         (Without<MainCamera>, Without<KeyLight>),
     >,
     joints: Query<&GlobalTransform, Without<MainCamera>>,
@@ -915,6 +1067,7 @@ pub(crate) fn frame(
     mut stand: Local<Option<(f32, f32)>>,
     generation: Res<crate::area_switch::AreaGeneration>,
     mut seen: Local<Option<crate::area_switch::AreaGeneration>>,
+    mut measured: Local<Option<Entity>>,
 ) {
     if !active() {
         return;
@@ -926,10 +1079,21 @@ pub(crate) fn frame(
         *stand = None;
     }
     let Ok(mut eye) = camera.single_mut() else { return };
-    // The player's body is the one no spawner placed.
-    let Some((body, root, mut placed)) = bodies.iter_mut().find(|(b, _, _)| b.spawner.is_none()) else {
+    // The player's body: by its id, not as the one no spawner placed (the
+    // front end's rooms place companion droids that no spawner placed).
+    let Some((entity, body, _, root, mut placed)) = bodies
+        .iter_mut()
+        .find(|(_, _, id, _, _)| id.0 == sim::demo::PLAYER)
+    else {
         return;
     };
+    // Another body (another character, or the same one dressed again):
+    // its own way of standing is measured again, since its toes need not
+    // point as the last one's did.
+    if *measured != Some(entity) {
+        *measured = Some(entity);
+        *held = None;
+    }
     let joint = |name: &str| {
         let at = body.set.skeleton.skeleton.iter().position(|b| b.name.eq_ignore_ascii_case(name))?;
         joints.get(*body.joints.get(at)?).ok().map(GlobalTransform::translation)
@@ -962,14 +1126,34 @@ pub(crate) fn frame(
             .map_or((0.0, 0.0), |t| class_info(&t.class).stand)
     });
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok());
-    let turn = env("OPENHERO_CHARSELECT_YAW").unwrap_or(turn_deg).to_radians();
-    let step = env("OPENHERO_CHARSELECT_STEP").unwrap_or(step);
-    let ahead = Quat::from_rotation_y(turn) * ahead;
-    placed.rotation = Quat::from_rotation_y(turn) * turned;
+    // In the front end: the class's spot in its room, facing its way.
+    let shown_spot = SHOWN_SPOT.lock().ok().and_then(|s| *s);
+    let (turn_q, feet, step) = match shown_spot {
+        Some(spot) => (Quat::from_rotation_arc(ahead, spot.facing), spot.at, 0.0),
+        None => {
+            let turn = env("OPENHERO_CHARSELECT_YAW").unwrap_or(turn_deg).to_radians();
+            (Quat::from_rotation_y(turn), feet, env("OPENHERO_CHARSELECT_STEP").unwrap_or(step))
+        }
+    };
+    let ahead = turn_q * ahead;
+    // The player turns the character round by dragging (`cssDoRotate`);
+    // the camera stays.
+    let spun = Quat::from_rotation_y(TURN.load(Ordering::Relaxed) as f32 / 1000.0);
+    placed.rotation = spun * turn_q * turned;
     // Their right hand, which is the picture's left.
     let right = Vec3::Y.cross(ahead).normalize_or(Vec3::X);
     let feet = feet + ahead * step;
     placed.translation = feet;
+    if std::env::var_os("OPENHERO_CHARSELECT_DEBUG").is_some() {
+        eprintln!(
+            "character select: body local {:?} {:?}, world {:?}, held ahead {:?}, spot facing {:?}",
+            placed.translation,
+            placed.rotation.to_euler(EulerRot::YXZ).0.to_degrees(),
+            root.translation(),
+            held.map(|h| h.1),
+            shown_spot.map(|s| s.facing)
+        );
+    }
     // As SWTOR frames it: nearly straight on from chest height, the head
     // a little below the top of the picture, the belt two thirds down and
     // the knees at the bottom, near the middle.

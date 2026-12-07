@@ -722,6 +722,7 @@ pub const FORWARDED: &[&str] = &[
     "ccsCreate",
     "cssDoCreateNewCharacter",
     "cssDoDeleteCharacter",
+    "cssDoRotate",
     "create",
     "cssDelete",
     "quitgame",

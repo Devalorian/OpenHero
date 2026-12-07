@@ -68,6 +68,25 @@ fn main() -> Result<(), String> {
     for _ in 0..30 {
         hud.tick(step);
     }
+    // `CS_DRAG=x0,y0,x1,y1`: held down and moved over thirty frames,
+    // logging the calls the movie makes.
+    if let Ok(drag) = std::env::var("CS_DRAG") {
+        let v: Vec<f64> = drag.split(',').filter_map(|v| v.parse().ok()).collect();
+        if v.len() == 4 {
+            hud.mouse(flash_hud::Mouse::Move { x: v[0], y: v[1] });
+            hud.tick(step);
+            hud.mouse(flash_hud::Mouse::Down { x: v[0], y: v[1], right: false });
+            for i in 1..=30 {
+                let t = f64::from(i) / 30.0;
+                hud.mouse(flash_hud::Mouse::Move { x: v[0] + (v[2] - v[0]) * t, y: v[1] + (v[3] - v[1]) * t });
+                hud.tick(step);
+            }
+            hud.mouse(flash_hud::Mouse::Up { x: v[2], y: v[3], right: false });
+            for _ in 0..30 {
+                hud.tick(step);
+            }
+        }
+    }
     // `CS_CLICK=x,y;x,y`: clicks, each followed by two seconds, logging the
     // calls the movie makes.
     if let Ok(clicks) = std::env::var("CS_CLICK") {
