@@ -753,10 +753,6 @@ pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
         .map(|(_, n)| n)
 }
 
-/// How far from the cursor's ray a click still picks something, in
-/// radians (about 2.5 degrees). This is our choice.
-pub(crate) const CLICK_PICK_ANGLE: f32 = 0.045;
-
 /// A left click in the classic camera targets what is under the cursor, as
 /// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
 /// interactable becomes the one Interact talks to. The action camera's
@@ -814,20 +810,49 @@ pub(crate) fn click_target(
         return;
     };
     let (origin, dir) = (ray.origin, Vec3::from(ray.direction));
-    // How far off the ray a point is, as an angle, and how far along it.
-    let score = |p: Vec3| {
-        let to = p - origin;
-        let along = to.dot(dir);
-        (along > 0.0).then(|| (to.angle_between(dir), along))
+    // Closest distance from ray `(origin, dir)` to segment `[a, b]`, returning
+    // `(distance_to_segment, along_ray)` when the closest point is in front of
+    // the camera.
+    let ray_segment = |a: Vec3, b: Vec3| -> Option<(f32, f32)> {
+        let u = dir;
+        let v = b - a;
+        let w = origin - a;
+        let a_dot = u.dot(u);
+        let b_dot = u.dot(v);
+        let c_dot = v.dot(v);
+        let d_dot = u.dot(w);
+        let e_dot = v.dot(w);
+        let denom = a_dot * c_dot - b_dot * b_dot;
+        let (mut s, mut t) = if denom > 1e-6 {
+            let s = ((b_dot * e_dot - c_dot * d_dot) / denom).max(0.0);
+            let t = (a_dot * e_dot - b_dot * d_dot) / denom;
+            (s, t)
+        } else {
+            (0.0, (e_dot / c_dot.max(1e-6)).clamp(0.0, 1.0))
+        };
+        if t < 0.0 {
+            t = 0.0;
+            s = (-d_dot / a_dot).max(0.0);
+        } else if t > 1.0 {
+            t = 1.0;
+            s = ((b_dot - d_dot) / a_dot).max(0.0);
+        } else if s == 0.0 {
+            t = (e_dot / c_dot.max(1e-6)).clamp(0.0, 1.0);
+        }
+        if s <= 0.0 {
+            return None;
+        }
+        let p_ray = origin + u * s;
+        let p_seg = a + v * t;
+        Some((p_ray.distance(p_seg), s))
     };
-    let chest = Vec3::Y * 1.0;
     let mut best: Option<(f32, f32, Pick)> = None;
-    let mut offer = |p: Vec3, pick: Pick| {
-        if let Some((angle, along)) = score(p)
-            && angle <= CLICK_PICK_ANGLE
-            && best.as_ref().is_none_or(|(_, d, _)| along < *d)
-        {
-            best = Some((angle, along, pick));
+    let mut offer_capsule = |a: Vec3, b: Vec3, radius: f32, pick: Pick| {
+        if let Some((dist, along)) = ray_segment(a, b) {
+            let hit_radius = radius.max(along * 0.025);
+            if dist <= hit_radius && best.as_ref().is_none_or(|(_, d, _)| along < *d) {
+                best = Some((dist, along, pick));
+            }
         }
     };
     for u in g.world.units.iter().filter(|u| u.id != PLAYER) {
@@ -836,16 +861,34 @@ pub(crate) fn click_target(
             .get(&u.id)
             .map_or_else(|| to_bevy(u.position), |fw| area_to_bevy(fw.motion.feet));
         if u.alive() {
-            offer(feet + chest, Pick::Unit(u.id));
+            offer_capsule(
+                feet + Vec3::Y * 0.15,
+                feet + Vec3::Y * 1.95,
+                0.50,
+                Pick::Unit(u.id),
+            );
         } else {
-            offer(feet + Vec3::Y * 0.4, Pick::Corpse(u.id));
+            let p = feet + Vec3::Y * 0.35;
+            offer_capsule(p, p + Vec3::Y * 0.05, 0.65, Pick::Corpse(u.id));
         }
     }
     for (i, n) in g.npcs.iter().enumerate() {
-        offer(to_bevy(n.position) + chest, Pick::Npc(i));
+        let feet = to_bevy(n.position);
+        offer_capsule(
+            feet + Vec3::Y * 0.15,
+            feet + Vec3::Y * 1.95,
+            0.50,
+            Pick::Npc(i),
+        );
     }
     for (i, item) in g.interactables.iter().enumerate() {
-        offer(Vec3::from(item.position) + Vec3::Y * 0.8, Pick::Interactable(i));
+        let base = Vec3::from(item.position);
+        offer_capsule(
+            base + Vec3::Y * 0.2,
+            base + Vec3::Y * 1.6,
+            0.65,
+            Pick::Interactable(i),
+        );
     }
 
     // Update contextual mouseover cursor hover state every frame.
@@ -928,6 +971,7 @@ pub(crate) fn click_target(
 
     match best.map(|(_, _, pick)| pick) {
         Some(Pick::Unit(id)) => {
+            g.picked_npc = None;
             g.soft.current = Some(id);
             g.queued.push(Intent::SetTarget(Some(id)));
             if right_clicked && g.world.unit(id).is_some_and(|u| u.hostile && u.alive()) {
@@ -953,6 +997,9 @@ pub(crate) fn click_target(
         }
         Some(Pick::Npc(i)) => {
             g.picked_npc = Some(i);
+            g.soft.current = None;
+            g.soft.locked = false;
+            g.queued.push(Intent::SetTarget(None));
             if let Some(n) = g.npcs.get(i) {
                 let line = format!("targeted {}", n.name);
                 g.log.push(line);
@@ -1258,10 +1305,14 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
                     targeting::TAB_CONE_HALF_RAD,
                     step,
                 );
+                if t.is_some() {
+                    g.picked_npc = None;
+                }
                 g.soft.current = t;
                 g.queued.push(Intent::SetTarget(t));
             }
             Action::TargetSelf => {
+                g.picked_npc = None;
                 g.soft.current = Some(PLAYER);
                 g.queued.push(Intent::SetTarget(Some(PLAYER)));
             }
@@ -1293,6 +1344,7 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
             Action::ClearTarget => {
                 g.soft.current = None;
                 g.soft.locked = false;
+                g.picked_npc = None;
                 g.queued.push(Intent::SetTarget(None));
             }
             Action::Dodge => {
@@ -1467,41 +1519,46 @@ pub(crate) fn press(g: &mut Game, p: Press) {
     }
 }
 
+/// SWTOR Auto-Target Closest Enemy: when activating an offensive ability with
+/// no living hostile target selected, pick the nearest hostile enemy within
+/// targeting range (at least 40 m) and clear any friendly NPC selection.
+fn auto_target_for_attack(g: &mut Game, ability: AbilityId) -> Option<EntityId> {
+    let tuned = viewer::tune::Movement::current();
+    if !(g.menu.gameplay.auto_target_closest && tuned.auto_target_closest > 0.5) {
+        return None;
+    }
+    let def = g.world.ability(ability)?;
+    if def.range <= 0 || def.heal.is_some() {
+        return None;
+    }
+    let has_hostile = g
+        .world
+        .unit(PLAYER)
+        .and_then(|u| u.target)
+        .and_then(|t| g.world.unit(t))
+        .is_some_and(|t| t.alive() && t.hostile);
+    if has_hostile {
+        return None;
+    }
+    let me = g
+        .world
+        .unit(PLAYER)
+        .map_or([0.0; 3], |u| u.position.map(|v| v as f32));
+    let search_range = (def.range as f32).max(4_000.0);
+    let t = targeting::nearest_hostile(me, g.rig.forward(), &candidates(&g.world), search_range)?;
+    g.picked_npc = None;
+    g.soft.current = Some(t);
+    Some(t)
+}
+
 pub(crate) fn fire(g: &mut Game, p: Press) {
     let ability = match p {
         Press::Ability(a) => Some(a),
         Press::Rotation => g.rotation.next(&g.world.view(PLAYER)),
     };
     if let Some(ability) = ability {
-        // SWTOR Auto-Target Closest Enemy when activating an offensive ability
-        // with no living hostile target selected.
-        let tuned = viewer::tune::Movement::current();
-        if g.menu.gameplay.auto_target_closest && tuned.auto_target_closest > 0.5
-            && let Some(def) = g.world.ability(ability)
-            && def.range > 0
-            && def.heal.is_none()
-        {
-            let has_hostile = g
-                .world
-                .unit(PLAYER)
-                .and_then(|u| u.target)
-                .and_then(|t| g.world.unit(t))
-                .is_some_and(|t| t.alive() && t.hostile);
-            if !has_hostile {
-                let me = g
-                    .world
-                    .unit(PLAYER)
-                    .map_or([0.0; 3], |u| u.position.map(|v| v as f32));
-                if let Some(t) = targeting::nearest_hostile(
-                    me,
-                    g.rig.forward(),
-                    &candidates(&g.world),
-                    def.range as f32,
-                ) {
-                    g.soft.current = Some(t);
-                    g.queued.push(Intent::SetTarget(Some(t)));
-                }
-            }
+        if let Some(t) = auto_target_for_attack(g, ability) {
+            g.queued.push(Intent::SetTarget(Some(t)));
         }
         let aim = aim_for(g, ability);
         g.queued.push(Intent::Use { ability, aim });
@@ -1661,18 +1718,27 @@ pub(crate) fn step(
         g.queued.clear();
     }
     let basic = g.basic;
-    let attack_aim = aim_for(g, basic);
-    let ready = g.world.check_aim(PLAYER, basic, attack_aim).is_ok();
     // A button press this tick goes first; the held attack waits for the next GCD.
     let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
-    if g.repeat.tick(ready && !pressed_use && !defeated) {
-        intents.push((
-            PLAYER,
-            Intent::Use {
-                ability: basic,
-                aim: attack_aim,
-            },
-        ));
+    if g.repeat.is_held() && !pressed_use && !defeated {
+        let auto_target = auto_target_for_attack(g, basic);
+        if let Some(t) = auto_target {
+            intents.push((PLAYER, Intent::SetTarget(Some(t))));
+        }
+        let attack_aim = aim_for(g, basic);
+        let ready = match auto_target {
+            Some(t) => g.world.check(PLAYER, basic, Some(t)).is_ok(),
+            None => g.world.check_aim(PLAYER, basic, attack_aim).is_ok(),
+        };
+        if g.repeat.tick(ready) {
+            intents.push((
+                PLAYER,
+                Intent::Use {
+                    ability: basic,
+                    aim: attack_aim,
+                },
+            ));
+        }
     }
     // Using an ability on a target turns you to face it (when auto_face_target is enabled).
     let tuned_combat = viewer::tune::Movement::current();

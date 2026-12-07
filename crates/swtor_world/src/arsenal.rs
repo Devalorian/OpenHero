@@ -470,9 +470,11 @@ pub const BAR_ATTACKS: usize = 11;
 /// of its attacks. This is our choice.
 pub const BAR_DEFENSIVES: usize = 3;
 
-/// The player's kit for a class: its packages' striking abilities, ordered
-/// by the level they are learned at, up to [`BAR_ATTACKS`] of them, then the
-/// interrupt, with the basic attack kept apart from the bar.
+/// The player's kit for a class: the basic attack in slot 1, then its
+/// packages' striking abilities ordered by the level they are learned at,
+/// up to [`BAR_ATTACKS`] slots total (including the basic attack and up to
+/// [`BAR_DEFENSIVES`] self-only defensives), and finally the interrupt in the
+/// last slot.
 ///
 /// The class's shared package is read first, the advanced class's second and
 /// the discipline's third. An ability several list is kept once, at the level
@@ -567,11 +569,16 @@ pub fn player_kit(
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),
         }
     }
-    // The attacks first, by level, then the defensive cooldowns. When the
-    // bar is short of room, a defensive takes the place of the
-    // highest-level attack.
+    // The basic attack goes in slot 1 (key 1), matching SWTOR's default
+    // quickbar layout. The remaining attacks follow by level, then the
+    // defensive cooldowns. When the bar is short of room, a defensive takes
+    // the place of the highest-level attack.
+    let basic_slots = usize::from(out.basic.is_some());
     defensives.truncate(BAR_DEFENSIVES);
-    attacks.truncate(BAR_ATTACKS - defensives.len());
+    attacks.truncate(BAR_ATTACKS.saturating_sub(basic_slots + defensives.len()));
+    if let Some(id) = out.basic {
+        out.bar.push(id);
+    }
     out.bar.extend(attacks);
     out.bar.extend(defensives);
     // The interrupt goes last on the bar, where a player looks for it.

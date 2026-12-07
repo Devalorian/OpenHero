@@ -2159,6 +2159,7 @@ pub(crate) fn arm_player(
         // cooldowns to the player, as SWTOR's own helper does.
         .filter(|(d, _)| {
             kit.bar.contains(&d.id)
+                && Some(d.id) != kit.basic
                 && d.interrupts == 0
                 && d.guard.is_none()
                 && d.regen == 0

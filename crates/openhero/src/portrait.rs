@@ -372,16 +372,40 @@ fn aim(
     mut snap: ResMut<SnapshotState>,
     mut portraits: ResMut<Portraits>,
     mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
-    bodies: Query<(Entity, &Body, &SkinnedBody, &GlobalTransform)>,
+    bodies: Query<(Entity, Option<&Body>, &SkinnedBody, &GlobalTransform)>,
     joints: Query<&GlobalTransform>,
 ) {
     let target = game.world.unit(viewer::PLAYER).and_then(|me| me.target);
+    let picked_npc_pos = target
+        .is_none()
+        .then(|| {
+            game.picked_npc
+                .and_then(|i| game.npcs.get(i))
+                .map(|n| viewer::to_bevy(n.position))
+        })
+        .flatten();
     for (kind, mut transform, mut camera) in &mut views {
-        let who = match kind {
-            Portrait::Player => Some(viewer::PLAYER),
-            Portrait::Target => target,
+        let found = match kind {
+            Portrait::Player => bodies
+                .iter()
+                .find(|(_, body, _, _)| body.is_some_and(|b| b.0 == viewer::PLAYER)),
+            Portrait::Target => match target {
+                Some(who) => bodies
+                    .iter()
+                    .find(|(_, body, _, _)| body.is_some_and(|b| b.0 == who)),
+                None => picked_npc_pos.and_then(|pos| {
+                    bodies
+                        .iter()
+                        .filter(|(_, body, _, _)| body.is_none())
+                        .filter_map(|item| {
+                            let d = item.3.translation().distance(pos);
+                            (d <= 2.0).then_some((d, item))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, item)| item)
+                }),
+            },
         };
-        let found = who.and_then(|who| bodies.iter().find(|(_, body, _, _)| body.0 == who));
         let Some((entity, _, body, root)) = found else {
             camera.is_active = false;
             match kind {

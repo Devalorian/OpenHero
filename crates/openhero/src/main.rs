@@ -95,6 +95,7 @@ use sim::{Defence, Event, Refusal, World};
 #[cfg(unix)]
 mod control;
 mod creator;
+mod cursor_art;
 mod portrait;
 mod cast;
 mod spawner;
@@ -510,7 +511,7 @@ fn main() {
             .before(sync),
     )
     .init_resource::<main_menu::MainMenuState>()
-    .add_systems(Startup, main_menu::setup)
+    .add_systems(Startup, (main_menu::setup, cursor_art::setup))
     .add_systems(Update, main_menu::update.in_set(Stage::Hud))
     .add_systems(
         Update,

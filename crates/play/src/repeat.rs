@@ -14,6 +14,10 @@ impl Repeater {
     pub fn release(&mut self) {
         self.held = false;
     }
+    /// Whether the attack button is currently held down.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
     /// Call each tick with whether the attack could start now. True means
     /// issue its `Intent::Use` this tick.
     pub fn tick(&mut self, ready: bool) -> bool {

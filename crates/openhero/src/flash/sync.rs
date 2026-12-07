@@ -493,5 +493,30 @@ pub(super) fn sync_nameplates(
             visible: true,
         });
     }
+    for (idx, npc) in game.npcs.iter().enumerate() {
+        if npc.name.is_empty() {
+            continue;
+        }
+        let head = crate::to_bevy(npc.position) + Vec3::Y * 2.15;
+        let distance = cam_pos.distance(head);
+        if distance > max_dist {
+            continue;
+        }
+        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
+            continue;
+        };
+        entries.push(flash_hud::nameplates::NameplateEntry {
+            id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
+            name: npc.name.clone(),
+            title: String::new(),
+            health_ratio: 1.0,
+            screen_x: viewport_pos.x * sx,
+            screen_y: viewport_pos.y * sy,
+            distance,
+            hostile: false,
+            selected: selected_id.is_none() && game.picked_npc == Some(idx),
+            visible: true,
+        });
+    }
     overlay.thread.set_nameplates(entries);
 }
