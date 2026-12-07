@@ -56,6 +56,7 @@ enum Command {
     Resize(u32, u32),
     Inspect(Option<String>, std::sync::mpsc::SyncSender<Vec<crate::UiElement>>),
     ChangeRoot(&'static str),
+    Call(String, String, Vec<Value>),
     Stop,
 }
 
@@ -422,6 +423,14 @@ impl HudThread {
     }
 
     /// Lay the HUD out for a new window size.
+    /// Call `method` on the movie's object at `path` (such as `_global`'s
+    /// `setShardName`).
+    pub fn call(&self, path: &str, method: &str, args: Vec<Value>) {
+        let _ = self
+            .commands
+            .send(Command::Call(path.to_string(), method.to_string(), args));
+    }
+
     /// Typing into the HUD's focused text field (the creator's name).
     pub fn type_text(&self, typing: crate::Typing) {
         self.key(typing.key());
@@ -646,6 +655,10 @@ fn run(
                 Ok(Command::Inspect(filter, tx)) => {
                     let items = hud.inspect_ui(filter.as_deref());
                     let _ = tx.send(items);
+                }
+                Ok(Command::Call(path, method, args)) => {
+                    hud.call(&path, &method, args);
+                    discrete_event = true;
                 }
                 Ok(Command::ChangeRoot(root)) => {
                     crate::use_root(root);

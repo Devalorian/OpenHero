@@ -10,7 +10,7 @@ use swtor_world::fx::{
 };
 use viewer::state::SharedInstall;
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 pub(super) fn spawn_dummy_node(

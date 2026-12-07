@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use play::EntityId;
 use swtor_world::fx::{AttachTarget, EmitterShape, ResolvedEmitter};
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 pub(super) fn rot_deg_yxz(deg: [f32; 3]) -> Quat {

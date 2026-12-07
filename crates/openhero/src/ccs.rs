@@ -2528,12 +2528,22 @@ pub(crate) fn preview(
     };
     for cue in due {
         match cue {
+            // The preview's own sounds, heard as the interface's are.
             Cue::Sound(event) => sounds.0.push(viewer_bodies::fx::AttenuatedSoundEvent {
                 start_event: event,
                 stop_event: String::new(),
                 gain: 1.0,
                 fade_in: 0.0,
                 fade_out: 0.0,
+                is_3d: false,
+                world_pos: None,
+                source_entity: None,
+                min_distance: 8.0,
+                max_distance: 45.0,
+                cutoff_distance: 55.0,
+                volume_outside_cones: 1.0,
+                delay: 0.0,
+                always_play: true,
             }),
             Cue::Fx(fx) => match swtor_world::fx::resolve(install, &fx, false) {
                 Some(resolved) => {

@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use swtor_world::fx::{AttachTarget, ResolvedLight, ResolvedProjector};
 use viewer::state::{SharedInstall, Walk};
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 /// Builds an 8x8 subdivided ground projector mesh draped onto the live area
