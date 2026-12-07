@@ -469,13 +469,13 @@ pub(crate) fn start_sounds_build(
             }
             abilities.push((id, used, hit));
         }
-        // Preload verified built-in combat and footstep Wwise events (up to 4
+        // Preload verified built-in combat and footstep Wwise events (up to 16
         // variants each) so clashes, deflections, saber ignite/hum/extinguish,
-        // bodyfalls, and footsteps play with zero decode hitch.
+        // bodyfalls, and footsteps have full SWTOR variation with zero decode hitch.
         let mut combat_events = Vec::new();
         for &ev_name in swtor_world::combat_audio::ALL_COMBAT_EVENTS {
             let mut refs = Vec::new();
-            for s in banks.event(ev_name).into_iter().flatten().take(4) {
+            for s in banks.event(ev_name).into_iter().flatten().take(16) {
                 if !refs.contains(&s) {
                     refs.push(s);
                 }
@@ -1774,6 +1774,7 @@ pub(crate) fn play_combat_sounds(
     playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
     loops: Query<(Entity, &CombatLoopSound)>,
     mut rng: Local<u64>,
+    mut last_pick: Local<std::collections::HashMap<String, usize>>,
 ) {
     if queue.0.is_empty() {
         return;
@@ -1836,8 +1837,26 @@ pub(crate) fn play_combat_sounds(
             continue;
         }
         *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let pick = ((*rng >> 32) as usize) % choices.len();
+        let mut pick = ((*rng >> 32) as usize) % choices.len();
+        if choices.len() > 1 && last_pick.get(&key).copied() == Some(pick) {
+            pick = (pick + 1) % choices.len();
+        }
+        last_pick.insert(key, pick);
         let handle = choices[pick].clone();
+        // Match SWTOR's authored +-80 cents pitch variation and subtle gain
+        // jitter on locomotion footsteps and foley so strides do not sound
+        // repetitive.
+        let (speed, jitter_vol) = if is_loco {
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u1 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let u2 = ((*rng >> 32) as f32) / (u32::MAX as f32);
+            let speed = 0.955 + u1 * 0.092;
+            let v = (vol * (0.88 + u2 * 0.24)).clamp(0.0, 1.5);
+            (speed, v)
+        } else {
+            (1.0, vol)
+        };
         if let Some((owner, kind)) = ev.start_loop {
             for (ent, tag) in &loops {
                 if tag.owner == owner && tag.kind == kind {
@@ -1848,13 +1867,15 @@ pub(crate) fn play_combat_sounds(
                 viewer_music::sfx::AbilitySound,
                 CombatLoopSound { owner, kind },
                 AudioPlayer(handle),
-                PlaybackSettings::LOOP.with_volume(bevy::audio::Volume::Linear(vol)),
+                PlaybackSettings::LOOP.with_volume(bevy::audio::Volume::Linear(jitter_vol)),
             ));
         } else {
             commands.spawn((
                 viewer_music::sfx::AbilitySound,
                 AudioPlayer(handle),
-                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(vol)),
+                PlaybackSettings::DESPAWN
+                    .with_volume(bevy::audio::Volume::Linear(jitter_vol))
+                    .with_speed(speed),
             ));
         }
         count += 1;
