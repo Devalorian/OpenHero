@@ -32,10 +32,11 @@ struct SoftParticleUniform {
     tex2_atlassed: u32,
     mask_uv_scale: vec2<f32>,
     mask_uv_offset: vec2<f32>,
-    // Optional 3-stop GPU hue ramp (RGB in .xyz, luminance stop position in .w).
+    // Optional 4-stop GPU hue ramp (RGB in .xyz, luminance stop position in .w).
     hue0: vec4<f32>,
     hue1: vec4<f32>,
     hue2: vec4<f32>,
+    hue3: vec4<f32>,
     use_hue_ramp: u32,
     bloom_gain: f32,
     erode_threshold: f32,
@@ -55,10 +56,16 @@ fn eval_particle_hue(rgb: vec3<f32>) -> vec3<f32> {
     let lum = rgb.r * 0.33 + rgb.g * 0.34 + rgb.b * 0.33;
     let span0 = max(soft_ext.hue1.w - soft_ext.hue0.w, 0.0001);
     let span1 = max(soft_ext.hue2.w - soft_ext.hue1.w, 0.0001);
+    let span2 = max(soft_ext.hue3.w - soft_ext.hue2.w, 0.0001);
     let t0 = clamp((lum - soft_ext.hue0.w) / span0, 0.0, 1.0);
     let t1 = clamp((lum - soft_ext.hue1.w) / span1, 0.0, 1.0);
-    let low = mix(soft_ext.hue0.rgb, soft_ext.hue1.rgb, t0);
-    return mix(low, soft_ext.hue2.rgb, t1);
+    let t2 = clamp((lum - soft_ext.hue2.w) / span2, 0.0, 1.0);
+    let c01 = mix(soft_ext.hue0.rgb, soft_ext.hue1.rgb, t0);
+    let c02 = mix(c01, soft_ext.hue2.rgb, t1);
+    if soft_ext.hue3.w > soft_ext.hue2.w + 0.0001 {
+        return mix(c02, soft_ext.hue3.rgb, t2);
+    }
+    return c02;
 }
 
 @fragment
@@ -72,12 +79,22 @@ fn fragment(
 
     // GPU second mask texture sampling (multiply mask or alpha-erosion dissolve).
     if soft_ext.has_mask != 0u {
+        let is_atlassed = (soft_ext.tex2_atlassed & 1u) != 0u;
+        let is_anim_blend = (soft_ext.tex2_atlassed & 2u) != 0u;
         let mask_uv = select(
             vertex_output.uv,
             vertex_output.uv * soft_ext.mask_uv_scale + soft_ext.mask_uv_offset,
-            soft_ext.tex2_atlassed != 0u,
+            is_atlassed,
         );
-        let m = textureSample(mask_texture, mask_sampler, mask_uv);
+        var m = textureSample(mask_texture, mask_sampler, mask_uv);
+        if is_atlassed && is_anim_blend {
+            let next_uv = vec2<f32>(
+                fract(mask_uv.x + soft_ext.mask_uv_scale.x),
+                mask_uv.y,
+            );
+            let m_next = textureSample(mask_texture, mask_sampler, next_uv);
+            m = mix(m, m_next, 0.5);
+        }
         if soft_ext.has_mask == 2u {
             if m.r < soft_ext.erode_threshold {
                 discard;
@@ -107,26 +124,23 @@ fn fragment(
         discard;
     }
 
-    // Lit-particle directional hemisphere lighting (`ParticleLit` / `ParticleLitHue`).
-    if soft_ext.lit_intensity > 0.001 {
-        let n = normalize(vertex_output.world_normal);
-        let sun_dir = normalize(vec3<f32>(0.35, 0.85, 0.40));
-        let ndl = clamp(dot(n, sun_dir) * 0.5 + 0.5, 0.25, 1.25);
-        out.color = vec4<f32>(out.color.rgb * mix(1.0, ndl * soft_ext.lit_intensity, 0.75), out.color.a);
-    }
-
-    // Volumetric hemisphere normal curvature shading for smoke and explosions.
-    if soft_ext.normal_curvature > 0.001 {
+    // Lit-particle normal bending and ramp shading (`ParticleLit` / `ParticleLitHue`).
+    if soft_ext.lit_intensity > 0.001 || soft_ext.normal_curvature > 0.001 {
+        let base_n = normalize(vertex_output.world_normal);
         let centered = (vertex_output.uv - vec2<f32>(0.5, 0.5)) * 2.0;
-        let curved_n = normalize(vec3<f32>(
-            centered.x * soft_ext.normal_curvature,
-            -centered.y * soft_ext.normal_curvature,
-            1.0,
-        ));
-        let key_dir = normalize(vec3<f32>(0.25, 0.85, 0.45));
-        let ndl = clamp(dot(curved_n, key_dir) * 0.55 + 0.60, 0.35, 1.30);
-        let weight = clamp(soft_ext.normal_curvature, 0.0, 1.0);
-        out.color = vec4<f32>(out.color.rgb * mix(1.0, ndl, weight), out.color.a);
+        let radial_dist = clamp(length(centered), 0.0, 1.0);
+        let radial_dir = normalize(vec3<f32>(centered.x, -centered.y, 0.35));
+        let bent_n = normalize(mix(base_n, radial_dir, clamp(radial_dist * soft_ext.normal_curvature, 0.0, 1.0)));
+        let key_dir = normalize(vec3<f32>(0.35, 0.85, 0.40));
+        // Verified ParticleLit ramp coordinate: u = NdotL * 0.484375 + 0.5 (31/64 * NdotL + 0.5).
+        let ndl = dot(bent_n, key_dir);
+        let ramp_u = clamp(ndl * 0.484375 + 0.5, 0.0, 1.0);
+        let light_mult = select(1.0, soft_ext.lit_intensity, soft_ext.lit_intensity > 0.001);
+        let lit_rgb = out.color.rgb * (0.25 + 0.75 * ramp_u) * light_mult;
+        if (lit_rgb.r + lit_rgb.g + lit_rgb.b) < 0.0078125 {
+            discard;
+        }
+        out.color = vec4<f32>(lit_rgb, out.color.a);
     }
 
     // Subtle Fresnel sky reflection sheen when `.Reflect=true`.
@@ -140,9 +154,15 @@ fn fragment(
         );
     }
 
-    // Bloom material multiplier.
+    // Bloom material multiplier and additive fog attenuation (* 0.75).
     out.color = vec4<f32>(out.color.rgb * max(soft_ext.bloom_gain, 0.01), out.color.a);
-    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    let pre_fog = out.color;
+    let post_fog = main_pass_post_lighting_processing(pbr_input, out.color);
+    if soft_ext.is_additive != 0u {
+        out.color = mix(pre_fog, post_fog, 0.75);
+    } else {
+        out.color = post_fog;
+    }
 
     // Radial edge feathering when `.BlurFactor > 0`.
     if soft_ext.blur_factor > 0.001 {

@@ -245,12 +245,18 @@ pub(super) fn spawn_projector_node(
                     if world.get_entity(controller_ent).is_err() {
                         return;
                     }
+                    if world.get::<IgnoreExternalProjectors>(body).is_some() {
+                        return;
+                    }
                     let pieces: Vec<Entity> = world
                         .get::<SkinnedBody>(body)
                         .map(|sb| sb.pieces.clone())
                         .unwrap_or_default();
                     let mut overlays = Vec::new();
                     for piece_ent in pieces {
+                        if world.get::<IgnoreExternalProjectors>(piece_ent).is_some() {
+                            continue;
+                        }
                         let mesh = world.get::<Mesh3d>(piece_ent).cloned();
                         let skin = world
                             .get::<bevy::mesh::skinning::SkinnedMesh>(piece_ent)
@@ -486,6 +492,13 @@ pub(super) fn spawn_projector_node(
             base_rot,
         )
     };
+    let mut surface_layers = vec![0usize];
+    if p.project_on_water {
+        surface_layers.push(3);
+    }
+    if p.project_on_speed_tree {
+        surface_layers.push(4);
+    }
     let ent = commands
         .spawn((
             Mesh3d(ground_mesh.clone()),
@@ -494,6 +507,7 @@ pub(super) fn spawn_projector_node(
             Visibility::Visible,
             NotShadowCaster,
             FxNode,
+            bevy::camera::visibility::RenderLayers::from_layers(&surface_layers),
             ProjectorSurfaceMask {
                 speed_tree: p.project_on_speed_tree,
                 water: p.project_on_water,
@@ -632,7 +646,7 @@ pub(super) fn spawn_projector_node(
             && let Some(mut primary_mat) = decal_materials.get_mut(&mat)
         {
             primary_mat.extension.has_layer1 = 1;
-            primary_mat.extension.layer1_blend_mode = if l1.additive { 0 } else { 1 };
+            primary_mat.extension.layer1_blend_mode = l1.blend_mode;
             primary_mat.extension.layer1_use_hue_ramp = l1_use_hue;
             primary_mat.extension.layer1_intensity = lci;
             primary_mat.extension.layer1_uv_scale_offset =
@@ -642,6 +656,14 @@ pub(super) fn spawn_projector_node(
             primary_mat.extension.layer1_hue1 = l1_h1;
             primary_mat.extension.layer1_hue2 = l1_h2;
             primary_mat.extension.layer1_texture = Some(tex1);
+            if l1.u_scroll != 0.0 || l1.v_scroll != 0.0 || l1.u_tile != 1.0 || l1.v_tile != 1.0 {
+                commands.entity(ent).insert(FxProjectorLayer1Scroll {
+                    u_scroll: l1.u_scroll,
+                    v_scroll: l1.v_scroll,
+                    u_tile: l1.u_tile,
+                    v_tile: l1.v_tile,
+                });
+            }
             return;
         }
         let mat1 = decal_materials.add(ProjectorDecalMaterial {
@@ -823,7 +845,7 @@ pub(super) fn spawn_light_node(
         let mut ec = commands.spawn((
             SpotLight {
                 color,
-                intensity: lumens * 2.0,
+                intensity: lumens,
                 range,
                 radius: light_radius,
                 inner_angle: inner,

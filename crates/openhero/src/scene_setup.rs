@@ -354,39 +354,63 @@ pub(crate) fn setup(
             let reach_scale = (lamp.range / 8.0).powf(1.5).clamp(0.35, 6.0);
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
-            let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
-            let falloff_scale = lamp
-                .penumbra
-                .unwrap_or_else(|| viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref()));
-            let outer_raw = lamp.cone_angle.unwrap_or(tune.lamp_outer_angle);
-            let (inner_angle, outer_angle) = viewer_lighting::lamp_cone(
-                (tune.lamp_inner_angle * falloff_scale).min(outer_raw),
-                outer_raw,
-            );
-            commands.spawn((
-                SpotLight {
-                    color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
-                    intensity: 0.0,
-                    range: lamp.range,
-                    inner_angle,
-                    outer_angle,
-                    radius: 0.15,
-                    shadow_maps_enabled: false,
-                    shadow_depth_bias: 0.015,
-                    shadow_normal_bias: 0.8,
-                    ..default()
-                },
-                Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
-                Visibility::Hidden,
-                RoomLamp {
-                    room: lamp.room.to_ascii_lowercase(),
-                    strength: lamp.intensity * lamp.secondary_intensity * reach_scale,
-                    falloff_inner_scale: falloff_scale,
-                    authored_outer_angle: lamp.cone_angle,
-                    fade: 0.0,
-                    target_fade: 0.0,
-                },
-            ));
+            let dir = shines.normalize_or(Vec3::NEG_Y);
+            let turn = Quat::from_rotation_arc(Vec3::NEG_Z, dir);
+            let pos = Vec3::from(lamp.position) + dir * (lamp.source_offset * 10.0);
+            let falloff_scale = viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref());
+            let outer_raw = lamp.outer_angle.unwrap_or(tune.lamp_outer_angle);
+            let inner_raw = lamp
+                .inner_angle
+                .unwrap_or(tune.lamp_inner_angle * falloff_scale);
+            let (inner_angle, outer_angle) =
+                viewer_lighting::lamp_cone(inner_raw.min(outer_raw), outer_raw);
+            let room_lamp = RoomLamp {
+                room: lamp.room.to_ascii_lowercase(),
+                strength: lamp.intensity * reach_scale,
+                falloff_inner_scale: falloff_scale,
+                authored_inner_angle: lamp.inner_angle,
+                authored_outer_angle: lamp.outer_angle,
+                restrict_to_room: lamp.restrict_to_room,
+                casts_shadows: lamp.casts_shadows,
+                fade: 0.0,
+                target_fade: 0.0,
+            };
+            let depth_bias = (0.015 + lamp.shadow_depth_bias_modifier).clamp(0.001, 0.25);
+            if lamp.light_type == swtor_world::lighting::LightType::Omni {
+                commands.spawn((
+                    PointLight {
+                        color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
+                        intensity: 0.0,
+                        range: lamp.range,
+                        radius: 0.15,
+                        shadow_maps_enabled: false,
+                        shadow_depth_bias: depth_bias,
+                        shadow_normal_bias: 0.8,
+                        ..default()
+                    },
+                    Transform::from_translation(pos),
+                    Visibility::Hidden,
+                    room_lamp,
+                ));
+            } else {
+                commands.spawn((
+                    SpotLight {
+                        color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
+                        intensity: 0.0,
+                        range: lamp.range,
+                        inner_angle,
+                        outer_angle,
+                        radius: 0.15,
+                        shadow_maps_enabled: false,
+                        shadow_depth_bias: depth_bias,
+                        shadow_normal_bias: 0.8,
+                        ..default()
+                    },
+                    Transform::from_translation(pos).with_rotation(turn),
+                    Visibility::Hidden,
+                    room_lamp,
+                ));
+            }
         }
         // Spawn dynamic `_fxLightList` point lights declared by area
         // `\engine\fxplaceable.fxp` nodes (torches, braziers, holo consoles).

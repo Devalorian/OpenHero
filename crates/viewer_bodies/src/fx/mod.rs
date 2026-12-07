@@ -17,9 +17,10 @@ mod step;
 pub use graph::{FxInstance, spawn_fx, spawn_world_fx, step_fx_instances};
 pub use lightning::sync_stealth_and_interact_vfx;
 pub use materials::{
-    FxDecalOverlay, FxDecalShell, FxTextureCache, IgnoreExternalProjectors, ProjectorDecalExt,
-    ProjectorDecalMaterial, ProjectorDecalUniform, ProjectorSurfaceMask, SoftParticleExt,
-    SoftParticleMaterial, SoftParticleUniform, step_decal_shells,
+    FxDecalOverlay, FxDecalShell, FxProjectorLayer1Scroll, FxTextureCache,
+    IgnoreExternalProjectors, ProjectorDecalExt, ProjectorDecalMaterial, ProjectorDecalUniform,
+    ProjectorSurfaceMask, SoftParticleExt, SoftParticleMaterial, SoftParticleUniform,
+    bloom_hdr_weight, pack_bloom_material_params, step_decal_shells,
 };
 pub use particles::{
     FxBeam, FxBillboard, FxContinuousEmitter, FxNode, FxParticleBatches, FxPointLight,
@@ -36,7 +37,10 @@ pub use step::step_fx;
 use attach::*;
 use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_sub_fx_instance};
 use lightning::{spawn_lightning_node, step_lightning_node};
-use materials::{BillboardMat, curve_to_three_hue_stops, flipbook_uv};
+use materials::{
+    BillboardMat, curve_to_four_hue_stops, curve_to_three_hue_stops, flipbook_uv,
+    particle_alpha_mode,
+};
 use particles::{
     BatchedParticle, BatchedParticleStyle, DeathBurst, LightningCPoint, spawn_death_burst_at,
     step_particle_batches,

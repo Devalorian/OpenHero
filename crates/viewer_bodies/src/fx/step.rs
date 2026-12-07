@@ -31,7 +31,7 @@ pub fn step_fx(
     ),
     mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
     mut timed_meshes: Query<
-        (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility),
+        (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility, Option<&FxProjectorLayer1Scroll>),
         Without<FxBillboard>,
     >,
     mut lights: Query<(Entity, &mut FxPointLight, Option<&mut PointLight>, Option<&mut SpotLight>)>,
@@ -277,7 +277,7 @@ pub fn step_fx(
         }
     }
 
-    for (entity, mut tm, mut tf, mut vis) in &mut timed_meshes {
+    for (entity, mut tm, mut tf, mut vis, l1_scroll) in &mut timed_meshes {
         tm.age += dt;
         if tm.age < tm.delay {
             continue;
@@ -379,6 +379,14 @@ pub fn step_fx(
             && let Some(mut mat) = decal_materials.get_mut(handle)
         {
             update_tm_mat(&mut mat.base);
+            if let Some(l1_scroll) = l1_scroll {
+                mat.extension.layer1_uv_scale_offset = Vec4::new(
+                    l1_scroll.u_tile,
+                    l1_scroll.v_tile,
+                    l1_scroll.u_scroll * elapsed,
+                    l1_scroll.v_scroll * elapsed,
+                );
+            }
         }
         if let (Some(bmesh), Some(bmat)) = (&tm.batched_mesh, &tm.material) {
             model_batches.submit(crate::fx_batches::ModelBatchEntry {
@@ -414,7 +422,7 @@ pub fn step_fx(
             p.intensity = l.base_intensity * mult;
         }
         if let Some(mut s) = spot {
-            s.intensity = l.base_intensity * 2.0 * mult;
+            s.intensity = l.base_intensity * mult;
         }
     }
 
@@ -633,13 +641,9 @@ pub fn step_fx(
         let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);
         let base_rot = live_rot * rot_deg_yxz(e.rotation);
         let c0 = e.color.sample(0.0);
-        let alpha_mode = if e.additive {
-            AlphaMode::Add
-        } else if e.src_one {
-            AlphaMode::Premultiplied
-        } else {
-            AlphaMode::Blend
-        };
+        let (alpha_mode, blend_tag) =
+            particle_alpha_mode(e.source_blend, e.dest_blend, e.additive, e.src_one);
+        let bloom_gain = bloom_hdr_weight(e.bloom_mode, true);
         let uv_transform = flipbook_uv(
             e.grid,
             e.texture_number,
@@ -701,7 +705,7 @@ pub fn step_fx(
                 e.start_frame
             };
             if let Some(style) = &ce.batched_style {
-                let batch_hue = e.hue_ramp.as_ref().map(curve_to_three_hue_stops);
+                let batch_hue = e.hue_ramp.as_ref().map(curve_to_four_hue_stops);
                 let batch_lit = if e.use_lighting && !e.additive {
                     e.light_multiplier.clamp(0.25, 4.0)
                 } else {
@@ -709,10 +713,14 @@ pub fn step_fx(
                 };
                 particle_batches.push(
                     &ce.texture,
-                    e.additive,
+                    alpha_mode,
+                    blend_tag,
                     !e.back_face,
                     e.fog_enabled,
                     ce_depth_bias,
+                    e.soft_particle_depth,
+                    e.soft_particle_sharpness,
+                    bloom_gain,
                     batch_hue,
                     batch_lit,
                     BatchedParticle {
@@ -780,16 +788,17 @@ pub fn step_fx(
                 BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                     base: base_mat,
                     extension: {
-                        let (use_hue, hue0, hue1, hue2) = match e.hue_ramp.as_ref() {
+                        let (use_hue, hue0, hue1, hue2, hue3) = match e.hue_ramp.as_ref() {
                             Some(ramp) => {
-                                let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
-                                (1u32, h0, h1, h2)
+                                let (h0, h1, h2, h3) = curve_to_four_hue_stops(ramp);
+                                (1u32, h0, h1, h2, h3)
                             }
                             None => (
                                 0u32,
                                 Vec4::new(0.0, 0.0, 0.0, 0.0),
                                 Vec4::new(0.5, 0.5, 0.5, 0.5),
                                 Vec4::new(1.0, 1.0, 1.0, 1.0),
+                                Vec4::ZERO,
                             ),
                         };
                         let mask_mode = if ce.gpu_mask_tex.is_some() {
@@ -821,8 +830,9 @@ pub fn step_fx(
                             hue0,
                             hue1,
                             hue2,
+                            hue3,
                             use_hue_ramp: use_hue,
-                            bloom_gain: 1.0,
+                            bloom_gain,
                             erode_threshold: init_erode,
                             lit_intensity,
                             mask_texture: ce.gpu_mask_tex.clone(),

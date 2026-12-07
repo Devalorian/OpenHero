@@ -59,7 +59,9 @@ fn fragment(
 
     let lum = base.r * 0.33 + base.g * 0.34 + base.b * 0.33;
     let ramped = eval_hue_ramp(lum) * bolt_ext.bloom_gain;
-    out.color = vec4<f32>(ramped * base.a, base.a);
-    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    let pre_fog = vec4<f32>(ramped * base.a, base.a);
+    let post_fog = main_pass_post_lighting_processing(pbr_input, pre_fog);
+    // Additive blaster bolts attenuate fog by 0.75 to match HeroEngine additive fog.
+    out.color = mix(pre_fog, post_fog, 0.75);
     return out;
 }

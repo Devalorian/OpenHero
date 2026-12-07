@@ -102,14 +102,17 @@ fn fragment(
 
     let n = normalize(vertex_output.world_normal);
     let v = normalize(view.world_position - vertex_output.world_position.xyz);
-    let raw_ndv = dot(n, v);
-    let ndv = select(
-        clamp(raw_ndv, 0.0, 1.0),
-        clamp(abs(raw_ndv), 0.0, 1.0),
+    let ndv = clamp(abs(dot(n, v)), 0.0, 1.0);
+    let fresnel_weight = mix(proj_ext.fresnel_edge, proj_ext.fresnel_facing, ndv);
+    // Projector-space surface-normal falloff (`projectTwoSided` toggles `abs(n.z)` vs `n.z`).
+    let proj_n = (proj_ext.world_to_proj * vec4<f32>(n, 0.0)).xyz;
+    let proj_nz = select(
+        clamp(proj_n.z, 0.0, 1.0),
+        clamp(abs(proj_n.z), 0.0, 1.0),
         proj_ext.project_two_sided != 0u,
     );
-    let fresnel_weight = mix(proj_ext.fresnel_edge, proj_ext.fresnel_facing, ndv);
-    var gain = clamp(fresnel_weight * proj_ext.intensity, 0.0, 4.0);
+    let surf_falloff = select(1.0, proj_nz, proj_ext.box_falloff >= 2u);
+    var gain = clamp(fresnel_weight * surf_falloff * proj_ext.intensity, 0.0, 4.0);
 
     // Planar, 3D box, or 3D cylinder projector edge falloff.
     if proj_ext.box_falloff == 1u {

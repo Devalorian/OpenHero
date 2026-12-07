@@ -256,9 +256,89 @@ pub(super) fn flipbook_uv(
 }
 
 
+/// Packs HeroEngine's `bloomMaterialParams` (`GetBloomMaterialParams`) for all
+/// six `BloomMode` values (`0=NONE, 1=LOW, 2=MEDIUM, 3=HIGH, 4=GLOWONLY, 5=FULLBASE_MEDIUM`).
+/// When `bloom_enabled` is false, folds `0.25 * out.y` into `out.x` and zeroes `out.y`.
+#[inline]
+pub fn pack_bloom_material_params(bloom_mode: u8, bloom_enabled: bool) -> (f32, f32) {
+    let (base, bloom) = match bloom_mode {
+        0 => (1.0, 0.0),
+        1 => (0.8, 0.2),
+        2 => (0.65, 0.5),
+        3 => (0.5, 1.0),
+        4 => (0.1, 1.5),
+        5 => (1.0, 1.0),
+        _ => (0.65, 0.5),
+    };
+    if bloom_enabled {
+        (base, bloom)
+    } else {
+        (base + 0.25 * bloom, 0.0)
+    }
+}
+
+/// Converts `bloomMaterialParams` `(base, bloom)` into a calibrated HDR emissive
+/// weight for Bevy's single-target HDR bloom pipeline.
+#[inline]
+pub fn bloom_hdr_weight(bloom_mode: u8, bloom_enabled: bool) -> f32 {
+    let (base, bloom) = pack_bloom_material_params(bloom_mode, bloom_enabled);
+    (base + bloom * 1.25).max(0.05)
+}
+
+/// Maps D3D9 particle blend states (`SourceBlend`, `DestBlend`) to a Bevy
+/// `AlphaMode` and compact batch key tag (`0=Blend, 1=Add, 2=Premultiplied, 3=Multiply`).
+#[inline]
+pub(super) fn particle_alpha_mode(
+    source_blend: u32,
+    dest_blend: u32,
+    additive: bool,
+    src_one: bool,
+) -> (AlphaMode, u8) {
+    if (source_blend == 9 && dest_blend == 1) || (source_blend == 1 && dest_blend == 3) {
+        (AlphaMode::Multiply, 3)
+    } else if additive {
+        (AlphaMode::Add, 1)
+    } else if src_one {
+        (AlphaMode::Premultiplied, 2)
+    } else {
+        (AlphaMode::Blend, 0)
+    }
+}
+
+/// Samples a four-component colour curve into up to four GPU hue-ramp stops
+/// (`xyz` = RGB colour, `w` = authored luminance stop position).
+/// When the curve has fewer than four keys, `hue3` is `Vec4::ZERO` so the
+/// shader evaluates the three-stop path.
+pub(super) fn curve_to_four_hue_stops(ramp: &Curve<[f32; 4]>) -> (Vec4, Vec4, Vec4, Vec4) {
+    if ramp.keys.len() >= 4 {
+        let k0 = ramp.keys[0];
+        let k1 = ramp.keys[ramp.keys.len() / 3];
+        let k2 = ramp.keys[(ramp.keys.len() * 2) / 3];
+        let k3 = ramp.keys[ramp.keys.len() - 1];
+        return (
+            Vec4::new(k0.value[0], k0.value[1], k0.value[2], k0.t),
+            Vec4::new(k1.value[0], k1.value[1], k1.value[2], k1.t),
+            Vec4::new(k2.value[0], k2.value[1], k2.value[2], k2.t),
+            Vec4::new(k3.value[0], k3.value[1], k3.value[2], k3.t),
+        );
+    }
+    let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+    (h0, h1, h2, Vec4::ZERO)
+}
+
 /// Samples a four-component colour curve into three GPU hue-ramp stops
-/// (`xyz` = RGB colour, `w` = luminance stop position).
+/// (`xyz` = RGB colour, `w` = authored luminance stop position).
 pub(super) fn curve_to_three_hue_stops(ramp: &Curve<[f32; 4]>) -> (Vec4, Vec4, Vec4) {
+    if ramp.keys.len() >= 3 {
+        let first = ramp.keys[0];
+        let mid = ramp.keys[ramp.keys.len() / 2];
+        let last = ramp.keys[ramp.keys.len() - 1];
+        return (
+            Vec4::new(first.value[0], first.value[1], first.value[2], first.t),
+            Vec4::new(mid.value[0], mid.value[1], mid.value[2], mid.t),
+            Vec4::new(last.value[0], last.value[1], last.value[2], last.t),
+        );
+    }
     let s0 = ramp.sample(0.0);
     let s1 = ramp.sample(0.5);
     let s2 = ramp.sample(1.0);
@@ -288,6 +368,7 @@ pub struct SoftParticleUniform {
     pub hue0: Vec4,
     pub hue1: Vec4,
     pub hue2: Vec4,
+    pub hue3: Vec4,
     pub use_hue_ramp: u32,
     pub bloom_gain: f32,
     pub erode_threshold: f32,
@@ -310,6 +391,7 @@ pub struct SoftParticleExt {
     pub hue0: Vec4,
     pub hue1: Vec4,
     pub hue2: Vec4,
+    pub hue3: Vec4,
     pub use_hue_ramp: u32,
     pub bloom_gain: f32,
     pub erode_threshold: f32,
@@ -335,6 +417,7 @@ impl From<&SoftParticleExt> for SoftParticleUniform {
             hue0: ext.hue0,
             hue1: ext.hue1,
             hue2: ext.hue2,
+            hue3: ext.hue3,
             use_hue_ramp: ext.use_hue_ramp,
             bloom_gain: ext.bloom_gain,
             erode_threshold: ext.erode_threshold,
@@ -473,6 +556,15 @@ pub struct IgnoreExternalProjectors;
 pub struct ProjectorSurfaceMask {
     pub speed_tree: bool,
     pub water: bool,
+}
+
+/// Per-frame UV scroll/tile parameters for a single-pass projector `_layer1`.
+#[derive(Component, Clone, Copy)]
+pub struct FxProjectorLayer1Scroll {
+    pub u_scroll: f32,
+    pub v_scroll: f32,
+    pub u_tile: f32,
+    pub v_tile: f32,
 }
 
 

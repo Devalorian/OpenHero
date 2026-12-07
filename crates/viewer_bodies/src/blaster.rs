@@ -242,7 +242,8 @@ impl BlasterBatchSystem {
                 mat.extension.hue0 = config.hue0;
                 mat.extension.hue1 = config.hue1;
                 mat.extension.hue2 = config.hue2;
-                mat.extension.bloom_gain = config.bloom_gain;
+                let (base_w, bloom_w) = crate::fx::pack_bloom_material_params(3, true);
+                mat.extension.bloom_gain = config.bloom_gain * (base_w + bloom_w * 0.5);
                 mat.extension.use_procedural = u32::from(config.texture.is_none());
             }
         }
@@ -403,7 +404,10 @@ impl BlasterBatchSystem {
                         hue0: cfg.hue0,
                         hue1: cfg.hue1,
                         hue2: cfg.hue2,
-                        bloom_gain: cfg.bloom_gain,
+                        bloom_gain: {
+                            let (base_w, bloom_w) = crate::fx::pack_bloom_material_params(3, true);
+                            cfg.bloom_gain * (base_w + bloom_w * 0.5)
+                        },
                         alpha_cutoff: 0.0079,
                         use_procedural: u32::from(cfg.texture.is_none()),
                     },

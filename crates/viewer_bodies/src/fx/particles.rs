@@ -376,10 +376,13 @@ pub(super) struct BatchedParticle {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ParticleBatchKey {
     pub(super) texture: AssetId<Image>,
-    pub(super) additive: bool,
+    pub(super) blend_mode: u8,
     pub(super) cull_back: bool,
     pub(super) fog_enabled: bool,
     pub(super) depth_bias_bits: u32,
+    pub(super) soft_depth_bits: u32,
+    pub(super) soft_sharpness_bits: u32,
+    pub(super) bloom_gain_bits: u32,
     pub(super) hue_hash: u64,
     pub(super) lit_bits: u32,
 }
@@ -409,21 +412,26 @@ impl FxParticleBatches {
     pub(super) fn push(
         &mut self,
         texture: &Handle<Image>,
-        additive: bool,
+        alpha_mode: AlphaMode,
+        blend_mode: u8,
         cull_back: bool,
         fog_enabled: bool,
         depth_bias: f32,
-        hue_stops: Option<(Vec4, Vec4, Vec4)>,
+        soft_depth: f32,
+        soft_sharpness: f32,
+        bloom_gain: f32,
+        hue_stops: Option<(Vec4, Vec4, Vec4, Vec4)>,
         lit_intensity: f32,
         particle: BatchedParticle,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         soft_materials: &mut Assets<SoftParticleMaterial>,
     ) {
-        let hue_hash = hue_stops.map_or(0u64, |(h0, h1, h2)| {
+        let hue_hash = hue_stops.map_or(0u64, |(h0, h1, h2, h3)| {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for f in [
-                h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w,
+                h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w, h3.x,
+                h3.y, h3.z, h3.w,
             ] {
                 h ^= f.to_bits() as u64;
                 h = h.wrapping_mul(0x0100_0000_01b3);
@@ -432,22 +440,27 @@ impl FxParticleBatches {
         });
         let key = ParticleBatchKey {
             texture: texture.id(),
-            additive,
+            blend_mode,
             cull_back,
             fog_enabled,
             depth_bias_bits: depth_bias.to_bits(),
+            soft_depth_bits: soft_depth.to_bits(),
+            soft_sharpness_bits: soft_sharpness.to_bits(),
+            bloom_gain_bits: bloom_gain.to_bits(),
             hue_hash,
             lit_bits: lit_intensity.to_bits(),
         };
-        let (use_hue_ramp, hue0, hue1, hue2) = match hue_stops {
-            Some((h0, h1, h2)) => (1u32, h0, h1, h2),
+        let (use_hue_ramp, hue0, hue1, hue2, hue3) = match hue_stops {
+            Some((h0, h1, h2, h3)) => (1u32, h0, h1, h2, h3),
             None => (
                 0u32,
                 Vec4::new(0.0, 0.0, 0.0, 0.0),
                 Vec4::new(0.5, 0.5, 0.5, 0.5),
                 Vec4::new(1.0, 1.0, 1.0, 1.0),
+                Vec4::ZERO,
             ),
         };
+        let is_additive = u32::from(blend_mode == 1);
         let batch = self.batches.entry(key).or_insert_with(|| {
             let mut mesh = Mesh::new(
                 bevy::mesh::PrimitiveTopology::TriangleList,
@@ -468,11 +481,7 @@ impl FxParticleBatches {
                     emissive: LinearRgba::BLACK,
                     unlit: true,
                     fog_enabled,
-                    alpha_mode: if additive {
-                        AlphaMode::Add
-                    } else {
-                        AlphaMode::Blend
-                    },
+                    alpha_mode,
                     depth_bias,
                     cull_mode: if cull_back {
                         Some(bevy::render::render_resource::Face::Back)
@@ -482,9 +491,9 @@ impl FxParticleBatches {
                     ..default()
                 },
                 extension: SoftParticleExt {
-                    max_depth: 0.0,
-                    is_additive: u32::from(additive),
-                    sharpness: 1.0,
+                    max_depth: soft_depth,
+                    is_additive,
+                    sharpness: soft_sharpness,
                     blur_factor: 0.0,
                     normal_curvature: 0.0,
                     reflect_strength: 0.0,
@@ -495,8 +504,9 @@ impl FxParticleBatches {
                     hue0,
                     hue1,
                     hue2,
+                    hue3,
                     use_hue_ramp,
-                    bloom_gain: 1.0,
+                    bloom_gain,
                     erode_threshold: 0.0,
                     lit_intensity,
                     mask_texture: None,

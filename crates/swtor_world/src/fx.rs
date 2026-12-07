@@ -692,6 +692,8 @@ pub struct ResolvedProjectorLayer {
     pub color: Curve<[f32; 4]>,
     pub color_intensity: f32,
     pub additive: bool,
+    /// Layer 1 blend mode (`0 = ADD`, `1 = ALPHABLEND`, `2 = MULT`).
+    pub blend_mode: u32,
     pub u_scroll: f32,
     pub v_scroll: f32,
     pub u_tile: f32,
@@ -3758,6 +3760,12 @@ where
                     color: col1,
                     color_intensity: int1,
                     additive: l1.additive,
+                    blend_mode: match l1.blend_mode.trim().to_ascii_uppercase().as_str() {
+                        "ADD" | "ADDITIVE" | "0" => 0,
+                        "MULT" | "MULTIPLY" | "2" => 2,
+                        "ALPHA" | "ALPHABLEND" | "BLEND" | "1" => 1,
+                        _ => if l1.additive { 0 } else { 1 },
+                    },
                     u_scroll: l1.u_scroll_rate,
                     v_scroll: l1.v_scroll_rate,
                     u_tile: l1.u_tile_rate.max(0.01),

@@ -927,13 +927,9 @@ pub(super) fn spawn_emitter_node(
     };
     let is_continuous = e.emit_frequency > 0.0 && e.emit_frequency < 1.5;
     let c0 = e.color.sample(0.0);
-    let alpha_mode = if e.additive {
-        AlphaMode::Add
-    } else if e.src_one {
-        AlphaMode::Premultiplied
-    } else {
-        AlphaMode::Blend
-    };
+    let (alpha_mode, blend_tag) =
+        particle_alpha_mode(e.source_blend, e.dest_blend, e.additive, e.src_one);
+    let bloom_gain = bloom_hdr_weight(e.bloom_mode, true);
     let uv_transform = flipbook_uv(
         e.grid,
         eff_texture_number,
@@ -1138,7 +1134,7 @@ pub(super) fn spawn_emitter_node(
         if use_batched_burst
             && let Some(style) = &batched_style
         {
-            let batch_hue = e.hue_ramp.as_ref().map(curve_to_three_hue_stops);
+            let batch_hue = e.hue_ramp.as_ref().map(curve_to_four_hue_stops);
             let batch_lit = if e.use_lighting && !e.additive {
                 e.light_multiplier.clamp(0.25, 4.0)
             } else {
@@ -1146,10 +1142,14 @@ pub(super) fn spawn_emitter_node(
             };
             particle_batches.push(
                 &tex,
-                e.additive,
+                alpha_mode,
+                blend_tag,
                 !e.back_face,
                 e.fog_enabled,
                 mat_depth_bias,
+                e.soft_particle_depth,
+                e.soft_particle_sharpness,
+                bloom_gain,
                 batch_hue,
                 batch_lit,
                 BatchedParticle {
@@ -1210,16 +1210,17 @@ pub(super) fn spawn_emitter_node(
             BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                 base: base_mat,
                 extension: {
-                    let (use_hue, hue0, hue1, hue2) = match e.hue_ramp.as_ref() {
+                    let (use_hue, hue0, hue1, hue2, hue3) = match e.hue_ramp.as_ref() {
                         Some(ramp) => {
-                            let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
-                            (1u32, h0, h1, h2)
+                            let (h0, h1, h2, h3) = curve_to_four_hue_stops(ramp);
+                            (1u32, h0, h1, h2, h3)
                         }
                         None => (
                             0u32,
                             Vec4::new(0.0, 0.0, 0.0, 0.0),
                             Vec4::new(0.5, 0.5, 0.5, 0.5),
                             Vec4::new(1.0, 1.0, 1.0, 1.0),
+                            Vec4::ZERO,
                         ),
                     };
                     let mask_mode = if gpu_mask_tex.is_some() {
@@ -1251,8 +1252,9 @@ pub(super) fn spawn_emitter_node(
                         hue0,
                         hue1,
                         hue2,
+                        hue3,
                         use_hue_ramp: use_hue,
-                        bloom_gain: 1.0,
+                        bloom_gain,
                         erode_threshold: init_erode,
                         lit_intensity,
                         mask_texture: gpu_mask_tex.clone(),
