@@ -435,12 +435,6 @@ pub fn step_fx(
                 beam.uv_offset = (beam.uv_offset + 0.25).fract();
             }
         }
-        let scroll = if beam.eval_uv_scroll_per_frame {
-            beam.uv_scroll_rate * (beam.age - beam.start_delay)
-        } else {
-            0.0
-        };
-        let uv_v_offset = beam.uv_offset + scroll;
         let beam_tint = if let Some(dc) = &beam.dynamic_color {
             let c = dc.sample_at(beam.dyn_color_age, beam.duration);
             if beam.additive {
@@ -466,81 +460,89 @@ pub fn step_fx(
         } else {
             beam.cpoint_recreate_time
         };
-        if beam.jolt_timer >= rebuild_interval {
+        let regen = beam.jolt_timer >= rebuild_interval;
+        if regen {
             beam.jolt_timer = 0.0;
             beam.seed = beam.seed.wrapping_add(1);
             if beam.reset_dynamic_color_on_regen {
                 beam.dyn_color_age = 0.0;
             }
-            let from = beam
-                .from_entity
-                .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
-                .unwrap_or(beam.from_pos);
-            let to = beam
-                .to_entity
-                .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
-                .unwrap_or(beam.to_pos);
-            beam.from_pos = from;
-            beam.to_pos = to;
-            if let Some(light_ent) = beam.linked_light {
-                let mid = (from + to) * 0.5;
-                commands.queue(move |world: &mut World| {
-                    if let Ok(mut e) = world.get_entity_mut(light_ent)
-                        && let Some(mut tf) = e.get_mut::<Transform>()
-                    {
-                        tf.translation = mid;
-                    }
-                });
-            }
+        }
+        let from = beam
+            .from_entity
+            .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
+            .unwrap_or(beam.from_pos);
+        let to = beam
+            .to_entity
+            .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
+            .unwrap_or(beam.to_pos);
+        beam.from_pos = from;
+        beam.to_pos = to;
+        if let Some(light_ent) = beam.linked_light {
+            let mid = (from + to) * 0.5;
+            commands.queue(move |world: &mut World| {
+                if let Ok(mut e) = world.get_entity_mut(light_ent)
+                    && let Some(mut tf) = e.get_mut::<Transform>()
+                {
+                    tf.translation = mid;
+                }
+            });
         }
         let beam_tex = materials
             .get(&beam.material)
             .and_then(|m| m.base_color_texture.clone());
-        let (b_pos, b_norm, b_uv, b_col, b_idx) = build_lightning_strip_data(
-            beam.from_pos,
-            beam.to_pos,
+        let b = &mut *beam;
+        let (b_pos, b_norm, b_uv, b_col, b_idx) = step_lightning_node(
+            &mut b.cpoints,
+            &mut b.uv_scroll_offset,
+            &mut b.seed,
+            regen,
+            dt,
+            b.from_pos,
+            b.to_pos,
             cam_pos,
-            beam.width,
-            beam.width_shape.as_ref(),
-            beam.tile_dist,
-            beam.envelope_min_radius,
-            beam.envelope_max_radius,
-            beam.envelope_length,
-            beam.envelope_shape.as_ref(),
-            beam.cpoint_tension,
-            beam.envelope_width_amt,
-            beam.envelope_height_amt,
-            beam.envelope_depth_amt,
-            beam.tessellation_dist,
-            beam.cpoint_spacing,
-            (beam.cpoint_rise_per_sec * beam.age).clamp(-1.5, 1.5),
-            (beam.cpoint_travel_dist_per_sec * beam.age).clamp(-1.5, 1.5),
-            beam.cpoint_simulation_influence.as_ref(),
-            if beam.eval_cpoint_rotate_per_frame {
-                (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians()
-            } else {
-                0.0
-            },
-            beam.random_width_percent,
-            beam.color.as_ref(),
-            beam.color_ramp_start,
-            beam.color_range,
-            uv_v_offset,
+            b.min_width,
+            b.max_width,
+            b.width_shape.as_ref(),
+            b.tile_dist,
+            b.envelope_min_radius,
+            b.envelope_max_radius,
+            b.envelope_length,
+            b.envelope_shape.as_ref(),
+            b.cpoint_tension,
+            b.envelope_width_amt,
+            b.envelope_height_amt,
+            b.envelope_depth_amt,
+            b.tessellation_dist,
+            b.cpoint_spacing,
+            b.cpoint_rise_per_sec,
+            b.cpoint_travel_dist_per_sec,
+            b.cpoint_simulation_influence.as_ref(),
+            b.cpoint_rotate_deg_per_sec,
+            b.eval_cpoint_rotate_per_frame,
+            b.random_width_percent,
+            b.color.as_ref(),
+            b.color_ramp_start,
+            b.color_range,
+            b.uv_scroll_rate,
+            b.eval_uv_scroll_per_frame,
+            b.uv_offset,
             beam_tint,
-            beam.seed,
         );
-        lightning_batches.submit(
-            beam_tex.as_ref(),
-            beam.additive,
-            &b_pos,
-            &b_norm,
-            &b_uv,
-            &b_col,
-            &b_idx,
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-        );
+        if !b_pos.is_empty() {
+            lightning_batches.submit(
+                beam_tex.as_ref(),
+                b.additive,
+                &b_pos,
+                &b_norm,
+                &b_uv,
+                &b_col,
+                &b_idx,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+            );
+        }
     }
 
     for (entity, mut ce) in &mut cont_emitters {
@@ -963,7 +965,14 @@ pub fn step_fx(
             if trail.add_rate > 1e-4 {
                 trail.add_accum = 0.0;
             }
-            let (base, tip) = if trail.is_blade {
+            let (base, tip) = if let (Some(v1), Some(v2)) = (trail.vertex1, trail.vertex2)
+                && !trail.is_blade
+            {
+                (
+                    xf.transform_point(Vec3::from_array(v1)),
+                    xf.transform_point(Vec3::from_array(v2)),
+                )
+            } else if trail.is_blade {
                 let c = xf.translation();
                 let half = (trail.width * 0.5).clamp(0.25, 0.75);
                 let up = *xf.up() * half;
@@ -974,7 +983,15 @@ pub fn step_fx(
                 (b - *xf.up() * half, b + *xf.up() * half)
             };
             trail.samples.push((base, tip, age));
-            if trail.secondary_width > 0.0 {
+            if let (Some(sv1), Some(sv2)) = (trail.secondary_vertex1, trail.secondary_vertex2)
+                && !trail.is_blade
+            {
+                trail.secondary_samples.push((
+                    xf.transform_point(Vec3::from_array(sv1)),
+                    xf.transform_point(Vec3::from_array(sv2)),
+                    age,
+                ));
+            } else if trail.secondary_width > 0.0 {
                 let c = xf.translation();
                 let half_sec = (trail.secondary_width * 0.5).clamp(0.02, 2.5);
                 let right = *xf.right() * half_sec;

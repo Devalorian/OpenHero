@@ -7,7 +7,9 @@
 
 use bevy::prelude::*;
 use fmt_swtor::fxspec::Curve;
-use swtor_world::fx::{CollisionResponse, EmitterShape, OrientationAxis, TransformCurve};
+use swtor_world::fx::{
+    CollisionResponse, EmitterShape, FollowAxisMode, OrientationAxis, TransformCurve,
+};
 
 /// Result of a single particle physics step.
 #[derive(Debug, Clone, Copy)]
@@ -711,22 +713,61 @@ pub struct MoverStepResult {
     pub arrived: bool,
 }
 
-/// Advances a projectile mover node toward `dest`, honoring velocity-curve
-/// deceleration, per-axis speed and lock flags, max drift distance, and
-/// shortest-angle wrapped drift clamps and rotation speed.
+/// Wraps angular difference `(a - bound)` via `atan2(sin, cos)` (`FxFollowerFaderWorker::ClampAngle`).
+#[inline]
+pub fn clamp_angle_rad(a: f32, bound: f32) -> f32 {
+    let diff = a - bound;
+    diff.sin().atan2(diff.cos())
+}
+
+/// Evaluates `FxFollowerFaderWorker::StepAxis` for one axis.
+#[inline]
+pub fn step_follower_axis(
+    cur: f32,
+    target: f32,
+    base_velocity: f32,
+    velocity_curve: Option<TransformCurve>,
+    velocity_curve_radius: f32,
+    max_drift: f32,
+    dt: f32,
+) -> f32 {
+    let delta = target - cur;
+    let dist_sq = delta * delta;
+    let mut vel = base_velocity;
+    if let Some(curve) = velocity_curve
+        && velocity_curve_radius > 1e-5
+    {
+        let t = (delta.abs() / velocity_curve_radius).min(1.0);
+        vel = eval_transform_curve(t, curve) * base_velocity;
+    }
+    let step = vel * dt;
+    if step * step >= dist_sq {
+        target
+    } else if max_drift > 1e-5 && dist_sq >= max_drift * max_drift {
+        target - delta.signum() * max_drift
+    } else {
+        cur + delta.signum() * step
+    }
+}
+
+/// Advances a projectile/follower mover node toward `dest`, honoring all four
+/// per-axis follow modes (`Off`, `Snap`, `VelocityFollow`, `OffsetFollow`),
+/// per-axis `StepAxis` velocity curves, max drift distance, and `atan2(sin, cos)`
+/// wrapped drift clamps and rotation speed.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_mover_step(
     current_pos: Vec3,
     current_rot: Quat,
     dest: Vec3,
+    prev_dest: Option<Vec3>,
     speed: f32,
     tolerance: f32,
-    velocity_curve: Option<TransformCurve>,
-    velocity_curve_radius: f32,
+    move_modes: [FollowAxisMode; 3],
+    velocity_curves: [Option<TransformCurve>; 3],
+    velocity_curve_radii: [f32; 3],
     move_speed: [f32; 3],
-    move_mode_none: [bool; 3],
     max_drift_distance: [f32; 3],
-    rotation_mode_none: bool,
+    rot_modes: [FollowAxisMode; 3],
     rotation_speed: f32,
     drift_min_deg: [f32; 3],
     drift_max_deg: [f32; 3],
@@ -734,16 +775,28 @@ pub fn eval_mover_step(
 ) -> MoverStepResult {
     let delta = dest - current_pos;
     let dist = delta.length();
-    let vel_mult = if let Some(vc) = velocity_curve
-        && velocity_curve_radius > 0.05
-        && dist < velocity_curve_radius
+    let has_axis_speed = move_speed[0] > 1e-3 || move_speed[1] > 1e-3 || move_speed[2] > 1e-3;
+    let all_velocity_follow = move_modes.iter().all(|&m| m == FollowAxisMode::VelocityFollow);
+    if !has_axis_speed && all_velocity_follow {
+        let vel_mult = if let Some(vc) = velocity_curves[0].or(velocity_curves[1]).or(velocity_curves[2])
+            && let Some(rad) = velocity_curve_radii.into_iter().find(|&r| r > 0.05)
+            && dist < rad
+        {
+            eval_transform_curve((dist / rad).min(1.0), vc)
+        } else {
+            1.0
+        };
+        let step = speed * vel_mult * dt;
+        if dist <= step.max(tolerance.max(0.15)) {
+            return MoverStepResult {
+                pos: dest,
+                rot: current_rot,
+                arrived: true,
+            };
+        }
+    } else if dist <= tolerance.max(0.15)
+        && move_modes.iter().any(|&m| m == FollowAxisMode::VelocityFollow)
     {
-        eval_transform_curve((dist / velocity_curve_radius).clamp(0.05, 1.0), vc).clamp(0.1, 1.0)
-    } else {
-        1.0
-    };
-    let step = speed * vel_mult * dt;
-    if dist <= step.max(tolerance.max(0.15)) {
         return MoverStepResult {
             pos: dest,
             rot: current_rot,
@@ -752,71 +805,73 @@ pub fn eval_mover_step(
     }
 
     let mut next_pos = current_pos;
-    let has_axis_speed = move_speed[0] > 1e-3 || move_speed[1] > 1e-3 || move_speed[2] > 1e-3;
-    if has_axis_speed {
-        let sx = if move_speed[0] > 1e-3 { move_speed[0] } else { speed } * vel_mult * dt;
-        let sy = if move_speed[1] > 1e-3 { move_speed[1] } else { speed } * vel_mult * dt;
-        let sz = if move_speed[2] > 1e-3 { move_speed[2] } else { speed } * vel_mult * dt;
-        if !move_mode_none[0] {
-            next_pos.x += delta.x.clamp(-sx, sx);
-        }
-        if !move_mode_none[1] {
-            next_pos.y += delta.y.clamp(-sy, sy);
-        }
-        if !move_mode_none[2] {
-            next_pos.z += delta.z.clamp(-sz, sz);
-        }
-    } else {
-        let dir = delta / dist;
-        if !move_mode_none[0] {
-            next_pos.x += dir.x * step;
-        }
-        if !move_mode_none[1] {
-            next_pos.y += dir.y * step;
-        }
-        if !move_mode_none[2] {
-            next_pos.z += dir.z * step;
-        }
-    }
+    let dest_delta = prev_dest.map(|p| dest - p).unwrap_or(Vec3::ZERO);
     for axis in 0..3 {
-        let lim = max_drift_distance[axis];
-        if lim > 1e-3 {
-            let d = next_pos[axis] - dest[axis];
-            if d.abs() > lim {
-                next_pos[axis] = dest[axis] + d.clamp(-lim, lim);
+        match move_modes[axis] {
+            FollowAxisMode::Off => {}
+            FollowAxisMode::Snap => {
+                next_pos[axis] = dest[axis];
+            }
+            FollowAxisMode::OffsetFollow => {
+                next_pos[axis] += dest_delta[axis];
+            }
+            FollowAxisMode::VelocityFollow => {
+                let axis_spd = if has_axis_speed {
+                    if move_speed[axis] > 1e-3 {
+                        move_speed[axis]
+                    } else {
+                        speed
+                    }
+                } else if dist > 1e-5 {
+                    speed * (delta[axis].abs() / dist)
+                } else {
+                    speed
+                };
+                next_pos[axis] = step_follower_axis(
+                    current_pos[axis],
+                    dest[axis],
+                    axis_spd,
+                    velocity_curves[axis],
+                    velocity_curve_radii[axis],
+                    max_drift_distance[axis],
+                    dt,
+                );
             }
         }
     }
 
     let mut next_rot = current_rot;
-    if !rotation_mode_none {
+    let rot_active = rot_modes.iter().any(|&m| m != FollowAxisMode::Off);
+    if rot_active && dist > 1e-5 {
         let dir = delta / dist;
         let mut target_rot = Transform::from_translation(next_pos)
             .looking_to(-dir, Vec3::Y)
             .rotation;
-        if drift_min_deg.iter().any(|&v| v.abs() > 1e-3)
-            || drift_max_deg.iter().any(|&v| v.abs() > 1e-3)
-        {
-            let (mut y, mut x, mut z) = target_rot.to_euler(EulerRot::YXZ);
-            let (cy, cx, cz) = current_rot.to_euler(EulerRot::YXZ);
-            if drift_min_deg[0].abs() > 1e-3 || drift_max_deg[0].abs() > 1e-3 {
-                let dx = eval_shortest_angle_delta_rad(cx, x)
-                    .clamp(drift_min_deg[0].to_radians(), drift_max_deg[0].to_radians());
-                x = cx + dx;
-            }
-            if drift_min_deg[1].abs() > 1e-3 || drift_max_deg[1].abs() > 1e-3 {
-                let dy = eval_shortest_angle_delta_rad(cy, y)
-                    .clamp(drift_min_deg[1].to_radians(), drift_max_deg[1].to_radians());
-                y = cy + dy;
-            }
-            if drift_min_deg[2].abs() > 1e-3 || drift_max_deg[2].abs() > 1e-3 {
-                let dz = eval_shortest_angle_delta_rad(cz, z)
-                    .clamp(drift_min_deg[2].to_radians(), drift_max_deg[2].to_radians());
-                z = cz + dz;
-            }
-            target_rot = Quat::from_euler(EulerRot::YXZ, y, x, z);
+        let (mut y, mut x, mut z) = target_rot.to_euler(EulerRot::YXZ);
+        let (cy, cx, cz) = current_rot.to_euler(EulerRot::YXZ);
+        if rot_modes[0] == FollowAxisMode::Off {
+            x = cx;
+        } else if drift_min_deg[0].abs() > 1e-3 || drift_max_deg[0].abs() > 1e-3 {
+            let dx = clamp_angle_rad(x, cx)
+                .clamp(drift_min_deg[0].to_radians(), drift_max_deg[0].to_radians());
+            x = cx + dx;
         }
-        if rotation_speed > 1e-3 {
+        if rot_modes[1] == FollowAxisMode::Off {
+            y = cy;
+        } else if drift_min_deg[1].abs() > 1e-3 || drift_max_deg[1].abs() > 1e-3 {
+            let dy = clamp_angle_rad(y, cy)
+                .clamp(drift_min_deg[1].to_radians(), drift_max_deg[1].to_radians());
+            y = cy + dy;
+        }
+        if rot_modes[2] == FollowAxisMode::Off {
+            z = cz;
+        } else if drift_min_deg[2].abs() > 1e-3 || drift_max_deg[2].abs() > 1e-3 {
+            let dz = clamp_angle_rad(z, cz)
+                .clamp(drift_min_deg[2].to_radians(), drift_max_deg[2].to_radians());
+            z = cz + dz;
+        }
+        target_rot = Quat::from_euler(EulerRot::YXZ, y, x, z);
+        if rotation_speed > 1e-3 && !rot_modes.iter().all(|&m| m == FollowAxisMode::Snap) {
             let max_angle = (rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
             let angle = current_rot.angle_between(target_rot);
             let frac = if angle > 1e-4 {

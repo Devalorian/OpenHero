@@ -197,12 +197,32 @@ struct BlasterBatch {
     last_vert_count: usize,
 }
 
+/// Formats the canonical blaster material name (`BlasterMaterial_%d_%.1f`,
+/// fallback `BlasterMaterial_errorMaterial`).
+pub fn blaster_material_name(config_id: u64, speed_he: f32) -> String {
+    if config_id == 0 {
+        "BlasterMaterial_errorMaterial".to_string()
+    } else {
+        format!("BlasterMaterial_{config_id}_{speed_he:.1}")
+    }
+}
+
+/// Debug toggles matching SWTOR's `BlastersDrawErrorMaterial`,
+/// `BlastersDrawMuzzleLocators`, and `BlastersPause`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlasterDebugFlags {
+    pub draw_error_material: bool,
+    pub draw_muzzle_locators: bool,
+    pub pause: bool,
+}
+
 /// Pooled batched blaster bolt renderer and flight manager.
 #[derive(Resource, Default)]
 pub struct BlasterBatchSystem {
     configs: HashMap<u64, BlasterVisualConfig>,
     batches: HashMap<u64, BlasterBatch>,
     bolts: Vec<ActiveBlasterBolt>,
+    pub debug: BlasterDebugFlags,
 }
 
 impl BlasterBatchSystem {
@@ -319,6 +339,9 @@ impl BlasterBatchSystem {
         materials: &mut Assets<BlasterBoltMaterial>,
     ) {
         self.ensure_default_configs();
+        if self.debug.pause {
+            return;
+        }
 
         // Advance bolts and drop any that have reached their target.
         self.bolts.retain_mut(|bolt| {

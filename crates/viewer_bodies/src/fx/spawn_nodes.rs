@@ -178,14 +178,15 @@ pub(super) fn spawn_dummy_node(
             speed: d.speed,
             tolerance: d.tolerance,
             move_speed: d.move_speed,
-            move_mode_none: d.move_mode_none,
+            move_modes: d.move_modes,
             max_drift_distance: d.max_drift_distance,
             drift_min: d.drift_min,
             drift_max: d.drift_max,
-            rotation_mode_none: d.rotation_mode_none,
-            velocity_curve: d.velocity_curve,
-            velocity_curve_radius: d.velocity_curve_radius,
+            rot_modes: d.rot_modes,
+            velocity_curves: d.velocity_curves,
+            velocity_curve_radii: d.velocity_curve_radii,
             rotation_speed: d.rotation_speed,
+            prev_dest: None,
         });
     }
 }
@@ -544,7 +545,14 @@ pub(super) fn spawn_model_node(
                     duration: m.duration,
                     base_pos: piece_tf.translation,
                     base_scale: Vec3::from_array(m.scale)
-                        * if m.use_group_scale { 1.0 } else { 1.0 },
+                        * if m.use_group_scale {
+                            parent_ent
+                                .and_then(|pe| places.get(pe).ok())
+                                .map(|pxf| pxf.to_scale_rotation_translation().0)
+                                .unwrap_or(Vec3::ONE)
+                        } else {
+                            Vec3::ONE
+                        },
                     velocity: piece_vel,
                     delta_rot_3d: Vec3::from_array(m.delta_rot_3d),
                     delta_rot_local: m.delta_rot_local,
@@ -768,6 +776,18 @@ pub(super) fn spawn_emitter_node(
                     } else {
                         0.0
                     },
+                    vertex1: e.trail_vertex1,
+                    vertex2: e.trail_vertex2,
+                    secondary_vertex1: if e.do_secondary_trail && !is_blade {
+                        e.secondary_trail_vertex1
+                    } else {
+                        None
+                    },
+                    secondary_vertex2: if e.do_secondary_trail && !is_blade {
+                        e.secondary_trail_vertex2
+                    } else {
+                        None
+                    },
                     caster: caster_entity,
                     follow,
                     is_blade,
@@ -938,10 +958,17 @@ pub(super) fn spawn_emitter_node(
         Vec3::ONE
     };
     let s0 = e.size.sample(0.0).max(0.01);
-    let group_scale = if e.use_group_scale { 1.0 } else { 1.0 };
-    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0] * body_scale.x * group_scale)
+    let group_scale_vec = if e.use_group_scale {
+        parent_ent
+            .and_then(|pe| places.get(pe).ok())
+            .map(|pxf| pxf.to_scale_rotation_translation().0)
+            .unwrap_or(Vec3::ONE)
+    } else {
+        Vec3::ONE
+    };
+    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0] * body_scale.x * group_scale_vec.x)
         .clamp(0.01, 8192.0);
-    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1] * body_scale.y * group_scale)
+    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1] * body_scale.y * group_scale_vec.y)
         .clamp(0.01, 8192.0);
     let weapon_tint = if e.wind_color_variation > 1e-4 {
         let wv = (1.0 - e.wind_color_variation.clamp(0.0, 0.5) * 0.2).clamp(0.5, 1.0);

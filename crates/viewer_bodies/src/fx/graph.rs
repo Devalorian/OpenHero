@@ -107,14 +107,15 @@ pub(super) struct ActiveMover {
     pub(super) speed: f32,
     pub(super) tolerance: f32,
     pub(super) move_speed: [f32; 3],
-    pub(super) move_mode_none: [bool; 3],
+    pub(super) move_modes: [swtor_world::fx::FollowAxisMode; 3],
     pub(super) max_drift_distance: [f32; 3],
     pub(super) drift_min: [f32; 3],
     pub(super) drift_max: [f32; 3],
-    pub(super) rotation_mode_none: bool,
-    pub(super) velocity_curve: Option<TransformCurve>,
-    pub(super) velocity_curve_radius: f32,
+    pub(super) rot_modes: [swtor_world::fx::FollowAxisMode; 3],
+    pub(super) velocity_curves: [Option<TransformCurve>; 3],
+    pub(super) velocity_curve_radii: [f32; 3],
     pub(super) rotation_speed: f32,
+    pub(super) prev_dest: Option<Vec3>,
 }
 
 pub(super) struct ActiveTransformer {
@@ -983,19 +984,21 @@ pub fn step_fx_instances(
                     tf.translation,
                     tf.rotation,
                     dest,
+                    m.prev_dest,
                     m.speed,
                     m.tolerance,
-                    m.velocity_curve,
-                    m.velocity_curve_radius,
+                    m.move_modes,
+                    m.velocity_curves,
+                    m.velocity_curve_radii,
                     m.move_speed,
-                    m.move_mode_none,
                     m.max_drift_distance,
-                    m.rotation_mode_none,
+                    m.rot_modes,
                     m.rotation_speed,
                     m.drift_min,
                     m.drift_max,
                     dt,
                 );
+                m.prev_dest = Some(dest);
                 tf.translation = res.pos;
                 tf.rotation = res.rot;
                 if res.arrived {
@@ -1952,7 +1955,14 @@ pub fn step_fx_instances(
                                 } else {
                                     AttachTarget::Caster
                                 };
-                                find_attach(tgt, "", inst.caster, inst.target, &bodies, &places)
+                                find_attach(
+                                    tgt,
+                                    &att.attach_bone,
+                                    inst.caster,
+                                    inst.target,
+                                    &bodies,
+                                    &places,
+                                )
                                     .map(|(p, j, b, r)| (j.unwrap_or(b), Some((p, r))))
                             } else {
                                 inst.nodes

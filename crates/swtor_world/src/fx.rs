@@ -232,6 +232,26 @@ pub struct ResolvedGroup {
     pub time_out: f32,
 }
 
+/// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
+/// `2 = velocity-limited follow`, `3 = offset/delta-relative follow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowAxisMode {
+    Off = 0,
+    Snap = 1,
+    #[default]
+    VelocityFollow = 2,
+    OffsetFollow = 3,
+}
+
+fn parse_follow_axis_mode(raw: &str) -> FollowAxisMode {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "NONE" | "OFF" | "0" => FollowAxisMode::Off,
+        "MATCH" | "SNAP" | "1" => FollowAxisMode::Snap,
+        "OFFSET" | "DELTA" | "3" => FollowAxisMode::OffsetFollow,
+        _ => FollowAxisMode::VelocityFollow,
+    }
+}
+
 /// A resolved live dummy scene-graph node (`DUMMY_EMITTER` or `fxtemplate_dummy_*.prt`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDummy {
@@ -248,12 +268,16 @@ pub struct ResolvedDummy {
     pub tolerance: f32,
     pub move_speed: [f32; 3],
     pub move_mode_none: [bool; 3],
+    pub move_modes: [FollowAxisMode; 3],
     pub max_drift_distance: [f32; 3],
     pub drift_min: [f32; 3],
     pub drift_max: [f32; 3],
     pub rotation_mode_none: bool,
+    pub rot_modes: [FollowAxisMode; 3],
     pub velocity_curve: Option<TransformCurve>,
+    pub velocity_curves: [Option<TransformCurve>; 3],
     pub velocity_curve_radius: f32,
+    pub velocity_curve_radii: [f32; 3],
     pub rotation_speed: f32,
     pub offset: [f32; 3],
     pub rotation: [f32; 3],
@@ -276,6 +300,7 @@ pub struct ResolvedAttacher {
     pub owner_name: String,
     pub attach_this: String,
     pub attach_to: String,
+    pub attach_bone: String,
     pub when_to_start: FxTrigger,
     pub start_fx_name: String,
     pub start_delay: f32,
@@ -477,6 +502,10 @@ pub struct ResolvedEmitter {
     pub trail_color_tail: [f32; 4],
     pub trail_width: f32,
     pub secondary_trail_width: f32,
+    pub trail_vertex1: Option<[f32; 3]>,
+    pub trail_vertex2: Option<[f32; 3]>,
+    pub secondary_trail_vertex1: Option<[f32; 3]>,
+    pub secondary_trail_vertex2: Option<[f32; 3]>,
     /// Soft-particle intersection fade distance in metres (from `.SoftParticle_MaxDepth`).
     pub soft_particle_depth: f32,
     /// Soft-particle contrast/sharpness exponent (from `.SoftParticle_Sharpness`).
@@ -536,6 +565,10 @@ pub struct ResolvedTransformer {
     pub start_scale: [f32; 3],
     pub target_scale: [f32; 3],
     pub offset_scale: [f32; 3],
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub target_loc: String,
+    pub target_loc_bone: String,
 }
 
 /// A resolved `_fxTransformArcList` parabolic arc from caster to target.
@@ -777,6 +810,8 @@ pub struct ResolvedLightning {
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub width: f32,
+    pub min_width: f32,
+    pub max_width: f32,
     pub width_shape: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
     pub color_ramp_start: f32,
@@ -1360,12 +1395,16 @@ pub fn resolve_projectile_fallback(
         tolerance: 0.15,
         move_speed: [0.0; 3],
         move_mode_none: [false; 3],
+        move_modes: [FollowAxisMode::VelocityFollow; 3],
         max_drift_distance: [0.0; 3],
         drift_min: [0.0; 3],
         drift_max: [0.0; 3],
         rotation_mode_none: false,
+        rot_modes: [FollowAxisMode::VelocityFollow; 3],
         velocity_curve: None,
+        velocity_curves: [None; 3],
         velocity_curve_radius: 0.0,
+        velocity_curve_radii: [0.0; 3],
         rotation_speed: 0.0,
         offset: [0.0; 3],
         rotation: [0.0; 3],
@@ -1557,6 +1596,10 @@ pub fn resolve_projectile_fallback(
         trail_color_tail: tint,
         trail_width: 0.12,
         secondary_trail_width: 0.0,
+        trail_vertex1: None,
+        trail_vertex2: None,
+        secondary_trail_vertex1: None,
+        secondary_trail_vertex2: None,
         soft_particle_depth: 0.0,
         soft_particle_sharpness: 0.5,
         draw_order: 0,
@@ -1841,7 +1884,7 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         asset_name: tr.asset_name.clone(),
         when_to_start: parse_trigger(&tr.when_to_start),
         start_fx_name: tr.start_fx_name.clone(),
-        start_delay: tr.start_delay,
+        start_delay: tr.start_delay + tr.tr_delay,
         duration: tr.duration.max(0.05),
         repeat_count: tr.repeat_count.max(1),
         reverse: tr.reverse,
@@ -1868,6 +1911,10 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         start_scale: tr.start_scale,
         target_scale: tr.target_scale,
         offset_scale: tr.offset_scale,
+        start_loc: tr.start_loc.clone(),
+        start_loc_bone: tr.start_loc_bone.clone(),
+        target_loc: tr.target_loc.clone(),
+        target_loc_bone: tr.target_loc_bone.clone(),
     }
 }
 
@@ -2210,6 +2257,7 @@ where
                 owner_name: att.owner_name.clone(),
                 attach_this: att.attach_this.clone(),
                 attach_to: att.attach_to.clone(),
+                attach_bone: att.attach_bone.clone(),
                 when_to_start: trig,
                 start_fx_name: att.start_fx_name.clone(),
                 start_delay: att.start_delay + att.attach_delay,
@@ -2229,7 +2277,7 @@ where
                 asset_name: mf.asset_name.clone(),
                 when_to_start: trig,
                 start_fx_name: mf.start_fx_name.clone(),
-                start_delay: mf.start_delay,
+                start_delay: mf.start_delay + mf.mf_delay,
                 duration: mf.duration.max(0.05),
                 start: mf.start,
                 target: mf.target,
@@ -2305,12 +2353,16 @@ where
                     tolerance: (e.tolerance * FX_TO_METRES).max(0.15),
                     move_speed: [0.0; 3],
                     move_mode_none: [false; 3],
+                    move_modes: [FollowAxisMode::VelocityFollow; 3],
                     max_drift_distance: [0.0; 3],
                     drift_min: [0.0; 3],
                     drift_max: [0.0; 3],
                     rotation_mode_none: false,
+                    rot_modes: [FollowAxisMode::VelocityFollow; 3],
                     velocity_curve: None,
+                    velocity_curves: [None; 3],
                     velocity_curve_radius: 0.0,
+                    velocity_curve_radii: [0.0; 3],
                     rotation_speed: 0.0,
                     offset: dummy_offset,
                     rotation: raw_local_rot,
@@ -3088,6 +3140,36 @@ where
             tail_src[2] * trail_tint[2],
             tail_src[3] * trail_tint[3],
         ];
+        let trail_vertex1 = prop(particle, ".TrailVertex1")
+            .and_then(parse_vec3_ranges)
+            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+        let trail_vertex2 = prop(particle, ".TrailVertex2")
+            .and_then(parse_vec3_ranges)
+            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+        let secondary_trail_vertex1 = if do_secondary_trail {
+            prop(particle, ".SecondaryTrailVertex1")
+                .and_then(parse_vec3_ranges)
+                .map(|r| {
+                    mul_scale3(
+                        [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                        FX_TO_METRES,
+                    )
+                })
+        } else {
+            None
+        };
+        let secondary_trail_vertex2 = if do_secondary_trail {
+            prop(particle, ".SecondaryTrailVertex2")
+                .and_then(parse_vec3_ranges)
+                .map(|r| {
+                    mul_scale3(
+                        [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                        FX_TO_METRES,
+                    )
+                })
+        } else {
+            None
+        };
         let trail_width = parse_trail_vertex_span(
             prop(particle, ".TrailVertex1"),
             prop(particle, ".TrailVertex2"),
@@ -3319,6 +3401,10 @@ where
             trail_color_tail,
             trail_width,
             secondary_trail_width,
+            trail_vertex1,
+            trail_vertex2,
+            secondary_trail_vertex1,
+            secondary_trail_vertex2,
             soft_particle_depth,
             soft_particle_sharpness,
             draw_order: e.draw_order,
@@ -3755,7 +3841,7 @@ where
         );
         let (dest_target, dest_bone, _, _, _) = resolve_chain(
             &zap.target_name,
-            "",
+            &zap.target_bone_name,
             [0.0; 3],
             [0.0; 3],
             false,
@@ -3805,6 +3891,8 @@ where
             texture,
             hue_ramp,
             width: (zap.min_width + zap.max_width) * 0.5,
+            min_width: zap.min_width * FX_TO_METRES,
+            max_width: zap.max_width * FX_TO_METRES,
             width_shape: zap.width_shape.clone(),
             color,
             color_ramp_start: zap
@@ -3948,6 +4036,11 @@ where
                 f.move_mode[1].eq_ignore_ascii_case("NONE"),
                 f.move_mode[2].eq_ignore_ascii_case("NONE"),
             ],
+            move_modes: [
+                parse_follow_axis_mode(&f.move_mode[0]),
+                parse_follow_axis_mode(&f.move_mode[1]),
+                parse_follow_axis_mode(&f.move_mode[2]),
+            ],
             max_drift_distance: [
                 if f.limit_drift[0] { f.max_drift_distance[0] * FX_TO_METRES } else { 0.0 },
                 if f.limit_drift[1] { f.max_drift_distance[1] * FX_TO_METRES } else { 0.0 },
@@ -3959,13 +4052,28 @@ where
                 .rotation_mode
                 .iter()
                 .all(|m| m.eq_ignore_ascii_case("NONE")),
+            rot_modes: [
+                parse_follow_axis_mode(&f.rotation_mode[0]),
+                parse_follow_axis_mode(&f.rotation_mode[1]),
+                parse_follow_axis_mode(&f.rotation_mode[2]),
+            ],
             velocity_curve: f
                 .use_velocity_curve
                 .iter()
                 .enumerate()
                 .find(|&(_, &used)| used)
                 .map(|(idx, _)| parse_transform_curve(&f.velocity_curve[idx])),
+            velocity_curves: [
+                f.use_velocity_curve[0].then(|| parse_transform_curve(&f.velocity_curve[0])),
+                f.use_velocity_curve[1].then(|| parse_transform_curve(&f.velocity_curve[1])),
+                f.use_velocity_curve[2].then(|| parse_transform_curve(&f.velocity_curve[2])),
+            ],
             velocity_curve_radius: (f.velocity_curve_radius * FX_TO_METRES).max(0.0),
+            velocity_curve_radii: [
+                (f.velocity_curve_radii[0] * FX_TO_METRES).max(0.0),
+                (f.velocity_curve_radii[1] * FX_TO_METRES).max(0.0),
+                (f.velocity_curve_radii[2] * FX_TO_METRES).max(0.0),
+            ],
             rotation_speed: f.rotation_speed,
             offset: chained_offset,
             rotation: chained_rot,

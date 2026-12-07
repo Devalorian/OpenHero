@@ -16,12 +16,35 @@ pub(super) type LightningStripData = (
     Vec<u32>,
 );
 
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    if (p0 - p1).length_squared() < 1e-8 {
+        return p1.lerp(p2, t);
+    }
+    let m1 = (p2 - p0) * 0.5;
+    let m2 = (p3 - p1) * 0.5;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    p1 * h00 + m1 * h10 + p2 * h01 + m2 * h11
+}
+
+/// Evaluates `NewLightningNode` stateful control-point simulation, Catmull-Rom
+/// spline tessellation, camera-facing ribbon expansion, and UV scrolling.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_lightning_strip_data(
+pub(super) fn step_lightning_node(
+    cpoints: &mut Vec<LightningCPoint>,
+    uv_scroll_offset: &mut f32,
+    seed: &mut u32,
+    regen: bool,
+    dt: f32,
     from: Vec3,
     to: Vec3,
     cam_pos: Option<Vec3>,
-    width: f32,
+    min_width: f32,
+    max_width: f32,
     width_shape: Option<&Curve<f32>>,
     tile_dist: f32,
     envelope_min_radius: f32,
@@ -34,110 +57,195 @@ pub(super) fn build_lightning_strip_data(
     envelope_depth_amt: f32,
     tessellation_dist: f32,
     cpoint_spacing: f32,
-    rise_offset: f32,
-    travel_offset: f32,
+    rise_per_sec: f32,
+    travel_dist_per_sec: f32,
     sim_influence: Option<&Curve<f32>>,
-    rotate_angle: f32,
+    rotate_deg_per_sec: f32,
+    eval_rotate_per_frame: bool,
     random_width_percent: f32,
     length_color: Option<&Curve<[f32; 4]>>,
     color_ramp_start: f32,
     color_range: f32,
-    uv_v_offset: f32,
+    uv_scroll_rate: f32,
+    eval_uv_scroll_per_frame: bool,
+    base_uv_offset: f32,
     tint: [f32; 4],
-    seed: u32,
 ) -> LightningStripData {
     let span = to - from;
-    let len = span.length().max(0.05);
-    let step_len = cpoint_spacing.min(tessellation_dist.max(0.2)).max(0.18);
-    let segs: usize = ((len / step_len).round() as usize).clamp(8, 48);
-    let dir = span / len;
-    let base_side = if dir.y.abs() < 0.9 {
-        dir.cross(Vec3::Y).normalize_or_zero()
+    let len = span.length();
+    // Abort when bolt length L < 0.001 HeroEngine units (0.01 m).
+    if len < 0.01 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    if eval_uv_scroll_per_frame {
+        *uv_scroll_offset -= dt * uv_scroll_rate;
+    }
+
+    // Build orthonormal bolt frame: Z = (end - start) / L, up = (0, 1, 0) (fallback when dir.y > 0.999).
+    let z_axis = span / len;
+    let world_up = if z_axis.y.abs() > 0.999 { Vec3::X } else { Vec3::Y };
+    let x_axis = world_up.cross(z_axis).normalize_or_zero();
+    let y_axis = z_axis.cross(x_axis).normalize_or_zero();
+
+    // GetCPointSpacing: 0.25 HE (2.5 m) default, 0.05 HE (0.5 m) floor.
+    let spacing_m = if cpoint_spacing > 1e-4 {
+        cpoint_spacing.abs().max(0.5)
     } else {
-        dir.cross(Vec3::X).normalize_or_zero()
+        2.5
     };
-    let base_up = base_side.cross(dir).normalize_or_zero();
-    let (sr, cr) = rotate_angle.sin_cos();
-    let side = base_side * cr + base_up * sr;
-    let up = -base_side * sr + base_up * cr;
-    let base_jitter = if envelope_max_radius > 0.01 {
-        (envelope_max_radius * 0.45).clamp(0.04, 0.75)
+    let spacing_t = (spacing_m / len).clamp(0.04, 0.5);
+
+    // Initialize or regenerate control points.
+    if cpoints.is_empty() || regen {
+        cpoints.clear();
+        let count = ((len / spacing_m).ceil() as usize).clamp(2, 32);
+        for i in 1..count {
+            let t = i as f32 / count as f32;
+            *seed = seed.wrapping_add(1);
+            let u = fx_hash_f32(*seed, 11) * 2.0 - 1.0;
+            let v = fx_hash_f32(*seed, 17) * 2.0 - 1.0;
+            cpoints.push(LightningCPoint {
+                t,
+                u,
+                v,
+                rise_accum: 0.0,
+                prev_pos: None,
+            });
+        }
+    }
+
+    // Advance existing control points and prepend when first CP moves past spacing_t.
+    let travel_t_rate = if len > 1e-4 { travel_dist_per_sec / len } else { 0.0 };
+    let rot_rad = if eval_rotate_per_frame {
+        rotate_deg_per_sec.to_radians() * dt
     } else {
-        (len * 0.05).clamp(0.04, 0.35)
+        0.0
     };
-    let min_jitter = (envelope_min_radius * 0.45).clamp(0.0, base_jitter);
-    let rand_w = 1.0 + (fx_hash_f32(seed, 31) * 2.0 - 1.0) * random_width_percent;
-    let base_half_w = (width * rand_w).clamp(0.02, 0.28);
+    let (sr, cr) = rot_rad.sin_cos();
+
+    if travel_t_rate > 1e-4 {
+        for cp in cpoints.iter_mut() {
+            cp.t = (cp.t + travel_t_rate * dt).min(1.0);
+        }
+        cpoints.retain(|cp| cp.t < 0.999);
+        if cpoints.first().is_none_or(|first| first.t > spacing_t) {
+            *seed = seed.wrapping_add(1);
+            cpoints.insert(
+                0,
+                LightningCPoint {
+                    t: spacing_t * 0.5,
+                    u: fx_hash_f32(*seed, 23) * 2.0 - 1.0,
+                    v: fx_hash_f32(*seed, 29) * 2.0 - 1.0,
+                    rise_accum: 0.0,
+                    prev_pos: None,
+                },
+            );
+        }
+    }
+
+    let env_len = if envelope_length > 1e-4 { envelope_length } else { len };
+    let env_scale = if len < env_len {
+        envelope_min_radius.max((len / env_len) * envelope_max_radius)
+    } else {
+        envelope_max_radius
+    };
+
+    let mut ctrl_pts = Vec::with_capacity(cpoints.len() + 2);
+    ctrl_pts.push(from);
+    for cp in cpoints.iter_mut() {
+        if rot_rad.abs() > 1e-6 {
+            let nu = cp.u * cr - cp.v * sr;
+            let nv = cp.u * sr + cp.v * cr;
+            cp.u = nu;
+            cp.v = nv;
+        }
+        let env_r = envelope_shape
+            .map(|c| c.sample(cp.t).abs())
+            .unwrap_or_else(|| (cp.t * std::f32::consts::PI).sin())
+            * env_scale;
+        let local_x = cp.u * env_r * envelope_width_amt;
+        let scale_pos_y = envelope_height_amt;
+        let scale_neg_y = envelope_depth_amt;
+        let v_lerp = -scale_neg_y + (scale_pos_y + scale_neg_y) * ((cp.v + 1.0) * 0.5);
+        let local_y = v_lerp * env_r;
+        let local_z = cp.t * len;
+
+        let mut target_pos = from + x_axis * local_x + y_axis * local_y + z_axis * local_z;
+        cp.rise_accum += rise_per_sec * dt;
+        let rise_weight = sim_influence
+            .map(|c| c.sample(cp.t).max(0.0))
+            .unwrap_or(1.0);
+        target_pos.y += cp.rise_accum * rise_weight;
+
+        let world_pos = if cpoint_tension < 1.0
+            && let Some(prev) = cp.prev_pos
+        {
+            let blend = (1.0 + (cpoint_tension - 1.0) * rise_weight).clamp(0.05, 1.0);
+            prev + (target_pos - prev) * blend
+        } else {
+            target_pos
+        };
+        cp.prev_pos = Some(world_pos);
+        ctrl_pts.push(world_pos);
+    }
+    ctrl_pts.push(to);
+
+    // Tessellate Catmull-Rom spline with n_sub = (segment_len / tess_dist + 0.25) as usize.
+    let tess_m = tessellation_dist.max(0.05);
+    let mut pts = Vec::with_capacity(ctrl_pts.len() * 4);
+    pts.push(ctrl_pts[0]);
+    for seg in 0..(ctrl_pts.len() - 1) {
+        let p0 = if seg == 0 { ctrl_pts[0] } else { ctrl_pts[seg - 1] };
+        let p1 = ctrl_pts[seg];
+        let p2 = ctrl_pts[seg + 1];
+        let p3 = if seg + 2 < ctrl_pts.len() {
+            ctrl_pts[seg + 2]
+        } else {
+            ctrl_pts[ctrl_pts.len() - 1]
+        };
+        let seg_len = (p2 - p1).length();
+        let n_sub = ((seg_len / tess_m + 0.25) as usize).clamp(1, 16);
+        for s in 1..=n_sub {
+            let st = s as f32 / n_sub as f32;
+            pts.push(catmull_rom(p0, p1, p2, p3, st));
+        }
+    }
+
+    let rand_w = if random_width_percent > 1e-5 {
+        ((fx_hash_f32(*seed, 31) * 2.0 - 1.0) * random_width_percent + 1.0).abs()
+    } else {
+        1.0
+    };
+    let w_scale = if len < env_len {
+        min_width.max((len / env_len) * max_width)
+    } else {
+        max_width
+    };
     let v_tiles = if tile_dist > 0.01 {
-        (len / tile_dist.max(0.5)).clamp(1.0, 12.0)
+        (len / (tile_dist * 10.0).max(0.5)).clamp(1.0, 24.0)
     } else {
-        (len / 2.0).clamp(1.0, 12.0)
+        1.0
     };
+    let uv_v_offset = base_uv_offset + *uv_scroll_offset;
 
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let u = i as f32 / segs as f32;
-        let mut p = from.lerp(to, u);
-        if i > 0 && i < segs {
-            let u_env = if envelope_length > 0.01 {
-                (u * len / envelope_length).clamp(0.0, 1.0)
-            } else {
-                u
-            };
-            let env_mult = envelope_shape
-                .map(|c| c.sample(u_env).clamp(0.0, 2.0))
-                .unwrap_or_else(|| (u * std::f32::consts::PI).sin());
-            let sim_mult = sim_influence
-                .map(|c| c.sample(u).clamp(0.0, 2.0))
-                .unwrap_or(1.0);
-            let jitter_amp = (min_jitter + (base_jitter - min_jitter) * env_mult).clamp(0.0, 0.85);
-            let h1 = ((seed.wrapping_mul(2654435761) ^ (i as u32 * 374761393)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            let h2 = ((seed.wrapping_mul(2246822519) ^ (i as u32 * 668265263)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            let h3 = ((seed.wrapping_mul(3266489917) ^ (i as u32 * 2246822519)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            p += side * (h1 * jitter_amp * envelope_width_amt)
-                + up * (h2 * jitter_amp * envelope_height_amt + rise_offset * env_mult * sim_mult)
-                + dir * ((h3 * jitter_amp * 0.35 * envelope_depth_amt) + travel_offset * env_mult * sim_mult);
-        }
-        pts.push(p);
-    }
-    if cpoint_tension > 0.05 && pts.len() >= 4 {
-        let smooth = (cpoint_tension / (1.0 + cpoint_tension)).clamp(0.0, 0.65);
-        let orig = pts.clone();
-        for i in 1..(pts.len() - 1) {
-            let avg = (orig[i - 1] + orig[i + 1]) * 0.5;
-            pts[i] = orig[i].lerp(avg, smooth * 0.5);
-        }
-    }
-
-    let mut positions = Vec::with_capacity((segs + 1) * 2);
-    let mut normals = Vec::with_capacity((segs + 1) * 2);
-    let mut uvs = Vec::with_capacity((segs + 1) * 2);
-    let mut colors = Vec::with_capacity((segs + 1) * 2);
+    let segs = pts.len().saturating_sub(1);
+    let mut positions = Vec::with_capacity(pts.len() * 2);
+    let mut normals = Vec::with_capacity(pts.len() * 2);
+    let mut uvs = Vec::with_capacity(pts.len() * 2);
+    let mut colors = Vec::with_capacity(pts.len() * 2);
     let mut indices = Vec::with_capacity(segs * 6);
 
-    // Camera-facing billboarded lightning ribbon so arcs stay crisp with no X-plane seam.
     for (i, &p) in pts.iter().enumerate() {
-        let u = i as f32 / segs as f32;
-        let tangent = if i == 0 {
-            (pts[1] - pts[0]).normalize_or_zero()
-        } else if i == segs {
-            (pts[segs] - pts[segs - 1]).normalize_or_zero()
-        } else {
-            (pts[i + 1] - pts[i - 1]).normalize_or_zero()
-        };
+        let u = if segs > 0 { i as f32 / segs as f32 } else { 0.0 };
+        let next_pt = if i + 1 < pts.len() { pts[i + 1] } else { p + z_axis };
         let to_cam = cam_pos
             .map(|c| (c - p).normalize_or_zero())
             .unwrap_or(Vec3::Y);
-        let axis = tangent.cross(to_cam).normalize_or_zero();
-        let axis = if axis.length_squared() > 1e-4 {
-            axis
-        } else {
-            side
-        };
-        let shape_mult = width_shape
-            .map(|c| c.sample(u).clamp(0.1, 2.5))
-            .unwrap_or(1.0);
-        let half_w = (base_half_w * shape_mult).clamp(0.015, 0.32);
+        let axis = to_cam.cross(next_pt - p).normalize_or_zero();
+        let axis = if axis.length_squared() > 1e-4 { axis } else { x_axis };
+        let shape_mult = width_shape.map(|c| c.sample(u).abs()).unwrap_or(1.0);
+        let half_w = (0.5 * w_scale * shape_mult * rand_w).max(0.005);
         let vc = length_color
             .map(|c| c.sample((color_ramp_start + u * color_range).clamp(0.0, 1.0)))
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
@@ -373,6 +481,10 @@ pub(super) fn spawn_lightning_node(
                 jolt_timer: 0.0,
                 seed,
                 width,
+                min_width: zap.min_width.max(0.02),
+                max_width: zap.max_width.max(zap.min_width).max(0.04),
+                cpoints: Vec::new(),
+                uv_scroll_offset: 0.0,
                 width_shape: zap.width_shape.clone(),
                 tile_dist: zap.tile_dist,
                 envelope_min_radius: zap.envelope_min_radius,
@@ -462,6 +574,10 @@ pub(super) fn spawn_lightning_node(
                         jolt_timer: 0.0,
                         seed: hop_seed,
                         width,
+                        min_width: zap.min_width.max(0.02),
+                        max_width: zap.max_width.max(zap.min_width).max(0.04),
+                        cpoints: Vec::new(),
+                        uv_scroll_offset: 0.0,
                         width_shape: zap.width_shape.clone(),
                         tile_dist: zap.tile_dist,
                         envelope_min_radius: zap.envelope_min_radius,
@@ -589,11 +705,20 @@ pub fn sync_stealth_and_interact_vfx(
     let to = Vec3::from_array(item.position) + Vec3::Y * 1.05;
     let cam_pos = cameras.iter().next().map(|c| c.translation());
     let pulse = 0.72 + 0.28 * (time.elapsed_secs() * 9.0).sin();
-    let (positions, normals, uvs, colors, indices) = build_lightning_strip_data(
+    let mut interact_cpoints = Vec::new();
+    let mut interact_uv_scroll = -(time.elapsed_secs() * 2.5);
+    let mut interact_seed = (time.elapsed_secs() * 12.0) as u32;
+    let (positions, normals, uvs, colors, indices) = step_lightning_node(
+        &mut interact_cpoints,
+        &mut interact_uv_scroll,
+        &mut interact_seed,
+        true,
+        time.delta_secs(),
         from,
         to,
         cam_pos,
-        0.05,
+        0.04,
+        0.06,
         None,
         0.4,
         0.0,
@@ -605,18 +730,20 @@ pub fn sync_stealth_and_interact_vfx(
         1.0,
         1.0,
         0.15,
-        0.25,
+        0.5,
         0.0,
         0.0,
         None,
         0.0,
+        false,
         0.0,
         None,
         0.0,
         1.0,
-        time.elapsed_secs() * 2.5,
+        0.0,
+        false,
+        0.0,
         [0.25 * pulse, 0.82 * pulse, 1.0 * pulse, 0.85],
-        (time.elapsed_secs() * 12.0) as u32,
     );
     if !positions.is_empty() {
         lightning_batches.submit(

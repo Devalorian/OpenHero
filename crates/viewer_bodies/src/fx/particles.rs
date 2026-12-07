@@ -138,6 +138,16 @@ pub struct FxPointLight {
     pub(super) fade_out: Option<Curve<f32>>,
 }
 
+/// One stateful control point in `NewLightningNode`.
+#[derive(Debug, Clone, Copy)]
+pub struct LightningCPoint {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+    pub rise_accum: f32,
+    pub prev_pos: Option<Vec3>,
+}
+
 /// An active lightning arc strip between two live endpoints.
 #[derive(Component)]
 pub struct FxBeam {
@@ -149,6 +159,10 @@ pub struct FxBeam {
     pub(super) jolt_timer: f32,
     pub(super) seed: u32,
     pub(super) width: f32,
+    pub(super) min_width: f32,
+    pub(super) max_width: f32,
+    pub(super) cpoints: Vec<LightningCPoint>,
+    pub(super) uv_scroll_offset: f32,
     pub(super) width_shape: Option<Curve<f32>>,
     pub(super) tile_dist: f32,
     pub(super) envelope_min_radius: f32,
@@ -540,6 +554,10 @@ pub struct FxTrail {
     pub(super) add_accum: f32,
     pub(super) width: f32,
     pub(super) secondary_width: f32,
+    pub(super) vertex1: Option<[f32; 3]>,
+    pub(super) vertex2: Option<[f32; 3]>,
+    pub(super) secondary_vertex1: Option<[f32; 3]>,
+    pub(super) secondary_vertex2: Option<[f32; 3]>,
     pub(super) caster: Entity,
     pub(super) follow: Entity,
     pub(super) is_blade: bool,

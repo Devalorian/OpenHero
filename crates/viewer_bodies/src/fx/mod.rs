@@ -35,10 +35,11 @@ pub use step::step_fx;
 // Internal cross-submodule re-exports (not part of the public crate API).
 use attach::*;
 use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_sub_fx_instance};
-use lightning::{build_lightning_strip_data, spawn_lightning_node};
+use lightning::{spawn_lightning_node, step_lightning_node};
 use materials::{BillboardMat, curve_to_three_hue_stops, flipbook_uv};
 use particles::{
-    BatchedParticle, BatchedParticleStyle, DeathBurst, spawn_death_burst_at, step_particle_batches,
+    BatchedParticle, BatchedParticleStyle, DeathBurst, LightningCPoint, spawn_death_burst_at,
+    step_particle_batches,
 };
 use projectors_lights::{spawn_light_node, spawn_projector_node};
 use registry::{CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx};
