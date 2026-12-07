@@ -76,6 +76,14 @@ fn main() -> Result<(), String> {
             pump(&mut hud, 360, &mut state);
         }
     }
+    // `CC_HOVER=x,y`: the cursor rests there before the frame is taken.
+    if let Ok(at) = std::env::var("CC_HOVER") {
+        let p: Vec<f64> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+        if p.len() == 2 {
+            hud.mouse(Mouse::Move { x: p[0], y: p[1] });
+            pump(&mut hud, 120, &mut state);
+        }
+    }
     // `CC_TYPE=<text>`: typed into the focused field.
     if let Ok(text) = std::env::var("CC_TYPE") {
         for c in text.chars() {
