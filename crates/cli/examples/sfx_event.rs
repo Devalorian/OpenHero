@@ -8,7 +8,7 @@ fn main() {
     for name in std::env::args().skip(1) {
         let refs = banks.event(&name);
         let first = refs.iter().flatten().next().copied();
-        let bytes = first.and_then(|s| banks.ogg(&install, s).ok()).map(|b| b.len());
-        println!("{name}: {} layers, first sound {:?} bytes", refs.len(), bytes);
+        let bytes = first.map(|s| banks.ogg(&install, s).map(|b| b.len()));
+        println!("{name}: {} layers, first sound {first:?}: {bytes:?}", refs.len());
     }
 }

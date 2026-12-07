@@ -548,6 +548,7 @@ fn main() {
         )
         .add_systems(Update, (ccs::open, ccs::typing, ccs::act, ccs::script).chain().in_set(Stage::Hud))
         .add_systems(Update, ccs::film.before(sync))
+        .add_systems(Update, ccs::preview.before(sync))
         .add_systems(Update, charselect::hold_still.before(sync))
         .add_systems(Update, charselect::theme.before(MusicSet))
         .add_systems(Update, charselect::autosave)

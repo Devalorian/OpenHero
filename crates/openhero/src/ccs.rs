@@ -35,9 +35,9 @@ use crate::flash::Overlay;
 use crate::{Game, MainCamera, creator};
 use swtor_world::cutscene::{ActorPose, CameraShot, WorldStage};
 
-/// The movie's pages (`HSLEnums.Enums.CCSSTATE_*`): Allegiance, then
-/// Origin (2), then Customize.
+/// The movie's pages (`HSLEnums.Enums.CCSSTATE_*`).
 const ALLEGIANCE: u32 = 1;
+const ORIGIN: u32 = 2;
 const CUSTOMIZE: u32 = 3;
 
 /// The genders (`CHR_GENDER_*`).
@@ -1628,8 +1628,9 @@ pub(crate) fn film(
     }
 }
 
-/// How far the Origin page turns the character for its style
-/// (`ccsCharacterRotation`, 40° to 130°; 90° faces the camera).
+/// How far the Origin page turns the character from the camera for its
+/// style (`ccsCharacterRotation`, 40° to 130°), toward the screen's right:
+/// SWTOR's Operative (40°) aims his rifle that way.
 fn style_turn(p: &Picks) -> f32 {
     if p.page == CUSTOMIZE || p.page == ALLEGIANCE {
         return 0.0;
@@ -1638,7 +1639,16 @@ fn style_turn(p: &Picks) -> f32 {
         .styles
         .get(STYLES[p.style].key)
         .and_then(|s| s.rotation)
-        .map_or(0.0, |d| (90.0 - d).to_radians())
+        .map_or(0.0, |d| -d.to_radians() * turn_sign())
+}
+
+/// Which way a positive style turn goes (`OPENHERO_CCS_TURN_SIGN=-1` to
+/// compare).
+fn turn_sign() -> f32 {
+    std::env::var("OPENHERO_CCS_TURN_SIGN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0)
 }
 
 /// Whether Customize is zoomed in (the movie's zoom button and wheel).
@@ -1877,5 +1887,236 @@ mod tests {
         assert!(name.len() >= 3, "{name}");
         assert!(name.chars().next().unwrap().is_uppercase());
         assert!(name.chars().all(char::is_alphabetic));
+    }
+}
+
+/// What the Origin page is showing of a style's script: when it started,
+/// and the effects and sounds still to start, by their time.
+#[derive(Default)]
+pub(crate) struct Showing {
+    key: Option<(usize, u32)>,
+    /// The body the moves are on: a new one (dressed again) gets them too.
+    body: Option<Entity>,
+    started: f32,
+    events: Vec<(f32, Cue)>,
+    moves: Vec<Move>,
+}
+
+type Move = (
+    String,
+    std::sync::Arc<fmt_swtor::jba::Jba>,
+    Vec<Option<usize>>,
+);
+
+/// Puts the moves on a body: each after the last, a closing idle held.
+fn perform(anim: &mut viewer_bodies::CutsceneAnim, moves: &[Move]) {
+    anim.clear();
+    let last = moves.len().saturating_sub(1);
+    for (i, (action, clip, bone_map)) in moves.iter().enumerate() {
+        if i == last && action.to_ascii_lowercase().contains("idle") {
+            anim.set_posture(clip.clone(), bone_map.clone(), false, &Default::default());
+        } else {
+            anim.enqueue(viewer_bodies::ActiveGesture::new(
+                clip.clone(),
+                bone_map.clone(),
+                0.0,
+                false,
+            ));
+        }
+    }
+}
+
+enum Cue {
+    Fx(String),
+    Sound(String),
+}
+
+/// Plays a style's preview on the Origin page as SWTOR does
+/// (`ccsEppPerGender` → `epp.combat_styles.<style>`): its moves one after
+/// another (the stance, the signature move), the last held as the pose; its
+/// effects on the character and its sounds (the style's intro) as their
+/// steps start.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn preview(
+    mut commands: Commands,
+    screen: Option<Res<creator::CreatorScreen>>,
+    mut bodies: Query<(
+        Entity,
+        &viewer_bodies::Body,
+        &mut viewer_bodies::SkinnedBody,
+    )>,
+    mut gestures: ResMut<viewer_bodies::GestureCache>,
+    mut builder: Option<ResMut<viewer_bodies::TestBodyBuilder>>,
+    mut sounds: ResMut<viewer_bodies::fx::FxSoundQueue>,
+    time: Res<Time>,
+    mut showing: Local<Showing>,
+) {
+    let (true, Some(screen)) = (active(), screen) else {
+        return;
+    };
+    let p = picks();
+    let now = time.elapsed_secs();
+    let Some((entity, _, mut body)) = bodies.iter_mut().find(|(_, b, _)| b.0 == sim::demo::PLAYER)
+    else {
+        return;
+    };
+    if p.page != ORIGIN {
+        showing.body = None;
+        if showing.key.take().is_some() {
+            body.cutscene_anim.clear();
+            commands
+                .entity(entity)
+                .remove::<viewer_bodies::DrawnForShow>();
+        }
+        return;
+    }
+    let key = (p.style, p.gender);
+    if showing.key == Some(key) && showing.body != Some(entity) {
+        // Dressed again (a new weapon): the same moves on the new body.
+        showing.body = Some(entity);
+        commands.entity(entity).insert(viewer_bodies::DrawnForShow);
+        perform(&mut body.cutscene_anim, &showing.moves);
+    }
+    if showing.key != Some(key) {
+        showing.body = Some(entity);
+        showing.key = Some(key);
+        showing.started = now;
+        showing.events.clear();
+        body.cutscene_anim.clear();
+        // The style's weapons in hand, a saber lit, as SWTOR shows a style.
+        commands.entity(entity).insert(viewer_bodies::DrawnForShow);
+        let Some(epp) = data()
+            .styles
+            .get(STYLES[p.style].key)
+            .and_then(|s| s.epp[usize::from(p.gender == FEMALE)])
+        else {
+            return;
+        };
+        let Ok(source) = SOURCE.lock() else { return };
+        let Some((install, catalog)) = source.as_ref() else {
+            return;
+        };
+        let Ok((name, fields)) = catalog.fields_and_name_by_id(install, epp) else {
+            return;
+        };
+        let script = fmt_swtor::gom::epp::read(&fields.fields);
+        let body_code = screen
+            .record_override
+            .as_ref()
+            .and_then(|r| r.body.clone())
+            .unwrap_or_else(|| screen.model.body_type().code.to_string());
+        let played = swtor_world::actions::table_for_body(install, &body_code)
+            .map(|t| swtor_world::actions::join(&script, &t, None))
+            .unwrap_or_default();
+        let folder = body.set.folder.clone();
+        let skeleton = body.set.skeleton.clone();
+        let mut local_names = None;
+        let names = builder
+            .as_deref_mut()
+            .map(|b| &mut b.clip_names)
+            .unwrap_or(&mut local_names);
+        // Each move after the last, its step starting when it does.
+        let mut at = 0.0;
+        let mut step_start: HashMap<usize, f32> = HashMap::new();
+        let mut moves = vec![];
+        for (i, action) in script.actions.iter().enumerate() {
+            if action.overlay {
+                continue;
+            }
+            let mut candidates: Vec<String> = vec![];
+            if let Some(p) = played.get(i).filter(|p| p.action == action.action) {
+                candidates.extend(p.clip().map(str::to_string));
+            }
+            candidates.push(action.action.clone());
+            candidates.extend(crate::armory::network_action_clips(&action.action));
+            let Some((clip, bone_map)) = candidates.iter().find_map(|c| {
+                viewer_bodies::load_gesture_clip(
+                    &mut gestures,
+                    install,
+                    names,
+                    &folder,
+                    &skeleton,
+                    c,
+                )
+            }) else {
+                continue;
+            };
+            step_start.entry(action.step).or_insert(at);
+            at += clip.length.max(0.1);
+            moves.push((action.action.clone(), clip, bone_map));
+        }
+        let last = moves.len().saturating_sub(1);
+        perform(&mut body.cutscene_anim, &moves);
+        showing.moves = moves;
+        // Effects and sounds start with their step; a step with no move of
+        // its own starts with the latest one before it.
+        let when = |step: usize| -> f32 {
+            (1..=step)
+                .rev()
+                .find_map(|s| step_start.get(&s).copied())
+                .unwrap_or(0.0)
+        };
+        for fx in &script.effects {
+            let t = when(fx.step);
+            match fx.params.iter().find(|(k, _)| k == "@audio") {
+                Some((_, event)) => {
+                    let event = event.split(',').next().unwrap_or("").trim();
+                    if !event.is_empty() {
+                        showing.events.push((t, Cue::Sound(event.to_string())));
+                    }
+                }
+                // A sound-only effect: the sounds its effect file lists.
+                None if fx.fx.rsplit('/').next().unwrap_or("").starts_with("audio_") => {
+                    for event in swtor_world::sfx::fxspec_sounds(install, &fx.fx) {
+                        showing.events.push((t, Cue::Sound(event)));
+                    }
+                }
+                None => showing.events.push((t, Cue::Fx(fx.fx.clone()))),
+            }
+        }
+        eprintln!(
+            "character creator: {name} plays {} move(s), {} cue(s) over {at:.1} s",
+            last + 1,
+            showing.events.len()
+        );
+    }
+    // Start what is due.
+    let elapsed = now - showing.started;
+    let due: Vec<Cue> = {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut showing.events)
+            .into_iter()
+            .partition(|(t, _)| *t <= elapsed);
+        showing.events = later;
+        due.into_iter().map(|(_, c)| c).collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let Ok(source) = SOURCE.lock() else { return };
+    let Some((install, _)) = source.as_ref() else {
+        return;
+    };
+    for cue in due {
+        match cue {
+            Cue::Sound(event) => sounds.0.push(viewer_bodies::fx::AttenuatedSoundEvent {
+                start_event: event,
+                stop_event: String::new(),
+                gain: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+            }),
+            Cue::Fx(fx) => match swtor_world::fx::resolve(install, &fx, false) {
+                Some(resolved) => {
+                    eprintln!(
+                        "character creator: effect {fx}: {} emitter(s), {} model(s), {} light(s)",
+                        resolved.emitters.len(),
+                        resolved.models.len(),
+                        resolved.lights.len()
+                    );
+                    viewer_bodies::fx::spawn_actor_fx(&mut commands, resolved, sim::demo::PLAYER);
+                }
+                None => eprintln!("character creator: effect {fx} did not resolve"),
+            },
+        }
     }
 }

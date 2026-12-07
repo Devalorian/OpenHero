@@ -5317,12 +5317,17 @@ pub fn fly_bolts(
 /// in the combat stance, on the hip or back otherwise. Putting it away waits
 /// [`driven::STOW_DELAY`] so the sheathe clip's hand reaches the socket
 /// first. Conversations keep their own weapon handling, and
+/// A body showing its weapons drawn and lit whatever it is doing, as the
+/// character creator's Origin page shows a style.
+#[derive(Component)]
+pub struct DrawnForShow;
+
 /// `OPENHERO_STOW=0` keeps every weapon in hand.
 pub fn stow_weapons(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
+    mut bodies: Query<(&mut SkinnedBody, &driven::Driven, Has<DrawnForShow>)>,
 ) {
     static STOW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if game.talk.is_some()
@@ -5330,12 +5335,13 @@ pub fn stow_weapons(
     {
         return;
     }
-    for (mut body, d) in &mut bodies {
+    for (mut body, d, shown) in &mut bodies {
         if body.weapon_homes.is_empty() {
             continue;
         }
-        let in_hand = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
-            && !d.driver.dead();
+        let in_hand = shown
+            || (matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+                && !d.driver.dead());
         let want_stowed = !in_hand;
         if want_stowed == body.stowed {
             body.stow_wait = driven::STOW_DELAY;
@@ -5365,16 +5371,16 @@ pub fn holster_weapons(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility)>,
+    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility, Has<DrawnForShow>)>,
     mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility), Without<SkinnedBody>>,
 ) {
     let talking = game.talk.is_some();
     let dt = time.delta_secs();
-    for (mut body, fights, shown) in &mut bodies {
-        if fights && !talking {
+    for (mut body, fights, shown, for_show) in &mut bodies {
+        if fights && !talking && !for_show {
             continue;
         }
-        let in_hand = talking && body.weapon_drawn;
+        let in_hand = for_show || (talking && body.weapon_drawn);
         let want_stowed = !in_hand;
         if !body.weapon_homes.is_empty() && want_stowed != body.stowed {
             for (piece, hand, socket) in body.weapon_homes.clone() {

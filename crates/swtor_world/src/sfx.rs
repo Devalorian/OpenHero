@@ -58,12 +58,12 @@ fn is_logic_bank_archive(name: &str) -> bool {
         && !lower.contains("_audio_")
 }
 
+/// Archives whose banks may hold sounds. The logic banks of `_audiodata_`
+/// count too: some carry their own sounds, such as the character creator's
+/// style intros (`Play_guardian_intro`).
 fn is_media_bank_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".tor")
-        && lower.contains("_bnk_")
-        && !lower.contains("_streamed_")
-        && !lower.contains("_audiodata_")
+    lower.ends_with(".tor") && lower.contains("_bnk_") && !lower.contains("_streamed_")
 }
 
 fn discover_archives(assets: &Path, predicate: fn(&str) -> bool, fallback: &[&str]) -> Vec<String> {
@@ -463,7 +463,7 @@ mod tests {
         assert!(!is_logic_bank_archive("swtor_main_bnk_streamed_a_1.tor"));
         assert!(is_media_bank_archive("swtor_main_bnk_audio_1.tor"));
         assert!(is_media_bank_archive("swtor_main_bnk_location_b_1.tor"));
-        assert!(!is_media_bank_archive("swtor_main_bnk_audiodata_1.tor"));
+        assert!(is_media_bank_archive("swtor_main_bnk_audiodata_1.tor"));
         assert!(!is_media_bank_archive("swtor_main_bnk_streamed_a_1.tor"));
     }
 }
