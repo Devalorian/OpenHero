@@ -267,6 +267,13 @@ fn reanchor_head_and_face_bones(clip: &mut Jba, skeleton: &Model, map: &[Option<
         let Some(first) = keys.translations.first().copied() else {
             continue;
         };
+        // An additive gesture's tracks (`cineaction.ad_*`) carry no offset:
+        // they only turn bones over the pose beneath. Giving them a rest
+        // offset makes the clip read as a whole pose, which folds the body
+        // to a point while it plays.
+        if first.x * first.x + first.y * first.y + first.z * first.z < 1e-6 {
+            continue;
+        }
         let rest = clip_point(rest_offset(&bone.local));
         for t in &mut keys.translations {
             *t = rest + (*t - first);
@@ -380,6 +387,21 @@ mod tests {
         let fit = fit_to(&mut c, &model, &map(offsets.len()));
         assert!(fit.fits(), "{fit:?}");
         assert!((fit.length_ratio - 1.0).abs() < 1e-3, "{fit:?}");
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn an_additive_gestures_face_tracks_keep_no_offset() {
+        let offsets = offsets();
+        let mut model = skeleton(&offsets);
+        model.skeleton[2].name = "Head".into();
+        model.skeleton[3].name = "fc_jaw".into();
+        let mut c = clip(&offsets, 1.0, 0.0);
+        for bone in &mut c.bones {
+            bone.translations = vec![V3::new(0.0, 0.0, 0.0); 2];
+        }
+        let before = c.clone();
+        reanchor_head_and_face_bones(&mut c, &model, &map(offsets.len()));
         assert_eq!(c, before);
     }
 
