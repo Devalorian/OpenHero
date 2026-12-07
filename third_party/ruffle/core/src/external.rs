@@ -3139,14 +3139,19 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                     let local_w = bounds.width().to_pixels();
                     let x_min = bounds.x_min.to_pixels();
                     if old_scale_x > 0.01 && local_w > 1.0 {
-                        dobj.set_scale_x(crate::types::Percent::from_unit(old_scale_x / ratio));
-                        if x_min.abs() > 1.0 {
-                            let old_x = dobj.x().to_pixels();
-                            dobj.set_x(swf::Twips::from_pixels(
-                                old_x + x_min * old_scale_x * (1.0 - 1.0 / ratio),
-                            ));
-                        }
-                        et.set_width(context, local_w * ratio);
+                        let new_scale_x = old_scale_x / ratio;
+                        dobj.set_scale_x(crate::types::Percent::from_unit(new_scale_x));
+                        let pad = 12.0;
+                        let old_x = dobj.x().to_pixels();
+                        let x_shift = if x_min.abs() > 1.0 {
+                            x_min * old_scale_x * (1.0 - 1.0 / ratio)
+                        } else {
+                            0.0
+                        };
+                        dobj.set_x(swf::Twips::from_pixels(
+                            old_x + x_shift - (pad * 0.5) * new_scale_x,
+                        ));
+                        et.set_width(context, local_w * ratio + pad);
                     }
                 }
             }

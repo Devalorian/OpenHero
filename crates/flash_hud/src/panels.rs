@@ -91,6 +91,9 @@ pub struct CharacterSheetInfo {
     pub survivability_stat: String,
     pub support_stat: String,
     pub item_rating_stat: String,
+    pub hide_helmet: bool,
+    pub unify_colors: bool,
+    pub dark_side_corruption: bool,
 }
 
 /// One item in inventory or equipment, answered via `as.GetsItem`.
@@ -103,4 +106,58 @@ pub struct ItemEntry {
     pub item_rating: u32,
     pub armor_rating: u32,
     pub owner_id: u32,
+    /// Target 1-based equipment slot (`1..=15`) when this item can be equipped.
+    pub equip_slot: Option<u8>,
+    pub stack_count: u32,
+    pub is_consumable: bool,
+}
+
+/// `IconButtonId` type constant for items (`ICONBUTTONID_TYPE_ITEM`).
+pub const ICON_TYPE_ITEM: f64 = 6.0;
+
+/// Build the 10-element argument list for `onChangedPlayerEquipmentSlot`,
+/// `onChangedInventorySlot`, and `getsPlayerEquipmentSlots` entries, matching
+/// `SlotPanel.setupSlotValues` and `IconButtonIdItem.update`.
+pub fn item_slot_tuple(slot_num: u8, item: &ItemEntry) -> [Value; 10] {
+    [
+        Value::Number(f64::from(slot_num)),
+        Value::Number(ICON_TYPE_ITEM),
+        Value::Number(f64::from(item.id)),
+        Value::String(item.name.clone()),
+        Value::String(item.icon.clone()),
+        Value::Number(f64::from(item.stack_count.max(1))),
+        Value::Number(f64::from(item.quality)),
+        Value::Number(0.0),
+        Value::Number(0.0),
+        Value::Number(0.0),
+    ]
+}
+
+/// One Codex category row for `getsCodexCategories` (stride 4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodexCategoryEntry {
+    pub fqn: String,
+    pub name: String,
+    pub unlocked: u32,
+    pub total: u32,
+}
+
+/// One Codex entry for `getsCodexCategoryCodices` and `getsCodexDetails`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodexEntry {
+    pub id: u32,
+    pub category_fqn: String,
+    pub title: String,
+    pub body: String,
+    pub image: String,
+}
+
+/// One Discipline choice for `getsDisciplineChoices`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisciplineEntry {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub role: String,
 }

@@ -688,6 +688,20 @@ pub const FORWARDED: &[&str] = &[
     "cmdUseQckLink",
     "cmdUseAbility",
     "cmdAbilityActivate",
+    "cmdDragIconBegin",
+    "cmdDragIconEnd",
+    "cmdDragIconClear",
+    "cmdUseItem",
+    "cmdActivateEquipment",
+    "cmdSocialHideHelmet",
+    "cmdUnifyAppearanceToChest",
+    "cmdSetPlayerDarkSideCorruptionVisibility",
+    "cmdSendChat",
+    "cmdAbandonQuest",
+    "cmdResetQuest",
+    "cmdTrackQuest",
+    "cmdSelectDiscipline",
+    "cmdCommitDiscipline",
     "cmdSetOptionValue",
     "cmdOptionPreChangeCallback",
     "OnCancelChangeOptionValues",
@@ -700,6 +714,7 @@ pub const FORWARDED: &[&str] = &[
     "cmdToggleDisciplinesWindow",
     "cmdToggleAbilitiesWindow",
     "cmdToggleShipSheet",
+    "cmdToggleCrewSkillWindow",
     "cmdToggleCrewSkillsWindow",
     "cmdToggleGalaxyMapWindow",
     "cmdInventoryWindowOpened",
@@ -970,9 +985,8 @@ impl Bridge {
             "getsCharacterSheetItemRatingTooltip" => {
                 Value::String(self.game.char_sheet().item_rating_tooltip)
             }
-            "getsPlayerActiveLoadoutName" | "getsOriginClassName" => {
-                Value::String(self.options.loadout.clone())
-            }
+            "getsPlayerActiveLoadoutName" => Value::String("Loadout 1".to_string()),
+            "getsOriginClassName" => Value::String(self.options.loadout.clone()),
             "getsPlayerDamageStat" => Value::List(vec![
                 Value::String("DAMAGE".into()),
                 Value::String(self.game.char_sheet().damage_stat),
@@ -1022,11 +1036,22 @@ impl Bridge {
                 }
                 Value::List(out)
             }
-            "getsPlayerEquipmentSlots" => Value::List(Vec::new()),
-            "getsVanityHiddenHelmet" | "getsCompanionVanityHiddenHelmet" => Value::Bool(false),
-            "getsVanityHideHelmetPaidPermission" | "getsColorMatchPaidPermission" => {
-                Value::Bool(true)
+            "getsPlayerEquipmentSlots" => {
+                // `SlotPanel.setupSlotValues` reads flat 10-element tuples:
+                // `[slotNum, 6, itemID, name, icon, qty, quality, containerID, timerID, rangeEnum]`.
+                let slots = self.game.equipped_slots();
+                let mut out = Vec::with_capacity(slots.len() * 10);
+                for (slot_num, item) in &slots {
+                    out.extend(panels::item_slot_tuple(*slot_num, item));
+                }
+                Value::List(out)
             }
+            "getsVanityHiddenHelmet" => Value::Bool(self.game.char_sheet().hide_helmet),
+            "getsCompanionVanityHiddenHelmet" => Value::Bool(false),
+            "GetPlayerCanUseHideHelmet"
+            | "GetCompanionCanUseHideHelmet"
+            | "getsVanityHideHelmetPaidPermission"
+            | "getsColorMatchPaidPermission" => Value::Bool(true),
             "getsHasArmorProficiency" => Value::Bool(true),
             "getsHexColorFromInt" => match number(0) {
                 Some(n) => Value::String(format!("{:06X}", (n as u32) & 0x00FF_FFFF)),
@@ -1090,9 +1115,11 @@ impl Bridge {
             | "getsHasDuelWieldProficiency"
             | "getsHasShipCompanions"
             | "getsPlayerHasShip"
-            | "getsPlayerIsDarksideCorruptionShown"
             | "getsPlayerIsMountColorMatchEnabled"
             | "getsIsContributingToGuildConquestPoints" => Value::Bool(false),
+            "getsPlayerIsDarksideCorruptionShown" => {
+                Value::Bool(self.game.char_sheet().dark_side_corruption)
+            }
             "getsVanityLegacyNamePaidPermission" | "getsVanitySelectTitlePaidPermission" => {
                 Value::Bool(true)
             }
@@ -1104,6 +1131,9 @@ impl Bridge {
                     || Value::List(Vec::new()),
                     |a| Value::List(vec![Value::String(a.icon), Value::String(a.name)]),
                 ),
+            // `getsDisciplineChoices(disciplineId)` expects flat 5-tuples
+            // `[level, selectedChoice, choice1, choice2, choice3]` for
+            // `AbilityTreeView.ARGS_SELECTS` (verified in `ui_hud.swf` sprite 20670).
             "getsDisciplineChoices"
             | "getsDisciplineProgressionTreeInfo"
             | "getsDisciplineTreeLevels"
@@ -1153,7 +1183,6 @@ impl Bridge {
             | "getsLegacyTitlesData"
             | "getsPlayerOutfitDetails"
             | "getsPlayerTitlesData"
-            | "getsPlayerUnifyColorInfo"
             | "getsUnlockedFlairs"
             | "getsWardrobeInfo"
             | "getsGUIPlayerOptions"
@@ -1170,9 +1199,6 @@ impl Bridge {
             | "getsPerkIconData"
             | "getsPerkUnockLocIDsWithPassFail"
             | "getsAchievementTrackerDetails"
-            | "getsCodexCategories"
-            | "getsCodexCategoryCodices"
-            | "getsCodexDetails"
             | "getsCodexPlanetaryCompletion"
             | "getsConqueredPlanets"
             | "getsConquestAchievementData"
@@ -1184,9 +1210,63 @@ impl Bridge {
             | "getsMissionRewardParams"
             | "getsPersonalStatusAndRewards"
             | "getsStoryEras" => Value::List(Vec::new()),
-            // Codex totals, Space Combat telemetry, and scalar panel queries.
+            // Codex categories, entries, details, totals, and unify-color state.
+            "getsPlayerUnifyColorInfo" => {
+                let unified = self.game.char_sheet().unify_colors;
+                let mut out = Vec::with_capacity(15);
+                for _ in 0..15 {
+                    out.push(Value::Bool(unified));
+                }
+                Value::List(out)
+            }
+            "getsCodexCategories" => {
+                let (cats, _) = self.game.codex();
+                let mut out = Vec::with_capacity(cats.len() * 4);
+                for c in cats {
+                    out.push(Value::String(c.fqn));
+                    out.push(Value::String(c.name));
+                    out.push(Value::Number(f64::from(c.unlocked)));
+                    out.push(Value::Number(f64::from(c.total)));
+                }
+                Value::List(out)
+            }
+            "getsCodexCategoryCodices" => {
+                let want = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                let (_, entries) = self.game.codex();
+                let mut out = Vec::new();
+                for e in entries {
+                    if e.category_fqn == want {
+                        out.push(Value::Number(f64::from(e.id)));
+                        out.push(Value::String(e.title));
+                    }
+                }
+                Value::List(out)
+            }
+            "getsCodexDetails" => {
+                let want_id = number(0).map(|n| n as u32).unwrap_or(0);
+                let (_, entries) = self.game.codex();
+                if let Some(e) = entries.into_iter().find(|e| e.id == want_id) {
+                    Value::List(vec![
+                        Value::String(e.category_fqn),
+                        Value::String(e.title),
+                        Value::String(e.body),
+                        Value::String(e.image),
+                    ])
+                } else {
+                    Value::List(Vec::new())
+                }
+            }
             "getsCodexCrossTotals" | "getsCodexTotals" => {
-                Value::List(vec![Value::Number(0.0), Value::Number(0.0)])
+                let (cats, _) = self.game.codex();
+                let unlocked: u32 = cats.iter().map(|c| c.unlocked).sum();
+                let total: u32 = cats.iter().map(|c| c.total).sum();
+                Value::List(vec![
+                    Value::Number(f64::from(unlocked)),
+                    Value::Number(f64::from(total)),
+                ])
             }
             "getsSpaceCombatVehicleHealth" | "getsSpaceCombatVehicleShieldEnergy" => {
                 Value::List(vec![Value::Number(100.0), Value::Number(100.0)])
@@ -2508,6 +2588,22 @@ impl FlashHud {
 
     pub fn set_item(&self, item: panels::ItemEntry) {
         self.game.set_item(item);
+    }
+
+    pub fn set_equipped_slots(&self, slots: Vec<(u8, panels::ItemEntry)>) {
+        self.game.set_equipped_slots(slots);
+    }
+
+    pub fn set_codex(
+        &self,
+        categories: Vec<panels::CodexCategoryEntry>,
+        entries: Vec<panels::CodexEntry>,
+    ) {
+        self.game.set_codex(categories, entries);
+    }
+
+    pub fn set_disciplines(&self, list: Vec<panels::DisciplineEntry>) {
+        self.game.set_disciplines(list);
     }
 
     /// Update a live `img://rtt_*` render target (portraits, minimap, world map)

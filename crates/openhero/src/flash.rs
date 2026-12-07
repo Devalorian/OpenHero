@@ -11,8 +11,14 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
+#[path = "flytext_ui.rs"]
+mod flytext_ui;
+#[path = "inventory_ui.rs"]
+mod inventory_ui;
 #[path = "menubar_ui.rs"]
 mod menubar_ui;
+#[path = "panel_data.rs"]
+mod panel_data;
 #[path = "portraits.rs"]
 mod portraits;
 
@@ -101,10 +107,6 @@ pub const CAST_CANCELLED: f64 = 4.0;
 pub const CAST_INTERRUPTED: f64 = 5.0;
 /// The HUD's icon button type for an active buff or debuff (`ICONBUTTONID_TYPE_EFFECT`).
 const SLOT_EFFECT: f64 = 5.0;
-/// Container slot enum for quickbar slots (`CON_SLOT_QUICKSLOT`).
-const CON_SLOT_QUICKSLOT: u32 = 26;
-/// Container slot enum for the Abilities panel (`CON_SLOT_ABILITIES`).
-const CON_SLOT_ABILITIES: u32 = 27;
 
 /// What the viewer wants the HUD to show this frame.
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
@@ -257,6 +259,14 @@ pub(crate) struct Overlay {
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
     panel_sync_follow_up: Option<std::time::Instant>,
+    /// Last Codex area pushed to `GameData`.
+    last_codex_area: Option<String>,
+    /// Last loadout index whose disciplines were pushed to `GameData`.
+    last_discipline_loadout: Option<usize>,
+    /// Parsed `mapnotes.not` POIs for the active area.
+    area_map_notes: Vec<fmt_swtor::mapnotes::MapNote>,
+    /// Quantized hash of last pushed map markers so stationary units do not spam Ruffle.
+    last_map_notes_hash: u64,
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
     /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
@@ -629,12 +639,21 @@ impl Plugin for FlashHudPlugin {
             .init_resource::<FontLibrarySwf>()
             .init_resource::<SharedRenderGpu>()
             .init_resource::<SharedHudGpuBridge>()
-            .add_systems(Startup, load_game_ui_font)
+            .init_resource::<flytext_ui::FlytextState>()
+            .add_systems(
+                Startup,
+                (
+                    load_game_ui_font,
+                    flytext_ui::setup_flytext.after(load_game_ui_font),
+                ),
+            )
+            .add_systems(Update, flytext_ui::update_flytext.in_set(FlashSet))
             .add_systems(PostUpdate, apply_game_ui_font);
         if flash_hud_disabled() {
             return;
         }
         app.init_resource::<Feed>()
+            .init_resource::<inventory_ui::PlayerInventory>()
             .init_resource::<menubar_ui::MenubarState>()
             .init_resource::<portraits::PortraitState>()
             .add_systems(
@@ -884,9 +903,9 @@ fn start(
             ..default()
         },
         ImageNode::new(nameplates_image.clone()),
-        // Directly behind the main Flash HUD so HUD windows stay on top of
-        // floating 3D nameplates.
-        GlobalZIndex(-2),
+        // Behind floating combat text (-2) and the main Flash HUD (-1) so
+        // damage numbers and HUD windows stay on top of floating nameplates.
+        GlobalZIndex(-3),
         Visibility::Hidden,
         NameplateOverlayNode,
     ));
@@ -958,6 +977,10 @@ fn start(
         last_minimap: None,
         panel_sync_due: None,
         panel_sync_follow_up: None,
+        last_codex_area: None,
+        last_discipline_loadout: None,
+        area_map_notes: Vec::new(),
+        last_map_notes_hash: 0,
         synthetic_mouse_until: None,
     });
 }
@@ -988,6 +1011,8 @@ fn pointer(
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
     main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
+    mut flytext: ResMut<flytext_ui::FlytextState>,
+    mut inventory: ResMut<inventory_ui::PlayerInventory>,
 ) {
     let main_menu_blocking = main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs);
     if main_menu_blocking {
@@ -1161,12 +1186,84 @@ fn pointer(
                         _ => None,
                     })
                     .unwrap_or(0);
-                o.drag_source = Some((src as u32, target_enum));
+                let src_id = src as u32;
+                o.drag_source = Some((src_id, target_enum));
+                // `Dragger.startDrag` (sprite 20646) waits for the host to invoke
+                // `setDragger(iconType, ...updateArgs)` before setting `m_isDragging = true`.
+                if target_enum == inventory_ui::CON_DRAGGER_INVENTORY {
+                    if let Some(item) = inventory.find_bag(src_id) {
+                        o.thread.invoke(
+                            "setDragger",
+                            inventory_ui::PlayerInventory::dragger_args_for_item(item),
+                        );
+                    }
+                } else if target_enum == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT {
+                    if let Some(item) = inventory.find_equipped(src_id) {
+                        o.thread.invoke(
+                            "setDragger",
+                            inventory_ui::PlayerInventory::dragger_args_for_item(item),
+                        );
+                    }
+                } else if target_enum == inventory_ui::CON_DRAGGER_QUICKBAR
+                    || target_enum == inventory_ui::CON_DRAGGER_ABILITY_PANEL
+                {
+                    let ability_id = if target_enum == inventory_ui::CON_DRAGGER_QUICKBAR {
+                        game.bar
+                            .get((src_id as usize).saturating_sub(1))
+                            .map(|a| (a.0 as u32).max(1))
+                    } else {
+                        Some(src_id)
+                    };
+                    if let Some(ab_id) = ability_id {
+                        o.thread.invoke(
+                            "setDragger",
+                            vec![
+                                Value::Number(SLOT_ABILITY),
+                                Value::Number(f64::from(ab_id)),
+                                Value::Number(0.0),
+                                Value::Bool(false),
+                                Value::Number(f64::from(ab_id)),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(0.0),
+                                Value::Number(1.0),
+                                Value::Bool(false),
+                                Value::Bool(false),
+                                Value::Number(PLAYER_ID),
+                            ],
+                        );
+                    }
+                }
             }
             ("cmdDragIconEnd", Some(dst)) => {
+                let dst_target = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let dst_id = dst as u32;
                 let dst_slot = (dst as usize).saturating_sub(1);
                 if let Some((src, src_target)) = o.drag_source.take() {
-                    if src_target == CON_SLOT_ABILITIES {
+                    if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
+                    {
+                        inventory.move_bag_to_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
+                    {
+                        inventory.equip_from_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
+                        && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
+                    {
+                        inventory.unequip_to_bag(src, dst_id);
+                    } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
+                        && dst_target == inventory_ui::CON_DRAGGER_DESTROY
+                    {
+                        inventory.destroy_bag_slot(src);
+                    } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
                         if let Some(idx) = game
                             .bar
                             .iter()
@@ -1175,7 +1272,7 @@ fn pointer(
                         {
                             game.bar[dst_slot] = game.bar[idx];
                         }
-                    } else if src_target == CON_SLOT_QUICKSLOT || src_target == 0 {
+                    } else if src_target == inventory_ui::CON_DRAGGER_QUICKBAR || src_target == 0 {
                         let src_slot = (src as usize).saturating_sub(1);
                         if src_slot < game.bar.len()
                             && dst_slot < game.bar.len()
@@ -1192,9 +1289,111 @@ fn pointer(
                         }
                     }
                 }
+                o.thread.invoke("setDragger", vec![Value::Null]);
             }
             ("cmdDragIconClear", _) => {
                 o.drag_source = None;
+                o.thread.invoke("setDragger", vec![Value::Null]);
+            }
+            ("cmdUseItem", Some(id)) => {
+                match inventory.use_item_by_id(id as u32) {
+                    inventory_ui::UseItemOutcome::ConsumedHeal {
+                        item_name,
+                        heal_percent,
+                    } => {
+                        if let Some(me) = game
+                            .world
+                            .units
+                            .iter_mut()
+                            .find(|u| u.id == viewer::PLAYER)
+                        {
+                            let gain = (me.max_hp * i64::from(heal_percent)) / 100;
+                            let healed = gain.min((me.max_hp - me.hp).max(0));
+                            me.hp = (me.hp + gain).min(me.max_hp);
+                            if healed > 0 {
+                                let pos = crate::to_bevy(me.position) + Vec3::Y * 1.9;
+                                flytext.queue.spawn(
+                                    format!("+{}", (healed / 100).max(1)),
+                                    flash_hud::flytext::FlytextKind::Heal,
+                                    [pos.x, pos.y, pos.z],
+                                );
+                            }
+                            o.thread.invoke(
+                                "addChatMessage",
+                                vec![
+                                    Value::Number(0.0),
+                                    Value::Number(f64::from(0x66FF88u32)),
+                                    Value::String(format!("Used {item_name}.")),
+                                ],
+                            );
+                        }
+                    }
+                    inventory_ui::UseItemOutcome::Equipped { item_name, .. } => {
+                        o.thread.invoke(
+                            "addChatMessage",
+                            vec![
+                                Value::Number(0.0),
+                                Value::Number(f64::from(0x66CCFFu32)),
+                                Value::String(format!("Equipped {item_name}.")),
+                            ],
+                        );
+                    }
+                    inventory_ui::UseItemOutcome::Unequipped { item_name, .. } => {
+                        o.thread.invoke(
+                            "addChatMessage",
+                            vec![
+                                Value::Number(0.0),
+                                Value::Number(f64::from(0x66CCFFu32)),
+                                Value::String(format!("Unequipped {item_name}.")),
+                            ],
+                        );
+                    }
+                    inventory_ui::UseItemOutcome::None => {}
+                }
+            }
+            ("cmdSocialHideHelmet", _) => {
+                let is_player = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    _ => true,
+                };
+                if is_player {
+                    let hide = match args.get(1) {
+                        Some(Value::Bool(b)) => *b,
+                        Some(Value::Number(n)) => *n != 0.0,
+                        _ => !inventory.hide_helmet,
+                    };
+                    inventory.hide_helmet = hide;
+                    inventory.dirty = true;
+                }
+            }
+            ("cmdUnifyAppearanceToChest", _) => {
+                let is_player = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    _ => true,
+                };
+                if is_player {
+                    inventory.unify_colors = !inventory.unify_colors;
+                    inventory.dirty = true;
+                }
+            }
+            ("cmdSetPlayerDarkSideCorruptionVisibility", _) => {
+                let show = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => *n != 0.0,
+                    _ => !inventory.dark_side_corruption,
+                };
+                inventory.dark_side_corruption = show;
+                inventory.dirty = true;
+            }
+            ("cmdActivateEquipment", _) => {
+                inventory.dirty = true;
+            }
+            ("cmdSelectDiscipline" | "cmdCommitDiscipline", Some(n)) => {
+                let idx = (n as usize).saturating_sub(1);
+                if idx < input::options::DISCIPLINES[game.menu.gameplay.loadout].len() {
+                    game.menu.gameplay.discipline = idx;
+                    commands.insert_resource(crate::LoadoutRequest);
+                }
             }
             ("cmdSendChat", _) => {
                 if let Some(Value::String(msg)) = args.first()
@@ -1453,6 +1652,14 @@ fn pointer(
                     }
                     "openhero_char_upscale" => {
                         game.menu.subtitle.character_upscale_2x = val == "true" || val == "1";
+                    }
+                    "FlyText_Enabled" => {
+                        flytext.enabled = val == "true" || val == "1";
+                    }
+                    "FlyText_Scale" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            flytext.scale = v.clamp(0.5, 2.0);
+                        }
                     }
                     _ => debug!("SWTOR HUD option {id} = {val}"),
                 }
@@ -2175,6 +2382,7 @@ fn sync_panels(
     quest_index: Option<Res<crate::QuestIndex>>,
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
+    mut inventory: ResMut<inventory_ui::PlayerInventory>,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
@@ -2336,6 +2544,15 @@ fn sync_panels(
         let area_id = map_info.area_id.clone();
         overlay.thread.set_map_info(map_info.clone());
         overlay.last_map_info = map_info;
+        overlay.area_map_notes = install
+            .as_deref()
+            .and_then(|inst| {
+                let path = format!("/resources/world/areas/{wanted_area_id}/mapnotes.not");
+                inst.0.read(&path)?.ok()
+            })
+            .and_then(|bytes| fmt_swtor::mapnotes::read(&bytes).ok())
+            .unwrap_or_default();
+        overlay.last_map_notes_hash = 0;
         overlay.thread.invoke(
             "setZoneName",
             vec![Value::String(zone_name), Value::Bool(false)],
@@ -2514,25 +2731,34 @@ fn sync_panels(
         );
     }
 
-    // 4. Character Sheet summary tooltips from live sim stats.
+    // 4. Character Sheet summary tooltips from live sim stats & equipped gear.
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
         let level = overlay.player_level.max(1);
-        let cs_changed = match overlay.last_char_sheet_key.as_ref() {
-            Some(k) => {
-                k.0 != level
-                    || k.1 != loadout
-                    || k.2 != discipline
-                    || k.3 != me.hp / 100
-                    || k.4 != me.max_hp / 100
-                    || k.5 != me.resource.current / 100
-                    || k.6 != me.resource.max / 100
-                    || k.7 != me.stats.bonus_damage
-                    || k.8 != me.stats.bonus_healing
-            }
-            None => true,
-        };
+        inventory.ensure_seeded(
+            loadout,
+            level,
+            install.as_deref().map(|i| &*i.0),
+            catalog.as_deref().map(|c| &*c.0),
+        );
+        let avg_rating = inventory.average_item_rating();
+        let total_armor = inventory.total_armor_rating();
+        let cs_changed = inventory.dirty
+            || match overlay.last_char_sheet_key.as_ref() {
+                Some(k) => {
+                    k.0 != level
+                        || k.1 != loadout
+                        || k.2 != discipline
+                        || k.3 != me.hp / 100
+                        || k.4 != me.max_hp / 100
+                        || k.5 != me.resource.current / 100
+                        || k.6 != me.resource.max / 100
+                        || k.7 != me.stats.bonus_damage
+                        || k.8 != me.stats.bonus_healing
+                }
+                None => true,
+            };
         if cs_changed {
             overlay.last_char_sheet_key = Some((
                 level,
@@ -2548,22 +2774,41 @@ fn sync_panels(
             let char_sheet = flash_hud::panels::CharacterSheetInfo {
                 level_tooltip: format!("Level {level} {loadout} ({discipline})"),
                 damage_tooltip: format!("Discipline: {discipline}"),
-                survivability_tooltip: format!("Health: {} / {}", me.hp / 100, me.max_hp / 100),
+                survivability_tooltip: format!(
+                    "Health: {} / {}  Armor: {}",
+                    me.hp / 100,
+                    me.max_hp / 100,
+                    total_armor
+                ),
                 support_tooltip: format!(
                     "Resource: {} / {}",
                     me.resource.current / 100,
                     me.resource.max / 100
                 ),
-                item_rating_tooltip: format!("Class: {loadout}"),
+                item_rating_tooltip: format!("Class: {loadout}  Avg Item Rating: {avg_rating}"),
                 damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
                 survivability_stat: format!("{}", me.max_hp / 100),
                 support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
-                item_rating_stat: format!("{}", 8 + level * 4),
+                item_rating_stat: format!("{avg_rating}"),
+                hide_helmet: inventory.hide_helmet,
+                unify_colors: inventory.unify_colors,
+                dark_side_corruption: inventory.dark_side_corruption,
             };
             if overlay.last_char_sheet != char_sheet {
                 overlay.thread.set_char_sheet(char_sheet.clone());
                 overlay.last_char_sheet = char_sheet;
             }
+        }
+
+        if inventory.dirty {
+            inventory.sync_character_sheet(
+                &overlay.thread,
+                "Hero",
+                loadout,
+                level,
+                &overlay.last_char_sheet,
+            );
+            inventory.dirty = false;
         }
 
         // 5. Delayed panel-data replay after a lazy panel SWF loads and
@@ -2616,56 +2861,15 @@ fn sync_panels(
             overlay
                 .thread
                 .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
-            overlay.thread.invoke(
-                "onChangedPlayerSurvivabilityStat",
-                vec![
-                    Value::String("Health".into()),
-                    Value::Number((me.max_hp / 100) as f64),
-                ],
+            inventory.sync_character_sheet(
+                &overlay.thread,
+                "Hero",
+                loadout,
+                level,
+                &overlay.last_char_sheet,
             );
-            // Populate starter equipped gear on CharacterSheet (slot 7 = Main Hand,
-            // 8 = Offhand, 13 = Chest, 10 = Legs, 9 = Feet, 12 = Hands, 11 = Waist).
-            let (mh_name, mh_icon, oh_name, oh_icon) =
-                if loadout.contains("Knight") || loadout.contains("Warrior") || loadout.contains("Consular") || loadout.contains("Inquisitor") {
-                    ("Training Lightsaber", "lightsaber_blue", "Force Focus", "focus_01")
-                } else {
-                    ("Blaster Rifle", "blaster_rifle_01", "Power Generator", "generator_01")
-                };
-            let starter_gear: [(f64, u32, &str, &str, u32); 7] = [
-                (7.0, 9001, mh_name, mh_icon, 2),
-                (8.0, 9002, oh_name, oh_icon, 2),
-                (13.0, 9003, "Class Chestguard", "chest_01", 2),
-                (10.0, 9004, "Class Greaves", "legs_01", 1),
-                (9.0, 9005, "Class Boots", "boots_01", 1),
-                (12.0, 9006, "Class Gloves", "gloves_01", 1),
-                (11.0, 9007, "Class Belt", "belt_01", 1),
-            ];
-            for (slot_num, item_id, item_name, icon, quality) in starter_gear {
-                overlay.thread.set_item(flash_hud::panels::ItemEntry {
-                    id: item_id,
-                    name: item_name.to_string(),
-                    icon: icon.to_string(),
-                    quality,
-                    item_rating: 8 + level * 4,
-                    armor_rating: if slot_num >= 9.0 { 40 + level * 5 } else { 0 },
-                    owner_id: PLAYER_ID as u32,
-                });
-                overlay.thread.invoke(
-                    "onChangedPlayerEquipmentSlot",
-                    vec![
-                        Value::Number(slot_num),
-                        Value::Number(6.0), // ICONBUTTONID_TYPE_ITEM
-                        Value::Number(f64::from(item_id)),
-                        Value::String(item_name.to_string()),
-                        Value::String(icon.to_string()),
-                        Value::Number(1.0),
-                        Value::Number(f64::from(quality)),
-                        Value::Number(0.0),
-                        Value::Number(0.0),
-                        Value::Number(0.0),
-                    ],
-                );
-            }
+            // Replay live map markers when panels finish lazy-loading.
+            overlay.last_map_notes_hash = 0;
             overlay.thread.invoke_function(
                 "setAbilityTabNames",
                 vec![
@@ -2700,6 +2904,52 @@ fn sync_panels(
                     .invoke_function("onChangedPlayerAbilities", ability_args);
             }
             overlay.thread.replay_missions(PLAYER_ID);
+        }
+    }
+
+    // 6. Disciplines and Codex data backed by the install's records.
+    if overlay.last_discipline_loadout != Some(game.menu.gameplay.loadout) {
+        overlay.last_discipline_loadout = Some(game.menu.gameplay.loadout);
+        let list = panel_data::build_discipline_entries(game.menu.gameplay.loadout);
+        overlay.thread.set_disciplines(list);
+    }
+    if overlay.last_codex_area.as_deref() != Some(wanted_area_name)
+        && let Some(cat) = catalog.as_deref()
+    {
+        overlay.last_codex_area = Some(wanted_area_name.to_string());
+        let names = cat.0.names_starting_with("cdx.");
+        let (cats, entries) = panel_data::build_codex_from_names(&names, wanted_area_name);
+        overlay.thread.set_codex(cats, entries);
+        overlay.thread.invoke("onCodexLoaded", Vec::new());
+    }
+
+    // 7. Live Minimap and World Map markers (area mapnotes, quest NPCs, live units).
+    {
+        use std::hash::{Hash, Hasher};
+        let markers = panel_data::collect_live_map_markers(
+            &overlay.area_map_notes,
+            &game.npcs,
+            &game.world.units,
+            viewer::PLAYER,
+        );
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        markers.len().hash(&mut hasher);
+        for m in &markers {
+            m.id.hash(&mut hasher);
+            // Quantize to 2m grid so subtle movement does not flood Ruffle.
+            ((m.pos.x * 0.5).round() as i32).hash(&mut hasher);
+            ((m.pos.z * 0.5).round() as i32).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        if area_changed || map_loaded || page_changed || hash != overlay.last_map_notes_hash {
+            overlay.last_map_notes_hash = hash;
+            let args = panel_data::build_map_notes_args(&markers);
+            overlay.thread.invoke("onClearMiniMapNotes", Vec::new());
+            overlay.thread.invoke("onClearMapNotes", Vec::new());
+            if !args.is_empty() {
+                overlay.thread.invoke("onSetMiniMapNotes", args.clone());
+                overlay.thread.invoke("onSetMapNotes", args);
+            }
         }
     }
 }

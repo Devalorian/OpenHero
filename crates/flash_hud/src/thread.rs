@@ -32,6 +32,12 @@ enum Command {
     MapInfo(crate::panels::MapInfo),
     CharSheet(crate::panels::CharacterSheetInfo),
     Item(crate::panels::ItemEntry),
+    EquippedSlots(Vec<(u8, crate::panels::ItemEntry)>),
+    Codex(
+        Vec<crate::panels::CodexCategoryEntry>,
+        Vec<crate::panels::CodexEntry>,
+    ),
+    Disciplines(Vec<crate::panels::DisciplineEntry>),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     Effect(u32, Option<crate::game::Effect>),
@@ -282,6 +288,25 @@ impl HudThread {
         let _ = self.commands.send(Command::Item(item));
     }
 
+    /// Update the live equipped player gear snapshot answered by `getsPlayerEquipmentSlots`.
+    pub fn set_equipped_slots(&self, slots: Vec<(u8, crate::panels::ItemEntry)>) {
+        let _ = self.commands.send(Command::EquippedSlots(slots));
+    }
+
+    /// Update Codex categories and entries for the Codex panel.
+    pub fn set_codex(
+        &self,
+        categories: Vec<crate::panels::CodexCategoryEntry>,
+        entries: Vec<crate::panels::CodexEntry>,
+    ) {
+        let _ = self.commands.send(Command::Codex(categories, entries));
+    }
+
+    /// Update available Discipline choices for the player's current class.
+    pub fn set_disciplines(&self, list: Vec<crate::panels::DisciplineEntry>) {
+        let _ = self.commands.send(Command::Disciplines(list));
+    }
+
     /// Start, restart or end (`None`) cooldown timer `id`.
     pub fn set_timer(&self, id: u32, timer: Option<crate::game::Timer>) {
         let _ = self.commands.send(Command::Timer(id, timer));
@@ -501,6 +526,15 @@ fn run(
                 }
                 Ok(Command::Item(item)) => {
                     hud.set_item(item);
+                }
+                Ok(Command::EquippedSlots(slots)) => {
+                    hud.set_equipped_slots(slots);
+                }
+                Ok(Command::Codex(categories, entries)) => {
+                    hud.set_codex(categories, entries);
+                }
+                Ok(Command::Disciplines(list)) => {
+                    hud.set_disciplines(list);
                 }
                 Ok(Command::Timer(id, timer)) => {
                     hud.game().set_timer(id, timer);

@@ -74,6 +74,15 @@ pub struct GameData {
     char_sheet: Mutex<crate::panels::CharacterSheetInfo>,
     /// Items indexed by slot/item id for `as.GetsItem`.
     items: Mutex<HashMap<u32, crate::panels::ItemEntry>>,
+    /// Currently equipped player gear (1-based slots `1..=15`) for `getsPlayerEquipmentSlots`.
+    equipped_slots: Mutex<Vec<(u8, crate::panels::ItemEntry)>>,
+    /// Codex categories and entries for `LogWindow` -> Codex tab.
+    codex: Mutex<(
+        Vec<crate::panels::CodexCategoryEntry>,
+        Vec<crate::panels::CodexEntry>,
+    )>,
+    /// Available disciplines for the player's current class.
+    disciplines: Mutex<Vec<crate::panels::DisciplineEntry>>,
 }
 
 /// Disk cache path for a converted `.swf`, keyed by converter version (`v1`),
@@ -202,6 +211,9 @@ impl GameData {
             map_info: Mutex::default(),
             char_sheet: Mutex::default(),
             items: Mutex::default(),
+            equipped_slots: Mutex::default(),
+            codex: Mutex::default(),
+            disciplines: Mutex::default(),
         })
     }
 
@@ -510,6 +522,56 @@ impl GameData {
 
     pub fn item(&self, id: u32) -> Option<crate::panels::ItemEntry> {
         self.items.lock().ok()?.get(&id).cloned()
+    }
+
+    pub fn set_equipped_slots(&self, slots: Vec<(u8, crate::panels::ItemEntry)>) {
+        if let Ok(mut items) = self.items.lock() {
+            for (_, it) in &slots {
+                items.insert(it.id, it.clone());
+            }
+        }
+        if let Ok(mut guard) = self.equipped_slots.lock() {
+            *guard = slots;
+        }
+    }
+
+    pub fn equipped_slots(&self) -> Vec<(u8, crate::panels::ItemEntry)> {
+        self.equipped_slots
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_codex(
+        &self,
+        categories: Vec<crate::panels::CodexCategoryEntry>,
+        entries: Vec<crate::panels::CodexEntry>,
+    ) {
+        if let Ok(mut guard) = self.codex.lock() {
+            *guard = (categories, entries);
+        }
+    }
+
+    pub fn codex(
+        &self,
+    ) -> (
+        Vec<crate::panels::CodexCategoryEntry>,
+        Vec<crate::panels::CodexEntry>,
+    ) {
+        self.codex.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_disciplines(&self, list: Vec<crate::panels::DisciplineEntry>) {
+        if let Ok(mut guard) = self.disciplines.lock() {
+            *guard = list;
+        }
+    }
+
+    pub fn disciplines(&self) -> Vec<crate::panels::DisciplineEntry> {
+        self.disciplines
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// The ability the host put on the HUD under `id`.
