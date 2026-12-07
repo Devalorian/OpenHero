@@ -315,6 +315,9 @@ struct Background {
     /// Its sliders for a man and for a woman: `pcs.` record ids
     /// (`chrBgDataMalePCS`, `chrBgDataFemalePCS`).
     pcs: [u64; 2],
+    /// Its random-name generators for a man and for a woman
+    /// (`chrBgRandomNamePerGender`).
+    names: [u64; 2],
 }
 
 /// What the movie is offered, read once from the install.
@@ -328,7 +331,7 @@ struct Data {
     /// by origin key.
     gear: HashMap<String, Vec<fmt_swtor::appearance::Slot>>,
     /// The weapon item each style is shown with, by style key.
-    weapons: HashMap<String, u64>,
+    styles: HashMap<String, StylePreview>,
 }
 
 static DATA: OnceLock<Data> = OnceLock::new();
@@ -349,12 +352,28 @@ const BG_IMAGE: u64 = 0x4000_000d_6ec8_4fff;
 const BG_ORDER: u64 = 0x4000_000f_cc98_c617;
 const BG_MALE_PCS: u64 = 0x4000_000a_a784_5fbe;
 const BG_FEMALE_PCS: u64 = 0x4000_000a_a784_5fbf;
+const BG_NAMES: u64 = 0x4000_0010_86c7_4167;
 /// `ccsAppearanceTablePrototype`: per level, each class's preview gear
 /// (`ipp.` items) and each style's preview weapon (an `itm.`).
 const CCS_GEAR: u64 = 0x4000_03d2_5d30_9b72;
 const CCS_WEAPONS: u64 = 0x4000_03d2_5d30_9b73;
 const CCS_GEAR_LIST: u64 = 0x4000_004e_3a07_f509;
 const CCS_WEAPON_ITEM: u64 = 0x4000_004e_3a07_f50a;
+const CCS_OFFHAND_ITEM: u64 = 0x4000_004e_3a07_f50b;
+const CCS_EPP_PER_GENDER: u64 = 0x4000_004e_3a07_f50c;
+const CCS_ROTATION: u64 = 0x4000_03d2_6817_2270;
+
+/// How a style is shown on the Origin page (`ccsAdvancedClassAppearanceMap`):
+/// its weapons (`ccsMainhand`, `ccsOffhand`), how far the character turns
+/// (`ccsCharacterRotation`, degrees) and the script it plays per gender
+/// (`ccsEppPerGender`).
+#[derive(Clone, Debug, Default)]
+struct StylePreview {
+    main: Option<u64>,
+    off: Option<u64>,
+    rotation: Option<f32>,
+    epp: [Option<u64>; 2],
+}
 
 fn load() -> Data {
     let mut data = Data::default();
@@ -429,6 +448,7 @@ fn load() -> Data {
                     image: String::new(),
                     order: 99,
                     pcs: [0, 0],
+                    names: [0, 0],
                 };
                 for f in row {
                     match (f.id, &f.value) {
@@ -437,6 +457,13 @@ fn load() -> Data {
                         (BG_ORDER, V::Int(n)) => bg.order = *n,
                         (BG_MALE_PCS, V::Ref(id) | V::Ref2(id)) => bg.pcs[0] = *id,
                         (BG_FEMALE_PCS, V::Ref(id) | V::Ref2(id)) => bg.pcs[1] = *id,
+                        (BG_NAMES, V::Map(by_gender)) => {
+                            for (g, id) in by_gender {
+                                if let (V::Enum(g @ 1..=2), V::Ref(id) | V::Ref2(id)) = (g, id) {
+                                    bg.names[(*g - 1) as usize] = *id;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -460,9 +487,9 @@ fn load() -> Data {
     }
     read_preview_gear(&install, &catalog, &mut data);
     eprintln!(
-        "character creator: {} origins' gear, {} styles' weapons",
+        "character creator: {} origins' gear, {} styles' previews",
         data.gear.len(),
-        data.weapons.len()
+        data.styles.len()
     );
     if let Ok(mut source) = SOURCE.lock() {
         *source = Some((install, catalog));
@@ -535,21 +562,33 @@ fn read_preview_gear(
                         continue;
                     };
                     let key = if key == "force_wizard" { "sage" } else { key };
+                    let mut preview = StylePreview::default();
                     for e in entry {
-                        if let (CCS_WEAPON_ITEM, V::Ref(item) | V::Ref2(item)) = (e.id, &e.value) {
-                            data.weapons.insert(key.to_string(), *item);
+                        match (e.id, &e.value) {
+                            (CCS_WEAPON_ITEM, V::Ref(item) | V::Ref2(item)) => {
+                                preview.main = Some(*item)
+                            }
+                            (CCS_OFFHAND_ITEM, V::Ref(item) | V::Ref2(item)) => {
+                                preview.off = Some(*item)
+                            }
+                            (CCS_ROTATION, V::Int(d)) => preview.rotation = Some(*d as f32),
+                            (CCS_EPP_PER_GENDER, V::Map(by_gender)) => {
+                                for (g, epp) in by_gender {
+                                    if let (V::Enum(g @ 1..=2), V::Ref(id) | V::Ref2(id)) = (g, epp)
+                                    {
+                                        preview.epp[(*g - 1) as usize] = Some(*id);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                    data.styles.insert(key.to_string(), preview);
                 }
                 _ => {}
             }
         }
     }
-}
-
-/// The styles that fight with a weapon in each hand.
-fn dual_wields(style: &str) -> bool {
-    matches!(style, "sentinel" | "marauder" | "gunslinger" | "mercenary")
 }
 
 /// The install and its catalog, kept from [`load`] for the slider records.
@@ -886,9 +925,49 @@ fn answer(name: &str, args: &[Value]) -> Option<Value> {
             }
             Some(Value::List(out))
         }
-        "cmdGetRandomName" => Some(s(random_name())),
+        "cmdGetRandomName" => Some(s(species_name_roll().unwrap_or_else(random_name))),
         _ => None,
     }
+}
+
+/// A name from the chosen species' and gender's own generator.
+fn species_name_roll() -> Option<String> {
+    static READ: Mutex<Option<HashMap<u64, swtor_world::names::Generator>>> = Mutex::new(None);
+    let p = picks();
+    let row = backgrounds(p.origin)
+        .into_iter()
+        .find(|b| b.id == p.background)?;
+    let id = row.names[usize::from(p.gender == FEMALE)];
+    if id == 0 {
+        return None;
+    }
+    let cached = READ.lock().ok()?.as_ref().and_then(|m| m.get(&id)).cloned();
+    let generator = match cached {
+        Some(g) => g,
+        None => {
+            let g = {
+                let source = SOURCE.lock().ok()?;
+                let (install, catalog) = source.as_ref()?;
+                let (_, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+                swtor_world::names::Generator::read(&fields)
+            };
+            READ.lock()
+                .ok()?
+                .get_or_insert_with(HashMap::new)
+                .insert(id, g.clone());
+            g
+        }
+    };
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(7, |d| d.as_nanos() as u64);
+    // A name the movie takes (3 to 15 letters); a few tries for one.
+    (0..16)
+        .filter_map(|i| generator.name(seed.wrapping_add(i * 0x9e37_79b9)))
+        .find(|n| {
+            let c: Vec<char> = n.to_lowercase().chars().collect();
+            (3..=15).contains(&c.len()) && !c.windows(3).any(|w| w[0] == w[1] && w[1] == w[2])
+        })
 }
 
 /// A name in SWTOR's style: two or three syllables, capitalised.
@@ -1103,6 +1182,9 @@ pub(crate) fn act(
     mut exit: MessageWriter<AppExit>,
     mut synced: Local<Option<(u32, u32, u32, usize, usize)>>,
     mut faces: Local<Option<(u64, Draft)>>,
+    mut commands: Commands,
+    mut audio: ResMut<Assets<AudioSource>>,
+    mut voice: Local<Option<Entity>>,
 ) {
     if !active() {
         return;
@@ -1177,11 +1259,32 @@ pub(crate) fn act(
                     refresh = true;
                 }
             }
+            // The movie says how far: 0.3 a click of the arrows, 0.05 a
+            // frame while the character is dragged (`ROTATE_SPEED`).
             "ccsRotate" => {
-                let by = first.unwrap_or(1.0).signum() as f32;
-                TURN.store_f32((TURN.load_f32() + by * 0.12).rem_euclid(std::f32::consts::TAU));
+                let by = first.unwrap_or(0.0) as f32;
+                TURN.store_f32((TURN.load_f32() + by).rem_euclid(std::f32::consts::TAU));
             }
             "ccsZoomIn" | "ccsZoomOut" => ZOOM.store(name == "ccsZoomIn", Ordering::Relaxed),
+            // Play Voice: one of the class's lines in the chosen gender's
+            // voice, from `cnv.misc.system.ccs_lines`.
+            "ccsPlaySoundSample" => {
+                if let Some(old) = voice.take() {
+                    commands.entity(old).try_despawn();
+                }
+                match voice_sample(&picks()) {
+                    Some((line, ogg)) => {
+                        eprintln!("character creator: voice {line}");
+                        let source = audio.add(AudioSource { bytes: ogg.into() });
+                        *voice = Some(
+                            commands
+                                .spawn((AudioPlayer::new(source), PlaybackSettings::DESPAWN))
+                                .id(),
+                        );
+                    }
+                    None => game.log.push("character creator: no voice sample".into()),
+                }
+            }
             "ccsCheckAndPlay" => {
                 let name = match args.first() {
                     Some(Value::String(s)) => s.trim().to_string(),
@@ -1305,12 +1408,13 @@ fn dress_for(model: &mut swtor_world::creator::Creator, game: &mut Game, p: &Pic
         }
     }
     let style = STYLES[p.style].key;
-    let weapon = data().weapons.get(style).map(|item| {
-        if dual_wields(style) {
-            format!("dual:item:{item}")
-        } else {
-            format!("item:{item}")
-        }
+    // The style's own weapons, the off-hand one when it has one.
+    let weapon = data().styles.get(style).and_then(|s| {
+        let main = s.main?;
+        Some(match s.off {
+            Some(off) => format!("item:{main}+{off}"),
+            None => format!("item:{main}"),
+        })
     });
     if weapon.is_some() && game.player_weapons != weapon {
         game.player_weapons = weapon;
@@ -1518,10 +1622,23 @@ pub(crate) fn film(
             shot.fov_degrees,
         ));
         if let Some(facing) = g.to.facing {
-            game.facing =
-                (facing_angle(facing) + TURN.load_f32()).rem_euclid(std::f32::consts::TAU);
+            game.facing = (facing_angle(facing) + style_turn(&p) + TURN.load_f32())
+                .rem_euclid(std::f32::consts::TAU);
         }
     }
+}
+
+/// How far the Origin page turns the character for its style
+/// (`ccsCharacterRotation`, 40° to 130°; 90° faces the camera).
+fn style_turn(p: &Picks) -> f32 {
+    if p.page == CUSTOMIZE || p.page == ALLEGIANCE {
+        return 0.0;
+    }
+    data()
+        .styles
+        .get(STYLES[p.style].key)
+        .and_then(|s| s.rotation)
+        .map_or(0.0, |d| (90.0 - d).to_radians())
 }
 
 /// Whether Customize is zoomed in (the movie's zoom button and wheel).
@@ -1538,6 +1655,37 @@ impl TurnCell {
     }
 }
 static TURN: TurnCell = TurnCell(std::sync::atomic::AtomicU32::new(0));
+
+/// One of the creator's voice lines (`cnv.misc.system.ccs_lines`: five per
+/// class, for a man and a woman), as Ogg, picked at random.
+fn voice_sample(p: &Picks) -> Option<(String, Vec<u8>)> {
+    let suffix = format!(
+        "_{}_{}.wem",
+        ORIGINS[p.origin].key,
+        if p.gender == FEMALE { "f" } else { "m" }
+    );
+    let (name, wem) = {
+        let source = SOURCE.lock().ok()?;
+        let (install, _) = source.as_ref()?;
+        let bank = install
+            .read(&fmt_swtor::cnv::voice_bank_path(
+                "en-us",
+                "cnv.misc.system.ccs_lines",
+            ))?
+            .ok()?;
+        let sounds = fmt_swtor::acb::read(&bank).ok()?;
+        let lines: Vec<_> = sounds
+            .iter()
+            .filter(|s| s.name.ends_with(&suffix))
+            .collect();
+        let roll = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as usize);
+        let line = lines.get(roll % lines.len().max(1))?;
+        (line.name.to_string(), line.bytes.to_vec())
+    };
+    Some((name, fmt_swtor::wwise::to_ogg(&wem).ok()?))
+}
 
 /// Shows a page of the movie.
 fn go_to(overlay: Option<&Overlay>, page: u32) {

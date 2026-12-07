@@ -1850,20 +1850,38 @@ pub fn dress_unit(
             Some(r) => (true, r),
             None => (false, weapon_record.as_str()),
         };
-        // `item:<id>`: an `itm.` record's own weapon, such as the
-        // character creator's preview weapon for a style.
-        let mut w = if let Some(id) = rec_name.strip_prefix("item:").and_then(|i| i.parse::<u64>().ok()) {
-            let path = swtor_world::appearance::weapon_mesh_from_item(install, catalog, id);
-            let melee = path.as_deref().is_some_and(|p| {
-                let name = p.rsplit('/').next().unwrap_or(p);
-                name.contains("saber") || name.contains("vibro") || name.contains("electrostaff")
-            });
-            swtor_world::appearance::WeaponMeshes {
-                melee: path.clone().filter(|_| melee),
-                blade: (melee && path.as_deref().is_some_and(|p| p.contains("saber"))).then_some([0.25, 0.45, 1.0]),
-                ranged: path.filter(|_| !melee),
-                ..Default::default()
+        // `item:<id>[+<id>]`: `itm.` records' own weapons, a main-hand one
+        // and an off-hand one, such as the character creator's preview
+        // weapons for a style.
+        let mut w = if let Some(ids) = rec_name.strip_prefix("item:") {
+            let mesh = |id: Option<u64>| {
+                let path = swtor_world::appearance::weapon_mesh_from_item(install, catalog, id?)?;
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                let melee = name.contains("saber") || name.contains("vibro") || name.contains("electrostaff");
+                let blade = (melee && name.contains("saber")).then_some([0.25, 0.45, 1.0]);
+                Some((path, melee, blade))
+            };
+            let (main, off) = ids.split_once('+').unwrap_or((ids, ""));
+            let main = mesh(main.parse().ok());
+            let off = mesh(off.parse().ok());
+            let mut w = swtor_world::appearance::WeaponMeshes::default();
+            if let Some((path, melee, blade)) = main {
+                if melee {
+                    w.melee = Some(path);
+                    w.blade = blade;
+                } else {
+                    w.ranged = Some(path);
+                }
             }
+            if let Some((path, melee, blade)) = off {
+                if melee {
+                    w.melee_offhand = Some(path);
+                    w.blade_offhand = blade;
+                } else {
+                    w.ranged_offhand = Some(path);
+                }
+            }
+            w
         } else {
             catalog
                 .fields_by_name(install, rec_name)
