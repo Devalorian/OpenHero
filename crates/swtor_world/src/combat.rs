@@ -643,6 +643,49 @@ pub fn definition(
         .max_range_metres
         .map_or(0, |metres| (metres * 100.0).round() as i32);
     let mut def = sim::AbilityDef::instant(a.id, 0, range);
+    def.min_range = a
+        .numbers
+        .min_range_metres
+        .map_or(0, |metres| (metres.max(0.0) * 100.0).round() as i32);
+    def.target_rule = a
+        .numbers
+        .target_rule
+        .map_or(def.target_rule, sim::TargetRule::from_gom_enum);
+    def.stealth = a.meta.has_stealth;
+    if let Some(area) = a.meta.areas.first() {
+        def.aoe = match *area {
+            known::AreaShape::Sphere {
+                radius_metres,
+                max_targets,
+            } => {
+                let radius_cm = (radius_metres.max(0.0) * 100.0).round() as i32;
+                let cap = max_targets.clamp(1, 255) as u8;
+                if matches!(
+                    def.target_rule,
+                    sim::TargetRule::GroundAoE | sim::TargetRule::PersistentGround
+                ) {
+                    sim::AoE::GroundCircle {
+                        radius_cm,
+                        max_targets: cap,
+                    }
+                } else {
+                    sim::AoE::Sphere {
+                        radius_cm,
+                        max_targets: cap,
+                    }
+                }
+            }
+            known::AreaShape::Cone {
+                range_metres,
+                arc_degrees,
+                max_targets,
+            } => sim::AoE::Cone {
+                range_cm: (range_metres.max(0.0) * 100.0).round() as i32,
+                half_arc_deg: (arc_degrees.max(1.0) * 0.5).round() as u16,
+                max_targets: max_targets.clamp(1, 255) as u8,
+            },
+        };
+    }
     def.cooldown = u64::from(a.cooldown_ms().unwrap_or(0));
     // Force and the class resource both live in the sim's one pool.
     def.cost = a

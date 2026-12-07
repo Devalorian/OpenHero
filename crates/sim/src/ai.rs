@@ -42,6 +42,8 @@ pub struct Brain {
     pub aggro_group: Option<u32>,
     /// Timestamp when this NPC may first act after a fresh pull.
     pub ready_at: Ms,
+    /// Deterministic threat table: `(entity, threat_points)`.
+    pub threat: Vec<(EntityId, i64)>,
 }
 
 impl Brain {
@@ -57,6 +59,7 @@ impl Brain {
             pull_delay_ms: 0,
             aggro_group: None,
             ready_at: 0,
+            threat: vec![],
         }
     }
 
@@ -80,7 +83,61 @@ impl Brain {
             pull_delay_ms: SWTOR_PULL_DELAY_MS,
             aggro_group,
             ready_at: 0,
+            threat: vec![],
         }
+    }
+
+    /// Adds threat for `source` (deterministic linear scan, no HashMap).
+    pub fn add_threat(&mut self, source: EntityId, amount: i64) {
+        if amount <= 0 {
+            return;
+        }
+        if let Some(entry) = self.threat.iter_mut().find(|(id, _)| *id == source) {
+            entry.1 = entry.1.saturating_add(amount);
+        } else {
+            self.threat.push((source, amount));
+        }
+    }
+
+    /// Raises `source` to 110% of the highest threat on the table (minimum 100).
+    pub fn taunt(&mut self, source: EntityId) {
+        let top = self.threat.iter().map(|(_, t)| *t).max().unwrap_or(0);
+        let target_threat = (top * 110 / 100).max(100);
+        if let Some(entry) = self.threat.iter_mut().find(|(id, _)| *id == source) {
+            entry.1 = entry.1.max(target_threat);
+        } else {
+            self.threat.push((source, target_threat));
+        }
+    }
+
+    /// Returns the highest-threat living, leashed target if it beats `current`
+    /// by SWTOR's `110%` aggro switch threshold.
+    pub fn highest_threat_target(
+        &self,
+        current: Option<EntityId>,
+        valid: impl Fn(EntityId) -> bool,
+    ) -> Option<EntityId> {
+        let cur_threat = current
+            .and_then(|c| self.threat.iter().find(|(id, _)| *id == c).map(|(_, t)| *t))
+            .unwrap_or(0);
+        let mut best: Option<(i64, EntityId)> = None;
+        for &(id, t) in &self.threat {
+            if !valid(id) {
+                continue;
+            }
+            if best.is_none_or(|(bt, bid)| t > bt || (t == bt && id < bid)) {
+                best = Some((t, id));
+            }
+        }
+        let (top_t, top_id) = best?;
+        if let Some(cur) = current
+            && valid(cur)
+            && top_id != cur
+            && top_t * 100 < cur_threat * 110
+        {
+            return Some(cur);
+        }
+        Some(top_id)
     }
 }
 
@@ -142,26 +199,36 @@ fn turn(w: &mut World, idx: usize) {
     };
     let leash_sq = (leash as i64).pow(2);
     let aggro_sq = (aggro as i64).pow(2);
+    let stealth_aggro_sq = ((aggro / 2) as i64).pow(2);
     let leashed = |p: [i32; 3]| dist2(p, home) <= leash_sq;
-    let keep = current_target.filter(|t| {
-        w.unit(*t)
+    let is_valid_foe = |tid: EntityId| {
+        w.unit(tid)
             .is_some_and(|u| u.alive() && u.hostile != hostile && leashed(u.position))
-    });
+    };
+    let keep = w.units[idx]
+        .brain
+        .as_ref()
+        .and_then(|b| b.highest_threat_target(current_target, is_valid_foe))
+        .or_else(|| current_target.filter(|t| is_valid_foe(*t)));
     let target = keep.or_else(|| {
         w.units
             .iter()
             .filter(|u| u.alive() && u.hostile != hostile && leashed(u.position))
-            .map(|u| (dist2(u.position, position), u.id))
-            .filter(|(d, _)| *d <= aggro_sq)
-            .min()
-            .map(|(_, id)| id)
+            .map(|u| (dist2(u.position, position), u.stealthed, u.id))
+            .filter(|&(d, stealthed, _)| {
+                let lim = if stealthed { stealth_aggro_sq } else { aggro_sq };
+                d <= lim
+            })
+            .min_by_key(|&(d, _, id)| (d, id))
+            .map(|(_, _, id)| id)
     });
     let Some(t) = target else {
-        // Nothing to fight: go home, and heal on disengage/arrival.
+        // Nothing to fight: clear threat, go home, and heal on disengage/arrival.
         let u = &mut w.units[idx];
         u.target = None;
         if let Some(b) = &mut u.brain {
             b.ready_at = 0;
+            b.threat.clear();
         }
         if dist2(position, home) > 100 * 100 {
             step_toward(w, id, position, home, speed);

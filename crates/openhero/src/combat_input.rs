@@ -32,6 +32,11 @@ pub(crate) fn read_input(
     if main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs) {
         return;
     }
+    // Keep the ability queue window synced to `data/tuning/movement.txt`.
+    {
+        let tuned = viewer::tune::Movement::current();
+        g.queue.set_window(tuned.ability_queue_ms.max(0.0).round() as u64);
+    }
     // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
     // over the HUD (which scrolls its own lists and the minimap's zoom).
     if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
@@ -129,6 +134,10 @@ pub(crate) fn read_input(
                 axis(KeyCode::KeyQ, KeyCode::KeyE)
             },
         };
+        // Pressing W or S cancels autorun (matching SWTOR).
+        if g.steer_keys.forward != 0.0 {
+            g.autorun = false;
+        }
         // `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the keys for
         // a test run without a keyboard, such as "-1 0 0" for a backpedal.
         static SHOT_KEYS: std::sync::OnceLock<Option<play::steer::Keys>> =
@@ -764,8 +773,9 @@ pub(crate) fn click_target(
     main_menu: Option<Res<main_menu::MainMenuState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
-    mut press: Local<Option<f32>>,
-    walk: Res<Walk>,
+    mut press_left: Local<Option<f32>>,
+    mut press_right: Local<Option<f32>>,
+    mut walk: ResMut<Walk>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
 ) {
@@ -773,14 +783,20 @@ pub(crate) fn click_target(
     const CLICK_SLOP: f32 = 6.0;
     let g = &mut *game;
     if mouse.just_pressed(MouseButton::Left) && !g.hud_pointer {
-        *press = Some(0.0);
-    } else if let Some(travel) = press.as_mut() {
+        *press_left = Some(0.0);
+    } else if let Some(travel) = press_left.as_mut() {
         *travel += motion.delta.length();
     }
-    let clicked = mouse.just_released(MouseButton::Left)
-        && press.take().is_some_and(|travel| travel <= CLICK_SLOP);
-    if !clicked
-        || g.hud_pointer
+    if mouse.just_pressed(MouseButton::Right) && !g.hud_pointer {
+        *press_right = Some(0.0);
+    } else if let Some(travel) = press_right.as_mut() {
+        *travel += motion.delta.length();
+    }
+    let left_clicked = mouse.just_released(MouseButton::Left)
+        && press_left.take().is_some_and(|travel| travel <= CLICK_SLOP);
+    let right_clicked = mouse.just_released(MouseButton::Right)
+        && press_right.take().is_some_and(|travel| travel <= CLICK_SLOP);
+    if g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
         || g.flash_prefs_open
@@ -788,6 +804,7 @@ pub(crate) fn click_target(
         || g.creating
         || main_menu.as_deref().is_some_and(|m| m.open)
     {
+        g.hover = None;
         return;
     }
     let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
@@ -816,20 +833,126 @@ pub(crate) fn click_target(
             best = Some((angle, along, pick));
         }
     };
-    for u in g.world.units.iter().filter(|u| u.alive() && u.id != PLAYER) {
+    for u in g.world.units.iter().filter(|u| u.id != PLAYER) {
         let feet = walk
             .foes
             .get(&u.id)
             .map_or_else(|| to_bevy(u.position), |fw| area_to_bevy(fw.motion.feet));
-        offer(feet + chest, Pick::Unit(u.id));
+        if u.alive() {
+            offer(feet + chest, Pick::Unit(u.id));
+        } else {
+            offer(feet + Vec3::Y * 0.4, Pick::Corpse(u.id));
+        }
     }
     for (i, n) in g.npcs.iter().enumerate() {
         offer(to_bevy(n.position) + chest, Pick::Npc(i));
     }
+    for (i, item) in g.interactables.iter().enumerate() {
+        offer(Vec3::from(item.position) + Vec3::Y * 0.8, Pick::Interactable(i));
+    }
+
+    // Update contextual mouseover cursor hover state every frame.
+    let player_pos = walk
+        .feet(&g.world)
+        .map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+    g.hover = best.map(|(_, _, pick)| match pick {
+        Pick::Unit(id) => {
+            let pos = g
+                .world
+                .unit(id)
+                .map_or([0.0; 3], |u| to_bevy(u.position).to_array());
+            let dx = pos[0] - player_pos[0];
+            let dy = pos[1] - player_pos[1];
+            let dz = pos[2] - player_pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let hostile = g.world.unit(id).is_some_and(|u| u.hostile);
+            play::interact::HoverResult {
+                id: u64::from(id.0),
+                action: if hostile {
+                    play::interact::CursorAction::Attack
+                } else {
+                    play::interact::CursorAction::Talk
+                },
+                state: if dist <= 30.0 {
+                    play::interact::CursorState::Valid
+                } else {
+                    play::interact::CursorState::OutOfRange
+                },
+                distance_m: dist,
+            }
+        }
+        Pick::Corpse(id) => {
+            let pos = g
+                .world
+                .unit(id)
+                .map_or([0.0; 3], |u| to_bevy(u.position).to_array());
+            let dx = pos[0] - player_pos[0];
+            let dy = pos[1] - player_pos[1];
+            let dz = pos[2] - player_pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            play::interact::HoverResult {
+                id: u64::from(id.0),
+                action: play::interact::CursorAction::Loot,
+                state: if dist <= play::interact::DEFAULT_INTERACT_REACH_M {
+                    play::interact::CursorState::Valid
+                } else {
+                    play::interact::CursorState::OutOfRange
+                },
+                distance_m: dist,
+            }
+        }
+        Pick::Npc(i) => {
+            let pos = g
+                .npcs
+                .get(i)
+                .map_or([0.0; 3], |n| to_bevy(n.position).to_array());
+            let dx = pos[0] - player_pos[0];
+            let dy = pos[1] - player_pos[1];
+            let dz = pos[2] - player_pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let reach = viewer::tune::Talk::current().interact_reach;
+            play::interact::HoverResult {
+                id: i as u64,
+                action: play::interact::CursorAction::Talk,
+                state: if dist <= reach {
+                    play::interact::CursorState::Valid
+                } else {
+                    play::interact::CursorState::OutOfRange
+                },
+                distance_m: dist,
+            }
+        }
+        Pick::Interactable(i) => play::interact::resolve_hover(player_pos, &g.interactables[i]),
+    });
+
+    if !left_clicked && !right_clicked {
+        return;
+    }
+
     match best.map(|(_, _, pick)| pick) {
         Some(Pick::Unit(id)) => {
             g.soft.current = Some(id);
             g.queued.push(Intent::SetTarget(Some(id)));
+            if right_clicked && g.world.unit(id).is_some_and(|u| u.hostile && u.alive()) {
+                // SWTOR right-click on enemy: target and use basic attack.
+                press(g, Press::Ability(g.basic));
+            }
+        }
+        Some(Pick::Corpse(id)) => {
+            if right_clicked {
+                let reach = play::interact::DEFAULT_INTERACT_REACH_M;
+                let dist = g.hover.map_or(f32::MAX, |h| h.distance_m);
+                let name = g
+                    .foe_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{}", id.0));
+                if dist <= reach {
+                    g.log.push(format!("looted {name}"));
+                } else {
+                    g.log.push(format!("{name} is out of range"));
+                }
+            }
         }
         Some(Pick::Npc(i)) => {
             g.picked_npc = Some(i);
@@ -837,8 +960,58 @@ pub(crate) fn click_target(
                 let line = format!("targeted {}", n.name);
                 g.log.push(line);
             }
+            if right_clicked {
+                g.interact = true;
+            }
         }
-        None => {}
+        Some(Pick::Interactable(i)) => {
+            if right_clicked {
+                let hover = play::interact::resolve_hover(player_pos, &g.interactables[i]);
+                match hover.state {
+                    play::interact::CursorState::Restricted => {
+                        let name = g.interactables[i].name.clone();
+                        g.log.push(format!("{name} is locked"));
+                    }
+                    play::interact::CursorState::OutOfRange => {
+                        let name = g.interactables[i].name.clone();
+                        g.log.push(format!("{name} is out of range"));
+                    }
+                    play::interact::CursorState::Valid => {
+                        let item = &mut g.interactables[i];
+                        if item.channel_ms > 0 {
+                            g.interact_channel = Some(play::interact::InteractChannel::start(
+                                item.id,
+                                g.world.now,
+                                item.channel_ms,
+                                player_pos,
+                            ));
+                            g.log.push(format!("activating {}...", item.name));
+                        } else if item.kind == play::interact::InteractableKind::Door {
+                            item.closed = !item.closed;
+                            if let Some(col_idx) = item.collider_index {
+                                walk.collision.set_instance_active(col_idx, item.closed);
+                            }
+                            let state = if item.closed { "closed" } else { "opened" };
+                            g.log.push(format!("{state} {}", item.name));
+                        } else {
+                            g.log.push(format!("used {}", item.name));
+                        }
+                    }
+                }
+            } else {
+                let name = g.interactables[i].name.clone();
+                g.log.push(format!("selected {name}"));
+            }
+        }
+        None => {
+            if left_clicked {
+                // SWTOR Deselect Target on Click Terrain.
+                g.soft.current = None;
+                g.soft.locked = false;
+                g.picked_npc = None;
+                g.queued.push(Intent::SetTarget(None));
+            }
+        }
     }
 }
 
@@ -846,7 +1019,9 @@ pub(crate) fn click_target(
 #[derive(Clone, Copy)]
 pub(crate) enum Pick {
     Unit(EntityId),
+    Corpse(EntityId),
     Npc(usize),
+    Interactable(usize),
 }
 
 /// Every mission the install holds, read the first time a fight or an
@@ -1076,9 +1251,46 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
                 } else {
                     g.soft.current
                 };
-                let t = targeting::cycle(me, &candidates(&g.world), current, 4_000.0, step);
+                let fwd = g.rig.forward();
+                let t = targeting::cycle_cone(
+                    me,
+                    fwd,
+                    &candidates(&g.world),
+                    current,
+                    4_000.0,
+                    targeting::TAB_CONE_HALF_RAD,
+                    step,
+                );
                 g.soft.current = t;
                 g.queued.push(Intent::SetTarget(t));
+            }
+            Action::TargetSelf => {
+                g.soft.current = Some(PLAYER);
+                g.queued.push(Intent::SetTarget(Some(PLAYER)));
+            }
+            Action::FocusTarget => {
+                let cur = g.world.unit(PLAYER).and_then(|u| u.target);
+                if cur.is_some() && g.focus_target == cur {
+                    g.focus_target = None;
+                    g.log.push("focus target cleared".into());
+                } else {
+                    g.focus_target = cur;
+                    if let Some(f) = cur {
+                        g.log.push(format!("focus target set to #{}", f.0));
+                    }
+                }
+            }
+            Action::TakeCover => {
+                g.world.toggle_cover(PLAYER);
+                let on = g.world.unit(PLAYER).is_some_and(|u| u.in_cover);
+                g.log.push(if on { "cover on" } else { "cover off" }.into());
+            }
+            Action::CameraReset => {
+                g.rig.reset_behind(g.facing);
+            }
+            Action::AutoRun => {
+                g.autorun = !g.autorun;
+                g.log.push(if g.autorun { "autorun on" } else { "autorun off" }.into());
             }
             Action::LockTarget => g.soft.toggle_lock(),
             Action::ClearTarget => {
@@ -1156,17 +1368,21 @@ pub(crate) fn steer(g: &mut Game, f: &Frame, dt: f32) {
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
         backpedal: tuned.backpedal_share,
-        // While a mouse button turns the camera, the player holds it where
-        // they put it; it does not swing back behind the character.
-        follow: if g.orbit { 0.0 } else { tuned.camera_follow_rate },
+        // While a mouse button turns the camera, or when Smart Camera is off,
+        // the camera stays where the player put it.
+        follow: if g.orbit || tuned.smart_camera <= 0.5 {
+            0.0
+        } else {
+            tuned.camera_follow_rate
+        },
     };
     g.steered = false;
     g.turn_rate = 0.0;
     let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
     if g.rig.mode == Mode::Classic && !from_pad {
         let mut keys = g.steer_keys;
-        // Both mouse buttons run forward.
-        if g.mouse_run && keys.forward == 0.0 {
+        // Both mouse buttons or autorun move forward.
+        if (g.mouse_run || g.autorun) && keys.forward == 0.0 {
             keys.forward = 1.0;
         }
         let s = steer_keys(keys, g.mouse_steer, g.facing, g.rig.yaw, rates, dt);
@@ -1200,14 +1416,15 @@ pub(crate) fn steer(g: &mut Game, f: &Frame, dt: f32) {
 /// The action camera, and `strafe_body_turn 0`, keep the body on the facing
 /// and play the synthesized side-steps instead.
 pub(crate) fn update_body_yaw(g: &mut Game, dt: f32) {
-    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    use std::f32::consts::{PI, TAU};
     let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
     let tuned = viewer::tune::Movement::current();
     let moving = g.movement != (0.0, 0.0);
     let turns = g.rig.mode == Mode::Classic && tuned.strafe_body_turn > 0.5 && g.talk.is_none();
     let target = if turns && moving {
         let way = g.movement.0.atan2(g.movement.1);
-        if wrap(way - g.facing).abs() <= FRAC_PI_2 + 0.01 {
+        let bearing_deg = wrap(way - g.facing).to_degrees();
+        if !play::steer::bearing_is_backpedal(bearing_deg) {
             way
         } else {
             way + PI
@@ -1238,9 +1455,15 @@ pub(crate) fn busy_until(w: &World) -> u64 {
     })
 }
 
-/// A press, through the ability queue: used now if free, held if the GCD
-/// is about to end.
+/// A press, through the ability queue: off-GCD abilities fire immediately,
+/// while GCD abilities are used now if free or held if the GCD is about to end.
 pub(crate) fn press(g: &mut Game, p: Press) {
+    if let Press::Ability(id) = p
+        && g.world.ability(id).is_some_and(|d| !d.on_gcd)
+    {
+        fire(g, p);
+        return;
+    }
     let (now, busy) = (g.world.now, busy_until(&g.world));
     if let Some(p) = g.queue.press(p, now, busy) {
         fire(g, p);
@@ -1253,6 +1476,36 @@ pub(crate) fn fire(g: &mut Game, p: Press) {
         Press::Rotation => g.rotation.next(&g.world.view(PLAYER)),
     };
     if let Some(ability) = ability {
+        // SWTOR Auto-Target Closest Enemy when activating an offensive ability
+        // with no living hostile target selected.
+        let tuned = viewer::tune::Movement::current();
+        if tuned.auto_target_closest > 0.5
+            && let Some(def) = g.world.ability(ability)
+            && def.range > 0
+            && def.heal.is_none()
+        {
+            let has_hostile = g
+                .world
+                .unit(PLAYER)
+                .and_then(|u| u.target)
+                .and_then(|t| g.world.unit(t))
+                .is_some_and(|t| t.alive() && t.hostile);
+            if !has_hostile {
+                let me = g
+                    .world
+                    .unit(PLAYER)
+                    .map_or([0.0; 3], |u| u.position.map(|v| v as f32));
+                if let Some(t) = targeting::nearest_hostile(
+                    me,
+                    g.rig.forward(),
+                    &candidates(&g.world),
+                    def.range as f32,
+                ) {
+                    g.soft.current = Some(t);
+                    g.queued.push(Intent::SetTarget(Some(t)));
+                }
+            }
+        }
         let aim = aim_for(g, ability);
         g.queued.push(Intent::Use { ability, aim });
     }
@@ -1424,33 +1677,33 @@ pub(crate) fn step(
             },
         ));
     }
-    // Using an ability on a target turns you to face it.
-    let aimed_at = intents.iter().find_map(|(_, i)| match i {
-        Intent::Use {
-            aim: Aim::Target(t),
-            ..
-        } => Some(*t),
-        Intent::Use { aim: Aim::None, .. } => g.world.unit(PLAYER).and_then(|u| u.target),
-        _ => None,
-    });
-    if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t))) {
-        let to = |p: [i32; 3]| p.map(|v| v as f32);
-        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+    // Using an ability on a target turns you to face it (when auto_face_target is enabled).
+    let tuned_combat = viewer::tune::Movement::current();
+    if tuned_combat.auto_face_target > 0.5 {
+        let aimed_at = intents.iter().find_map(|(_, i)| match i {
+            Intent::Use {
+                aim: Aim::Target(t),
+                ..
+            } => Some(*t),
+            Intent::Use { aim: Aim::None, .. } => g.world.unit(PLAYER).and_then(|u| u.target),
+            _ => None,
+        });
+        if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t))) {
+            let to = |p: [i32; 3]| p.map(|v| v as f32);
+            g.facing = targeting::face_yaw(to(me.position), to(t.position));
+        }
     }
     let jumping = intents.iter().any(|(_, i)| matches!(i, Intent::Jump));
     // SWTOR Sprint adds +35% speed out of combat and suspends back to base run
     // speed while any living hostile enemy has the player engaged.
-    let in_combat = g
-        .world
-        .units
-        .iter()
-        .any(|u| u.hostile && u.alive() && u.target == Some(PLAYER));
+    let in_combat = g.world.in_combat(PLAYER);
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+        me.facing_deg = g.facing.to_degrees().rem_euclid(360.0).round() as i32;
         me.god_mode = g.menu.gameplay.god_mode;
         if me.god_mode && me.hp < me.max_hp {
             me.hp = me.max_hp;
         }
-        let sprint = viewer::tune::Movement::current().sprint_share;
+        let sprint = tuned_combat.sprint_share;
         me.speed = if g.walking {
             sim::WALK_SPEED
         } else if g.sprinting && !in_combat {
@@ -1460,6 +1713,10 @@ pub(crate) fn step(
         };
     }
     g.world.step(&intents);
+    let casting_or_channeling = g
+        .world
+        .unit(PLAYER)
+        .is_some_and(|u| u.caster.activating.is_some());
     // The sim moves the player in the plane; the area decides how much of
     // that it allows, and where the floor is under the feet.
     if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
@@ -1475,15 +1732,22 @@ pub(crate) fn step(
                     ..Default::default()
                 };
             } else {
-                // The jump's speed and gravity are tuning values, set so the
-                // time in the air matches the game's own jump clips.
+                // Jump launch speed and gravity from `data/tuning/movement.txt`.
                 let tuned = viewer::tune::Movement::current();
                 walk.body.jump = tuned.jump_speed.max(0.0);
                 walk.body.gravity = tuned.gravity.max(0.1);
                 if jumping {
                     walk.jump();
                 }
-                walk.step(delta, time.delta_secs());
+                walk.step_with_cast_state(delta, time.delta_secs(), casting_or_channeling);
+                if walk.motion.unstuck_triggered {
+                    walk.motion.velocity_y = 0.0;
+                    walk.motion.velocity_xz = [0.0, 0.0];
+                    walk.motion.falling = false;
+                    walk.motion.slipping = false;
+                    walk.motion.stuck_timer = 0.0;
+                    g.log.push("unstuck recovery triggered".into());
+                }
             }
             if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
                 // Keep all three coordinates (including capsule floor height in
@@ -1491,6 +1755,30 @@ pub(crate) fn step(
                 me.position[0] = (walk.motion.feet.x * 100.0).round() as i32;
                 me.position[1] = (-walk.motion.feet.z * 100.0).round() as i32;
                 me.position[2] = (walk.motion.feet.y * 100.0).round() as i32;
+            }
+        }
+    }
+    // Advance any active timed placeable interaction channel.
+    if let Some(ch) = g.interact_channel {
+        let pos = walk
+            .feet(&g.world)
+            .map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+        if ch.broken_by_move(pos) || jumping {
+            g.interact_channel = None;
+            g.log.push("interaction cancelled".into());
+        } else if ch.finished(g.world.now) {
+            g.interact_channel = None;
+            if let Some(item) = g.interactables.iter_mut().find(|i| i.id == ch.target_id) {
+                let record = item.record.clone();
+                g.log.push(format!("completed {}", item.name));
+                tick_missions(
+                    g,
+                    &record,
+                    true,
+                    &mut index,
+                    shared_install.as_deref().map(|s| &s.0),
+                    shared_catalog.as_deref().map(|c| &c.0),
+                );
             }
         }
     }
@@ -1586,6 +1874,26 @@ pub(crate) fn step(
         }
     }
     for e in g.world.events.clone() {
+        if let Some(ref mut file) = g.combat_log_file {
+            use std::io::Write;
+            if let Some(log_line) = sim::combat_log::format_event(
+                now,
+                &e,
+                |id| {
+                    if id == PLAYER {
+                        "Player".to_string()
+                    } else {
+                        g.foe_names
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Unit#{}", id.0))
+                    }
+                },
+                |a| name_of(a).to_string(),
+            ) {
+                let _ = writeln!(file, "{log_line}");
+            }
+        }
         let line = match e {
             Event::Used { ability, .. } => format!("used {}", name_of(ability)),
             Event::Refused { ability, why, .. } => format!("{} refused: {why:?}", name_of(ability)),
@@ -1661,6 +1969,19 @@ pub(crate) fn step(
                 who.0,
                 name_of(ability),
                 until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Taunted { who, ability, .. } => {
+                format!("#{} TAUNTED by {}", who.0, name_of(ability))
+            }
+            Event::StealthChanged { who, stealthed } => format!(
+                "#{} {}",
+                who.0,
+                if stealthed { "entered stealth" } else { "exited stealth" }
+            ),
+            Event::CoverChanged { who, in_cover } => format!(
+                "#{} {}",
+                who.0,
+                if in_cover { "took cover" } else { "left cover" }
             ),
             Event::Slowed {
                 who,
@@ -1803,6 +2124,9 @@ pub(crate) fn sync(
     // hidden for first person while it is open.
     let filming =
         director_shot.is_some() || legacy_shot.is_some() || g.talk.is_some() || creating.is_some();
+    // Restored to unsmoothed `camera_view` (vertical height smoothing lagged
+    // during jumping and climbing stairs; see docs/CAMERA-AND-INTERACTION-SPEC.md
+    // to re-enable `viewer::camera_view_smoothed`).
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && !filming;
     for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {

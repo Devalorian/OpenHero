@@ -1,0 +1,189 @@
+//! Clean-room SWTOR-format combat log formatter (`CombatLogs/combat_*.txt`).
+//!
+//! Converts deterministic [`crate::Event`] values into timestamped plain-text
+//! combat log lines matching the observable structure of SWTOR's combat log
+//! files (`[HH:MM:SS.mmm] [Source] [Target] [Ability] [Event] (Amount)`).
+
+use crate::Event;
+use play::{AbilityId, EntityId};
+use swtor_prep::combat::Ms;
+
+/// Formats a simulation timestamp in milliseconds as `HH:MM:SS.mmm`.
+pub fn format_timestamp(ms: Ms) -> String {
+    let millis = ms % 1_000;
+    let total_secs = ms / 1_000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = (total_secs / 3_600) % 24;
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
+}
+
+/// Formats one simulation event into a combat log line, returning `None` for
+/// UI-only refusals that do not belong in a combat parse.
+pub fn format_event(
+    now: Ms,
+    event: &Event,
+    unit_name: impl Fn(EntityId) -> String,
+    ability_name: impl Fn(AbilityId) -> String,
+) -> Option<String> {
+    let ts = format_timestamp(now);
+    let line = match *event {
+        Event::Used { by, ability, .. } => format!(
+            "[{ts}] [{}] [{}] [{}] [Event: AbilityActivate] ()",
+            unit_name(by),
+            unit_name(by),
+            ability_name(ability)
+        ),
+        Event::Hit {
+            by,
+            on,
+            ability,
+            amount,
+            critical,
+            shielded,
+        } => {
+            let dmg = amount / 100;
+            let star = if critical { "*" } else { "" };
+            let tag = if shielded { " -absorbed" } else { "" };
+            format!(
+                "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] ({dmg}{star}{tag})",
+                unit_name(by),
+                unit_name(on),
+                ability_name(ability)
+            )
+        }
+        Event::Healed {
+            by,
+            on,
+            ability,
+            amount,
+            critical,
+        } => {
+            let heal = amount / 100;
+            let star = if critical { "*" } else { "" };
+            format!(
+                "[{ts}] [{}] [{}] [{}] [ApplyEffect: Heal] ({heal}{star})",
+                unit_name(by),
+                unit_name(on),
+                ability_name(ability)
+            )
+        }
+        Event::Defended { by, on, ability } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] (0 -deflect)",
+            unit_name(by),
+            unit_name(on),
+            ability_name(ability)
+        ),
+        Event::Resisted { by, on, ability } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] (0 -resist)",
+            unit_name(by),
+            unit_name(on),
+            ability_name(ability)
+        ),
+        Event::Blocked {
+            by,
+            on,
+            ability,
+            amount,
+        } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] ({} -blocked)",
+            unit_name(by),
+            unit_name(on),
+            ability_name(ability),
+            amount / 100
+        ),
+        Event::Interrupted { who, ability, by } => format!(
+            "[{ts}] [{}] [{}] [{}] [Event: Interrupt] ()",
+            unit_name(by),
+            unit_name(who),
+            ability_name(ability)
+        ),
+        Event::Stunned {
+            who,
+            by,
+            ability,
+            ..
+        } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Stun] ()",
+            unit_name(by),
+            unit_name(who),
+            ability_name(ability)
+        ),
+        Event::Slowed {
+            who,
+            by,
+            ability,
+            percent,
+            ..
+        } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Slow] ({percent}%)",
+            unit_name(by),
+            unit_name(who),
+            ability_name(ability)
+        ),
+        Event::Guarded { who, ability, .. } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Guard] ()",
+            unit_name(who),
+            unit_name(who),
+            ability_name(ability)
+        ),
+        Event::CastBroken { by, ability } => format!(
+            "[{ts}] [{}] [{}] [{}] [Event: AbilityCancel] ()",
+            unit_name(by),
+            unit_name(by),
+            ability_name(ability)
+        ),
+        Event::Died { who } => format!(
+            "[{ts}] [] [{}] [] [Event: Death] ()",
+            unit_name(who)
+        ),
+        Event::Taunted { who, by, ability } => format!(
+            "[{ts}] [{}] [{}] [{}] [ApplyEffect: Taunt] ()",
+            unit_name(by),
+            unit_name(who),
+            ability_name(ability)
+        ),
+        Event::StealthChanged { who, stealthed } => format!(
+            "[{ts}] [{}] [{}] [Stealth] [{}] ()",
+            unit_name(who),
+            unit_name(who),
+            if stealthed { "ApplyEffect: Stealth" } else { "RemoveEffect: Stealth" }
+        ),
+        Event::CoverChanged { who, in_cover } => format!(
+            "[{ts}] [{}] [{}] [Cover] [{}] ()",
+            unit_name(who),
+            unit_name(who),
+            if in_cover { "ApplyEffect: Cover" } else { "RemoveEffect: Cover" }
+        ),
+        Event::Refused { .. } | Event::Whiffed { .. } | Event::Staggered { .. } => return None,
+    };
+    Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_hit_and_timestamp_in_swtor_combat_log_style() {
+        let ev = Event::Hit {
+            by: EntityId(1),
+            on: EntityId(2),
+            ability: AbilityId(42),
+            amount: 123_400,
+            critical: true,
+            shielded: false,
+        };
+        let line = format_event(
+            3_661_250,
+            &ev,
+            |e| if e.0 == 1 { "Player".into() } else { "Flesh Raider".into() },
+            |_| "Force Leap".into(),
+        )
+        .expect("formatted line");
+        assert_eq!(
+            line,
+            "[01:01:01.250] [Player] [Flesh Raider] [Force Leap] [ApplyEffect: Damage] (1234*)"
+        );
+    }
+}

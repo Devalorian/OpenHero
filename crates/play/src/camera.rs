@@ -37,7 +37,117 @@ impl Default for Rig {
     }
 }
 
+/// Orbit pitch limit in radians (restored to `1.3`; SWTOR's camera node uses `1.4922565` = `±85.5°`).
 pub const PITCH_LIMIT: f32 = 1.3;
+
+/// Default maximum vertical camera height samples for focus smoothing.
+pub const DEFAULT_MAX_CAMERA_HEIGHT_SAMPLES: usize = 20;
+/// Maximum vertical height delta (metres) before focus height snaps.
+pub const DEFAULT_MAX_CAMERA_HEIGHT_DIFFERENCE: f32 = 3.0;
+/// Upward vertical focus smoothing responsiveness (per second).
+pub const DEFAULT_UP_CAMERA_HEIGHT_MODIFIER: f32 = 20.0;
+/// Downward vertical focus smoothing responsiveness (per second).
+pub const DEFAULT_DOWN_CAMERA_HEIGHT_MODIFIER: f32 = 10.0;
+/// Smooth recovery rate (per second) when camera boom extends after clearing a wall.
+pub const DEFAULT_BOOM_RETURN_RATE: f32 = 8.0;
+
+/// Smooths the camera focus height across stairs, ramps, and small steps using
+/// a ring buffer and asymmetric upward/downward responsiveness.
+#[derive(Debug, Clone)]
+pub struct HeightSmoother {
+    pub max_samples: usize,
+    pub max_height_diff: f32,
+    pub up_modifier: f32,
+    pub down_modifier: f32,
+    samples: Vec<f32>,
+    cursor: usize,
+    current: Option<f32>,
+}
+
+impl Default for HeightSmoother {
+    fn default() -> Self {
+        Self {
+            max_samples: DEFAULT_MAX_CAMERA_HEIGHT_SAMPLES,
+            max_height_diff: DEFAULT_MAX_CAMERA_HEIGHT_DIFFERENCE,
+            up_modifier: DEFAULT_UP_CAMERA_HEIGHT_MODIFIER,
+            down_modifier: DEFAULT_DOWN_CAMERA_HEIGHT_MODIFIER,
+            samples: Vec::with_capacity(DEFAULT_MAX_CAMERA_HEIGHT_SAMPLES),
+            cursor: 0,
+            current: None,
+        }
+    }
+}
+
+impl HeightSmoother {
+    /// Resets the smoother (e.g. on teleport or area load).
+    pub fn reset(&mut self, height: f32) {
+        self.samples.clear();
+        self.cursor = 0;
+        self.current = Some(height);
+    }
+
+    /// Advances the smoothed vertical focus height by `dt` seconds toward `target`.
+    pub fn update(&mut self, target: f32, dt: f32) -> f32 {
+        let Some(cur) = self.current else {
+            self.reset(target);
+            return target;
+        };
+        if (target - cur).abs() > self.max_height_diff || dt <= 0.0 {
+            self.reset(target);
+            return target;
+        }
+        let cap = self.max_samples.max(1);
+        if self.samples.len() < cap {
+            self.samples.push(target);
+        } else {
+            self.samples[self.cursor % cap] = target;
+            self.cursor = (self.cursor + 1) % cap;
+        }
+        let avg = self.samples.iter().sum::<f32>() / self.samples.len() as f32;
+        let rate = if avg >= cur {
+            self.up_modifier
+        } else {
+            self.down_modifier
+        };
+        let k = 1.0 - (-rate.max(0.0) * dt).exp();
+        let next = cur + (avg - cur) * k;
+        self.current = Some(next);
+        next
+    }
+}
+
+/// Manages camera boom distance with immediate collision pull-in and smooth
+/// pull-out recovery once geometry clears.
+#[derive(Debug, Clone, Copy)]
+pub struct BoomState {
+    pub current_distance: f32,
+    pub return_rate: f32,
+}
+
+impl Default for BoomState {
+    fn default() -> Self {
+        Self {
+            current_distance: 6.5,
+            return_rate: DEFAULT_BOOM_RETURN_RATE,
+        }
+    }
+}
+
+impl BoomState {
+    /// Updates the rendered boom distance given the collision-clamped `available`
+    /// distance and the player's `desired` zoom distance.
+    pub fn update(&mut self, desired: f32, available: f32, dt: f32) -> f32 {
+        let goal = desired.min(available).max(0.0);
+        if goal <= self.current_distance || dt <= 0.0 || self.return_rate <= 0.0 {
+            // Pull-in is immediate so the camera never clips geometry.
+            self.current_distance = goal;
+        } else {
+            let k = 1.0 - (-self.return_rate * dt).exp();
+            self.current_distance += (goal - self.current_distance) * k;
+        }
+        self.current_distance
+    }
+}
 
 impl Rig {
     pub fn toggle(&mut self) {
@@ -70,6 +180,12 @@ impl Rig {
         [sy * cp, cy * cp, sp]
     }
 
+    /// Snaps the camera yaw behind `character_yaw` and restores default pitch.
+    pub fn reset_behind(&mut self, character_yaw: f32) {
+        self.yaw = character_yaw.rem_euclid(std::f32::consts::TAU);
+        self.pitch = -0.38;
+    }
+
     /// Whether the character should turn to face the camera's yaw now.
     pub fn character_follows(&self, moving: bool) -> bool {
         self.mode == Mode::Action || moving
@@ -88,12 +204,13 @@ pub fn camera_relative(x: f32, y: f32, yaw: f32) -> (f32, f32) {
 // props from, and what `tor occlusion` checks them from, so a report cannot
 // describe a frame the run never draws.
 
-/// Height of the point the camera orbits, above the character's feet.
+/// Height of the point the camera orbits, above the character's feet (restored to `1.6`; SWTOR uses `1.7`).
 pub const EYE_HEIGHT: f32 = 1.6;
 
-/// The camera's vertical field of view, in degrees. Bevy's own default is
-/// 45, said here so the viewer sets it and the report reads it.
+/// The camera's default vertical field of view, in degrees (restored to `45.0`; SWTOR uses `50.0`).
 pub const FOV_Y: f32 = 45.0;
+/// Maximum permitted vertical field of view, in degrees (`pi / 2` rad).
+pub const FOV_Y_MAX: f32 = 90.0;
 
 /// Width over height of the viewer's window when it opens: 16 by 9. The
 /// window can be dragged to another shape, which the pass follows; the
@@ -215,5 +332,27 @@ mod orbit_tests {
         let (eye, _) = orbit(&turned, [0.0, 0.0, 0.0]);
         assert!(eye[0].abs() < 1e-4, "no offset along x: {eye:?}");
         assert!((eye[1] + 0.6).abs() < 1e-5, "right is -y now: {eye:?}");
+    }
+
+    #[test]
+    fn height_smoother_eases_small_steps_and_snaps_teleports() {
+        let mut s = HeightSmoother::default();
+        assert_eq!(s.update(1.0, 0.016), 1.0);
+        // Climbing a 0.5 m step eases smoothly rather than snapping in one frame.
+        let h1 = s.update(1.5, 0.016);
+        assert!(h1 > 1.0 && h1 < 1.5, "eased climb: {h1}");
+        // Teleporting > 3.0 m snaps immediately.
+        let snapped = s.update(10.0, 0.016);
+        assert_eq!(snapped, 10.0);
+    }
+
+    #[test]
+    fn boom_pulls_in_immediately_and_eases_back_out() {
+        let mut boom = BoomState::default();
+        // Wall hits at 2.0 m: immediate pull-in.
+        assert_eq!(boom.update(8.0, 2.0, 0.016), 2.0);
+        // Wall clears to 8.0 m: eases smoothly back out.
+        let d1 = boom.update(8.0, 8.0, 0.05);
+        assert!(d1 > 2.0 && d1 < 8.0, "eased pull-out: {d1}");
     }
 }
