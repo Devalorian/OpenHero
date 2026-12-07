@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "title": "Cutscene and Conversation Runtime Specification",
+  "cinematic_lighting_defaults": {
+    "CinematicSelfShadow": true,
+    "CinematicAmbientRed": 0.19,
+    "CinematicAmbientGreen": 0.19,
+    "CinematicAmbientBlue": 0.22,
+    "CinematicAmbientHorizontal": -30.0,
+    "CinematicAmbientVertical": -15.0,
+    "CinematicUseDirectionalLight": 1.0,
+    "CinematicDirectionalHorizontal": 50.0,
+    "CinematicDirectionalVertical": 45.0,
+    "CinematicDirectionalIntensity": 1.0
+  },
+  "cinematic_light_override": {
+    "third_param_scale": 10.0,
+    "exit_cinematic_reset": {
+      "param0": -30.0,
+      "param1": 40.0,
+      "param2_scaled": 100.0,
+      "enabled": true
+    }
+  },
+  "depth_of_field": {
+    "config_gates": [
+      "Graphics_ConversationDepthOfField",
+      "AllowDepthOfField"
+    ],
+    "clamps": {
+      "near_range_min": 0.0,
+      "far_range_min": 0.0,
+      "blur_max_min": 0.1,
+      "blur_max_max": 0.935,
+      "transition_time_min": 0.0
+    },
+    "instant_snap_when_transition_le_zero": true
+  },
+  "camera": {
+    "completion_callbacks": [
+      "OnCameraMoveToDone",
+      "OnCameraPanDone",
+      "OnCameraZoomDone",
+      "OnCameraLookAtNextDone"
+    ],
+    "pitch_clamp_radians": {
+      "min": -1.5707964,
+      "max": 1.5707964
+    },
+    "pan_mode": "incremental_eased_delta",
+    "easing_curves": [
+      { "index": 0, "name": "LINEAR", "formula": "start + (end - start) * t" },
+      { "index": 1, "name": "HOLD", "formula": "start" },
+      { "index": 2, "name": "EASE_OUT", "formula": "end + (start - end) * (1 - t)^3" },
+      { "index": 3, "name": "EASE_IN", "formula": "start + (end - start) * t^3" },
+      { "index": 4, "name": "SMOOTH", "formula": "start + (end - start) * (3*t^2 - 2*t^3)" },
+      { "index": 5, "name": "TWIST", "formula": "start*(1-t)^3 + end*3*(1-t)^2*t + start*3*(1-t)*t^2 + end*t^3" },
+      { "index": 6, "name": "INV_SQUARE", "formula": "end + (start - end) * (1 - t)^2" },
+      { "index": 7, "name": "SQUARE", "formula": "start + (end - start) * t^2" }
+    ]
+  },
+  "hologram": {
+    "core_mode_enable_value": 2,
+    "light_ramp_texture": "/art/lights/holo_lightramp_v04",
+    "integer_param_clamp": { "min": 1, "max": 31 },
+    "default_palette": {
+      "projectorHue0": [0.129412, 0.937255, 0.976471, 1.0],
+      "projectorHue1": [0.203922, 0.627451, 0.792157, 1.0],
+      "projectorHue2": [0.168627, 0.274510, 0.486275, 1.0],
+      "projectorHue3": [0.011765, 0.023529, 0.047059, 1.0],
+      "scanlineColor": [0.129412, 0.129412, 0.129412, 1.0]
+    }
+  },
+  "facial_animation": {
+    "fade_in_rate_per_second": 4.0,
+    "fade_in_duration_seconds": 0.25,
+    "rotation_blend": "shortest_arc_slerp_with_base_quaternion"
+  },
+  "posture_inputs": [
+    "input_Posture",
+    "input_OverridePosture"
+  ],
+  "prerendered_movies": {
+    "search_paths": [
+      "\\Movies\\",
+      "\\Movies\\shared\\"
+    ],
+    "audio_mix_snapshot": "mixsnapshot_prerendered_cinematic"
+  },
+  "cloth_config_keys": [
+    "DoClothSimulation",
+    "DoClothSimInConversation"
+  ]
+}

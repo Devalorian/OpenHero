@@ -22,6 +22,7 @@ pub mod dialog;
 pub mod game;
 pub mod gpu_blit;
 pub mod menubar;
+pub mod nameplates;
 pub mod panels;
 pub mod thread;
 pub mod ttf;
@@ -659,6 +660,16 @@ struct Bridge {
     pending_profile_saved: Option<String>,
     /// Profile name requested by `_root.loadGUIProfile(name)` to replay.
     pending_profile_load: Option<String>,
+    /// Active UI localization language set via `fscommand("setLanguage", ...)`.
+    language: String,
+    /// Global screen-space scale factor set via `_root.setNameplatesScreenScale`.
+    nameplates_screen_scale: f64,
+    /// Movie variables cached by `fscommand("setVarAndCache", ...)`.
+    cached_vars: HashMap<String, Value>,
+    /// Pending `(var_path, value)` writes queued by `fscommand("setVarAndCache", ...)`.
+    pending_var_sets: Vec<(String, Value)>,
+    /// General `fscommand(command, args)` calls forwarded to the host.
+    fs_commands: Vec<(String, String)>,
     to_load: Option<u32>,
     loaded: u32,
     /// How often the HUD has made each call, by name, for checks.
@@ -1211,7 +1222,7 @@ impl Bridge {
             "openhero_enumerateProfiles" => {
                 // GUIProfileManager.getProfileList expects:
                 // [num_builtin, display0, file0, ..., num_player, pdisplay0, pfile0, ...]
-                let builtin = [("Default", "default")];
+                let builtin = self.game.default_profiles();
                 let mut player: Vec<String> = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(user_profiles_dir()) {
                     for e in entries.flatten() {
@@ -1229,8 +1240,8 @@ impl Bridge {
                 let mut out: Vec<Value> = Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
                 out.push(Value::Number(builtin.len() as f64));
                 for (display, file) in builtin {
-                    out.push(Value::String(display.to_string()));
-                    out.push(Value::String(file.to_string()));
+                    out.push(Value::String(display));
+                    out.push(Value::String(file));
                 }
                 out.push(Value::Number(player.len() as f64));
                 for stem in player {
@@ -1242,7 +1253,10 @@ impl Bridge {
             "openhero_profileExist" => {
                 let exists = match args.first() {
                     Some(Value::String(name)) => {
-                        name.eq_ignore_ascii_case("default")
+                        self.game
+                            .default_profiles()
+                            .iter()
+                            .any(|(d, f)| f.eq_ignore_ascii_case(name) || d.eq_ignore_ascii_case(name))
                             || user_profiles_dir().join(format!("{name}.xml")).exists()
                     }
                     _ => false,
@@ -1272,7 +1286,7 @@ impl Bridge {
                 };
                 let dir = user_profiles_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let xml = serialize_profile_xml(&self.profile_edits);
+                let xml = serialize_profile_xml(&self.profile_edits, self.game.latest_profile_version());
                 match std::fs::write(dir.join(format!("{name}.xml")), xml) {
                     Ok(()) => {
                         self.pending_profile_saved = Some(name.clone());
@@ -1297,6 +1311,22 @@ impl Bridge {
                     let _ = std::fs::remove_file(path);
                 }
                 Value::Number(0.0)
+            }
+            "openhero_decodeHyperlink" | "openhero_decodeHyperlinkFormat" => {
+                match args.first() {
+                    Some(Value::String(encoded)) => Value::String(encoded.clone()),
+                    _ => Value::String(String::new()),
+                }
+            }
+            "openhero_decodeHyperlinkAux" => Value::String(String::new()),
+            "openhero_setNameplatesScreenScale" => {
+                if let Some(Value::Number(scale)) = args.first()
+                    && scale.is_finite()
+                    && *scale > 0.0
+                {
+                    self.nameplates_screen_scale = *scale;
+                }
+                Value::Undefined
             }
             _ => Value::Undefined,
         }
@@ -1330,7 +1360,10 @@ fn user_profiles_dir() -> std::path::PathBuf {
 }
 
 /// Serialize modified `(bucket, option) -> value` pairs into SWTOR's GUIProfile XML format.
-fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), String>) -> String {
+fn serialize_profile_xml(
+    edits: &std::collections::BTreeMap<(String, String), String>,
+    version: u32,
+) -> String {
     let mut by_bucket: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
         std::collections::BTreeMap::new();
     for ((bucket, opt), val) in edits {
@@ -1339,19 +1372,23 @@ fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), St
             .or_default()
             .push((opt.as_str(), val.as_str()));
     }
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile>\n");
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile Version=\"{version}\">\n"
+    );
     for (bucket, opts) in by_bucket {
         out.push_str(&format!("  <{bucket}>\n"));
         for (opt, val) in opts {
-            let ty = if val == "true" || val == "false" {
-                "2"
+            let (ty, serialized) = if val == "true" {
+                ("2", "1")
+            } else if val == "false" {
+                ("2", "0")
             } else if val.parse::<f64>().is_ok() {
-                "3"
+                ("3", val)
             } else {
-                "1"
+                ("4", val)
             };
             out.push_str(&format!(
-                "    <{opt} Type=\"{ty}\" Value=\"{val}\" />\n"
+                "    <{opt} Type=\"{ty}\" Value=\"{serialized}\" />\n"
             ));
         }
         out.push_str(&format!("  </{bucket}>\n"));
@@ -1400,10 +1437,51 @@ impl ExternalInterfaceProvider for Game {
     }
 }
 
-struct NoCommands;
+/// Parses `fscommand("setVarAndCache", "<varPath>;;<type>;;<value>")`.
+fn parse_set_var_and_cache(args: &str) -> Option<(String, Value)> {
+    let (var_path, rest) = args.split_once(";;")?;
+    let (type_tag, raw_val) = rest.split_once(";;")?;
+    let var_path = var_path.trim();
+    if var_path.is_empty() {
+        return None;
+    }
+    let val = if type_tag.trim().eq_ignore_ascii_case("number") {
+        let n = raw_val.trim().parse::<f64>().unwrap_or(0.0);
+        Value::Number(n)
+    } else if type_tag.trim().eq_ignore_ascii_case("boolean") {
+        Value::Bool(raw_val.trim().eq_ignore_ascii_case("true") || raw_val.trim() == "1")
+    } else {
+        Value::String(raw_val.to_string())
+    };
+    Some((var_path.to_string(), val))
+}
 
-impl FsCommandProvider for NoCommands {
-    fn on_fs_command(&self, _command: &str, _args: &str) -> bool {
+struct SwtorFsCommands {
+    bridge: Rc<RefCell<Bridge>>,
+    trace: bool,
+}
+
+impl FsCommandProvider for SwtorFsCommands {
+    fn on_fs_command(&self, command: &str, args: &str) -> bool {
+        let mut bridge = self.bridge.borrow_mut();
+        if command.eq_ignore_ascii_case("setLanguage") {
+            let lang = args.trim();
+            if !lang.is_empty() && !bridge.language.eq_ignore_ascii_case(lang) {
+                bridge.language = lang.to_string();
+            }
+        } else if command.eq_ignore_ascii_case("setVarAndCache") {
+            if let Some((var_path, val)) = parse_set_var_and_cache(args) {
+                bridge.cached_vars.insert(var_path.clone(), val.clone());
+                bridge.pending_var_sets.push((var_path, val));
+            }
+        } else {
+            if self.trace {
+                eprintln!("flash hud fscommand: {command}({args})");
+            }
+            bridge
+                .fs_commands
+                .push((command.to_string(), args.to_string()));
+        }
         true
     }
 }
@@ -1443,6 +1521,8 @@ pub struct FlashHud {
     /// Remaining ticks to run panel-window reveal and stretched-text fixups
     /// after entering `Stage::Ready`, opening a panel, or resizing.
     panel_fixup_ticks: u8,
+    /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
+    custom_functions_ready: bool,
 }
 
 impl FlashHud {
@@ -1586,23 +1666,33 @@ impl FlashHud {
             pending_gui_options: Vec::new(),
             pending_profile_saved: None,
             pending_profile_load: None,
+            language: "en-us".to_string(),
+            nameplates_screen_scale: 1.0,
+            cached_vars: HashMap::new(),
+            pending_var_sets: Vec::new(),
+            fs_commands: Vec::new(),
             to_load: None,
             loaded: 0,
             calls: HashMap::new(),
             commands: Vec::new(),
         }));
+        let trace_enabled = std::env::var_os("OPENHERO_FLASH_TRACE").is_some();
         let player = PlayerBuilder::new()
             .with_renderer(renderer)
             .with_navigator(navigator)
-            .with_log(Log(std::env::var_os("OPENHERO_FLASH_TRACE").is_some()))
+            .with_log(Log(trace_enabled))
             .with_external_interface(Box::new(Game(bridge.clone())))
-            .with_fs_commands(Box::new(NoCommands))
+            .with_fs_commands(Box::new(SwtorFsCommands {
+                bridge: bridge.clone(),
+                trace: trace_enabled,
+            }))
             .with_movie(movie)
             .with_viewport_dimensions(width, height, 1.0)
             .with_scale_mode(StageScaleMode::NoScale, true)
             .with_align(StageAlign::TOP | StageAlign::LEFT, true)
             .with_autoplay(true)
             .build();
+        let mut custom_functions_ready = false;
         {
             let mut guard = player.lock().map_err(|_| "the HUD player is poisoned")?;
             guard.set_window_mode("transparent");
@@ -1612,6 +1702,13 @@ impl FlashHud {
                     Err(error) => eprintln!("flash hud: swtor_fonts did not load: {error}"),
                 }
             }
+            guard.mutate_with_update_context(|ctx| {
+                ruffle_core::external::install_localize_with_tokens(ctx);
+                if ruffle_core::external::bind_root_host_functions(ctx) {
+                    custom_functions_ready =
+                        ruffle_core::external::invoke_custom_functions_ready(ctx);
+                }
+            });
         }
 
         Ok(Self {
@@ -1626,6 +1723,7 @@ impl FlashHud {
             width,
             height,
             panel_fixup_ticks: 0,
+            custom_functions_ready,
         })
     }
 
@@ -1661,14 +1759,48 @@ impl FlashHud {
     }
 
     fn advance(&mut self) {
+        let pending_vars: Vec<_> = self
+            .bridge
+            .borrow_mut()
+            .pending_var_sets
+            .drain(..)
+            .collect();
+        if !pending_vars.is_empty()
+            && let Ok(mut player) = self.player.lock()
+        {
+            player.mutate_with_update_context(|ctx| {
+                for (path, val) in pending_vars {
+                    ruffle_core::external::set_avm1_variable_path(ctx, &path, val);
+                }
+            });
+        }
+        if !self.custom_functions_ready
+            && let Ok(mut player) = self.player.lock()
+        {
+            let mut ready_now = false;
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::install_localize_with_tokens(ctx);
+                if ruffle_core::external::bind_root_host_functions(ctx) {
+                    ready_now = ruffle_core::external::invoke_custom_functions_ready(ctx);
+                }
+            });
+            if ready_now {
+                self.custom_functions_ready = true;
+            }
+        }
         self.stage = match self.stage {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
             Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
                 if let Ok(mut player) = self.player.lock() {
+                    let already_ready = self.custom_functions_ready;
+                    let mut ready_now = already_ready;
                     player.mutate_with_update_context(|ctx| {
                         ruffle_core::external::install_localize_with_tokens(ctx);
-                        ruffle_core::external::install_layout_editor_hooks(ctx);
+                        if ruffle_core::external::bind_root_host_functions(ctx) && !already_ready {
+                            ready_now = ruffle_core::external::invoke_custom_functions_ready(ctx);
+                        }
                     });
+                    self.custom_functions_ready = ready_now;
                 }
                 self.apply_profile("default");
                 if let Some(xml) = initial_profile_xml(&self.game) {
@@ -1870,9 +2002,16 @@ impl FlashHud {
         }
     }
 
-    /// Replay a saved GUI profile XML string.
+    /// Replay a saved GUI profile XML string, applying any version migrations
+    /// from `/resources/gfx/profiles/gui_profile_versions.xml`.
     pub fn apply_profile_xml(&mut self, xml: &str) {
-        self.apply_profile_options(game::parse_profile(xml));
+        let version = game::parse_profile_version_number(xml);
+        let mut options = game::parse_profile(xml);
+        let migrations = self.game.profile_versions();
+        if !migrations.is_empty() {
+            game::migrate_profile_options(version, &mut options, &migrations);
+        }
+        self.apply_profile_options(options);
     }
 
     /// Update the HUD's `GlobalScale` option (`1.0` = 100%).
@@ -2483,7 +2622,7 @@ impl FlashHud {
 /// SWF as a Ruffle device font. SWTOR's interface movies hold empty 0-glyph
 /// font stubs and expect Scaleform's `FontLib` (`swtor_fonts.gfx`) to supply
 /// the outlines; Ruffle resolves those stubs through its device-font table.
-fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
+pub(crate) fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
     let buf = swf::decompress_swf(swf_bytes).map_err(|e| e.to_string())?;
     let parsed = swf::parse_swf(&buf).map_err(|e| e.to_string())?;
     let encoding = swf::SwfStr::encoding_for_version(parsed.header.version());
@@ -2519,7 +2658,7 @@ fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize,
 /// The folder local movie URLs resolve in. Nothing is read from it: the
 /// file hook serves every movie from the install by its file name. It must
 /// exist, because Ruffle resolves the base path on disk.
-fn movie_folder() -> Result<std::path::PathBuf, String> {
+pub(crate) fn movie_folder() -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("openhero-flash-hud");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     dir.canonicalize().map_err(|e| e.to_string())
@@ -2827,5 +2966,23 @@ mod tests {
         assert_eq!(key_code_name(0x70), "F1");
         assert_eq!(key_code_name(0xBD), "-");
         assert_eq!(key_code_name(0xBB), "=");
+    }
+
+    #[test]
+    fn parse_set_var_and_cache_handles_number_boolean_and_string() {
+        assert_eq!(
+            parse_set_var_and_cache("_root.foo.bar;;number;;42.5"),
+            Some(("_root.foo.bar".into(), Value::Number(42.5)))
+        );
+        assert_eq!(
+            parse_set_var_and_cache("as.Vars.flag;;boolean;;true"),
+            Some(("as.Vars.flag".into(), Value::Bool(true)))
+        );
+        assert_eq!(
+            parse_set_var_and_cache("_root.lang;;string;;en-us"),
+            Some(("_root.lang".into(), Value::String("en-us".into())))
+        );
+        assert_eq!(parse_set_var_and_cache("missing_delimiters"), None);
+        assert_eq!(parse_set_var_and_cache(";;number;;1"), None);
     }
 }

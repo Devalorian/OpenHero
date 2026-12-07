@@ -180,9 +180,31 @@ pub fn named<'a>(profiles: &'a [Profile], name: &str) -> Option<&'a Profile> {
 /// eleven interior rooms had no light of their own and fell back to the area's
 /// exterior profile, which is outdoors and ungraded.
 pub fn rooms_to_profiles(profiles: &[Profile], rooms: &[String]) -> Vec<Option<usize>> {
+    rooms_to_profiles_with_schemes(profiles, rooms, &[])
+}
+
+/// Resolves each room to its lighting profile in `profiles`.
+///
+/// A room whose `<room>.dat` section 2 explicitly names a scheme takes that
+/// profile directly (case-insensitively). Any remaining room falls back to an
+/// exact room-name match, and then to the unclaimed profile sharing the
+/// longest prefix of at least 8 characters.
+pub fn rooms_to_profiles_with_schemes(
+    profiles: &[Profile],
+    rooms: &[String],
+    schemes: &[Option<String>],
+) -> Vec<Option<usize>> {
     let mut taken = vec![false; profiles.len()];
     let mut out = vec![None; rooms.len()];
     for (index, room) in rooms.iter().enumerate() {
+        if let Some(scheme) = schemes.get(index).and_then(|s| s.as_deref())
+            && let Some(profile) = profiles
+                .iter()
+                .position(|profile| profile.name.eq_ignore_ascii_case(scheme.trim()))
+        {
+            out[index] = Some(profile);
+            continue;
+        }
         if let Some(profile) = profiles
             .iter()
             .position(|profile| profile.name.eq_ignore_ascii_case(room.trim()))
@@ -332,18 +354,28 @@ impl Lighting {
             fog_min: profile.number("static_fog_min").unwrap_or(0.0),
             fog_max: profile.number("static_fog_max").unwrap_or(0.0),
             // Outdoor areas store a near|far fog gradient in `static_fog_colors`
-            // and a sky-matched horizon fog in `static_fog_color_sky`. Using the
-            // far/sky colour avoids tinting distant mountains with indoor or
-            // near-plane shadow fog.
+            // and a sky-matched horizon fog in `static_fog_color_sky`. Outdoors
+            // use the far/sky colour for distant horizon haze; indoors blend
+            // mostly toward the near stop so bright far stops (such as Carrick
+            // Station's quarter fog) do not wash out mid-distance interiors.
             fog_colour: if profile.flag("is_outdoor").unwrap_or(false) {
                 profile
                     .last_colour("static_fog_colors")
                     .or_else(|| profile.colour("static_fog_color_sky"))
                     .unwrap_or([0.55, 0.78, 0.95])
             } else {
-                profile
-                    .last_colour("static_fog_colors")
-                    .unwrap_or([1.0; 3])
+                match (
+                    profile.colour("static_fog_colors"),
+                    profile.last_colour("static_fog_colors"),
+                ) {
+                    (Some(near), Some(far)) => [
+                        near[0] * 0.75 + far[0] * 0.25,
+                        near[1] * 0.75 + far[1] * 0.25,
+                        near[2] * 0.75 + far[2] * 0.25,
+                    ],
+                    (Some(c), None) | (None, Some(c)) => c,
+                    (None, None) => [1.0; 3],
+                }
             },
             bloom_intensity: profile.number("bloom_intensity").unwrap_or(1.0),
             emissive_bloom: profile.number("emissive_bloom_intensity").unwrap_or(1.0),
@@ -489,7 +521,7 @@ impl Lamp {
             .scale()
             .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) * GR2_TO_METRES)
             .filter(|r| r.is_finite() && *r > 0.01)
-            .map(|r| r.clamp(2.0, 45.0))
+            .map(|r| r.clamp(2.0, 90.0))
             .unwrap_or(DEFAULT_LAMP_RANGE);
         Some(Lamp {
             room: room.to_string(),
@@ -737,7 +769,8 @@ fn is_backdrop_room(name: &str) -> bool {
 /// Builds room zones from an already-parsed area without re-reading `.dat` files.
 pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone>, String> {
     let profiles = profiles_of(&parsed.area_bytes)?;
-    let mapped = rooms_to_profiles(&profiles, &parsed.area.rooms);
+    let mapped =
+        rooms_to_profiles_with_schemes(&profiles, &parsed.area.rooms, &parsed.room_schemes);
     let mut zones = Vec::new();
     let mut backdrop_zones = Vec::new();
     for ((room, instances), slot) in parsed.rooms.iter().zip(&mapped) {
@@ -766,17 +799,20 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
         return Ok(backdrop_zones);
     }
     // Outdoor planets (such as Tython) store their planet-wide daylight
-    // profile (`is_outdoor = true`, typically named `Area`) without a matching
-    // room name. Add it as an area-wide outdoor fallback zone only when that
-    // profile is not already matched to a specific room (such as a starship's
-    // exterior hull room), so stepping outside any interior room on a planet
-    // transitions to real outdoor daylight without wrapping ship interiors.
+    // profile (`is_outdoor = true`, named `Area`) without a matching room name.
+    // Restrict the area-wide fallback to an unmatched `Area` profile so
+    // cutscene soundstage profiles (such as `cine_dantooine` in Republic Fleet)
+    // never wrap an indoor space station in outdoor daylight.
     let matched_slots: std::collections::HashSet<usize> =
         mapped.iter().filter_map(|&slot| slot).collect();
     if let Some(outdoor_profile) = profiles
         .iter()
         .enumerate()
-        .find(|(idx, p)| !matched_slots.contains(idx) && p.flag("is_outdoor").unwrap_or(false))
+        .find(|(idx, p)| {
+            p.name.eq_ignore_ascii_case("Area")
+                && !matched_slots.contains(idx)
+                && p.flag("is_outdoor").unwrap_or(false)
+        })
         .map(|(_, p)| p)
     {
         let mut min = [f32::INFINITY; 3];
@@ -1093,16 +1129,30 @@ fn room_profile<'a>(
         .arrival()
         .and_then(|path| path.points.first())
         .map(|path| path.position);
-    let mapped = rooms_to_profiles(profiles, &area.rooms);
+    let mut room_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(area.rooms.len());
+    let mut schemes: Vec<Option<String>> = Vec::with_capacity(area.rooms.len());
+    for room in &area.rooms {
+        match install.read(&format!("{base}/{room}.dat")) {
+            Some(Ok(bytes)) => {
+                schemes.push(area::read_room_meta(&bytes).ok().and_then(|m| m.scheme));
+                room_bytes.push(Some(bytes.into_owned()));
+            }
+            _ => {
+                schemes.push(None);
+                room_bytes.push(None);
+            }
+        }
+    }
+    let mapped = rooms_to_profiles_with_schemes(profiles, &area.rooms, &schemes);
     let mut best: Option<(f32, &'a Profile)> = None;
-    for (room, slot) in area.rooms.iter().zip(&mapped) {
+    for (bytes, slot) in room_bytes.iter().zip(&mapped) {
         let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
             continue;
         };
-        let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
+        let Some(bytes) = bytes else {
             continue;
         };
-        let Ok(instances) = area::read_room(&bytes) else {
+        let Ok(instances) = area::read_room(bytes) else {
             continue;
         };
         let Some(bounds) = props_box(&instances) else {
@@ -1531,6 +1581,113 @@ mod tests {
         // the caller's fallback stands.
         assert_eq!(by_room("_everywhere_"), None);
         assert_eq!(by_room("Default"), None);
+    }
+
+    #[test]
+    fn explicit_room_schemes_override_name_prefix_matching() {
+        let names = [
+            "Area",
+            "cine_dantooine",
+            "quarter_corp",
+            "quarter_crafting",
+            "quarter_mall",
+            "quarter_market",
+            "rep_ship_interior",
+        ];
+        let profiles: Vec<Profile> = names
+            .iter()
+            .map(|name| Profile::read(name, SHIP).unwrap())
+            .collect();
+        let rooms: Vec<String> = [
+            "station_center",
+            "station_northeast_quadrant",
+            "station_northwest_quadrant",
+            "station_southeast_quadrant",
+            "station_southwest_quadrant",
+            "station_hangar_knight",
+        ]
+        .iter()
+        .map(|room| room.to_string())
+        .collect();
+        let schemes: Vec<Option<String>> = [
+            Some("quarter_corp"),
+            Some("quarter_market"),
+            Some("quarter_crafting"),
+            Some("quarter_mall"),
+            Some("quarter_corp"),
+            Some("rep_ship_interior"),
+        ]
+        .iter()
+        .map(|s| s.map(str::to_string))
+        .collect();
+        let mapped = rooms_to_profiles_with_schemes(&profiles, &rooms, &schemes);
+        let by_room = |room: &str| {
+            let at = rooms.iter().position(|r| r == room).unwrap();
+            mapped[at].map(|slot| profiles[slot].name.as_str())
+        };
+        assert_eq!(by_room("station_center"), Some("quarter_corp"));
+        assert_eq!(by_room("station_northeast_quadrant"), Some("quarter_market"));
+        assert_eq!(
+            by_room("station_northwest_quadrant"),
+            Some("quarter_crafting")
+        );
+        assert_eq!(by_room("station_southeast_quadrant"), Some("quarter_mall"));
+        assert_eq!(by_room("station_southwest_quadrant"), Some("quarter_corp"));
+        assert_eq!(by_room("station_hangar_knight"), Some("rep_ship_interior"));
+    }
+
+    #[test]
+    fn indoor_two_stop_fog_blends_toward_near_colour() {
+        let blob = "~0|2|10|is_outdoor|5|false|17|static_fog_colors|29|#0.2,0.2,0.2,1|#1.0,0.6,0.2,1|";
+        let profile = Profile::read("quarter_crafting", blob).unwrap();
+        let lighting = Lighting::of(&profile);
+        assert!((lighting.fog_colour[0] - 0.4).abs() < 1e-5, "{:?}", lighting.fog_colour);
+        assert!((lighting.fog_colour[1] - 0.3).abs() < 1e-5, "{:?}", lighting.fog_colour);
+        assert!((lighting.fog_colour[2] - 0.2).abs() < 1e-5, "{:?}", lighting.fog_colour);
+    }
+
+    #[test]
+    fn republic_fleet_rooms_use_their_room_dat_schemes_not_cine_dantooine() -> Result<(), String> {
+        let Some(root) = Install::find() else {
+            return Ok(());
+        };
+        let install = Install::open(&root).map_err(|error| error.to_string())?;
+        let id = "4611686198204660000";
+        let Ok(parsed) = crate::areas::ParsedArea::read(&install, id) else {
+            return Ok(());
+        };
+        let zones = room_zones_from(&parsed)?;
+        let zone_profile = |room: &str| {
+            zones
+                .iter()
+                .find(|z| z.room.eq_ignore_ascii_case(room))
+                .map(|z| z.lighting.profile.as_str())
+        };
+        assert_eq!(zone_profile("station_center"), Some("quarter_corp"));
+        assert_eq!(
+            zone_profile("station_northeast_quadrant"),
+            Some("quarter_market")
+        );
+        assert_eq!(
+            zone_profile("station_northwest_quadrant"),
+            Some("quarter_crafting")
+        );
+        assert_eq!(
+            zone_profile("station_southeast_quadrant"),
+            Some("quarter_mall")
+        );
+        assert_eq!(
+            zone_profile("station_southwest_quadrant"),
+            Some("quarter_corp")
+        );
+        assert!(
+            !zones.iter().any(|z| z.room.eq_ignore_ascii_case("cine_dantooine")),
+            "cutscene soundstage profile must not become an area-wide fallback zone"
+        );
+        let arrival = of_area_from(&parsed, None, None)?;
+        assert_eq!(arrival.profile, "quarter_corp");
+        assert!(!arrival.outdoor);
+        Ok(())
     }
 
     #[test]

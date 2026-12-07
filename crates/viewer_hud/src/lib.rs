@@ -780,6 +780,7 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>, art: &uiart::A
                     ..default()
                 },
                 Part(Kind::Combat),
+                Visibility::Hidden,
             ))
             .with_children(|c| {
                 player_frame(c, art);

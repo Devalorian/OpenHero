@@ -181,9 +181,11 @@ struct SavedProfiles(Vec<flash_hud::game::SavedProfile>);
 pub(crate) struct Overlay {
     pub(crate) thread: HudThread,
     image: Handle<Image>,
+    nameplates_image: Handle<Image>,
     pub(crate) size: (u32, u32),
     sent: Feed,
     pub(crate) shown: bool,
+    nameplates_shown: bool,
     reported: bool,
     /// When the HUD's cost was last written to the log.
     logged: Option<std::time::Instant>,
@@ -579,6 +581,9 @@ fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
 #[derive(Component)]
 struct OverlayNode;
 
+#[derive(Component)]
+struct NameplateOverlayNode;
+
 #[derive(Resource, Default)]
 struct GameUiFont(Option<Handle<Font>>);
 
@@ -594,9 +599,11 @@ struct SharedRenderGpu(Option<flash_hud::SharedGpu>);
 struct SharedHudGpuState {
     active: bool,
     image_id: Option<AssetId<Image>>,
+    nameplates_image_id: Option<AssetId<Image>>,
     /// The exact `GpuFrame` promoted by `show()` during this frame's `Update`,
     /// waiting for `swap_hud_gpu_texture` to copy it in `RenderSystems::Prepare`.
     pending_frame: Option<flash_hud::GpuFrame>,
+    pending_nameplates_frame: Option<flash_hud::GpuFrame>,
 }
 
 /// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
@@ -646,6 +653,7 @@ impl Plugin for FlashHudPlugin {
                     resize,
                     send,
                     sync_panels,
+                    sync_nameplates,
                     portraits::update_portraits,
                     show,
                     menubar_dock,
@@ -700,50 +708,62 @@ fn swap_hud_gpu_texture(
     render_queue: Res<RenderQueue>,
     gpu_images: Res<RenderAssets<GpuImage>>,
 ) {
-    let image_id = {
+    let (image_id, np_image_id) = {
         let Ok(guard) = bridge.0.lock() else {
             return;
         };
-        let Some(id) = guard.image_id else {
-            return;
-        };
-        id
+        (guard.image_id, guard.nameplates_image_id)
     };
-    let Some(gpu_image) = gpu_images.get(image_id) else {
-        return;
-    };
-    let frame = {
-        let Ok(mut guard) = bridge.0.lock() else {
-            return;
-        };
-        let Some(peek) = guard.pending_frame.as_ref() else {
-            return;
-        };
+    let hud_copy = image_id.and_then(|id| {
+        let gpu_image = gpu_images.get(id)?;
+        let mut guard = bridge.0.lock().ok()?;
+        let peek = guard.pending_frame.as_ref()?;
         let sz = gpu_image.texture_descriptor.size;
         if sz.width != peek.width || sz.height != peek.height {
-            // Wait for `PrepareAssets` to recreate `GpuImage` at the resized
-            // dimensions before copying.
-            return;
+            return None;
         }
-        guard.pending_frame.take()
-    };
-    let Some(frame) = frame else {
+        Some((gpu_image, guard.pending_frame.take()?))
+    });
+    let np_copy = np_image_id.and_then(|id| {
+        let gpu_image = gpu_images.get(id)?;
+        let mut guard = bridge.0.lock().ok()?;
+        let peek = guard.pending_nameplates_frame.as_ref()?;
+        let sz = gpu_image.texture_descriptor.size;
+        if sz.width != peek.width || sz.height != peek.height {
+            return None;
+        }
+        Some((gpu_image, guard.pending_nameplates_frame.take()?))
+    });
+    if hud_copy.is_none() && np_copy.is_none() {
         return;
-    };
+    }
     let mut encoder = render_device.create_command_encoder(
         &bevy::render::render_resource::CommandEncoderDescriptor {
             label: Some("flash_hud_gpu_copy"),
         },
     );
-    encoder.copy_texture_to_texture(
-        frame.texture.as_image_copy(),
-        gpu_image.texture.as_image_copy(),
-        Extent3d {
-            width: frame.width,
-            height: frame.height,
-            depth_or_array_layers: 1,
-        },
-    );
+    if let Some((gpu_image, frame)) = hud_copy {
+        encoder.copy_texture_to_texture(
+            frame.texture.as_image_copy(),
+            gpu_image.texture.as_image_copy(),
+            Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    if let Some((gpu_image, frame)) = np_copy {
+        encoder.copy_texture_to_texture(
+            frame.texture.as_image_copy(),
+            gpu_image.texture.as_image_copy(),
+            Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
     render_queue.submit(Some(encoder.finish()));
 }
 
@@ -846,12 +866,30 @@ fn start(
         );
     }
     let image = images.add(blank(size.0, size.1));
+    let nameplates_image = images.add(blank(size.0, size.1));
     if using_shared_gpu
         && let Ok(mut guard) = gpu_bridge.0.lock()
     {
         guard.active = true;
         guard.image_id = Some(image.id());
+        guard.nameplates_image_id = Some(nameplates_image.id());
     }
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(nameplates_image.clone()),
+        // Directly behind the main Flash HUD so HUD windows stay on top of
+        // floating 3D nameplates.
+        GlobalZIndex(-2),
+        Visibility::Hidden,
+        NameplateOverlayNode,
+    ));
     commands.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -875,9 +913,11 @@ fn start(
     commands.insert_resource(Overlay {
         thread,
         image,
+        nameplates_image,
         size,
         sent: Feed::default(),
         shown: false,
+        nameplates_shown: false,
         reported: false,
         logged: None,
         cursor: None,
@@ -3087,6 +3127,64 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
     }
 }
 
+/// Project live actors onto the screen and feed SWTOR's `bwaui_nameplates.gfx`
+/// movie on `HudThread`.
+fn sync_nameplates(
+    overlay: Res<Overlay>,
+    game: Res<crate::Game>,
+    creating: Option<Res<crate::creator::CreatorScreen>>,
+    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) {
+    if !overlay.shown {
+        return;
+    }
+    let suppressed = creating.is_some()
+        || main_menu.is_some_and(|m| m.open)
+        || overlay.last_dialog_active;
+    if suppressed {
+        overlay.thread.set_nameplates(Vec::new());
+        return;
+    }
+    let Ok((camera, cam_gt)) = cameras.single() else {
+        return;
+    };
+    let cam_pos = cam_gt.translation();
+    let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
+    let mut entries = Vec::new();
+    for u in &game.world.units {
+        if u.id == crate::PLAYER || !u.alive() {
+            continue;
+        }
+        let head = crate::to_bevy(u.position) + Vec3::Y * 2.15;
+        let distance = cam_pos.distance(head);
+        if distance > 60.0 {
+            continue;
+        }
+        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
+            continue;
+        };
+        let health_ratio = if u.max_hp > 0 {
+            (u.hp as f32 / u.max_hp as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        entries.push(flash_hud::nameplates::NameplateEntry {
+            id: u.id.0 as u64,
+            name: crate::unit_name(u, &game.foe_names),
+            title: String::new(),
+            health_ratio,
+            screen_x: viewport_pos.x,
+            screen_y: viewport_pos.y,
+            distance,
+            hostile: u.hostile,
+            selected: Some(u.id) == selected_id,
+            visible: true,
+        });
+    }
+    overlay.thread.set_nameplates(entries);
+}
+
 /// Copy the newest drawn frame into the overlay image.
 fn show(
     mut overlay: ResMut<Overlay>,
@@ -3129,7 +3227,28 @@ fn show(
                 info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
             }
         }
+        if let Some(np_frame) = overlay.thread.take_nameplates_gpu_frame() {
+            let (w, h) = (np_frame.width, np_frame.height);
+            let handle = overlay.nameplates_image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h));
+            }
+            if let Ok(mut guard) = gpu_bridge.0.lock() {
+                guard.pending_nameplates_frame = Some(np_frame);
+            }
+            overlay.nameplates_shown = true;
+        }
         return;
+    }
+    if let Some(np_frame) = overlay.thread.take_nameplates_frame() {
+        let handle = overlay.nameplates_image.clone();
+        let mut image = blank(np_frame.width, np_frame.height);
+        image.data = Some(np_frame.rgba);
+        let _ = images.insert(&handle, image);
+        overlay.nameplates_shown = true;
     }
     let Some(frame) = overlay.thread.take_frame() else {
         return;
@@ -3277,6 +3396,7 @@ fn issue_dock(
 
 /// While the character creator, area picker, or loading screen is open, the
 /// SWTOR HUD stays hidden so it never draws over menus or loading art.
+#[allow(clippy::too_many_arguments)]
 fn step_aside(
     overlay: Res<Overlay>,
     game: Res<crate::Game>,
@@ -3285,7 +3405,8 @@ fn step_aside(
     picking: Option<Res<crate::Picking>>,
     main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     loading: Query<(), With<crate::LoadingScreen>>,
-    mut node: Query<&mut Visibility, With<OverlayNode>>,
+    mut node: Query<&mut Visibility, (With<OverlayNode>, Without<NameplateOverlayNode>)>,
+    mut np_node: Query<&mut Visibility, (With<NameplateOverlayNode>, Without<OverlayNode>)>,
 ) {
     if !overlay.shown {
         return;
@@ -3305,6 +3426,19 @@ fn step_aside(
     for mut v in &mut node {
         if *v != want {
             *v = want;
+        }
+    }
+    let np_want = if want == Visibility::Hidden
+        || !overlay.nameplates_shown
+        || overlay.last_dialog_active
+    {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
+    for mut v in &mut np_node {
+        if *v != np_want {
+            *v = np_want;
         }
     }
 }

@@ -1,0 +1,261 @@
+{
+  "schema_version": "1.0.0",
+  "purpose": "Clean-room functional and interface specification for hosting SWTOR Scaleform GFx / ActionScript 2 UI movies in OpenHero.",
+  "runtime_compatibility": {
+    "target_scaleform_version": "4.1.19",
+    "hud_actionscript_version": "AS2",
+    "font_library": {
+      "archive_path": "/gfx/fonts/swtor_fonts.gfx",
+      "default_fontlib_name": "gfxfontlib.swf",
+      "default_fallback_font": "SWTOREuro"
+    },
+    "supported_external_image_extensions": [".dds", ".pvr", ".tga"],
+    "space_overlay_movies": [
+      "/gfx/gfx_production/bwaui_space_overlay.gfx",
+      "/gfx/gfx_production/bwaui_space_overlay_foreground.gfx"
+    ]
+  },
+  "img_protocol_and_render_targets": {
+    "url_syntax": "img://<path>[:<width>,<height>]",
+    "prefix": "img://",
+    "size_delimiters": {
+      "dimension_start": ":",
+      "width_height_separator": ","
+    },
+    "default_dimensions": {
+      "width": 52,
+      "height": 52
+    },
+    "path_key_normalization": [
+      "Replace backslashes with forward slashes",
+      "Convert ASCII lowercase a-z to uppercase A-Z"
+    ],
+    "builtin_render_targets": [
+      {
+        "name": "rtt_worldmap",
+        "default_width": 1024,
+        "default_height": 1024,
+        "pixel_format": "BGRA8"
+      },
+      {
+        "name": "rtt_smallmap",
+        "default_width": 256,
+        "default_height": 256,
+        "pixel_format": "BGRA8"
+      },
+      {
+        "name": "rtt_minimap",
+        "default_width": 256,
+        "default_height": 256,
+        "pixel_format": "BGRA8"
+      }
+    ],
+    "dynamic_rtt_prefix": "rtt_"
+  },
+  "text_localization": {
+    "key_prefix": "loc:",
+    "default_string_table": "scaleform",
+    "lookup_behavior": "Searches text field values for the loc: prefix, parses the numeric string identifier, resolves the entry from the specified string table (or 'scaleform' when omitted), and replaces the field text when found."
+  },
+  "external_interface_contract": {
+    "dispatch_model": "Dynamic host method lookup by ActionScript method name (such as cmd* commands and gets* queries).",
+    "supported_argument_types": ["boolean", "id", "number", "string", "array"],
+    "supported_scalar_return_types": ["integer", "float", "id", "boolean", "string"]
+  },
+  "fscommand_contract": {
+    "builtin_commands": [
+      {
+        "command": "setLanguage",
+        "behavior": "Updates the active client localization language setting."
+      },
+      {
+        "command": "setVarAndCache",
+        "argument_delimiter": ";;",
+        "numeric_type_tag": "number",
+        "behavior": "Splits the argument string on ';;' into variable path, type tag, and value; parses floating-point numbers when type is 'number'; writes the variable to the movie and caches it."
+      }
+    ],
+    "unhandled_command_behavior": "Forwarded to the host's generic fscommand listener."
+  },
+  "root_host_functions": {
+    "target_object": "_root",
+    "post_registration_callback": "_root.onCustomFunctionsReady",
+    "functions": [
+      {
+        "as_path": "_root.getTimerExt",
+        "parameters": [],
+        "returns": "Number",
+        "behavior": "Returns high-resolution elapsed time since movie initialization as a floating-point number."
+      },
+      {
+        "as_path": "_root.updateIconsRound",
+        "parameters": [
+          { "index": 0, "name": "mapContainer", "type": "MovieClip" }
+        ],
+        "returns": "void",
+        "container_properties_read": [
+          "m_distanceSortedMapIconIDList",
+          "m_questIconIDMap",
+          "m_mapIconIDMap",
+          "m_centerPoint",
+          "m_scaledWidth",
+          "m_scaledHeight",
+          "m_xRange",
+          "m_yRange",
+          "m_minX",
+          "m_minY",
+          "m_clipRadiusSquared",
+          "m_maxNumberOfIconsToGutter",
+          "m_edgeRadius"
+        ],
+        "icon_properties_accessed": [
+          "m_isFiltered",
+          "m_worldPositionX",
+          "m_worldPositionY",
+          "m_isOnScreen",
+          "m_position",
+          "m_movieClip",
+          "m_arrowIfOffScreen",
+          "m_isInGutter",
+          "m_shouldRotate",
+          "m_rotation"
+        ],
+        "icon_callbacks_invoked": [
+          "onReturnToScreen",
+          "onLeaveScreen",
+          "onEnterGutter",
+          "onLeaveGutter"
+        ]
+      },
+      {
+        "as_path": "_root.localizeStringWithTokens",
+        "parameters": [
+          { "index": 0, "name": "tableName", "type": "String", "required": true },
+          { "index": 1, "name": "locIndex", "type": "Integer", "required": true },
+          { "index": "2..N", "name": "tokens", "type": "String", "required": false }
+        ],
+        "returns": "String",
+        "behavior": "Looks up a localized string by table name and numeric index and substitutes grammar-aware token placeholders."
+      },
+      {
+        "as_path": "_root.verifyEmailFormat",
+        "parameters": [
+          { "index": 0, "name": "email", "type": "String", "required": true }
+        ],
+        "regex": ".+@.+\\..+",
+        "returns": "Boolean"
+      },
+      {
+        "as_path": "_root.decodeHyperlink",
+        "parameters": [
+          { "index": 0, "name": "encoded", "type": "String", "required": true }
+        ],
+        "returns": "String"
+      },
+      {
+        "as_path": "_root.decodeHyperlinkAux",
+        "parameters": [
+          { "index": 0, "name": "encoded", "type": "String", "required": true }
+        ],
+        "returns": "String"
+      },
+      {
+        "as_path": "_root.decodeHyperlinkFormat",
+        "parameters": [
+          { "index": 0, "name": "encoded", "type": "String", "required": true }
+        ],
+        "returns": "String"
+      },
+      {
+        "as_path": "_root.profileExist",
+        "parameters": [
+          { "index": 0, "name": "profileName", "type": "String", "required": true }
+        ],
+        "returns": "Boolean"
+      },
+      {
+        "as_path": "_root.enumerateProfiles",
+        "parameters": [],
+        "returns": "Array<String>"
+      },
+      {
+        "as_path": "_root.setGUIOption",
+        "parameters": [
+          { "index": 0, "name": "bucket", "type": "String", "required": true },
+          { "index": 1, "name": "option", "type": "String", "required": true },
+          { "index": 2, "name": "value", "type": "Boolean|Number|String", "required": true }
+        ],
+        "returns": "void"
+      },
+      {
+        "as_path": "_root.saveGUIProfile",
+        "parameters": [
+          { "index": 0, "name": "profileName", "type": "String", "required": true }
+        ],
+        "returns": "Boolean"
+      },
+      {
+        "as_path": "_root.loadGUIProfile",
+        "parameters": [
+          { "index": 0, "name": "profileName", "type": "String", "required": true }
+        ],
+        "returns": "Boolean"
+      },
+      {
+        "as_path": "_root.deleteGUIProfile",
+        "parameters": [
+          { "index": 0, "name": "profileName", "type": "String", "required": true }
+        ],
+        "returns": "Boolean"
+      },
+      {
+        "as_path": "_root.setNameplatesScreenScale",
+        "scope": "nameplate movie only",
+        "parameters": [
+          { "index": 0, "name": "scale", "type": "Number", "required": true }
+        ],
+        "returns": "void"
+      }
+    ]
+  },
+  "gui_profile_storage": {
+    "user_profiles_subdir": "\\settings\\GUIProfiles\\",
+    "archive_profiles_dir": "/gfx/profiles/",
+    "default_profiles_manifest": "/gfx/profiles/defaultProfiles.xml",
+    "profile_versions_manifest": "/gfx/profiles/gui_profile_versions.xml",
+    "xml_schema": {
+      "default_profiles_root": "GUIProfiles",
+      "default_profiles_entry": "Profile",
+      "default_profiles_attrs": ["Filename", "DisplayName"],
+      "versions_root": "GUIProfileVersions",
+      "versions_entry": "Version",
+      "versions_attrs": ["Type", "RequiredChangeValue", "Value"],
+      "profile_root": "GUIProfile",
+      "profile_attrs": ["Version", "Type", "Value"]
+    },
+    "option_changed_callback": "onGUIOptionChanged"
+  },
+  "nameplates": {
+    "config_keys": [
+      "NameplateMinimumDistance",
+      "NameplateMaximumDistance",
+      "NameplateMinimumScale",
+      "NameplateMaximumScale",
+      "NameplateScaleModifier",
+      "NameplateDepth"
+    ],
+    "as_methods_invoked": ["createNameplate", "destroyNameplate", "clear", "getMovieClip"]
+  },
+  "world_space_ui_quads": {
+    "properties": [
+      { "name": "gfxMovieName", "type": "string" },
+      { "name": "cameraFacing", "type": "bool" },
+      { "name": "cameraOriented", "type": "bool" },
+      { "name": "quadDiffuseColor", "type": "color" },
+      { "name": "quadScale", "type": "float" },
+      { "name": "edgeAA", "type": "bool" },
+      { "name": "strokeStyle", "type": "enum/string" },
+      { "name": "curvePixelError", "type": "float" }
+    ]
+  }
+}

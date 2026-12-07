@@ -45,6 +45,7 @@ enum Command {
     Menubar(crate::menubar::MenubarConfig),
     Dialog(crate::dialog::DialogState),
     DialogSkip(bool),
+    Nameplates(Vec<crate::nameplates::NameplateEntry>),
     Resize(u32, u32),
     Inspect(Option<String>, std::sync::mpsc::SyncSender<Vec<crate::UiElement>>),
     Stop,
@@ -55,6 +56,8 @@ pub struct HudThread {
     commands: Sender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     latest_gpu: Arc<Mutex<Option<GpuFrame>>>,
+    latest_nameplates: Arc<Mutex<Option<Frame>>>,
+    latest_nameplates_gpu: Arc<Mutex<Option<GpuFrame>>>,
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     cursor_over: Arc<AtomicBool>,
@@ -112,14 +115,18 @@ impl HudThread {
         let (commands, receiver) = channel();
         let latest = Arc::new(Mutex::new(None));
         let latest_gpu = Arc::new(Mutex::new(None));
+        let latest_nameplates = Arc::new(Mutex::new(None));
+        let latest_nameplates_gpu = Arc::new(Mutex::new(None));
         let recycle = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
         let cursor_over = Arc::new(AtomicBool::new(false));
         let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
-        let (slot, gpu_slot, pool, report, over_flag, dock_slot, mail) = (
+        let (slot, gpu_slot, np_slot, np_gpu_slot, pool, report, over_flag, dock_slot, mail) = (
             latest.clone(),
             latest_gpu.clone(),
+            latest_nameplates.clone(),
+            latest_nameplates_gpu.clone(),
             recycle.clone(),
             status.clone(),
             cursor_over.clone(),
@@ -129,6 +136,8 @@ impl HudThread {
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
             .spawn(move || {
+                let np_fonts = font_swf.clone();
+                let np_gpu = shared_gpu.clone();
                 let hud = open().and_then(|install| match shared_gpu {
                     Some(gpu) => {
                         FlashHud::new_with_shared_gpu(install, width, height, font_swf, gpu)
@@ -138,9 +147,15 @@ impl HudThread {
                 match hud {
                     Ok(hud) => run(
                         hud,
+                        width,
+                        height,
+                        np_fonts,
+                        np_gpu,
                         receiver,
                         slot,
                         gpu_slot,
+                        np_slot,
+                        np_gpu_slot,
                         pool,
                         report,
                         over_flag,
@@ -160,6 +175,8 @@ impl HudThread {
             commands,
             latest,
             latest_gpu,
+            latest_nameplates,
+            latest_nameplates_gpu,
             recycle,
             status,
             cursor_over,
@@ -177,6 +194,21 @@ impl HudThread {
     /// Take the newest GPU-resident frame drawn by Ruffle, if any.
     pub fn take_gpu_frame(&self) -> Option<GpuFrame> {
         self.latest_gpu.lock().ok()?.take()
+    }
+
+    /// Update projected 3D-to-2D actor nameplates hosted by `bwaui_nameplates.gfx`.
+    pub fn set_nameplates(&self, entries: Vec<crate::nameplates::NameplateEntry>) {
+        let _ = self.commands.send(Command::Nameplates(entries));
+    }
+
+    /// Take the newest GPU-resident nameplate frame, if any.
+    pub fn take_nameplates_gpu_frame(&self) -> Option<GpuFrame> {
+        self.latest_nameplates_gpu.lock().ok()?.take()
+    }
+
+    /// Take the newest CPU-readback nameplate frame, if any.
+    pub fn take_nameplates_frame(&self) -> Option<Frame> {
+        self.latest_nameplates.lock().ok()?.take()
     }
 
     /// Send one game event, such as `setCharacterHealth`.
@@ -358,9 +390,15 @@ impl Drop for HudThread {
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut hud: FlashHud,
+    mut width: u32,
+    mut height: u32,
+    np_fonts: Option<Vec<u8>>,
+    np_gpu: Option<SharedGpu>,
     commands: Receiver<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     latest_gpu: Arc<Mutex<Option<GpuFrame>>>,
+    latest_nameplates: Arc<Mutex<Option<Frame>>>,
+    latest_nameplates_gpu: Arc<Mutex<Option<GpuFrame>>>,
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     cursor_over: Arc<AtomicBool>,
@@ -371,6 +409,10 @@ fn run(
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
     let mut last_activity = Instant::now();
     let mut number = 0u64;
+    let mut np_number = 0u64;
+    let mut nameplates: Option<crate::nameplates::NameplateMovie> = None;
+    let mut nameplates_failed = false;
+    let mut pending_nameplates: Option<Vec<crate::nameplates::NameplateEntry>> = None;
     let (mut tick_total, mut render_total, mut ticks, mut renders) =
         (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
     let mut window_start = Instant::now();
@@ -491,8 +533,16 @@ fn run(
                     hud.invoke("onConvoSkip", vec![Value::Bool(down)]);
                     discrete_event = true;
                 }
+                Ok(Command::Nameplates(entries)) => {
+                    pending_nameplates = Some(entries);
+                }
                 Ok(Command::Resize(w, h)) => {
+                    width = w;
+                    height = h;
                     hud.resize(w, h);
+                    if let Some(np) = nameplates.as_mut() {
+                        np.resize(w, h);
+                    }
                     discrete_event = true;
                 }
                 Ok(Command::Inspect(filter, tx)) => {
@@ -518,6 +568,34 @@ fn run(
             last_tick = now;
             hud.tick(dt);
             if hud.stage() == Stage::Ready {
+                if let Some(entries) = pending_nameplates.take() {
+                    if nameplates.is_none() && !nameplates_failed && !entries.is_empty() {
+                        match crate::nameplates::NameplateMovie::new(
+                            hud.game().clone(),
+                            width,
+                            height,
+                            np_fonts.as_deref(),
+                            np_gpu.clone(),
+                        ) {
+                            Ok(mut movie) => {
+                                movie.tick(Duration::from_millis(16));
+                                nameplates = Some(movie);
+                            }
+                            Err(err) => {
+                                eprintln!("flash hud: bwaui_nameplates did not start: {err}");
+                                nameplates_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(np) = nameplates.as_mut() {
+                        np.sync(&entries);
+                    }
+                }
+                if let Some(np) = nameplates.as_mut()
+                    && (np.has_active() || np.is_dirty())
+                {
+                    np.tick(dt);
+                }
                 if let Some(cfg) = pending_menubar.take()
                     && !hud.apply_menubar(&cfg)
                 {
@@ -600,6 +678,38 @@ fn run(
                     && pool.is_none()
                 {
                     *pool = Some(rgba);
+                }
+            }
+            if let Some(np) = nameplates.as_mut()
+                && np.is_dirty()
+            {
+                if hud.uses_shared_gpu() {
+                    if let Some((w, h, texture, view)) = np.render_to_gpu() {
+                        np_number += 1;
+                        if let Ok(mut slot) = latest_nameplates_gpu.lock() {
+                            *slot = Some(GpuFrame {
+                                width: w,
+                                height: h,
+                                texture,
+                                view,
+                                dock: crate::PrefsDockState::default(),
+                                number: np_number,
+                            });
+                        }
+                    }
+                } else {
+                    let mut rgba = Vec::new();
+                    if let Some((w, h)) = np.render_into(&mut rgba) {
+                        np_number += 1;
+                        if let Ok(mut slot) = latest_nameplates.lock() {
+                            *slot = Some(Frame {
+                                width: w,
+                                height: h,
+                                rgba,
+                                number: np_number,
+                            });
+                        }
+                    }
                 }
             }
             last_frame = Instant::now();

@@ -347,7 +347,11 @@ pub(crate) fn setup(
     // ship's own turns point down for 92% of them.
     if let Some(lighting) = &lighting {
         for lamp in &lighting.lamps {
-            let reach_scale = (lamp.range / 8.0).clamp(0.35, 1.6);
+            // Bevy spotlights use inverse-square falloff, so tall atrium
+            // fixtures (15-35 m range in Carrick Station vs 8 m on class
+            // ships) need super-linear range scaling to still reach the floor
+            // while keeping 8 m ship lamps at 1.0x.
+            let reach_scale = (lamp.range / 8.0).powf(1.5).clamp(0.35, 6.0);
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));

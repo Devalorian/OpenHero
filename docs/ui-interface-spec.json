@@ -1,0 +1,262 @@
+{
+  "schema_version": "1.0.0",
+  "specification_type": "clean_room_ui_interface_contract",
+  "flash_runtime": {
+    "scaleform_compatibility_version": "4.1.19",
+    "shipped_hud_actionscript_version": "AS2",
+    "supports_as3": true,
+    "multithreaded_loader_setting": "UseScaleformMTLoader",
+    "font_library_default_name": "gfxfontlib.swf",
+    "font_archive_path": "/gfx/fonts/swtor_fonts.gfx",
+    "fallback_font_name": "SWTOREuro",
+    "movie_loaded_callback": "_SF_GFx_onLoaded",
+    "movie_drag_property": "_isDragging",
+    "custom_functions_ready_callback": "_root.onCustomFunctionsReady"
+  },
+  "img_protocol": {
+    "url_grammar": "img://<path>[:<width>,<height>]",
+    "default_dimensions": {
+      "width": 52,
+      "height": 52
+    },
+    "supported_texture_extensions": [".dds", ".pvr", ".tga"],
+    "path_hash_algorithm": {
+      "type": "fnv1a_32_variant",
+      "initial_value": "0x811c9dc5",
+      "prime": "0x01000193",
+      "normalization": "Replace backslashes ('\\\\') with forward slashes ('/') and convert ASCII lowercase letters ('a'..'z') to uppercase ('A'..'Z') before hashing; multiply by prime then XOR sign-extended byte."
+    },
+    "builtin_render_targets": [
+      {
+        "name": "rtt_worldmap",
+        "default_width": 1024,
+        "default_height": 1024,
+        "pixel_format": "B8G8R8A8"
+      },
+      {
+        "name": "rtt_smallmap",
+        "default_width": 256,
+        "default_height": 256,
+        "pixel_format": "B8G8R8A8"
+      },
+      {
+        "name": "rtt_minimap",
+        "default_width": 256,
+        "default_height": 256,
+        "pixel_format": "B8G8R8A8"
+      }
+    ],
+    "dynamic_render_target_prefix": "rtt_"
+  },
+  "localization_protocol": {
+    "key_prefix": "loc:",
+    "default_string_table": "scaleform",
+    "lazy_table_load_callback": "_SF_GFx_loadScaleformStringTable",
+    "token_formatter_function": "_root.localizeStringWithTokens"
+  },
+  "fscommand_protocol": {
+    "native_commands": [
+      {
+        "command": "setLanguage",
+        "argument_format": "<language_name>",
+        "behavior": "Case-insensitive comparison against the active Language setting; updates active client language state."
+      },
+      {
+        "command": "setVarAndCache",
+        "argument_format": "<var_path>;;<type_tag>;;<value>",
+        "delimiter": ";;",
+        "behavior": "Parses value as floating-point when type_tag is 'number', sets the variable on the movie, and caches it on the host."
+      }
+    ],
+    "fallback_script_callback": "_SF_GFx_OnFsCommand"
+  },
+  "external_interface_contract": {
+    "dispatch_model": "Dynamic method resolution against the movie's registered script handler; no hardcoded cmd* or gets* method list is required in the host runtime.",
+    "argument_validation": "ActionScript argument count must match the target handler's parameter count.",
+    "supported_argument_types": ["boolean", "id", "number", "string", "array"],
+    "supported_scalar_return_types": ["integer", "float", "id", "boolean", "string"],
+    "supported_array_return_types": ["id_list"]
+  },
+  "root_native_functions": [
+    {
+      "path": "_root.getTimerExt",
+      "scope": "all_movies",
+      "arguments": [],
+      "returns": "number",
+      "behavior": "Returns high-resolution elapsed time since movie creation."
+    },
+    {
+      "path": "_root.updateIconsRound",
+      "scope": "all_movies",
+      "arguments": ["mapContainer: Object"],
+      "returns": "void",
+      "behavior": "Updates circular minimap icon screen coordinates, visibility, rotation, and edge guttering."
+    },
+    {
+      "path": "_root.localizeStringWithTokens",
+      "scope": "all_movies",
+      "arguments": ["tableName: String", "locIndex: Integer", "...tokens: String"],
+      "returns": "string",
+      "behavior": "Looks up a localized string by table and index and substitutes variadic grammar tokens."
+    },
+    {
+      "path": "_root.verifyEmailFormat",
+      "scope": "all_movies",
+      "arguments": ["email: String"],
+      "returns": "boolean",
+      "behavior": "Validates an email string against the pattern '.+@.+\\..+'."
+    },
+    {
+      "path": "_root.decodeHyperlink",
+      "scope": "all_movies",
+      "arguments": ["payload: String"],
+      "returns": "string",
+      "behavior": "Decodes a chat or UI hyperlink payload."
+    },
+    {
+      "path": "_root.decodeHyperlinkAux",
+      "scope": "all_movies",
+      "arguments": ["payload: String"],
+      "returns": "string",
+      "behavior": "Decodes auxiliary hyperlink metadata."
+    },
+    {
+      "path": "_root.decodeHyperlinkFormat",
+      "scope": "all_movies",
+      "arguments": ["payload: String"],
+      "returns": "string",
+      "behavior": "Decodes formatted hyperlink display text."
+    },
+    {
+      "path": "_root.profileExist",
+      "scope": "all_movies",
+      "arguments": ["profileName: String"],
+      "returns": "boolean",
+      "behavior": "Returns whether a named GUI profile exists."
+    },
+    {
+      "path": "_root.enumerateProfiles",
+      "scope": "all_movies",
+      "arguments": [],
+      "returns": "Array<String>",
+      "behavior": "Returns all shipped and user-saved GUI profile names."
+    },
+    {
+      "path": "_root.setGUIOption",
+      "scope": "all_movies",
+      "arguments": ["optionName: String", "value: Any"],
+      "returns": "void",
+      "behavior": "Updates an option in the active GUI profile and broadcasts onGUIOptionChanged."
+    },
+    {
+      "path": "_root.saveGUIProfile",
+      "scope": "all_movies",
+      "arguments": ["profileName: String"],
+      "returns": "void",
+      "behavior": "Writes the active GUI profile XML to the user's GUIProfiles directory."
+    },
+    {
+      "path": "_root.loadGUIProfile",
+      "scope": "all_movies",
+      "arguments": ["profileName: String"],
+      "returns": "void",
+      "behavior": "Loads a named GUI profile XML and applies its options."
+    },
+    {
+      "path": "_root.deleteGUIProfile",
+      "scope": "all_movies",
+      "arguments": ["profileName: String"],
+      "returns": "void",
+      "behavior": "Deletes a user-saved GUI profile XML file."
+    },
+    {
+      "path": "_root.setNameplatesScreenScale",
+      "scope": "nameplate_movie_only",
+      "arguments": ["scale: Number"],
+      "returns": "void",
+      "behavior": "Updates the global screen-space scale factor applied to floating nameplates."
+    }
+  ],
+  "update_icons_round_contract": {
+    "map_container_properties": [
+      "m_distanceSortedMapIconIDList",
+      "m_questIconIDMap",
+      "m_mapIconIDMap",
+      "m_centerPoint",
+      "m_scaledWidth",
+      "m_scaledHeight",
+      "m_xRange",
+      "m_yRange",
+      "m_minX",
+      "m_minY",
+      "m_clipRadiusSquared",
+      "m_maxNumberOfIconsToGutter",
+      "m_edgeRadius"
+    ],
+    "icon_object_properties": [
+      "m_isFiltered",
+      "m_worldPositionX",
+      "m_worldPositionY",
+      "m_isOnScreen",
+      "m_position",
+      "m_movieClip",
+      "m_arrowIfOffScreen",
+      "m_isInGutter",
+      "m_shouldRotate",
+      "m_rotation"
+    ],
+    "icon_object_callbacks": [
+      "onReturnToScreen",
+      "onLeaveScreen",
+      "onEnterGutter",
+      "onLeaveGutter"
+    ]
+  },
+  "gui_profiles_schema": {
+    "user_directory": "\\settings\\GUIProfiles\\",
+    "shipped_directory": "/gfx/profiles/",
+    "default_profiles_index": "/gfx/profiles/defaultProfiles.xml",
+    "default_profiles_root_tag": "GUIProfiles",
+    "default_profiles_entry_tag": "Profile",
+    "default_profiles_entry_attributes": ["Filename", "DisplayName"],
+    "version_migration_file": "/gfx/profiles/gui_profile_versions.xml",
+    "version_migration_root_tag": "GUIProfileVersions",
+    "version_migration_entry_tag": "Version",
+    "version_migration_attributes": ["Type", "RequiredChangeValue", "Value"],
+    "profile_root_tag": "GUIProfile",
+    "profile_root_attributes": ["Version"],
+    "option_attributes": ["Type", "Value"],
+    "option_changed_callback": "onGUIOptionChanged"
+  },
+  "nameplates_and_world_ui": {
+    "nameplate_config_keys": [
+      "NameplateMinimumDistance",
+      "NameplateMaximumDistance",
+      "NameplateMinimumScale",
+      "NameplateMaximumScale",
+      "NameplateScaleModifier",
+      "NameplateDepth"
+    ],
+    "nameplate_movie_callbacks": [
+      "createNameplate",
+      "destroyNameplate",
+      "clear",
+      "getMovieClip"
+    ],
+    "nameplate_loaded_callback": "OnNameplateLoaded",
+    "world_space_quad_properties": [
+      {"name": "gfxMovieName", "type": "string"},
+      {"name": "cameraFacing", "type": "bool"},
+      {"name": "cameraOriented", "type": "bool"},
+      {"name": "quadDiffuseColor", "type": "color"},
+      {"name": "quadScale", "type": "float"},
+      {"name": "edgeAA", "type": "bool"},
+      {"name": "strokeStyle", "type": "enum"},
+      {"name": "curvePixelError", "type": "float"}
+    ],
+    "space_combat_overlay_movies": [
+      "/gfx/gfx_production/bwaui_space_overlay.gfx",
+      "/gfx/gfx_production/bwaui_space_overlay_foreground.gfx"
+    ]
+  }
+}

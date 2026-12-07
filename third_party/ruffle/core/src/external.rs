@@ -1061,20 +1061,298 @@ fn root_get_timer_ext<'gc>(
     Ok(Avm1Value::Number(ms))
 }
 
-/// Bind SWTOR's six native `_root.*` GUI profile functions used by
-/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`),
-/// plus `_root.localizeStringWithTokens` and `_root.getTimerExt`.
-pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+/// Validates an email string against `.+@.+\..+` without line breaks.
+fn is_valid_email_format(email: &str) -> bool {
+    if email.contains('\n') || email.contains('\r') {
+        return false;
+    }
+    for (idx, ch) in email.char_indices() {
+        if ch == '@' && idx > 0 {
+            let domain = &email[idx + 1..];
+            if let Some(dot) = domain.rfind('.')
+                && dot > 0
+                && dot + 1 < domain.len()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn root_verify_email_format<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let Some(arg) = args.first() else {
+        return Ok(Avm1Value::Bool(false));
+    };
+    let s = arg.coerce_to_string(activation)?;
+    Ok(Avm1Value::Bool(is_valid_email_format(&s.to_utf8_lossy())))
+}
+
+fn root_decode_hyperlink<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlink", args)
+}
+
+fn root_decode_hyperlink_aux<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlinkAux", args)
+}
+
+fn root_decode_hyperlink_format<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlinkFormat", args)
+}
+
+fn root_set_nameplates_screen_scale<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_setNameplatesScreenScale", args)
+}
+
+fn avm1_get_f64<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> Option<f64> {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    let val = obj.get(key, activation).ok()?;
+    let n = val.coerce_to_f64(activation).ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn avm1_get_bool<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> bool {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    obj.get(key, activation)
+        .ok()
+        .map(|v| v.as_bool(activation.swf_version()))
+        .unwrap_or(false)
+}
+
+fn avm1_get_obj<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> Option<Avm1Object<'gc>> {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    let val = obj.get(key, activation).ok()?;
+    val.as_object(activation)
+}
+
+/// Projects and gutters circular minimap icons for a Scaleform `MapContainer`.
+fn root_update_icons_round<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let Some(container) = args.first().and_then(|v| v.as_object(activation)) else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let Some(id_list) = avm1_get_obj(activation, container, "m_distanceSortedMapIconIDList") else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let list_len = avm1_get_f64(activation, id_list, "length")
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(0);
+    if list_len == 0 {
+        return Ok(Avm1Value::Undefined);
+    }
+
+    let quest_map = avm1_get_obj(activation, container, "m_questIconIDMap");
+    let icon_map = avm1_get_obj(activation, container, "m_mapIconIDMap");
+    let center_obj = avm1_get_obj(activation, container, "m_centerPoint");
+    let center_x = center_obj
+        .and_then(|c| avm1_get_f64(activation, c, "x"))
+        .unwrap_or(0.0);
+    let center_y = center_obj
+        .and_then(|c| avm1_get_f64(activation, c, "y"))
+        .unwrap_or(0.0);
+    let scaled_w = avm1_get_f64(activation, container, "m_scaledWidth").unwrap_or(0.0);
+    let scaled_h = avm1_get_f64(activation, container, "m_scaledHeight").unwrap_or(0.0);
+    let x_range = avm1_get_f64(activation, container, "m_xRange").unwrap_or(0.0);
+    let y_range = avm1_get_f64(activation, container, "m_yRange").unwrap_or(0.0);
+    if x_range.abs() < 1e-9 || y_range.abs() < 1e-9 {
+        return Ok(Avm1Value::Undefined);
+    }
+    let min_x = avm1_get_f64(activation, container, "m_minX").unwrap_or(0.0);
+    let min_y = avm1_get_f64(activation, container, "m_minY").unwrap_or(0.0);
+    let clip_radius_sq = avm1_get_f64(activation, container, "m_clipRadiusSquared").unwrap_or(0.0);
+    let max_gutter = avm1_get_f64(activation, container, "m_maxNumberOfIconsToGutter")
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(0);
+    let edge_radius = avm1_get_f64(activation, container, "m_edgeRadius").unwrap_or(0.0);
+
+    let scale_x = scaled_w / x_range;
+    let scale_y = scaled_h / y_range;
+    let mut gutter_count = 0usize;
+
+    let k_x = AvmString::new_utf8(activation.gc(), "x");
+    let k_y = AvmString::new_utf8(activation.gc(), "y");
+    let k_mc_x = AvmString::new_utf8(activation.gc(), "_x");
+    let k_mc_y = AvmString::new_utf8(activation.gc(), "_y");
+    let k_mc_rot = AvmString::new_utf8(activation.gc(), "_rotation");
+    let k_is_on_screen = AvmString::new_utf8(activation.gc(), "m_isOnScreen");
+    let k_is_in_gutter = AvmString::new_utf8(activation.gc(), "m_isInGutter");
+    let k_rotation = AvmString::new_utf8(activation.gc(), "m_rotation");
+    let k_on_return = AvmString::new_utf8(activation.gc(), "onReturnToScreen");
+    let k_on_leave = AvmString::new_utf8(activation.gc(), "onLeaveScreen");
+    let k_on_enter_gutter = AvmString::new_utf8(activation.gc(), "onEnterGutter");
+    let k_on_leave_gutter = AvmString::new_utf8(activation.gc(), "onLeaveGutter");
+
+    for i in 0..list_len {
+        let idx_k = AvmString::new_utf8(activation.gc(), i.to_string());
+        let Ok(id_val) = id_list.get(idx_k, activation) else {
+            continue;
+        };
+        let Ok(id_str) = id_val.coerce_to_string(activation) else {
+            continue;
+        };
+        let icon = quest_map
+            .and_then(|m| m.get(id_str, activation).ok())
+            .and_then(|v| v.as_object(activation))
+            .or_else(|| {
+                icon_map
+                    .and_then(|m| m.get(id_str, activation).ok())
+                    .and_then(|v| v.as_object(activation))
+            });
+        let Some(icon) = icon else {
+            continue;
+        };
+        if avm1_get_bool(activation, icon, "m_isFiltered") {
+            continue;
+        }
+        let Some(world_x) = avm1_get_f64(activation, icon, "m_worldPositionX") else {
+            continue;
+        };
+        let Some(world_y) = avm1_get_f64(activation, icon, "m_worldPositionY") else {
+            continue;
+        };
+
+        let px = (world_x - min_x) * scale_x;
+        let py = (world_y - min_y) * scale_y;
+        let dx = px - center_x;
+        let dy = py - center_y;
+        let dist_sq = dx * dx + dy * dy;
+
+        let was_on_screen = avm1_get_bool(activation, icon, "m_isOnScreen");
+        let was_in_gutter = avm1_get_bool(activation, icon, "m_isInGutter");
+        let pos_obj = avm1_get_obj(activation, icon, "m_position");
+        let mc_obj = avm1_get_obj(activation, icon, "m_movieClip");
+
+        if dist_sq <= clip_radius_sq {
+            if !was_on_screen {
+                let _ = icon.set(k_is_on_screen, Avm1Value::Bool(true), activation);
+                if was_in_gutter {
+                    let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(false), activation);
+                    let _ = icon.call_method(
+                        k_on_leave_gutter,
+                        &[],
+                        activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                let _ = icon.call_method(
+                    k_on_return,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            if let Some(pos) = pos_obj {
+                let _ = pos.set(k_x, Avm1Value::Number(px), activation);
+                let _ = pos.set(k_y, Avm1Value::Number(py), activation);
+            }
+            if let Some(mc) = mc_obj {
+                let _ = mc.set(k_mc_x, Avm1Value::Number(px), activation);
+                let _ = mc.set(k_mc_y, Avm1Value::Number(py), activation);
+            }
+        } else {
+            if was_on_screen {
+                let _ = icon.set(k_is_on_screen, Avm1Value::Bool(false), activation);
+                let _ = icon.call_method(
+                    k_on_leave,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            let arrow_off_screen = avm1_get_bool(activation, icon, "m_arrowIfOffScreen");
+            if arrow_off_screen && gutter_count < max_gutter && dist_sq > 0.0 {
+                gutter_count += 1;
+                let dist = dist_sq.sqrt();
+                let gx = (dx / dist) * edge_radius + center_x;
+                let gy = (dy / dist) * edge_radius + center_y;
+                if !was_in_gutter {
+                    let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(true), activation);
+                    let _ = icon.call_method(
+                        k_on_enter_gutter,
+                        &[],
+                        activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                if let Some(pos) = pos_obj {
+                    let _ = pos.set(k_x, Avm1Value::Number(gx), activation);
+                    let _ = pos.set(k_y, Avm1Value::Number(gy), activation);
+                }
+                if avm1_get_bool(activation, icon, "m_shouldRotate") {
+                    let angle = dy.atan2(dx).to_degrees() + 90.0;
+                    let _ = icon.set(k_rotation, Avm1Value::Number(angle), activation);
+                    if let Some(mc) = mc_obj {
+                        let _ = mc.set(k_mc_rot, Avm1Value::Number(angle), activation);
+                    }
+                }
+                if let Some(mc) = mc_obj {
+                    let _ = mc.set(k_mc_x, Avm1Value::Number(gx), activation);
+                    let _ = mc.set(k_mc_y, Avm1Value::Number(gy), activation);
+                }
+            } else if was_in_gutter {
+                let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(false), activation);
+                let _ = icon.call_method(
+                    k_on_leave_gutter,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+    Ok(Avm1Value::Undefined)
+}
+
+/// Bind all SWTOR native `_root.*` host functions (GUI profile manager,
+/// localization, timer, circular minimap icon projection, email validation,
+/// hyperlink decoders, and nameplate screen scale). Returns `true` when `_root`
+/// was present and bound.
+pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
     let Some(base_clip) = context.stage.root_clip() else {
-        return;
+        return false;
     };
     let mut activation = Avm1Activation::from_nothing(
         context,
-        Avm1ActivationIdentifier::root("[InstallLayoutEditorHooks]"),
+        Avm1ActivationIdentifier::root("[BindRootHostFunctions]"),
         base_clip,
     );
-    let Avm1Value::Object(root_obj) = base_clip.object1_or_undef() else {
-        return;
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
     };
     let fn_key = AvmString::new_utf8(activation.gc(), "Function");
     let fn_proto = activation.resolve_prototype([fn_key]);
@@ -1083,7 +1361,7 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         Avm1Object<'gc>,
         &[Avm1Value<'gc>],
     ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
-    let bindings: [(&str, NativeFn); 8] = [
+    let bindings: [(&str, NativeFn); 14] = [
         ("enumerateProfiles", root_enumerate_profiles),
         ("profileExist", root_profile_exist),
         ("setGUIOption", root_set_gui_option),
@@ -1092,6 +1370,12 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         ("deleteGUIProfile", root_delete_gui_profile),
         ("localizeStringWithTokens", localize_with_tokens_fn),
         ("getTimerExt", root_get_timer_ext),
+        ("updateIconsRound", root_update_icons_round),
+        ("verifyEmailFormat", root_verify_email_format),
+        ("decodeHyperlink", root_decode_hyperlink),
+        ("decodeHyperlinkAux", root_decode_hyperlink_aux),
+        ("decodeHyperlinkFormat", root_decode_hyperlink_format),
+        ("setNameplatesScreenScale", root_set_nameplates_screen_scale),
     ];
     for (name, f) in bindings {
         let cb = crate::avm1::FunctionObject::native(f).build(
@@ -1102,6 +1386,316 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         let key = AvmString::new_utf8(activation.gc(), name);
         let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
     }
+    true
+}
+
+/// Invoke `_root.onCustomFunctionsReady()` if ActionScript has defined it.
+/// Returns `true` when the callback existed and was invoked.
+pub fn invoke_custom_functions_ready(context: &mut UpdateContext<'_>) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InvokeCustomFunctionsReady]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let ready_key = AvmString::new_utf8(activation.gc(), "onCustomFunctionsReady");
+    if root_obj
+        .get(ready_key, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .is_some()
+    {
+        let _ = root_obj.call_method(
+            ready_key,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        return true;
+    }
+    false
+}
+
+/// Bind all SWTOR native `_root.*` host functions and invoke
+/// `_root.onCustomFunctionsReady()` when present.
+pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+    if bind_root_host_functions(context) {
+        let _ = invoke_custom_functions_ready(context);
+    }
+}
+
+/// Set a dot-separated AVM1 variable path (such as `_root.foo.bar` or
+/// `as.Vars.myFlag`) on the movie, used by `fscommand("setVarAndCache", ...)`.
+pub fn set_avm1_variable_path(context: &mut UpdateContext<'_>, path: &str, value: Value) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetAvm1VariablePath]"),
+        base_clip,
+    );
+    let Some(mut cur) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let parts: Vec<&str> = trimmed
+        .strip_prefix("_root.")
+        .or_else(|| trimmed.strip_prefix("_level0."))
+        .unwrap_or(trimmed)
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    for segment in &parts[..parts.len() - 1] {
+        let key = AvmString::new_utf8(activation.gc(), *segment);
+        let next = cur
+            .get(key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation));
+        match next {
+            Some(obj) => cur = obj,
+            None => return false,
+        }
+    }
+    let leaf = AvmString::new_utf8(activation.gc(), parts[parts.len() - 1]);
+    let avm1_val = value.into_avm1_direct(&mut activation);
+    cur.set(leaf, avm1_val, &mut activation).is_ok()
+}
+
+/// Ensure `_root.__openhero_nameplates` exists as an AVM1 object map so
+/// created `Nameplate` instances remain GC-rooted across frames.
+fn nameplate_registry<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    root_obj: Avm1Object<'gc>,
+) -> Option<Avm1Object<'gc>> {
+    let reg_k = AvmString::new_utf8(activation.gc(), "__openhero_nameplates");
+    if let Ok(existing) = root_obj.get(reg_k, activation)
+        && let Some(obj) = existing.as_object(activation)
+    {
+        return Some(obj);
+    }
+    let obj_proto = activation.prototypes().object;
+    let map = Avm1Object::new(&activation.context.strings, Some(obj_proto));
+    let _ = root_obj.set(reg_k, Avm1Value::Object(map), activation);
+    Some(map)
+}
+
+/// Create or update one floating Scaleform nameplate inside `bwaui_nameplates.gfx`
+/// using the native `createNameplate` / `getMovieClip` contract.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_nameplate(
+    context: &mut UpdateContext<'_>,
+    id: u64,
+    x: f64,
+    y: f64,
+    scale_pct: f64,
+    visible: bool,
+    name: &str,
+    title: &str,
+    health_ratio: f64,
+    hostile: bool,
+    selected: bool,
+) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SyncNameplate]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let Some(registry) = nameplate_registry(&mut activation, root_obj) else {
+        return false;
+    };
+    let id_k = AvmString::new_utf8(activation.gc(), id.to_string());
+    let np = match registry
+        .get(id_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+    {
+        Some(existing) => existing,
+        None => {
+            let create_k = AvmString::new_utf8(activation.gc(), "createNameplate");
+            let created = root_obj
+                .call_method(
+                    create_k,
+                    &[Avm1Value::Number(id as f64)],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+                .ok()
+                .and_then(|v| v.as_object(&mut activation))
+                .or_else(|| {
+                    let loader =
+                        avm1_object_at_path(&mut activation, "as.Loader.NameplateLoader")?;
+                    let get_k = AvmString::new_utf8(activation.gc(), "getNameplateLoader");
+                    let inst = loader
+                        .call_method(
+                            get_k,
+                            &[],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        )
+                        .ok()?
+                        .as_object(&mut activation)?;
+                    inst.call_method(
+                        create_k,
+                        &[Avm1Value::Number(id as f64)],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    )
+                    .ok()?
+                    .as_object(&mut activation)
+                });
+            let Some(created) = created else {
+                return false;
+            };
+            let _ = registry.set(id_k, Avm1Value::Object(created), &mut activation);
+            created
+        }
+    };
+
+    let prev_name_k = AvmString::new_utf8(activation.gc(), "__oh_name");
+    let prev_title_k = AvmString::new_utf8(activation.gc(), "__oh_title");
+    let prev_sel_k = AvmString::new_utf8(activation.gc(), "__oh_sel");
+    let prev_hostile_k = AvmString::new_utf8(activation.gc(), "__oh_hostile");
+    let prev_name = np
+        .get(prev_name_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let prev_title = np
+        .get(prev_title_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let prev_sel = avm1_get_bool(&mut activation, np, "__oh_sel");
+    let prev_hostile = avm1_get_bool(&mut activation, np, "__oh_hostile");
+
+    if prev_name != name || prev_title != title {
+        let name_s = AvmString::new_utf8(activation.gc(), name);
+        let title_s = AvmString::new_utf8(activation.gc(), title);
+        let m_name_k = AvmString::new_utf8(activation.gc(), "m_name");
+        let m_title_k = AvmString::new_utf8(activation.gc(), "m_title");
+        let _ = np.set(m_name_k, Avm1Value::String(name_s), &mut activation);
+        let _ = np.set(m_title_k, Avm1Value::String(title_s), &mut activation);
+        let _ = np.set(prev_name_k, Avm1Value::String(name_s), &mut activation);
+        let _ = np.set(prev_title_k, Avm1Value::String(title_s), &mut activation);
+        let show_hp_k = AvmString::new_utf8(activation.gc(), "m_alwaysShowHP");
+        let _ = np.set(show_hp_k, Avm1Value::Bool(true), &mut activation);
+        let upd_text_k = AvmString::new_utf8(activation.gc(), "updateText");
+        let _ = np.call_method(
+            upd_text_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+
+    if prev_sel != selected || prev_hostile != hostile {
+        let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
+        let _ = np.set(sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
+        let _ = np.call_method(
+            upd_colors_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+
+    let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
+    let mc = np
+        .call_method(
+            get_mc_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .or_else(|| avm1_get_obj(&mut activation, np, "m_movieClip"));
+
+    if let Some(mc) = mc {
+        let k_x = AvmString::new_utf8(activation.gc(), "_x");
+        let k_y = AvmString::new_utf8(activation.gc(), "_y");
+        let k_xs = AvmString::new_utf8(activation.gc(), "_xscale");
+        let k_ys = AvmString::new_utf8(activation.gc(), "_yscale");
+        let k_vis = AvmString::new_utf8(activation.gc(), "_visible");
+        let _ = mc.set(k_x, Avm1Value::Number(x), &mut activation);
+        let _ = mc.set(k_y, Avm1Value::Number(y), &mut activation);
+        let _ = mc.set(k_xs, Avm1Value::Number(scale_pct), &mut activation);
+        let _ = mc.set(k_ys, Avm1Value::Number(scale_pct), &mut activation);
+        let _ = mc.set(k_vis, Avm1Value::Bool(visible), &mut activation);
+        // Keep health bar fill scaled to `health_ratio` when the clip exposes one.
+        if let Some(bar) = avm1_get_obj(&mut activation, mc, "healthBarMC")
+            .or_else(|| avm1_get_obj(&mut activation, mc, "mc_healthBar"))
+        {
+            let pct = (health_ratio.clamp(0.0, 1.0)) * 100.0;
+            let _ = bar.set(k_xs, Avm1Value::Number(pct), &mut activation);
+        }
+    }
+    true
+}
+
+/// Destroy one floating Scaleform nameplate inside `bwaui_nameplates.gfx`.
+pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[DestroyNameplate]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let Some(registry) = nameplate_registry(&mut activation, root_obj) else {
+        return false;
+    };
+    let id_k = AvmString::new_utf8(activation.gc(), id.to_string());
+    let Some(np) = registry
+        .get(id_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+    else {
+        return false;
+    };
+    let clear_k = AvmString::new_utf8(activation.gc(), "clear");
+    let _ = np.call_method(
+        clear_k,
+        &[],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    );
+    let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
+    let _ = root_obj.call_method(
+        destroy_k,
+        &[Avm1Value::Object(np)],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    );
+    let _ = registry.delete(&mut activation, id_k);
+    true
 }
 
 /// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
@@ -1868,14 +2462,15 @@ pub fn apply_avm1_menubar(
                     o.get(k, &mut activation).ok()
                 })
                 .unwrap_or(Avm1Value::Number(0.0));
-            let pd_type = opt_pd
-                .get(AvmString::new_utf8(activation.gc(), "m_pulldownType"), &mut activation)
-                .unwrap_or(Avm1Value::Undefined);
-            if let Ok(debug_val) = pd_cls.construct(&mut activation, &[style, pd_type, mb_val])
+            // Give Debug its own unique `m_pulldownType` (99) and register it
+            // in `mb.m_pulldownsByCategory[99]` so `onPulldownHoverCallback`
+            // opens the Debug pulldown instead of the Options pulldown.
+            let debug_type = Avm1Value::Number(99.0);
+            if let Ok(debug_val) = pd_cls.construct(&mut activation, &[style, debug_type, mb_val])
                 && let Ok(Some(debug_pd)) = debug_val.coerce_to_object(&mut activation)
             {
-                let roll_over_k = AvmString::new_utf8(activation.gc(), "onRollOver");
-                let roll_out_k = AvmString::new_utf8(activation.gc(), "onRollOut");
+                let roll_over_k = AvmString::new_utf8(activation.gc(), "m_onRollOverCallback");
+                let roll_out_k = AvmString::new_utf8(activation.gc(), "m_onRollOutCallback");
                 if let Ok(cb) = mb.get(
                     AvmString::new_utf8(activation.gc(), "onPulldownHoverCallback"),
                     &mut activation,
@@ -1887,6 +2482,16 @@ pub fn apply_avm1_menubar(
                     &mut activation,
                 ) {
                     let _ = debug_pd.set(roll_out_k, cb, &mut activation);
+                }
+                for prop in [
+                    "m_pulldownWindowXOffset",
+                    "m_pulldownWindowYOffset",
+                    "m_optionVerticalOffset",
+                ] {
+                    let k = AvmString::new_utf8(activation.gc(), prop);
+                    if let Ok(v) = opt_pd.get(k, &mut activation) {
+                        let _ = debug_pd.set(k, v, &mut activation);
+                    }
                 }
                 if let Ok(w) =
                     opt_pd.get(AvmString::new_utf8(activation.gc(), "m_width"), &mut activation)
@@ -1952,12 +2557,12 @@ pub fn apply_avm1_menubar(
                             crate::avm1::ExecutionReason::Special,
                         )
                         .ok()
-                        .filter(|v| matches!(v, Avm1Value::Object(_)))
+                        .filter(|v| v.as_object(&mut activation).is_some())
                         .or_else(|| mb_mc.get(dup_name, &mut activation).ok());
                     if let Some(mc_val) = dup_val {
                         let _ = debug_pd.call_method(
                             AvmString::new_utf8(activation.gc(), "initializeUsingMovieClip"),
-                            &[mc_val],
+                            &[mc_val, Avm1Value::Bool(true)],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
@@ -1970,6 +2575,14 @@ pub fn apply_avm1_menubar(
                     &mut activation,
                     crate::avm1::ExecutionReason::Special,
                 );
+                if let Ok(by_cat_val) = mb.get(
+                    AvmString::new_utf8(activation.gc(), "m_pulldownsByCategory"),
+                    &mut activation,
+                ) && let Ok(Some(by_cat)) = by_cat_val.coerce_to_object(&mut activation)
+                {
+                    let cat_k = AvmString::new_utf8(activation.gc(), "99");
+                    let _ = by_cat.set(cat_k, debug_val, &mut activation);
+                }
                 let _ = mb.set(debug_k, debug_val, &mut activation);
             }
         }
@@ -2076,9 +2689,24 @@ pub fn apply_avm1_menubar(
         // lazily for whichever single tab the player hovers.
     }
 
+    let active_count = active_pds.len();
     let pds_arr = Avm1ArrayBuilder::new(&mut activation).with(active_pds);
     let pds_k = AvmString::new_utf8(activation.gc(), "m_pulldowns");
     let _ = mb.set(pds_k, Avm1Value::Object(pds_arr.into()), &mut activation);
+    // `as.Menubar.doLayout` shifts every button up by -5 px whenever
+    // `m_buttonsPerRow == m_pulldowns.length + 1`, and wraps onto a second row
+    // if `m_pulldowns.length > m_buttonsPerRow`. Keep horizontal bars sized to
+    // the active count (never 1 and never `active_count + 1`).
+    let bpr_k = AvmString::new_utf8(activation.gc(), "m_buttonsPerRow");
+    let cur_bpr = mb
+        .get(bpr_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_f64(&mut activation).ok())
+        .unwrap_or(6.0);
+    if (cur_bpr - 1.0).abs() > 0.01 {
+        let cols = if active_count <= 1 { 3.0 } else { active_count as f64 };
+        let _ = mb.set(bpr_k, Avm1Value::Number(cols), &mut activation);
+    }
     let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
     let _ = mb.call_method(
         layout_k,

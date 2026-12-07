@@ -603,6 +603,88 @@ impl Instance {
     }
 }
 
+/// Metadata stored in sections 1 and 2 of a `<room>.dat` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomMeta {
+    /// Neighbour room names listed in section 1 (broad visibility list).
+    pub visible_rooms: Vec<String>,
+    /// Environment and lighting profile name from section 2, matching an entry
+    /// in `area.dat` section 3 when non-empty.
+    pub scheme: Option<String>,
+}
+
+fn read_utf16_string(r: &R, at: usize) -> Result<(String, usize), Error> {
+    let len = r.u32(at)? as usize;
+    let raw = r.get(at + 4, len)?;
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_string();
+    Ok((text, at + 4 + len))
+}
+
+/// Reads sections 1 (visible rooms) and 2 (environment / lighting scheme name)
+/// from a `<room>.dat` file.
+pub fn read_room_meta(file: &[u8]) -> Result<RoomMeta, Error> {
+    let r = R { b: file };
+    let (sig, at) = r.string(0)?;
+    if sig != ROOM_SIGNATURE {
+        return Err(Error::Signature(sig));
+    }
+    if at + 12 > file.len() {
+        return Ok(RoomMeta::default());
+    }
+    let sec1 = r.u32(at + 4)? as usize;
+    let sec2 = r.u32(at + 8)? as usize;
+    let mut visible_rooms = Vec::new();
+    if sec1 > 0 && sec1 + 4 <= file.len() {
+        let end = if sec2 > sec1 && sec2 <= file.len() {
+            sec2
+        } else {
+            file.len()
+        };
+        let count = r.u32(sec1)? as usize;
+        let mut cur = sec1 + 4;
+        if count <= (end.saturating_sub(cur)) / 4 {
+            visible_rooms.reserve(count);
+            for _ in 0..count {
+                if cur + 4 > end {
+                    break;
+                }
+                let Ok((name, next)) = read_utf16_string(&r, cur) else {
+                    break;
+                };
+                if next > end {
+                    break;
+                }
+                if !name.is_empty() {
+                    visible_rooms.push(name);
+                }
+                cur = next;
+            }
+        }
+    }
+    let mut scheme = None;
+    if sec2 > 0
+        && sec2 + 4 <= file.len()
+        && let Ok((text, _)) = read_utf16_string(&r, sec2)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            scheme = Some(trimmed.to_string());
+        }
+    }
+    Ok(RoomMeta {
+        visible_rooms,
+        scheme,
+    })
+}
+
 pub fn read_room(file: &[u8]) -> Result<Vec<Instance>, Error> {
     let r = R { b: file };
     let (sig, at) = r.string(0)?;
@@ -903,5 +985,38 @@ mod tests {
         f.truncate(n - 3);
         assert!(read_room(&f).is_err());
         assert!(matches!(read_area(&room_file()), Err(Error::Signature(_))));
+    }
+
+    #[test]
+    fn reads_room_visible_neighbours_and_scheme() {
+        fn utf16_field(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+            out.extend((units.len() as u32 * 2).to_le_bytes());
+            for u in units {
+                out.extend(u.to_le_bytes());
+            }
+        }
+        let mut f = vec![];
+        string(&mut f, ROOM_SIGNATURE);
+        let offs_at = f.len();
+        f.extend([0u8; 12]);
+        let sec0 = f.len() as u32;
+        f.extend(0u32.to_le_bytes()); // 0 instances
+        let sec1 = f.len() as u32;
+        f.extend(2u32.to_le_bytes());
+        utf16_field(&mut f, "station_north_hall");
+        utf16_field(&mut f, "station_south_hall");
+        let sec2 = f.len() as u32;
+        utf16_field(&mut f, "quarter_corp");
+        f[offs_at..offs_at + 4].copy_from_slice(&sec0.to_le_bytes());
+        f[offs_at + 4..offs_at + 8].copy_from_slice(&sec1.to_le_bytes());
+        f[offs_at + 8..offs_at + 12].copy_from_slice(&sec2.to_le_bytes());
+
+        let meta = read_room_meta(&f).unwrap();
+        assert_eq!(
+            meta.visible_rooms,
+            vec!["station_north_hall", "station_south_hall"]
+        );
+        assert_eq!(meta.scheme.as_deref(), Some("quarter_corp"));
     }
 }

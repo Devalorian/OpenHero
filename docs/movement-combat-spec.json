@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "world_unit_meters": 10.0,
+  "movement_physics": {
+    "gravity_world_units_s2": -2.5,
+    "gravity_meters_s2": -25.0,
+    "terminal_velocity_world_units_s": -7.0,
+    "terminal_velocity_meters_s": -70.0,
+    "air_control_alpha_max": 1.0,
+    "air_control_zero_epsilon": 0.0001,
+    "default_fall_velocity_threshold_world_units_s": -0.6,
+    "default_fall_distance_threshold_world_units": 0.25,
+    "default_slip_angle_degrees": 30.0,
+    "npc_arrival_slowdown_factor": 0.25,
+    "collision_normal_dot_threshold": 0.95,
+    "collision_step_blend_weights": [0.96, 0.04],
+    "ground_snap_probe_world_units": 0.2,
+    "ground_snap_default_tolerance_world_units": 0.05,
+    "character_eye_height_offset_world_units": 0.17,
+    "unstuck_distance_sq_epsilon": 1e-10,
+    "unstuck_trigger_seconds": 1.0,
+    "leashing_distance_sq_epsilon": 1e-10,
+    "forward_vs_backpedal_bearing_degrees": 95.0,
+    "locomotion_turn_rates_deg_s": {
+      "normal": 360.0,
+      "fast": 1440.0
+    },
+    "aim_turn_rates_deg_s": [720.0, 150.0, 120.0, 100.0, 45.0],
+    "aim_vertical_target_offset_world_units": 0.18,
+    "impact_quadrant_thresholds_deg": [45.0, 135.0]
+  },
+  "aam_xml_format": {
+    "root_element": "aam",
+    "sections": ["header", "inputs", "events", "masks", "networks", "switches", "overlays", "actions"],
+    "reserved_event_ids": {
+      "0": "begin",
+      "1": "end",
+      "2": "blendout"
+    },
+    "network_update_strategies": ["always", "changed", "once"],
+    "action_flags": [
+      "actionProvider", "actionStateKey", "rejectAction", "followsAction", "duration",
+      "stopOnMask", "stopCurrentAction", "alwaysPlayImmediately", "needsTransitionWhenBehind",
+      "needsTransitionWhenHiding", "ambientTerminator", "ambient", "lockingUntilEnd",
+      "holdPastEnd", "snapBlend", "locked", "fullBody", "debugOnly", "blendInTime",
+      "blendOutTime", "expirationDuration"
+    ]
+  },
+  "animation_control_parameters": {
+    "locomotion": [
+      "input_MovementMode", "input_PlayerMotion", "input_PlayerRotation", "input_Mobility",
+      "input_Fwd", "IsFwd", "IsMoving", "IsStopping", "Turning", "SpeedController",
+      "BearingDegrees", "MoveDirYaw", "MoveDirBodyYaw", "VelocityX", "VelocityY",
+      "VelocityZ", "VelocityMagnitude", "VelocityPitch", "VelocityPitchRatio",
+      "VelocityYaw", "VelocityYawRatio", "VehicleRotation", "input_Ballistic",
+      "BallisticSkid", "input_Levitate", "input_DiveDirection", "input_DiveType"
+    ],
+    "combat_and_weapons": [
+      "input_Combat", "input_CombatAnimLocked", "input_AbilityUseBlocked", "input_Weapon",
+      "input_WeaponState", "input_WeaponSocket", "input_WeaponSlot", "input_Stance",
+      "input_Posture", "input_OverridePosture", "input_ActionType", "input_OverlayActionType",
+      "input_ChainCounter", "input_AttackStroke", "input_AttackStrokeHeight",
+      "input_AttackHeight", "input_AttackSwitchFacing", "input_ParryLocked",
+      "input_EnemyQuadrant", "input_EnemyAttackType", "input_TargetRange",
+      "input_KillBlowType", "input_Stealth", "input_StunType", "input_WillKnockDown",
+      "input_KnockdownBallistic", "KnockdownWeight", "input_DeathType", "input_DeathRecoverable"
+    ],
+    "cover_and_aiming": [
+      "input_CoverMode", "input_CoverDirection", "input_CoverEnterType", "input_CoverExitType",
+      "input_CoverTransition", "input_CoverFireType", "CoverHeight", "CoverTargetYawOffset",
+      "CoverPistolRetractOffset", "input_SniperMode", "input_PistolMode", "PistolRetract",
+      "RangedRetract", "TargetDirPitch", "TargetDirPitchHead", "TargetDirYawHead",
+      "TargetDirYawMoving", "TargetYawBody", "TargetYawHead", "TargetPitchBody", "TargetPitchHead"
+    ],
+    "character_and_other": [
+      "input_CharacterClass", "input_BodyTypes", "input_Afraid", "input_MiniActionStation",
+      "input_CoversationPose", "input_Convo", "input_IgnoreServerDriver",
+      "input_BrainState", "input_CharacterActionStateKeys"
+    ]
+  },
+  "cover_point_contract": {
+    "types": ["AUTOMATIC", "MANUAL", "EXCLUSION"],
+    "fields": {
+      "dirty": "bool",
+      "edge_point": "vec3",
+      "edge_length": "f32",
+      "edge_direction": "vec3"
+    }
+  },
+  "combat_log_contract": {
+    "directory": "CombatLogs",
+    "filename_prefix": "combat_",
+    "extension": "txt"
+  },
+  "open_gaps": [
+    "Per-body-type collision capsule radii and step-up heights.",
+    "Space-combat flight dynamics equations.",
+    "Client-side ability queue window timing, castbar prediction, and local cooldown synchronization rules.",
+    "Client-side navmesh pathability table parsing rules."
+  ]
+}
