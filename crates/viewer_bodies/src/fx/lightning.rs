@@ -420,7 +420,6 @@ pub(super) fn spawn_lightning_node(
         })
     };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let width = (zap.width * 0.6).clamp(0.03, 0.22);
     if !zap.name.is_empty()
         && let Some(prev_ent) = inst.nodes.remove(&zap.name.to_ascii_lowercase())
     {
@@ -480,7 +479,6 @@ pub(super) fn spawn_lightning_node(
                 duration: beam_duration,
                 jolt_timer: 0.0,
                 seed,
-                width,
                 min_width: zap.min_width.max(0.02),
                 max_width: zap.max_width.max(zap.min_width).max(0.04),
                 cpoints: Vec::new(),
@@ -573,7 +571,6 @@ pub(super) fn spawn_lightning_node(
                         duration: beam_duration,
                         jolt_timer: 0.0,
                         seed: hop_seed,
-                        width,
                         min_width: zap.min_width.max(0.02),
                         max_width: zap.max_width.max(zap.min_width).max(0.04),
                         cpoints: Vec::new(),

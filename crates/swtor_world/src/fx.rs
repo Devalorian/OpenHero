@@ -4456,4 +4456,120 @@ mod tests {
         assert_eq!(arc.target_loc_bone, "vfx_hand_left");
         assert!((arc.target_offset[1] - 2.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn traces_five_live_abilities_end_to_end() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = crate::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = crate::catalog::InstallSource {
+            install: &install,
+            catalog: &catalog,
+        };
+        let table = crate::actions::table_for_body(&install, "bfnnew")
+            .unwrap_or_else(|_| fmt_swtor::aam::ActionTable::default());
+
+        // Five representative combat abilities spanning lightning, leap/melee,
+        // AoE shockwave, ranged blaster channel, and multi-hit saber flurry.
+        let abilities = [
+            "abl.sith_inquisitor.force_lightning",
+            "abl.jedi_knight.force_leap",
+            "abl.jedi_consular.force_wave",
+            "abl.trooper.full_auto",
+            "abl.sith_warrior.ravage",
+        ];
+
+        let mut traced_abilities = 0usize;
+        let mut total_fx = 0usize;
+        for abl_name in abilities {
+            let Ok(fields) = catalog.fields_by_name(&install, abl_name) else {
+                continue;
+            };
+            let abl = crate::abilities::Ability::from_record(abl_name, &fields)
+                .with_effects(&source);
+            let scripts = crate::actions::plays(&install, &catalog, &abl.scripts, &table, None);
+            assert!(
+                !scripts.is_empty(),
+                "expected epp scripts for live ability {abl_name}"
+            );
+            let mut abl_fx_count = 0usize;
+            let mut abl_emitters = 0usize;
+            let mut abl_lightning = 0usize;
+            let mut abl_projectors = 0usize;
+            let mut abl_lights = 0usize;
+            let mut abl_sounds = 0usize;
+            for sc in &scripts {
+                for cmd in &sc.effects {
+                    if let Some(mut resolved) = resolve(&install, &cmd.fx, false) {
+                        resolved.apply_params(&cmd.params);
+                        abl_fx_count += 1;
+                        abl_emitters += resolved.emitters.len();
+                        abl_lightning += resolved.lightning.len();
+                        abl_projectors += resolved.projectors.len();
+                        abl_lights += resolved.lights.len();
+                        abl_sounds += resolved.sounds.len();
+                        for e in &resolved.emitters {
+                            assert!(e.scale.iter().all(|v| v.is_finite()));
+                            assert!(e.grid[0] >= 1 && e.grid[1] >= 1);
+                            assert!(e.lifespan.is_finite() && e.lifespan >= 0.0);
+                            let s0 = e.size.sample(0.0);
+                            assert!(s0.is_finite(), "non-finite size on {abl_name}:{}", cmd.fx);
+                        }
+                        for z in &resolved.lightning {
+                            assert!(z.min_width.is_finite() && z.max_width.is_finite());
+                            assert!(z.cpoint_spacing.is_finite() && z.cpoint_spacing > 0.0);
+                        }
+                        for l in &resolved.lights {
+                            assert!(l.range.is_finite() && l.intensity.is_finite());
+                        }
+                        for s in &resolved.sounds {
+                            assert!(!s.audio_start_event.is_empty());
+                            assert!(s.volume.is_finite() && s.volume_outside_cones.is_finite());
+                        }
+                    }
+                }
+            }
+            assert!(
+                abl_fx_count > 0,
+                "expected at least one resolved .fxspec for {abl_name}"
+            );
+            eprintln!(
+                "trace {abl_name}: scripts={} fx={abl_fx_count} emitters={abl_emitters} lightning={abl_lightning} projectors={abl_projectors} lights={abl_lights} sounds={abl_sounds}",
+                scripts.len()
+            );
+            traced_abilities += 1;
+            total_fx += abl_fx_count;
+        }
+        assert!(
+            traced_abilities >= 3 && total_fx >= 5,
+            "expected at least 3 live abilities traced, got {traced_abilities} ({total_fx} fx)"
+        );
+    }
+
+    #[test]
+    fn decodes_live_scpt_vfx_and_camera_shake_scripts() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        for (id, expect_str) in [
+            (0xd000_1a16_0801_4e08u64, "Missing return."),
+            (0xd000_f534_bd0c_832du64, "Missing return."),
+        ] {
+            let path = format!("/resources/systemgenerated/compilednative/{id:016x}.scpt");
+            let Some(Ok(bytes)) = install.read(&path) else {
+                continue;
+            };
+            let dec = fmt_swtor::scpt::decode(&bytes).expect("decode live SCPT");
+            assert_eq!(dec.script_id, id);
+            assert!(
+                dec.strings.iter().any(|s| s == expect_str),
+                "expected string {expect_str:?} in 0x{id:016x}, got first 5: {:?}",
+                &dec.strings[..dec.strings.len().min(5)]
+            );
+            assert!(dec.code_offset.is_some(), "expected AOT code in 0x{id:016x}");
+        }
+    }
 }

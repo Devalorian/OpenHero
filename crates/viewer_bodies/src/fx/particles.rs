@@ -158,7 +158,6 @@ pub struct FxBeam {
     pub(super) duration: f32,
     pub(super) jolt_timer: f32,
     pub(super) seed: u32,
-    pub(super) width: f32,
     pub(super) min_width: f32,
     pub(super) max_width: f32,
     pub(super) cpoints: Vec<LightningCPoint>,

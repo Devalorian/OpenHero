@@ -222,6 +222,11 @@ pub struct FxInstance {
 }
 
 impl FxInstance {
+    /// Queues an `ONANIMATIONNOTE` event onto this live FX instance.
+    pub fn push_animation_note(&mut self, note: impl Into<String>) {
+        self.events.push(FxEvent::AnimationNote(note.into()));
+    }
+
     pub fn spec_name(&self) -> &str {
         &self.spec.name
     }
