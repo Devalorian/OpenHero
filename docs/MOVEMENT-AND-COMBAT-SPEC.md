@@ -57,13 +57,13 @@ Character animation metadata files use an XML document with root element `<aam>`
 
 - **Projectile lifecycle.** Projectiles are tracked by transaction ID and support registration, unregistration, target reassignment, collision triggers, near-miss triggers, timeout triggers, cover-state queries, and effect-event execution callbacks.
 - **Cover geometry.** World cover points define a type (`AUTOMATIC`, `MANUAL`, or `EXCLUSION`), a dirty flag, an edge anchor point (`vec3`), an edge length (`float`), and an edge direction (`vec3`). Characters also expose portable-cover and active-cover-object state alongside stealth state and melee reach.
+- **Collision capsule sizing.** Character collision uses a single universal sweep solver with an `8 cm` (`0.008` world unit) margin, `0.04` / `0.96` step blends, `2.0 m` ground-snap probe, `1.7 m` eye height, `1.0 m` midpoint offset, and `±0.95` normal dot thresholds against each character's runtime collision radius rather than a hardcoded per-body-type radius table.
+- **Space combat overlay contract.** Space combat flight controllers enforce `±80°` pitch/aim limits and `±45°`/`±90°`/`±135°` quadrant thresholds, and push firing arcs, missile lock arcs, aiming pips, speed readouts, and blaster, engine, and shield power levels to the space overlay Flash movie.
+- **Pathability table contract.** `server/tbl/kynpathability.tbl` maps `<assetSpec pathType="...">` entries to three navigation terrain states: `PT_WALKABLE`, `PT_WALKABLE_AVOID`, and `PT_NOT_WALKABLE`. Runtime NPC pathfinding executes on the server rather than the client.
 - **Combat logs.** Combat log output writes plain text files into a `CombatLogs` directory using filenames prefixed with `combat_` and ending in `.txt`.
 
 ## Open Specification Gaps
 
-The following behaviors are not yet fully specified and require additional data or gameplay-layer inspection.
+The following gameplay-layer behaviors live in script or server data rather than the native client engine.
 
-1. Exact per-body-type collision capsule radii and step-up heights.
-2. Galactic Starfighter and space-combat flight dynamics equations.
-3. Client-side ability queue window timing, castbar prediction, and local cooldown synchronization rules.
-4. Client-side navmesh pathability table parsing rules.
+1. Client-side ability queue window timing, castbar prediction, and local cooldown synchronization rules in gameplay scripts.

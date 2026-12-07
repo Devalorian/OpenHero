@@ -70,11 +70,22 @@ Camera and timeline vector interpolation supports eight curve modes, where `t` i
 | `6` | `INV_SQUARE` | `end + (start - end) * u^2` (quadratic ease-out) |
 | `7` | `SQUARE` | `start + (end - start) * t^2` (quadratic ease-in) |
 
-## Hologram Rendering Contract
+### Zoom and Look-At Target Interpolation
+
+- **Timed zoom.** Zoom transitions store a start zoom level, target zoom level, start time, end time, and easing curve index. Each frame computes normalized progress `t = (now - startTime) / (endTime - startTime)` and evaluates the scalar easing curve; when `now >= endTime`, zoom snaps to the target level and fires `OnCameraZoomDone`.
+- **Look-at transitions.** Look-at transitions interpolate the 3D world-space target point rather than slerping camera orientation directly. Both the previous target and next target are resolved from their optional attached node plus local offset, and each frame evaluates the 3D vector easing curve between the two points until `now >= endTime`, when `OnCameraLookAtNextDone` fires.
+
+### Depth-of-Field Shader Math
+
+- **Focus-to-alpha pass.** Samples scene depth at the pixel center, computes `delta = depth - focusDepth`, evaluates `near = saturate(delta * nearScale)` and `far = saturate(delta * farScale)`, and outputs `blur = (near + far) * blurMax`.
+- **Bokeh blur pass.** Evaluates a 7-tap depth-weighted blur (one center sample plus six offset taps). Each sample is weighted by `lumWeight * cocWeight`, where `lumWeight = (0.5 * (r + g + b) + 0.5)^2` (with the center tap scaled by `3.0603`) and `cocWeight = (saturate(tapCoC / centerCoC - 0.75) * 4.0 + 0.01)^2` so sharp foreground silhouettes do not bleed into blurred backgrounds.
+
+## Hologram and Force Ghost Rendering Contracts
 
 Hologram mode activates core hologram rendering when the mode value equals `2`, and disables it for other values. The `Holo` material uses `DiffuseMap`, `projectorColor` (default `1, 1, 1, 1`), four indexed hue ramp colors (`projectorHue0` through `projectorHue3`), a scanline color, and the light ramp texture `/art/lights/holo_lightramp_v04`.
 
-Additional hologram shader controls accept a 4-component parameter vector, three float parameters (with the third truncated to a whole number), and an integer parameter clamped to `1` through `31`.
+- **Hologram pixel math.** Two vertical sine waves driven by screen Y and shader clock create intermittent horizontal UV glitch jitter and bright scanline band flashes. Pixels with average RGB below `0.0001` are discarded, output alpha is scaled by `0.6`, silhouette edge pixels (adjacent to zero-alpha horizontal neighbors) are boosted by `3.0`, luminance `max(r, g, b)` is mapped across three bands (`[0, 1/3]`, `[1/3, 2/3]`, `[2/3, 1]`) through `projectorHue3` to `projectorHue0`, and screen-space scanlines `w = 2.0 * pow(abs(sin(screenY * 0.5)), power)` blend `0.5 * diffuse + 0.5 * w * holoColor` into the main target plus a bloom-scaled copy into the bloom target.
+- **Force Ghost shader controls.** Force Ghost rendering exposes five parameters: a 4-component hue color, blend control (`float`), transparency (`float`), Gaussian blur sigma (`float`, truncated to a whole number), and Gaussian kernel sample count (`int`, clamped to `1` through `31`). The composite shader adds a blurred aura pass to the character color (substituting the Force Ghost hue where character alpha is zero), clamps output alpha to the configured transparency limit, and outputs a bloom-scaled copy.
 
 ### Default Hologram Color Ramp
 
