@@ -832,24 +832,10 @@ fn apply_game_ui_font(ui_font: Res<GameUiFont>, mut query: Query<&mut TextFont, 
     }
 }
 
-/// Maximum HUD and nameplate render-target dimensions in pixels.
-/// Capping to 1920x1080 keeps Scaleform HUD and nameplate VRAM low on HiDPI
-/// displays while Bevy's `ImageNode` scales the overlay cleanly to the window.
-const MAX_HUD_WIDTH: f32 = 1920.0;
-const MAX_HUD_HEIGHT: f32 = 1080.0;
-
 fn window_size(windows: &Query<&Window, With<PrimaryWindow>>) -> (u32, u32) {
     windows
         .single()
-        .map(|w| {
-            let lw = w.width().max(1.0);
-            let lh = w.height().max(1.0);
-            let scale = (MAX_HUD_WIDTH / lw).min(MAX_HUD_HEIGHT / lh).min(1.0);
-            (
-                (lw * scale).round().max(1.0) as u32,
-                (lh * scale).round().max(1.0) as u32,
-            )
-        })
+        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
         .unwrap_or((1920, 1080))
 }
 
