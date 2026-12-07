@@ -820,71 +820,6 @@ impl Bridge {
                 self.loaded += 1;
                 Value::Undefined
             }
-            // An ability on a bar, by the id the host gave it in
-            // `onChangedQuickSlot`. Its icon is a file name in
-            // /resources/gfx/icons/.
-            "getsAbilityIcon" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Undefined, |a| Value::String(a.icon)),
-            "getsAbilityName" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Undefined, |a| Value::String(a.name)),
-            "getsAbilityLevel" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(f64::from(a.level))),
-            "getsAbilityDamageType" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::String(String::new()), |a| Value::String(a.damage_type)),
-            "getsAbilityPackageTab" | "getsAbilityPackageName" => Value::String(String::new()),
-            "getsAbilityDescription" | "getsAbilityDescriptionByRank" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::String(String::new()), |a| Value::String(a.description)),
-            "getsAbilityGlobalCooldownDuration" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.gcd)),
-            "getsAbilityCooldownDuration" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown)),
-            "getsAbilityCooldownChargeDuration" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown_charge)),
-            "getsAbilityRangeMin" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.range_min)),
-            "getsAbilityRangeMax" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.range_max)),
-            "getsAbilityEnergyCost" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.energy_cost)),
-            "getsAbilityForceCost" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.force_cost)),
-            "getsAbilityActionPointCost" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.action_point_cost)),
-            "getsAbilityIsPassive" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Bool(false), |a| Value::Bool(a.is_passive)),
-            "getsAbilityCastTime" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.cast_time)),
-            "getsAbilityChannelingTime" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Number(0.0), |a| Value::Number(a.channel_time)),
-            "getsAbilityIsModal" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Bool(false), |a| Value::Bool(a.is_modal)),
-            "getsAbilityIsAutoCast" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Bool(false), |a| Value::Bool(a.is_auto_cast)),
-            "getsAbilityOnEquip" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::String(String::new()), |a| Value::String(a.on_equip)),
-            "getsAbilityHasEffectProcVisuals" => number(0)
-                .and_then(|id| self.game.ability(id as u32))
-                .map_or(Value::Bool(false), |a| Value::Bool(a.has_effect_proc_visuals)),
-            "getsMountCanFavorite" => Value::Bool(false),
             // Cooldowns, in seconds, by the timer id a slot was given. The
             // HUD draws the sweep from time left over the whole length.
             "getsCooldownTimeRemaining" => Value::Number(
@@ -898,23 +833,6 @@ impl Bridge {
                     .map_or(0.0, |t| t.duration),
             ),
             "getsGCDTimeRemaining" => Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining())),
-            // Buff and debuff trays (`as.GetsEffect`).
-            "getsEffectIcon" => number(0)
-                .and_then(|id| self.game.effect(id as u32))
-                .map_or(Value::String(String::new()), |e| Value::String(e.icon)),
-            "getsEffectName" => number(0)
-                .and_then(|id| self.game.effect(id as u32))
-                .map_or(Value::String(String::new()), |e| Value::String(e.name)),
-            "getsEffectDescription" => number(0)
-                .and_then(|id| self.game.effect(id as u32))
-                .map_or(Value::String(String::new()), |e| {
-                    Value::String(e.description)
-                }),
-            "getsEffectTimeRemaining" => Value::Number(
-                number(0)
-                    .and_then(|id| self.game.effect(id as u32))
-                    .map_or(0.0, |e| e.timer.remaining()),
-            ),
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
@@ -1339,6 +1257,8 @@ fn serialize_profile_xml(
                 ("2", "1".to_string())
             } else if val == "false" {
                 ("2", "0".to_string())
+            } else if val.parse::<i64>().is_ok() {
+                ("1", val.to_string())
             } else if val.parse::<f64>().is_ok() {
                 ("3", val.to_string())
             } else {

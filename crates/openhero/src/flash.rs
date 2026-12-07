@@ -2502,9 +2502,10 @@ fn sync_panels(
         overlay
             .thread
             .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
-        overlay
-            .thread
-            .invoke("setPlayerMoney", vec![Value::Number(10_000.0)]);
+        overlay.thread.invoke(
+            "setPlayerMoney",
+            vec![Value::String("10,000".into()), Value::Number(10_000.0)],
+        );
         overlay.thread.set_currencies(vec![
             flash_hud::panels::CurrencyEntry {
                 id: 9501,
@@ -4125,6 +4126,58 @@ mod live_trace_tests {
         eprintln!(
             "=== TRACE 3: VIRTUAL ROOM === url={} -> {}x{}, yaw={:.2}rad, zoom={:.2}m",
             vr_url, vr_img.width, vr_img.height, vr.yaw, vr.zoom
+        );
+
+        // 4. Trace live loc:* string tables and Character Sheet Story Era deeplink.
+        let loc_details = game
+            .translate("loc:2289:charactersheet")
+            .expect("translate loc:2289:charactersheet");
+        let loc_title = game
+            .translate("loc:2290:CharacterSheet")
+            .expect("translate mixed-case loc:2290:CharacterSheet");
+        let loc_upper = game
+            .translate("loc:2289:charactersheet:u")
+            .expect("translate uppercase");
+        let loc_lower = game
+            .translate("loc:2289:charactersheet:l")
+            .expect("translate lowercase");
+        assert!(!loc_details.contains("loc:"));
+        assert!(!loc_title.contains("loc:"));
+        assert_eq!(loc_upper, loc_details.to_uppercase());
+        assert_eq!(loc_lower, loc_details.to_lowercase());
+        let era = flash_hud::ext::dispatch_query(&game, "getsActiveEraDetails", &[]);
+        let Some(Value::List(era_items)) = era else {
+            panic!("expected 12-element getsActiveEraDetails list");
+        };
+        assert_eq!(era_items.len(), 12);
+        eprintln!(
+            "=== TRACE 4: LIVE LOC & ERA === 2289={loc_details:?} 2290={loc_title:?} era_len={}",
+            era_items.len()
+        );
+
+        // 5. Trace live GUIProfiles discovery and XML parsing.
+        let profiles = game.default_profiles();
+        assert!(!profiles.is_empty(), "expected default GUI profiles in .tor");
+        let default_opts = game.profile("default");
+        assert!(
+            !default_opts.is_empty(),
+            "expected parsed options in default GUI profile"
+        );
+        eprintln!(
+            "=== TRACE 5: GUI PROFILES === {} default profiles, default.xml has {} options",
+            profiles.len(),
+            default_opts.len()
+        );
+
+        // 6. Trace live swtor_fonts.gfx DefineFont3 -> TTF extraction.
+        let font_install = tor_vfs::Install::open(&root).expect("open SWTOR install");
+        let (ttf_bytes, _swf) =
+            flash_hud::load_game_ttf_and_swf(&font_install, "SWTOREuro", false, false)
+                .expect("extract SWTOREuro TTF from live swtor_fonts.gfx");
+        assert!(ttf_bytes.len() > 10_000, "expected valid SWTOREuro TTF bytes");
+        eprintln!(
+            "=== TRACE 6: LIVE FONT === SWTOREuro extracted {} bytes",
+            ttf_bytes.len()
         );
     }
 }

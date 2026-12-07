@@ -3130,28 +3130,53 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
             return;
         }
         if let Some(et) = dobj.as_edit_text() {
+            let align = et.new_text_format().align;
             let m = dobj.local_to_global_matrix();
             if m.b.abs() < 0.01 && m.c.abs() < 0.01 && m.a > 0.02 && m.d > 0.02 {
                 let ratio = f64::from(m.a) / f64::from(m.d);
+                let bounds = et.self_bounds(crate::display_object::BoundsMode::Script);
+                let local_w = bounds.width().to_pixels();
+                let x_min = bounds.x_min.to_pixels();
                 if (ratio - 1.0).abs() > 0.02 && (0.08..=12.0).contains(&ratio) {
                     let old_scale_x = dobj.scale_x().unit();
-                    let bounds = et.self_bounds(crate::display_object::BoundsMode::Script);
-                    let local_w = bounds.width().to_pixels();
-                    let x_min = bounds.x_min.to_pixels();
                     if old_scale_x > 0.01 && local_w > 1.0 {
                         let new_scale_x = old_scale_x / ratio;
                         dobj.set_scale_x(crate::types::Percent::from_unit(new_scale_x));
-                        let pad = 12.0;
+                        let pad = 8.0;
                         let old_x = dobj.x().to_pixels();
                         let x_shift = if x_min.abs() > 1.0 {
                             x_min * old_scale_x * (1.0 - 1.0 / ratio)
                         } else {
                             0.0
                         };
-                        dobj.set_x(swf::Twips::from_pixels(
-                            old_x + x_shift - (pad * 0.5) * new_scale_x,
-                        ));
+                        let align_shift = match align {
+                            Some(swf::TextAlign::Center) => -(pad * 0.5) * new_scale_x,
+                            Some(swf::TextAlign::Right) => -pad * new_scale_x,
+                            _ => 0.0,
+                        };
+                        dobj.set_x(swf::Twips::from_pixels(old_x + x_shift + align_shift));
                         et.set_width(context, local_w * ratio + pad);
+                    }
+                } else if !et.is_editable()
+                    && !et.is_multiline()
+                    && !et.is_word_wrap()
+                    && local_w > 10.0
+                {
+                    let (measured_w, _) = et.measure_text(context);
+                    let text_w = measured_w.to_pixels();
+                    if text_w > local_w + 1.0 && text_w <= local_w + 64.0 {
+                        let grow = (text_w - local_w) + 6.0;
+                        let old_x = dobj.x().to_pixels();
+                        let scale_x = dobj.scale_x().unit();
+                        let align_shift = match align {
+                            Some(swf::TextAlign::Center) => -(grow * 0.5) * scale_x,
+                            Some(swf::TextAlign::Right) => -grow * scale_x,
+                            _ => 0.0,
+                        };
+                        if align_shift.abs() > 0.01 {
+                            dobj.set_x(swf::Twips::from_pixels(old_x + align_shift));
+                        }
+                        et.set_width(context, local_w + grow);
                     }
                 }
             }

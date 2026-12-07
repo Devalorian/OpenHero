@@ -710,8 +710,11 @@ impl GameData {
     /// An interface string: entry `id` of `str/gui/<table>.stb`. The GUI
     /// tables number their strings in the low half of each entry's id.
     pub fn string(&self, table: &str, id: u32) -> Option<String> {
-        let table = table.strip_prefix("str.gui.").unwrap_or(table).to_string();
-        let lang = self.language();
+        let table = table
+            .strip_prefix("str.gui.")
+            .unwrap_or(table)
+            .to_ascii_lowercase();
+        let lang = self.language().to_ascii_lowercase();
         let mut strings = self.strings.lock().ok()?;
         if !strings.contains_key(&table) {
             let path = format!(
@@ -1531,7 +1534,7 @@ fn translate_with(
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
                     .count();
                 let candidate = &after[1..1 + name_len];
-                if candidate.is_empty() || candidate == "u" {
+                if candidate.is_empty() || candidate == "u" || candidate == "l" {
                     ("scaleform", 0)
                 } else {
                     (candidate, 1 + name_len)
@@ -1543,6 +1546,9 @@ fn translate_with(
                 let mut consumed = consumed_table;
                 if after[consumed..].starts_with(":u") {
                     out.push_str(&found.to_uppercase());
+                    consumed += 2;
+                } else if after[consumed..].starts_with(":l") {
+                    out.push_str(&found.to_lowercase());
                     consumed += 2;
                 } else {
                     out.push_str(&found);

@@ -73,6 +73,20 @@ pub fn handle(game: &GameData, name: &str) -> Option<Value> {
             Value::List(out)
         }
         "getsVanityHiddenHelmet" => Value::Bool(game.char_sheet().hide_helmet),
+        "getsActiveEraDetails" => Value::List(vec![
+            Value::Number(1.0),                 // era.id
+            Value::String("CLASS STORY".into()), // era.label
+            Value::String(String::new()),       // era.image
+            Value::Number(1.0),                 // era.state (ERA_STATE_ACTIVE)
+            Value::Bool(true),                  // hasDeeplink
+            Value::Number(2.0),                 // deeplink.m_type (DP_WINDOW)
+            Value::Number(1.0),                 // deeplink.m_id
+            Value::Number(1.0),                 // deeplink.m_ownerId
+            Value::Number(1.0),                 // deeplink.m_state (DP_STATE_OK)
+            Value::String(String::new()),       // deeplink.disabledTooltipText
+            Value::String("CLASS STORY".into()), // deeplink.label
+            Value::Number(0.0),                 // deeplink.colorFrame index
+        ]),
         "getsCompanionVanityHiddenHelmet" => Value::Bool(false),
         "GetPlayerCanUseHideHelmet"
         | "GetCompanionCanUseHideHelmet"
