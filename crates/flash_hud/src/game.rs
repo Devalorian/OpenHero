@@ -280,7 +280,7 @@ impl GameData {
         }
         let decoded = self
             .read(&format!("{GFX}/{name}"))
-            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+            .and_then(|bytes| decode_texture_rgba(&bytes, &name))
             .map(|d| {
                 Arc::new(Picture {
                     width: d.width,
@@ -309,38 +309,28 @@ impl GameData {
     /// address (such as `"img://rtt_1001"`, `"img://rtt_uitarget"`,
     /// `"img://rtt_smallmap"`, or `"img://rtt_worldmap"`).
     pub fn set_dynamic_image(&self, address: &str, image: Image) {
-        let base = address
-            .strip_prefix("img://")
-            .unwrap_or(address)
-            .split(':')
-            .next()
-            .unwrap_or(address);
-        let key = format!("img://{}", base.to_ascii_lowercase());
+        let normalized = normalize_image_key(address);
         if let Ok(mut dyn_imgs) = self.dynamic_images.lock() {
-            dyn_imgs.insert(key, Arc::new(image));
+            dyn_imgs.insert(normalized, Arc::new(image));
         }
     }
 
     /// The picture for a Scaleform image address. The address
     /// `img://gfx/icons/forceleap.dds:62,62` is the file
-    /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. With
-    /// no size, the picture keeps its own. Live render targets (`img://rtt_...`)
-    /// are served from `dynamic_images`.
+    /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. Live
+    /// render targets (`img://rtt_...`) are served from `dynamic_images`, with
+    /// built-in default dimensions for `rtt_worldmap` (1024x1024),
+    /// `rtt_smallmap` (256x256), and `rtt_minimap` (256x256) when `:w,h` is
+    /// omitted.
     pub fn image(&self, address: &str) -> Option<Arc<Image>> {
-        if address.starts_with("img://rtt_") {
-            let rest = &address["img://".len()..];
-            let (base, size) = match rest.split_once(':') {
-                Some((b, sz)) => {
-                    let dims = sz.split_once(',').and_then(|(w, h)| {
-                        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
-                    });
-                    (b, dims)
-                }
-                None => (rest, None),
-            };
-            let key = format!("img://{}", base.to_ascii_lowercase());
+        let parsed = resolve_image_address(address)?;
+        if parsed.is_render_target {
+            let key = format!("img://{}", parsed.path);
             if let Some(img) = self.dynamic_images.lock().ok()?.get(&key).cloned() {
-                if let Some((w, h)) = size
+                let target_size = parsed
+                    .explicit_size
+                    .or_else(|| builtin_rtt_default_size(&parsed.path));
+                if let Some((w, h)) = target_size
                     && w > 0
                     && h > 0
                     && (img.width != w || img.height != h)
@@ -354,7 +344,7 @@ impl GameData {
         if let Some(found) = self.images.lock().ok()?.get(address) {
             return found.clone();
         }
-        let made = self.load_image(address).map(Arc::new);
+        let made = self.load_image_parsed(&parsed).map(Arc::new);
         self.images
             .lock()
             .ok()?
@@ -376,19 +366,13 @@ impl GameData {
         out
     }
 
-    fn load_image(&self, address: &str) -> Option<Image> {
-        let (path, size) = parse_image_address(address)?;
-        if path.starts_with("rtt_") {
+    fn load_image_parsed(&self, parsed: &ParsedImageAddress) -> Option<Image> {
+        if parsed.is_render_target {
             return None;
         }
-        let bytes = self.read(&format!("/resources/{path}"))?;
-        let decoded = fmt_swtor::dds::read(&bytes).ok()?;
-        let image = Image {
-            width: decoded.width,
-            height: decoded.height,
-            rgba: decoded.rgba,
-        };
-        Some(match size {
+        let bytes = self.read(&format!("/resources/{}", parsed.path))?;
+        let image = decode_texture_rgba(&bytes, &parsed.path)?;
+        Some(match parsed.explicit_size {
             Some((w, h)) if (w, h) != (image.width, image.height) => resize(&image, w, h),
             _ => image,
         })
@@ -590,44 +574,12 @@ impl GameData {
         strings.get(&table)?.as_ref()?.get(&id).cloned()
     }
 
-    /// Replace every `loc:<id>:<table>` key in `text` with its string, as
-    /// SWTOR's Scaleform translator does. `None` when there is no key.
+    /// Replace every `loc:<id>[:<table>][:u]` key in `text` with its string, as
+    /// SWTOR's Scaleform translator does. Bare `loc:<id>` keys without a table
+    /// name default to the `"scaleform"` string table. Returns `None` when
+    /// there is no `loc:` prefix in `text`.
     pub fn translate(&self, text: &str) -> Option<String> {
-        if !text.contains("loc:") {
-            return None;
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(at) = rest.find("loc:") {
-            out.push_str(&rest[..at]);
-            let tail = &rest[at + 4..];
-            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-            let after = &tail[digits..];
-            if digits > 0 && after.starts_with(':') {
-                let name_len = after[1..]
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
-                    .count();
-                let table = &after[1..1 + name_len];
-                if let Ok(id) = tail[..digits].parse::<u32>()
-                    && let Some(found) = self.string(table, id)
-                {
-                    let mut consumed = 1 + name_len;
-                    if after[consumed..].starts_with(":u") {
-                        out.push_str(&found.to_uppercase());
-                        consumed += 2;
-                    } else {
-                        out.push_str(&found);
-                    }
-                    rest = &after[consumed..];
-                    continue;
-                }
-            }
-            out.push_str("loc:");
-            rest = tail;
-        }
-        out.push_str(rest);
-        Some(out)
+        translate_with(text, |table, id| self.string(table, id))
     }
 
     /// The colour table as the HUD wants it: name, hex, name, hex.
@@ -698,6 +650,20 @@ impl GameData {
         self.read(&format!("/resources/gfx/profiles/{name}.xml"))
             .map(|bytes| parse_profile(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default()
+    }
+
+    /// Shipped GUI profiles listed in `/resources/gfx/profiles/defaultProfiles.xml`
+    /// as `(display_name, file_stem)` pairs, falling back to `[("Default", "default")]`.
+    pub fn default_profiles(&self) -> Vec<(String, String)> {
+        if let Some(bytes) = self.read("/resources/gfx/profiles/defaultProfiles.xml")
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let parsed = parse_default_profiles_xml(text);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        vec![("Default".to_string(), "default".to_string())]
     }
 
     pub fn install_root(&self) -> Option<std::path::PathBuf> {
@@ -886,27 +852,88 @@ mod tests {
     }
 }
 
+/// Default dimensions (in pixels) for `img://` URLs that omit `:<w>,<h>`.
+pub const DEFAULT_IMAGE_SIZE: (u32, u32) = (52, 52);
+
+/// Built-in Scaleform render target default dimensions when `:<w>,<h>` is
+/// omitted from the `img://` URL.
+pub fn builtin_rtt_default_size(normalized_path: &str) -> Option<(u32, u32)> {
+    match normalized_path {
+        "rtt_worldmap" => Some((1024, 1024)),
+        "rtt_smallmap" | "rtt_minimap" => Some((256, 256)),
+        _ => None,
+    }
+}
+
+/// Parsed `img://<path>[:<width>,<height>]` address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedImageAddress {
+    /// Normalized lowercase path with forward slashes and no leading `/`.
+    pub path: String,
+    /// Explicit dimensions supplied by `:<width>,<height>`, when valid.
+    pub explicit_size: Option<(u32, u32)>,
+    /// Effective Scaleform target dimensions (explicit size, built-in RTT
+    /// default size, or [`DEFAULT_IMAGE_SIZE`]).
+    pub target_size: (u32, u32),
+    /// Whether the path resolves as a dynamic engine render target (`rtt_*`).
+    pub is_render_target: bool,
+}
+
+fn normalize_image_key(address: &str) -> String {
+    let base = address
+        .strip_prefix("img://")
+        .unwrap_or(address)
+        .split(':')
+        .next()
+        .unwrap_or(address)
+        .replace('\\', "/");
+    let trimmed = base.trim_start_matches('/').to_ascii_lowercase();
+    format!("img://{trimmed}")
+}
+
+/// Parse an `img://<path>[:<width>,<height>]` URL into its normalized path,
+/// optional explicit size, Scaleform target size, and render-target flag.
+pub fn resolve_image_address(address: &str) -> Option<ParsedImageAddress> {
+    let rest = address.strip_prefix("img://")?;
+    let (raw_path, explicit_size) = match rest.rsplit_once(':') {
+        Some((path, size)) => match size.split_once(',') {
+            Some((w, h)) => {
+                let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+                (
+                    path,
+                    (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
+                )
+            }
+            None => return None,
+        },
+        None => (rest, None),
+    };
+    let path = raw_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if path.is_empty() {
+        return None;
+    }
+    let builtin_size = builtin_rtt_default_size(&path);
+    let is_render_target = builtin_size.is_some() || path.starts_with("rtt_");
+    let target_size = explicit_size
+        .or(builtin_size)
+        .unwrap_or(DEFAULT_IMAGE_SIZE);
+    Some(ParsedImageAddress {
+        path,
+        explicit_size,
+        target_size,
+        is_render_target,
+    })
+}
+
 /// Split a Scaleform image address into its path under `/resources/` and
 /// its size: `img://gfx/icons/a.dds:62,62` is `gfx/icons/a.dds` at 62 by 62.
 /// The path is lower-cased, as the archives hash it.
 pub fn parse_image_address(address: &str) -> Option<(String, Option<(u32, u32)>)> {
-    let rest = address.strip_prefix("img://")?;
-    let (path, size) = match rest.rsplit_once(':') {
-        Some((path, size)) => {
-            let (w, h) = size.split_once(',')?;
-            let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-            (
-                path,
-                (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
-            )
-        }
-        None => (rest, None),
-    };
-    let path = path
-        .trim_start_matches('/')
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    (!path.is_empty()).then_some((path, size))
+    let parsed = resolve_image_address(address)?;
+    Some((parsed.path, parsed.explicit_size))
 }
 
 /// Scale a picture to `width` by `height` with bilinear filtering. Colour
@@ -966,6 +993,228 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Image {
     }
 }
 
+/// Replace every `loc:<id>[:<table>][:u]` key in `text` using `lookup`.
+/// Keys that omit `:<table>` default to the `"scaleform"` string table.
+fn translate_with(
+    text: &str,
+    mut lookup: impl FnMut(&str, u32) -> Option<String>,
+) -> Option<String> {
+    if !text.contains("loc:") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("loc:") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 4..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let after = &tail[digits..];
+        if digits > 0
+            && let Ok(id) = tail[..digits].parse::<u32>()
+        {
+            let (table, consumed_table) = if after.starts_with(':') {
+                let name_len = after[1..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+                    .count();
+                let candidate = &after[1..1 + name_len];
+                if candidate.is_empty() || candidate == "u" {
+                    ("scaleform", 0)
+                } else {
+                    (candidate, 1 + name_len)
+                }
+            } else {
+                ("scaleform", 0)
+            };
+            if let Some(found) = lookup(table, id) {
+                let mut consumed = consumed_table;
+                if after[consumed..].starts_with(":u") {
+                    out.push_str(&found.to_uppercase());
+                    consumed += 2;
+                } else {
+                    out.push_str(&found);
+                }
+                rest = &after[consumed..];
+                continue;
+            }
+        }
+        out.push_str("loc:");
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Decode a `.dds` or `.tga` texture into RGBA8 [`Image`] pixels.
+fn decode_texture_rgba(bytes: &[u8], path: &str) -> Option<Image> {
+    if path.ends_with(".tga") {
+        if let Some(img) = decode_tga(bytes) {
+            return Some(img);
+        }
+    }
+    if let Ok(decoded) = fmt_swtor::dds::read(bytes) {
+        return Some(Image {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+        });
+    }
+    decode_tga(bytes)
+}
+
+/// Decode an uncompressed or RLE true-color (24/32-bit) or grayscale (8-bit)
+/// TGA image into top-down RGBA8 pixels.
+pub fn decode_tga(bytes: &[u8]) -> Option<Image> {
+    if bytes.len() < 18 {
+        return None;
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    if color_map_type != 0 {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
+    let bpp = bytes[16];
+    let descriptor = bytes[17];
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let is_rle = matches!(image_type, 10 | 11);
+    let is_gray = matches!(image_type, 3 | 11);
+    let is_rgb = matches!(image_type, 2 | 10);
+    if !is_gray && !is_rgb {
+        return None;
+    }
+    let bytes_per_pixel = match (is_gray, bpp) {
+        (true, 8) => 1usize,
+        (false, 24) => 3usize,
+        (false, 32) => 4usize,
+        _ => return None,
+    };
+    let mut cur = 18usize.checked_add(id_len)?;
+    if cur > bytes.len() {
+        return None;
+    }
+    let total_pixels = (width as usize).checked_mul(height as usize)?;
+    let mut raw = vec![0u8; total_pixels.checked_mul(4)?];
+
+    let read_pixel = |slice: &[u8]| -> [u8; 4] {
+        match bytes_per_pixel {
+            1 => [slice[0], slice[0], slice[0], 255],
+            3 => [slice[2], slice[1], slice[0], 255],
+            _ => [slice[2], slice[1], slice[0], slice[3]],
+        }
+    };
+
+    let mut px = 0usize;
+    if !is_rle {
+        let needed = total_pixels.checked_mul(bytes_per_pixel)?;
+        if cur.checked_add(needed)? > bytes.len() {
+            return None;
+        }
+        while px < total_pixels {
+            let p = read_pixel(&bytes[cur..cur + bytes_per_pixel]);
+            raw[px * 4..px * 4 + 4].copy_from_slice(&p);
+            cur += bytes_per_pixel;
+            px += 1;
+        }
+    } else {
+        while px < total_pixels {
+            if cur >= bytes.len() {
+                return None;
+            }
+            let header = bytes[cur];
+            cur += 1;
+            let count = ((header & 0x7f) as usize) + 1;
+            if px + count > total_pixels {
+                return None;
+            }
+            if header & 0x80 != 0 {
+                if cur + bytes_per_pixel > bytes.len() {
+                    return None;
+                }
+                let p = read_pixel(&bytes[cur..cur + bytes_per_pixel]);
+                cur += bytes_per_pixel;
+                for _ in 0..count {
+                    raw[px * 4..px * 4 + 4].copy_from_slice(&p);
+                    px += 1;
+                }
+            } else {
+                let needed = count * bytes_per_pixel;
+                if cur + needed > bytes.len() {
+                    return None;
+                }
+                for _ in 0..count {
+                    let p = read_pixel(&bytes[cur..cur + bytes_per_pixel]);
+                    raw[px * 4..px * 4 + 4].copy_from_slice(&p);
+                    cur += bytes_per_pixel;
+                    px += 1;
+                }
+            }
+        }
+    }
+
+    let top_origin = (descriptor & 0x20) != 0;
+    let rgba = if top_origin {
+        raw
+    } else {
+        let row_bytes = width as usize * 4;
+        let mut flipped = vec![0u8; raw.len()];
+        for y in 0..height as usize {
+            let src_y = height as usize - 1 - y;
+            flipped[y * row_bytes..(y + 1) * row_bytes]
+                .copy_from_slice(&raw[src_y * row_bytes..(src_y + 1) * row_bytes]);
+        }
+        flipped
+    };
+
+    Some(Image {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Parse `/gfx/profiles/defaultProfiles.xml` `<Profile Filename="..." DisplayName="..."/>`
+/// entries into `(display_name, file_stem)` pairs.
+pub fn parse_default_profiles_xml(xml: &str) -> Vec<(String, String)> {
+    fn attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("{key}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let end = tag[start..].find('"')? + start;
+        Some(&tag[start..end])
+    }
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<Profile") {
+        rest = &rest[pos + "<Profile".len()..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(filename) = attr(tag, "Filename") else {
+            continue;
+        };
+        let stem = filename
+            .trim()
+            .strip_suffix(".xml")
+            .or_else(|| filename.trim().strip_suffix(".XML"))
+            .unwrap_or(filename.trim());
+        if stem.is_empty() {
+            continue;
+        }
+        let display = attr(tag, "DisplayName")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stem);
+        out.push((display.to_string(), stem.to_string()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::*;
@@ -982,6 +1231,113 @@ mod image_tests {
         );
         assert_eq!(parse_image_address("gfx/icons/a.dds"), None);
         assert_eq!(parse_image_address("img://"), None);
+    }
+
+    #[test]
+    fn resolve_image_address_applies_default_and_builtin_rtt_sizes() {
+        let icon = resolve_image_address("img://gfx\\icons\\ForceLeap.dds").unwrap();
+        assert_eq!(icon.path, "gfx/icons/forceleap.dds");
+        assert_eq!(icon.explicit_size, None);
+        assert_eq!(icon.target_size, (52, 52));
+        assert!(!icon.is_render_target);
+
+        let world = resolve_image_address("img://RTT_WorldMap").unwrap();
+        assert_eq!(world.path, "rtt_worldmap");
+        assert_eq!(world.target_size, (1024, 1024));
+        assert!(world.is_render_target);
+
+        let small = resolve_image_address("img://rtt_smallmap").unwrap();
+        assert_eq!(small.target_size, (256, 256));
+        assert!(small.is_render_target);
+
+        let mini = resolve_image_address("img://rtt_minimap").unwrap();
+        assert_eq!(mini.target_size, (256, 256));
+        assert!(mini.is_render_target);
+
+        let override_mini = resolve_image_address("img://rtt_minimap:128,128").unwrap();
+        assert_eq!(override_mini.explicit_size, Some((128, 128)));
+        assert_eq!(override_mini.target_size, (128, 128));
+        assert!(override_mini.is_render_target);
+    }
+
+    #[test]
+    fn parses_default_profiles_manifest() {
+        let xml = r#"
+<GUIProfiles>
+  <Profile Filename="default.xml" DisplayName="Default"/>
+  <Profile Filename="extended.xml" DisplayName="Extended Quickbars"/>
+</GUIProfiles>"#;
+        assert_eq!(
+            parse_default_profiles_xml(xml),
+            vec![
+                ("Default".into(), "default".into()),
+                ("Extended Quickbars".into(), "extended".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn translate_with_defaults_bare_loc_keys_to_scaleform_table() {
+        let lookup = |table: &str, id: u32| -> Option<String> {
+            match (table, id) {
+                ("scaleform", 42) => Some("Confirm".into()),
+                ("hud", 7) => Some("Health".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(translate_with("plain text", lookup), None);
+        assert_eq!(
+            translate_with("loc:42", lookup).as_deref(),
+            Some("Confirm")
+        );
+        assert_eq!(
+            translate_with("loc:42:u", lookup).as_deref(),
+            Some("CONFIRM")
+        );
+        assert_eq!(
+            translate_with("loc:42: ready", lookup).as_deref(),
+            Some("Confirm: ready")
+        );
+        assert_eq!(
+            translate_with("loc:7:hud and loc:7:hud:u", lookup).as_deref(),
+            Some("Health and HEALTH")
+        );
+    }
+
+    #[test]
+    fn decode_tga_handles_uncompressed_bottom_up_and_rle_top_down() {
+        // 2x2 uncompressed 32-bit BGRA, bottom-up origin (descriptor = 0x08).
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2;
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 32;
+        tga[17] = 0x08;
+        // Bottom row: red, green; Top row: blue, white.
+        tga.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
+        tga.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]);
+        let img = decode_tga(&tga).expect("uncompressed TGA should decode");
+        assert_eq!((img.width, img.height), (2, 2));
+        // Top row should now be blue then white; bottom row red then green.
+        assert_eq!(
+            &img.rgba,
+            &[
+                0, 0, 255, 255, 255, 255, 255, 255, // top row
+                255, 0, 0, 255, 0, 255, 0, 255, // bottom row
+            ]
+        );
+
+        // 2x1 RLE 24-bit BGR, top-down origin (descriptor = 0x20).
+        let mut rle = vec![0u8; 18];
+        rle[2] = 10;
+        rle[12..14].copy_from_slice(&2u16.to_le_bytes());
+        rle[14..16].copy_from_slice(&1u16.to_le_bytes());
+        rle[16] = 24;
+        rle[17] = 0x20;
+        rle.extend_from_slice(&[0x81, 10, 20, 30]); // repeat 2x BGR(10, 20, 30) -> RGB(30, 20, 10)
+        let img2 = decode_tga(&rle).expect("RLE TGA should decode");
+        assert_eq!((img2.width, img2.height), (2, 1));
+        assert_eq!(&img2.rgba, &[30, 20, 10, 255, 30, 20, 10, 255]);
     }
 
     #[test]

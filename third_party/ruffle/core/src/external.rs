@@ -1061,20 +1061,298 @@ fn root_get_timer_ext<'gc>(
     Ok(Avm1Value::Number(ms))
 }
 
-/// Bind SWTOR's six native `_root.*` GUI profile functions used by
-/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`),
-/// plus `_root.localizeStringWithTokens` and `_root.getTimerExt`.
-pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+/// Validates an email string against `.+@.+\..+` without line breaks.
+fn is_valid_email_format(email: &str) -> bool {
+    if email.contains('\n') || email.contains('\r') {
+        return false;
+    }
+    for (idx, ch) in email.char_indices() {
+        if ch == '@' && idx > 0 {
+            let domain = &email[idx + 1..];
+            if let Some(dot) = domain.rfind('.')
+                && dot > 0
+                && dot + 1 < domain.len()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn root_verify_email_format<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let Some(arg) = args.first() else {
+        return Ok(Avm1Value::Bool(false));
+    };
+    let s = arg.coerce_to_string(activation)?;
+    Ok(Avm1Value::Bool(is_valid_email_format(&s.to_utf8_lossy())))
+}
+
+fn root_decode_hyperlink<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlink", args)
+}
+
+fn root_decode_hyperlink_aux<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlinkAux", args)
+}
+
+fn root_decode_hyperlink_format<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_decodeHyperlinkFormat", args)
+}
+
+fn root_set_nameplates_screen_scale<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_setNameplatesScreenScale", args)
+}
+
+fn avm1_get_f64<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> Option<f64> {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    let val = obj.get(key, activation).ok()?;
+    let n = val.coerce_to_f64(activation).ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn avm1_get_bool<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> bool {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    obj.get(key, activation)
+        .ok()
+        .map(|v| v.as_bool(activation.swf_version()))
+        .unwrap_or(false)
+}
+
+fn avm1_get_obj<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    obj: Avm1Object<'gc>,
+    name: &str,
+) -> Option<Avm1Object<'gc>> {
+    let key = AvmString::new_utf8(activation.gc(), name);
+    let val = obj.get(key, activation).ok()?;
+    val.as_object(activation)
+}
+
+/// Projects and gutters circular minimap icons for a Scaleform `MapContainer`.
+fn root_update_icons_round<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let Some(container) = args.first().and_then(|v| v.as_object(activation)) else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let Some(id_list) = avm1_get_obj(activation, container, "m_distanceSortedMapIconIDList") else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let list_len = avm1_get_f64(activation, id_list, "length")
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(0);
+    if list_len == 0 {
+        return Ok(Avm1Value::Undefined);
+    }
+
+    let quest_map = avm1_get_obj(activation, container, "m_questIconIDMap");
+    let icon_map = avm1_get_obj(activation, container, "m_mapIconIDMap");
+    let center_obj = avm1_get_obj(activation, container, "m_centerPoint");
+    let center_x = center_obj
+        .and_then(|c| avm1_get_f64(activation, c, "x"))
+        .unwrap_or(0.0);
+    let center_y = center_obj
+        .and_then(|c| avm1_get_f64(activation, c, "y"))
+        .unwrap_or(0.0);
+    let scaled_w = avm1_get_f64(activation, container, "m_scaledWidth").unwrap_or(0.0);
+    let scaled_h = avm1_get_f64(activation, container, "m_scaledHeight").unwrap_or(0.0);
+    let x_range = avm1_get_f64(activation, container, "m_xRange").unwrap_or(0.0);
+    let y_range = avm1_get_f64(activation, container, "m_yRange").unwrap_or(0.0);
+    if x_range.abs() < 1e-9 || y_range.abs() < 1e-9 {
+        return Ok(Avm1Value::Undefined);
+    }
+    let min_x = avm1_get_f64(activation, container, "m_minX").unwrap_or(0.0);
+    let min_y = avm1_get_f64(activation, container, "m_minY").unwrap_or(0.0);
+    let clip_radius_sq = avm1_get_f64(activation, container, "m_clipRadiusSquared").unwrap_or(0.0);
+    let max_gutter = avm1_get_f64(activation, container, "m_maxNumberOfIconsToGutter")
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(0);
+    let edge_radius = avm1_get_f64(activation, container, "m_edgeRadius").unwrap_or(0.0);
+
+    let scale_x = scaled_w / x_range;
+    let scale_y = scaled_h / y_range;
+    let mut gutter_count = 0usize;
+
+    let k_x = AvmString::new_utf8(activation.gc(), "x");
+    let k_y = AvmString::new_utf8(activation.gc(), "y");
+    let k_mc_x = AvmString::new_utf8(activation.gc(), "_x");
+    let k_mc_y = AvmString::new_utf8(activation.gc(), "_y");
+    let k_mc_rot = AvmString::new_utf8(activation.gc(), "_rotation");
+    let k_is_on_screen = AvmString::new_utf8(activation.gc(), "m_isOnScreen");
+    let k_is_in_gutter = AvmString::new_utf8(activation.gc(), "m_isInGutter");
+    let k_rotation = AvmString::new_utf8(activation.gc(), "m_rotation");
+    let k_on_return = AvmString::new_utf8(activation.gc(), "onReturnToScreen");
+    let k_on_leave = AvmString::new_utf8(activation.gc(), "onLeaveScreen");
+    let k_on_enter_gutter = AvmString::new_utf8(activation.gc(), "onEnterGutter");
+    let k_on_leave_gutter = AvmString::new_utf8(activation.gc(), "onLeaveGutter");
+
+    for i in 0..list_len {
+        let idx_k = AvmString::new_utf8(activation.gc(), i.to_string());
+        let Ok(id_val) = id_list.get(idx_k, activation) else {
+            continue;
+        };
+        let Ok(id_str) = id_val.coerce_to_string(activation) else {
+            continue;
+        };
+        let icon = quest_map
+            .and_then(|m| m.get(id_str, activation).ok())
+            .and_then(|v| v.as_object(activation))
+            .or_else(|| {
+                icon_map
+                    .and_then(|m| m.get(id_str, activation).ok())
+                    .and_then(|v| v.as_object(activation))
+            });
+        let Some(icon) = icon else {
+            continue;
+        };
+        if avm1_get_bool(activation, icon, "m_isFiltered") {
+            continue;
+        }
+        let Some(world_x) = avm1_get_f64(activation, icon, "m_worldPositionX") else {
+            continue;
+        };
+        let Some(world_y) = avm1_get_f64(activation, icon, "m_worldPositionY") else {
+            continue;
+        };
+
+        let px = (world_x - min_x) * scale_x;
+        let py = (world_y - min_y) * scale_y;
+        let dx = px - center_x;
+        let dy = py - center_y;
+        let dist_sq = dx * dx + dy * dy;
+
+        let was_on_screen = avm1_get_bool(activation, icon, "m_isOnScreen");
+        let was_in_gutter = avm1_get_bool(activation, icon, "m_isInGutter");
+        let pos_obj = avm1_get_obj(activation, icon, "m_position");
+        let mc_obj = avm1_get_obj(activation, icon, "m_movieClip");
+
+        if dist_sq <= clip_radius_sq {
+            if !was_on_screen {
+                let _ = icon.set(k_is_on_screen, Avm1Value::Bool(true), activation);
+                if was_in_gutter {
+                    let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(false), activation);
+                    let _ = icon.call_method(
+                        k_on_leave_gutter,
+                        &[],
+                        activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                let _ = icon.call_method(
+                    k_on_return,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            if let Some(pos) = pos_obj {
+                let _ = pos.set(k_x, Avm1Value::Number(px), activation);
+                let _ = pos.set(k_y, Avm1Value::Number(py), activation);
+            }
+            if let Some(mc) = mc_obj {
+                let _ = mc.set(k_mc_x, Avm1Value::Number(px), activation);
+                let _ = mc.set(k_mc_y, Avm1Value::Number(py), activation);
+            }
+        } else {
+            if was_on_screen {
+                let _ = icon.set(k_is_on_screen, Avm1Value::Bool(false), activation);
+                let _ = icon.call_method(
+                    k_on_leave,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            let arrow_off_screen = avm1_get_bool(activation, icon, "m_arrowIfOffScreen");
+            if arrow_off_screen && gutter_count < max_gutter && dist_sq > 0.0 {
+                gutter_count += 1;
+                let dist = dist_sq.sqrt();
+                let gx = (dx / dist) * edge_radius + center_x;
+                let gy = (dy / dist) * edge_radius + center_y;
+                if !was_in_gutter {
+                    let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(true), activation);
+                    let _ = icon.call_method(
+                        k_on_enter_gutter,
+                        &[],
+                        activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                }
+                if let Some(pos) = pos_obj {
+                    let _ = pos.set(k_x, Avm1Value::Number(gx), activation);
+                    let _ = pos.set(k_y, Avm1Value::Number(gy), activation);
+                }
+                if avm1_get_bool(activation, icon, "m_shouldRotate") {
+                    let angle = dy.atan2(dx).to_degrees() + 90.0;
+                    let _ = icon.set(k_rotation, Avm1Value::Number(angle), activation);
+                    if let Some(mc) = mc_obj {
+                        let _ = mc.set(k_mc_rot, Avm1Value::Number(angle), activation);
+                    }
+                }
+                if let Some(mc) = mc_obj {
+                    let _ = mc.set(k_mc_x, Avm1Value::Number(gx), activation);
+                    let _ = mc.set(k_mc_y, Avm1Value::Number(gy), activation);
+                }
+            } else if was_in_gutter {
+                let _ = icon.set(k_is_in_gutter, Avm1Value::Bool(false), activation);
+                let _ = icon.call_method(
+                    k_on_leave_gutter,
+                    &[],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+    Ok(Avm1Value::Undefined)
+}
+
+/// Bind all SWTOR native `_root.*` host functions (GUI profile manager,
+/// localization, timer, circular minimap icon projection, email validation,
+/// hyperlink decoders, and nameplate screen scale). Returns `true` when `_root`
+/// was present and bound.
+pub fn bind_root_host_functions(context: &mut UpdateContext<'_>) -> bool {
     let Some(base_clip) = context.stage.root_clip() else {
-        return;
+        return false;
     };
     let mut activation = Avm1Activation::from_nothing(
         context,
-        Avm1ActivationIdentifier::root("[InstallLayoutEditorHooks]"),
+        Avm1ActivationIdentifier::root("[BindRootHostFunctions]"),
         base_clip,
     );
-    let Avm1Value::Object(root_obj) = base_clip.object1_or_undef() else {
-        return;
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
     };
     let fn_key = AvmString::new_utf8(activation.gc(), "Function");
     let fn_proto = activation.resolve_prototype([fn_key]);
@@ -1083,7 +1361,7 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         Avm1Object<'gc>,
         &[Avm1Value<'gc>],
     ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
-    let bindings: [(&str, NativeFn); 8] = [
+    let bindings: [(&str, NativeFn); 14] = [
         ("enumerateProfiles", root_enumerate_profiles),
         ("profileExist", root_profile_exist),
         ("setGUIOption", root_set_gui_option),
@@ -1092,6 +1370,12 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         ("deleteGUIProfile", root_delete_gui_profile),
         ("localizeStringWithTokens", localize_with_tokens_fn),
         ("getTimerExt", root_get_timer_ext),
+        ("updateIconsRound", root_update_icons_round),
+        ("verifyEmailFormat", root_verify_email_format),
+        ("decodeHyperlink", root_decode_hyperlink),
+        ("decodeHyperlinkAux", root_decode_hyperlink_aux),
+        ("decodeHyperlinkFormat", root_decode_hyperlink_format),
+        ("setNameplatesScreenScale", root_set_nameplates_screen_scale),
     ];
     for (name, f) in bindings {
         let cb = crate::avm1::FunctionObject::native(f).build(
@@ -1102,6 +1386,91 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         let key = AvmString::new_utf8(activation.gc(), name);
         let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
     }
+    true
+}
+
+/// Invoke `_root.onCustomFunctionsReady()` if ActionScript has defined it.
+/// Returns `true` when the callback existed and was invoked.
+pub fn invoke_custom_functions_ready(context: &mut UpdateContext<'_>) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InvokeCustomFunctionsReady]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let ready_key = AvmString::new_utf8(activation.gc(), "onCustomFunctionsReady");
+    if root_obj
+        .get(ready_key, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .is_some()
+    {
+        let _ = root_obj.call_method(
+            ready_key,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        return true;
+    }
+    false
+}
+
+/// Bind all SWTOR native `_root.*` host functions and invoke
+/// `_root.onCustomFunctionsReady()` when present.
+pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+    if bind_root_host_functions(context) {
+        let _ = invoke_custom_functions_ready(context);
+    }
+}
+
+/// Set a dot-separated AVM1 variable path (such as `_root.foo.bar` or
+/// `as.Vars.myFlag`) on the movie, used by `fscommand("setVarAndCache", ...)`.
+pub fn set_avm1_variable_path(context: &mut UpdateContext<'_>, path: &str, value: Value) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetAvm1VariablePath]"),
+        base_clip,
+    );
+    let Some(mut cur) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let parts: Vec<&str> = trimmed
+        .strip_prefix("_root.")
+        .or_else(|| trimmed.strip_prefix("_level0."))
+        .unwrap_or(trimmed)
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    for segment in &parts[..parts.len() - 1] {
+        let key = AvmString::new_utf8(activation.gc(), *segment);
+        let next = cur
+            .get(key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation));
+        match next {
+            Some(obj) => cur = obj,
+            None => return false,
+        }
+    }
+    let leaf = AvmString::new_utf8(activation.gc(), parts[parts.len() - 1]);
+    let avm1_val = value.into_avm1_direct(&mut activation);
+    cur.set(leaf, avm1_val, &mut activation).is_ok()
 }
 
 /// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
