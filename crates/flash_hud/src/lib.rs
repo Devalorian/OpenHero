@@ -1488,6 +1488,12 @@ impl FlashHud {
             root_name == CHARACTER_SELECT_ROOT,
             std::sync::atomic::Ordering::Relaxed,
         );
+        // Its selected row's glow is additive inside a filtered group, and
+        // Scaleform lets it brighten the name and icon under it.
+        ruffle_core::loader::SCALEFORM_ADDITIVE_GROUPS.store(
+            root_name == CHARACTER_SELECT_ROOT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let root = game
             .movie(root_name)
             .ok_or_else(|| format!("{root_name} is not in the install"))?;
@@ -1915,6 +1921,62 @@ impl FlashHud {
                 }
             }
             walk(ctx, ctx.stage.into(), 0, "", needle.as_deref(), &mut out);
+        });
+        out
+    }
+
+    /// Every visible display object whose bounds hold the point (`x`, `y`,
+    /// in HUD pixels), in drawing order: its path, what it is, and its own
+    /// alpha and blend mode. To find what is drawn over a spot.
+    pub fn objects_at(&mut self, x: f64, y: f64) -> Vec<String> {
+        use ruffle_core::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
+        let Ok(mut player) = self.player.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        player.mutate_with_update_context(|ctx| {
+            fn walk<'gc>(d: DisplayObject<'gc>, prefix: &str, x: f64, y: f64, out: &mut Vec<String>) {
+                if !d.visible() || out.len() >= 400 {
+                    return;
+                }
+                let name = d.name().map(|n| n.to_string()).unwrap_or_default();
+                let path = if name.is_empty() { format!("{prefix}.#{}", d.depth()) } else { format!("{prefix}.{name}") };
+                let b = d.world_bounds(BoundsMode::Engine);
+                let inside = b.x_min.to_pixels() <= x
+                    && x <= b.x_max.to_pixels()
+                    && b.y_min.to_pixels() <= y
+                    && y <= b.y_max.to_pixels();
+                if inside {
+                    let kind = if d.as_edit_text().is_some() {
+                        "text"
+                    } else if d.as_movie_clip().is_some() {
+                        "clip"
+                    } else if d.as_bitmap().is_some() {
+                        "bitmap"
+                    } else {
+                        "shape"
+                    };
+                    let ct = d.base().color_transform();
+                    out.push(format!(
+                        "{path} [{kind} id {}] alpha {:.2} blend {:?} tint r{:.2} g{:.2} b{:.2} +({},{},{})",
+                        d.id(),
+                        d.alpha(),
+                        d.blend_mode(),
+                        f32::from(ct.r_multiply),
+                        f32::from(ct.g_multiply),
+                        f32::from(ct.b_multiply),
+                        ct.r_add,
+                        ct.g_add,
+                        ct.b_add
+                    ));
+                }
+                if let Some(c) = d.as_container() {
+                    for ch in c.iter_render_list() {
+                        walk(ch, &path, x, y, out);
+                    }
+                }
+            }
+            walk(ctx.stage.into(), "", x, y, &mut out);
         });
         out
     }

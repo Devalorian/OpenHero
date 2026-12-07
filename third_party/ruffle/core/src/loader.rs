@@ -3020,3 +3020,9 @@ pub static SCALEFORM_LOAD_ORDER: std::sync::atomic::AtomicBool =
 /// Flash Player's way: an invisible child still counts.
 pub static SCALEFORM_VISIBLE_BOUNDS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// When set, a cached (filtered) group whose content all blends additively
+/// is composited additively, as Scaleform draws it. Off by default, which is
+/// Flash Player's way: the group is laid over the scene normally.
+pub static SCALEFORM_ADDITIVE_GROUPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

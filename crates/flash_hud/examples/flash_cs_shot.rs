@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
     list.extend(toon("Thronefulx", 1.0, true, "Tython", "larger/guardian", 2.0, "Level 2 Jedi Knight"));
     list.extend(toon("Vekra", 2.0, false, "Hutta", "larger/mercenary", 10.0, "Level 10 Bounty Hunter"));
     hud.invoke("createCharacterButtons", list);
-    hud.invoke("setSelectedCharacter", vec![n(1.0)]);
+    hud.invoke("setSelectedCharacter", vec![n(std::env::var("CS_SELECT").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))]);
 
     let step = Duration::from_secs_f32(1.0 / 60.0);
     for frame in 0..(seconds * 60.0) as u32 {
@@ -63,7 +63,7 @@ fn main() -> Result<(), String> {
         hud.tick(step);
     }
     // The selected row's layout, as the movie measures it.
-    let slot = "_global.CharacterSelect.SelectionPanel.m_selectionPanelInstance.m_currentSlot";
+    let slot = "_global.as.CharacterSelect.SelectionPanel.m_selectionPanelInstance.m_currentSlot";
     let status = format!("{slot}.m_statusWindow");
     let play = format!("{status}.m_btnTxtStatus");
     eprintln!("status window getWidth -> {:?}", hud.call(&status, "getWidth", vec![]));
@@ -73,11 +73,128 @@ fn main() -> Result<(), String> {
         eprintln!("endcap {name} = {:?}", hud.get(&format!("{slot}.m_endcap"), name));
     }
     eprintln!("status clip _width = {:?}", hud.get(&format!("{status}.m_movieClip"), "_width"));
+    let text = format!("{play}.m_buttonTextbox");
+    for m in ["getWidth", "getTextWidth", "getXPosition"] {
+        eprintln!("play text {m} -> {:?}", hud.call(&text, m, vec![]));
+    }
+    for v in ["m_textLeftSpacing", "m_textRightSpacing", "m_textMinWidth", "m_dynamic_window_scale_x", "m_isDynamicWidth", "m_width", "m_buttonText"] {
+        eprintln!("play {v} = {:?}", hud.get(&play, v));
+    }
+    for v in ["htmlText", "_width", "textWidth", "autoSize", "text", "_xscale"] {
+        eprintln!("play textfield {v} = {:?}", hud.get(&format!("{text}.m_textField"), v));
+    }
+    for m in ["getTextFormat", "getNewTextFormat"] {
+        if let Some(Value::Object(f)) = hud.call(&format!("{text}.m_textField"), m, vec![]) {
+            let pick: Vec<_> = f.iter().filter(|(k, _)| matches!(k.as_str(), "size" | "font" | "letterSpacing" | "bold" | "kerning")).collect();
+            eprintln!("play textfield {m} -> {pick:?}");
+        }
+    }
+    for c in ["ENDCAP_DEFAULT_X", "ENDCAP_DEFAULT_WIDTH", "BTN_OFFSET"] {
+        eprintln!("slot const {c} = {:?}", hud.get("_global.as.CharacterSelect.CharacterSlot", c));
+    }
+    eprintln!("button x = {:?}", hud.call(&format!("{slot}.m_btnCharacter"), "getXPosition", vec![]));
     for (name, count) in hud.calls() {
         eprintln!("call {name} x{count}");
     }
     for (name, args) in hud.take_commands() {
         eprintln!("command {name} {args:?}");
+    }
+    for (obj, v) in [
+        ("m_btnCharacter.m_movieClip", "_alpha"),
+        ("m_btnCharacter", "m_isDisabled"),
+        ("m_btnCharacter", "m_isSelected"),
+        ("m_btnCharacter.m_nameTextbox.m_textField", "_alpha"),
+        ("m_btnCharacter.m_nameTextbox.m_textField", "htmlText"),
+        ("m_btnCharacter.m_classIconMC", "_alpha"),
+        ("m_movieClip", "_alpha"),
+    ] {
+        eprintln!("selected {obj}.{v} = {:?}", hud.get(&format!("{slot}.{obj}"), v));
+    }
+    let panel = "_global.as.CharacterSelect.SelectionPanel.m_selectionPanelInstance";
+    for i in 0..2 {
+        let name = format!("{panel}.m_charSlots.{i}.m_btnCharacter.m_nameTextbox.m_textField");
+        if let Some(Value::Object(f)) = hud.call(&name, "getTextFormat", vec![]) {
+            let pick: Vec<_> = f.iter().filter(|(k, _)| matches!(k.as_str(), "color" | "font" | "size" | "bold")).collect();
+            eprintln!("slot {i} name format {pick:?} selected {:?} style {:?}", hud.get(&format!("{panel}.m_charSlots.{i}.m_btnCharacter"), "m_isSelected"), hud.get(&format!("{panel}.m_charSlots.{i}.m_btnCharacter.m_nameTextbox"), "m_currentStyle"));
+        }
+        for target in ["m_btnCharacter.m_nameTextbox.m_textField", "m_btnCharacter.m_nameTextbox.m_movieClip", "m_btnCharacter.m_movieClip", "m_btnCharacter.m_classIconMC"] {
+            eprintln!("slot {i} {target} filters {:?} blend {:?}", hud.get(&format!("{panel}.m_charSlots.{i}.{target}"), "filters"), hud.get(&format!("{panel}.m_charSlots.{i}.{target}"), "blendMode"));
+        }
+        for target in ["m_btnCharacter.m_nameTextbox.m_movieClip", "m_btnCharacter.m_movieClip", "m_btnCharacter.m_classIconMC", "m_movieClip"] {
+            let ct = format!("{panel}.m_charSlots.{i}.{target}.transform.colorTransform");
+            eprintln!(
+                "slot {i} {target} colour r{:?} g{:?} b{:?} a{:?} +r{:?}",
+                hud.get(&ct, "redMultiplier"), hud.get(&ct, "greenMultiplier"), hud.get(&ct, "blueMultiplier"), hud.get(&ct, "alphaMultiplier"), hud.get(&ct, "redOffset")
+            );
+        }
+        for target in ["m_btnCharacter.m_nameTextbox.m_textField", "m_btnCharacter.m_nameTextbox.m_movieClip", "m_btnCharacter.m_movieClip", "m_btnCharacter.m_classIconMC", "m_movieClip"] {
+            let f = format!("{panel}.m_charSlots.{i}.{target}.filters");
+            let n = hud.get(&f, "length");
+            let first = format!("{f}.0");
+            eprintln!(
+                "slot {i} {target} filters n={n:?} first: color {:?} alpha {:?} blurX {:?} strength {:?} inner {:?} knockout {:?} distance {:?}",
+                hud.get(&first, "color"), hud.get(&first, "alpha"), hud.get(&first, "blurX"), hud.get(&first, "strength"), hud.get(&first, "inner"), hud.get(&first, "knockout"), hud.get(&first, "distance")
+            );
+        }
+        let tf = format!("{panel}.m_charSlots.{i}.m_btnCharacter.m_nameTextbox.m_textField");
+        eprintln!("slot {i} name textColor {:?} htmlText {:?} html {:?}", hud.get(&tf, "textColor"), hud.get(&tf, "htmlText"), hud.get(&tf, "html"));
+        if let Some(Value::Object(f)) = hud.call(&tf, "getTextFormat", vec![Value::Number(0.0), Value::Number(1.0)]) {
+            eprintln!("slot {i} name first char colour {:?}", f.get("color"));
+        }
+        let icon = format!("{panel}.m_charSlots.{i}.m_btnCharacter.m_classIconMC");
+        eprintln!("slot {i} icon transform {:?}", hud.get(&icon, "_alpha"));
+    }
+    // `CS_AT=x,y,w,h`: every visible element that overlaps that box (HUD
+    // pixels), to find what is drawn over a spot.
+    if let Ok(at) = std::env::var("CS_AT") {
+        let b: Vec<f64> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+        if b.len() == 4 {
+            for e in hud.inspect_ui(None) {
+                let overlaps = e.x < b[0] + b[2] && e.x + e.width > b[0] && e.y < b[1] + b[3] && e.y + e.height > b[1];
+                if overlaps {
+                    eprintln!("over: {} [{}] {:.0},{:.0} {:.0}x{:.0} {:?}", e.path, e.kind, e.x, e.y, e.width, e.height, e.text);
+                }
+            }
+        }
+    }
+    // `CS_POINT=x,y`: every object drawn at that pixel, in order.
+    if let Ok(at) = std::env::var("CS_POINT") {
+        let p: Vec<f64> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+        if p.len() == 2 {
+            for line in hud.objects_at(p[0], p[1]) {
+                eprintln!("at: {line}");
+            }
+        }
+    }
+    for clip in ["m_buttonMC", "m_buttonMC.instance114", "m_buttonMC.instance114.instance126", "m_buttonMC.instance114.instance115"] {
+        let p = format!("{slot}.m_btnCharacter.m_movieClip.{clip}");
+        eprintln!("state {clip}: cacheAsBitmap {:?} blendMode {:?} _alpha {:?} filters {:?} frame {:?}", hud.get(&p, "cacheAsBitmap"), hud.get(&p, "blendMode"), hud.get(&p, "_alpha"), hud.get(&format!("{p}.filters"), "length"), hud.get(&p, "_currentframe"));
+    }
+    // `CS_RETEXT=1`: set the selected name's text again, to see whether its
+    // drawn colour is stale.
+    if std::env::var_os("CS_RETEXT").is_some() {
+        let tf = format!("{slot}.m_btnCharacter.m_nameTextbox.m_textField");
+        let text = hud.get(&tf, "text");
+        eprintln!("retext {text:?}: {}", hud.set(&tf, "text", Value::String("Vekra".into())));
+        for _ in 0..3 {
+            hud.tick(step);
+        }
+    }
+    // `CS_HIDE=<member>,...`: hide parts of the selected row, to see which
+    // one covers what.
+    if let Ok(hide) = std::env::var("CS_HIDE") {
+        for member in hide.split(',') {
+            let path = match member.strip_prefix("panel:") {
+                Some(rest) => format!("_global.as.CharacterSelect.SelectionPanel.m_selectionPanelInstance.{rest}"),
+                None => format!("{slot}.{member}"),
+            };
+            let ok = hud.set(&path, "_visible", Value::Bool(false))
+                || hud.call(&path, "setVisible", vec![Value::Bool(false)]).is_some();
+            eprintln!("hide {member}: {ok}");
+        }
+        for _ in 0..3 {
+            hud.tick(step);
+        }
     }
     let (w, h, rgba) = hud.render().ok_or("no frame")?;
     image::save_buffer(out, &rgba, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;

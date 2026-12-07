@@ -980,7 +980,19 @@ pub fn render_base<'gc>(
         context.transform_stack.push(&transform);
     }
 
-    let blend_mode = this.blend_mode();
+    let mut blend_mode = this.blend_mode();
+    // Scaleform lets the additive glow inside a cached (filtered) group
+    // reach what is under the group; Flash Player keeps it inside, where
+    // it lands on the group's transparent bitmap and is then laid over the
+    // scene as a normal tint. With `SCALEFORM_ADDITIVE_GROUPS`, a cached
+    // group whose content is all additive is composited additively.
+    if blend_mode == ExtendedBlendMode::Normal
+        && crate::loader::SCALEFORM_ADDITIVE_GROUPS.load(std::sync::atomic::Ordering::Relaxed)
+        && this.is_bitmap_cached()
+        && additive_group(this)
+    {
+        blend_mode = ExtendedBlendMode::Add;
+    }
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
     } else {
@@ -1183,6 +1195,31 @@ pub fn render_base<'gc>(
     if options.apply_transform {
         context.transform_stack.pop();
     }
+}
+
+/// Whether every visible thing `this` draws blends additively: each child
+/// is set to `Add`, or is a plain group of such children. False for an
+/// empty group.
+fn additive_group(this: DisplayObject<'_>) -> bool {
+    let Some(container) = this.as_container() else {
+        return false;
+    };
+    let mut any = false;
+    for child in container.iter_render_list() {
+        if !child.visible() {
+            continue;
+        }
+        let additive = match child.blend_mode() {
+            ExtendedBlendMode::Add => true,
+            ExtendedBlendMode::Normal => additive_group(child),
+            _ => false,
+        };
+        if !additive {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// This applies the **standard** method of `mask` and `scrollRect`.

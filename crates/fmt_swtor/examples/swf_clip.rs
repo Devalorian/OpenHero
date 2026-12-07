@@ -40,6 +40,23 @@ fn main() {
                     exports.insert(e.id, e.name.to_str_lossy(enc).into_owned());
                 }
             }
+            // `SWF_TEXT=1`: every text field's authored box and settings.
+            swf::Tag::DefineEditText(t) if std::env::var_os("SWF_TEXT").is_some() => {
+                let b = t.bounds();
+                println!(
+                    "text field {}: box {:.1}x{:.1} at {:.1},{:.1} size {:?} autosize {} wrap {} var {:?} text {:?}",
+                    t.id(),
+                    (b.x_max - b.x_min).to_pixels(),
+                    (b.y_max - b.y_min).to_pixels(),
+                    b.x_min.to_pixels(),
+                    b.y_min.to_pixels(),
+                    t.height().map(|h| h.to_pixels()),
+                    t.flags().contains(swf::EditTextFlag::AUTO_SIZE),
+                    t.flags().contains(swf::EditTextFlag::WORD_WRAP),
+                    t.variable_name().to_str_lossy(enc),
+                    t.initial_text().map(|s| s.to_str_lossy(enc).into_owned())
+                );
+            }
             _ => {}
         }
     }
@@ -68,6 +85,10 @@ fn main() {
                 }
             }
         }
+    }
+    // `SWF_IDS=1,2`: also show those sprites' timelines.
+    if let Ok(ids) = std::env::var("SWF_IDS") {
+        children.extend(ids.split(',').filter_map(|i| i.trim().parse::<u16>().ok()));
     }
     children.sort();
     children.dedup();
