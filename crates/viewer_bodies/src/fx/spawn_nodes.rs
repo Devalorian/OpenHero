@@ -764,17 +764,16 @@ pub(super) fn spawn_emitter_node(
     if !e.name.is_empty() {
         inst.events.push(FxEvent::Started(e.name.clone()));
     }
-    if e.do_trail {
-        let Some((_, Some(joint), caster_entity, _)) = find_attach(
+    if e.do_trail
+        && let Some((_, Some(joint), caster_entity, _)) = find_attach(
             e.attach_target,
             &e.attach_bone,
             inst.caster,
             inst.target,
             bodies,
             places,
-        ) else {
-            return;
-        };
+        )
+    {
         let want_second_blade = e.attach_bone.to_ascii_lowercase().contains("saber_02")
             || e.attach_bone.to_ascii_lowercase().contains("saber02");
         let blade_list: Vec<Entity> = children
@@ -813,67 +812,66 @@ pub(super) fn spawn_emitter_node(
         } else {
             e.trail_texture.as_deref()
         };
-        let Some(tex) = cache.texture_opt(chosen_trail_tex, None, install, images) else {
-            return;
-        };
-        let tc = e.trail_color;
-        let tt = e.trail_color_tail;
-        let use_blade_tint = is_blade || is_weapon_bone(&e.attach_bone);
-        let head_color = [
-            if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
-            if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
-            if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] },
-            tc[3].clamp(0.0, 1.0),
-        ];
-        let tail_color = [
-            if use_blade_tint { tt[0] * blade_color[0] } else { tt[0] },
-            if use_blade_tint { tt[1] * blade_color[1] } else { tt[1] },
-            if use_blade_tint { tt[2] * blade_color[2] } else { tt[2] },
-            tt[3].clamp(0.0, 1.0),
-        ];
-        let trail_ent = commands
-            .spawn((
-                Transform::IDENTITY,
-                NotShadowCaster,
-                FxTrail {
-                    age: 0.0,
-                    max_duration: 1.2,
-                    min_duration: 0.25,
-                    decay: e.trail_decay,
-                    add_rate: e.trail_add_rate,
-                    add_accum: 0.0,
-                    width: e.trail_width,
-                    secondary_width: if e.do_secondary_trail && !is_blade {
-                        e.secondary_trail_width
-                    } else {
-                        0.0
+        if let Some(tex) = cache.texture_opt(chosen_trail_tex, None, install, images) {
+            let tc = e.trail_color;
+            let tt = e.trail_color_tail;
+            let use_blade_tint = is_blade || is_weapon_bone(&e.attach_bone);
+            let head_color = [
+                if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
+                if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
+                if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] },
+                tc[3].clamp(0.0, 1.0),
+            ];
+            let tail_color = [
+                if use_blade_tint { tt[0] * blade_color[0] } else { tt[0] },
+                if use_blade_tint { tt[1] * blade_color[1] } else { tt[1] },
+                if use_blade_tint { tt[2] * blade_color[2] } else { tt[2] },
+                tt[3].clamp(0.0, 1.0),
+            ];
+            let trail_ent = commands
+                .spawn((
+                    Transform::IDENTITY,
+                    NotShadowCaster,
+                    FxTrail {
+                        age: 0.0,
+                        max_duration: 1.2,
+                        min_duration: 0.25,
+                        decay: e.trail_decay,
+                        add_rate: e.trail_add_rate,
+                        add_accum: 0.0,
+                        width: e.trail_width,
+                        secondary_width: if e.do_secondary_trail && !is_blade {
+                            e.secondary_trail_width
+                        } else {
+                            0.0
+                        },
+                        vertex1: e.trail_vertex1,
+                        vertex2: e.trail_vertex2,
+                        secondary_vertex1: if e.do_secondary_trail && !is_blade {
+                            e.secondary_trail_vertex1
+                        } else {
+                            None
+                        },
+                        secondary_vertex2: if e.do_secondary_trail && !is_blade {
+                            e.secondary_trail_vertex2
+                        } else {
+                            None
+                        },
+                        caster: caster_entity,
+                        follow,
+                        is_blade,
+                        head_color,
+                        tail_color,
+                        texture: Some(tex),
+                        samples: Vec::new(),
+                        secondary_samples: Vec::new(),
                     },
-                    vertex1: e.trail_vertex1,
-                    vertex2: e.trail_vertex2,
-                    secondary_vertex1: if e.do_secondary_trail && !is_blade {
-                        e.secondary_trail_vertex1
-                    } else {
-                        None
-                    },
-                    secondary_vertex2: if e.do_secondary_trail && !is_blade {
-                        e.secondary_trail_vertex2
-                    } else {
-                        None
-                    },
-                    caster: caster_entity,
-                    follow,
-                    is_blade,
-                    head_color,
-                    tail_color,
-                    texture: Some(tex),
-                    samples: Vec::new(),
-                    secondary_samples: Vec::new(),
-                },
-            ))
-            .id();
-        inst.owned.push(trail_ent);
-        if is_blade || e.texture.is_none() {
-            return;
+                ))
+                .id();
+            inst.owned.push(trail_ent);
+            if is_blade || e.texture.is_none() {
+                return;
+            }
         }
     }
     if (e.attach_bone.eq_ignore_ascii_case("fx_saber_01")

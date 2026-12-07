@@ -1183,6 +1183,17 @@ pub(crate) fn ability_clips_and_fx(
             continue;
         }
         let mut script_clips: Vec<String> = Vec::new();
+        let is_passive_proc = s_lower.contains(".skill.")
+            || s_lower.contains("flash_grenade")
+            || s_lower.contains("resonating_restitution")
+            || s_lower.contains("forbidding_fervor");
+        if is_passive_proc {
+            continue;
+        }
+        let is_self_shield = s_lower.contains("force_armor")
+            || s_lower.contains("static_barrier")
+            || s_lower.contains("force_wall")
+            || s_lower.contains("force_barrier");
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -1300,10 +1311,17 @@ pub(crate) fn ability_clips_and_fx(
             {
                 continue;
             }
+            if fx.fx.to_ascii_lowercase().contains("target_reticle_gtaoe") {
+                continue;
+            }
             let is_channel_beam = s_lower.contains(".channel_loop") && !fx.on_projectile_hit;
-            let on_hit = landing
-                || fx.on_projectile_hit
-                || (!is_channel_beam && swtor_world::sfx::plays_on_hit(fx.trigger));
+            let on_hit = if is_self_shield {
+                false
+            } else {
+                landing
+                    || fx.on_projectile_hit
+                    || (!is_channel_beam && swtor_world::sfx::plays_on_hit(fx.trigger))
+            };
             let (bucket, seen) = if on_hit {
                 (&mut fx_hit, &mut seen_hit)
             } else {
@@ -1376,8 +1394,13 @@ pub(crate) fn ability_clips_and_fx(
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
                 fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
             };
-            resolved.caster_override = fx.fx_caster.map(map_who);
-            resolved.target_override = fx.fx_target.map(map_who);
+            if is_self_shield {
+                resolved.caster_override = Some(swtor_world::fx::AttachTarget::Caster);
+                resolved.target_override = Some(swtor_world::fx::AttachTarget::Caster);
+            } else {
+                resolved.caster_override = fx.fx_caster.map(map_who);
+                resolved.target_override = fx.fx_target.map(map_who);
+            }
             if fx.on_projectile_hit
                 && let Some(pt) = script_proj_travel
             {
@@ -1440,6 +1463,16 @@ pub(crate) fn ability_clips_and_fx(
                 trigger_delays.push(hn_delay);
             }
             if trigger_delays.is_empty() {
+                // Skip effects gated on a non-built-in animation/hit note trigger (> 2)
+                // that never fired on the clip and is not listed in `TRIGGERS_GUARANTEED`
+                // (e.g., Force Lightning step 4 `effect 250` on note 48).
+                if let Some(t) = fx.trigger
+                    && t > 2
+                    && !on_hit
+                    && !script.guaranteed_steps.contains(&fx.step)
+                {
+                    continue;
+                }
                 if !seen.iter().any(|(n, co, to, cb, tb, d)| {
                     n.eq_ignore_ascii_case(&resolved.name)
                         && *co == resolved.caster_override

@@ -2500,8 +2500,11 @@ where
             continue;
         };
         if let Some(sub_name) = find_nested_fxspec(&emitter_prt, 0, read_file) {
+            let fx_lower = fx_name.to_ascii_lowercase();
             let sub_target = if default_target == AttachTarget::Target
                 || e.attach_to.eq_ignore_ascii_case("TARGET")
+                || fx_lower.contains("targetarea")
+                || fx_lower.contains("aoe")
             {
                 AttachTarget::Target
             } else {
@@ -4263,6 +4266,40 @@ where
             cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
             volume_outside_cones: s.volume_outside_cones.clamp(0.0, 2.0),
         });
+    }
+
+    // Topologically sort dummies so any dummy referenced by another dummy's
+    // `attach_to_node` or `start_loc_node` (e.g. Telekinetic Throw's `d_BaseOffset`
+    // before `d_BaseLookAt`) always spawns first.
+    if out.dummies.len() > 1 {
+        let mut ordered: Vec<ResolvedDummy> = Vec::with_capacity(out.dummies.len());
+        let mut remaining: Vec<ResolvedDummy> = std::mem::take(&mut out.dummies);
+        let mut spawned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..remaining.len() {
+            let mut progressed = false;
+            let mut next = Vec::new();
+            for d in remaining {
+                let dep_att = d.attach_to_node.as_deref().map(str::to_ascii_lowercase);
+                let dep_src = d.start_loc_node.as_deref().map(str::to_ascii_lowercase);
+                let att_ok = dep_att.as_deref().is_none_or(|n| spawned.contains(n));
+                let src_ok = dep_src.as_deref().is_none_or(|n| spawned.contains(n));
+                if att_ok && src_ok {
+                    if !d.name.is_empty() {
+                        spawned.insert(d.name.to_ascii_lowercase());
+                    }
+                    ordered.push(d);
+                    progressed = true;
+                } else {
+                    next.push(d);
+                }
+            }
+            remaining = next;
+            if !progressed || remaining.is_empty() {
+                break;
+            }
+        }
+        ordered.extend(remaining);
+        out.dummies = ordered;
     }
 
     out

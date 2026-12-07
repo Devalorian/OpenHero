@@ -96,21 +96,24 @@ pub(super) fn step_lightning_node(
     };
     let spacing_t = (spacing_m / len).clamp(0.04, 0.5);
 
-    // Initialize or regenerate control points.
+    // Initialize or regenerate control points, keeping at least two interior
+    // points so short-range beams (e.g. 2 m Force Lightning) never collapse.
     if cpoints.is_empty() || regen {
+        let prev_positions: Vec<Vec3> = cpoints.iter().filter_map(|cp| cp.prev_pos).collect();
         cpoints.clear();
-        let count = ((len / spacing_m).ceil() as usize).clamp(2, 32);
+        let count = ((len / spacing_m).ceil() as usize).clamp(3, 32);
         for i in 1..count {
             let t = i as f32 / count as f32;
             *seed = seed.wrapping_add(1);
             let u = fx_hash_f32(*seed, 11) * 2.0 - 1.0;
             let v = fx_hash_f32(*seed, 17) * 2.0 - 1.0;
+            let prev_pos = prev_positions.get(i - 1).copied();
             cpoints.push(LightningCPoint {
                 t,
                 u,
                 v,
                 rise_accum: 0.0,
-                prev_pos: None,
+                prev_pos,
             });
         }
     }
@@ -430,10 +433,8 @@ pub(super) fn spawn_lightning_node(
             (chan_int + 0.08).clamp(0.2, 1.5)
         } else if inst.on_hit {
             (chan_int + 0.1).max(zap.duration)
-        } else if inst.spec.master_timeout <= 0.0 {
-            chan_dur
         } else {
-            zap.duration.max(0.25)
+            chan_dur.max(zap.duration)
         }
     } else {
         zap.duration.max(0.25)

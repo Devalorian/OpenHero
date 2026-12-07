@@ -104,30 +104,8 @@ pub(super) fn find_attach(
     };
     let (body_entity, _, skinned, root_xf) = bodies.iter().find(|(_, b, _, _)| b.0 == want)?;
     let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
-    if is_ground_bone(bone) {
+    if is_ground_bone(bone) || bone.trim().is_empty() {
         return Some((root_pos, None, body_entity, body_rot));
-    }
-    if bone.trim().is_empty() {
-        if let Some(skinned) = skinned {
-            for candidate in ["vfx_aim01", "vfx_chest", "Chest", "Bip01"] {
-                if let Some(idx) = skinned
-                    .set
-                    .skeleton
-                    .skeleton
-                    .iter()
-                    .position(|b| b.name.eq_ignore_ascii_case(candidate))
-                    && let Some(&joint_entity) = skinned.joints.get(idx)
-                    && let Ok(xf) = places.get(joint_entity)
-                {
-                    let (_, _, mut pos) = xf.to_scale_rotation_translation();
-                    if (pos.y - root_pos.y).abs() < 0.15 {
-                        pos.y += 1.05;
-                    }
-                    return Some((pos, Some(joint_entity), body_entity, body_rot));
-                }
-            }
-        }
-        return Some((root_pos + Vec3::Y * 1.1, None, body_entity, body_rot));
     }
     if let Some(skinned) = skinned {
         let bone_lower = bone.to_ascii_lowercase();
