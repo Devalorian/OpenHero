@@ -22,6 +22,7 @@ pub mod dialog;
 pub mod game;
 pub mod gpu_blit;
 pub mod menubar;
+pub mod nameplates;
 pub mod panels;
 pub mod thread;
 pub mod ttf;
@@ -1127,7 +1128,7 @@ impl Bridge {
                 };
                 let dir = user_profiles_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let xml = serialize_profile_xml(&self.profile_edits);
+                let xml = serialize_profile_xml(&self.profile_edits, self.game.latest_profile_version());
                 match std::fs::write(dir.join(format!("{name}.xml")), xml) {
                     Ok(()) => {
                         self.pending_profile_saved = Some(name.clone());
@@ -1201,7 +1202,10 @@ fn user_profiles_dir() -> std::path::PathBuf {
 }
 
 /// Serialize modified `(bucket, option) -> value` pairs into SWTOR's GUIProfile XML format.
-fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), String>) -> String {
+fn serialize_profile_xml(
+    edits: &std::collections::BTreeMap<(String, String), String>,
+    version: u32,
+) -> String {
     let mut by_bucket: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
         std::collections::BTreeMap::new();
     for ((bucket, opt), val) in edits {
@@ -1210,19 +1214,23 @@ fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), St
             .or_default()
             .push((opt.as_str(), val.as_str()));
     }
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile>\n");
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile Version=\"{version}\">\n"
+    );
     for (bucket, opts) in by_bucket {
         out.push_str(&format!("  <{bucket}>\n"));
         for (opt, val) in opts {
-            let ty = if val == "true" || val == "false" {
-                "2"
+            let (ty, serialized) = if val == "true" {
+                ("2", "1")
+            } else if val == "false" {
+                ("2", "0")
             } else if val.parse::<f64>().is_ok() {
-                "3"
+                ("3", val)
             } else {
-                "1"
+                ("4", val)
             };
             out.push_str(&format!(
-                "    <{opt} Type=\"{ty}\" Value=\"{val}\" />\n"
+                "    <{opt} Type=\"{ty}\" Value=\"{serialized}\" />\n"
             ));
         }
         out.push_str(&format!("  </{bucket}>\n"));
@@ -1782,9 +1790,16 @@ impl FlashHud {
         }
     }
 
-    /// Replay a saved GUI profile XML string.
+    /// Replay a saved GUI profile XML string, applying any version migrations
+    /// from `/resources/gfx/profiles/gui_profile_versions.xml`.
     pub fn apply_profile_xml(&mut self, xml: &str) {
-        self.apply_profile_options(game::parse_profile(xml));
+        let version = game::parse_profile_version_number(xml);
+        let mut options = game::parse_profile(xml);
+        let migrations = self.game.profile_versions();
+        if !migrations.is_empty() {
+            game::migrate_profile_options(version, &mut options, &migrations);
+        }
+        self.apply_profile_options(options);
     }
 
     /// Update the HUD's `GlobalScale` option (`1.0` = 100%).
@@ -2301,7 +2316,7 @@ impl FlashHud {
 /// SWF as a Ruffle device font. SWTOR's interface movies hold empty 0-glyph
 /// font stubs and expect Scaleform's `FontLib` (`swtor_fonts.gfx`) to supply
 /// the outlines; Ruffle resolves those stubs through its device-font table.
-fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
+pub(crate) fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
     let buf = swf::decompress_swf(swf_bytes).map_err(|e| e.to_string())?;
     let parsed = swf::parse_swf(&buf).map_err(|e| e.to_string())?;
     let encoding = swf::SwfStr::encoding_for_version(parsed.header.version());
@@ -2337,7 +2352,7 @@ fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize,
 /// The folder local movie URLs resolve in. Nothing is read from it: the
 /// file hook serves every movie from the install by its file name. It must
 /// exist, because Ruffle resolves the base path on disk.
-fn movie_folder() -> Result<std::path::PathBuf, String> {
+pub(crate) fn movie_folder() -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("openhero-flash-hud");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     dir.canonicalize().map_err(|e| e.to_string())

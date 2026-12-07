@@ -1,0 +1,393 @@
+//! SWTOR's Scaleform floating nameplate movie (`bwaui_nameplates.gfx`),
+//! hosted in Ruffle alongside `ui_hud.gfx`.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ruffle_core::backend::log::LogBackend;
+use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
+use ruffle_core::context::UpdateContext;
+use ruffle_core::external::{ExternalInterfaceProvider, FsCommandProvider, Value};
+use ruffle_core::{
+    FloatDuration, Player, PlayerBuilder, StageAlign, StageScaleMode, ViewportDimensions,
+};
+use ruffle_render_wgpu::backend::{
+    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
+};
+use ruffle_render_wgpu::descriptors::Descriptors;
+use ruffle_render_wgpu::target::TextureTarget;
+use ruffle_render_wgpu::wgpu;
+
+use crate::game::GameData;
+use crate::{SharedGpu, gpu_blit};
+
+/// Distance and scale settings matching SWTOR's six nameplate configuration
+/// keys (`NameplateMinimumDistance`, `NameplateMaximumDistance`,
+/// `NameplateMinimumScale`, `NameplateMaximumScale`, `NameplateScaleModifier`,
+/// and `NameplateDepth`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NameplateConfig {
+    pub minimum_distance: f32,
+    pub maximum_distance: f32,
+    pub minimum_scale: f32,
+    pub maximum_scale: f32,
+    pub scale_modifier: f32,
+    pub depth: f32,
+}
+
+impl Default for NameplateConfig {
+    fn default() -> Self {
+        Self {
+            minimum_distance: 5.0,
+            maximum_distance: 60.0,
+            minimum_scale: 0.55,
+            maximum_scale: 1.0,
+            scale_modifier: 1.0,
+            depth: 100.0,
+        }
+    }
+}
+
+impl NameplateConfig {
+    /// Compute the Flash `_xscale`/`_yscale` percentage for an actor at
+    /// `distance` metres with the movie's `screen_scale`.
+    pub fn scale_percent(&self, distance: f32, screen_scale: f32) -> f64 {
+        let span = (self.maximum_distance - self.minimum_distance).max(0.001);
+        let t = ((distance - self.minimum_distance) / span).clamp(0.0, 1.0);
+        let dist_scale = self.maximum_scale + (self.minimum_scale - self.maximum_scale) * t;
+        let combined = (dist_scale * self.scale_modifier * screen_scale).clamp(0.15, 2.5);
+        f64::from(combined) * 100.0
+    }
+}
+
+/// One projected actor nameplate for the current frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NameplateEntry {
+    pub id: u64,
+    pub name: String,
+    pub title: String,
+    pub health_ratio: f32,
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub distance: f32,
+    pub hostile: bool,
+    pub selected: bool,
+    pub visible: bool,
+}
+
+struct NameplateBridge {
+    game: Arc<GameData>,
+    screen_scale: f32,
+    colours: Option<Vec<String>>,
+}
+
+struct NameplateExternal(Rc<RefCell<NameplateBridge>>);
+
+impl ExternalInterfaceProvider for NameplateExternal {
+    fn call_method(&self, _context: &mut UpdateContext<'_>, name: &str, args: &[Value]) -> Value {
+        let mut bridge = self.0.borrow_mut();
+        match name {
+            "openhero_setNameplatesScreenScale" => {
+                if let Some(Value::Number(s)) = args.first()
+                    && s.is_finite()
+                    && *s > 0.0
+                {
+                    bridge.screen_scale = *s as f32;
+                }
+                Value::Undefined
+            }
+            "getsColorData" => {
+                let game = bridge.game.clone();
+                let colours = bridge
+                    .colours
+                    .get_or_insert_with(|| game.colour_table())
+                    .clone();
+                Value::List(colours.into_iter().map(Value::String).collect())
+            }
+            _ => Value::Undefined,
+        }
+    }
+
+    fn on_callback_available(&self, _name: &str) {}
+
+    fn get_id(&self) -> Option<String> {
+        None
+    }
+}
+
+struct NameplateFsCommands;
+
+impl FsCommandProvider for NameplateFsCommands {
+    fn on_fs_command(&self, _command: &str, _args: &str) -> bool {
+        true
+    }
+}
+
+struct QuietLog;
+
+impl LogBackend for QuietLog {
+    fn avm_trace(&self, _message: &str) {}
+    fn avm_warning(&self, _message: &str) {}
+}
+
+/// Hosted `bwaui_nameplates.gfx` Scaleform movie.
+pub struct NameplateMovie {
+    player: Arc<Mutex<Player>>,
+    executor: NullExecutor,
+    bridge: Rc<RefCell<NameplateBridge>>,
+    gpu_blitter: Option<gpu_blit::GpuBlitter>,
+    config: NameplateConfig,
+    active_ids: HashSet<u64>,
+    width: u32,
+    height: u32,
+    custom_functions_ready: bool,
+    dirty: bool,
+}
+
+impl NameplateMovie {
+    /// Load `bwaui_nameplates.gfx` from `game`, reusing `font_swf` and
+    /// optionally the host's shared `wgpu` device.
+    pub fn new(
+        game: Arc<GameData>,
+        width: u32,
+        height: u32,
+        font_swf: Option<&[u8]>,
+        shared_gpu: Option<SharedGpu>,
+    ) -> Result<Self, String> {
+        let (width, height) = (width.max(1), height.max(1));
+        let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
+            let blitter = gpu_blit::GpuBlitter::new(gpu.device.clone(), gpu.queue.clone());
+            let descriptors = Arc::new(Descriptors::new(
+                gpu.instance,
+                gpu.adapter,
+                gpu.device,
+                gpu.queue,
+            ));
+            let target = TextureTarget::new_gpu_only(&descriptors.device, (width, height))
+                .map_err(|e| e.to_string())?;
+            (descriptors, target, Some(blitter))
+        } else {
+            let instance = create_wgpu_instance(
+                wgpu::Backends::PRIMARY,
+                wgpu::BackendOptions::default(),
+                None,
+            );
+            let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+                wgpu::Backends::PRIMARY,
+                &instance,
+                None,
+                wgpu::PowerPreference::HighPerformance,
+            ))
+            .map_err(|e| format!("no GPU device for nameplates: {e}"))?;
+            let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
+            let target = TextureTarget::new(&descriptors.device, (width, height))
+                .map_err(|e| e.to_string())?;
+            (descriptors, target, None)
+        };
+        let renderer = WgpuRenderBackend::new(descriptors, target).map_err(|e| e.to_string())?;
+        let base = crate::movie_folder()?;
+        let executor = NullExecutor::new();
+        let navigator =
+            NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
+        let swf = game
+            .movie("bwaui_nameplates")
+            .ok_or("bwaui_nameplates is not in the install")?;
+        let url = format!("file://{}/bwaui_nameplates.swf", base.display());
+        let movie = ruffle_core::tag_utils::SwfMovieData::from_data(&swf, url, None, None)
+            .map_err(|e| format!("bwaui_nameplates did not read: {e}"))?;
+
+        let bridge = Rc::new(RefCell::new(NameplateBridge {
+            game: game.clone(),
+            screen_scale: 1.0,
+            colours: None,
+        }));
+        let player = PlayerBuilder::new()
+            .with_renderer(renderer)
+            .with_navigator(navigator)
+            .with_log(QuietLog)
+            .with_external_interface(Box::new(NameplateExternal(bridge.clone())))
+            .with_fs_commands(Box::new(NameplateFsCommands))
+            .with_movie(movie)
+            .with_viewport_dimensions(width, height, 1.0)
+            .with_scale_mode(StageScaleMode::NoScale, true)
+            .with_align(StageAlign::TOP | StageAlign::LEFT, true)
+            .with_autoplay(true)
+            .build();
+
+        let mut custom_functions_ready = false;
+        {
+            let mut guard = player.lock().map_err(|_| "nameplate player is poisoned")?;
+            guard.set_window_mode("transparent");
+            if let Some(bytes) = font_swf {
+                let _ = crate::register_font_library(&mut guard, bytes);
+            } else if let Some(bytes) = game.font_library() {
+                let _ = crate::register_font_library(&mut guard, &bytes);
+            }
+            guard.mutate_with_update_context(|ctx| {
+                ruffle_core::external::install_localize_with_tokens(ctx);
+                if ruffle_core::external::bind_root_host_functions(ctx) {
+                    custom_functions_ready =
+                        ruffle_core::external::invoke_custom_functions_ready(ctx);
+                }
+            });
+        }
+
+        Ok(Self {
+            player,
+            executor,
+            bridge,
+            gpu_blitter,
+            config: NameplateConfig::default(),
+            active_ids: HashSet::new(),
+            width,
+            height,
+            custom_functions_ready,
+            dirty: true,
+        })
+    }
+
+    pub fn config(&self) -> NameplateConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: NameplateConfig) {
+        self.config = config;
+        self.dirty = true;
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.active_ids.is_empty()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn tick(&mut self, dt: Duration) {
+        self.executor.run();
+        if let Ok(mut player) = self.player.lock() {
+            player.tick(FloatDuration::from_std(dt));
+            if !self.custom_functions_ready {
+                let mut ready_now = false;
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::install_localize_with_tokens(ctx);
+                    if ruffle_core::external::bind_root_host_functions(ctx) {
+                        ready_now = ruffle_core::external::invoke_custom_functions_ready(ctx);
+                    }
+                });
+                if ready_now {
+                    self.custom_functions_ready = true;
+                }
+            }
+        }
+        self.executor.run();
+    }
+
+    /// Reconcile the movie's active nameplates against `entries`.
+    pub fn sync(&mut self, entries: &[NameplateEntry]) {
+        let next_ids: HashSet<u64> = entries.iter().map(|e| e.id).collect();
+        let removed: Vec<u64> = self
+            .active_ids
+            .iter()
+            .copied()
+            .filter(|id| !next_ids.contains(id))
+            .collect();
+        let screen_scale = self.bridge.borrow().screen_scale;
+        let config = self.config;
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                for id in &removed {
+                    ruffle_core::external::destroy_nameplate(ctx, *id);
+                }
+                for entry in entries {
+                    let scale_pct = config.scale_percent(entry.distance, screen_scale);
+                    let in_range = entry.visible
+                        && entry.distance >= 0.0
+                        && entry.distance <= config.maximum_distance;
+                    ruffle_core::external::sync_nameplate(
+                        ctx,
+                        entry.id,
+                        f64::from(entry.screen_x),
+                        f64::from(entry.screen_y),
+                        scale_pct,
+                        in_range,
+                        &entry.name,
+                        &entry.title,
+                        f64::from(entry.health_ratio),
+                        entry.hostile,
+                        entry.selected,
+                    );
+                }
+            });
+        }
+        self.active_ids = next_ids;
+        self.dirty = !entries.is_empty() || !removed.is_empty();
+    }
+
+    pub fn clear(&mut self) {
+        if self.active_ids.is_empty() {
+            return;
+        }
+        self.sync(&[]);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (w, h) = (width.max(1), height.max(1));
+        if (w, h) == (self.width, self.height) {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        if let Ok(mut player) = self.player.lock() {
+            player.set_viewport_dimensions(ViewportDimensions {
+                width: w,
+                height: h,
+                scale_factor: 1.0,
+            });
+        }
+        self.dirty = true;
+    }
+
+    pub fn render_to_gpu(&mut self) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
+        let blitter = self.gpu_blitter.as_mut()?;
+        let mut player = self.player.lock().ok()?;
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let target = renderer.target();
+        let (w, h) = (target.size.width, target.size.height);
+        let (tex, view) = blitter.blit(&target.texture, w, h);
+        self.dirty = false;
+        Some((w, h, tex, view))
+    }
+
+    pub fn render_into(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let mut player = self.player.lock().ok()?;
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let dims = renderer.capture_frame_into(out, false)?;
+        self.dirty = false;
+        Some(dims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_for_distance_interpolates_and_clamps() {
+        let cfg = NameplateConfig::default();
+        assert!((cfg.scale_percent(0.0, 1.0) - 100.0).abs() < 1e-3);
+        assert!((cfg.scale_percent(5.0, 1.0) - 100.0).abs() < 1e-3);
+        assert!((cfg.scale_percent(60.0, 1.0) - 55.0).abs() < 1e-3);
+        assert!((cfg.scale_percent(120.0, 1.0) - 55.0).abs() < 1e-3);
+        assert!((cfg.scale_percent(5.0, 1.5) - 150.0).abs() < 1e-3);
+    }
+}

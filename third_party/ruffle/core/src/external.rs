@@ -1473,6 +1473,231 @@ pub fn set_avm1_variable_path(context: &mut UpdateContext<'_>, path: &str, value
     cur.set(leaf, avm1_val, &mut activation).is_ok()
 }
 
+/// Ensure `_root.__openhero_nameplates` exists as an AVM1 object map so
+/// created `Nameplate` instances remain GC-rooted across frames.
+fn nameplate_registry<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    root_obj: Avm1Object<'gc>,
+) -> Option<Avm1Object<'gc>> {
+    let reg_k = AvmString::new_utf8(activation.gc(), "__openhero_nameplates");
+    if let Ok(existing) = root_obj.get(reg_k, activation)
+        && let Some(obj) = existing.as_object(activation)
+    {
+        return Some(obj);
+    }
+    let obj_proto = activation.prototypes().object;
+    let map = Avm1Object::new(&activation.context.strings, Some(obj_proto));
+    let _ = root_obj.set(reg_k, Avm1Value::Object(map), activation);
+    Some(map)
+}
+
+/// Create or update one floating Scaleform nameplate inside `bwaui_nameplates.gfx`
+/// using the native `createNameplate` / `getMovieClip` contract.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_nameplate(
+    context: &mut UpdateContext<'_>,
+    id: u64,
+    x: f64,
+    y: f64,
+    scale_pct: f64,
+    visible: bool,
+    name: &str,
+    title: &str,
+    health_ratio: f64,
+    hostile: bool,
+    selected: bool,
+) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SyncNameplate]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let Some(registry) = nameplate_registry(&mut activation, root_obj) else {
+        return false;
+    };
+    let id_k = AvmString::new_utf8(activation.gc(), id.to_string());
+    let np = match registry
+        .get(id_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+    {
+        Some(existing) => existing,
+        None => {
+            let create_k = AvmString::new_utf8(activation.gc(), "createNameplate");
+            let created = root_obj
+                .call_method(
+                    create_k,
+                    &[Avm1Value::Number(id as f64)],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+                .ok()
+                .and_then(|v| v.as_object(&mut activation))
+                .or_else(|| {
+                    let loader =
+                        avm1_object_at_path(&mut activation, "as.Loader.NameplateLoader")?;
+                    let get_k = AvmString::new_utf8(activation.gc(), "getNameplateLoader");
+                    let inst = loader
+                        .call_method(
+                            get_k,
+                            &[],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        )
+                        .ok()?
+                        .as_object(&mut activation)?;
+                    inst.call_method(
+                        create_k,
+                        &[Avm1Value::Number(id as f64)],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    )
+                    .ok()?
+                    .as_object(&mut activation)
+                });
+            let Some(created) = created else {
+                return false;
+            };
+            let _ = registry.set(id_k, Avm1Value::Object(created), &mut activation);
+            created
+        }
+    };
+
+    let prev_name_k = AvmString::new_utf8(activation.gc(), "__oh_name");
+    let prev_title_k = AvmString::new_utf8(activation.gc(), "__oh_title");
+    let prev_sel_k = AvmString::new_utf8(activation.gc(), "__oh_sel");
+    let prev_hostile_k = AvmString::new_utf8(activation.gc(), "__oh_hostile");
+    let prev_name = np
+        .get(prev_name_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let prev_title = np
+        .get(prev_title_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let prev_sel = avm1_get_bool(&mut activation, np, "__oh_sel");
+    let prev_hostile = avm1_get_bool(&mut activation, np, "__oh_hostile");
+
+    if prev_name != name || prev_title != title {
+        let name_s = AvmString::new_utf8(activation.gc(), name);
+        let title_s = AvmString::new_utf8(activation.gc(), title);
+        let m_name_k = AvmString::new_utf8(activation.gc(), "m_name");
+        let m_title_k = AvmString::new_utf8(activation.gc(), "m_title");
+        let _ = np.set(m_name_k, Avm1Value::String(name_s), &mut activation);
+        let _ = np.set(m_title_k, Avm1Value::String(title_s), &mut activation);
+        let _ = np.set(prev_name_k, Avm1Value::String(name_s), &mut activation);
+        let _ = np.set(prev_title_k, Avm1Value::String(title_s), &mut activation);
+        let show_hp_k = AvmString::new_utf8(activation.gc(), "m_alwaysShowHP");
+        let _ = np.set(show_hp_k, Avm1Value::Bool(true), &mut activation);
+        let upd_text_k = AvmString::new_utf8(activation.gc(), "updateText");
+        let _ = np.call_method(
+            upd_text_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+
+    if prev_sel != selected || prev_hostile != hostile {
+        let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
+        let _ = np.set(sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
+        let _ = np.call_method(
+            upd_colors_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+
+    let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
+    let mc = np
+        .call_method(
+            get_mc_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+        .or_else(|| avm1_get_obj(&mut activation, np, "m_movieClip"));
+
+    if let Some(mc) = mc {
+        let k_x = AvmString::new_utf8(activation.gc(), "_x");
+        let k_y = AvmString::new_utf8(activation.gc(), "_y");
+        let k_xs = AvmString::new_utf8(activation.gc(), "_xscale");
+        let k_ys = AvmString::new_utf8(activation.gc(), "_yscale");
+        let k_vis = AvmString::new_utf8(activation.gc(), "_visible");
+        let _ = mc.set(k_x, Avm1Value::Number(x), &mut activation);
+        let _ = mc.set(k_y, Avm1Value::Number(y), &mut activation);
+        let _ = mc.set(k_xs, Avm1Value::Number(scale_pct), &mut activation);
+        let _ = mc.set(k_ys, Avm1Value::Number(scale_pct), &mut activation);
+        let _ = mc.set(k_vis, Avm1Value::Bool(visible), &mut activation);
+        // Keep health bar fill scaled to `health_ratio` when the clip exposes one.
+        if let Some(bar) = avm1_get_obj(&mut activation, mc, "healthBarMC")
+            .or_else(|| avm1_get_obj(&mut activation, mc, "mc_healthBar"))
+        {
+            let pct = (health_ratio.clamp(0.0, 1.0)) * 100.0;
+            let _ = bar.set(k_xs, Avm1Value::Number(pct), &mut activation);
+        }
+    }
+    true
+}
+
+/// Destroy one floating Scaleform nameplate inside `bwaui_nameplates.gfx`.
+pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[DestroyNameplate]"),
+        base_clip,
+    );
+    let Some(root_obj) = base_clip.object1_or_undef().as_object(&mut activation) else {
+        return false;
+    };
+    let Some(registry) = nameplate_registry(&mut activation, root_obj) else {
+        return false;
+    };
+    let id_k = AvmString::new_utf8(activation.gc(), id.to_string());
+    let Some(np) = registry
+        .get(id_k, &mut activation)
+        .ok()
+        .and_then(|v| v.as_object(&mut activation))
+    else {
+        return false;
+    };
+    let clear_k = AvmString::new_utf8(activation.gc(), "clear");
+    let _ = np.call_method(
+        clear_k,
+        &[],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    );
+    let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
+    let _ = root_obj.call_method(
+        destroy_k,
+        &[Avm1Value::Object(np)],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    );
+    let _ = registry.delete(&mut activation, id_k);
+    true
+}
+
 /// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
 /// `closeWindow` events so the Rust host resets its open-window toggle flag
 /// immediately when the player clicks a window's X button.
