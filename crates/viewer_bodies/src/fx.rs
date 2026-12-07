@@ -519,12 +519,15 @@ fn eval_transform_curve(t: f32, curve: TransformCurve) -> f32 {
     let u = t.clamp(0.0, 1.0);
     match curve {
         TransformCurve::Linear => u,
-        TransformCurve::EaseIn => u * u,
-        TransformCurve::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
+        // The engine's eight curves (docs/CUTSCENE-SPEC.md): ease in and
+        // out are cubic, square and inverse square quadratic, and twist is
+        // the cubic Bezier with its middle points swapped.
+        TransformCurve::EaseIn => u * u * u,
+        TransformCurve::EaseOut => 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u),
         TransformCurve::Smooth => u * u * (3.0 - 2.0 * u),
-        TransformCurve::Square => u * u * u,
-        TransformCurve::InvSquare => 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u),
-        TransformCurve::Twist => 0.5 - 0.5 * (u * std::f32::consts::PI).cos(),
+        TransformCurve::Square => u * u,
+        TransformCurve::InvSquare => 1.0 - (1.0 - u) * (1.0 - u),
+        TransformCurve::Twist => 3.0 * (1.0 - u) * (1.0 - u) * u + u * u * u,
         TransformCurve::Hold => {
             if u < 1.0 {
                 0.0
@@ -2021,15 +2024,23 @@ pub fn step_fx_instances(
     children: Query<&Children>,
     blades: Query<&crate::driven::SaberBlade>,
     mut node_transforms: Query<&mut Transform, With<FxNode>>,
-    mut instances: Query<(Entity, &mut FxInstance)>,
+    mut instances: Query<(Entity, &mut FxInstance, Has<FxStopNow>)>,
 ) {
     let dt = time.delta_secs();
     let cam_pos = cameras.iter().next().map(GlobalTransform::translation);
     let quad = cache.quad_mesh(&mut meshes);
 
-    for (inst_entity, mut inst) in &mut instances {
+    for (inst_entity, mut inst, stop_now) in &mut instances {
         let prev_age = inst.age;
         inst.age += dt;
+        // `stop_world_fx`: end it now, as a timeout would, so its stop
+        // effects and sounds play and its pieces go with it.
+        if stop_now {
+            commands.entity(inst_entity).remove::<FxStopNow>();
+            if !inst.stopping {
+                inst.max_age = inst.max_age.min(inst.age);
+            }
+        }
         // Fire mid-ability `epp` weapon draw/stow/toggle events at their scheduled delay.
         for &(wkind, delay) in &inst.spec.weapon_events {
             if prev_age <= delay && inst.age > delay {
@@ -4551,15 +4562,36 @@ fn spawn_emitter_node(
 /// Starts an effect at a place in the world, on no unit: a cutscene's
 /// `Play VFX` on an actor the sim does not hold. Answers its entity, so the
 /// scene's `Stop Character VFX` can end it.
+///
+/// An effect whose master group has no timeout runs until it is stopped
+/// ([`stop_world_fx`]): the holocom's loop and a ship's engine wash play
+/// for as long as the scene keeps them. One with a timeout keeps it whole.
 pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Entity {
-    spawn_sub_fx_instance(
+    let run_time = if fx.master_timeout > 0.0 {
+        fx.master_timeout
+    } else {
+        f32::INFINITY
+    };
+    spawn_fx_instance(
         commands,
         Arc::new(fx),
         EntityId(u32::MAX),
         None,
         AbilityId(0),
         at,
+        run_time,
     )
+}
+
+/// Marks a running effect to end on its next step, as its timeout would:
+/// a cutscene's `Stop Character VFX`, or the scene closing.
+#[derive(Component)]
+pub struct FxStopNow;
+
+/// Ends an effect [`spawn_world_fx`] started (see [`FxStopNow`]). Unlike
+/// despawning it, its pieces and looping sounds end with it.
+pub fn stop_world_fx(commands: &mut Commands, effect: Entity) {
+    commands.entity(effect).try_insert(FxStopNow);
 }
 
 fn spawn_sub_fx_instance(
@@ -4570,12 +4602,24 @@ fn spawn_sub_fx_instance(
     ability: AbilityId,
     anchor: Vec3,
 ) -> Entity {
-    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let run_time = if sub_fx.master_timeout > 0.0 {
         sub_fx.master_timeout.clamp(0.5, 4.0)
     } else {
         1.5
     };
+    spawn_fx_instance(commands, sub_fx, caster, target, ability, anchor, run_time)
+}
+
+fn spawn_fx_instance(
+    commands: &mut Commands,
+    sub_fx: Arc<ResolvedFx>,
+    caster: EntityId,
+    target: Option<EntityId>,
+    ability: AbilityId,
+    anchor: Vec3,
+    run_time: f32,
+) -> Entity {
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let debris_picks = build_debris_picks(&sub_fx, seed);
     let mut initial_events = vec![FxEvent::FxStart];
     if !sub_fx.master_name.is_empty() {
@@ -7387,5 +7431,34 @@ fn step_particle_batches(
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
         mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::*;
+
+    #[test]
+    fn the_eight_curves_follow_the_engine() {
+        let at = |c| eval_transform_curve(0.5, c);
+        assert_eq!(at(TransformCurve::Linear), 0.5);
+        assert_eq!(at(TransformCurve::EaseIn), 0.125);
+        assert_eq!(at(TransformCurve::EaseOut), 0.875);
+        assert_eq!(at(TransformCurve::Square), 0.25);
+        assert_eq!(at(TransformCurve::InvSquare), 0.75);
+        assert_eq!(at(TransformCurve::Smooth), 0.5);
+        assert!((eval_transform_curve(0.25, TransformCurve::Twist) - 0.4375).abs() < 1e-6);
+        for c in [
+            TransformCurve::Linear,
+            TransformCurve::EaseIn,
+            TransformCurve::EaseOut,
+            TransformCurve::Square,
+            TransformCurve::InvSquare,
+            TransformCurve::Smooth,
+            TransformCurve::Twist,
+        ] {
+            assert_eq!(eval_transform_curve(0.0, c), 0.0, "{c:?}");
+            assert_eq!(eval_transform_curve(1.0, c), 1.0, "{c:?}");
+        }
     }
 }

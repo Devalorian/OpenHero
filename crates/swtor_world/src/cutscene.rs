@@ -196,8 +196,10 @@ impl Easing {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::EaseIn => t * t,
-            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            // Cubic, as the engine's EASE_IN and EASE_OUT camera curves are
+            // (docs/CUTSCENE-SPEC.md).
+            Self::EaseIn => t * t * t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
             Self::EaseInOut => t * t * (3.0 - 2.0 * t),
         }
     }

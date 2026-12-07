@@ -693,7 +693,7 @@ pub fn restore_cutscene(
         g.facing = saved_facing;
     }
     for (_, effect) in cutscene.effects.drain(..) {
-        commands.entity(effect).try_despawn();
+        viewer_bodies::fx::stop_world_fx(commands, effect);
     }
     for (_, entity) in cutscene.spawned_cast.drain(..) {
         commands.entity(entity).try_despawn();
@@ -1322,7 +1322,7 @@ pub fn film(
                     cutscene.effects.retain(|(k, e)| {
                         let keep = *k != key;
                         if !keep {
-                            commands.entity(*e).try_despawn();
+                            viewer_bodies::fx::stop_world_fx(&mut commands, *e);
                         }
                         keep
                     });

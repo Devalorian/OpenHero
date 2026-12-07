@@ -3277,10 +3277,10 @@ pub fn finish_local_pose(
     mut local: Vec<viewer::model::LocalBone>,
     aim: f32,
     look_at: Option<(f32, f32)>,
-    face_keys: Option<&[fmt_swtor::facefx::SkeletonKey]>,
+    face_keys: Option<(&[fmt_swtor::facefx::SkeletonKey], f32)>,
 ) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
-    if let Some(keys) = face_keys {
-        viewer::model::apply_face_local(skeleton, &mut local, keys);
+    if let Some((keys, weight)) = face_keys {
+        viewer::model::apply_face_local_weighted(skeleton, &mut local, keys, weight);
     }
     let world_fk = viewer::model::world_from_local(skeleton, &local);
     let mut places = viewer::model::joint_transforms(&world_fk);
@@ -3451,7 +3451,14 @@ pub fn animate_skinned_bodies(
             // A line that has been said leaves the face at rest.
             return None;
         }
-        Some(face.line.keys_at(clock.face))
+        // A line's face fades in over its first quarter second; a looped
+        // one (`OPENHERO_FACE_LINE`) stays whole.
+        let weight = if face.looping {
+            1.0
+        } else {
+            (clock.face * viewer::model::FACE_FADE_IN_PER_SECOND).min(1.0)
+        };
+        Some((face.line.keys_at(clock.face), weight))
     });
     let speaker = face.as_deref().and_then(|face| face.body);
     let player_pos = player_entity.and_then(|e| actor_positions.get(&e).copied());
@@ -3731,7 +3738,7 @@ pub fn animate_skinned_bodies(
                 Some(speaker) => speaker == entity,
                 None => body.speaks,
             };
-        let face_keys = keys.as_deref().filter(|_| speaks);
+        let face_keys = keys.as_ref().filter(|_| speaks).map(|(k, w)| (k.as_slice(), *w));
         let sample_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
             let t = t.min(clip.length.max(0.0));
             viewer::model::sample_local(&set.skeleton, clip, bone_map, t)

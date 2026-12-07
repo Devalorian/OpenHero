@@ -270,8 +270,9 @@ fn sample_curve<T: Copy>(
             let u = match a.interp {
                 Interp::Linear => raw_u,
                 Interp::Smooth => raw_u * raw_u * (3.0 - 2.0 * raw_u),
-                Interp::EaseIn => raw_u * raw_u,
-                Interp::EaseOut => 1.0 - (1.0 - raw_u) * (1.0 - raw_u),
+                // Cubic, as the engine's EASE_IN and EASE_OUT curves are.
+                Interp::EaseIn => raw_u * raw_u * raw_u,
+                Interp::EaseOut => 1.0 - (1.0 - raw_u) * (1.0 - raw_u) * (1.0 - raw_u),
                 Interp::Hold => 0.0,
             };
             return Some(lerp(a.value, b.value, u));

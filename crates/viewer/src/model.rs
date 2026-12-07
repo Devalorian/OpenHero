@@ -500,7 +500,25 @@ pub fn apply_face_local(
     local: &mut [LocalBone],
     face: &[fmt_swtor::facefx::SkeletonKey],
 ) {
-    if face.is_empty() {
+    apply_face_local_weighted(skeleton, local, face, 1.0);
+}
+
+/// How fast a line's face fades in over the body's own face, per second:
+/// a quarter of a second from none to whole (docs/CUTSCENE-SPEC.md).
+pub const FACE_FADE_IN_PER_SECOND: f32 = 4.0;
+
+/// [`apply_face_local`] at `weight`: each `fc_*` bone the face names turns
+/// from the clip's turn toward the face's by the shortest arc, and moves
+/// from the clip's place toward the face's, so a line's face fades in
+/// rather than snapping over the clip.
+pub fn apply_face_local_weighted(
+    skeleton: &gr2::Model,
+    local: &mut [LocalBone],
+    face: &[fmt_swtor::facefx::SkeletonKey],
+    weight: f32,
+) {
+    let w = weight.clamp(0.0, 1.0);
+    if face.is_empty() || w <= 0.0 {
         return;
     }
     let faced: HashMap<&str, &fmt_swtor::facefx::SkeletonKey> = face
@@ -510,8 +528,16 @@ pub fn apply_face_local(
         .collect();
     for (bone, out) in skeleton.skeleton.iter().zip(local.iter_mut()) {
         if let Some(key) = faced.get(bone.name.as_str()) {
-            out.rotation = Quat::from_xyzw(key.turn.x, key.turn.y, key.turn.z, key.turn.w);
-            out.translation = Vec3::new(key.place.x, key.place.y, key.place.z);
+            let turn = Quat::from_xyzw(key.turn.x, key.turn.y, key.turn.z, key.turn.w);
+            let place = Vec3::new(key.place.x, key.place.y, key.place.z);
+            if w >= 1.0 {
+                out.rotation = turn;
+                out.translation = place;
+            } else {
+                // `slerp` takes the shorter way round.
+                out.rotation = out.rotation.slerp(turn, w).normalize();
+                out.translation = out.translation.lerp(place, w);
+            }
         }
     }
 }
@@ -659,6 +685,42 @@ mod tests {
             pieces: vec![],
             bones: vec![],
         }
+    }
+
+    #[test]
+    fn a_face_fading_in_moves_its_bones_part_way() {
+        let bone = |name: &str| gr2::Bone {
+            name: name.into(),
+            parent: None,
+            local: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        };
+        let skeleton = gr2::Model {
+            kind: gr2::Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![bone("Head"), bone("fc_jaw")],
+            attachments: vec![],
+        };
+        let turned = Quat::from_rotation_x(1.0);
+        let key = fmt_swtor::facefx::SkeletonKey {
+            name: "fc_jaw".into(),
+            turn: fmt_swtor::math::Quat { x: turned.x, y: turned.y, z: turned.z, w: turned.w },
+            place: fmt_swtor::math::V3::new(0.0, 0.2, 0.0),
+        };
+        let rest = || vec![LocalBone { rotation: Quat::IDENTITY, translation: Vec3::ZERO }; 2];
+        let mut half = rest();
+        apply_face_local_weighted(&skeleton, &mut half, std::slice::from_ref(&key), 0.5);
+        assert!((half[1].translation.y - 0.1).abs() < 1e-5);
+        assert!((half[1].rotation.angle_between(Quat::IDENTITY) - 0.5).abs() < 1e-4);
+        assert_eq!(half[0].rotation, Quat::IDENTITY, "the head is not a face bone");
+        let mut whole = rest();
+        apply_face_local(&skeleton, &mut whole, std::slice::from_ref(&key));
+        assert!((whole[1].translation.y - 0.2).abs() < 1e-6);
+        let mut none = rest();
+        apply_face_local_weighted(&skeleton, &mut none, std::slice::from_ref(&key), 0.0);
+        assert_eq!(none[1].translation, Vec3::ZERO);
     }
 
     #[test]
