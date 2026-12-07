@@ -484,6 +484,15 @@ fn load() -> Data {
         for list in data.backgrounds.values_mut() {
             list.sort_by_key(|b| (b.order, b.id));
         }
+        if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+            for (origin, list) in &data.backgrounds {
+                let rows: Vec<String> = list
+                    .iter()
+                    .map(|b| format!("{} (pcs {}/{})", b.species, b.pcs[0], b.pcs[1]))
+                    .collect();
+                eprintln!("character creator: {origin}: {}", rows.join(", "));
+            }
+        }
     }
     read_preview_gear(&install, &catalog, &mut data);
     eprintln!(
@@ -605,8 +614,12 @@ fn pcs_sliders(id: u64) -> Option<Sliders> {
     let sliders = {
         let source = SOURCE.lock().ok()?;
         let (install, catalog) = source.as_ref()?;
-        let (_, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
-        Sliders::read(&fields)
+        let (name, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+        let mut sliders = Sliders::read(&fields);
+        if name.ends_with(".female.nautolan") {
+            add_npc_heads(install, &mut sliders, "nautolan");
+        }
+        sliders
     };
     if sliders.bodies.is_empty() {
         return None;
@@ -616,6 +629,46 @@ fn pcs_sliders(id: u64) -> Option<Sliders> {
         .get_or_insert_with(HashMap::new)
         .insert(id, sliders.clone());
     Some(sliders)
+}
+
+/// Offers the heads only NPCs of a species wear (`head_<species>_<body>_non_*`
+/// in the head index, every variant of each) beside SWTOR's own, on the
+/// body each is made for. The female Nautolan's is
+/// `head_nautolan_bfa_non_a01`, worn by some sixty NPCs in its two variants.
+fn add_npc_heads(install: &tor_vfs::Install, sliders: &mut Sliders, species: &str) {
+    let Ok(index) = swtor_world::appearance::head_index(install) else {
+        return;
+    };
+    let bodies: Vec<String> = sliders.bodies.iter().map(|b| b.code.clone()).collect();
+    for body in bodies {
+        let stem = format!("head_{species}_{body}_non_");
+        let mut heads: Vec<&fmt_swtor::appearance::IndexEntry> = index
+            .entries
+            .iter()
+            .filter(|e| {
+                e.mesh
+                    .replace('\\', "/")
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|file| file.to_ascii_lowercase().starts_with(&stem))
+            })
+            .collect();
+        heads.sort_by(|a, b| a.mesh.cmp(&b.mesh));
+        for head in heads {
+            for (material, _) in &head.materials {
+                sliders.add_head(
+                    &body,
+                    fmt_swtor::appearance::Slot {
+                        slot: "head".into(),
+                        model: head.model,
+                        material: Some(*material),
+                        attachments: vec![],
+                        hues: vec![],
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// A string by its full id, from the tables [`load`] read.
@@ -1933,6 +1986,28 @@ pub(crate) fn script(
                     v[1] * f64::from(overlay.size.1),
                 );
                 overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+            }
+            *until = now + 0.5;
+        }
+        // `movie:<call>,<number>,...`: a call as if the movie made it
+        // (`movie:cmdFrSliderChanged,3,0` moves the first slider to 3).
+        "movie" => {
+            let mut parts = arg.split(',').map(str::trim);
+            if let Some(call) = parts.next().filter(|c| !c.is_empty()) {
+                let args: Vec<Value> = parts.filter_map(|v| v.parse().ok()).map(Value::Number).collect();
+                answer(call, &args);
+                take_command(call, &args);
+            }
+            *until = now + 0.5;
+        }
+        // `species:<key>`: the current origin's row for that species, as
+        // its tile would pick it (`species:nautolan`).
+        "species" => {
+            let p = picks();
+            if let Some(bg) = backgrounds(p.origin).iter().find(|b| b.species == arg) {
+                let args = [Value::Number(f64::from(bg.id))];
+                answer("cmdSetBackground", &args);
+                take_command("cmdSetBackground", &args);
             }
             *until = now + 0.5;
         }

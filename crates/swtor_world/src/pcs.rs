@@ -64,6 +64,10 @@ fn body_code(hash: i64) -> Option<&'static str> {
         .copied()
 }
 
+/// Where the ids of heads added to a record ([`Sliders::add_head`]) start,
+/// clear of the record's own.
+pub const ADDED_HEADS: u32 = 0xF000_0000;
+
 /// One option: the slot it fills and its weight for a random face.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -182,6 +186,27 @@ impl Sliders {
         out.bodies
             .sort_by_key(|b| BODY_CODES.iter().position(|c| *c == b.code));
         out
+    }
+
+    /// Offers one more head on body type `body`: a head SWTOR's creator does
+    /// not list, such as one only NPCs wear. It gets an option id of its own
+    /// past the record's, no random weight (Randomize keeps to the record's
+    /// heads), and no head-bound lists, so every option of the other
+    /// sliders goes with it. Answers its option id; `None` when the record
+    /// has no such body.
+    pub fn add_head(&mut self, body: &str, slot: Slot) -> Option<u32> {
+        let at = self.bodies.iter().position(|b| b.code.eq_ignore_ascii_case(body))?;
+        let id = self
+            .options
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .max(ADDED_HEADS - 1)
+            + 1;
+        self.options.insert(id, Choice { slot, weight: 0 });
+        self.bodies[at].heads.push(id);
+        Some(id)
     }
 
     /// The options a slot offers with `head`: the head's own list for a
@@ -550,5 +575,28 @@ mod tests {
                 assert!(s.pick < s.count, "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_added_head_joins_one_body_and_is_never_random() {
+        let mut s = Sliders::read(&record());
+        let heads = s.bodies[0].heads.len();
+        let slot = Slot {
+            slot: "head".into(),
+            model: 1_000_622,
+            material: Some(1_005_469),
+            attachments: vec![],
+            hues: vec![],
+        };
+        let code = s.bodies[0].code.clone();
+        let id = s.add_head(&code, slot.clone()).unwrap();
+        assert!(id >= ADDED_HEADS);
+        assert_eq!(s.bodies[0].heads.len(), heads + 1);
+        assert_eq!(s.bodies[0].heads.last(), Some(&id));
+        assert_eq!(s.options[&id], Choice { slot, weight: 0 });
+        assert_eq!(s.bodies[1].heads.len(), 1, "other bodies keep theirs");
+        assert!(s.add_head("bxx", s.options[&id].slot.clone()).is_none());
+        let second = s.add_head(&code, s.options[&id].slot.clone()).unwrap();
+        assert_eq!(second, id + 1);
     }
 }
