@@ -22,31 +22,52 @@ pub type HologramMaterial = ExtendedMaterial<StandardMaterial, HologramMaterialE
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct HologramMaterialUniform {
     pub tint: Vec4,
+    /// Three-stop projector hue ramp (`xyz` = linear RGB, `w` = luminance stop position).
+    pub projector_hue0: Vec4,
+    pub projector_hue1: Vec4,
+    pub projector_hue3: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
     pub intensity: f32,
+    pub core_intensity: f32,
+    pub flicker_amount: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[uniform(100, HologramMaterialUniform)]
 pub struct HologramMaterialExt {
     pub tint: Vec4,
+    pub projector_hue0: Vec4,
+    pub projector_hue1: Vec4,
+    pub projector_hue3: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
     pub intensity: f32,
+    pub core_intensity: f32,
+    pub flicker_amount: f32,
 }
 
 impl Default for HologramMaterialExt {
     fn default() -> Self {
         let tint = Color::srgb(0.22, 0.76, 1.0).to_linear();
+        let h0 = Color::srgb(0.05, 0.28, 0.58).to_linear();
+        let h1 = Color::srgb(0.22, 0.76, 1.0).to_linear();
+        let h3 = Color::srgb(0.75, 0.96, 1.0).to_linear();
         Self {
             tint: Vec4::new(tint.red, tint.green, tint.blue, 1.0),
+            projector_hue0: Vec4::new(h0.red, h0.green, h0.blue, 0.0),
+            projector_hue1: Vec4::new(h1.red, h1.green, h1.blue, 0.5),
+            projector_hue3: Vec4::new(h3.red, h3.green, h3.blue, 1.0),
             scanline_density: 110.0,
             scanline_speed: 6.0,
             rim_power: 2.2,
             intensity: 2.4,
+            core_intensity: 0.55,
+            flicker_amount: 0.08,
         }
     }
 }
@@ -55,11 +76,87 @@ impl From<&HologramMaterialExt> for HologramMaterialUniform {
     fn from(ext: &HologramMaterialExt) -> Self {
         Self {
             tint: ext.tint,
+            projector_hue0: ext.projector_hue0,
+            projector_hue1: ext.projector_hue1,
+            projector_hue3: ext.projector_hue3,
             scanline_density: ext.scanline_density,
             scanline_speed: ext.scanline_speed,
             rim_power: ext.rim_power,
             intensity: ext.intensity,
+            core_intensity: ext.core_intensity,
+            flicker_amount: ext.flicker_amount,
+            _pad0: 0.0,
+            _pad1: 0.0,
         }
+    }
+}
+
+/// Global hologram settings synced to all active [`HologramMaterial`] assets.
+#[derive(Resource, Debug, Clone)]
+pub struct HologramSettings {
+    pub tint: Vec4,
+    pub projector_hue0: Vec4,
+    pub projector_hue1: Vec4,
+    pub projector_hue3: Vec4,
+    pub scanline_density: f32,
+    pub scanline_speed: f32,
+    pub rim_power: f32,
+    pub intensity: f32,
+    pub core_intensity: f32,
+    pub flicker_amount: f32,
+}
+
+impl Default for HologramSettings {
+    fn default() -> Self {
+        let d = HologramMaterialExt::default();
+        Self {
+            tint: d.tint,
+            projector_hue0: d.projector_hue0,
+            projector_hue1: d.projector_hue1,
+            projector_hue3: d.projector_hue3,
+            scanline_density: d.scanline_density,
+            scanline_speed: d.scanline_speed,
+            rim_power: d.rim_power,
+            intensity: d.intensity,
+            core_intensity: d.core_intensity,
+            flicker_amount: d.flicker_amount,
+        }
+    }
+}
+
+impl HologramSettings {
+    /// Sets a single hologram color and derives the three projector hue stops.
+    pub fn set_color(&mut self, color: Color) {
+        let lin = color.to_linear();
+        self.tint = Vec4::new(lin.red, lin.green, lin.blue, 1.0);
+        self.projector_hue0 = Vec4::new(lin.red * 0.3, lin.green * 0.35, lin.blue * 0.55, 0.0);
+        self.projector_hue1 = Vec4::new(lin.red, lin.green, lin.blue, 0.5);
+        self.projector_hue3 = Vec4::new(
+            (lin.red + 0.55).min(1.0),
+            (lin.green + 0.55).min(1.0),
+            (lin.blue + 0.55).min(1.0),
+            1.0,
+        );
+    }
+
+    /// Sets explicit three-stop `projectorHue0`, `projectorHue1`, and `projectorHue3`.
+    pub fn set_projector_hues(&mut self, hue0: Vec4, hue1: Vec4, hue3: Vec4) {
+        self.projector_hue0 = hue0;
+        self.projector_hue1 = hue1;
+        self.projector_hue3 = hue3;
+    }
+
+    /// Sets core luminance fill and overall glow intensity.
+    pub fn set_core_intensity(&mut self, core_intensity: f32, intensity: f32) {
+        self.core_intensity = core_intensity.max(0.0);
+        self.intensity = intensity.max(0.0);
+    }
+
+    /// Sets scanline density, vertical drift speed, and signal flicker amount.
+    pub fn set_scanlines(&mut self, density: f32, speed: f32, flicker_amount: f32) {
+        self.scanline_density = density.max(1.0);
+        self.scanline_speed = speed;
+        self.flicker_amount = flicker_amount.clamp(0.0, 0.5);
     }
 }
 
@@ -98,9 +195,13 @@ pub struct HologramPlugin;
 impl Plugin for HologramPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "hologram.wgsl");
-        app.init_resource::<HologramCache>()
+        app.init_resource::<HologramSettings>()
+            .init_resource::<HologramCache>()
             .add_plugins(MaterialPlugin::<HologramMaterial>::default())
-            .add_systems(PostUpdate, (apply_hologram_mode, restore_hologram_mode));
+            .add_systems(
+                PostUpdate,
+                (apply_hologram_mode, restore_hologram_mode, sync_hologram_settings),
+            );
     }
 }
 
@@ -124,6 +225,7 @@ fn apply_hologram_mode(
     hairs: Res<Assets<HairMaterial>>,
     eyes: Res<Assets<EyeMaterial>>,
     garments: Res<Assets<GarmentMaterial>>,
+    settings: Res<HologramSettings>,
     mut holograms: ResMut<Assets<HologramMaterial>>,
     mut cache: ResMut<HologramCache>,
 ) {
@@ -185,7 +287,18 @@ fn apply_hologram_mode(
                     base.alpha_mode = AlphaMode::Add;
                     holograms.add(HologramMaterial {
                         base,
-                        extension: HologramMaterialExt::default(),
+                        extension: HologramMaterialExt {
+                            tint: settings.tint,
+                            projector_hue0: settings.projector_hue0,
+                            projector_hue1: settings.projector_hue1,
+                            projector_hue3: settings.projector_hue3,
+                            scanline_density: settings.scanline_density,
+                            scanline_speed: settings.scanline_speed,
+                            rim_power: settings.rim_power,
+                            intensity: settings.intensity,
+                            core_intensity: settings.core_intensity,
+                            flicker_amount: settings.flicker_amount,
+                        },
                     })
                 })
                 .clone();
@@ -243,6 +356,30 @@ fn restore_hologram_mode(
                     ec.insert(MeshMaterial3d(h.clone()));
                 }
             }
+        }
+    }
+}
+
+fn sync_hologram_settings(
+    settings: Res<HologramSettings>,
+    cache: Res<HologramCache>,
+    mut holograms: ResMut<Assets<HologramMaterial>>,
+) {
+    if !settings.is_changed() {
+        return;
+    }
+    for handle in cache.0.values() {
+        if let Some(mut mat) = holograms.get_mut(handle) {
+            mat.extension.tint = settings.tint;
+            mat.extension.projector_hue0 = settings.projector_hue0;
+            mat.extension.projector_hue1 = settings.projector_hue1;
+            mat.extension.projector_hue3 = settings.projector_hue3;
+            mat.extension.scanline_density = settings.scanline_density;
+            mat.extension.scanline_speed = settings.scanline_speed;
+            mat.extension.rim_power = settings.rim_power;
+            mat.extension.intensity = settings.intensity;
+            mat.extension.core_intensity = settings.core_intensity;
+            mat.extension.flicker_amount = settings.flicker_amount;
         }
     }
 }

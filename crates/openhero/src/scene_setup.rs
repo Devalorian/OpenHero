@@ -36,7 +36,10 @@ pub(crate) fn setup_base(
         },
         DebandDither::Enabled,
         // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
+        // Explicit `DepthPrepass` guarantees live scene depth for soft particles
+        // and depth-tested distortion even when SSAO is toggled off.
         Msaa::Off,
+        bevy::core_pipeline::prepass::DepthPrepass,
         Fxaa::default(),
         ScreenSpaceAmbientOcclusion::default(),
         // Bevy builds the light cluster grid from the previous frame's
@@ -100,6 +103,127 @@ pub(crate) fn setup_base(
         Visibility::Hidden,
         Reticle,
     ));
+}
+
+/// Runtime Depth-of-Field control resource synced to Bevy's `DepthOfField`
+/// component on `MainCamera` (mirrors HeroEngine's `SetDepthOfField` API).
+#[derive(Resource, Debug, Clone)]
+pub(crate) struct CinematicDepthOfField {
+    pub enabled: bool,
+    pub focal_distance: f32,
+    pub aperture_f_stops: f32,
+    pub sensor_height: f32,
+    pub max_circle_of_confusion_diameter: f32,
+}
+
+impl Default for CinematicDepthOfField {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focal_distance: 6.0,
+            aperture_f_stops: 2.8,
+            sensor_height: 0.01866,
+            max_circle_of_confusion_diameter: 32.0,
+        }
+    }
+}
+
+/// Syncs [`CinematicDepthOfField`] changes onto `MainCamera`.
+pub(crate) fn sync_cinematic_dof(
+    mut commands: Commands,
+    dof: Res<CinematicDepthOfField>,
+    cameras: Query<Entity, With<MainCamera>>,
+) {
+    if !dof.is_changed() {
+        return;
+    }
+    for cam in &cameras {
+        if dof.enabled {
+            commands.entity(cam).insert(bevy::post_process::dof::DepthOfField {
+                mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
+                focal_distance: dof.focal_distance.max(0.1),
+                aperture_f_stops: dof.aperture_f_stops.max(0.5),
+                sensor_height: dof.sensor_height.max(0.001),
+                max_circle_of_confusion_diameter: dof.max_circle_of_confusion_diameter.max(1.0),
+                ..default()
+            });
+        } else {
+            commands
+                .entity(cam)
+                .remove::<bevy::post_process::dof::DepthOfField>();
+        }
+    }
+}
+
+/// Cinematic light override resource (`SetCinematicLightData`).
+#[derive(Resource, Debug, Clone)]
+pub(crate) struct CinematicLightData {
+    pub enabled: bool,
+    pub key_direction: Vec3,
+    pub key_color: [f32; 3],
+    pub key_intensity: f32,
+    pub rim_color: [f32; 3],
+    pub rim_intensity: f32,
+    pub ambient_color: [f32; 3],
+    pub ambient_brightness: f32,
+}
+
+impl Default for CinematicLightData {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_direction: Vec3::new(-0.4, -0.7, -0.5).normalize(),
+            key_color: [1.0, 0.96, 0.9],
+            key_intensity: 1.0,
+            rim_color: [0.45, 0.65, 1.0],
+            rim_intensity: 0.5,
+            ambient_color: [0.35, 0.4, 0.5],
+            ambient_brightness: 250.0,
+        }
+    }
+}
+
+/// Applies [`CinematicLightData`] overrides to the character key/rim lights and
+/// camera ambient light while cinematic lighting is enabled.
+pub(crate) fn sync_cinematic_light_data(
+    cine: Res<CinematicLightData>,
+    mut key_lights: Query<
+        (&mut DirectionalLight, &mut Transform),
+        (
+            With<viewer_lighting::CharacterKeyLight>,
+            Without<viewer_lighting::CharacterRimLight>,
+        ),
+    >,
+    mut rim_lights: Query<
+        &mut DirectionalLight,
+        (
+            With<viewer_lighting::CharacterRimLight>,
+            Without<viewer_lighting::CharacterKeyLight>,
+        ),
+    >,
+    mut ambients: Query<&mut AmbientLight, With<MainCamera>>,
+) {
+    if !cine.enabled {
+        return;
+    }
+    let dir = cine.key_direction.normalize_or(Vec3::NEG_Y);
+    for (mut light, mut tf) in &mut key_lights {
+        light.color = Color::srgb(cine.key_color[0], cine.key_color[1], cine.key_color[2]);
+        light.illuminance = (cine.key_intensity * 4_500.0).max(0.0);
+        *tf = Transform::IDENTITY.looking_to(dir, Vec3::Y);
+    }
+    for mut light in &mut rim_lights {
+        light.color = Color::srgb(cine.rim_color[0], cine.rim_color[1], cine.rim_color[2]);
+        light.illuminance = (cine.rim_intensity * 2_500.0).max(0.0);
+    }
+    for mut ambient in &mut ambients {
+        ambient.color = Color::srgb(
+            cine.ambient_color[0],
+            cine.ambient_color[1],
+            cine.ambient_color[2],
+        );
+        ambient.brightness = cine.ambient_brightness.max(0.0);
+    }
 }
 
 /// Builds a wider near-cascade configuration for directional lights so shadows

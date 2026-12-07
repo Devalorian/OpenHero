@@ -626,9 +626,10 @@ pub fn step_fx_instances(
     ),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    (mut soft_materials, mut decal_materials): (
+    (mut soft_materials, mut decal_materials, mut distortion_materials): (
         ResMut<Assets<SoftParticleMaterial>>,
         ResMut<Assets<ProjectorDecalMaterial>>,
+        ResMut<Assets<crate::distortion::DistortionMaterial>>,
     ),
     mut sound_queue: ResMut<FxSoundQueue>,
     mut images: ResMut<Assets<Image>>,
@@ -1751,6 +1752,7 @@ pub fn step_fx_instances(
                                 &mut cache,
                                 &mut meshes,
                                 &mut materials,
+                                &mut distortion_materials,
                                 &mut images,
                                 &bodies,
                                 &places,

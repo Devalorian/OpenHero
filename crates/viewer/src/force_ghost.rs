@@ -28,6 +28,10 @@ pub struct ForceGhostUniform {
     pub transparency: f32,
     pub gaussian_sigma: f32,
     pub sample_count: u32,
+    pub has_gloss_map: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -38,6 +42,10 @@ pub struct ForceGhostMaterialExt {
     pub transparency: f32,
     pub gaussian_sigma: f32,
     pub sample_count: u32,
+    pub has_gloss_map: u32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub gloss_map: Option<Handle<Image>>,
 }
 
 impl Default for ForceGhostMaterialExt {
@@ -48,6 +56,8 @@ impl Default for ForceGhostMaterialExt {
             transparency: 0.65,
             gaussian_sigma: 2.0,
             sample_count: 8,
+            has_gloss_map: 0,
+            gloss_map: None,
         }
     }
 }
@@ -60,6 +70,10 @@ impl From<&ForceGhostMaterialExt> for ForceGhostUniform {
             transparency: ext.transparency,
             gaussian_sigma: ext.gaussian_sigma,
             sample_count: ext.sample_count,
+            has_gloss_map: ext.has_gloss_map,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         }
     }
 }
@@ -172,21 +186,31 @@ fn apply_force_ghost(
             let Ok((std_m, skin_m, hair_m, eye_m, gar_m)) = meshes_q.get(ent) else {
                 continue;
             };
-            let (saved, src_id, base_tex) = if let Some(m) = std_m {
-                let tex = std_mats.get(&m.0).and_then(|s| s.base_color_texture.clone());
-                (SavedFromForceGhost::Standard(m.0.clone()), m.0.id().untyped(), tex)
+            let (saved, src_id, base_tex, gloss_tex) = if let Some(m) = std_m {
+                let s = std_mats.get(&m.0);
+                let tex = s.and_then(|s| s.base_color_texture.clone());
+                let gloss = s.and_then(|s| s.metallic_roughness_texture.clone());
+                (SavedFromForceGhost::Standard(m.0.clone()), m.0.id().untyped(), tex, gloss)
             } else if let Some(m) = skin_m {
-                let tex = skin_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Skin(m.0.clone()), m.0.id().untyped(), tex)
+                let s = skin_mats.get(&m.0);
+                let tex = s.and_then(|s| s.base.base_color_texture.clone());
+                let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
+                (SavedFromForceGhost::Skin(m.0.clone()), m.0.id().untyped(), tex, gloss)
             } else if let Some(m) = hair_m {
-                let tex = hair_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Hair(m.0.clone()), m.0.id().untyped(), tex)
+                let s = hair_mats.get(&m.0);
+                let tex = s.and_then(|s| s.base.base_color_texture.clone());
+                let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
+                (SavedFromForceGhost::Hair(m.0.clone()), m.0.id().untyped(), tex, gloss)
             } else if let Some(m) = eye_m {
-                let tex = eye_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Eye(m.0.clone()), m.0.id().untyped(), tex)
+                let s = eye_mats.get(&m.0);
+                let tex = s.and_then(|s| s.base.base_color_texture.clone());
+                let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
+                (SavedFromForceGhost::Eye(m.0.clone()), m.0.id().untyped(), tex, gloss)
             } else if let Some(m) = gar_m {
-                let tex = garment_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Garment(m.0.clone()), m.0.id().untyped(), tex)
+                let s = garment_mats.get(&m.0);
+                let tex = s.and_then(|s| s.base.base_color_texture.clone());
+                let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
+                (SavedFromForceGhost::Garment(m.0.clone()), m.0.id().untyped(), tex, gloss)
             } else {
                 continue;
             };
@@ -195,6 +219,7 @@ fn apply_force_ghost(
                 .0
                 .entry(src_id)
                 .or_insert_with(|| {
+                    let has_gloss = u32::from(gloss_tex.is_some());
                     ghosts.add(ForceGhostMaterial {
                         base: StandardMaterial {
                             base_color: Color::WHITE,
@@ -210,6 +235,8 @@ fn apply_force_ghost(
                             transparency: settings.transparency,
                             gaussian_sigma: settings.gaussian_sigma,
                             sample_count: settings.gaussian_kernel_sample_count,
+                            has_gloss_map: has_gloss,
+                            gloss_map: gloss_tex,
                         },
                     })
                 })
@@ -323,6 +350,8 @@ fn apply_stealth(
                             transparency: 0.26,
                             gaussian_sigma: 1.5,
                             sample_count: 6,
+                            has_gloss_map: 0,
+                            gloss_map: None,
                         },
                     })
                 })

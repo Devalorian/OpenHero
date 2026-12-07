@@ -200,6 +200,7 @@ pub(super) fn spawn_model_node(
     cache: &mut FxTextureCache,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    distortion_materials: &mut Assets<crate::distortion::DistortionMaterial>,
     images: &mut Assets<Image>,
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
@@ -353,6 +354,62 @@ pub(super) fn spawn_model_node(
     if m.fade_in > 0.005 {
         c0[3] = 0.0;
     }
+
+    let is_distortion_model = res_lower.contains("distort")
+        || res_lower.contains("refract")
+        || res_lower.contains("heatwave")
+        || res_lower.contains("shockwave")
+        || m.materials
+            .iter()
+            .any(|s| s.material_name.to_ascii_lowercase().contains("distort"));
+    let distortion_mat = if is_distortion_model {
+        let primary_tex = cache.texture_masked(
+            m.diffuse_texture.as_deref(),
+            None,
+            install,
+            images,
+        );
+        let second_tex = cache.texture_masked(
+            m.mask_texture.as_deref(),
+            None,
+            install,
+            images,
+        );
+        Some(distortion_materials.add(crate::distortion::DistortionMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgba(
+                    c0[0] * m.tint[0],
+                    c0[1] * m.tint[1],
+                    c0[2] * m.tint[2],
+                    c0[3] * m.tint[3],
+                ),
+                base_color_texture: primary_tex,
+                specular_transmission: 0.9,
+                ior: 1.08,
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                cull_mode: None,
+                ..default()
+            },
+            extension: crate::distortion::DistortionExt {
+                pan: Vec2::new(m.uv_scroll[0], m.uv_scroll[1]),
+                rot_speed: 0.4,
+                uv_scale: 1.0,
+                strength: 1.0,
+                alpha_max: (c0[3] * m.tint[3]).clamp(0.15, 1.0),
+                fresnel_hue0: Vec4::new(
+                    c0[0] * m.tint[0],
+                    c0[1] * m.tint[1],
+                    c0[2] * m.tint[2],
+                    1.0,
+                ),
+                has_second_map: u32::from(second_tex.is_some()),
+                second_map: second_tex,
+            },
+        }))
+    } else {
+        None
+    };
 
     let mut build_mat = |diffuse: Option<&str>,
                          mask: Option<&str>,
@@ -575,7 +632,10 @@ pub(super) fn spawn_model_node(
                     additive: primary_additive,
                     material: Some(primary_mat.clone()),
                     decal_material: None,
-                    batched_mesh: if mesh_list.len() == 1 && parent_ent.is_none() {
+                    batched_mesh: if distortion_mat.is_none()
+                        && mesh_list.len() == 1
+                        && parent_ent.is_none()
+                    {
                         Some(mesh_list[0].1.clone())
                     } else {
                         None
@@ -601,9 +661,21 @@ pub(super) fn spawn_model_node(
                 initialized: false,
             });
         }
-        if !(mesh_list.len() == 1 && parent_ent.is_none()) {
+        if !(distortion_mat.is_none() && mesh_list.len() == 1 && parent_ent.is_none()) {
             let mut animated_extra_slots: HashSet<String> = HashSet::new();
             for (mat_name, mesh) in &mesh_list {
+                if let Some(ref dmat) = distortion_mat {
+                    let child = commands
+                        .spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(dmat.clone()),
+                            Transform::IDENTITY,
+                            NotShadowCaster,
+                        ))
+                        .id();
+                    try_add_child(commands, root, child);
+                    continue;
+                }
                 let mat_key = mat_name.trim().to_ascii_lowercase();
                 let chosen = slot_mats
                     .iter()

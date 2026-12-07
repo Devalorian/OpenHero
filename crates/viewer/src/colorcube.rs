@@ -41,13 +41,41 @@ pub struct ColorCube {
     pub lut_b: Handle<Image>,
 }
 
-/// Uniform parameters for blending and strength, attached beside [`ColorCube`].
+/// Post-process colorblind compensation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ColorblindMode {
+    #[default]
+    Off = 0,
+    Protanopia = 1,
+    Deuteranopia = 2,
+    Tritanopia = 3,
+}
+
+/// Global colorblind post-process settings synced into [`ColorCubeParams`].
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct ColorblindSettings {
+    pub mode: ColorblindMode,
+    pub strength: f32,
+}
+
+impl Default for ColorblindSettings {
+    fn default() -> Self {
+        Self {
+            mode: ColorblindMode::Off,
+            strength: 1.0,
+        }
+    }
+}
+
+/// Uniform parameters for blending, strength, and colorblind post-processing,
+/// attached beside [`ColorCube`].
 #[derive(Component, Clone, Copy, Debug, Default, ShaderType, ExtractComponent)]
 pub struct ColorCubeParams {
     pub blend: f32,
     pub strength: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
+    pub colorblind_mode: u32,
+    pub colorblind_strength: f32,
 }
 
 impl ColorCubeParams {
@@ -55,8 +83,8 @@ impl ColorCubeParams {
         Self {
             blend,
             strength,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            colorblind_mode: 0,
+            colorblind_strength: 0.0,
         }
     }
 }
@@ -107,11 +135,13 @@ pub struct ColorCubePlugin;
 impl Plugin for ColorCubePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "colorcube.wgsl");
-        app.add_plugins((
-            ExtractComponentPlugin::<ColorCube>::default(),
-            ExtractComponentPlugin::<ColorCubeParams>::default(),
-            UniformComponentPlugin::<ColorCubeParams>::default(),
-        ));
+        app.init_resource::<ColorblindSettings>()
+            .add_plugins((
+                ExtractComponentPlugin::<ColorCube>::default(),
+                ExtractComponentPlugin::<ColorCubeParams>::default(),
+                UniformComponentPlugin::<ColorCubeParams>::default(),
+            ))
+            .add_systems(PostUpdate, sync_colorblind_params);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -137,6 +167,21 @@ impl Plugin for ColorCubePlugin {
                     .after(Core3dSystems::PostProcess)
                     .before(ui_pass),
             );
+    }
+}
+
+fn sync_colorblind_params(
+    settings: Res<ColorblindSettings>,
+    mut params: Query<&mut ColorCubeParams>,
+) {
+    if !settings.is_changed() {
+        return;
+    }
+    let mode = settings.mode as u32;
+    let strength = settings.strength.clamp(0.0, 1.0);
+    for mut p in &mut params {
+        p.colorblind_mode = mode;
+        p.colorblind_strength = strength;
     }
 }
 

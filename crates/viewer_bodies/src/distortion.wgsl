@@ -10,6 +10,10 @@
     mesh_view_bindings::{globals, view},
 }
 
+#ifdef DEPTH_PREPASS
+#import bevy_pbr::prepass_utils::prepass_depth
+#endif
+
 struct DistortionUniform {
     pan_xy_rot_z_scale_w: vec4<f32>,
     strength_alpha_max: vec4<f32>,
@@ -53,15 +57,46 @@ fn fragment(
         mask_val = textureSample(dist_map2_tex, dist_map2_sampler, rot_uv).a;
     }
 
+    var depth_fade = 1.0;
+#ifdef DEPTH_PREPASS
+    let scene_z = prepass_depth(vertex_output.position, 0u);
+    // Reverse-Z: larger Z is closer to the camera. Discard occluded fragments and
+    // softly attenuate distortion right at solid-geometry intersections.
+    if vertex_output.position.z < scene_z {
+        discard;
+    }
+    let z_diff = max(vertex_output.position.z - scene_z, 0.0);
+    depth_fade = smoothstep(0.0, 0.0025, z_diff);
+#endif
+
     let n = normalize(vertex_output.world_normal);
     let v = normalize(view.world_position - vertex_output.world_position.xyz);
     let fresnel = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 2.0);
-    let alpha = clamp(base.a * mask_val * dist_ext.strength_alpha_max.y * (0.35 + 0.65 * fresnel), 0.0, 1.0);
+    let alpha = clamp(
+        base.a * mask_val * dist_ext.strength_alpha_max.y * (0.35 + 0.65 * fresnel) * depth_fade,
+        0.0,
+        1.0,
+    );
     if alpha < 0.0078125 {
         discard;
     }
     let shimmer = (base.rgb * 2.0 - vec3<f32>(1.0)) * dist_ext.strength_alpha_max.x;
-    let tint = dist_ext.fresnel_hue0.rgb * (0.5 + 0.5 * fresnel) + abs(shimmer) * 0.35;
-    out.color = vec4<f32>(tint, alpha);
+    var refracted = dist_ext.fresnel_hue0.rgb * (0.5 + 0.5 * fresnel) + abs(shimmer) * 0.35;
+#ifdef SCREEN_SPACE_TRANSMISSION
+    let screen_uv = clamp(
+        vertex_output.position.xy / max(view.viewport.zw, vec2<f32>(1.0, 1.0))
+            + shimmer.xy * 0.035 * alpha,
+        vec2<f32>(0.001, 0.001),
+        vec2<f32>(0.999, 0.999),
+    );
+    let bg = textureSampleLevel(
+        bevy_pbr::mesh_view_bindings::view_transmission_texture,
+        bevy_pbr::mesh_view_bindings::view_transmission_sampler,
+        screen_uv,
+        0.0,
+    ).rgb;
+    refracted = mix(bg, bg + refracted * 0.35, clamp(fresnel * 0.65 + 0.15, 0.0, 1.0));
+#endif
+    out.color = vec4<f32>(refracted, alpha);
     return out;
 }

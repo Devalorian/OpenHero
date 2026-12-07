@@ -311,11 +311,20 @@ fn main() {
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
+    .init_resource::<scene_setup::CinematicDepthOfField>()
+    .init_resource::<scene_setup::CinematicLightData>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
     .add_systems(Startup, (setup_base, choose_start).chain())
-    .add_systems(Update, story_start_progress)
+    .add_systems(
+        Update,
+        (
+            story_start_progress,
+            scene_setup::sync_cinematic_dof,
+            scene_setup::sync_cinematic_light_data,
+        ),
+    )
     .add_systems(
         AreaStartup,
         (
