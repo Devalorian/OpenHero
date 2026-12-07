@@ -38,6 +38,7 @@ enum Command {
     Effect(u32, Option<crate::game::Effect>),
     CastTimer(u32, Option<crate::game::Timer>),
     Mouse(crate::Mouse),
+    Typing(crate::Typing),
     Profile(Option<String>),
     Scale(f64),
     Options(crate::OpenHeroOptions),
@@ -264,6 +265,11 @@ impl HudThread {
         let _ = self.commands.send(Command::Mouse(input));
     }
 
+    /// Pass typing to the HUD's focused text field.
+    pub fn type_text(&self, typing: crate::Typing) {
+        let _ = self.commands.send(Command::Typing(typing));
+    }
+
     /// Switch the HUD to `"default"` (`None`) or a saved profile XML (`Some`).
     pub fn set_profile(&self, xml: Option<String>) {
         let _ = self.commands.send(Command::Profile(xml));
@@ -448,6 +454,10 @@ fn run(
                         hud.mouse_hits_stage()
                     };
                     cursor_over.store(over, Ordering::Relaxed);
+                }
+                Ok(Command::Typing(typing)) => {
+                    hud.type_text(typing);
+                    discrete_event = true;
                 }
                 Ok(Command::Profile(xml)) => {
                     hud.apply_profile("default");

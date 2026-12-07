@@ -1995,6 +1995,8 @@ mod tests {
                         mark: "NPC1".into(),
                     },
                 )],
+                holocalls: vec![],
+                postures: vec![],
             }],
             ..Default::default()
         };

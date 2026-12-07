@@ -894,7 +894,13 @@ pub fn parse_image_address(address: &str) -> Option<(String, Option<(u32, u32)>)
     let (path, size) = match rest.rsplit_once(':') {
         Some((path, size)) => {
             let (w, h) = size.split_once(',')?;
-            let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+            // A loader sized by layout asks for fractions (`98.75,98.7`);
+            // the picture is made at the nearest whole size.
+            let whole = |v: &str| -> Option<u32> {
+                let v: f64 = v.trim().parse().ok()?;
+                (v.is_finite() && v >= 0.0).then(|| v.round() as u32)
+            };
+            let (w, h) = (whole(w)?, whole(h)?);
             (
                 path,
                 (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
@@ -979,6 +985,10 @@ mod image_tests {
         assert_eq!(
             parse_image_address("img://rtt_uitarget"),
             Some(("rtt_uitarget".into(), None))
+        );
+        assert_eq!(
+            parse_image_address("img://gfx/icons/larger/species_human.dds:98.75,98.7"),
+            Some(("gfx/icons/larger/species_human.dds".into(), Some((99, 99))))
         );
         assert_eq!(parse_image_address("gfx/icons/a.dds"), None);
         assert_eq!(parse_image_address("img://"), None);

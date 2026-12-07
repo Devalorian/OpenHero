@@ -774,7 +774,10 @@ pub(crate) fn hud(
     if let Some(enemies) = enemy_picker.as_deref() {
         model.picker = Some(spawner::pick_list(enemies));
     }
-    model.creator = creating.as_deref().map(creator::CreatorScreen::panel);
+    model.creator = creating
+        .as_deref()
+        .filter(|_| !creator::swtor_screen())
+        .map(creator::CreatorScreen::panel);
     hud::apply(
         &model,
         &mut text,

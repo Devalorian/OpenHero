@@ -1092,7 +1092,7 @@ fn pointer(
     // Slot clicks and preference changes the HUD sent back.
     for (name, args) in o.thread.take_commands() {
         // Character select's own (`cssSelect`, `login`, ...) go to it.
-        if crate::charselect::take_command(&name, &args) {
+        if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
             continue;
         }
         let first = args.first().and_then(|v| match v {
@@ -3290,8 +3290,9 @@ fn step_aside(
     if !overlay.shown {
         return;
     }
+    // SWTOR's own creator is this HUD.
     let want = if !game.flash_prefs_open
-        && (creating.is_some()
+        && ((creating.is_some() && !crate::creator::swtor_screen())
             || picker.is_some()
             || picking.is_some()
             || main_menu.is_some_and(|m| m.open && !m.in_prefs)

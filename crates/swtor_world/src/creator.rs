@@ -1228,6 +1228,47 @@ impl Creator {
         Outcome::Changed
     }
 
+    /// Sets the body type (a place in [`BODY_TYPES`]), keeping every pick
+    /// inside the new body's options, as a step of the body row does.
+    pub fn set_body(&mut self, body: usize) {
+        self.body = body % BODY_TYPES.len();
+        self.clamp();
+    }
+
+    /// Sets the species (a place in [`SPECIES`]) at once, starting from its
+    /// default face: for a screen that asks before it calls this.
+    pub fn set_species(&mut self, species: usize) {
+        let species = species % SPECIES.len();
+        if species != self.species {
+            self.apply_species(species);
+        }
+    }
+
+    /// How many choices a part has for the current body and species,
+    /// counting "none" for a part the character may go without.
+    pub fn part_count(&self, part: Part) -> usize {
+        self.options_cached(part).0.len() + usize::from(part.optional())
+    }
+
+    /// The part's choice, as a place among [`Creator::part_count`]'s.
+    pub fn pick(&self, part: Part) -> usize {
+        self.picks[part.position()]
+    }
+
+    /// Chooses a part's option by its place among [`Creator::part_count`]'s;
+    /// a place past the end takes the last.
+    pub fn set_pick(&mut self, part: Part, pick: usize) {
+        self.refresh_options_cache();
+        let count = self.part_count(part);
+        if count == 0 {
+            return;
+        }
+        self.picks[part.position()] = pick.min(count - 1);
+        if part == Part::Head {
+            self.variant = 0;
+        }
+    }
+
     /// A random face for the current body type and species: every part,
     /// the head's variant and the outfit stay within their options.
     pub fn randomise(&mut self) {
@@ -1831,6 +1872,24 @@ mod tests {
         assert_eq!(fresh.chosen(Part::Head).unwrap().id, 11);
         assert!(fresh.chosen(Part::Hair).is_none());
         assert_eq!(fresh.record(), record);
+    }
+
+    #[test]
+    fn a_screen_can_set_the_body_and_each_pick_directly() {
+        let mut c = creator();
+        let heads = c.part_count(Part::Head);
+        assert_eq!(heads, 2);
+        c.set_pick(Part::Head, 1);
+        assert_eq!(c.pick(Part::Head), 1);
+        assert_eq!(c.chosen(Part::Head).unwrap().id, 11);
+        // A place past the end takes the last; hair counts its "none".
+        c.set_pick(Part::Head, 9);
+        assert_eq!(c.pick(Part::Head), heads - 1);
+        assert_eq!(c.part_count(Part::Hair), c.options(Part::Hair).0.len() + 1);
+        c.set_pick(Part::Hair, 0);
+        assert!(c.chosen(Part::Hair).is_none());
+        c.set_body(c.body + BODY_TYPES.len());
+        assert!(c.pick(Part::Head) < c.part_count(Part::Head).max(1));
     }
 
     #[test]

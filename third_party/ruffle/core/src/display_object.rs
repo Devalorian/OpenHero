@@ -1471,7 +1471,7 @@ fn render_self_with_scaling_grid<'gc>(
                 perspective_projection: None,
                 tz: 0.0,
             });
-            this.render_self(context);
+            render_scale9_pass(this, context, container::Scale9Pass::Shapes);
             context.transform_stack.pop();
 
             context.commands.deactivate_mask();
@@ -1481,6 +1481,30 @@ fn render_self_with_scaling_grid<'gc>(
     }
 
     context.transform_stack.pop();
+    // The clip's other children (clips, text) scale normally, as in Flash:
+    // with the clip's whole transform, not through the slices.
+    if this.as_container().is_some() {
+        render_scale9_pass(this, context, container::Scale9Pass::Children);
+    }
+}
+
+/// Renders `this` with only one kind of its children (see
+/// [`container::SCALE9_PASS`]).
+fn render_scale9_pass<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    pass: container::Scale9Pass,
+) {
+    let before = container::SCALE9_PASS.with(|p| p.replace((this.as_ptr() as usize, pass)));
+    if pass == container::Scale9Pass::Children {
+        // Only the children: the clip's own drawing was in the slices.
+        if let Some(c) = this.as_container() {
+            c.render_children(context);
+        }
+    } else {
+        this.render_self(context);
+    }
+    container::SCALE9_PASS.with(|p| p.set(before));
 }
 
 #[enum_trait_object(

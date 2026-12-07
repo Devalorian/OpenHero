@@ -106,6 +106,8 @@ pub const HUD_ROOT: &str = "ui_hud";
 /// The front end's character select: the character list, Play, Create,
 /// Delete and the origin stories, over the 3D scene behind it.
 pub const CHARACTER_SELECT_ROOT: &str = "bwaui_character_select";
+/// The front end's character creator: Allegiance, Origin and Customize.
+pub const CHARACTER_CREATE_ROOT: &str = "bwaui_character_create";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 /// Live OpenHero option values mirrored into SWTOR's `PreferencesWindow`
@@ -713,6 +715,64 @@ pub const FORWARDED: &[&str] = &[
     "ccsRotate",
 ];
 
+/// Whether the host acts on a command: one in [`FORWARDED`], or any of the
+/// character creator's (`ccs...`, and its class picks).
+fn forwarded(name: &str) -> bool {
+    FORWARDED.contains(&name)
+        || name.starts_with("ccs")
+        || matches!(name, "cmdSetFaction" | "cmdSetGender" | "cmdSetClass" | "cmdSetAdvClass")
+}
+
+/// Answers the host sets for calls nothing else answers, such as the
+/// character creator's `cmdGetClassesInfo`. A call is looked up as
+/// `name:first argument` first (`cmdGetClassDetails:3`), then by its name.
+static ANSWERS: std::sync::Mutex<Option<HashMap<String, Value>>> = std::sync::Mutex::new(None);
+
+/// Sets the answer to a call (see [`ANSWERS`]); `Value::Undefined` clears it.
+pub fn set_answer(key: &str, value: Value) {
+    if let Ok(mut slot) = ANSWERS.lock() {
+        let map = slot.get_or_insert_with(HashMap::new);
+        if matches!(value, Value::Undefined) {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), value);
+        }
+    }
+}
+
+/// A host function asked first for every call, on the HUD's own thread,
+/// as the movie makes it: for answers that follow what the movie just did,
+/// such as the creator's styles after it picks a class.
+type Answerer = Box<dyn FnMut(&str, &[Value]) -> Option<Value> + Send>;
+static ANSWERER: std::sync::Mutex<Option<Answerer>> = std::sync::Mutex::new(None);
+
+/// Sets the host function asked before anything else answers a call.
+pub fn set_answerer(answerer: impl FnMut(&str, &[Value]) -> Option<Value> + Send + 'static) {
+    if let Ok(mut slot) = ANSWERER.lock() {
+        *slot = Some(Box::new(answerer));
+    }
+}
+
+fn host_answer(name: &str, args: &[Value]) -> Option<Value> {
+    if let Ok(mut slot) = ANSWERER.lock()
+        && let Some(answer) = slot.as_mut().and_then(|f| f(name, args))
+    {
+        return Some(answer);
+    }
+    let slot = ANSWERS.lock().ok()?;
+    let map = slot.as_ref()?;
+    let first = match args.first() {
+        Some(Value::Number(n)) => Some(format!("{n}")),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Bool(b)) => Some(format!("{b}")),
+        _ => None,
+    };
+    first
+        .and_then(|f| map.get(&format!("{name}:{f}")))
+        .or_else(|| map.get(name))
+        .cloned()
+}
+
 /// What the front end's character select asks the game for besides its
 /// list of characters: the account's slots, the legacy name and the eight
 /// origin stories. The host sets it ([`set_front_end`]) before the list.
@@ -755,6 +815,18 @@ fn chosen_root() -> &'static str {
     ROOT.lock().map(|r| *r).unwrap_or(HUD_ROOT)
 }
 
+/// Typing for the HUD's text fields, such as the character creator's
+/// name: a character, or an editing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typing {
+    Char(char),
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Enter,
+}
+
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mouse {
@@ -790,8 +862,11 @@ impl Bridge {
         {
             eprintln!("flash call: {name} {args:?}");
         }
-        if FORWARDED.contains(&name) {
+        if forwarded(name) {
             self.commands.push((name.to_string(), args.to_vec()));
+        }
+        if let Some(answer) = host_answer(name, args) {
+            return answer;
         }
         let number = |i: usize| match args.get(i) {
             Some(Value::Number(n)) => Some(*n),
@@ -1480,18 +1555,19 @@ impl FlashHud {
         let executor = NullExecutor::new();
         let navigator =
             NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
+        let front_end = root_name == CHARACTER_SELECT_ROOT;
         // Character select is laid out by Scaleform's measure of a clip, which
         // leaves hidden children out: the selected row's collapsed status
         // window would otherwise count its hidden 320-pixel text and stretch
         // the row's end cap far to the left. The in-game HUD keeps Flash's.
         ruffle_core::loader::SCALEFORM_VISIBLE_BOUNDS.store(
-            root_name == CHARACTER_SELECT_ROOT,
+            front_end,
             std::sync::atomic::Ordering::Relaxed,
         );
         // Its selected row's glow is additive inside a filtered group, and
         // Scaleform lets it brighten the name and icon under it.
         ruffle_core::loader::SCALEFORM_ADDITIVE_GROUPS.store(
-            root_name == CHARACTER_SELECT_ROOT,
+            front_end,
             std::sync::atomic::Ordering::Relaxed,
         );
         let root = game
@@ -1868,7 +1944,29 @@ impl FlashHud {
                 let width = (b.x_max - b.x_min).to_pixels().max(0.0);
                 let height = (b.y_max - b.y_min).to_pixels().max(0.0);
 
-                let text = d.as_edit_text().map(|et| et.text().to_string()).filter(|t| !t.trim().is_empty());
+                let mut text = d
+                    .as_edit_text()
+                    .map(|et| et.text().to_string())
+                    .filter(|t| !t.trim().is_empty());
+                // `OPENHERO_UI_FONTS=1`: each text's font and colour too.
+                if std::env::var_os("OPENHERO_UI_FONTS").is_some()
+                    && let (Some(et), Some(t)) = (d.as_edit_text(), text.as_mut())
+                {
+                    let f = et.text_format(0, t.chars().count().max(1));
+                    let (w, h) = et.measure_text(ctx);
+                    t.push_str(&format!(
+                        " [font {:?} size {:?} colour {:?} device {}                          measured {}x{} hscroll {} scroll {} char0 {:?}]",
+                        f.font.map(|f| f.to_string()),
+                        f.size,
+                        f.color,
+                        et.is_device_font(),
+                        w.to_pixels(),
+                        h.to_pixels(),
+                        et.hscroll(),
+                        et.scroll(),
+                        et.char_bounds(0)
+                    ));
+                }
                 let clickable = d.as_movie_clip().is_some_and(|m| {
                     m.is_button_mode(ctx) || m.has_press_handler(ctx) || m.forced_button_mode()
                 }) || d.as_avm1_button().is_some();
@@ -2166,6 +2264,22 @@ impl FlashHud {
     }
 
     /// Pass mouse input to the HUD, so its buttons hover, press and click.
+    /// Typing into the text field that has the focus.
+    pub fn type_text(&mut self, typing: Typing) {
+        use ruffle_core::events::{PlayerEvent, TextControlCode};
+        let event = match typing {
+            Typing::Char(c) => PlayerEvent::TextInput { codepoint: c },
+            Typing::Backspace => PlayerEvent::TextControl { code: TextControlCode::Backspace },
+            Typing::Delete => PlayerEvent::TextControl { code: TextControlCode::Delete },
+            Typing::Left => PlayerEvent::TextControl { code: TextControlCode::MoveLeft },
+            Typing::Right => PlayerEvent::TextControl { code: TextControlCode::MoveRight },
+            Typing::Enter => PlayerEvent::TextControl { code: TextControlCode::Enter },
+        };
+        if let Ok(mut player) = self.player.lock() {
+            player.handle_event(event);
+        }
+    }
+
     pub fn mouse(&mut self, input: Mouse) {
         use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
         let button = |right: bool| {

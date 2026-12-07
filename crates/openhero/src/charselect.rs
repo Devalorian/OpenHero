@@ -368,6 +368,7 @@ fn launch(toon: &Toon) -> bool {
         "OPENHERO_STORY",
         "OPENHERO_CHARSELECT_TOON",
         "OPENHERO_CREATE",
+        "OPENHERO_CHARCREATE",
         "OPENHERO_PLAYER",
     ] {
         command.env_remove(key);
@@ -438,6 +439,13 @@ pub(crate) fn prepare() {
         .and_then(|id| toons.iter().find(|t| t.id == id))
         .or(toons.first());
     let class = toon.map_or("jedi_knight", |t| t.class.as_str());
+    if let Ok(mut shown) = SHOWN.lock() {
+        *shown = toon.map(|t| t.id);
+    }
+    // Create restarts into SWTOR's creator, on the same ship.
+    if crate::ccs::prepare(class_info(class).ship) {
+        return;
+    }
     // SAFETY: this runs at the top of `main`, before the app (or anything
     // else of ours) starts a thread that could read the environment.
     unsafe {
@@ -446,9 +454,6 @@ pub(crate) fn prepare() {
         if let Some(record) = toon.and_then(Toon::record) {
             std::env::set_var("OPENHERO_PLAYER", record);
         }
-    }
-    if let Ok(mut shown) = SHOWN.lock() {
-        *shown = toon.map(|t| t.id);
     }
     // The movie asks for the slots, the legacy and the origin stories as it
     // loads, before the list is sent.
@@ -573,6 +578,74 @@ fn text(v: Option<&Value>) -> Option<String> {
 }
 
 /// Restarts into character select showing `id`, on its ship.
+/// Restarts into SWTOR's character creator ([`crate::ccs`]), coming back
+/// to the character shown now if it is left.
+fn start_creator() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_PLAYER",
+        "OPENHERO_CLASS",
+        "OPENHERO_STORY",
+        "OPENHERO_TOON",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("OPENHERO_CHARCREATE", "1");
+    if let Some(id) = SHOWN.lock().ok().and_then(|s| *s) {
+        command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
+    }
+    command.spawn().is_ok()
+}
+
+/// Leaves the creator for character select, on the character shown
+/// before it opened.
+pub(crate) fn restart_to_select() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_PLAYER",
+        "OPENHERO_CLASS",
+        "OPENHERO_STORY",
+        "OPENHERO_CHARCREATE",
+    ] {
+        command.env_remove(key);
+    }
+    command.spawn().is_ok()
+}
+
+/// Adds a character made in the creator to the list, under `name`, with
+/// `look` (a saved look's text) as theirs, and starts their story.
+pub(crate) fn create_and_launch(name: &str, class: &str, look: &str) -> Result<(), String> {
+    let dir = roster_dir().ok_or("no settings folder")?;
+    let toons = roster();
+    if toons.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+        return Err(format!("{name} is taken"));
+    }
+    let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let path = dir.join(format!("{id}.look"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("# {name}, made in the character creator.
+{look}")).map_err(|e| e.to_string())?;
+    let class = if CLASSES.iter().any(|i| i.key == class) { class } else { "jedi_knight" };
+    let toon = Toon {
+        id,
+        name: name.to_string(),
+        class: class.to_string(),
+        level: 1,
+        planet: class_info(class).planet.to_string(),
+        look: Some(path.clone()),
+        played: now(),
+        area: None,
+        at: None,
+    };
+    save(&toon);
+    eprintln!("character select: created {} ({class}) as {}", toon.name, path.display());
+    if launch(&toon) { Ok(()) } else { Err("could not start the game".into()) }
+}
+
 fn restart_showing(id: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
@@ -661,10 +734,14 @@ pub(crate) fn act(
                 }
             }
             "ccsCreate" | "create" => {
-                // The New Game flow: pick a class, then the creator, whose
-                // save adds the character to this list.
-                menu.open = true;
-                menu.choosing_story = true;
+                // SWTOR's creator, in a run of its own; its Play adds the
+                // character to this list and starts them.
+                if start_creator() {
+                    exit.write(AppExit::Success);
+                } else {
+                    menu.open = true;
+                    menu.choosing_story = true;
+                }
             }
             "cssDelete" => {
                 let name = text(args.first()).unwrap_or_default();
@@ -804,7 +881,7 @@ const THEME_SOURCE: u32 = 128_460_524;
 /// select is up, over and over.
 pub(crate) fn theme(mut music: ResMut<viewer_music::MusicPlayer>) {
     const LABEL: &str = "character select";
-    if !active() || music.bank.is_none() {
+    if !(active() || crate::ccs::active()) || music.bank.is_none() {
         return;
     }
     if music.zone_label.as_deref() != Some(LABEL) {

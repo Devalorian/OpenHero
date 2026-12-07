@@ -1850,18 +1850,34 @@ pub fn dress_unit(
             Some(r) => (true, r),
             None => (false, weapon_record.as_str()),
         };
-        let mut w = catalog
-            .fields_by_name(install, rec_name)
-            .ok()
-            .map(|record| {
-                viewer::appearance::weapon_meshes_for_record(
-                    install,
-                    catalog,
-                    &record,
-                    &outfit.body_type,
-                )
-            })
-            .unwrap_or_default();
+        // `item:<id>`: an `itm.` record's own weapon, such as the
+        // character creator's preview weapon for a style.
+        let mut w = if let Some(id) = rec_name.strip_prefix("item:").and_then(|i| i.parse::<u64>().ok()) {
+            let path = swtor_world::appearance::weapon_mesh_from_item(install, catalog, id);
+            let melee = path.as_deref().is_some_and(|p| {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                name.contains("saber") || name.contains("vibro") || name.contains("electrostaff")
+            });
+            swtor_world::appearance::WeaponMeshes {
+                melee: path.clone().filter(|_| melee),
+                blade: (melee && path.as_deref().is_some_and(|p| p.contains("saber"))).then_some([0.25, 0.45, 1.0]),
+                ranged: path.filter(|_| !melee),
+                ..Default::default()
+            }
+        } else {
+            catalog
+                .fields_by_name(install, rec_name)
+                .ok()
+                .map(|record| {
+                    viewer::appearance::weapon_meshes_for_record(
+                        install,
+                        catalog,
+                        &record,
+                        &outfit.body_type,
+                    )
+                })
+                .unwrap_or_default()
+        };
         if dual {
             if w.melee.is_some() && w.melee_offhand.is_none() {
                 w.melee_offhand = w.melee.clone();
