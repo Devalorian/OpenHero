@@ -896,7 +896,7 @@ const THEME_SOURCE: u32 = 128_460_524;
 /// select is up, over and over.
 pub(crate) fn theme(mut music: ResMut<viewer_music::MusicPlayer>) {
     const LABEL: &str = "character select";
-    if !(active() || crate::ccs::active()) || music.bank.is_none() {
+    if !(active() || crate::ccs::active()) || music.bank.is_none() || crate::ccs::crawling() {
         return;
     }
     if music.zone_label.as_deref() != Some(LABEL) {

@@ -1191,7 +1191,15 @@ fn show(screen: &mut creator::CreatorScreen, d: &Draft, now: f32) {
             }
         })
         .unwrap_or_default();
-    screen.record_override = Some(d.record(&gear));
+    let record = d.record(&gear);
+    if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+        eprintln!(
+            "character creator: dressing {:?} in {} slot(s)",
+            record.body,
+            record.slots.len()
+        );
+    }
+    screen.record_override = Some(record);
     screen.touch(now);
 }
 
@@ -1322,6 +1330,9 @@ pub(crate) fn act(
             "ccsRotate" => {
                 let by = first.unwrap_or(0.0) as f32;
                 TURN.store_f32((TURN.load_f32() + by).rem_euclid(std::f32::consts::TAU));
+                if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+                    eprintln!("character creator: turned by {by}, now {:.2} rad", TURN.load_f32());
+                }
             }
             "ccsZoomIn" | "ccsZoomOut" => ZOOM.store(name == "ccsZoomIn", Ordering::Relaxed),
             // Play Voice: one of the class's lines in the chosen gender's
@@ -1731,6 +1742,7 @@ pub(crate) fn film(
     time: Res<Time>,
     mut glide: Local<Option<Glide>>,
     mut aimed: Local<Option<(u32, u32, u32, bool)>>,
+    mut logged_facing: Local<Option<usize>>,
 ) {
     let (true, Some(screen)) = (active(), screen.as_deref_mut()) else {
         return;
@@ -1794,6 +1806,18 @@ pub(crate) fn film(
         if let Some(facing) = g.to.facing {
             game.facing = (facing_angle(facing) + style_turn(&p) + TURN.load_f32())
                 .rem_euclid(std::f32::consts::TAU);
+            if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() && *logged_facing != Some(p.style) {
+                *logged_facing = Some(p.style);
+                let to_camera = g.to.stand.map(|at| Vec3::from(g.to.shot.eye) - at);
+                eprintln!(
+                    "character creator: {} faces {:.0} deg (mark {:.0}, style {:.0}); camera lies at {:?} deg",
+                    STYLES[p.style].key,
+                    game.facing.to_degrees(),
+                    facing_angle(facing).to_degrees(),
+                    style_turn(&p).to_degrees(),
+                    to_camera.map(|d| facing_angle(d.to_array()).to_degrees().round())
+                );
+            }
         }
     }
 }
@@ -2000,6 +2024,34 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `style:<key>`: a combat style, as its tile would pick it
+        // (`style:powertech`).
+        "style" => {
+            if let Some(i) = STYLES.iter().position(|st| st.key == arg) {
+                with_picks(|p| p.style = i);
+            }
+            *until = now + 0.5;
+        }
+        // `ask:<call>,<number>,...`: what the host answers the movie's
+        // call, logged (`ask:cmdGetRandomName`).
+        "ask" => {
+            let mut parts = arg.split(',').map(str::trim);
+            if let Some(call) = parts.next().filter(|c| !c.is_empty()) {
+                let args: Vec<Value> = parts.filter_map(|v| v.parse().ok()).map(Value::Number).collect();
+                eprintln!("character creator script: {call} answers {:?}", answer(call, &args));
+            }
+            *until = now + 0.5;
+        }
+        // `crawl:<origin key>`: the origin's opening crawl, for no saved
+        // character (to watch it without making one).
+        "crawl" => {
+            if let Some(o) = ORIGINS.iter().find(|o| o.key == arg)
+                && let Ok(mut c) = CRAWL.lock()
+            {
+                *c = Some((u32::MAX, o.key));
+            }
+            *until = now + 0.5;
+        }
         // `species:<key>`: the current origin's row for that species, as
         // its tile would pick it (`species:nautolan`).
         "species" => {
@@ -2105,6 +2157,8 @@ pub(crate) struct Showing {
     body: Option<Entity>,
     started: f32,
     events: Vec<(f32, Cue)>,
+    /// Every effect cue of the script, to start again on a new body.
+    effects: Vec<(f32, Cue)>,
     moves: Vec<Move>,
 }
 
@@ -2132,6 +2186,7 @@ fn perform(anim: &mut viewer_bodies::CutsceneAnim, moves: &[Move]) {
     }
 }
 
+#[derive(Clone)]
 enum Cue {
     Fx(String),
     Sound(String),
@@ -2191,10 +2246,14 @@ pub(crate) fn preview(
     }
     let key = (p.style, p.gender);
     if showing.key == Some(key) && showing.body != Some(entity) {
-        // Dressed again (a new weapon): the same moves on the new body.
+        // Dressed again (a new weapon): the same moves on the new body,
+        // from the start, and its effects with them (they were on the old
+        // body's bones, which went with it). The sounds have played.
         showing.body = Some(entity);
         commands.entity(entity).insert(viewer_bodies::DrawnForShow);
         perform(&mut body.cutscene_anim, &showing.moves);
+        showing.started = now;
+        showing.events = showing.effects.clone();
     }
     if showing.key != Some(key) {
         showing.body = Some(entity);
@@ -2309,6 +2368,12 @@ pub(crate) fn preview(
                 None => showing.events.push((t, Cue::Fx(fx.fx.clone()))),
             }
         }
+        showing.effects = showing
+            .events
+            .iter()
+            .filter(|(_, c)| matches!(c, Cue::Fx(_)))
+            .cloned()
+            .collect();
         eprintln!(
             "character creator: {name} ({epp}) plays {} move(s), {} cue(s) over {at:.1} s",
             last + 1,
@@ -2400,6 +2465,14 @@ pub(crate) fn preview(
 /// class.
 static CRAWL: Mutex<Option<(u32, &'static str)>> = Mutex::new(None);
 
+/// Set while an opening crawl plays.
+static CRAWLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an opening crawl is playing: the front end's theme waits.
+pub(crate) fn crawling() -> bool {
+    CRAWLING.load(Ordering::Relaxed)
+}
+
 /// The crawl each origin opens with (`Movies/en-us/<x>_intro.bik`).
 fn crawl_file(class: &str) -> &'static str {
     match class {
@@ -2443,6 +2516,8 @@ pub(crate) fn crawl(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
     mut playing: Local<Option<Crawl>>,
+    sounding: Query<Entity, With<AudioPlayer>>,
+    mut music: ResMut<viewer_music::MusicPlayer>,
 ) {
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     let now = time.elapsed_secs();
@@ -2460,7 +2535,22 @@ pub(crate) fn crawl(
             .filter(|p| p.is_file())
             .map(movie::StreamingMovie::start);
         let movie = match started {
-            Some(Ok(m)) => m,
+            Some(Ok(m)) => {
+                // The crawl plays alone, as in the game: the creator's
+                // theme and any preview sound stop, and the theme stays
+                // off while it runs (`crawling`).
+                CRAWLING.store(true, Ordering::Relaxed);
+                let mut stopped = 0;
+                for e in &sounding {
+                    commands.entity(e).try_despawn();
+                    stopped += 1;
+                }
+                eprintln!("character creator: the crawl stops {stopped} other sound(s) and the music");
+                music.active = None;
+                music.zone_tracks.clear();
+                music.resume_zone = false;
+                m
+            }
             other => {
                 eprintln!("character creator: no crawl ({:?})", other.map(|r| r.err()));
                 if crate::charselect::launch_id(toon) {
