@@ -138,6 +138,32 @@ pub enum Request {
     /// never cuts off the body's own ability, and a knockdown, a death or a
     /// revival drops a defence that has not started yet.
     Defend { clip: ActionClip, after: f32 },
+    /// The body is stunned or incapacitated for `duration` seconds, playing
+    /// `start`, looping `loop_clip`, and finishing with `end`.
+    Stun {
+        start: String,
+        loop_clip: String,
+        end: String,
+        duration: f32,
+    },
+    /// Ends an active stun or incapacitation early, playing its `end` clip.
+    EndStun,
+    /// The body enters a paired lightsaber lock for `hold` seconds, playing
+    /// `start`, looping `loop_clip`, and finishing with `end`.
+    SaberLock {
+        start: String,
+        loop_clip: String,
+        end: String,
+        hold: f32,
+    },
+    /// Breaks an active lightsaber lock early, playing its `end` clip.
+    BreakSaberLock,
+    /// The body is staggered or interrupted.
+    Stagger,
+    /// The body enters or leaves cover.
+    SetCover(bool),
+    /// The body enters or leaves stealth.
+    SetStealth(bool),
 }
 
 /// One clip a layer plays this frame.
@@ -374,6 +400,14 @@ pub struct Driver {
     /// its clip, and whether it started (`false` when the body was busy with
     /// its own ability and let it go).
     pub defences: Vec<(String, bool)>,
+    /// Remaining duration of an active stun loop and its exit clip, if stunned.
+    stun: Option<(f32, String)>,
+    /// Remaining hold duration of an active paired saberlock and its exit clip.
+    saber_lock: Option<(f32, String)>,
+    /// Whether the body is currently taking cover.
+    in_cover: bool,
+    /// Whether the body is currently stealthed.
+    stealthed: bool,
 }
 
 impl Driver {
@@ -391,6 +425,10 @@ impl Driver {
             age: 0.0,
             defence: None,
             defences: Vec::new(),
+            stun: None,
+            saber_lock: None,
+            in_cover: false,
+            stealthed: false,
         }
     }
 
@@ -400,6 +438,22 @@ impl Driver {
 
     pub fn dead(&self) -> bool {
         self.dead
+    }
+
+    pub fn stunned(&self) -> bool {
+        self.stun.is_some()
+    }
+
+    pub fn in_saber_lock(&self) -> bool {
+        self.saber_lock.is_some()
+    }
+
+    pub fn in_cover(&self) -> bool {
+        self.in_cover
+    }
+
+    pub fn stealthed(&self) -> bool {
+        self.stealthed
     }
 
     /// True while a full-body or upper-body attack/action layer is playing.
@@ -418,6 +472,10 @@ impl Driver {
         }
         match request {
             Request::Action(a) => {
+                if self.stun.is_some() {
+                    return;
+                }
+                self.saber_lock = None;
                 self.enter_combat(sets, lengths);
                 if a.full_body {
                     self.full = Some(Layer::new(&a));
@@ -463,6 +521,9 @@ impl Driver {
             }
             Request::Die { on_back, clip } => {
                 self.defence = None;
+                self.stun = None;
+                self.saber_lock = None;
+                self.in_cover = false;
                 let clip = clip.or_else(|| self.pick_death(sets, on_back));
                 self.dead = true;
                 self.upper = None;
@@ -480,6 +541,9 @@ impl Driver {
             }
             Request::KnockDown { on_back } => {
                 self.defence = None;
+                self.stun = None;
+                self.saber_lock = None;
+                self.in_cover = false;
                 self.calm = 0.0;
                 let role = if on_back {
                     Role::GetUpFromBack
@@ -500,10 +564,103 @@ impl Driver {
             }
             Request::Revive => {
                 self.defence = None;
+                self.stun = None;
+                self.saber_lock = None;
+                self.in_cover = false;
                 self.dead = false;
                 self.full = None;
                 self.upper = None;
                 self.stance = Stance::Normal;
+            }
+            Request::Stun {
+                start,
+                loop_clip,
+                end,
+                duration,
+            } => {
+                self.defence = None;
+                self.saber_lock = None;
+                self.in_cover = false;
+                self.enter_combat(sets, lengths);
+                let loop_len = lengths.length(&loop_clip).unwrap_or(1.0);
+                let mut layer = if let Some(start_len) = lengths.length(&start) {
+                    let mut a = ActionClip::once(&start, start_len);
+                    a.full_body = true;
+                    a.locked = true;
+                    let mut l = Layer::new(&a);
+                    l.then.push_back((loop_clip.clone(), loop_len));
+                    l
+                } else {
+                    let mut a = ActionClip::once(&loop_clip, loop_len);
+                    a.full_body = true;
+                    a.locked = true;
+                    a.looped = true;
+                    Layer::new(&a)
+                };
+                layer.holds = true;
+                self.full = Some(layer);
+                self.upper = None;
+                self.stun = Some((duration.max(0.25), end));
+            }
+            Request::EndStun => {
+                if let Some((_, end_clip)) = self.stun.take() {
+                    self.transition_full_to_end(&end_clip, lengths);
+                }
+            }
+            Request::SaberLock {
+                start,
+                loop_clip,
+                end,
+                hold,
+            } => {
+                if self.stun.is_some() {
+                    return;
+                }
+                self.defence = None;
+                self.in_cover = false;
+                self.enter_combat(sets, lengths);
+                let loop_len = lengths.length(&loop_clip).unwrap_or(1.0);
+                let mut layer = if let Some(start_len) = lengths.length(&start) {
+                    let mut a = ActionClip::once(&start, start_len);
+                    a.full_body = true;
+                    a.locked = true;
+                    a.blend_in = Some(0.1);
+                    let mut l = Layer::new(&a);
+                    l.then.push_back((loop_clip.clone(), loop_len));
+                    l
+                } else {
+                    let mut a = ActionClip::once(&loop_clip, loop_len);
+                    a.full_body = true;
+                    a.locked = true;
+                    a.looped = true;
+                    a.blend_in = Some(0.1);
+                    Layer::new(&a)
+                };
+                layer.holds = true;
+                self.full = Some(layer);
+                self.upper = None;
+                self.saber_lock = Some((hold.max(0.4), end));
+            }
+            Request::BreakSaberLock => {
+                if let Some((_, end_clip)) = self.saber_lock.take() {
+                    self.transition_full_to_end(&end_clip, lengths);
+                }
+            }
+            Request::Stagger => {
+                self.calm = 0.0;
+                if let Some(a) = one_shot(Role::HurtCrit, self.stance)
+                    .or_else(|| one_shot(Role::Hurt, self.stance))
+                {
+                    let mut layer = Layer::new(&a);
+                    layer.yields = true;
+                    self.upper = Some(layer);
+                }
+            }
+            Request::SetCover(on) => {
+                self.in_cover = on;
+            }
+            Request::SetStealth(on) => {
+                self.stealthed = on;
             }
             Request::EnterCombat => self.enter_combat(sets, lengths),
             Request::LeaveCombat => self.leave_combat(sets, lengths),
@@ -581,11 +738,56 @@ impl Driver {
         self.defence.is_some()
     }
 
+    fn transition_full_to_end(&mut self, end_clip: &str, lengths: &dyn Lengths) {
+        if let Some(len) = lengths.length(end_clip) {
+            let mut a = ActionClip::once(end_clip, len);
+            a.full_body = true;
+            a.locked = false;
+            a.blend_in = Some(0.1);
+            a.blend_out = Some(0.25);
+            self.full = Some(Layer::new(&a));
+        } else if let Some(l) = self.full.as_mut() {
+            l.holds = false;
+            l.looped = false;
+            l.leave();
+        }
+    }
+
+    fn step_timed_states(&mut self, dt: f32, lengths: &dyn Lengths) {
+        if let Some((left, _)) = self.stun.as_mut() {
+            *left -= dt;
+            if let Some(layer) = self.full.as_mut()
+                && layer.then.is_empty()
+                && !layer.looped
+            {
+                layer.looped = true;
+            }
+            if *left <= 0.0 {
+                let (_, end_clip) = self.stun.take().unwrap();
+                self.transition_full_to_end(&end_clip, lengths);
+            }
+        }
+        if let Some((left, _)) = self.saber_lock.as_mut() {
+            *left -= dt;
+            if let Some(layer) = self.full.as_mut()
+                && layer.then.is_empty()
+                && !layer.looped
+            {
+                layer.looped = true;
+            }
+            if *left <= 0.0 {
+                let (_, end_clip) = self.saber_lock.take().unwrap();
+                self.transition_full_to_end(&end_clip, lengths);
+            }
+        }
+    }
+
     /// Moves the driver on by `dt` seconds and returns the pose to draw.
     pub fn step(&mut self, dt: f32, motion: Motion, sets: &Sets, lengths: &dyn Lengths) -> Pose {
         let dt = dt.clamp(0.0, 0.25);
         self.age += dt;
         if !self.dead {
+            self.step_timed_states(dt, lengths);
             self.step_defence(dt);
             self.step_air(dt, motion, sets, lengths);
             self.step_turn(motion, sets, lengths);
@@ -1319,5 +1521,55 @@ mod tests {
             d.defences,
             vec![("cb_saber_parry_high_right_1".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn stun_loops_and_finishes_with_end_clip() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        d.request(
+            Request::Stun {
+                start: "dg_incap_stun_start".into(),
+                loop_clip: "dg_incap_stun_loop".into(),
+                end: "dg_incap_stun_end".into(),
+                duration: 2.0,
+            },
+            &s,
+            &lengths,
+        );
+        assert!(d.stunned());
+        let p1 = run(&mut d, 0.2, Motion::default(), &s);
+        assert!(p1.locked);
+        assert_eq!(p1.full.as_ref().unwrap().clip, "dg_incap_stun_start");
+        let p2 = run(&mut d, 1.0, Motion::default(), &s);
+        assert!(d.stunned());
+        assert_eq!(p2.full.as_ref().unwrap().clip, "dg_incap_stun_loop");
+        let p3 = run(&mut d, 1.0, Motion::default(), &s);
+        assert!(!d.stunned());
+        assert_eq!(p3.full.as_ref().unwrap().clip, "dg_incap_stun_end");
+    }
+
+    #[test]
+    fn saber_lock_plays_start_loop_and_breaks_to_end() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        d.request(
+            Request::SaberLock {
+                start: "cb_saber_lock_start_a_right_1".into(),
+                loop_clip: "cb_saber_lock_loop_a_right_1".into(),
+                end: "cb_saber_lock_end_a_right_1".into(),
+                hold: 1.5,
+            },
+            &s,
+            &lengths,
+        );
+        assert!(d.in_saber_lock());
+        let p1 = run(&mut d, 0.2, Motion::default(), &s);
+        assert!(p1.locked);
+        assert_eq!(p1.full.as_ref().unwrap().clip, "cb_saber_lock_start_a_right_1");
+        d.request(Request::BreakSaberLock, &s, &lengths);
+        assert!(!d.in_saber_lock());
+        let p2 = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(p2.full.as_ref().unwrap().clip, "cb_saber_lock_end_a_right_1");
     }
 }

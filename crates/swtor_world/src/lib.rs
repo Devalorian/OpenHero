@@ -17,6 +17,7 @@ pub mod clipset;
 pub mod cloth;
 pub mod collision;
 pub mod combat;
+pub mod combat_audio;
 pub mod companions;
 pub mod conditions;
 pub mod creator;

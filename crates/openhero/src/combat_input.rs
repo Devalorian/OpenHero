@@ -1613,6 +1613,7 @@ pub(crate) fn step(
     keys: Res<ButtonInput<KeyCode>>,
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
+    mut combat_sounds: ResMut<driven::CombatSoundQueue>,
     mut fx_cues: ResMut<viewer_bodies::fx::FxCues>,
     mut fx_stops: ResMut<viewer_bodies::fx::FxStops>,
     locked: Res<driven::PlayerLocked>,
@@ -1811,7 +1812,7 @@ pub(crate) fn step(
         }
     }
     let now = g.world.now;
-    driven::asks_from_events(&g.world.events, &mut asks);
+    driven::asks_from_events_at(&g.world.events, now, &mut asks);
     for e in &g.world.events {
         match *e {
             Event::CastBroken { by, ability } => {
@@ -1819,9 +1820,40 @@ pub(crate) fn step(
             }
             Event::Interrupted { who, ability, .. } => {
                 fx_stops.0.push((who, Some(ability)));
+                if let Some(u) = g.world.unit(who) {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::SHIELD_ABSORB,
+                        to_bevy(u.position),
+                        0.55,
+                    ));
+                }
+            }
+            Event::Resisted { on, .. } => {
+                if let Some(u) = g.world.unit(on) {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::DEFLECTION_CAST,
+                        to_bevy(u.position),
+                        0.45,
+                    ));
+                }
+            }
+            Event::CoverChanged { who, .. } | Event::StealthChanged { who, .. } => {
+                if let Some(u) = g.world.unit(who) {
+                    combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
+                        swtor_world::combat_audio::ARMOR_FOLEY,
+                        to_bevy(u.position),
+                        0.35,
+                    ));
+                }
             }
             Event::Died { who } => {
                 fx_stops.0.push((who, None));
+                combat_sounds
+                    .0
+                    .push(driven::CombatSoundEvent::stop_loop(who, driven::LoopKind::SaberHum));
+                combat_sounds
+                    .0
+                    .push(driven::CombatSoundEvent::stop_loop(who, driven::LoopKind::SaberLock));
             }
             _ => {}
         }
