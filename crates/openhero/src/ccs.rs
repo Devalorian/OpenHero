@@ -32,7 +32,8 @@ use swtor_world::creator::{PARTS, Part, SPECIES, View};
 use swtor_world::pcs::{Draft, Sliders};
 
 use crate::flash::Overlay;
-use crate::{Game, creator};
+use crate::{Game, MainCamera, creator};
+use swtor_world::cutscene::{ActorPose, CameraShot, WorldStage};
 
 /// The movie's pages (`HSLEnums.Enums.CCSSTATE_*`): Allegiance, then
 /// Origin (2), then Customize.
@@ -673,12 +674,22 @@ impl Default for Picks {
 
 static PICKS: Mutex<Option<Picks>> = Mutex::new(None);
 
+/// The picks so far. A species the origin does not offer (none chosen yet)
+/// reads as the origin's first, as the movie shows it selected.
 fn picks() -> Picks {
-    PICKS
+    let mut p = PICKS
         .lock()
         .ok()
         .and_then(|p| p.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let list = backgrounds(p.origin);
+    if !list.iter().any(|b| b.id == p.background)
+        && let Some(first) = list.first()
+    {
+        p.background = first.id;
+        with_picks(|q| q.background = first.id);
+    }
+    p
 }
 
 fn with_picks(f: impl FnOnce(&mut Picks)) {
@@ -1091,7 +1102,6 @@ pub(crate) fn act(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
     mut synced: Local<Option<(u32, u32, u32, usize, usize)>>,
-    mut turn: Local<f32>,
     mut faces: Local<Option<(u64, Draft)>>,
 ) {
     if !active() {
@@ -1169,17 +1179,9 @@ pub(crate) fn act(
             }
             "ccsRotate" => {
                 let by = first.unwrap_or(1.0).signum() as f32;
-                *turn = (*turn + by * 0.12).rem_euclid(std::f32::consts::TAU);
+                TURN.store_f32((TURN.load_f32() + by * 0.12).rem_euclid(std::f32::consts::TAU));
             }
-            "ccsZoomIn" | "ccsZoomOut" => {
-                if let Some(screen) = screen.as_deref_mut() {
-                    screen.model.view = if name == "ccsZoomIn" {
-                        View::Face
-                    } else {
-                        View::Body
-                    };
-                }
-            }
+            "ccsZoomIn" | "ccsZoomOut" => ZOOM.store(name == "ccsZoomIn", Ordering::Relaxed),
             "ccsCheckAndPlay" => {
                 let name = match args.first() {
                     Some(Value::String(s)) => s.trim().to_string(),
@@ -1245,9 +1247,10 @@ pub(crate) fn act(
             if let Some((_, d)) = faces.as_ref() {
                 show(screen, d, now);
             }
-            // Each page starts with the character facing the camera.
+            // Each page starts with the character on its mark's facing.
             if turned {
-                *turn = 0.0;
+                TURN.store_f32(0.0);
+                ZOOM.store(false, Ordering::Relaxed);
             }
             screen.model.view = if p.page == CUSTOMIZE {
                 View::Face
@@ -1257,9 +1260,12 @@ pub(crate) fn act(
             screen.hidden = p.page == ALLEGIANCE;
             refresh = true;
         }
-        // The character faces the camera, turned only by the movie's
-        // rotate buttons: nothing else (the area's arrival) turns them.
-        game.facing = (screen.yaw + std::f32::consts::PI + *turn).rem_euclid(std::f32::consts::TAU);
+        // Without SWTOR's stages, the character faces the camera, turned
+        // only by the movie's rotate buttons.
+        if screen.shot.is_none() {
+            game.facing = (screen.yaw + std::f32::consts::PI + TURN.load_f32())
+                .rem_euclid(std::f32::consts::TAU);
+        }
         let now_sliders = match faces.as_ref() {
             Some((_, d)) => draft_sliders(d),
             None => sliders(&screen.model),
@@ -1312,6 +1318,226 @@ fn dress_for(model: &mut swtor_world::creator::Creator, game: &mut Game, p: &Pic
     }
     changed
 }
+
+/// The creator's stages (`ccsStagesPrototype`, level 1): the faction page's,
+/// and the Origin and Customize stage of each faction.
+struct Stages {
+    faction: Option<WorldStage>,
+    main: [Option<WorldStage>; 2],
+}
+
+fn stages() -> &'static Stages {
+    static STAGES: OnceLock<Stages> = OnceLock::new();
+    STAGES.get_or_init(|| {
+        data();
+        let read = |name: &str| -> Option<WorldStage> {
+            let source = SOURCE.lock().ok()?;
+            let (install, catalog) = source.as_ref()?;
+            let (fqn, stage) = catalog.stage(install, name)?;
+            Some(WorldStage::anchored_at(
+                fqn,
+                stage,
+                ActorPose {
+                    position: creator::STUDIO_ORIGIN.to_array(),
+                    facing: [0.0, 0.0, 1.0],
+                },
+            ))
+        };
+        Stages {
+            faction: read("stg.charselect.create_grey_backdrop"),
+            main: [
+                read("stg.charselect.create_grey_backdrop_republic"),
+                read("stg.charselect.create_grey_backdrop_imperial"),
+            ],
+        }
+    })
+}
+
+/// A stage moved so an actor mark stands where the preview does.
+fn at_studio(stage: &WorldStage, mark: &str) -> Option<WorldStage> {
+    let at = stage.actor_pose(mark)?.position;
+    let studio = creator::STUDIO_ORIGIN.to_array();
+    let mut moved = stage.clone();
+    for i in 0..3 {
+        moved.origin[i] += studio[i] - at[i];
+    }
+    Some(moved)
+}
+
+/// A camera mark's depth of field: near, far, focus and blur, as the mark
+/// stores them (`stgCameraDOFNear`, `…Far`, `…Focus`, `…Blur`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Dof {
+    focus: f32,
+    blur: f32,
+}
+
+/// What a page films: the camera, where the character faces, the depth of
+/// field and how long the camera takes to get there (`ccsStageDetail
+/// PosLerpTime`, `FovLerpTime`).
+#[derive(Clone, Copy, Debug)]
+struct PageShot {
+    shot: CameraShot,
+    facing: Option<[f32; 3]>,
+    dof: Dof,
+    move_time: f32,
+    fov_time: f32,
+}
+
+/// The camera mark for a page: the faction page's own, Origin's CAM1 on the
+/// gender's mark, and on Customize CAM2 (him) or CAM5 (her) zoomed out,
+/// CAM3 or CAM4 zoomed in.
+fn page_shot(p: &Picks, zoomed: bool) -> Option<PageShot> {
+    let female = p.gender == FEMALE;
+    let (stage, mark, camera, move_time) = match p.page {
+        ALLEGIANCE => (stages().faction.as_ref()?, "PC1", "CAM1", 1.45),
+        CUSTOMIZE => {
+            let stage = stages().main[usize::from(p.faction == EMPIRE)].as_ref()?;
+            let camera = match (female, zoomed) {
+                (false, false) => "CAM2",
+                (true, false) => "CAM5",
+                (false, true) => "CAM3",
+                (true, true) => "CAM4",
+            };
+            (stage, if female { "NPC4" } else { "NPC3" }, camera, 0.25)
+        }
+        _ => {
+            let stage = stages().main[usize::from(p.faction == EMPIRE)].as_ref()?;
+            (stage, if female { "NPC2" } else { "NPC1" }, "CAM1", 0.25)
+        }
+    };
+    let stage = at_studio(stage, mark)?;
+    let shot = stage.camera_shot(camera)?;
+    let numbers = stage
+        .stage
+        .camera(camera)
+        .map(|m| m.numbers.clone())
+        .unwrap_or_default();
+    let dof = Dof {
+        focus: numbers.get(2).copied().unwrap_or(0.15),
+        blur: numbers.get(3).copied().unwrap_or(0.25),
+    };
+    let facing = (p.page != ALLEGIANCE)
+        .then(|| stage.actor_pose(mark).map(|a| a.facing))
+        .flatten();
+    Some(PageShot {
+        shot,
+        facing,
+        dof,
+        move_time,
+        fov_time: 1.325,
+    })
+}
+
+/// The camera gliding from one mark to the next.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Glide {
+    from: CameraShot,
+    to: PageShot,
+    started: f32,
+}
+
+impl Glide {
+    fn at(&self, now: f32) -> CameraShot {
+        let t = now - self.started;
+        let moved = self
+            .from
+            .lerp(self.to.shot, t / self.to.move_time.max(0.01));
+        let zoomed = self.from.lerp(self.to.shot, t / self.to.fov_time.max(0.01));
+        CameraShot {
+            fov_degrees: zoomed.fov_degrees,
+            ..moved
+        }
+    }
+}
+
+/// The way a character faces, as the game's facing angle.
+fn facing_angle(dir: [f32; 3]) -> f32 {
+    dir[0].atan2(-dir[2])
+}
+
+/// Films the creator from SWTOR's stage marks: a glide to each page's (and
+/// each gender's and zoom's) camera, with its depth of field, the character
+/// on the mark's facing and turned by the movie's rotate buttons.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn film(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut screen: Option<ResMut<creator::CreatorScreen>>,
+    cameras: Query<Entity, With<MainCamera>>,
+    time: Res<Time>,
+    mut glide: Local<Option<Glide>>,
+    mut aimed: Local<Option<(u32, u32, u32, bool)>>,
+) {
+    let (true, Some(screen)) = (active(), screen.as_deref_mut()) else {
+        return;
+    };
+    let p = picks();
+    let now = time.elapsed_secs();
+    let view = ZOOM.load(Ordering::Relaxed);
+    let key = (p.page, p.gender, p.faction, view);
+    if *aimed != Some(key)
+        && let Some(target) = page_shot(&p, view)
+    {
+        *aimed = Some(key);
+        let from = glide.map_or(target.shot, |g| g.at(now));
+        *glide = Some(Glide {
+            from,
+            to: target,
+            started: now,
+        });
+        // `OPENHERO_CCS_NO_DOF=1`: no blur, to compare.
+        let blur = std::env::var_os("OPENHERO_CCS_NO_DOF").is_none();
+        for camera in cameras.iter().filter(|_| blur) {
+            commands
+                .entity(camera)
+                .insert(bevy::post_process::dof::DepthOfField {
+                    mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
+                    // The mark's focus is in stage units (10 m) past the
+                    // character; the character stands where the camera aims.
+                    focal_distance: {
+                        let e = Vec3::from(target.shot.eye);
+                        e.distance(creator::STUDIO_ORIGIN + Vec3::Y * 1.2) + target.dof.focus
+                    },
+                    // The mark's blur (0.2 to 0.5) as an aperture: about 6 px of
+                    // blur on the backdrop at 0.25.
+                    aperture_f_stops: std::env::var("OPENHERO_CCS_FSTOP")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or((0.25 / target.dof.blur.max(0.05)).clamp(0.3, 8.0)),
+                    max_depth: 40.0,
+                    ..default()
+                });
+        }
+    }
+    if let Some(g) = glide.as_ref() {
+        let shot = g.at(now);
+        let turn = viewer::model::bevy_turn(shot.rotation);
+        screen.shot = Some((
+            Transform::from_translation(Vec3::from(shot.eye)).with_rotation(turn),
+            shot.fov_degrees,
+        ));
+        if let Some(facing) = g.to.facing {
+            game.facing =
+                (facing_angle(facing) + TURN.load_f32()).rem_euclid(std::f32::consts::TAU);
+        }
+    }
+}
+
+/// Whether Customize is zoomed in (the movie's zoom button and wheel).
+static ZOOM: AtomicBool = AtomicBool::new(false);
+
+/// How far the movie's rotate buttons have turned the character, radians.
+struct TurnCell(std::sync::atomic::AtomicU32);
+impl TurnCell {
+    fn load_f32(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+    fn store_f32(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+static TURN: TurnCell = TurnCell(std::sync::atomic::AtomicU32::new(0));
 
 /// Shows a page of the movie.
 fn go_to(overlay: Option<&Overlay>, page: u32) {

@@ -1872,7 +1872,9 @@ pub(crate) fn sync(
         // dressed body stays on show while dead, so its death clip and pose
         // can be seen; the shapes vanish as before.
         let shown = u.alive() || skinned.is_some();
-        let wanted_vis = if shown && !(u.id == PLAYER && first_person) {
+        // SWTOR's creator shows no one on its Allegiance page.
+        let off_stage = u.id == PLAYER && creating.as_deref().is_some_and(|s| s.hidden && s.shot.is_some());
+        let wanted_vis = if shown && !(u.id == PLAYER && first_person) && !off_stage {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -1884,8 +1886,12 @@ pub(crate) fn sync(
     let mut fov = 0.0;
     if let Some(screen) = creating.as_deref() {
         if let Ok(mut c) = camera.single_mut() {
-            *c = screen.camera(creator::STUDIO_ORIGIN);
+            *c = match screen.shot {
+                Some((shot, _)) => shot,
+                None => screen.camera(creator::STUDIO_ORIGIN),
+            };
         }
+        fov = screen.shot.map_or(0.0, |(_, f)| f);
     } else if let Some(shot) = director_shot {
         let turn = viewer::model::bevy_turn(shot.rotation);
         if let Ok(mut c) = camera.single_mut() {

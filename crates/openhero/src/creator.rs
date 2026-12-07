@@ -79,6 +79,9 @@ pub(crate) struct CreatorScreen {
     /// A look to dress instead of the model's: SWTOR's creator keeps its
     /// own sliders (`swtor_world::pcs`).
     pub(crate) record_override: Option<fmt_swtor::appearance::Record>,
+    /// The camera and its field of view, when the screen films from its
+    /// own stage marks (SWTOR's creator).
+    pub(crate) shot: Option<(Transform, f32)>,
 }
 
 /// Whether the creator is SWTOR's own screen ([`crate::ccs`]), which
@@ -410,6 +413,7 @@ fn open(
         scripted_at: now,
         hidden: swtor_screen(),
         record_override: None,
+        shot: None,
     });
 }
 
