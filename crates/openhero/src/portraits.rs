@@ -76,6 +76,7 @@ pub fn update_portraits(
     mut state: ResMut<PortraitState>,
     portraits: Option<Res<Portraits>>,
     virtual_room: Option<Res<VirtualRoomState>>,
+    overlay: Option<Res<Overlay>>,
 ) {
     if let Some(portraits) = portraits {
         if portraits.player_capture_gen != state.player_gen
@@ -146,7 +147,9 @@ pub fn update_portraits(
         }
     }
 
-    if let Some(vr) = virtual_room
+    let bevy_cs_active = overlay.as_deref().is_some_and(|o| o.bevy_char_sheet_enabled);
+    if !bevy_cs_active
+        && let Some(vr) = virtual_room
         && vr.active
         && vr.capture_gen != state.virtual_room_gen
         && let Some(vr_tex) = vr.image.clone()

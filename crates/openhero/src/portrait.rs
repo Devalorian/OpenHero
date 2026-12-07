@@ -487,7 +487,7 @@ fn aim_virtual_room(
         return;
     };
     vr.frame_counter = vr.frame_counter.wrapping_add(1);
-    let should_render = vr.dirty || vr.frame_counter.is_multiple_of(4);
+    let should_render = vr.dirty || vr.frame_counter.is_multiple_of(20);
     if !should_render {
         camera.is_active = false;
         return;

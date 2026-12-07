@@ -3226,6 +3226,7 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                     && !et.is_multiline()
                     && !et.is_word_wrap()
                     && local_w > 10.0
+                    && et.text_length() >= 6
                 {
                     let (measured_w, _) = et.measure_text(context);
                     let text_w = measured_w.to_pixels();
