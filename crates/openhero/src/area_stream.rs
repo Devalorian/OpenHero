@@ -1486,7 +1486,10 @@ pub(crate) fn show_area(
                     parsed.0.area.paths.clone()
                 } else {
                     install
-                        .read(&format!("/resources/world/areas/{id}/area.dat"))
+                        .read(&format!(
+                            "{}/area.dat",
+                            swtor_world::areas::area_folder(&id)
+                        ))
                         .and_then(Result::ok)
                         .and_then(|bytes| fmt_swtor::area::read_area(&bytes).ok())
                         .map(|area| area.paths)
@@ -1611,54 +1614,55 @@ pub(crate) fn show_area(
                         .map(|p| p.get())
                         .unwrap_or(4)
                         .min(n_tiles.max(1));
-                    let built_tiles: Vec<(usize, Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
-                        if t_workers <= 1 || n_tiles <= 4 {
-                            terrain_tiles
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, t)| {
-                                    let (low, high) = t.bounds()?;
-                                    let bounds = Box3::new(low.to_array(), high.to_array());
-                                    let fine = t.to_mesh_lod(0);
-                                    let coarse = (!t.tile.lod_triangles.is_empty())
-                                        .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                                    Some((i, bounds, fine, coarse))
-                                })
-                                .collect()
-                        } else {
-                            let next = std::sync::atomic::AtomicUsize::new(0);
-                            std::thread::scope(|scope| {
-                                let mut handles = Vec::with_capacity(t_workers);
-                                for _ in 0..t_workers {
-                                    handles.push(scope.spawn(|| {
-                                        let mut out = Vec::new();
-                                        loop {
-                                            let i = next
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            if i >= n_tiles {
-                                                break;
-                                            }
-                                            let t = &terrain_tiles[i];
-                                            if let Some((low, high)) = t.bounds() {
-                                                let bounds =
-                                                    Box3::new(low.to_array(), high.to_array());
-                                                let fine = t.to_mesh_lod(0);
-                                                let coarse = (!t.tile.lod_triangles.is_empty())
-                                                    .then(|| {
-                                                        t.to_mesh_lod(t.tile.lod_triangles.len())
-                                                    });
-                                                out.push((i, bounds, fine, coarse));
-                                            }
-                                        }
-                                        out
-                                    }));
-                                }
-                                handles
-                                    .into_iter()
-                                    .flat_map(|h| h.join().unwrap_or_default())
-                                    .collect()
+                    let built_tiles: Vec<(
+                        usize,
+                        Box3,
+                        swtor_world::terrain::TerrainMesh,
+                        Option<swtor_world::terrain::TerrainMesh>,
+                    )> = if t_workers <= 1 || n_tiles <= 4 {
+                        terrain_tiles
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| {
+                                let (low, high) = t.bounds()?;
+                                let bounds = Box3::new(low.to_array(), high.to_array());
+                                let fine = t.to_mesh_lod(0);
+                                let coarse = (!t.tile.lod_triangles.is_empty())
+                                    .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+                                Some((i, bounds, fine, coarse))
                             })
-                        };
+                            .collect()
+                    } else {
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(t_workers);
+                            for _ in 0..t_workers {
+                                handles.push(scope.spawn(|| {
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let i =
+                                            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= n_tiles {
+                                            break;
+                                        }
+                                        let t = &terrain_tiles[i];
+                                        if let Some((low, high)) = t.bounds() {
+                                            let bounds = Box3::new(low.to_array(), high.to_array());
+                                            let fine = t.to_mesh_lod(0);
+                                            let coarse = (!t.tile.lod_triangles.is_empty())
+                                                .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+                                            out.push((i, bounds, fine, coarse));
+                                        }
+                                    }
+                                    out
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .flat_map(|h| h.join().unwrap_or_default())
+                                .collect()
+                        })
+                    };
                     let mut terrain_tris = 0usize;
                     let spawned_tiles = built_tiles.len();
                     let mut painted = 0usize;

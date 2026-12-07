@@ -4854,6 +4854,7 @@ dependencies = [
  "flash_hud",
  "fmt_swtor",
  "input",
+ "movie",
  "play",
  "rfd",
  "serde_json",

@@ -64,7 +64,7 @@ pub fn stage_asset_fqn(path: &str) -> Option<String> {
 /// Reads every placed `.stg` instance in an area's rooms.
 pub fn area_stages(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<PlacedStage>, String> {
     use fmt_swtor::area::{read_area, read_room};
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(&area_id);
     let bytes = install
         .read(&format!("{base}/area.dat"))
         .ok_or("area.dat is not in the install")?

@@ -93,12 +93,17 @@ var src_tex: texture_2d<f32>;
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+    // Light an additive shape added (the front end's glow lines: Ruffle
+    // keeps their alpha at what is beneath, so their colour outruns it)
+    // would be lost dividing by that alpha. Covering as much as its
+    // brightest channel keeps all of it, dimming what is behind a little.
+    let a = max(c.a, max(c.r, max(c.g, c.b)));
     let rgb = select(
         vec3<f32>(0.0),
-        clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0)),
-        c.a > 0.001,
+        clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0)),
+        a > 0.001,
     );
-    return vec4<f32>(rgb, c.a);
+    return vec4<f32>(rgb, a);
 }
 "#;
 

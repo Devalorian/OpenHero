@@ -1599,6 +1599,13 @@ impl FlashHud {
             }
         };
 
+        // The front end's glows are additive pictures that are opaque black
+        // around their light (the creator's gender buttons); Scaleform adds
+        // their light without covering what is under the HUD.
+        ruffle_render_wgpu::SCALEFORM_ADD_KEEPS_ALPHA.store(
+            root_name == CHARACTER_SELECT_ROOT || root_name == CHARACTER_CREATE_ROOT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let (width, height) = (width.max(1), height.max(1));
         let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
             let blitter = gpu_blit::GpuBlitter::new(gpu.device.clone(), gpu.queue.clone());
@@ -1645,9 +1652,10 @@ impl FlashHud {
             std::sync::atomic::Ordering::Relaxed,
         );
         // Its selected row's glow is additive inside a filtered group, and
-        // Scaleform lets it brighten the name and icon under it.
+        // Scaleform lets it brighten the name and icon under it; the
+        // creator's gender buttons glow the same way.
         ruffle_core::loader::SCALEFORM_ADDITIVE_GROUPS.store(
-            front_end,
+            front_end || root_name == CHARACTER_CREATE_ROOT,
             std::sync::atomic::Ordering::Relaxed,
         );
         let root = game

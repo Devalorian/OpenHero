@@ -82,6 +82,9 @@ pub(crate) struct CreatorScreen {
     /// The camera and its field of view, when the screen films from its
     /// own stage marks (SWTOR's creator).
     pub(crate) shot: Option<(Transform, f32)>,
+    /// Where the character stands, when not in the studio (SWTOR's creator
+    /// stands them on its stage marks in the front-end area).
+    pub(crate) stand: Option<Vec3>,
 }
 
 /// Whether the creator is SWTOR's own screen ([`crate::ccs`]), which
@@ -414,6 +417,7 @@ fn open(
         hidden: swtor_screen(),
         record_override: None,
         shot: None,
+        stand: None,
     });
 }
 

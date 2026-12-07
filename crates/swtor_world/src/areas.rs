@@ -26,6 +26,61 @@ pub struct Placed {
     /// `viewer::model::placement_rotation`.
     pub rotation: [f32; 3],
     pub model: Rc<gr2::Model>,
+    /// An effect's own colour ([`placed_tint`]): a light's fog is drawn in
+    /// the colour its placement gives it. `None` for white and for models
+    /// that are not effects.
+    pub tint: Option<[f32; 4]>,
+}
+
+/// The colour a placement gives its model (`0x1aa15a81`), as four numbers.
+/// Only effect models (`art/fx/...`) are
+/// coloured this way; their `AnimatedUV` materials take it as the diffuse
+/// layer's tint (`animTexTint0`, which their `.mat` marks as set per
+/// placement). The front end's light fogs are blue on the Republic side
+/// and red on the Empire's this way.
+pub const PLACED_COLOUR: u32 = 0x1aa1_5a81;
+
+pub fn placed_tint(path: &str, inst: &area::Instance) -> Option<[f32; 4]> {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    if !lower.contains("/art/fx/") {
+        return None;
+    }
+    let colour = inst
+        .props
+        .iter()
+        .find_map(|(p, v)| (*p == PLACED_COLOUR).then_some(v))?;
+    let tint = match colour {
+        area::Prop::Vec4(v) => *v,
+        // Written as text ("333") it names no colour the game shows: the
+        // front end's seam strips carry it and are drawn white there.
+        area::Prop::Str(_) => return None,
+        _ => return None,
+    };
+    (tint[..3].iter().any(|c| (c - 1.0).abs() > 1e-3)).then_some(tint)
+}
+
+/// A part's material name with its placement's colour carried along
+/// (`name#tint:r,g,b,a`), so a coloured effect gets a material of its own.
+pub fn tinted_material(name: &str, tint: Option<[f32; 4]>) -> String {
+    match tint {
+        Some([r, g, b, a]) => format!("{name}#tint:{r},{g},{b},{a}"),
+        None => name.to_string(),
+    }
+}
+
+/// A material name and the colour [`tinted_material`] put on it.
+pub fn split_tint(name: &str) -> (&str, Option<[f32; 4]>) {
+    let Some((base, tint)) = name.split_once("#tint:") else {
+        return (name, None);
+    };
+    let mut out = [1.0; 4];
+    for (slot, part) in out.iter_mut().zip(tint.split(',')) {
+        match part.trim().parse() {
+            Ok(v) => *slot = v,
+            Err(_) => return (base, None),
+        }
+    }
+    (base, Some(out))
 }
 
 /// An area's `area.dat` and all of its `{room}.dat` files parsed once so
@@ -43,7 +98,7 @@ pub struct ParsedArea {
 impl ParsedArea {
     /// Reads `area.dat` and parses every `{room}.dat` in parallel.
     pub fn read(install: &tor_vfs::Install, area_id: &str) -> Result<Self, String> {
-        let base = format!("/resources/world/areas/{area_id}");
+        let base = area_folder(&area_id);
         let area_bytes = install
             .read(&format!("{base}/area.dat"))
             .ok_or("area.dat is not in the install")?
@@ -263,6 +318,7 @@ pub fn area_models_from(
                 scale,
                 rotation,
                 model,
+                tint: placed_tint(path, inst),
             });
         }
     }
@@ -274,6 +330,18 @@ pub fn area_models_from(
 /// A `.gr2` model by its path as an area or a record writes it, with either
 /// slash. A file missing from the install and a file the reader cannot parse
 /// are reported differently, because only the second is ours to fix.
+/// An area's folder in the install: `world/areas/<id>` for an id, or a
+/// folder named outright (`livecontent/systemgenerated/3758002374`, the
+/// front end's character selection area) under `world/`.
+pub fn area_folder(area_id: &str) -> String {
+    let id = area_id.trim().trim_matches('/');
+    if id.contains('/') {
+        format!("/resources/world/{id}")
+    } else {
+        format!("/resources/world/areas/{id}")
+    }
+}
+
 pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Model>, String> {
     let file = format!(
         "/resources/{}",
@@ -331,9 +399,25 @@ pub struct PlacedPart {
 pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
     let mut solid: HashMap<String, bool> = Default::default();
     let mut out = Vec::new();
+    // A debugging aid: `OPENHERO_HIDE_MODELS=fog_box,skies` leaves out every
+    // model whose path holds one of the words.
+    let hide: Vec<String> = std::env::var("OPENHERO_HIDE_MODELS")
+        .map(|v| {
+            v.split(',')
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default();
     for (at, p) in placed.iter().enumerate() {
         if design_helper(&p.path) || fade_portal(&p.path) {
             continue;
+        }
+        if !hide.is_empty() {
+            let lower = p.path.to_ascii_lowercase();
+            if hide.iter().any(|w| lower.contains(w.as_str())) {
+                continue;
+            }
         }
         let turn = placement_turn(p.rotation);
         let mut index = 0;
@@ -366,7 +450,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
                 out.push(PlacedPart {
                     placement: at,
                     index,
-                    material,
+                    material: material.map(|m| tinted_material(&m, p.tint)),
                     bounds: Box3::placed(&local, p.position, turn, p.scale),
                     occluder: holds.then(|| Occluder::placed(&local, p.position, turn, p.scale)),
                 });
@@ -441,7 +525,7 @@ const TAXI_SPAWN_LIFT: f32 = 0.05;
 /// Reads an area's taxi points from `/resources/world/areas/<id>/mapnotes.not`.
 /// Returns an empty list when the area has no map notes or no taxi terminals.
 pub fn taxi_points(install: &tor_vfs::Install, area_id: &str) -> Vec<TaxiPoint> {
-    let path = format!("/resources/world/areas/{area_id}/mapnotes.not");
+    let path = format!("{}/mapnotes.not", area_folder(&area_id));
     let Some(Ok(bytes)) = install.read(&path) else {
         return Vec::new();
     };
@@ -717,7 +801,18 @@ mod tests {
             scale: [1.0; 3],
             rotation: [0.0; 3],
             model: Rc::new(model),
+            tint: None,
         }
+    }
+
+    #[test]
+    fn a_placed_colour_rides_on_the_material_name() {
+        let name = tinted_material("standard_light_fog_box_suv", Some([0.5, 0.25, 1.0, 1.0]));
+        assert_eq!(
+            split_tint(&name),
+            ("standard_light_fog_box_suv", Some([0.5, 0.25, 1.0, 1.0]))
+        );
+        assert_eq!(split_tint("plain"), ("plain", None));
     }
 
     #[test]

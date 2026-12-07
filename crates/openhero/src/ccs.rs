@@ -1004,14 +1004,16 @@ fn random_name() -> String {
 /// (`OPENHERO_CHARCREATE=1`, as Create on character select restarts):
 /// the preview needs an area's install, so it loads the shown character's
 /// ship, far above which the creator's studio stands.
-pub(crate) fn prepare(ship: &str) -> bool {
+pub(crate) fn prepare(_ship: &str) -> bool {
     let on = std::env::var("OPENHERO_CHARCREATE").is_ok_and(|v| v.trim() == "1");
     if !on {
         return false;
     }
     // SAFETY: this runs at the top of `main`, before any thread starts.
     unsafe {
-        std::env::set_var("OPENHERO_AREA", ship);
+        // SWTOR's own front end: the backdrops and stages the creator
+        // films are placed in it (`char_create_backdrop`, `faction_select`).
+        std::env::set_var("OPENHERO_AREA", FRONT_END_AREA);
         std::env::remove_var("OPENHERO_PLAYER");
         std::env::remove_var("OPENHERO_STORY");
     }
@@ -1313,9 +1315,13 @@ pub(crate) fn act(
                     None => screen.model.record(),
                 }
                 .write();
-                match crate::charselect::create_and_launch(&name, class, &look) {
-                    Ok(()) => {
-                        exit.write(AppExit::Success);
+                // The new character is listed now; the class's opening
+                // crawl plays before their game starts, as in SWTOR.
+                match crate::charselect::create_toon(&name, class, &look) {
+                    Ok(id) => {
+                        if let Ok(mut c) = CRAWL.lock() {
+                            *c = Some((id, class));
+                        }
                     }
                     Err(e) => game.log.push(format!("character creator: {e}")),
                 }
@@ -1423,9 +1429,16 @@ fn dress_for(model: &mut swtor_world::creator::Creator, game: &mut Game, p: &Pic
     changed
 }
 
+/// SWTOR's front-end area, "Character Selection": the class ships' rooms,
+/// and the creator's backdrops and stages.
+pub(crate) const FRONT_END_AREA: &str = "livecontent/systemgenerated/3758002374";
+
 /// The creator's stages (`ccsStagesPrototype`, level 1): the faction page's,
 /// and the Origin and Customize stage of each faction.
 struct Stages {
+    /// Whether they stand where the front-end area places them (else
+    /// anchored at the studio, each moved to the preview).
+    in_place: bool,
     faction: Option<WorldStage>,
     main: [Option<WorldStage>; 2],
 }
@@ -1434,10 +1447,23 @@ fn stages() -> &'static Stages {
     static STAGES: OnceLock<Stages> = OnceLock::new();
     STAGES.get_or_init(|| {
         data();
+        // Where the front end places them; else anchored at the studio.
+        let placed = SOURCE
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.as_ref().and_then(|(install, _)| {
+                    swtor_world::cutscene::area_stages(install, FRONT_END_AREA).ok()
+                })
+            })
+            .unwrap_or_default();
         let read = |name: &str| -> Option<WorldStage> {
             let source = SOURCE.lock().ok()?;
             let (install, catalog) = source.as_ref()?;
             let (fqn, stage) = catalog.stage(install, name)?;
+            if let Some(at) = placed.iter().find(|p| p.fqn.eq_ignore_ascii_case(name)) {
+                return Some(WorldStage::from_placed(at, stage));
+            }
             Some(WorldStage::anchored_at(
                 fqn,
                 stage,
@@ -1447,7 +1473,15 @@ fn stages() -> &'static Stages {
                 },
             ))
         };
+        let in_place = placed
+            .iter()
+            .any(|p| p.fqn.starts_with("stg.charselect.create_grey_backdrop"));
+        eprintln!(
+            "character creator: {} placed stage(s) in the front end",
+            placed.len()
+        );
         Stages {
+            in_place,
             faction: read("stg.charselect.create_grey_backdrop"),
             main: [
                 read("stg.charselect.create_grey_backdrop_republic"),
@@ -1459,6 +1493,9 @@ fn stages() -> &'static Stages {
 
 /// A stage moved so an actor mark stands where the preview does.
 fn at_studio(stage: &WorldStage, mark: &str) -> Option<WorldStage> {
+    if stages().in_place {
+        return Some(stage.clone());
+    }
     let at = stage.actor_pose(mark)?.position;
     let studio = creator::STUDIO_ORIGIN.to_array();
     let mut moved = stage.clone();
@@ -1483,6 +1520,8 @@ struct Dof {
 struct PageShot {
     shot: CameraShot,
     facing: Option<[f32; 3]>,
+    /// Where the character stands: the page's mark.
+    stand: Option<Vec3>,
     dof: Dof,
     move_time: f32,
     fov_time: f32,
@@ -1517,16 +1556,25 @@ fn page_shot(p: &Picks, zoomed: bool) -> Option<PageShot> {
         .camera(camera)
         .map(|m| m.numbers.clone())
         .unwrap_or_default();
+    if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
+        eprintln!(
+            "character creator: page {} films {camera} on {mark}: eye {:?}, look {:?}, fov {}, depth of field {numbers:?}",
+            p.page, shot.eye, shot.rotation, shot.fov_degrees
+        );
+    }
     let dof = Dof {
         focus: numbers.get(2).copied().unwrap_or(0.15),
         blur: numbers.get(3).copied().unwrap_or(0.25),
     };
+    let pose = stage.actor_pose(mark);
     let facing = (p.page != ALLEGIANCE)
-        .then(|| stage.actor_pose(mark).map(|a| a.facing))
+        .then(|| pose.map(|a| a.facing))
         .flatten();
+    let stand = pose.map(|a| Vec3::from(a.position));
     Some(PageShot {
         shot,
         facing,
+        stand,
         dof,
         move_time,
         fov_time: 1.325,
@@ -1591,7 +1639,16 @@ pub(crate) fn film(
             started: now,
         });
         // `OPENHERO_CCS_NO_DOF=1`: no blur, to compare.
-        let blur = std::env::var_os("OPENHERO_CCS_NO_DOF").is_none();
+        // The faction page is not blurred: its smoke's streaks stay sharp
+        // in the game.
+        let blur = std::env::var_os("OPENHERO_CCS_NO_DOF").is_none() && p.page != ALLEGIANCE;
+        if !blur {
+            for camera in cameras.iter() {
+                commands
+                    .entity(camera)
+                    .remove::<bevy::post_process::dof::DepthOfField>();
+            }
+        }
         for camera in cameras.iter().filter(|_| blur) {
             commands
                 .entity(camera)
@@ -1601,7 +1658,8 @@ pub(crate) fn film(
                     // character; the character stands where the camera aims.
                     focal_distance: {
                         let e = Vec3::from(target.shot.eye);
-                        e.distance(creator::STUDIO_ORIGIN + Vec3::Y * 1.2) + target.dof.focus
+                        let at = target.stand.unwrap_or(creator::STUDIO_ORIGIN);
+                        e.distance(at + Vec3::Y * 1.2) + target.dof.focus
                     },
                     // The mark's blur (0.2 to 0.5) as an aperture: about 6 px of
                     // blur on the backdrop at 0.25.
@@ -1617,6 +1675,7 @@ pub(crate) fn film(
     if let Some(g) = glide.as_ref() {
         let shot = g.at(now);
         let turn = viewer::model::bevy_turn(shot.rotation);
+        screen.stand = g.to.stand.filter(|_| stages().in_place);
         screen.shot = Some((
             Transform::from_translation(Vec3::from(shot.eye)).with_rotation(turn),
             shot.fov_degrees,
@@ -2117,6 +2176,226 @@ pub(crate) fn preview(
                 }
                 None => eprintln!("character creator: effect {fx} did not resolve"),
             },
+        }
+    }
+}
+
+/// A new character waiting for their class's opening crawl: their id and
+/// class.
+static CRAWL: Mutex<Option<(u32, &'static str)>> = Mutex::new(None);
+
+/// The crawl each origin opens with (`Movies/en-us/<x>_intro.bik`).
+fn crawl_file(class: &str) -> &'static str {
+    match class {
+        "jedi_knight" => "jk_intro",
+        "jedi_wizard" => "jc_intro",
+        "smuggler" => "sm_intro",
+        "trooper" => "tr_intro",
+        "sith_warrior" => "sw_intro",
+        "sith_sorcerer" => "si_intro",
+        "bounty_hunter" => "bh_intro",
+        _ => "ia_intro",
+    }
+}
+
+/// The opening crawl on screen.
+pub(crate) struct Crawl {
+    toon: u32,
+    movie: movie::StreamingMovie,
+    image: Handle<Image>,
+    node: Entity,
+    /// The soundtrack being decoded, then playing.
+    sound: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
+    player: Option<Entity>,
+    /// When the picture started (once the sound was ready, so they agree).
+    started: Option<f32>,
+    shown: usize,
+    /// When a frame last came, to tell the end from a slow decoder.
+    last_frame: f32,
+}
+
+/// Plays a new character's class crawl full screen, then starts their
+/// game. A key or a click skips it; with no `ffmpeg`, or no movie, the game
+/// starts at once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn crawl(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    time: Res<Time>,
+    mut exit: MessageWriter<AppExit>,
+    mut playing: Local<Option<Crawl>>,
+) {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let now = time.elapsed_secs();
+    if playing.is_none() {
+        let Some((toon, class)) = CRAWL.lock().ok().and_then(|mut c| c.take()) else {
+            return;
+        };
+        let path = tor_vfs::Install::find().map(|root| {
+            root.join("Movies")
+                .join("en-us")
+                .join(format!("{}.bik", crawl_file(class)))
+        });
+        let started = path
+            .as_deref()
+            .filter(|p| p.is_file())
+            .map(movie::StreamingMovie::start);
+        let movie = match started {
+            Some(Ok(m)) => m,
+            other => {
+                eprintln!("character creator: no crawl ({:?})", other.map(|r| r.err()));
+                if crate::charselect::launch_id(toon) {
+                    exit.write(AppExit::Success);
+                }
+                return;
+            }
+        };
+        let path = path.expect("checked above");
+        eprintln!(
+            "character creator: crawl {} ({}x{})",
+            path.display(),
+            movie.width,
+            movie.height
+        );
+        let image = images.add(Image::new_fill(
+            Extent3d {
+                width: movie.width,
+                height: movie.height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        ));
+        let node = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(Color::BLACK),
+                GlobalZIndex(i32::MAX - 1),
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    ImageNode::new(image.clone()),
+                    Node {
+                        height: Val::Percent(100.0),
+                        aspect_ratio: Some(movie.width as f32 / movie.height as f32),
+                        ..default()
+                    },
+                ));
+            })
+            .id();
+        // The soundtrack, as Ogg Vorbis, on a worker.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new(movie::ffmpeg::program("ffmpeg"))
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-vn", "-c:a", "libvorbis", "-q:a", "5", "-f", "ogg", "-"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output();
+            let _ = tx.send(
+                out.ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty())
+                    .map(|o| o.stdout),
+            );
+        });
+        *playing = Some(Crawl {
+            toon,
+            movie,
+            image,
+            node,
+            sound: Some(rx),
+            player: None,
+            started: None,
+            shown: 0,
+            last_frame: now,
+        });
+        return;
+    }
+    let Some(c) = playing.as_mut() else { return };
+    // The sound starts the clock; a movie with none starts after a moment.
+    if c.started.is_none() {
+        let ready = match c.sound.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(ogg)) => {
+                if let Some(ogg) = ogg {
+                    let source = audio.add(AudioSource { bytes: ogg.into() });
+                    c.player = Some(
+                        commands
+                            .spawn((AudioPlayer::new(source), PlaybackSettings::DESPAWN))
+                            .id(),
+                    );
+                }
+                true
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => true,
+            _ => now - c.last_frame > 20.0,
+        };
+        if ready {
+            c.sound = None;
+            c.started = Some(now);
+            c.last_frame = now;
+        } else {
+            return;
+        }
+    }
+    let started = c.started.unwrap_or(now);
+    let fps = c.movie.rate.0 as f32 / c.movie.rate.1.max(1) as f32;
+    let due = ((now - started) * fps) as usize;
+    let mut latest: Option<Vec<u8>> = None;
+    while c.shown <= due {
+        let Some(frame) = c.movie.try_next_frame() else {
+            break;
+        };
+        latest = Some(frame.to_vec());
+        c.shown += 1;
+        c.last_frame = now;
+    }
+    if let Some(rgba) = latest
+        && let Some(mut img) = images.get_mut(&c.image)
+    {
+        img.data = Some(rgba);
+    }
+    // Escape, Space, Enter or a click skips, once the crawl has shown a
+    // moment (a window gaining focus can report a press).
+    let skip_key = keys
+        .get_just_pressed()
+        .find(|k| matches!(k, KeyCode::Escape | KeyCode::Space | KeyCode::Enter))
+        .copied();
+    let skipped =
+        now - started > 1.0 && (skip_key.is_some() || mouse.just_pressed(MouseButton::Left));
+    if skipped {
+        eprintln!(
+            "character creator: crawl skip by {:?}",
+            skip_key.map_or("click".to_string(), |k| format!("{k:?}"))
+        );
+    }
+    let ended = c.shown > 0 && now - c.last_frame > 2.0;
+    if skipped || ended {
+        eprintln!(
+            "character creator: crawl {} after {} frame(s)",
+            if skipped { "skipped" } else { "ended" },
+            c.shown
+        );
+        let toon = c.toon;
+        commands.entity(c.node).despawn();
+        if let Some(p) = c.player {
+            commands.entity(p).try_despawn();
+        }
+        *playing = None;
+        if crate::charselect::launch_id(toon) {
+            exit.write(AppExit::Success);
         }
     }
 }

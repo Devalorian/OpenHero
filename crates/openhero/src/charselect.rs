@@ -301,11 +301,16 @@ pub(crate) fn autosave(
 
 /// Writes the played character's area and spot to their file.
 fn save_place(area: Option<&viewer::AreaPlay>, bodies: &Query<(&crate::Body, &GlobalTransform)>) {
-    let Some(id) = crate::story::current_toon() else { return };
-    let (Some(area), Some((_, body))) = (area, bodies.iter().find(|(b, _)| b.0 == crate::PLAYER)) else {
+    let Some(id) = crate::story::current_toon() else {
         return;
     };
-    let Some(mut toon) = roster().into_iter().find(|t| t.id == id) else { return };
+    let (Some(area), Some((_, body))) = (area, bodies.iter().find(|(b, _)| b.0 == crate::PLAYER))
+    else {
+        return;
+    };
+    let Some(mut toon) = roster().into_iter().find(|t| t.id == id) else {
+        return;
+    };
     let p = body.translation();
     toon.area = Some(area.id.clone());
     toon.at = Some(format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
@@ -618,7 +623,9 @@ pub(crate) fn restart_to_select() -> bool {
 
 /// Adds a character made in the creator to the list, under `name`, with
 /// `look` (a saved look's text) as theirs, and starts their story.
-pub(crate) fn create_and_launch(name: &str, class: &str, look: &str) -> Result<(), String> {
+/// Adds a character made in the creator to the list, under `name`, with
+/// `look` (a saved look's text) as theirs. Answers their id.
+pub(crate) fn create_toon(name: &str, class: &str, look: &str) -> Result<u32, String> {
     let dir = roster_dir().ok_or("no settings folder")?;
     let toons = roster();
     if toons.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
@@ -642,8 +649,17 @@ pub(crate) fn create_and_launch(name: &str, class: &str, look: &str) -> Result<(
         at: None,
     };
     save(&toon);
-    eprintln!("character select: created {} ({class}) as {}", toon.name, path.display());
-    if launch(&toon) { Ok(()) } else { Err("could not start the game".into()) }
+    eprintln!(
+        "character select: created {} ({class}) as {}",
+        toon.name,
+        path.display()
+    );
+    Ok(id)
+}
+
+/// Starts a listed character's game (see [`launch`]).
+pub(crate) fn launch_id(id: u32) -> bool {
+    roster().iter().find(|t| t.id == id).is_some_and(launch)
 }
 
 fn restart_showing(id: u32) -> bool {
@@ -769,9 +785,9 @@ pub(crate) fn hold_still(mut game: ResMut<Game>) {
 }
 
 /// Films the character from the front, as SWTOR frames its character
-/// select: from chest height about two metres out, the body filling the
-/// picture from the knees up, a little left of the middle so the list
-/// beside them stays clear. Which way they face is read from the body
+/// select: nearly straight on from chest height about a metre and a half
+/// out, the body filling the picture from the knees to just above the head,
+/// near the middle. Which way they face is read from the body
 /// itself: from the ankles to the toes.
 /// The light character select adds on the character: SWTOR's own key
 /// light for this screen (`SetCssDirectionalLight*` in the client), from
@@ -840,14 +856,13 @@ pub(crate) fn frame(
     let right = Vec3::Y.cross(ahead).normalize_or(Vec3::X);
     let feet = feet + ahead * step;
     placed.translation = feet;
-    // From chest height, the head near the top of the picture and the
-    // body cut at mid-thigh.
+    // As SWTOR frames it: nearly straight on from chest height, the head
+    // a little below the top of the picture, the belt two thirds down and
+    // the knees at the bottom, near the middle.
     let chest = feet + Vec3::Y * 1.3;
-    // Close, and a little round to their left, so they are seen slightly
-    // three-quarter on with the head and shoulders large, as SWTOR does.
-    let side = Quat::from_rotation_y(-20f32.to_radians()) * ahead;
-    let at = chest + side * 1.5 + Vec3::Y * 0.1;
-    let look = chest + Vec3::Y * 0.05 + right * 0.1;
+    let side = Quat::from_rotation_y(-6f32.to_radians()) * ahead;
+    let at = chest + side * 1.6 + Vec3::Y * 0.12;
+    let look = chest + Vec3::Y * 0.12 + right * 0.03;
     *eye = Transform::from_translation(at).looking_at(look, Vec3::Y);
     let lamp = chest + ahead * 2.2 + right * 1.6 + Vec3::Y * 1.3;
     let aim = Transform::from_translation(lamp).looking_at(chest, Vec3::Y);

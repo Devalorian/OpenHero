@@ -11,6 +11,7 @@ name = "openhero"
 path = "src/main.rs"
 
 [dependencies]
+movie.workspace = true
 bevy.workspace = true
 console.workspace = true
 input.workspace = true

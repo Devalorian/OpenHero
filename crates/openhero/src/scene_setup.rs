@@ -685,6 +685,11 @@ pub(crate) fn light_focus(
     if let Some(screen) = creating.as_deref() {
         studio.facing = screen.yaw;
     }
+    // SWTOR's creator films from its stage marks with its own lighting.
+    studio.css = creating
+        .as_deref()
+        .and_then(|s| s.shot)
+        .map(|(t, _)| t.forward().as_vec3());
     let in_cutscene = cutscene.player_pose.is_some()
         || game
             .talk

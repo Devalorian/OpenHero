@@ -92,11 +92,11 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
+mod cast;
 #[cfg(unix)]
 mod control;
 mod creator;
 mod portrait;
-mod cast;
 mod spawner;
 mod story;
 use swtor_prep::combat::Refused;
@@ -112,21 +112,21 @@ use viewer_lighting::*;
 use viewer_music::*;
 use viewer_talk::*;
 
+mod area_stream;
+mod armory;
 #[cfg(feature = "flash_hud")]
 mod ccs;
 #[cfg(feature = "flash_hud")]
 mod charselect;
+mod combat_input;
+mod config;
 #[cfg(feature = "flash_hud")]
 mod flash;
 mod grass;
-mod loading_screen;
-mod main_menu;
-mod area_stream;
-mod armory;
-mod combat_input;
-mod config;
 mod harness;
 mod hud_bridge;
+mod loading_screen;
+mod main_menu;
 mod perf;
 mod scene_setup;
 
@@ -268,6 +268,7 @@ fn main() {
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
+    .add_plugins(viewer::animated_uv::AnimatedUvPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
     .add_plugins(viewer::terrain_splat::TerrainSplatPlugin)
@@ -549,6 +550,7 @@ fn main() {
         .add_systems(Update, (ccs::open, ccs::typing, ccs::act, ccs::script).chain().in_set(Stage::Hud))
         .add_systems(Update, ccs::film.before(sync))
         .add_systems(Update, ccs::preview.before(sync))
+        .add_systems(Update, ccs::crawl)
         .add_systems(Update, charselect::hold_still.before(sync))
         .add_systems(Update, charselect::theme.before(MusicSet))
         .add_systems(Update, charselect::autosave)

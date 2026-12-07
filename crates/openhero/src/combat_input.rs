@@ -1819,8 +1819,8 @@ pub(crate) fn sync(
             0.9
         };
         let at = if u.id == PLAYER {
-            if creating.is_some() {
-                creator::STUDIO_ORIGIN
+            if let Some(screen) = creating.as_deref() {
+                screen.stand.unwrap_or(creator::STUDIO_ORIGIN)
             } else {
                 cutscene
                     .player_pose

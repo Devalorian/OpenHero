@@ -1102,6 +1102,7 @@ mod tests {
                 skeleton: vec![],
                 attachments: vec![],
             }),
+            tint: None,
         }];
         let parts = vec![PlacedPart {
             placement: 0,

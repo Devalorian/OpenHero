@@ -41,6 +41,24 @@ fn bevy_mesh(m: &gr2::Mesh, indices: Vec<u16>, counter_clockwise: bool) -> Mesh 
     if m.vertex_size >= 24 {
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        // A second set where the model has its own: an effect's moving
+        // layer tiles on it (`animated_uv`).
+        let second = m
+            .vertices
+            .iter()
+            .any(|v| v.uv[1] != v.uv[0] && v.uv[1] != [0.0, 0.0]);
+        if second {
+            let uvs: Vec<[f32; 2]> = m.vertices.iter().map(|v| v.uv[1]).collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uvs);
+        }
+        let third = m
+            .vertices
+            .iter()
+            .any(|v| v.uv[2] != v.uv[0] && v.uv[2] != [0.0, 0.0]);
+        if third {
+            let uvs: Vec<[f32; 2]> = m.vertices.iter().map(|v| v.uv[2]).collect();
+            mesh.insert_attribute(crate::animated_uv::ATTRIBUTE_UV_2, uvs);
+        }
     }
     mesh.insert_indices(Indices::U16(indices));
     if m.vertex_size < 24 {
