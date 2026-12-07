@@ -38,6 +38,12 @@ pub struct EyeMesh;
 #[derive(Resource, Default)]
 struct UpgradedEyes(HashMap<AssetId<StandardMaterial>, Handle<EyeMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedEyes {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded eye fragment shader, `EyeMaterial` plugin, and the
 /// automatic upgrade system for tagged eyeball meshes.
 pub struct EyePlugin;
@@ -47,7 +53,8 @@ impl Plugin for EyePlugin {
         embedded_asset!(app, "eye.wgsl");
         app.add_plugins(MaterialPlugin::<EyeMaterial>::default())
             .init_resource::<UpgradedEyes>()
-            .add_systems(PostUpdate, upgrade_eye_materials);
+            .add_systems(PostUpdate, upgrade_eye_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedEyes>);
     }
 }
 

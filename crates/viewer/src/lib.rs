@@ -28,6 +28,7 @@ pub mod terrain;
 pub mod terrain_hms;
 pub mod terrain_splat;
 pub mod tune;
+pub mod upgrades;
 pub mod vegetation;
 
 pub use stages::{Stage, StagesPlugin};

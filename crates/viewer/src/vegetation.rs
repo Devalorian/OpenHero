@@ -69,6 +69,12 @@ pub struct VegetationMesh;
 #[derive(Resource, Default)]
 struct UpgradedVegetation(HashMap<AssetId<StandardMaterial>, Handle<VegetationMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedVegetation {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded vegetation fragment shader, `VegetationMaterial`
 /// plugin, and the automatic upgrade system for tagged foliage meshes.
 pub struct VegetationPlugin;
@@ -78,7 +84,8 @@ impl Plugin for VegetationPlugin {
         embedded_asset!(app, "vegetation.wgsl");
         app.add_plugins(MaterialPlugin::<VegetationMaterial>::default())
             .init_resource::<UpgradedVegetation>()
-            .add_systems(PostUpdate, upgrade_vegetation_materials);
+            .add_systems(PostUpdate, upgrade_vegetation_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedVegetation>);
     }
 }
 

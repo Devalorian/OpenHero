@@ -1132,6 +1132,11 @@ pub(crate) fn begin_load(
     choice: AreaChoice,
     name: Option<&str>,
 ) {
+    begin_load_at(commands, drawn.count(), choice, name);
+}
+
+/// [`begin_load`] given the renderer's count of complete frames.
+pub(crate) fn begin_load_at(commands: &mut Commands, drawn: u32, choice: AreaChoice, name: Option<&str>) {
     let title = match (&choice.spawn, name) {
         (Some(taxi), Some(name)) => format!("Loading {name} ({})...", taxi.name),
         (None, Some(name)) => format!("Loading {name}..."),
@@ -1151,7 +1156,7 @@ pub(crate) fn begin_load(
         .id();
     commands.insert_resource(choice);
     commands.insert_resource(AreaLoad {
-        drawn: drawn.count(),
+        drawn,
         since: std::time::Instant::now(),
     });
     spawn_loading_screen(commands, camera, title);
@@ -1214,7 +1219,9 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
     if world.contains_resource::<CatalogBuild>()
         || world.contains_resource::<ClipsBuild>()
         || world.contains_resource::<ArmBuild>()
-        || (world.contains_resource::<viewer::SharedInstall>() && !world.contains_resource::<ArmReady>())
+        || (world.contains_resource::<viewer::SharedInstall>()
+            && !world.contains_resource::<ArmReady>()
+            && !world.contains_resource::<crate::armory::Armory>())
     {
         return;
     }
@@ -1237,6 +1244,7 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
         load.since.elapsed().as_secs_f32()
     );
     world.remove_resource::<AreaLoad>();
+    crate::area_switch::remember_baseline(world);
     world.run_schedule(AreaStartup);
     if let Some(name) = world
         .get_resource::<AreaPlay>()
@@ -1397,6 +1405,9 @@ pub(crate) fn reveal_area(
     commands.remove_resource::<RevealArea>();
     for entity in &screens {
         commands.entity(entity).despawn();
+    }
+    if crate::area_switch::debug() {
+        commands.queue(|world: &mut bevy::ecs::world::World| crate::area_switch::report(world, "area shown"));
     }
 }
 

@@ -113,6 +113,7 @@ use viewer_music::*;
 use viewer_talk::*;
 
 mod area_stream;
+mod area_switch;
 mod armory;
 #[cfg(feature = "flash_hud")]
 mod ccs;
@@ -313,6 +314,7 @@ fn main() {
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
+    .init_resource::<area_switch::AreaGeneration>()
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
@@ -321,6 +323,7 @@ fn main() {
     // start-up work runs in `AreaStartup` once the loading screen is up.
     .add_systems(Startup, (setup_base, choose_start).chain())
     .add_systems(Update, story_start_progress)
+    .add_systems(Update, area_switch::cycle_for_testing)
     .add_systems(
         AreaStartup,
         (

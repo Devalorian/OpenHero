@@ -903,9 +903,21 @@ pub(crate) fn arm(
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     ready: Option<Res<ArmReady>>,
     mut game: ResMut<Game>,
+    armed: Option<Res<Armory>>,
 ) {
     let ready = ready.and_then(|r| r.0.lock().ok().and_then(|mut p| p.take()));
     commands.remove_resource::<ArmReady>();
+    // A later area of the same run (`area_switch`): the abilities were read
+    // once; the player takes them up again from the armory kept.
+    if ready.is_none()
+        && let (Some(armory), Some(install)) = (armed.as_deref(), shared_install.as_deref())
+    {
+        let loadout = game.menu.gameplay.loadout;
+        let discipline = game.menu.gameplay.discipline_key().to_string();
+        arm_player(&mut game, armory, &install.0, loadout, &discipline);
+        arm_foes(&mut game, armory);
+        return;
+    }
     let prep = match ready {
         Some(prep) => prep,
         None => {

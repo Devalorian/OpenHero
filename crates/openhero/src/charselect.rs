@@ -683,6 +683,35 @@ pub(crate) fn launch_id(id: u32) -> bool {
     roster().iter().find(|t| t.id == id).is_some_and(launch)
 }
 
+/// Shows `toon` on their own ship, which is another area than the one up:
+/// their look and class are what the next area's player is built from, and
+/// the area changes behind the loading screen (`area_switch`), without
+/// starting the program again.
+fn switch_ship(commands: &mut Commands, toon: &Toon) {
+    if let Ok(mut shown) = SHOWN.lock() {
+        *shown = Some(toon.id);
+    }
+    let info = class_info(&toon.class);
+    // SAFETY: the area's start-up reads these from the environment; Rust's
+    // own environment calls are serialised, and nothing of ours reads them
+    // from outside Rust while the area changes.
+    unsafe {
+        std::env::set_var("OPENHERO_CLASS", &toon.class);
+        match toon.record() {
+            Some(record) => std::env::set_var("OPENHERO_PLAYER", record),
+            None => std::env::remove_var("OPENHERO_PLAYER"),
+        }
+    }
+    let choice = crate::area_stream::AreaChoice {
+        id: info.ship.to_string(),
+        spawn: None,
+    };
+    let name = format!("{}'s ship", toon.name);
+    eprintln!("character select: showing {} on their ship ({})", toon.name, info.ship);
+    commands.queue(move |world: &mut World| crate::area_switch::switch_area(world, choice, Some(name)));
+}
+
+#[allow(dead_code)]
 fn restart_showing(id: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
@@ -747,8 +776,9 @@ pub(crate) fn act(
                     if let Ok(mut s) = SHOWN.lock() {
                         *s = Some(id);
                     }
-                } else if restart_showing(id) {
-                    exit.write(AppExit::Success);
+                } else {
+                    // Another ship: the game changes areas while it runs.
+                    switch_ship(&mut commands, toon);
                 }
             }
             "login" => {
@@ -883,9 +913,17 @@ pub(crate) fn frame(
     mut key: Query<&mut Transform, (With<KeyLight>, Without<MainCamera>)>,
     mut held: Local<Option<(Vec3, Vec3, Quat)>>,
     mut stand: Local<Option<(f32, f32)>>,
+    generation: Res<crate::area_switch::AreaGeneration>,
+    mut seen: Local<Option<crate::area_switch::AreaGeneration>>,
 ) {
     if !active() {
         return;
+    }
+    // A new area (another character's ship): find their spot again.
+    if *seen != Some(*generation) {
+        *seen = Some(*generation);
+        *held = None;
+        *stand = None;
     }
     let Ok(mut eye) = camera.single_mut() else { return };
     // The player's body is the one no spawner placed.

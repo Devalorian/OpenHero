@@ -142,6 +142,15 @@ pub fn layered(material: AssetId<StandardMaterial>) -> Option<Layered> {
 #[derive(Resource, Default)]
 struct Upgraded(HashMap<AssetId<StandardMaterial>, Handle<AnimatedUvMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for Upgraded {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| !gone.contains(id));
+        if let Ok(mut layered) = LAYERED.lock() {
+            layered.retain(|id, _| !gone.contains(id));
+        }
+    }
+}
+
 /// Registers the shader, the material and the swap.
 pub struct AnimatedUvPlugin;
 
@@ -150,7 +159,8 @@ impl Plugin for AnimatedUvPlugin {
         embedded_asset!(app, "animated_uv.wgsl");
         app.add_plugins(MaterialPlugin::<AnimatedUvMaterial>::default())
             .init_resource::<Upgraded>()
-            .add_systems(PostUpdate, upgrade_animated_uv);
+            .add_systems(PostUpdate, upgrade_animated_uv)
+            .add_systems(PostUpdate, crate::upgrades::prune::<Upgraded>);
     }
 }
 

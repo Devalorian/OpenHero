@@ -247,7 +247,7 @@ pub(crate) fn menu_input(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    exit: &mut MessageWriter<AppExit>,
+    _exit: &mut MessageWriter<AppExit>,
 ) {
     // Only presses after the rebind began count, not the one that began it.
     let awaiting = g.menu.awaiting.is_some();
@@ -341,9 +341,12 @@ pub(crate) fn menu_input(
                 );
             }
             Outcome::AreaChanged if !starting => {
-                starting = spawn_bounty_hunter(g, players.as_deref());
+                // The bounty hunter's ship, loaded in place of this area
+                // while the game runs (`area_switch`).
+                starting = switch_to_bounty_hunter(commands, g, players.as_deref());
                 if starting {
-                    exit.write(AppExit::Success);
+                    close_menu(g);
+                    return;
                 }
             }
             Outcome::AreaChanged => {}
@@ -663,6 +666,38 @@ pub(crate) fn picker(
 
 /// Starts a second viewer in the bounty hunter's ship, carrying the chosen
 /// body and class over. The caller exits once this returns true.
+/// Changes to the bounty hunter's ship as a test scene, without starting
+/// the program again: the player keeps their look, as a bounty hunter, and
+/// the ship opens clean (no conversation or screenshot run carried over).
+pub(crate) fn switch_to_bounty_hunter(
+    commands: &mut Commands,
+    g: &mut Game,
+    players: Option<&TestPlayers>,
+) -> bool {
+    // SAFETY: the area's start-up reads these from the environment; Rust's
+    // own environment calls are serialised and nothing outside Rust reads
+    // them while the area changes.
+    unsafe {
+        std::env::set_var("OPENHERO_CLASS", "bounty_hunter");
+        if let Some(record) = players.and_then(TestPlayers::record) {
+            std::env::set_var("OPENHERO_PLAYER", record);
+        }
+        for key in ["OPENHERO_CNV", "OPENHERO_DEMO", "OPENHERO_DEMO_SHIP", "OPENHERO_SHOT", "OPENHERO_APPEARANCE"] {
+            std::env::remove_var(key);
+        }
+    }
+    g.menu.note = "Loading the bounty hunter ship...".into();
+    let choice = crate::area_stream::AreaChoice {
+        id: BOUNTY_HUNTER_SHIP.to_string(),
+        spawn: None,
+    };
+    commands.queue(move |world: &mut bevy::ecs::world::World| {
+        crate::area_switch::switch_area(world, choice, Some("the bounty hunter's ship".into()));
+    });
+    true
+}
+
+#[allow(dead_code)]
 pub(crate) fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,

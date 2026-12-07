@@ -1,0 +1,320 @@
+//! Changing areas while the game runs, instead of starting the program
+//! again: character select moving to another character's ship, and the
+//! testing menu's area list.
+//!
+//! An area's start-up and build spawn and insert a great deal from many
+//! places (props, terrain, NPCs, lamps, sky, water, effects, music, their
+//! caches). Rather than mark each, the world is remembered just before the
+//! first area loads ([`remember_baseline`]): its entities, its resources
+//! and the main camera's components. Everything the world gained since is
+//! the area's, and [`unload_area`] takes it away; the next area then loads
+//! through the same start-up and build as the first, behind the loading
+//! screen ([`switch_area`]).
+
+use std::collections::HashSet;
+
+use bevy::ecs::component::ComponentId;
+use bevy::prelude::*;
+
+use crate::MainCamera;
+
+/// What the world held before any area loaded.
+#[derive(Resource)]
+pub(crate) struct AreaBaseline {
+    entities: HashSet<Entity>,
+    resources: HashSet<ComponentId>,
+    camera: HashSet<ComponentId>,
+}
+
+/// Remembers the world as it is before the first area's start-up work.
+/// Called once; later loads keep the first baseline.
+pub(crate) fn remember_baseline(world: &mut World) {
+    if world.contains_resource::<AreaBaseline>() {
+        return;
+    }
+    let entities: HashSet<Entity> = world.query::<Entity>().iter(world).collect();
+    let resources: HashSet<ComponentId> =
+        world.iter_resources().map(|(info, _)| info.id()).collect();
+    let camera = main_camera(world)
+        .and_then(|c| {
+            world
+                .inspect_entity(c)
+                .ok()
+                .map(|i| i.map(|c| c.id()).collect())
+        })
+        .unwrap_or_default();
+    world.insert_resource(AreaBaseline {
+        entities,
+        resources,
+        camera,
+    });
+}
+
+fn main_camera(world: &mut World) -> Option<Entity> {
+    world
+        .query_filtered::<Entity, With<MainCamera>>()
+        .iter(world)
+        .next()
+}
+
+/// `OPENHERO_AREA_SWITCH_DEBUG=1`: what an area added to the world, by kind.
+pub(crate) fn debug() -> bool {
+    std::env::var("OPENHERO_AREA_SWITCH_DEBUG").is_ok_and(|v| v == "1")
+}
+
+/// Lists what the world holds beyond the baseline: resources by type, and
+/// entities by the set of components they have (a few named for each).
+pub(crate) fn report(world: &mut World, when: &str) {
+    let Some(base) = world.remove_resource::<AreaBaseline>() else {
+        return;
+    };
+    let mut resources: Vec<String> = world
+        .iter_resources()
+        .filter(|(info, _)| !base.resources.contains(&info.id()))
+        .map(|(info, _)| short(&info.name().to_string()))
+        .collect();
+    resources.sort();
+    let all: Vec<Entity> = world.query::<Entity>().iter(world).collect();
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut added = 0;
+    for e in all {
+        if base.entities.contains(&e) {
+            continue;
+        }
+        added += 1;
+        let Ok(components) = world.inspect_entity(e) else {
+            continue;
+        };
+        let mut names: Vec<String> = components
+            .map(|c| short(&c.name().to_string()))
+            .filter(|n| SIGNATURE.contains(&n.as_str()))
+            .collect();
+        names.sort();
+        *kinds.entry(names.join("+")).or_default() += 1;
+    }
+    eprintln!(
+        "area switch ({when}): {} entities in all, {added} past the baseline, {} new resource(s)",
+        world.entities().len(),
+        resources.len()
+    );
+    eprintln!("  resources: {}", resources.join(", "));
+    for (kind, n) in kinds.iter().rev().take(40) {
+        eprintln!("  {n:>6} {kind}");
+    }
+    world.insert_resource(base);
+}
+
+/// The components that say what an entity is, for [`report`].
+const SIGNATURE: &[&str] = &[
+    "Mesh3d",
+    "PointLight",
+    "SpotLight",
+    "DirectionalLight",
+    "AudioPlayer",
+    "Node",
+    "ChildOf",
+    "Camera",
+    "Observer",
+    "Window",
+    "GlobalTransform",
+    "SkinnedMesh",
+];
+
+/// A type's name without its module path (`Mesh3d` for
+/// `bevy_mesh::components::Mesh3d`), generics kept short too.
+fn short(name: &str) -> String {
+    let head = name.split('<').next().unwrap_or(name);
+    head.rsplit("::").next().unwrap_or(head).to_string()
+}
+
+/// Counts the areas loaded this run: systems that keep something about the
+/// area they last saw (a spot, a cache) start again when it changes.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AreaGeneration(pub(crate) u32);
+
+/// Takes away everything the current area made, leaving the world as it
+/// was before the first area loaded (the camera, the HUD, the read game
+/// data and the armory stay). Answers how many entities went.
+pub(crate) fn unload_area(world: &mut World) -> usize {
+    let Some(base) = world.remove_resource::<AreaBaseline>() else {
+        return 0;
+    };
+    // The area's things in the scene: every entity with a place in it that
+    // was not there before, at the top of its family (its children go with
+    // it), and the sounds it started. Interface nodes and windows stay.
+    let roots: Vec<Entity> = world
+        .query_filtered::<(Entity, Option<&ChildOf>), (
+            Or<(With<GlobalTransform>, With<AudioPlayer>)>,
+            Without<Node>,
+            Without<Window>,
+            Without<MainCamera>,
+        )>()
+        .iter(world)
+        .filter(|(e, parent)| {
+            !base.entities.contains(e) && parent.is_none_or(|p| base.entities.contains(&p.parent()))
+        })
+        .map(|(e, _)| e)
+        .collect();
+    let gone = roots.len();
+    for e in roots {
+        if let Ok(entity) = world.get_entity_mut(e) {
+            entity.despawn();
+        }
+    }
+    // What the area's start-up and build kept as resources.
+    macro_rules! drop_all {
+        ($($t:ty),* $(,)?) => { $( world.remove_resource::<$t>(); )* };
+    }
+    drop_all!(
+        viewer::AreaPlay,
+        viewer::AreaMaterials,
+        viewer::AreaPropSpawners,
+        viewer_lighting::AreaLighting,
+        viewer_lighting::RoomTransition,
+        viewer_bodies::AnimationSet,
+        viewer_bodies::SpeakerAliases,
+        viewer_bodies::TestBodyBuilder,
+        viewer_bodies::TestPlayers,
+        crate::armory::ParsedAreaCache,
+        crate::armory::SpawnerWalk,
+        crate::armory::LookPrefetch,
+        crate::scene_setup::CharacterUpscalePairs,
+        crate::area_stream::PropChunks,
+        crate::area_stream::PendingAreaNpcs,
+        crate::area_stream::PendingAreaBuild,
+        crate::area_stream::RevealArea,
+        crate::area_stream::AreaChoice,
+    );
+    world.insert_resource(viewer::Walk::default());
+    // Resources every run keeps that the area filled: emptied, not taken.
+    world.insert_resource(viewer::AreaStages(Vec::new()));
+    // What the area added to the main camera (its fog, sky, depth of
+    // field) goes too; the camera itself stays.
+    if let Some(camera) = main_camera(world) {
+        let added: Vec<ComponentId> = world
+            .inspect_entity(camera)
+            .map(|i| {
+                i.map(|c| c.id())
+                    .filter(|id| !base.camera.contains(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut entity) = world.get_entity_mut(camera) {
+            for id in added {
+                entity.remove_by_id(id);
+            }
+        }
+    }
+    // The music the area chose.
+    if let Some(mut music) = world.get_resource_mut::<viewer_music::MusicPlayer>() {
+        music.active = None;
+        music.zone_tracks.clear();
+        music.zone_label = None;
+        music.resume_zone = false;
+        music.pending_cue = None;
+        music.in_cutscene_cue = false;
+    }
+    // The game's own record of the area: everyone in it but the player,
+    // its conversation and its foes.
+    if let Some(mut game) = world.get_resource_mut::<viewer::Game>() {
+        let player = sim::demo::PLAYER;
+        game.world.units.retain(|u| u.id == player);
+        game.queued.clear();
+        game.talk = None;
+        game.respawn.clear();
+        game.defeat = None;
+        game.npcs.clear();
+        game.foe_names.clear();
+        game.foe_records.clear();
+        game.foe_levels.clear();
+        game.picked_npc = None;
+        game.sound_cues.clear();
+    }
+    world.insert_resource(base);
+    gone
+}
+
+/// Leaves the current area for `choice`: takes the old one away, then loads
+/// the new one through the loading screen, as the first area loaded.
+pub(crate) fn switch_area(
+    world: &mut World,
+    choice: crate::area_stream::AreaChoice,
+    name: Option<String>,
+) {
+    let before = world.entities().len();
+    let gone = unload_area(world);
+    world.get_resource_or_insert_with(AreaGeneration::default).0 += 1;
+    eprintln!(
+        "area switch: {gone} of the old area's entities taken away ({before} -> {} in all), loading {}",
+        world.entities().len(),
+        choice.id
+    );
+    if debug() {
+        report(world, "after unload");
+    }
+    let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
+    let mut queue = bevy::ecs::world::CommandQueue::default();
+    let mut commands = Commands::new(&mut queue, world);
+    crate::area_stream::begin_load_at(&mut commands, drawn, choice, name.as_deref());
+    queue.apply(world);
+}
+
+/// `OPENHERO_AREA_CYCLE=<area>,<area>,...;<seconds>`: a test that changes
+/// area that often, round the list, once each has finished loading, and
+/// logs the world's size after each, to see that changing areas leaves
+/// nothing behind. `OPENHERO_AREA_CYCLE_TIMES=<n>` stops after n changes
+/// and quits.
+pub(crate) fn cycle_for_testing(
+    mut commands: Commands,
+    time: Res<Time>,
+    loading: (
+        Option<Res<crate::area_stream::AreaLoad>>,
+        Option<Res<crate::area_stream::PendingAreaBuild>>,
+        Option<Res<crate::area_stream::RevealArea>>,
+    ),
+    area: Option<Res<viewer::AreaPlay>>,
+    mut exit: MessageWriter<AppExit>,
+    mut state: Local<(f32, usize)>,
+) {
+    let Ok(spec) = std::env::var("OPENHERO_AREA_CYCLE") else {
+        return;
+    };
+    if loading.0.is_some() || loading.1.is_some() || loading.2.is_some() || area.is_none() {
+        state.0 = time.elapsed_secs();
+        return;
+    }
+    let (list, every) = spec.split_once(';').unwrap_or((spec.as_str(), "8"));
+    let areas: Vec<String> = list
+        .split(',')
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let every: f32 = every.trim().parse().unwrap_or(8.0);
+    if areas.is_empty() || time.elapsed_secs() - state.0 < every {
+        return;
+    }
+    let times: usize = std::env::var("OPENHERO_AREA_CYCLE_TIMES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(usize::MAX);
+    if state.1 >= times {
+        eprintln!("area cycle: {} changes done", state.1);
+        exit.write(AppExit::Success);
+        return;
+    }
+    let next = areas[state.1 % areas.len()].clone();
+    state.1 += 1;
+    state.0 = time.elapsed_secs();
+    let n = state.1;
+    eprintln!("area cycle: change {n} to {next}");
+    commands.queue(move |world: &mut World| {
+        switch_area(
+            world,
+            crate::area_stream::AreaChoice {
+                id: next,
+                spawn: None,
+            },
+            None,
+        );
+    });
+}
