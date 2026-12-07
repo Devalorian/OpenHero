@@ -295,24 +295,22 @@ pub const WEAPON_SLOTS: [&str; 3] = ["mainhand", "offhand", "ranged"];
 pub struct OutfitAssets {
     pub parts: Vec<OutfitPart>,
     pub notes: Vec<String>,
-    /// Each cloth model's particles, bound to the skeleton.
+    /// Each cloth model's bound `.clo` definition and its joint indices.
     pub cloth: Vec<ClothPiece>,
-    /// The rest place of every cloth joint, appended after the skeleton's.
-    pub cloth_rests: Vec<[f32; 3]>,
+    /// The inverse bind matrix (in metres) of every cloth joint, appended after the skeleton's.
+    pub cloth_inverse_binds: Vec<fmt_swtor::gr2::Mat4>,
 }
 
-/// A cloth model's particles and the joint each one was given in the body's
-/// joint list. A name two models share keeps one joint.
+/// A cloth model's bound definition and the joint each cloth bone was given in
+/// the body's joint list. A name two models share keeps one joint.
 pub struct ClothPiece {
     pub joints: Vec<usize>,
-    pub cloth: swtor_world::cloth::Cloth,
+    pub cloth: swtor_world::cloth::BoundCloth,
 }
 
 /// Reads the `.clo` beside a cloth model and binds it to `skeleton`, adding
-/// its particles to the body's joint list. A model that is not cloth, or a
+/// its cloth bones to the body's joint list. A model that is not cloth, or a
 /// file that cannot be read, leaves the look as it was and says why.
-// One model's cloth job: the model, its reader, the skeleton it binds to, and
-// the lists it fills.
 #[allow(clippy::too_many_arguments)]
 pub fn take_cloth(
     model: &fmt_swtor::gr2::Model,
@@ -320,7 +318,7 @@ pub fn take_cloth(
     read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     skeleton: &fmt_swtor::gr2::Model,
     joints_at: &mut std::collections::HashMap<String, usize>,
-    rests: &mut Vec<[f32; 3]>,
+    inverse_binds: &mut Vec<fmt_swtor::gr2::Mat4>,
     pieces: &mut Vec<ClothPiece>,
     notes: &mut Vec<String>,
 ) {
@@ -356,15 +354,15 @@ pub fn take_cloth(
             return;
         }
     };
-    let mut joints = Vec::with_capacity(bound.bones.len());
-    for bone in &bound.bones {
+    let mut joints = Vec::with_capacity(bound.attached_bones.len());
+    for bone in &bound.attached_bones {
         if let Some(&at) = joints_at.get(&bone.name) {
             joints.push(at);
             continue;
         }
-        let at = skeleton.skeleton.len() + rests.len();
+        let at = skeleton.skeleton.len() + inverse_binds.len();
         joints_at.insert(bone.name.clone(), at);
-        rests.push(bone.rest);
+        inverse_binds.push(bone.inverse_bind_metres);
         joints.push(at);
     }
     pieces.push(ClothPiece {
@@ -448,7 +446,7 @@ pub fn outfit_assets_cached(
         parts: vec![],
         notes: vec![],
         cloth: vec![],
-        cloth_rests: vec![],
+        cloth_inverse_binds: vec![],
     };
     let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for part in &outfit.parts {
@@ -477,7 +475,7 @@ pub fn outfit_assets_cached(
                     &read,
                     &set.skeleton,
                     &mut cloth_at,
-                    &mut assets.cloth_rests,
+                    &mut assets.cloth_inverse_binds,
                     &mut assets.cloth,
                     &mut assets.notes,
                 );
@@ -509,7 +507,7 @@ pub fn outfit_assets_cached(
                 &read,
                 &set.skeleton,
                 &mut cloth_at,
-                &mut assets.cloth_rests,
+                &mut assets.cloth_inverse_binds,
                 &mut assets.cloth,
                 &mut assets.notes,
             );
@@ -820,7 +818,7 @@ pub fn attach_outfit(
         parts,
         notes: _,
         cloth,
-        cloth_rests,
+        cloth_inverse_binds,
     } = outfit;
     // One entity a skeleton joint, under the root. The GPU skins every
     // piece of the body from these; [`animate_skinned_bodies`] poses them.
@@ -838,25 +836,22 @@ pub fn attach_outfit(
             joint
         })
         .collect();
-    // A cloth joint follows the skeleton's own, one a particle, in the order
-    // `cloth_rests` was built. It starts at the particle's rest place with no
-    // turn, which is the same place the simulation starts from.
+    // A cloth joint follows the skeleton's own, one per cloth bone, starting at
+    // the inverse of its `root_to_bone` bind matrix so frame 0 skins at rest.
     let skeleton_joints = joints.len();
-    let cloth_joints: Vec<Entity> = cloth_rests
+    let cloth_joints: Vec<Entity> = cloth_inverse_binds
         .iter()
-        .map(|at| {
+        .map(|inv| {
+            let m = bevy::math::Mat4::from_cols_array_2d(inv).inverse();
             let joint = commands
-                .spawn((
-                    Transform::from_translation(Vec3::from(*at)),
-                    Visibility::Inherited,
-                ))
+                .spawn((Transform::from_matrix(m), Visibility::Inherited))
                 .id();
             commands.entity(root).add_child(joint);
             joint
         })
         .collect();
     joints.extend(cloth_joints.iter().copied());
-    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_rests);
+    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_inverse_binds);
     let cloth: Vec<ClothRun> = cloth
         .into_iter()
         .map(|piece| ClothRun {
@@ -865,7 +860,7 @@ pub fn attach_outfit(
                 .iter()
                 .map(|at| cloth_joints[at - skeleton_joints])
                 .collect(),
-            sim: swtor_world::cloth::Sim::new(piece.cloth),
+            sim: swtor_world::cloth::ClothInstance::new(piece.cloth),
         })
         .collect();
     let head = set
@@ -1546,11 +1541,11 @@ pub fn dress_area_npc_cached(
         println!("{line}");
         game.log.push(line);
     }
-    if !assets.cloth_rests.is_empty() {
+    if !assets.cloth_inverse_binds.is_empty() {
         let line = format!(
             "look {}: {} cloth joints for its hair and skirts",
             spawner.name,
-            assets.cloth_rests.len()
+            assets.cloth_inverse_binds.len()
         );
         println!("{line}");
         game.log.push(line);
@@ -1912,12 +1907,12 @@ pub fn dress_unit(
             Tint(paint, colour),
         ))
         .id();
-    if !assets.cloth_rests.is_empty() {
+    if !assets.cloth_inverse_binds.is_empty() {
         say(
             game,
             format!(
                 "{who} {name}: {} cloth joints for its hair and skirts",
-                assets.cloth_rests.len()
+                assets.cloth_inverse_binds.len()
             ),
         );
     }
@@ -2852,9 +2847,9 @@ pub struct SkinnedBody {
     pub cloth: Vec<ClothRun>,
 }
 
-/// One cloth model bound to a body: its simulation and one joint a particle.
+/// One cloth model bound to a body: its simulation and one joint per cloth bone.
 pub struct ClothRun {
-    pub sim: swtor_world::cloth::Sim,
+    pub sim: swtor_world::cloth::ClothInstance,
     pub joints: Vec<Entity>,
 }
 
@@ -3924,15 +3919,29 @@ pub fn animate_skinned_bodies(
             // sets for one run.
             let cloth_physics = game.menu.gameplay.cloth_physics;
             let dt = time.delta_secs();
-            let placed = transform.to_matrix().to_cols_array_2d();
-            let model_posed = swtor_world::cloth::model_pose(world_ref);
+            let world_rot = swtor_world::cloth::Quat::from_xyzw(
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.rotation.z,
+                transform.rotation.w,
+            );
+            let world_pos = swtor_world::cloth::Vec3::new(
+                transform.translation.x,
+                transform.translation.y,
+                transform.translation.z,
+            );
+            let cam_dist = player_pos.map(|p| transform.translation.distance(p));
             for run in &mut body.cloth {
                 if cloth_physics {
-                    run.sim.step(&model_posed, &placed, dt);
+                    run.sim.step(world_ref, world_rot, world_pos, dt, cam_dist);
                 } else {
-                    run.sim.snap_to_pose(&model_posed, &placed);
+                    run.sim.snap_to_pose(world_ref, world_rot, world_pos);
                 }
-                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(&model_posed)) {
+                for (joint, place) in run
+                    .joints
+                    .iter()
+                    .zip(run.sim.joint_matrices_metres(world_ref))
+                {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);
                     }

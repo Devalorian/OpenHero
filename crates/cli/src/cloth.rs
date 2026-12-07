@@ -1,6 +1,5 @@
-//! `tor cloth <model.gr2>`: the particle bones behind a hair, a skirt or a
-//! cape, read from the `.clo` beside the model, bound to the body skeleton
-//! and stepped for a moment so the binding can be checked without a window.
+//! `tor cloth <model.gr2>`: inspects the `.clo` beside a cloth model, binds it
+//! to the body skeleton, and runs a headless simulation trace.
 
 use std::collections::HashMap;
 
@@ -8,7 +7,7 @@ use fmt_swtor::gr2;
 use fmt_swtor::math::V3;
 use tor_vfs::Install;
 
-use swtor_world::cloth as solver;
+use swtor_world::cloth::{self as solver, ClothInstance, Quat, Vec3};
 use swtor_world::skin;
 use swtor_world::spawners::GR2_TO_METRES;
 
@@ -18,7 +17,6 @@ pub struct Ask {
     pub seconds: f32,
 }
 
-/// The `.clo` that goes with a model: the same path, the other extension.
 fn cloth_path(what: &str) -> Option<String> {
     let stem = what
         .strip_suffix(".gr2")
@@ -36,8 +34,6 @@ fn read(install: &Install, path: &str, what: &str) -> Vec<u8> {
     }
 }
 
-/// A turn about the world's y axis, through `pivot`, after `m` has been
-/// applied: a head's turn that leaves the joint where it is.
 fn turn_about_y(m: &gr2::Mat4, degrees: f32, pivot: V3) -> gr2::Mat4 {
     let (sin, cos) = degrees.to_radians().sin_cos();
     let mut turn = [
@@ -98,12 +94,17 @@ pub fn show(install: &Install, ask: &Ask) {
         ask.skeleton,
         skeleton.skeleton.len()
     );
+    let grav_m = V3::from_array(file.gravity).length() * GR2_TO_METRES;
     println!(
-        "cloth: {} particles, {} strands, gravity {:.2} m/s^2, drag {:.5}",
-        file.bones.len(),
-        file.strands.len(),
-        V3::from_array(file.gravity).length(),
-        file.drag
+        "cloth: {} bones, {} particles, {} edges, {} colliders, {} angles, {} triangles, gravity {:.2} m/s^2, lod_scale {:.6}",
+        file.cloth_bones.len(),
+        file.particles.len(),
+        file.edges.len(),
+        file.colliders.len(),
+        file.angle_constraints.len(),
+        file.triangles.len(),
+        grav_m,
+        file.lod_scale
     );
 
     let bound = match solver::bind(&file, &skeleton) {
@@ -113,133 +114,78 @@ pub fn show(install: &Install, ask: &Ask) {
             std::process::exit(1)
         }
     };
-    let parents: HashMap<usize, usize> =
-        bound.bones.iter().fold(HashMap::new(), |mut acc, bone| {
-            *acc.entry(bone.parent).or_default() += 1;
-            acc
-        });
+    let mut parents: HashMap<usize, usize> = HashMap::new();
+    for bone in &bound.attached_bones {
+        if bone.parent_idx < skeleton.skeleton.len() {
+            *parents.entry(bone.parent_idx).or_default() += 1;
+        }
+    }
     let names: Vec<String> = parents
         .iter()
         .map(|(parent, count)| format!("{} ({count})", skeleton.skeleton[*parent].name))
         .collect();
     println!(
-        "bind: {} particles on {}, {} links",
-        bound.bones.len(),
+        "bind: {} cloth bones on {}, {} colliders",
+        bound.attached_bones.len(),
         names.join(", "),
-        bound.links.len()
+        bound.def.colliders.len()
     );
 
-    let mut worst = (0.0f32, "");
-    for bone in &bound.bones {
-        let at = V3::from_array(bone.rest);
-        let nearest = vertices
-            .iter()
-            .map(|v| (*v - at).length())
-            .fold(f32::INFINITY, f32::min);
-        if nearest > worst.0 || worst.1.is_empty() {
-            worst = (nearest, bone.name.as_str());
-        }
-        // A skirt's bones sit inside its shell, so a distance to the nearest
-        // vertex is only a check for a hair; the model's box is the check
-        // that holds for both.
-        let p = at.to_array();
-        let outside = (0..3).any(|k| {
-            p[k] < model.bounds.min[k] * GR2_TO_METRES - 1e-3
-                || p[k] > model.bounds.max[k] * GR2_TO_METRES + 1e-3
-        });
+    let rest = skin::rest_world(&skeleton);
+    let mut inst = ClothInstance::new(bound);
+    inst.snap_to_pose(&rest, Quat::IDENTITY, Vec3::ZERO);
+    let rest_joints = inst.joint_matrices_metres(&rest);
+    for (bone, jm) in inst.bound.attached_bones.iter().zip(&rest_joints) {
+        let at = V3::new(jm[3][0], jm[3][1], jm[3][2]);
+        let skin_err = {
+            let m = gr2::mul(&bone.inverse_bind_metres, jm);
+            let mut err = 0.0f32;
+            for r in 0..4 {
+                for c in 0..4 {
+                    let target = if r == c { 1.0 } else { 0.0 };
+                    err = err.max((m[r][c] - target).abs());
+                }
+            }
+            err
+        };
+        let parent_name = skeleton
+            .skeleton
+            .get(bone.parent_idx)
+            .map(|b| b.name.as_str())
+            .unwrap_or("cloth");
         println!(
-            "  {:<32} from {:<12} rest ({:6.3}, {:6.3}, {:6.3}), nearest vertex {:.3} m{}",
-            bone.name,
-            skeleton.skeleton[bone.parent].name,
-            at.x,
-            at.y,
-            at.z,
-            nearest,
-            if outside { ", outside the model" } else { "" }
+            "  {:<32} from {:<12} rest ({:6.3}, {:6.3}, {:6.3}) m, rest_skin_err {:.5}",
+            bone.name, parent_name, at.x, at.y, at.z, skin_err
         );
     }
-    println!(
-        "rest: worst particle {:.3} m from a mesh vertex ({})",
-        worst.0, worst.1
-    );
 
-    // Turn the bone most of the cloth hangs from and watch it follow.
     let Some((&parent, _)) = parents.iter().max_by_key(|(_, count)| **count) else {
-        println!("simulate: no particle to move");
+        println!("simulate: no skeleton parent to move");
         return;
     };
-    let rest = solver::model_pose(&skin::rest_world(&skeleton));
     let pivot = V3::new(rest[parent][3][0], rest[parent][3][1], rest[parent][3][2]);
     let mut posed = rest.clone();
     posed[parent] = turn_about_y(&rest[parent], 30.0, pivot);
 
-    // How far the clothing travels is only half of it: a cape that is still
-    // swinging a second after the body stopped reads as too light. So the
-    // run happens twice: once to learn where every particle ends up, and
-    // once to time how long it takes to get within a centimetre of that
-    // place and stay there.
-    let run_to = 2.0f32.max(ask.seconds);
-    let samples = [0.05f32, 0.1, 0.2, 0.4, 0.8, 1.2];
-    let mut sim = solver::Sim::new(bound.clone());
-    // The first step places the cloth on the resting body.
-    sim.step(&rest, &solver::IDENTITY, 1e-4);
-    let start = sim.pos.clone();
+    let run_to = 1.0f32.max(ask.seconds);
+    let start: Vec<Vec3> = inst.sim.pos.clone();
     let mut moved = 0.0f32;
-    let mut report = Vec::new();
-    let mut next = 0;
     let mut done = 0.0f32;
     while done + 1e-4 < run_to {
-        let dt = 0.008f32.min(run_to - done);
-        sim.step(&posed, &solver::IDENTITY, dt);
+        let dt = (1.0 / 60.0f32).min(run_to - done);
+        inst.step(&posed, Quat::IDENTITY, Vec3::ZERO, dt, Some(0.0));
         done += dt;
-        let most = sim
+        let most = inst
+            .sim
             .pos
             .iter()
             .zip(&start)
-            .map(|(now, at)| (*now - *at).length())
+            .map(|(now, at)| (*now - *at).length() * GR2_TO_METRES)
             .fold(0.0, f32::max);
         moved = moved.max(most);
-        while next < samples.len() && done + 1e-3 >= samples[next] {
-            report.push(format!("{most:.3} m at {:.2} s", samples[next]));
-            next += 1;
-        }
-    }
-    let end = sim.pos.clone();
-    let mut sim = solver::Sim::new(bound);
-    sim.step(&rest, &solver::IDENTITY, 1e-4);
-    let mut settled = None;
-    let mut calm = 0.0f32;
-    let mut done = 0.0f32;
-    while done + 1e-4 < run_to {
-        let dt = 0.008f32.min(run_to - done);
-        sim.step(&posed, &solver::IDENTITY, dt);
-        done += dt;
-        let off = sim
-            .pos
-            .iter()
-            .zip(&end)
-            .map(|(now, to)| (*now - *to).length())
-            .fold(0.0, f32::max);
-        if off < 0.01 {
-            calm += dt;
-            if calm >= 0.2 && settled.is_none() {
-                settled = Some(done - calm);
-            }
-        } else {
-            calm = 0.0;
-        }
     }
     println!(
-        "simulate: {} turned 30 degrees, {}",
-        skeleton.skeleton[parent].name,
-        report.join(", ")
-    );
-    let settle = match settled {
-        Some(at) => format!("within 1 cm of its end place by {at:.2} s"),
-        None => "still moving at the end".to_string(),
-    };
-    println!(
-        "  (largest movement {moved:.3} m, {settle}; spring {:.0}/s^2, damping {:.0}/s)",
-        sim.spring, sim.damping
+        "simulate: {} turned 30 degrees over {:.2} s, max displacement {:.3} m",
+        skeleton.skeleton[parent].name, run_to, moved
     );
 }

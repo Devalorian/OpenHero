@@ -388,28 +388,24 @@ pub fn inverse_bindposes(skeleton: &gr2::Model) -> Vec<bevy::math::Mat4> {
     inverse_bindposes_with(skeleton, &[])
 }
 
-/// [`inverse_bindposes`], then one place a cloth joint: the inverse of the
-/// particle's rest place, so that the joint matrix [`cloth_joint_transform`]
-/// gives moves a vertex by exactly the particle's own motion.
-pub fn inverse_bindposes_with(skeleton: &gr2::Model, cloth: &[[f32; 3]]) -> Vec<bevy::math::Mat4> {
+/// [`inverse_bindposes`], then one matrix per cloth joint from the `.clo`
+/// asset's `root_to_bone` inverse bind transforms (in metres).
+pub fn inverse_bindposes_with(
+    skeleton: &gr2::Model,
+    cloth_inverse_binds: &[gr2::Mat4],
+) -> Vec<bevy::math::Mat4> {
     let mut out: Vec<bevy::math::Mat4> = swtor_world::skin::inverse_bind_rest(skeleton)
         .iter()
         .map(bevy::math::Mat4::from_cols_array_2d)
         .collect();
-    for rest in cloth {
-        let mut place = gr2::Mat4::default();
-        for (i, row) in place.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        place[3] = [-rest[0], -rest[1], -rest[2], 1.0];
-        out.push(bevy::math::Mat4::from_cols_array_2d(&place));
+    for inv in cloth_inverse_binds {
+        out.push(bevy::math::Mat4::from_cols_array_2d(inv));
     }
     out
 }
 
-/// A cloth joint's transform from [`swtor_world::cloth::Sim::joint_places`].
-/// Unlike a skeleton joint it carries no half turn: the place is already in
-/// the model's own frame, which is the frame the cloth's rest places are in.
+/// A cloth joint's transform from [`swtor_world::cloth::ClothInstance::joint_matrices_metres`].
+/// The matrix already carries the model-space half turn, matching [`joint_transforms`].
 pub fn cloth_joint_transform(place: &gr2::Mat4) -> Transform {
     Transform::from_matrix(bevy::math::Mat4::from_cols_array_2d(place))
 }
@@ -854,10 +850,12 @@ mod tests {
             assert_eq!(bones[0], 1, "the particle takes the joint after Root");
         }
 
-        // A skeleton of one joint and a particle that rests a metre up: the
+        // A skeleton of one joint and a cloth bone that rests a metre up: the
         // bind array is the skeleton's, then the inverse of that place.
         let rest = [0.0, 1.0, 0.0];
-        let bind = super::inverse_bindposes_with(&skeleton, &[rest]);
+        let mut inv_rest = IDENTITY;
+        inv_rest[3] = [-rest[0], -rest[1], -rest[2], 1.0];
+        let bind = super::inverse_bindposes_with(&skeleton, &[inv_rest]);
         assert_eq!(bind.len(), 2);
         let mut at_rest = IDENTITY;
         at_rest[3] = [rest[0], rest[1], rest[2], 1.0];

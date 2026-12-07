@@ -43,12 +43,21 @@ fn main() {
         && let Ok(cloth) = fmt_swtor::clo::read(&bytes)
     {
         println!(
-            "clo: {} particles, gravity {:?}",
-            cloth.bones.len(),
+            "clo: {} bones, {} particles, {} edges, {} colliders, {} triangles, gravity {:?}",
+            cloth.cloth_bones.len(),
+            cloth.particles.len(),
+            cloth.edges.len(),
+            cloth.colliders.len(),
+            cloth.triangles.len(),
             cloth.gravity
         );
-        for bone in cloth.bones.iter().take(6) {
-            println!("  {} from {} rest {:?}", bone.name, bone.parent, bone.rest);
+        for bone in cloth.cloth_bones.iter().take(6) {
+            println!(
+                "  {} from {} b2p_trans {:?}",
+                cloth.bone_name(bone.bone_name_idx),
+                cloth.bone_name(bone.parent_name_idx),
+                bone.bone_to_parent_trans
+            );
         }
     }
     for (i, bone) in m.skeleton.iter().enumerate() {
