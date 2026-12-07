@@ -288,11 +288,16 @@ pub(crate) fn autosave(
     if active() {
         return;
     }
-    let Some(id) = crate::story::current_toon() else { return };
     if time.elapsed_secs() - *last < 5.0 {
         return;
     }
     *last = time.elapsed_secs();
+    save_place(area.as_deref(), &bodies);
+}
+
+/// Writes the played character's area and spot to their file.
+fn save_place(area: Option<&viewer::AreaPlay>, bodies: &Query<(&crate::Body, &GlobalTransform)>) {
+    let Some(id) = crate::story::current_toon() else { return };
     let (Some(area), Some((_, body))) = (area, bodies.iter().find(|(b, _)| b.0 == crate::PLAYER)) else {
         return;
     };
@@ -302,6 +307,49 @@ pub(crate) fn autosave(
     toon.at = Some(format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
     toon.played = now();
     save(&toon);
+}
+
+/// Asks to leave the game for character select (the menubar's Log Out).
+#[derive(Resource)]
+pub(crate) struct BackToSelect;
+
+/// Saves where the character is and their quest log, then restarts on
+/// character select showing them.
+pub(crate) fn back_to_select(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    area: Option<Res<viewer::AreaPlay>>,
+    bodies: Query<(&crate::Body, &GlobalTransform)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    commands.remove_resource::<BackToSelect>();
+    save_place(area.as_deref(), &bodies);
+    crate::story::save_quests(&mut game);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = std::process::Command::new(exe);
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_STORY",
+        "OPENHERO_CREATE",
+        "OPENHERO_PLAYER",
+        "OPENHERO_CLASS",
+        "OPENHERO_TOON",
+        "OPENHERO_TAXI",
+        "OPENHERO_CNV",
+        "OPENHERO_CHARSELECT",
+        "OPENHERO_LOGOUT_AFTER",
+    ] {
+        command.env_remove(key);
+    }
+    if let Some(id) = crate::story::current_toon() {
+        command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
+    }
+    if command.spawn().is_ok() {
+        exit.write(AppExit::Success);
+    } else {
+        game.menu.note = "Could not return to character select.".into();
+    }
 }
 
 /// Starts a second viewer playing `toon`: where they were last, with their
@@ -750,5 +798,24 @@ pub(crate) fn theme(mut music: ResMut<viewer_music::MusicPlayer>) {
         }];
         music.zone_index = 0;
         music.resume_zone = true;
+    }
+}
+
+/// `OPENHERO_LOGOUT_AFTER=<seconds>`: logs out to character select that
+/// long into a run, as the menubar's Log Out does; for checking the way
+/// back with no one at the window.
+pub(crate) fn logout_after(mut commands: Commands, time: Res<Time>, mut done: Local<bool>) {
+    if *done || active() {
+        return;
+    }
+    let Some(after) = std::env::var("OPENHERO_LOGOUT_AFTER")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+    else {
+        return;
+    };
+    if time.elapsed_secs() > after {
+        *done = true;
+        commands.insert_resource(BackToSelect);
     }
 }

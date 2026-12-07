@@ -1532,6 +1532,10 @@ fn pointer(
                     _ => "",
                 };
                 match id {
+                    // SWTOR's Log Out: back to character select.
+                    "logout" => {
+                        commands.insert_resource(crate::charselect::BackToSelect);
+                    }
                     "openhero_creator" => {
                         commands.insert_resource(crate::creator::CreatorRequest);
                     }
