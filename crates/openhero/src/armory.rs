@@ -1529,6 +1529,14 @@ pub(crate) fn spawn_fx_sound_entity(
 /// Drains `viewer_bodies::fx::FxSoundQueue` and plays 3D-attenuated `_fx3DSoundList`
 /// / `_fxSoundList` events through Bevy's audio player with async WEM decoding.
 #[allow(clippy::too_many_arguments)]
+/// A sound event written as a start and stop pair, `Play_x,Stop_x`: the
+/// two events. `None` for a single event.
+fn split_event_pair(event: &str) -> Option<(String, String)> {
+    let (start, stop) = event.split_once(',')?;
+    let (start, stop) = (start.trim(), stop.trim());
+    (!start.is_empty()).then(|| (start.to_string(), stop.to_string()))
+}
+
 pub(crate) fn play_fx_sounds(
     mut commands: Commands,
     mut queue: ResMut<viewer_bodies::fx::FxSoundQueue>,
@@ -1550,6 +1558,13 @@ pub(crate) fn play_fx_sounds(
             if let Some(decoded) =
                 bevy::tasks::futures_lite::future::block_on(bevy::tasks::poll_once(&mut p.task))
             {
+                if std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!(
+                        "fx sound {}: {}",
+                        p.event_key,
+                        if decoded.is_some() { "decoded, playing" } else { "would not decode" }
+                    );
+                }
                 let handle = decoded.map(|ogg| audio.add(AudioSource { bytes: ogg.into() }));
                 sounds.files.insert(p.sref, handle.clone());
                 let entry = sounds.by_event.entry(p.event_key.clone()).or_default();
@@ -1572,7 +1587,15 @@ pub(crate) fn play_fx_sounds(
         let (Some(install), Some(banks)) = (install, banks) else {
             return;
         };
-        for ev in events {
+        for mut ev in events {
+            // Some effects write their loop's start and stop as one pair
+            // (`Play_…loop,Stop_…loop`): the bank knows them apart.
+            if let Some((start, stop)) = split_event_pair(&ev.start_event) {
+                if ev.stop_event.is_empty() {
+                    ev.stop_event = stop;
+                }
+                ev.start_event = start;
+            }
             // Stop-only cue emitted when an FxInstance ends or is cancelled.
             if ev.start_event.is_empty() {
                 if !ev.stop_event.is_empty() {
@@ -1589,6 +1612,9 @@ pub(crate) fn play_fx_sounds(
             }
             let key = ev.start_event.to_ascii_lowercase();
             if let Some(choices) = sounds.by_event.get(&key) {
+                if std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("fx sound {key}: {} cached", choices.len());
+                }
                 if let Some(h) = choices.first()
                     && spawn_fx_sound_entity(&mut commands, h.clone(), &ev, tune.effects_volume)
                 {
@@ -1604,6 +1630,9 @@ pub(crate) fn play_fx_sounds(
                 .flatten()
                 .next()
             else {
+                if std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("fx sound {key}: no such event in the banks");
+                }
                 sounds.by_event.insert(key, Vec::new());
                 continue;
             };
@@ -2286,5 +2315,17 @@ pub(crate) fn swap_loadout(
     );
     for old in despawned {
         commands.entity(old).despawn();
+    }
+}
+
+#[cfg(test)]
+mod event_pair_tests {
+    #[test]
+    fn a_loop_written_as_start_and_stop_is_two_events() {
+        assert_eq!(
+            super::split_event_pair("Play_flame_loop,Stop_flame_loop"),
+            Some(("Play_flame_loop".into(), "Stop_flame_loop".into()))
+        );
+        assert_eq!(super::split_event_pair("Play_sniper_intro"), None);
     }
 }
