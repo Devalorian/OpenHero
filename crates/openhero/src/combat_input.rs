@@ -32,11 +32,8 @@ pub(crate) fn read_input(
     if main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs) {
         return;
     }
-    // Keep the ability queue window synced to `data/tuning/movement.txt`.
-    {
-        let tuned = viewer::tune::Movement::current();
-        g.queue.set_window(tuned.ability_queue_ms.max(0.0).round() as u64);
-    }
+    // Keep the ability queue window synced to the options menu (`gameplay.txt`).
+    g.queue.set_window(u64::from(g.menu.gameplay.ability_queue_ms.min(1000)));
     // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
     // over the HUD (which scrolls its own lists and the minimap's zoom).
     if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
@@ -1370,7 +1367,7 @@ pub(crate) fn steer(g: &mut Game, f: &Frame, dt: f32) {
         backpedal: tuned.backpedal_share,
         // While a mouse button turns the camera, or when Smart Camera is off,
         // the camera stays where the player put it.
-        follow: if g.orbit || tuned.smart_camera <= 0.5 {
+        follow: if g.orbit || !g.menu.gameplay.smart_camera || tuned.smart_camera <= 0.5 {
             0.0
         } else {
             tuned.camera_follow_rate
@@ -1479,7 +1476,7 @@ pub(crate) fn fire(g: &mut Game, p: Press) {
         // SWTOR Auto-Target Closest Enemy when activating an offensive ability
         // with no living hostile target selected.
         let tuned = viewer::tune::Movement::current();
-        if tuned.auto_target_closest > 0.5
+        if g.menu.gameplay.auto_target_closest && tuned.auto_target_closest > 0.5
             && let Some(def) = g.world.ability(ability)
             && def.range > 0
             && def.heal.is_none()
@@ -1679,7 +1676,7 @@ pub(crate) fn step(
     }
     // Using an ability on a target turns you to face it (when auto_face_target is enabled).
     let tuned_combat = viewer::tune::Movement::current();
-    if tuned_combat.auto_face_target > 0.5 {
+    if g.menu.gameplay.auto_face_target && tuned_combat.auto_face_target > 0.5 {
         let aimed_at = intents.iter().find_map(|(_, i)| match i {
             Intent::Use {
                 aim: Aim::Target(t),
@@ -1842,7 +1839,38 @@ pub(crate) fn step(
             _ => None,
         };
         if let Some((caster, target, ability, on_hit)) = cue {
-            let ground_pos = if caster == PLAYER && target.is_none() {
+            let is_ground_aoe = g.world.ability(ability).is_some_and(|def| {
+                matches!(
+                    def.target_rule,
+                    sim::TargetRule::GroundAoE | sim::TargetRule::PersistentGround
+                ) || matches!(def.aoe, sim::AoE::GroundCircle { .. })
+            });
+            let snap_to_floor = |mut pt: Vec3| -> Vec3 {
+                if let Some(fy) = walk.collision.floor_y_near(bevy_to_area(pt), 3.0) {
+                    pt.y = fy;
+                }
+                pt
+            };
+            let ground_pos = if is_ground_aoe {
+                if let Some(tid) = target
+                    && let Some(tu) = g.world.unit(tid)
+                {
+                    Some(snap_to_floor(to_bevy(tu.position)))
+                } else if caster == PLAYER {
+                    g.world.unit(PLAYER).map(|u| {
+                        let p = to_bevy(u.position);
+                        let dist = if g.rig.pitch < -0.08 {
+                            (2.4 / (-g.rig.pitch).tan()).clamp(3.0, 22.0)
+                        } else {
+                            10.0
+                        };
+                        let dir = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
+                        snap_to_floor(Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist))
+                    })
+                } else {
+                    None
+                }
+            } else if caster == PLAYER && target.is_none() {
                 g.world.unit(PLAYER).map(|u| {
                     let p = to_bevy(u.position);
                     let dist = if g.rig.pitch < -0.08 {
@@ -1851,7 +1879,7 @@ pub(crate) fn step(
                         10.0
                     };
                     let dir = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
-                    Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist)
+                    snap_to_floor(Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist))
                 })
             } else {
                 None

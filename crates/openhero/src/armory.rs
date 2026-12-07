@@ -375,6 +375,7 @@ pub(crate) struct ClipsBuild(
 pub(crate) fn finish_clips_build(mut commands: Commands, build: Option<ResMut<ClipsBuild>>) {
     let Some(mut build) = build else { return };
     if let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        info!("perf: ClipsBuild finished on worker");
         commands.insert_resource(viewer_bodies::PreparedAnimations(answer));
         commands.remove_resource::<ClipsBuild>();
     }
@@ -879,6 +880,7 @@ pub(crate) fn start_arm_build(
     let (install, catalog) = (install.0.clone(), catalog.0.clone());
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key().to_string();
+    info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
     commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         prepare_arm(install, catalog, loadout, discipline)
     })));
@@ -888,6 +890,7 @@ pub(crate) fn start_arm_build(
 pub(crate) fn finish_arm_build(mut commands: Commands, build: Option<ResMut<ArmBuild>>) {
     let Some(mut build) = build else { return };
     if let Some(prep) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        info!("perf: ArmBuild finished in {:.1} ms", prep.started.elapsed().as_secs_f64() * 1000.0);
         commands.insert_resource(ArmReady(std::sync::Mutex::new(Some(prep))));
         commands.remove_resource::<ArmBuild>();
     }
@@ -1178,9 +1181,29 @@ pub(crate) fn ability_clips_and_fx(
                 _ => None,
             }
         };
-        let landing = !own_scripts
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&script.script));
+        let is_caster_script = s_lower.contains(".cast_instant")
+            || s_lower.contains(".cast_loop")
+            || s_lower.contains(".channel_")
+            || s_lower.ends_with(".loop")
+            || s_lower.contains(".loop_player")
+            || s_lower.ends_with(".ground")
+            || s_lower.ends_with(".aoe")
+            || s_lower.contains(".gtaoe_reticle.")
+            || s_lower.ends_with(".choke_start")
+            || s_lower.ends_with("_cast")
+            || s_lower.ends_with("_real")
+            || s_lower.ends_with(".jet_engage");
+        let landing = !is_caster_script
+            && !own_scripts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&script.script));
+        let script_proj_travel = script.effects.iter().find_map(|o| {
+            o.projectile_constant_time.or_else(|| {
+                o.projectile_speed
+                    .filter(|&s| s > 0.01)
+                    .map(|s| (12.0 / (s * 10.0)).clamp(0.15, 0.9))
+            })
+        });
         let mut cached_clip_len: Option<Option<f32>> = None;
         let mut cached_triggers: std::collections::HashMap<u32, Vec<f32>> =
             std::collections::HashMap::new();
@@ -1207,8 +1230,10 @@ pub(crate) fn ability_clips_and_fx(
             {
                 continue;
             }
-            let on_hit =
-                landing || fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
+            let is_channel_beam = s_lower.contains(".channel_loop") && !fx.on_projectile_hit;
+            let on_hit = landing
+                || fx.on_projectile_hit
+                || (!is_channel_beam && swtor_world::sfx::plays_on_hit(fx.trigger));
             let (bucket, seen) = if on_hit {
                 (&mut fx_hit, &mut seen_hit)
             } else {
@@ -1283,6 +1308,11 @@ pub(crate) fn ability_clips_and_fx(
             };
             resolved.caster_override = fx.fx_caster.map(map_who);
             resolved.target_override = fx.fx_target.map(map_who);
+            if fx.on_projectile_hit
+                && let Some(pt) = script_proj_travel
+            {
+                resolved.instance_start_delay += pt;
+            }
             if fx.on_appearance_end {
                 let len = *cached_clip_len.get_or_insert_with(|| clip_length(install, &script_clips));
                 resolved.instance_start_delay += len.unwrap_or(0.6);

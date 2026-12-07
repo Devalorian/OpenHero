@@ -97,6 +97,10 @@ impl Default for ForceGhostSettings {
 #[derive(Component, Debug, Default, Clone, Copy)]
 pub struct ForceGhostActor;
 
+/// Marker placed on an actor root entity while combat stealth translucency is active.
+#[derive(Component, Debug, Default, Clone, Copy)]
+pub struct StealthActor;
+
 #[derive(Component, Clone)]
 enum SavedFromForceGhost {
     Standard(Handle<StandardMaterial>),
@@ -111,7 +115,12 @@ pub struct ForceGhostCache(
     HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>,
 );
 
-/// Registers the Force Ghost shader, material plugin, and actor swap systems.
+#[derive(Resource, Default)]
+pub struct StealthCache(
+    HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>,
+);
+
+/// Registers the Force Ghost and Stealth shaders, material plugin, and actor swap systems.
 pub struct ForceGhostPlugin;
 
 impl Plugin for ForceGhostPlugin {
@@ -119,10 +128,17 @@ impl Plugin for ForceGhostPlugin {
         bevy::asset::embedded_asset!(app, "force_ghost.wgsl");
         app.init_resource::<ForceGhostSettings>()
             .init_resource::<ForceGhostCache>()
+            .init_resource::<StealthCache>()
             .add_plugins(MaterialPlugin::<ForceGhostMaterial>::default())
             .add_systems(
                 PostUpdate,
-                (apply_force_ghost, remove_force_ghost, sync_force_ghost_settings),
+                (
+                    apply_force_ghost,
+                    apply_stealth,
+                    remove_force_ghost,
+                    remove_stealth,
+                    sync_force_ghost_settings,
+                ),
             );
     }
 }
@@ -224,17 +240,152 @@ fn apply_force_ghost(
 
 fn sync_force_ghost_settings(
     settings: Res<ForceGhostSettings>,
+    cache: Res<ForceGhostCache>,
     mut ghosts: ResMut<Assets<ForceGhostMaterial>>,
 ) {
     if !settings.is_changed() {
         return;
     }
-    for (_, mat) in ghosts.iter_mut() {
-        mat.extension.hue = settings.hue;
-        mat.extension.blend_control = settings.blend_control;
-        mat.extension.transparency = settings.transparency;
-        mat.extension.gaussian_sigma = settings.gaussian_sigma;
-        mat.extension.sample_count = settings.gaussian_kernel_sample_count;
+    for handle in cache.0.values() {
+        if let Some(mut mat) = ghosts.get_mut(handle) {
+            mat.extension.hue = settings.hue;
+            mat.extension.blend_control = settings.blend_control;
+            mat.extension.transparency = settings.transparency;
+            mat.extension.gaussian_sigma = settings.gaussian_sigma;
+            mat.extension.sample_count = settings.gaussian_kernel_sample_count;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apply_stealth(
+    mut commands: Commands,
+    added: Query<Entity, (Added<StealthActor>, Without<ForceGhostActor>)>,
+    children_q: Query<&Children>,
+    meshes_q: Query<
+        (
+            Option<&MeshMaterial3d<StandardMaterial>>,
+            Option<&MeshMaterial3d<SkinMaterial>>,
+            Option<&MeshMaterial3d<HairMaterial>>,
+            Option<&MeshMaterial3d<EyeMaterial>>,
+            Option<&MeshMaterial3d<GarmentMaterial>>,
+        ),
+        Without<SavedFromForceGhost>,
+    >,
+    std_mats: Res<Assets<StandardMaterial>>,
+    skin_mats: Res<Assets<SkinMaterial>>,
+    hair_mats: Res<Assets<HairMaterial>>,
+    eye_mats: Res<Assets<EyeMaterial>>,
+    garment_mats: Res<Assets<GarmentMaterial>>,
+    mut ghosts: ResMut<Assets<ForceGhostMaterial>>,
+    mut cache: ResMut<StealthCache>,
+) {
+    for root in &added {
+        for ent in children_q.iter_descendants(root) {
+            let Ok((std_m, skin_m, hair_m, eye_m, gar_m)) = meshes_q.get(ent) else {
+                continue;
+            };
+            let (saved, src_id, base_tex) = if let Some(m) = std_m {
+                let tex = std_mats.get(&m.0).and_then(|s| s.base_color_texture.clone());
+                (SavedFromForceGhost::Standard(m.0.clone()), m.0.id().untyped(), tex)
+            } else if let Some(m) = skin_m {
+                let tex = skin_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
+                (SavedFromForceGhost::Skin(m.0.clone()), m.0.id().untyped(), tex)
+            } else if let Some(m) = hair_m {
+                let tex = hair_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
+                (SavedFromForceGhost::Hair(m.0.clone()), m.0.id().untyped(), tex)
+            } else if let Some(m) = eye_m {
+                let tex = eye_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
+                (SavedFromForceGhost::Eye(m.0.clone()), m.0.id().untyped(), tex)
+            } else if let Some(m) = gar_m {
+                let tex = garment_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
+                (SavedFromForceGhost::Garment(m.0.clone()), m.0.id().untyped(), tex)
+            } else {
+                continue;
+            };
+
+            let stealth_handle = cache
+                .0
+                .entry(src_id)
+                .or_insert_with(|| {
+                    ghosts.add(ForceGhostMaterial {
+                        base: StandardMaterial {
+                            base_color: Color::WHITE,
+                            base_color_texture: base_tex,
+                            unlit: true,
+                            alpha_mode: AlphaMode::Blend,
+                            cull_mode: None,
+                            ..default()
+                        },
+                        extension: ForceGhostMaterialExt {
+                            hue: Vec4::new(0.68, 0.78, 0.94, 0.55),
+                            blend_control: 0.45,
+                            transparency: 0.26,
+                            gaussian_sigma: 1.5,
+                            sample_count: 6,
+                        },
+                    })
+                })
+                .clone();
+
+            let mut ec = commands.entity(ent);
+            match &saved {
+                SavedFromForceGhost::Standard(_) => {
+                    ec.remove::<MeshMaterial3d<StandardMaterial>>();
+                }
+                SavedFromForceGhost::Skin(_) => {
+                    ec.remove::<MeshMaterial3d<SkinMaterial>>();
+                }
+                SavedFromForceGhost::Hair(_) => {
+                    ec.remove::<MeshMaterial3d<HairMaterial>>();
+                }
+                SavedFromForceGhost::Eye(_) => {
+                    ec.remove::<MeshMaterial3d<EyeMaterial>>();
+                }
+                SavedFromForceGhost::Garment(_) => {
+                    ec.remove::<MeshMaterial3d<GarmentMaterial>>();
+                }
+            }
+            ec.insert((MeshMaterial3d(stealth_handle), saved));
+        }
+    }
+}
+
+fn remove_stealth(
+    mut commands: Commands,
+    mut removed: RemovedComponents<StealthActor>,
+    ghost_actors: Query<(), With<ForceGhostActor>>,
+    children_q: Query<&Children>,
+    saved_q: Query<&SavedFromForceGhost>,
+) {
+    for root in removed.read() {
+        if ghost_actors.contains(root) {
+            continue;
+        }
+        for ent in children_q.iter_descendants(root) {
+            let Ok(saved) = saved_q.get(ent) else {
+                continue;
+            };
+            let mut ec = commands.entity(ent);
+            ec.remove::<(MeshMaterial3d<ForceGhostMaterial>, SavedFromForceGhost)>();
+            match saved {
+                SavedFromForceGhost::Standard(h) => {
+                    ec.insert(MeshMaterial3d(h.clone()));
+                }
+                SavedFromForceGhost::Skin(h) => {
+                    ec.insert(MeshMaterial3d(h.clone()));
+                }
+                SavedFromForceGhost::Hair(h) => {
+                    ec.insert(MeshMaterial3d(h.clone()));
+                }
+                SavedFromForceGhost::Eye(h) => {
+                    ec.insert(MeshMaterial3d(h.clone()));
+                }
+                SavedFromForceGhost::Garment(h) => {
+                    ec.insert(MeshMaterial3d(h.clone()));
+                }
+            }
+        }
     }
 }
 

@@ -62,6 +62,8 @@ pub struct ProjectileOracle {
     active: HashMap<ProjectileTransactionId, TrackedProjectile>,
     /// Events produced on the most recent frame, drained by FX systems.
     pub pending_events: Vec<ProjectileTriggerEvent>,
+    /// Impact (`Collide` or `Timeout`) events queued for UI/combat-text consumers.
+    pub recent_impacts: Vec<ProjectileTriggerEvent>,
 }
 
 impl ProjectileOracle {
@@ -127,6 +129,13 @@ impl ProjectileOracle {
         self.active.len()
     }
 
+    /// Returns true if a tracked projectile is currently in flight for `(caster, target, ability)`.
+    pub fn has_active_for(&self, caster: EntityId, target: EntityId, ability: AbilityId) -> bool {
+        self.active.values().any(|p| {
+            p.caster == caster && p.ability == ability && p.target == Some(target)
+        })
+    }
+
     /// Advances every tracked projectile by `dt` seconds, updating destination
     /// positions from `lookup_target` and pushing triggered lifecycle events
     /// into [`Self::pending_events`].
@@ -165,7 +174,7 @@ impl ProjectileOracle {
 
             if dist <= step_dist.max(0.15) {
                 proj.position = proj.target_pos;
-                self.pending_events.push(ProjectileTriggerEvent {
+                let ev = ProjectileTriggerEvent {
                     tx_id,
                     kind: ProjectileTriggerKind::Collide,
                     caster: proj.caster,
@@ -173,10 +182,12 @@ impl ProjectileOracle {
                     ability: proj.ability,
                     projectile_name: proj.projectile_name.clone(),
                     position: proj.target_pos,
-                });
+                };
+                self.pending_events.push(ev.clone());
+                self.recent_impacts.push(ev);
                 finished.push(tx_id);
             } else if proj.age >= proj.timeout_secs {
-                self.pending_events.push(ProjectileTriggerEvent {
+                let ev = ProjectileTriggerEvent {
                     tx_id,
                     kind: ProjectileTriggerKind::Timeout,
                     caster: proj.caster,
@@ -184,7 +195,9 @@ impl ProjectileOracle {
                     ability: proj.ability,
                     projectile_name: proj.projectile_name.clone(),
                     position: proj.position,
-                });
+                };
+                self.pending_events.push(ev.clone());
+                self.recent_impacts.push(ev);
                 finished.push(tx_id);
             } else {
                 proj.position += delta / dist * step_dist;
@@ -199,6 +212,11 @@ impl ProjectileOracle {
     /// Drains all lifecycle events produced since the last call.
     pub fn drain_events(&mut self) -> Vec<ProjectileTriggerEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    /// Drains all projectile impact (`Collide` / `Timeout`) events for UI consumers.
+    pub fn drain_impacts(&mut self) -> Vec<ProjectileTriggerEvent> {
+        std::mem::take(&mut self.recent_impacts)
     }
 }
 

@@ -1156,6 +1156,10 @@ pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
                 asks.0.push((who, Ask::Die, wait));
             }
             Event::CastBroken { by, .. } => asks.0.push((by, Ask::Stop, NOW)),
+            Event::Taunted { who, by, .. } => {
+                asks.0.push((who, Ask::Fight, NOW));
+                asks.0.push((by, Ask::Fight, NOW));
+            }
             _ => {}
         }
     }

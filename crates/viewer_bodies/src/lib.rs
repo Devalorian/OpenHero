@@ -91,6 +91,7 @@ impl Plugin for BodiesPlugin {
                 PostUpdate,
                 (
                     fx::step_fx_instances,
+                    fx::sync_stealth_and_interact_vfx,
                     fx::step_fx,
                     fx::step_decal_shells,
                     accum_trails::sync_post_accum_blend,
@@ -4292,6 +4293,50 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
         log.push(line.clone());
         println!("{line}");
     };
+    // Fast path: check direct `/resources/anim/humanoid/<query>.jba` paths
+    // before sweeping the entire install for `.amx` clip lists (which reads
+    // hundreds of thousands of archive entries on a cold disk cache).
+    if let Some(root) = tor_vfs::Install::find()
+        && let Ok(install) = tor_vfs::Install::open(&root)
+    {
+        let mut fast = [String::new(), String::new()];
+        let mut all_found = true;
+        for (i, value) in values.iter().enumerate() {
+            if !clips::searches(value) {
+                fast[i] = (*value).to_string();
+                continue;
+            }
+            let found = value.split_whitespace().find_map(|tok| {
+                let q = tok.strip_prefix("find:")?;
+                let candidate = if q.starts_with('/') {
+                    if q.ends_with(".jba") {
+                        q.to_string()
+                    } else {
+                        format!("{q}.jba")
+                    }
+                } else if q.ends_with(".jba") {
+                    format!("/resources/anim/humanoid/{q}")
+                } else {
+                    format!("/resources/anim/humanoid/{q}.jba")
+                };
+                install.locate(&candidate).map(|_| candidate)
+            });
+            if let Some(path) = found {
+                fast[i] = path;
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            for (i, path) in fast.iter().enumerate() {
+                if clips::searches(values[i]) {
+                    say(log, format!("clips: {} -> {path}", values[i]));
+                }
+            }
+            return (fast[0].clone(), fast[1].clone());
+        }
+    }
     // A dictionary file wins when one is named or found. Without one, the
     // install's own animation lists name its clips.
     let dictionary = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref());

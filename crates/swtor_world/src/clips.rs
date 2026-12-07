@@ -132,8 +132,25 @@ pub fn resolve(
 /// Every file is asked for its first four bytes, which the install
 /// remembers between runs, and only the animation lists are read whole.
 pub fn game_clip_names(install: &Install) -> String {
+    let mut anim_hashes: Vec<(usize, u64, u64)> = install
+        .iter()
+        .filter(|(_, l)| {
+            install
+                .archive_path(l.archive)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("anim"))
+        })
+        .map(|(h, l)| (l.archive, l.entry.offset, *h))
+        .collect();
+    let hashes: Vec<u64> = if anim_hashes.is_empty() {
+        install.sweep_order()
+    } else {
+        anim_hashes.sort_unstable();
+        anim_hashes.into_iter().map(|(_, _, h)| h).collect()
+    };
     let mut paths = std::collections::BTreeSet::new();
-    for hash in install.sweep_order() {
+    for hash in hashes {
         let is_list = matches!(
             install.read_hash_prefix(hash, 4),
             Some(Ok(magic)) if magic.as_ref() == fmt_swtor::amx::MAGIC
