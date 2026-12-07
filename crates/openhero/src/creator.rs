@@ -76,6 +76,9 @@ pub(crate) struct CreatorScreen {
     /// The camera looks away from the preview: SWTOR's creator shows only
     /// its own art on its Allegiance page.
     pub(crate) hidden: bool,
+    /// A look to dress instead of the model's: SWTOR's creator keeps its
+    /// own sliders (`swtor_world::pcs`).
+    pub(crate) record_override: Option<fmt_swtor::appearance::Record>,
 }
 
 /// Whether the creator is SWTOR's own screen ([`crate::ccs`]), which
@@ -406,6 +409,7 @@ fn open(
         script: scripted_moves(),
         scripted_at: now,
         hidden: swtor_screen(),
+        record_override: None,
     });
 }
 
@@ -521,7 +525,10 @@ fn dress(
     stores: &mut Stores,
     bodies: &Query<(Entity, &Body)>,
 ) {
-    let record = screen.model.record();
+    let record = screen
+        .record_override
+        .clone()
+        .unwrap_or_else(|| screen.model.record());
     let appearance = match record.appearance() {
         Ok(appearance) => appearance,
         Err(e) => {

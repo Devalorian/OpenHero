@@ -29,6 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use bevy::prelude::*;
 use flash_hud::Value;
 use swtor_world::creator::{PARTS, Part, SPECIES, View};
+use swtor_world::pcs::{Draft, Sliders};
 
 use crate::flash::Overlay;
 use crate::{Game, creator};
@@ -310,6 +311,9 @@ struct Background {
     /// Its picture under `gfx/icons/larger/`.
     image: String,
     order: i64,
+    /// Its sliders for a man and for a woman: `pcs.` record ids
+    /// (`chrBgDataMalePCS`, `chrBgDataFemalePCS`).
+    pcs: [u64; 2],
 }
 
 /// What the movie is offered, read once from the install.
@@ -342,6 +346,8 @@ const BG_ROWS: u64 = 0x4000_000a_a784_5fbc;
 const BG_NAME: u64 = 0x4000_000a_cd1d_9e37;
 const BG_IMAGE: u64 = 0x4000_000d_6ec8_4fff;
 const BG_ORDER: u64 = 0x4000_000f_cc98_c617;
+const BG_MALE_PCS: u64 = 0x4000_000a_a784_5fbe;
+const BG_FEMALE_PCS: u64 = 0x4000_000a_a784_5fbf;
 /// `ccsAppearanceTablePrototype`: per level, each class's preview gear
 /// (`ipp.` items) and each style's preview weapon (an `itm.`).
 const CCS_GEAR: u64 = 0x4000_03d2_5d30_9b72;
@@ -357,7 +363,7 @@ fn load() -> Data {
     let Ok(install) = tor_vfs::Install::open(&root) else {
         return data;
     };
-    for table in ["gui.charactercreate", "gui.disciplines"] {
+    for table in ["gui.charactercreate", "gui.disciplines", "pcs"] {
         if let Some(Ok(bytes)) = install.read(&fmt_swtor::stb::path("en-us", table))
             && let Ok(entries) = fmt_swtor::stb::read(&bytes)
         {
@@ -421,12 +427,15 @@ fn load() -> Data {
                     species: String::new(),
                     image: String::new(),
                     order: 99,
+                    pcs: [0, 0],
                 };
                 for f in row {
                     match (f.id, &f.value) {
                         (BG_NAME, V::Str(s)) => name = s.clone(),
                         (BG_IMAGE, V::Str(s)) => bg.image = s.clone(),
                         (BG_ORDER, V::Int(n)) => bg.order = *n,
+                        (BG_MALE_PCS, V::Ref(id) | V::Ref2(id)) => bg.pcs[0] = *id,
+                        (BG_FEMALE_PCS, V::Ref(id) | V::Ref2(id)) => bg.pcs[1] = *id,
                         _ => {}
                     }
                 }
@@ -454,6 +463,9 @@ fn load() -> Data {
         data.gear.len(),
         data.weapons.len()
     );
+    if let Ok(mut source) = SOURCE.lock() {
+        *source = Some((install, catalog));
+    }
     eprintln!(
         "character creator: {} strings, {} styles' disciplines, {} origins' species",
         data.strings.len(),
@@ -537,6 +549,38 @@ fn read_preview_gear(
 /// The styles that fight with a weapon in each hand.
 fn dual_wields(style: &str) -> bool {
     matches!(style, "sentinel" | "marauder" | "gunslinger" | "mercenary")
+}
+
+/// The install and its catalog, kept from [`load`] for the slider records.
+static SOURCE: Mutex<Option<(tor_vfs::Install, swtor_world::catalog::PrototypeCatalog)>> =
+    Mutex::new(None);
+
+/// A `pcs.` record's sliders, read once.
+fn pcs_sliders(id: u64) -> Option<Sliders> {
+    static READ: Mutex<Option<HashMap<u64, Sliders>>> = Mutex::new(None);
+    if let Some(found) = READ.lock().ok()?.as_ref().and_then(|m| m.get(&id)).cloned() {
+        return Some(found);
+    }
+    data();
+    let sliders = {
+        let source = SOURCE.lock().ok()?;
+        let (install, catalog) = source.as_ref()?;
+        let (_, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+        Sliders::read(&fields)
+    };
+    if sliders.bodies.is_empty() {
+        return None;
+    }
+    READ.lock()
+        .ok()?
+        .get_or_insert_with(HashMap::new)
+        .insert(id, sliders.clone());
+    Some(sliders)
+}
+
+/// A string by its full id, from the tables [`load`] read.
+fn string(id: u64) -> Option<String> {
+    data().strings.get(&id).map(|t| t.trim().to_string())
 }
 
 fn text(n: u64) -> String {
@@ -948,6 +992,61 @@ fn sliders(model: &swtor_world::creator::Creator) -> Vec<Slider> {
     out
 }
 
+/// The slider record for the movie's picks: the species row's, for the
+/// gender chosen.
+fn pcs_for(p: &Picks) -> Option<u64> {
+    let b = backgrounds(p.origin)
+        .into_iter()
+        .find(|b| b.id == p.background)?;
+    let id = b.pcs[usize::from(p.gender == FEMALE)];
+    (id != 0).then_some(id)
+}
+
+/// The Customize page's sliders for a draft on SWTOR's slider record, with
+/// the record's own names (a Twi'lek's hair is "Lekku").
+fn draft_sliders(d: &Draft) -> Vec<Slider> {
+    d.sliders()
+        .iter()
+        .enumerate()
+        .map(|(i, sl)| {
+            let label = match sl.slot.as_str() {
+                "body" => text(0x12),
+                slot => d
+                    .sliders
+                    .names
+                    .get(slot)
+                    .and_then(|id| string(*id))
+                    .unwrap_or_else(|| slot.to_string()),
+            };
+            Slider {
+                index: i as u32,
+                label: label.to_uppercase(),
+                value: sl.pick as u32 + 1,
+                ticks: sl.count as u32,
+            }
+        })
+        .collect()
+}
+
+/// Dresses the preview in the draft's look and the outfit being shown.
+fn show(screen: &mut creator::CreatorScreen, d: &Draft, now: f32) {
+    let female = d.body().is_some_and(|b| b.code.starts_with("bf"));
+    let gear = screen
+        .model
+        .outfits
+        .get(screen.model.outfit)
+        .map(|o| {
+            if female {
+                o.female.clone()
+            } else {
+                o.male.clone()
+            }
+        })
+        .unwrap_or_default();
+    screen.record_override = Some(d.record(&gear));
+    screen.touch(now);
+}
+
 fn picks_cyborg() -> bool {
     let p = picks();
     backgrounds(p.origin)
@@ -993,6 +1092,7 @@ pub(crate) fn act(
     mut exit: MessageWriter<AppExit>,
     mut synced: Local<Option<(u32, u32, u32, usize, usize)>>,
     mut turn: Local<f32>,
+    mut faces: Local<Option<(u64, Draft)>>,
 ) {
     if !active() {
         return;
@@ -1034,7 +1134,14 @@ pub(crate) fn act(
                     continue;
                 };
                 let pick = (value as usize).saturating_sub(1);
-                if index as usize == 0 {
+                if let Some((_, d)) = faces.as_mut() {
+                    // SWTOR's sliders: the movie's index is the place in
+                    // the list it was given.
+                    if let Some(sl) = d.sliders().get(index as usize) {
+                        d.set(&sl.slot.clone(), pick);
+                    }
+                    show(screen, d, now);
+                } else if index as usize == 0 {
                     screen.model.set_body(body_for(picks().gender, pick));
                 } else if let Some(part) = PARTS.get(index as usize - 1) {
                     screen.model.set_pick(*part, pick);
@@ -1043,7 +1150,16 @@ pub(crate) fn act(
                 refresh = true;
             }
             "ccsCustomRandom" => {
-                if let Some(screen) = screen.as_deref_mut() {
+                if let (Some(screen), Some((_, d))) = (screen.as_deref_mut(), faces.as_mut()) {
+                    d.reseed(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(7, |t| t.as_nanos() as u64),
+                    );
+                    d.randomise();
+                    show(screen, d, now);
+                    refresh = true;
+                } else if let Some(screen) = screen.as_deref_mut() {
                     screen.model.randomise();
                     let p = picks();
                     apply_picks(&mut screen.model, &p);
@@ -1084,7 +1200,14 @@ pub(crate) fn act(
                 };
                 let p = picks();
                 let class = ORIGINS[p.origin].key;
-                let look = screen.model.record().write();
+                let look = match faces.as_ref() {
+                    Some((_, d)) => screen
+                        .record_override
+                        .clone()
+                        .unwrap_or_else(|| d.record(&[])),
+                    None => screen.model.record(),
+                }
+                .write();
                 match crate::charselect::create_and_launch(&name, class, &look) {
                     Ok(()) => {
                         exit.write(AppExit::Success);
@@ -1109,6 +1232,19 @@ pub(crate) fn act(
             if dress_for(&mut screen.model, &mut game, &p) {
                 screen.touch(now);
             }
+            // SWTOR's own sliders for this origin, species and gender: a
+            // new draft when the record changes, keeping the build.
+            let want = pcs_for(&p);
+            if want != faces.as_ref().map(|(id, _)| *id) {
+                let build = faces.as_ref().map(|(_, d)| d.body);
+                *faces = want.and_then(|id| pcs_sliders(id).map(|s| (id, Draft::new(s))));
+                if let (Some((_, d)), Some(build)) = (faces.as_mut(), build) {
+                    d.set("body", build);
+                }
+            }
+            if let Some((_, d)) = faces.as_ref() {
+                show(screen, d, now);
+            }
             // Each page starts with the character facing the camera.
             if turned {
                 *turn = 0.0;
@@ -1124,7 +1260,10 @@ pub(crate) fn act(
         // The character faces the camera, turned only by the movie's
         // rotate buttons: nothing else (the area's arrival) turns them.
         game.facing = (screen.yaw + std::f32::consts::PI + *turn).rem_euclid(std::f32::consts::TAU);
-        let now_sliders = sliders(&screen.model);
+        let now_sliders = match faces.as_ref() {
+            Some((_, d)) => draft_sliders(d),
+            None => sliders(&screen.model),
+        };
         if now_sliders != p.sliders {
             with_picks(|p| p.sliders = now_sliders);
             refresh = true;
