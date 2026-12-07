@@ -347,6 +347,8 @@ pub struct ResolvedEmitter {
     pub lifespan_range: Range,
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
+    pub source_blend: u32,
+    pub dest_blend: u32,
     pub additive: bool,
     pub src_one: bool,
     pub lie_flat: bool,
@@ -362,14 +364,19 @@ pub struct ResolvedEmitter {
     pub y_scale: Curve<f32>,
     pub color: Curve<[f32; 4]>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub particle_hues: [[f32; 4]; 4],
+    pub bloom_mode: u8,
     pub bloom_boost: f32,
-    pub use_weapon_color: bool,
     /// Per-crystal-color texture overrides when `.SpecifyTexturePerWeaponColor=true`
     /// (pairs of lowercase color name `"red"`, `"blue"`, etc. and normalized `.dds` path).
     pub weapon_color_textures: Vec<(String, String)>,
-    /// Per-crystal-color RGBA tints from `.WeaponColor_*` when `.UseWeaponColor=true`.
-    pub weapon_color_tints: Vec<(String, [f32; 4])>,
     pub use_chase_target: bool,
+    pub fast: bool,
+    pub fast_grass: bool,
+    pub run_up_cycles: u32,
+    pub area_guid: String,
+    pub folder: String,
+    pub prt_name: String,
     pub trajectory: [f32; 3],
     pub trajectory_range: [Range; 3],
     pub trajectory_curve: Option<Curve<[f32; 3]>>,
@@ -1398,16 +1405,18 @@ pub fn resolve_projectile_fallback(
         link_children: true,
         count: 1,
         count_range: Range::fixed(1.0),
-        max_active_emissions: 0,
+        max_active_emissions: 1000,
         emit_frequency: 0.04,
         lifespan: 0.14,
         lifespan_range: Range::fixed(0.14),
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
+        source_blend: 5,
+        dest_blend: 2,
         additive: true,
         src_one: true,
         lie_flat: false,
-        orientation: OrientationAxis::Xyz,
+        orientation: OrientationAxis::None,
         align_to_trajectory: false,
         initial_rot_2d: 0.0,
         initial_rot_2d_range: Range::fixed(0.0),
@@ -1426,11 +1435,22 @@ pub fn resolve_projectile_fallback(
         y_scale: Curve::constant(0.035),
         color: Curve::constant(tint),
         hue_ramp: None,
+        particle_hues: [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.75, 0.75, 0.75, 0.75],
+        ],
+        bloom_mode: 2,
         bloom_boost: 1.6,
-        use_weapon_color: false,
         weapon_color_textures: Vec::new(),
-        weapon_color_tints: Vec::new(),
         use_chase_target: false,
+        fast: false,
+        fast_grass: false,
+        run_up_cycles: 0,
+        area_guid: String::new(),
+        folder: String::new(),
+        prt_name: String::new(),
         trajectory: [0.0; 3],
         trajectory_range: [Range::fixed(0.0); 3],
         trajectory_curve: None,
@@ -1444,7 +1464,7 @@ pub fn resolve_projectile_fallback(
         collide_with_attractor: false,
         texture2_anim_blend: false,
         number_to_plant: 0,
-        wind_color_variation: 0.0,
+        wind_color_variation: 80.0,
         color_influence: 1.0,
         min_emit_alpha: 0.0,
         max_emit_alpha: 1.0,
@@ -1456,7 +1476,7 @@ pub fn resolve_projectile_fallback(
         death_burst_color: tint,
         shape: EmitterShape::Point,
         emitter_radius: [0.0; 3],
-        shell_thickness: 0.0,
+        shell_thickness: 1.0,
         spray_angle: 30.0,
         initial_speed: 0.0,
         initial_speed_range: Range::fixed(0.0),
@@ -1469,7 +1489,7 @@ pub fn resolve_projectile_fallback(
         children_inherit_momentum: false,
         resize_each_update: true,
         scale_each_update: true,
-        distance_scale_adj: 0.0,
+        distance_scale_adj: 1.0,
         scale_clamp_distance: 0.0,
         distance_rate_adj: 1.0,
         update_rate_mult: 1.0,
@@ -1492,7 +1512,7 @@ pub fn resolve_projectile_fallback(
         texture_number: 0,
         start_frame: 0.0,
         random_start_frame: false,
-        frame_move_dir: 1,
+        frame_move_dir: 0,
         anim_speed: 0.0,
         u_pivot_offset: 0.0,
         v_pivot_offset: 0.0,
@@ -1723,11 +1743,34 @@ fn parse_emitter_shape(raw: Option<&str>) -> EmitterShape {
 
 fn parse_orientation_axis(raw: Option<&str>) -> OrientationAxis {
     match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("Y") => OrientationAxis::Y,
-        Some(s) if s.eq_ignore_ascii_case("X") => OrientationAxis::X,
-        Some(s) if s.eq_ignore_ascii_case("Z") => OrientationAxis::Z,
-        Some(s) if s.eq_ignore_ascii_case("NONE") => OrientationAxis::None,
-        _ => OrientationAxis::Xyz,
+        Some(s) if s.eq_ignore_ascii_case("X") || s == "2" => OrientationAxis::X,
+        Some(s) if s.eq_ignore_ascii_case("Y") || s == "3" => OrientationAxis::Y,
+        Some(s) if s.eq_ignore_ascii_case("Z") || s == "4" => OrientationAxis::Z,
+        Some(s) if s.eq_ignore_ascii_case("XYZ") || s == "5" => OrientationAxis::Xyz,
+        _ => OrientationAxis::None,
+    }
+}
+
+fn parse_d3d_blend(raw: Option<&str>, default: u32) -> u32 {
+    let Some(s) = raw.map(str::trim) else {
+        return default;
+    };
+    if let Ok(n) = s.parse::<u32>() {
+        return n;
+    }
+    match s.to_ascii_uppercase().as_str() {
+        "D3DBLEND_ZERO" | "ZERO" => 1,
+        "D3DBLEND_ONE" | "ONE" => 2,
+        "D3DBLEND_SRCCOLOR" | "SRCCOLOR" => 3,
+        "D3DBLEND_INVSRCCOLOR" | "INVSRCCOLOR" => 4,
+        "D3DBLEND_SRCALPHA" | "SRCALPHA" => 5,
+        "D3DBLEND_INVSRCALPHA" | "INVSRCALPHA" => 6,
+        "D3DBLEND_DESTALPHA" | "DESTALPHA" => 7,
+        "D3DBLEND_INVDESTALPHA" | "INVDESTALPHA" => 8,
+        "D3DBLEND_DESTCOLOR" | "DESTCOLOR" => 9,
+        "D3DBLEND_INVDESTCOLOR" | "INVDESTCOLOR" => 10,
+        "D3DBLEND_SRCALPHASAT" | "SRCALPHASAT" => 11,
+        _ => default,
     }
 }
 
@@ -1915,7 +1958,7 @@ where
     out
 }
 
-fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
+fn parse_radius_vec(spec: &FxSpec, shape: EmitterShape) -> [f32; 3] {
     if let Some(s) = prop(spec, ".EmitterRadius") {
         if let Some(v) = fxspec::parse_vec3(s) {
             return v;
@@ -1958,7 +2001,10 @@ fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
         let h = r.midpoint().abs();
         return [0.0, h, 0.0];
     }
-    [0.0; 3]
+    match shape {
+        EmitterShape::Box | EmitterShape::Ellipsoid => [1.0, 1.0, 1.0],
+        _ => [0.0; 3],
+    }
 }
 
 fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
@@ -2269,7 +2315,8 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().max(0.0))
                     .unwrap_or(0.0);
-                let radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
+                let sub_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
+                let radius = mul_scale3(parse_radius_vec(&emitter_prt, sub_shape), FX_TO_METRES);
                 let group_timeout = group_timeouts
                     .get(e.owner_name.as_str())
                     .copied()
@@ -2352,7 +2399,8 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint() * FX_TO_METRES)
                     .unwrap_or(0.0);
-                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
+                let g_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
+                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt, g_shape), FX_TO_METRES);
                 let mut g_initial_rot_3d = prop(particle, ".InitialRotation3D")
                     .or_else(|| prop(&emitter_prt, ".InitialRotation3D"))
                     .and_then(parse_vec3_ranges)
@@ -2469,7 +2517,7 @@ where
         let count = count_range.midpoint().round().max(1.0) as u32;
         let max_active_emissions = prop(&emitter_prt, ".MaxActiveEmissions")
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
+            .unwrap_or(1000);
         let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
@@ -2522,10 +2570,10 @@ where
                     && !lower.contains("defaultassets\\black")
             })
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
-        let additive = prop(particle, ".DestBlend")
-            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
-        let src_one = prop(particle, ".SourceBlend")
-            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
+        let source_blend = parse_d3d_blend(prop(particle, ".SourceBlend"), 5);
+        let dest_blend = parse_d3d_blend(prop(particle, ".DestBlend"), 2);
+        let additive = dest_blend == 2;
+        let src_one = source_blend == 2;
         let lie_flat = prop(particle, ".LieFlat")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let orientation = parse_orientation_axis(prop(particle, ".OrientationAxis"));
@@ -2554,7 +2602,7 @@ where
             .unwrap_or_else(|| Curve::constant(1.0));
         let y_scale = prop(particle, ".YScale2D")
             .and_then(fxspec::parse_scalar_curve)
-            .unwrap_or_else(|| x_scale.clone());
+            .unwrap_or_else(|| Curve::constant(1.0));
         let sx = x_scale.sample(0.25).max(0.01);
         let sy = y_scale.sample(0.25).max(0.01);
 
@@ -2583,41 +2631,69 @@ where
         let animated_tint = prop(particle, ".AnimatedTintColor")
             .and_then(fxspec::parse_color_curve);
 
-        let bloom_boost = match prop(particle, ".BloomMode")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase()
-            .as_str()
+        let particle_hues = [
+            prop(particle, ".ParticleHue0")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.0, 0.0, 0.0, 0.0]),
+            prop(particle, ".ParticleHue1")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.25, 0.25, 0.25, 0.25]),
+            prop(particle, ".ParticleHue2")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.5, 0.5, 0.5, 0.5]),
+            prop(particle, ".ParticleHue3")
+                .and_then(fxspec::parse_color)
+                .unwrap_or([0.75, 0.75, 0.75, 0.75]),
+        ];
+        let bloom_mode = match prop(particle, ".BloomMode")
+            .map(str::trim)
+            .map(str::to_ascii_uppercase)
+            .as_deref()
         {
-            "GLOWONLY" => 2.0,
-            "HIGH" => 1.75,
-            "FULLBASE_MEDIUM" => 1.45,
-            "MEDIUM" => 1.25,
-            "LOW" => 1.1,
+            Some("NONE" | "0") => 0,
+            Some("LOW" | "1") => 1,
+            Some("MEDIUM" | "2") | None => 2,
+            Some("HIGH" | "3") => 3,
+            Some("GLOWONLY" | "4") => 4,
+            Some("FULLBASE_MEDIUM" | "5") => 5,
+            Some(_) => 2,
+        };
+        let bloom_boost = match bloom_mode {
+            4 => 2.0,
+            3 => 1.75,
+            5 => 1.45,
+            2 => 1.25,
+            1 => 1.1,
             _ => 1.0,
         };
-        let use_weapon_color = prop(particle, ".UseWeaponColor")
-            .or_else(|| prop(&emitter_prt, ".UseWeaponColor"))
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-        let mut weapon_color_tints = Vec::new();
-        if use_weapon_color {
-            for (color_name, key) in [
-                ("red", ".WeaponColor_Red"),
-                ("orange", ".WeaponColor_Orange"),
-                ("yellow", ".WeaponColor_Yellow"),
-                ("green", ".WeaponColor_Green"),
-                ("blue", ".WeaponColor_Blue"),
-                ("purple", ".WeaponColor_Purple"),
-                ("white", ".WeaponColor_White"),
-            ] {
-                if let Some(c) = prop(particle, key).and_then(fxspec::parse_color) {
-                    weapon_color_tints.push((color_name.to_string(), c));
-                }
-            }
-        }
         let use_chase_target = prop(particle, ".UseChaseTarget")
             .or_else(|| prop(&emitter_prt, ".UseChaseTarget"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let fast = prop(particle, ".Fast")
+            .or_else(|| prop(&emitter_prt, ".Fast"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let fast_grass = prop(particle, ".FastGrass")
+            .or_else(|| prop(&emitter_prt, ".FastGrass"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let run_up_cycles = prop(&emitter_prt, ".RunUpCycles")
+            .or_else(|| prop(particle, ".RunUpCycles"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let area_guid = prop(&emitter_prt, ".AreaGUID")
+            .or_else(|| prop(particle, ".AreaGUID"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let folder = prop(&emitter_prt, ".Folder")
+            .or_else(|| prop(particle, ".Folder"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let prt_name = prop(&emitter_prt, ".Name")
+            .or_else(|| prop(particle, ".Name"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
 
         let trajectory_range = prop(particle, ".Trajectory")
             .map(parse_trajectory_ranges)
@@ -2654,7 +2730,7 @@ where
             .unwrap_or(0);
         let wind_color_variation = prop(particle, ".WindColorVariation")
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(80.0);
         let color_influence = prop(particle, ".ColorInfluence")
             .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(1.0);
@@ -2726,7 +2802,7 @@ where
             .map(|c| c.sample(0.25))
             .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-        let raw_radius = parse_radius_vec(&emitter_prt);
+        let raw_radius = parse_radius_vec(&emitter_prt, shape);
         let within_radius = prop(&emitter_prt, ".WithinRadius")
             .or_else(|| prop(particle, ".WithinRadius"))
             .and_then(fxspec::parse_range)
@@ -2740,7 +2816,7 @@ where
         let shell_thickness = prop(&emitter_prt, ".ShellThickness")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(0.0, 1.0))
-            .unwrap_or(0.0);
+            .unwrap_or(1.0);
         let lock_rotation = prop(&emitter_prt, ".LockRotation")
             .or_else(|| prop(particle, ".LockRotation"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -2766,7 +2842,7 @@ where
             .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let distance_scale_adj = prop(particle, ".DistanceScaleAdjustment")
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(1.0);
         let scale_clamp_distance = prop(particle, ".ScaleClampDistance")
             .and_then(|s| s.parse::<f32>().ok())
             .map(|v| (v * FX_TO_METRES).max(0.0))
@@ -2775,15 +2851,19 @@ where
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
         let update_rate_mult = match prop(&emitter_prt, ".UpdateRate")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase()
-            .as_str()
+            .map(str::trim)
         {
-            "HIGH" => 0.8,
-            "LOWNORMAL" => 1.25,
-            "LOW" => 1.6,
-            _ => 1.0,
+            Some(s) if s.parse::<f32>().is_ok() => {
+                let sec = s.parse::<f32>().unwrap_or(0.04).max(0.005);
+                sec / 0.04
+            }
+            Some(s) => match s.to_ascii_uppercase().as_str() {
+                "HIGH" => 0.8,
+                "LOWNORMAL" => 1.25,
+                "LOW" => 1.6,
+                _ => 1.0,
+            },
+            None => 1.0,
         };
         let use_lighting = prop(particle, ".UseLighting")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -2878,8 +2958,8 @@ where
         let start_frame = raw_start_frame.max(0.0);
         let frame_move_dir = prop(particle, ".FrameMoveDirection")
             .and_then(|s| s.parse::<i8>().ok())
-            .map(|d| if d < 0 { -1 } else { 1 })
-            .unwrap_or(1);
+            .map(|d| d.signum())
+            .unwrap_or(0);
         let anim_speed = prop(particle, ".AnimationSpeed")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
@@ -2950,9 +3030,9 @@ where
             .map(|c| c.sample(0.25))
             .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01);
         let fallback_trail = color.sample(0.25);
-        // In HeroEngine `.prt` files, TrailColor1/2 are the tail (alpha 0) and TrailColor3/4 are the head (bright).
-        let head_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
-        let tail_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
+        // In `TrailNode`, TrailColor1/2 are the head colors and TrailColor3/4 are the tail colors.
+        let head_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
+        let tail_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
         let trail_color = [
             head_src[0] * trail_tint[0],
             head_src[1] * trail_tint[1],
@@ -2980,7 +3060,7 @@ where
             0.0
         };
         let use_soft_particles = prop(particle, ".UseSoftParticles")
-            .is_none_or(|s| s.eq_ignore_ascii_case("true"));
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let soft_particle_depth = if use_soft_particles {
             prop(particle, ".SoftParticle_MaxDepth")
                 .and_then(|s| s.parse::<f32>().ok())
@@ -3085,6 +3165,8 @@ where
             lifespan_range,
             texture,
             mask_texture,
+            source_blend,
+            dest_blend,
             additive,
             src_one,
             lie_flat,
@@ -3100,11 +3182,17 @@ where
             y_scale,
             color,
             hue_ramp,
+            particle_hues,
+            bloom_mode,
             bloom_boost,
-            use_weapon_color,
             weapon_color_textures,
-            weapon_color_tints,
             use_chase_target,
+            fast,
+            fast_grass,
+            run_up_cycles,
+            area_guid,
+            folder,
+            prt_name,
             trajectory,
             trajectory_range,
             trajectory_curve,

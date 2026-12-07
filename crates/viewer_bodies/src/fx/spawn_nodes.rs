@@ -734,7 +734,7 @@ pub(super) fn spawn_emitter_node(
         };
         let tc = e.trail_color;
         let tt = e.trail_color_tail;
-        let use_blade_tint = is_blade || e.use_weapon_color || is_weapon_bone(&e.attach_bone);
+        let use_blade_tint = is_blade || is_weapon_bone(&e.attach_bone);
         let head_color = [
             if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
             if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
@@ -787,8 +787,7 @@ pub(super) fn spawn_emitter_node(
     {
         return;
     }
-    let blade_rgb = if e.use_weapon_color
-        || !e.weapon_color_textures.is_empty()
+    let blade_rgb = if !e.weapon_color_textures.is_empty()
         || !e.weapon_color_texture_nums.is_empty()
     {
         bodies
@@ -1282,7 +1281,7 @@ pub(super) fn spawn_emitter_node(
                 bloom_boost: e.bloom_boost,
                 motion: e.motion.clone(),
                 grid: e.grid,
-                texture_number: e.texture_number,
+                texture_number: eff_texture_number,
                 start_frame: particle_start_frame,
                 frame_move_dir: e.frame_move_dir,
                 anim_speed: e.anim_speed,

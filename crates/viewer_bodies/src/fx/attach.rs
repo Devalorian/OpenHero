@@ -36,16 +36,14 @@ pub(super) fn classify_weapon_color(rgb: [f32; 3]) -> &'static str {
     best
 }
 
-/// Selects the emitter's texture and RGB tint for `.SpecifyTexturePerWeaponColor`
-/// and `.UseWeaponColor` / `.WeaponColor_*`.
+/// Selects the emitter's texture for `.SpecifyTexturePerWeaponColor`.
 pub(super) fn resolve_emitter_texture_and_tint<'a>(
     e: &'a ResolvedEmitter,
     blade_rgb: Option<[f32; 3]>,
 ) -> (Option<&'a str>, [f32; 3]) {
     let bucket = blade_rgb.map(classify_weapon_color);
-    let mut matched_per_color_tex = false;
     let tex_path = if !e.weapon_color_textures.is_empty() {
-        let picked = bucket
+        bucket
             .and_then(|b| e.weapon_color_textures.iter().find(|(k, _)| k == b))
             .or_else(|| {
                 e.weapon_color_textures
@@ -53,30 +51,12 @@ pub(super) fn resolve_emitter_texture_and_tint<'a>(
                     .find(|(k, _)| k == "white" || k == "blue")
             })
             .or_else(|| e.weapon_color_textures.first())
-            .map(|(_, p)| p.as_str());
-        if picked.is_some() {
-            matched_per_color_tex = true;
-            picked
-        } else {
-            e.texture.as_deref()
-        }
+            .map(|(_, p)| p.as_str())
+            .or(e.texture.as_deref())
     } else {
         e.texture.as_deref()
     };
-    let tint = if e.use_weapon_color {
-        if let Some(b) = bucket
-            && let Some((_, c)) = e.weapon_color_tints.iter().find(|(k, _)| k == b)
-        {
-            [c[0], c[1], c[2]]
-        } else if matched_per_color_tex {
-            [1.0, 1.0, 1.0]
-        } else {
-            blade_rgb.unwrap_or([1.0, 1.0, 1.0])
-        }
-    } else {
-        [1.0, 1.0, 1.0]
-    };
-    (tex_path, tint)
+    (tex_path, [1.0, 1.0, 1.0])
 }
 
 pub(super) fn is_weapon_bone(bone: &str) -> bool {

@@ -97,8 +97,12 @@ pub fn step_particle_motion(
 /// - `AlignToTrajectory`: projects `pos` and `pos + vel` through `cam_view_proj`
 ///   into NDC space to compute the exact 2D screen-space velocity angle, clamping
 ///   the base 2D rotation to `[-PI/2, PI/2]`.
-/// - `OrientationAxis::Y`: cylindrical camera-facing around world Y
-/// - `OrientationAxis::XYZ`: full spherical camera-facing billboard
+/// Evaluates billboard world rotation for HeroEngine's 5 `OrientationAxis` modes:
+/// - `OrientationAxis::None` (`1`): full camera-facing billboard
+/// - `OrientationAxis::X` (`2`): locked around X axis
+/// - `OrientationAxis::Y` (`3`): locked around Y axis (`yaw + PI/2`)
+/// - `OrientationAxis::Z` (`4`): locked around Z axis
+/// - `OrientationAxis::Xyz` (`5`): emitter-aligned (`LieFlat` lays quad on XZ plane)
 #[allow(clippy::too_many_arguments)]
 pub fn eval_billboard_rotation(
     pos: Vec3,
@@ -120,21 +124,31 @@ pub fn eval_billboard_rotation(
             * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
             * Quat::from_rotation_z(rot_2d);
     }
-    if matches!(
-        orientation,
-        OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
-    ) {
-        return base_rot * Quat::from_rotation_z(rot_2d);
+    match orientation {
+        OrientationAxis::Xyz => return base_rot * Quat::from_rotation_z(rot_2d),
+        OrientationAxis::X => return base_rot * Quat::from_rotation_x(rot_2d),
+        OrientationAxis::Z => return base_rot * Quat::from_rotation_z(rot_2d),
+        OrientationAxis::Y => {
+            let Some(cam) = cam_pos else {
+                return base_rot * Quat::from_rotation_y(rot_2d + std::f32::consts::FRAC_PI_2);
+            };
+            let mut look = cam - pos;
+            look.y = 0.0;
+            let yaw = if look.length_squared() > 1e-6 {
+                look.x.atan2(look.z)
+            } else {
+                0.0
+            };
+            return Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2)
+                * Quat::from_rotation_z(rot_2d);
+        }
+        OrientationAxis::None => {}
     }
     let Some(cam) = cam_pos else {
         return base_rot * Quat::from_rotation_z(rot_2d);
     };
 
-    let mut look = cam - pos;
-    if orientation == OrientationAxis::Y {
-        look.y = 0.0;
-    }
-    let dir = look.normalize_or_zero();
+    let dir = (cam - pos).normalize_or_zero();
     if dir.length_squared() <= 1e-6 {
         return base_rot * Quat::from_rotation_z(rot_2d);
     }
@@ -255,26 +269,21 @@ pub fn eval_hue_luminance(r: f32, g: f32, b: f32) -> f32 {
     (r * 0.33 + g * 0.34 + b * 0.33).clamp(0.0, 1.0)
 }
 
-/// Evaluates a standard FX transform easing curve for normalized time `u` in `[0.0, 1.0]`.
+/// Evaluates a standard FX transform easing curve for normalized time `u` in `[0.0, 1.0]`
+/// using HeroEngine's exact 8-mode `EvalCurve` formulas.
 #[inline]
 pub fn eval_transform_curve(u: f32, curve: TransformCurve) -> f32 {
-    let t = u.clamp(0.0, 1.0);
-    match curve {
-        TransformCurve::Linear => t,
-        TransformCurve::EaseIn => t * t,
-        TransformCurve::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
-        TransformCurve::Smooth => t * t * (3.0 - 2.0 * t),
-        TransformCurve::Square => t * t * t,
-        TransformCurve::InvSquare => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
-        TransformCurve::Twist => 0.5 - 0.5 * (t * std::f32::consts::PI).cos(),
-        TransformCurve::Hold => {
-            if t < 1.0 {
-                0.0
-            } else {
-                1.0
-            }
-        }
-    }
+    let mode = match curve {
+        TransformCurve::Linear => fmt_swtor::fxspec::Interp::Linear,
+        TransformCurve::Hold => fmt_swtor::fxspec::Interp::Hold,
+        TransformCurve::EaseIn => fmt_swtor::fxspec::Interp::EaseIn,
+        TransformCurve::EaseOut => fmt_swtor::fxspec::Interp::EaseOut,
+        TransformCurve::Smooth => fmt_swtor::fxspec::Interp::Smooth,
+        TransformCurve::Twist => fmt_swtor::fxspec::Interp::Twist,
+        TransformCurve::Square => fmt_swtor::fxspec::Interp::Square,
+        TransformCurve::InvSquare => fmt_swtor::fxspec::Interp::InvSquare,
+    };
+    fmt_swtor::fxspec::eval_curve(mode, 0.0, 1.0, u)
 }
 
 /// Wraps an angular delta in degrees across `+-360.0` into `[-180.0, 180.0]`.
@@ -626,15 +635,20 @@ pub fn eval_mover_step(
     }
 }
 
-/// Evaluates an Euler degree triplet `(pitch_x, yaw_y, roll_z)` in YXZ order.
+/// Evaluates an Euler radian triplet `(pitch_x, yaw_y, roll_z)` in intrinsic Y-X-Z order.
+///
+/// Because OpenHero keeps HeroEngine coordinates directly (`area_to_bevy(x, y, z) = (x, y, z)`),
+/// column-vector `Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll) * v` is algebraically
+/// identical to Direct3D 9 row-vector `v * D3DXMatrixRotationYawPitchRoll(yaw, pitch, roll)`.
+#[inline]
+pub fn rot_rad_yxz(rad: [f32; 3]) -> Quat {
+    Quat::from_euler(EulerRot::YXZ, rad[1], rad[0], rad[2])
+}
+
+/// Evaluates an Euler degree triplet `(pitch_x, yaw_y, roll_z)` in intrinsic Y-X-Z order.
 #[inline]
 pub fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
-    Quat::from_euler(
-        EulerRot::YXZ,
-        deg[1].to_radians(),
-        deg[0].to_radians(),
-        deg[2].to_radians(),
-    )
+    rot_rad_yxz([deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians()])
 }
 
 /// Result of a single 3D transformer fader step.
@@ -1049,4 +1063,38 @@ pub fn resolve_bone_candidates(bone: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rot_rad_yxz_matches_d3dx_yaw_pitch_roll_row_vector() {
+        // Direct3D 9 row-vector multiplication: v' = ((v * R_z(roll)) * R_x(pitch)) * R_y(yaw).
+        let (pitch, yaw, roll) = (0.37f32, -1.12f32, 0.64f32);
+        let v = Vec3::new(1.25, -0.75, 2.5);
+
+        let (sz, cz) = roll.sin_cos();
+        let v1 = Vec3::new(v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z);
+        let (sx, cx) = pitch.sin_cos();
+        let v2 = Vec3::new(v1.x, v1.y * cx - v1.z * sx, v1.y * sx + v1.z * cx);
+        let (sy, cy) = yaw.sin_cos();
+        let expected = Vec3::new(v2.x * cy + v2.z * sy, v2.y, -v2.x * sy + v2.z * cy);
+
+        let actual = rot_rad_yxz([pitch, yaw, roll]) * v;
+        assert!(
+            (actual - expected).length() < 1e-5,
+            "actual={actual:?} expected={expected:?}"
+        );
+    }
+
+    #[test]
+    fn eval_transform_curve_matches_heroengine_inverted_easing() {
+        assert!((eval_transform_curve(0.5, TransformCurve::EaseIn) - 0.875).abs() < 1e-6);
+        assert!((eval_transform_curve(0.5, TransformCurve::EaseOut) - 0.125).abs() < 1e-6);
+        assert!((eval_transform_curve(0.5, TransformCurve::Square) - 0.75).abs() < 1e-6);
+        assert!((eval_transform_curve(0.5, TransformCurve::InvSquare) - 0.25).abs() < 1e-6);
+        assert!((eval_transform_curve(0.99, TransformCurve::Hold) - 0.0).abs() < 1e-6);
+    }
 }
