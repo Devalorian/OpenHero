@@ -1129,6 +1129,15 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `hover:x,y`: the mouse moved there, nothing pressed.
+        "hover" => {
+            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if v.len() == 2 {
+                let (x, y) = (v[0] * f64::from(overlay.size.0), v[1] * f64::from(overlay.size.1));
+                overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+            }
+            *until = now + 0.5;
+        }
         "shot" => {
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
@@ -1164,6 +1173,25 @@ pub(crate) fn script(
                 commands.insert_resource(BackToSelect);
             } else if !take_command(&name, &args) && !crate::ccs::take_command(&name, &args) {
                 eprintln!("character select script: nothing takes {name}");
+            }
+            *until = now + 0.5;
+        }
+        // `key:escape` (or `enter`, `tab`): pressed and let go, to the movie.
+        "key" => {
+            let named = match arg {
+                "escape" => Some((flash_hud::PhysicalKey::Escape, flash_hud::NamedKey::Escape)),
+                "enter" => Some((flash_hud::PhysicalKey::Enter, flash_hud::NamedKey::Enter)),
+                "tab" => Some((flash_hud::PhysicalKey::Tab, flash_hud::NamedKey::Tab)),
+                _ => None,
+            };
+            if let Some((physical, logical)) = named {
+                let key = flash_hud::KeyDescriptor {
+                    physical_key: physical,
+                    logical_key: flash_hud::LogicalKey::Named(logical),
+                    key_location: flash_hud::KeyLocation::Standard,
+                };
+                overlay.thread.key(flash_hud::KeyInput::Down(key.clone()));
+                overlay.thread.key(flash_hud::KeyInput::Up(key));
             }
             *until = now + 0.5;
         }

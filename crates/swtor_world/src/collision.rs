@@ -2361,6 +2361,7 @@ mod tests {
             position: [0.0, 2.0, 2.0],
             rotation: [90.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            tint: None,
             model,
         };
         let mut world = Collision::from_placed(&[placed]);
