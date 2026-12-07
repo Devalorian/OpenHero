@@ -1,0 +1,2531 @@
+{
+  "schema_version": "1.0.0",
+  "specification_type": "clean_room_functional_and_format_spec",
+  "lighting": {
+    "placed_room_lights_format": {
+      "asset_path": "\\engine\\light.lit",
+      "container": "room.dat",
+      "light_type_enum": {
+        "HSLEnumUndefined": 0,
+        "DIRECTIONAL": 1,
+        "OMNI": 2,
+        "SPOT": 3,
+        "PROJECTED": 4,
+        "UNKNOWN": 5,
+        "END_VALUE": 6
+      },
+      "properties": [
+        {
+          "property_id_hex": "0x36a29a30",
+          "property_id_u32": 916625968,
+          "name": "LightType",
+          "value_type": "enum",
+          "enum_values": [
+            "OMNI",
+            "SPOT",
+            "DIRECTIONAL"
+          ]
+        },
+        {
+          "property_id_hex": "0xa67ae663",
+          "property_id_u32": 2793072227,
+          "name": "Color",
+          "value_type": "vec4_rgba"
+        },
+        {
+          "property_id_hex": "0x16e929fd",
+          "property_id_u32": 384379389,
+          "name": "Range",
+          "value_type": "string_float_or_f32"
+        },
+        {
+          "property_id_hex": "0xbc68cff3",
+          "property_id_u32": 3160985587,
+          "name": "Intensity",
+          "value_type": "string_float"
+        },
+        {
+          "property_id_hex": "0xcf95209d",
+          "property_id_u32": 3482656925,
+          "name": "InnerAngle",
+          "value_type": "f32_radians"
+        },
+        {
+          "property_id_hex": "0x8fbc0a98",
+          "property_id_u32": 2411465368,
+          "name": "OuterAngle",
+          "value_type": "f32_radians"
+        },
+        {
+          "property_id_hex": "0x429c878a",
+          "property_id_u32": 1117554570,
+          "name": "RampMap",
+          "value_type": "string_path"
+        },
+        {
+          "property_id_hex": "0x6c84a1cd",
+          "property_id_u32": 1820631501,
+          "name": "IlluminationMap",
+          "value_type": "string_path"
+        },
+        {
+          "property_id_hex": "0x3b92d7b4",
+          "property_id_u32": 999479220,
+          "name": "Falloff",
+          "value_type": "string"
+        },
+        {
+          "property_id_hex": "0x279a7732",
+          "property_id_u32": 664434482,
+          "name": "RestrictToRoom",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x01cdb4fd",
+          "property_id_u32": 30258429,
+          "name": "Reflect",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x26794861",
+          "property_id_u32": 645482593,
+          "name": "DoBump",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x3ee0998e",
+          "property_id_u32": 1054906766,
+          "name": "DoSpecular",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0xc5b29609",
+          "property_id_u32": 3316815369,
+          "name": "DoHeightmaps",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x925224ae",
+          "property_id_u32": 2454856878,
+          "name": "DoGranny",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x0d59b255",
+          "property_id_u32": 223982165,
+          "name": "DoCharacters",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0x3902c81a",
+          "property_id_u32": 956483610,
+          "name": "DoSpeedTree",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0xb37cb64c",
+          "property_id_u32": 3011294796,
+          "name": "DoWater",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0xdbcfd77f",
+          "property_id_u32": 3687831423,
+          "name": "CastsShadows",
+          "value_type": "bool"
+        },
+        {
+          "property_id_hex": "0xea6e4f13",
+          "property_id_u32": 3933097747,
+          "name": "ShadowAngle",
+          "value_type": "f32_radians",
+          "clamp": {
+            "min": 0.7853982,
+            "max": 1.5707964
+          }
+        },
+        {
+          "property_id_hex": "0x1be9d670",
+          "property_id_u32": 468309616,
+          "name": "ShadowDeadZone",
+          "value_type": "f32",
+          "clamp": {
+            "min": 0.01
+          }
+        },
+        {
+          "property_id_hex": "0x00e272d3",
+          "property_id_u32": 14840531,
+          "name": "ShadowDepthBiasModifier",
+          "value_type": "f32"
+        },
+        {
+          "property_id_hex": "0x373e229e",
+          "property_id_u32": 926818974,
+          "name": "CubeShadows",
+          "value_type": "bool",
+          "runtime_note": "Disabled at runtime; omnidirectional cube shadow maps are not active."
+        },
+        {
+          "property_id_hex": "0x6cb280ce",
+          "property_id_u32": 1823637710,
+          "name": "SourceOffset",
+          "value_type": "f32"
+        }
+      ],
+      "additional_ignored_or_auxiliary_property_ids": {
+        "0xb4375ba7": "Ignored float property.",
+        "0x71a31565": "3-bit unsigned integer flag value.",
+        "0x94ee4662": "Secondary color property alias."
+      }
+    },
+    "environment_lighting_models": {
+      "static_models": [
+        "ambient_diffuse",
+        "three_point",
+        "textured"
+      ],
+      "dynamic_models": [
+        "ambient_diffuse",
+        "three_point"
+      ],
+      "property_value_types": [
+        "bool",
+        "float",
+        "color",
+        "string",
+        "color_list",
+        "float_timeline",
+        "color_timeline"
+      ],
+      "spatial_blending": "Spatial environment regions override and blend percentage-wise over the active room profile."
+    },
+    "visibility_and_budgets": {
+      "room_culling": "Portal-and-cell visibility graph connecting rooms through doorway portals and room bounds.",
+      "light_budget_settings": [
+        "StaticLightsLimit",
+        "StaticLightsCompareValueLimit",
+        "DynamicLightsLimit",
+        "DynamicLightsCompareValueLimit",
+        "ShadowLimit"
+      ],
+      "shadow_settings": [
+        "Graphics_ShadowQuality",
+        "Graphics_ShadowMapCascades",
+        "Graphics_ShadowMapResolution",
+        "ShadowMapCameraDepth",
+        "ShadowMapCameraDistance"
+      ],
+      "postprocess_settings": [
+        "Graphics_Bloom",
+        "Graphics_SSAO"
+      ],
+      "max_directional_shadow_cascades": 8
+    },
+    "forward_rendering_pipeline_stages": [
+      "depth_prepass",
+      "directional_cascaded_shadow_maps",
+      "point_and_spot_shadow_maps",
+      "skyscene_pass",
+      "opaque_base_directional_and_environment_lighting",
+      "additive_per_light_forward_passes",
+      "box_bounded_light_passes",
+      "decals_and_surface_projectors",
+      "alpha_masked_and_lit_transparency",
+      "distance_sorted_unlit_transparency_and_particles",
+      "screen_distortion_and_hologram_overlays",
+      "ssao_and_blur",
+      "multi_tap_bloom_blur_and_composite_with_fxaa",
+      "color_lut_remap_and_depth_of_field",
+      "optional_colorblind_postprocess"
+    ],
+    "shader_bundle_format": {
+      "relative_path": "shaders/shaders.bin",
+      "header": {
+        "version": 5,
+        "entry_count": 642,
+        "entry_stride_bytes": 192,
+        "entry_fields": [
+          {
+            "name": "effect_name",
+            "offset": 0,
+            "size": 75,
+            "type": "null_terminated_ascii"
+          },
+          {
+            "name": "permutation_name",
+            "offset": 75,
+            "size": 75,
+            "type": "null_terminated_ascii"
+          },
+          {
+            "name": "padding",
+            "offset": 150,
+            "size": 2
+          },
+          {
+            "name": "metadata_u32",
+            "offset": 152,
+            "count": 10,
+            "notes": "Field 8 stores the sequential shader blob byte size."
+          }
+        ]
+      },
+      "shader_model": "D3D9 Shader Model 3.0 (vs_3_0 / ps_3_0) with CTAB constant tables",
+      "dx12_compatibility": "The DX12 backend executes the same forward-rendering stages, lighting models, shadow cascades, bloom composite, and VFX batching as the DX9 backend.",
+      "core_shader_parameter_contracts": {
+        "BlasterBolt": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "FogColor0",
+              "reg": "c3",
+              "count": 1
+            },
+            {
+              "name": "FogColorRange",
+              "reg": "c4",
+              "count": 1
+            },
+            {
+              "name": "FogParams0",
+              "reg": "c6",
+              "count": 1
+            },
+            {
+              "name": "FogParams1",
+              "reg": "c7",
+              "count": 1
+            },
+            {
+              "name": "IsTwoColorFog",
+              "reg": "c5",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue0",
+              "reg": "c8",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue1",
+              "reg": "c9",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue2",
+              "reg": "c10",
+              "count": 1
+            },
+            {
+              "name": "bloomMaterialParams",
+              "reg": "c11",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            }
+          ]
+        },
+        "Particle": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "FogParams0",
+              "reg": "c2",
+              "count": 1
+            },
+            {
+              "name": "FogParams1",
+              "reg": "c3",
+              "count": 1
+            },
+            {
+              "name": "SoftParticleParams",
+              "reg": "c4",
+              "count": 1
+            },
+            {
+              "name": "bloomMaterialParams",
+              "reg": "c5",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "zPrePassDepthTextureSampler",
+              "reg": "s4",
+              "count": 1
+            }
+          ]
+        },
+        "ParticleHue": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "FogColor0",
+              "reg": "c5",
+              "count": 1
+            },
+            {
+              "name": "FogColorRange",
+              "reg": "c6",
+              "count": 1
+            },
+            {
+              "name": "FogParams0",
+              "reg": "c8",
+              "count": 1
+            },
+            {
+              "name": "FogParams1",
+              "reg": "c9",
+              "count": 1
+            },
+            {
+              "name": "IsTwoColorFog",
+              "reg": "c7",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue0",
+              "reg": "c10",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue1",
+              "reg": "c11",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue2",
+              "reg": "c12",
+              "count": 1
+            },
+            {
+              "name": "SoftParticleParams",
+              "reg": "c13",
+              "count": 1
+            },
+            {
+              "name": "bloomMaterialParams",
+              "reg": "c14",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "zPrePassDepthTextureSampler",
+              "reg": "s4",
+              "count": 1
+            }
+          ]
+        },
+        "ParticleSecondTexture": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "FogColor0",
+              "reg": "c10",
+              "count": 1
+            },
+            {
+              "name": "FogColorRange",
+              "reg": "c11",
+              "count": 1
+            },
+            {
+              "name": "FogParams0",
+              "reg": "c13",
+              "count": 1
+            },
+            {
+              "name": "FogParams1",
+              "reg": "c14",
+              "count": 1
+            },
+            {
+              "name": "IsTwoColorFog",
+              "reg": "c12",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue0",
+              "reg": "c16",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue1",
+              "reg": "c17",
+              "count": 1
+            },
+            {
+              "name": "ParticleHue2",
+              "reg": "c18",
+              "count": 1
+            },
+            {
+              "name": "ParticleParams0",
+              "reg": "c19",
+              "count": 1
+            },
+            {
+              "name": "diffuseLightColor",
+              "reg": "c15",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "lightFalloffMapSampler",
+              "reg": "s3",
+              "count": 1
+            },
+            {
+              "name": "lightIlluminationMapSampler",
+              "reg": "s2",
+              "count": 1
+            },
+            {
+              "name": "particleTexture2Sampler",
+              "reg": "s13",
+              "count": 1
+            },
+            {
+              "name": "rampLightMapSampler",
+              "reg": "s1",
+              "count": 1
+            }
+          ]
+        },
+        "ForceGhost": {
+          "vertex_shader_target": null,
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "ParticleHue0",
+              "reg": "c3",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "glossMapSampler",
+              "reg": "s3",
+              "count": 1
+            },
+            {
+              "name": "hologramConstants",
+              "reg": "c2",
+              "count": 1
+            }
+          ]
+        },
+        "ShadowMap": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "AlphaRef",
+              "reg": "c0",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            }
+          ]
+        },
+        "Uber": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "AlphaRef",
+              "reg": "c29",
+              "count": 1
+            },
+            {
+              "name": "DiffuseTextureAlphaMax",
+              "reg": "c28",
+              "count": 1
+            },
+            {
+              "name": "DisableSelfShadowing",
+              "reg": "b1",
+              "count": 1
+            },
+            {
+              "name": "FogColor0",
+              "reg": "c9",
+              "count": 1
+            },
+            {
+              "name": "FogColorRange",
+              "reg": "c10",
+              "count": 1
+            },
+            {
+              "name": "FogColorSky",
+              "reg": "c11",
+              "count": 1
+            },
+            {
+              "name": "FogParams0",
+              "reg": "c13",
+              "count": 1
+            },
+            {
+              "name": "FogParams1",
+              "reg": "c14",
+              "count": 1
+            },
+            {
+              "name": "IsTwoColorFog",
+              "reg": "c12",
+              "count": 1
+            },
+            {
+              "name": "SampleShadows",
+              "reg": "c20",
+              "count": 1
+            },
+            {
+              "name": "SampleShadows",
+              "reg": "b0",
+              "count": 1
+            },
+            {
+              "name": "alphaAsBloomAmount",
+              "reg": "c26",
+              "count": 1
+            },
+            {
+              "name": "bloomParams1",
+              "reg": "c25",
+              "count": 1
+            },
+            {
+              "name": "cascadeAdjust",
+              "reg": "c22",
+              "count": 1
+            },
+            {
+              "name": "cascadeAdjustScale",
+              "reg": "c23",
+              "count": 1
+            },
+            {
+              "name": "diffuseLightColor",
+              "reg": "c15",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "glossMapSampler",
+              "reg": "s3",
+              "count": 1
+            },
+            {
+              "name": "lightFalloffMapSampler",
+              "reg": "s7",
+              "count": 1
+            },
+            {
+              "name": "lightIlluminationMapSampler",
+              "reg": "s6",
+              "count": 1
+            },
+            {
+              "name": "minShadowValue",
+              "reg": "c24",
+              "count": 1
+            },
+            {
+              "name": "rampLightMapSampler",
+              "reg": "s10",
+              "count": 1
+            },
+            {
+              "name": "renderTargetSize",
+              "reg": "c27",
+              "count": 1
+            },
+            {
+              "name": "rotationMap1Sampler",
+              "reg": "s1",
+              "count": 1
+            },
+            {
+              "name": "shadowDitherOffsetX",
+              "reg": "c17",
+              "count": 1
+            },
+            {
+              "name": "shadowDitherOffsetY",
+              "reg": "c18",
+              "count": 1
+            },
+            {
+              "name": "shadowIDTextureSampler",
+              "reg": "s4",
+              "count": 1
+            },
+            {
+              "name": "shadowMapCorner",
+              "reg": "c21",
+              "count": 1
+            },
+            {
+              "name": "shadowMapID",
+              "reg": "c19",
+              "count": 1
+            },
+            {
+              "name": "shadowMapIDSet",
+              "reg": "b2",
+              "count": 1
+            },
+            {
+              "name": "shadowMapPixelSizes",
+              "reg": "c16",
+              "count": 1
+            },
+            {
+              "name": "shadowMapSampler",
+              "reg": "s2",
+              "count": 1
+            }
+          ]
+        },
+        "Holo": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "Clock",
+              "reg": "c8",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "projectorHue0",
+              "reg": "c9",
+              "count": 1
+            },
+            {
+              "name": "projectorHue1",
+              "reg": "c10",
+              "count": 1
+            },
+            {
+              "name": "projectorHue3",
+              "reg": "c11",
+              "count": 1
+            }
+          ]
+        },
+        "Projection_Dual_Planar_ADD": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "diffuseLightColor",
+              "reg": "c12",
+              "count": 1
+            },
+            {
+              "name": "lightFalloffMapSampler",
+              "reg": "s7",
+              "count": 1
+            },
+            {
+              "name": "lightIlluminationMapSampler",
+              "reg": "s6",
+              "count": 1
+            },
+            {
+              "name": "projectTwoSided",
+              "reg": "c13",
+              "count": 1
+            },
+            {
+              "name": "projector2Falloff",
+              "reg": "c21",
+              "count": 1
+            },
+            {
+              "name": "projector2Hue0",
+              "reg": "c22",
+              "count": 1
+            },
+            {
+              "name": "projector2Hue1",
+              "reg": "c23",
+              "count": 1
+            },
+            {
+              "name": "projector2Hue2",
+              "reg": "c24",
+              "count": 1
+            },
+            {
+              "name": "projectorColor",
+              "reg": "c19",
+              "count": 1
+            },
+            {
+              "name": "projectorFalloff",
+              "reg": "c14",
+              "count": 1
+            },
+            {
+              "name": "projectorHue0",
+              "reg": "c16",
+              "count": 1
+            },
+            {
+              "name": "projectorHue1",
+              "reg": "c17",
+              "count": 1
+            },
+            {
+              "name": "projectorHue2",
+              "reg": "c18",
+              "count": 1
+            },
+            {
+              "name": "projectorUVTileRate0",
+              "reg": "c15",
+              "count": 1
+            },
+            {
+              "name": "projectorUVTileRate1",
+              "reg": "c20",
+              "count": 1
+            }
+          ]
+        },
+        "BloomComposite": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "bloomParams",
+              "reg": "c31",
+              "count": 1
+            },
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "fxaaQualityEdgeThreshold",
+              "reg": "c35",
+              "count": 1
+            },
+            {
+              "name": "fxaaQualityEdgeThresholdMin",
+              "reg": "c36",
+              "count": 1
+            },
+            {
+              "name": "fxaaQualitySubpix",
+              "reg": "c34",
+              "count": 1
+            },
+            {
+              "name": "glossMapSampler",
+              "reg": "s3",
+              "count": 1
+            },
+            {
+              "name": "renderTargetSize",
+              "reg": "c33",
+              "count": 1
+            },
+            {
+              "name": "rotationMap1Sampler",
+              "reg": "s1",
+              "count": 1
+            },
+            {
+              "name": "rotationMap2Sampler",
+              "reg": "s2",
+              "count": 1
+            },
+            {
+              "name": "screenSize",
+              "reg": "c32",
+              "count": 1
+            }
+          ]
+        },
+        "BloomBlurPass": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            },
+            {
+              "name": "filterTaps",
+              "reg": "c8",
+              "count": 7
+            }
+          ]
+        },
+        "ColorLUTRemap": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "glossMapSampler",
+              "reg": "s3",
+              "count": 1
+            },
+            {
+              "name": "waterSurfaceMapSampler",
+              "reg": "s8",
+              "count": 1
+            }
+          ]
+        },
+        "SSAOMaterial": {
+          "vertex_shader_target": "vs_3_0",
+          "pixel_shader_target": "ps_3_0",
+          "pixel_constants": [
+            {
+              "name": "diffuseMapSampler",
+              "reg": "s0",
+              "count": 1
+            }
+          ]
+        }
+      }
+    },
+    "material_definitions": [
+      {
+        "name": "",
+        "derived": "MapGridLines",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "AtlasBody",
+        "alpha_mode": "Test",
+        "alpha_test_value": "0.5",
+        "inputs": [
+          {
+            "semantic": "UsesReflection",
+            "type": "bool",
+            "value": "true"
+          },
+          {
+            "semantic": "UsesEmissive",
+            "type": "bool",
+            "value": "true"
+          },
+          {
+            "semantic": "UsesFur",
+            "type": "bool",
+            "value": "false"
+          },
+          {
+            "semantic": "ReflectionIntensity",
+            "type": "float",
+            "value": "1.0"
+          },
+          {
+            "semantic": "ReflectionBlurIntensity",
+            "type": "float",
+            "value": "1.0"
+          },
+          {
+            "semantic": "RimWidth",
+            "type": "float",
+            "value": "1.55"
+          },
+          {
+            "semantic": "RimStrength",
+            "type": "float",
+            "value": "0.5"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "AtlasHead",
+        "alpha_mode": "Test",
+        "alpha_test_value": "0.5",
+        "inputs": [
+          {
+            "semantic": "UsesReflection",
+            "type": "bool",
+            "value": "true"
+          },
+          {
+            "semantic": "UsesEmissive",
+            "type": "bool",
+            "value": "true"
+          },
+          {
+            "semantic": "UsesFur",
+            "type": "bool",
+            "value": "false"
+          },
+          {
+            "semantic": "ReflectionIntensity",
+            "type": "float",
+            "value": "1.0"
+          },
+          {
+            "semantic": "ReflectionBlurIntensity",
+            "type": "float",
+            "value": "1.0"
+          },
+          {
+            "semantic": "RimWidth",
+            "type": "float",
+            "value": "1.55"
+          },
+          {
+            "semantic": "RimStrength",
+            "type": "float",
+            "value": "0.5"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "Uber",
+        "alpha_mode": "None",
+        "alpha_test_value": "0.5",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "art\\defaultassets\\missing_material_d"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "art\\defaultassets\\flat_n"
+          },
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "art\\defaultassets\\black"
+          },
+          {
+            "semantic": "EmissiveMap",
+            "type": "texture",
+            "value": "art\\defaultassets\\missing_material_g"
+          },
+          {
+            "semantic": "UsesFur",
+            "type": "bool",
+            "value": "False"
+          },
+          {
+            "semantic": "UsesReflection",
+            "type": "bool",
+            "value": "False"
+          },
+          {
+            "semantic": "UsesEmissive",
+            "type": "bool",
+            "value": "True"
+          },
+          {
+            "semantic": "UvScaling",
+            "type": "uvscale",
+            "value": "1,1"
+          },
+          {
+            "semantic": "ReflectionIntensity",
+            "type": "float",
+            "value": "1"
+          },
+          {
+            "semantic": "ReflectionBlurIntensity",
+            "type": "float",
+            "value": "1"
+          },
+          {
+            "semantic": "ReflectionSpecInfluence",
+            "type": "float",
+            "value": "1"
+          },
+          {
+            "semantic": "ReflectionContrast",
+            "type": "float",
+            "value": "0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "MapGradient",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#black"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "Projection_StaticCube_Planar_ALPHABLEND",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_StaticCube_Planar_MULT",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_StaticCube_Planar_ADD",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_StaticCube",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_Dual_Planar_ALPHABLEND",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_Dual_Planar_MULT",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_Dual_Planar_ADD",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_Cube",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_Cylinder",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Projection_UV",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "BlobShadow",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "AdditiveProjection",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "WireFrame",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#black"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "WireFrame",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleHue",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ColorLUTRemap",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "glossMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "glossMap2",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "Particle",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ColorTex",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "TexAlpha",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "NoShadeTex",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ColorBlend",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "Holo",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "projectorColor",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "projectorHue0",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "projectorHue1",
+            "type": "vector4",
+            "value": "0.75,0.75,0.75,1"
+          },
+          {
+            "semantic": "projectorHue2",
+            "type": "vector4",
+            "value": "0.5,0.5,0.5,1"
+          },
+          {
+            "semantic": "projectorHue3",
+            "type": "vector4",
+            "value": "0.2,0.2,0.2,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "FlatShade",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "WireFrame",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap_invPackedAlpha",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "vegetationParams1",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "vegetationParams2",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "vegetationParams1",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "vegetationParams2",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap_AtlasBody",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap_invPackedAlpha",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ShadowMap",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "MapWater",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#black"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "vegetationParams1",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "vegetationParams2",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass_AtlasHead",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass_AtlasBody",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass_invPackedAlpha",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "ColorTexParticleHue",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "Uber",
+        "alpha_mode": "None",
+        "alpha_test_value": "0",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "engine/white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#flat_n"
+          },
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "engine/black"
+          },
+          {
+            "semantic": "UVScaling",
+            "type": "uvscale",
+            "value": "1,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "Water",
+        "alpha_mode": "MultipassFull",
+        "alpha_test_value": "0",
+        "inputs": [
+          {
+            "semantic": "EnvironmentMap",
+            "type": "texture",
+            "value": "#black"
+          },
+          {
+            "semantic": "WaterDepthMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#flat_n"
+          },
+          {
+            "semantic": "RotationMap2",
+            "type": "texture",
+            "value": "#flat_n"
+          },
+          {
+            "semantic": "WaterSurfaceMap",
+            "type": "texture",
+            "value": "#blacknoalpha"
+          },
+          {
+            "semantic": "WaterNMOffsets",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterParams2",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterParams3",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterAlphaParams1",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterAlphaParams2",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterAlphaParams3",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterAlphaParams4",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "WaterShallowColor",
+            "type": "rgba",
+            "value": "0,0,1,1"
+          },
+          {
+            "semantic": "WaterDeepColor",
+            "type": "rgba",
+            "value": "0,1,1,1"
+          },
+          {
+            "semantic": "WaterGlossColor",
+            "type": "rgba",
+            "value": "0,1,1,1"
+          },
+          {
+            "semantic": "UsesReflection",
+            "type": "bool",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleSecondTexture",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "ParticleTexture2",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SecondTextureParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleLitAnimatingHue",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleLitAnimating",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleLitHue",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleLit",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleAnimatingHue",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "0.3,0.3,0.3,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "0.6,0.6,0.6,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "0.9,0.9,0.9,0.9"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ParticleAnimating",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "particleBlendMode",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          },
+          {
+            "semantic": "bloomMaterialParams",
+            "type": "vector4",
+            "value": "1,0,0,0"
+          },
+          {
+            "semantic": "ParticleParams0",
+            "type": "vector4",
+            "value": "0,1,0,0"
+          },
+          {
+            "semantic": "SoftParticleParams",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "SSAOBlurMaterial",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ForceGhost",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "GaussianEdgeBlur",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "GaussianBlur",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "BlasterBolt",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "ParticleHue0",
+            "type": "vector4",
+            "value": "1,1,1,0"
+          },
+          {
+            "semantic": "ParticleHue1",
+            "type": "vector4",
+            "value": "1,1,1,0.3"
+          },
+          {
+            "semantic": "ParticleHue2",
+            "type": "vector4",
+            "value": "1,1,1,0.6"
+          },
+          {
+            "semantic": "ParticleHue3",
+            "type": "vector4",
+            "value": "1,1,1,0.9"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "FowHex",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "fowParams",
+            "type": "vector4",
+            "value": "0,0,1,0"
+          },
+          {
+            "semantic": "fowColorDark",
+            "type": "vector4",
+            "value": "0,0,0.2,0"
+          },
+          {
+            "semantic": "fowColorLight",
+            "type": "vector4",
+            "value": "0.2,0.2,1,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "WireFrameDepthFade",
+        "alpha_mode": "Full",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "CollisionDebug",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": []
+      },
+      {
+        "name": "",
+        "derived": "PostAccumBlend",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ColorLUTRemap",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "WaterSurfaceMap",
+            "type": "texture",
+            "value": "#blacknoalpha"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "BloomBlurPass",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "BloomComposite",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap2",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "WaterSurfaceMap",
+            "type": "texture",
+            "value": "#blacknoalpha"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "DofBlurPass0",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "DofFocusToAlpha",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "DofFocusRanges",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "DofShader",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap2",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "GlossMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "ZPrepass_invPackedAlpha",
+        "alpha_mode": "Test",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "vegetationParams1",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          },
+          {
+            "semantic": "vegetationParams2",
+            "type": "vector4",
+            "value": "1,1,1,1"
+          }
+        ]
+      },
+      {
+        "name": "",
+        "derived": "SSAOMaterial",
+        "alpha_mode": "",
+        "alpha_test_value": "",
+        "inputs": [
+          {
+            "semantic": "DiffuseMap",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "RotationMap1",
+            "type": "texture",
+            "value": "#white"
+          },
+          {
+            "semantic": "TextureSizes",
+            "type": "vector4",
+            "value": "0,0,0,0"
+          }
+        ]
+      }
+    ]
+  },
+  "combat_vfx": {
+    "projectile_lifecycle_events": [
+      "OnProjectileCollide",
+      "OnProjectileNear",
+      "OnProjectileTimeout"
+    ],
+    "blaster_bolt_fast_path": {
+      "shader": "BlasterBolt",
+      "description": "Blaster bolts are registered as reusable visual configurations and submitted as dedicated batched geometry rather than individual generic particle emitters."
+    },
+    "effect_graph_node_roles": [
+      "group_and_sequencer_timers",
+      "particle_emitters",
+      "3d_effect_models",
+      "dynamic_lights",
+      "procedural_lightning_and_beams",
+      "surface_and_ground_projectors",
+      "3d_and_2d_sounds",
+      "dynamic_reparent_attachers",
+      "model_alpha_faders",
+      "transform_and_arc_animators",
+      "spring_followers"
+    ],
+    "emitter_shapes": [
+      "point",
+      "box",
+      "ellipsoid",
+      "capsule",
+      "spray"
+    ],
+    "particle_render_types": [
+      "billboard",
+      "3d_mesh",
+      "nested_fxspec",
+      "trail_ribbon",
+      "lightning_strip"
+    ],
+    "relevance_and_budget_controller": {
+      "config_keys": [
+        "FxLimit",
+        "FxRelevance"
+      ],
+      "feedback_controller": {
+        "type": "proportional_derivative",
+        "error": "1.0 - (active_count / max_fx_limit)",
+        "delta_error": "error - prev_error",
+        "adjustment": "(error * kp + delta_error * kd) * dt",
+        "next_threshold": "clamp(threshold - adjustment, min_threshold, max_threshold)"
+      },
+      "per_effect_relevance_score": {
+        "distance": "euclidean_distance(camera_pos, fx_pos)",
+        "angular": "min(1.0, (2.0 * bounding_radius) / (distance * fov_scale))",
+        "linear": "1.0 - (distance / max_distance)",
+        "score": "max(angular, linear)"
+      }
+    },
+    "character_overlay_effects": {
+      "hologram": {
+        "shader": "Holo",
+        "controls": [
+          "base_color",
+          "scanline_color",
+          "core_mode"
+        ]
+      },
+      "force_ghost": {
+        "shader": "ForceGhost",
+        "controls": [
+          "hue",
+          "transparency",
+          "blend_control",
+          "gaussian_kernel_sample_count",
+          "gaussian_sigma"
+        ]
+      },
+      "motion_trails": {
+        "shader": "PostAccumBlend",
+        "controls": [
+          "enable_accum_trails",
+          "decay_factor"
+        ]
+      }
+    }
+  }
+}
