@@ -24,6 +24,7 @@
 
 pub mod ai;
 pub mod autopilot;
+pub mod combat_log;
 pub mod defeat;
 pub mod demo;
 pub mod quests;
@@ -56,6 +57,116 @@ pub const SPRINT_SPEED: i32 = 20;
 pub const WALK_SPEED: i32 = 8;
 /// Distance below which a settle step does not cancel an active channel (0.5 m).
 pub const CHANNEL_MOVE_TOLERANCE_CM: i32 = 50;
+/// Maximum cast pushback delay per direct hit (500 ms) and maximum pushbacks per cast.
+pub const CAST_PUSHBACK_MS: Ms = 500;
+pub const MAX_CAST_PUSHBACKS: u8 = 2;
+/// Ranged defense bonus (per mille) granted while in cover (+20%).
+pub const COVER_RANGED_DEFENCE: i32 = 200;
+
+/// SWTOR `ablTargetRule` enum governing who or what an ability targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetRule {
+    /// Self or untargeted (`0`).
+    #[default]
+    SelfOrNone,
+    /// Hostile target (`2`).
+    Enemy,
+    /// Friendly target (`3`).
+    Friendly,
+    /// Ground-targeted area of effect (`9`).
+    GroundAoE,
+    /// Self-movement / toggle (`11`).
+    SelfMovement,
+    /// Special target (`16`).
+    Special,
+    /// Persistent ground area (`21`).
+    PersistentGround,
+}
+
+impl TargetRule {
+    pub fn from_gom_enum(v: i64) -> Self {
+        match v {
+            0 => TargetRule::SelfOrNone,
+            2 => TargetRule::Enemy,
+            3 => TargetRule::Friendly,
+            9 => TargetRule::GroundAoE,
+            11 => TargetRule::SelfMovement,
+            16 => TargetRule::Special,
+            21 => TargetRule::PersistentGround,
+            _ => TargetRule::Enemy,
+        }
+    }
+}
+
+/// Area-of-effect target filter shape (sphere, cone, or ground circle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AoE {
+    #[default]
+    None,
+    /// Sphere centered on target (or caster when `range == 0`), radius in cm.
+    Sphere { radius_cm: i32, max_targets: u8 },
+    /// Frontal cone from caster, range in cm and half-arc in degrees.
+    Cone {
+        range_cm: i32,
+        half_arc_deg: u16,
+        max_targets: u8,
+    },
+    /// Ground-targeted circle at `Aim::Ground` (or target position), radius in cm.
+    GroundCircle { radius_cm: i32, max_targets: u8 },
+}
+
+/// Periodic damage-over-time or heal-over-time effect applied on hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodicEffect {
+    pub tick_amount: Centi,
+    pub interval_ms: Ms,
+    pub duration_ms: Ms,
+    pub is_heal: bool,
+}
+
+/// Active periodic DoT or HoT instance ticked deterministically by `World::step`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodicInstance {
+    pub ability: AbilityId,
+    pub source: EntityId,
+    pub target: EntityId,
+    pub tick_amount: Centi,
+    pub interval_ms: Ms,
+    pub next_tick: Ms,
+    pub ends: Ms,
+    pub is_heal: bool,
+    pub attack: Attack,
+    pub damage_type: DamageType,
+    pub can_crit: bool,
+}
+
+/// Incoming attack direction relative to defender facing, split at `45°` and `135°`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpactQuadrant {
+    Front,
+    LeftFlank,
+    RightFlank,
+    Rear,
+}
+
+/// Classifies an attack coming from `attack_from_deg` against a defender facing
+/// `defender_facing_deg` into SWTOR's four quadrants (`±45°` front, `±135°` rear).
+pub fn impact_quadrant(defender_facing_deg: i32, attack_from_deg: i32) -> ImpactQuadrant {
+    let mut rel = (attack_from_deg - defender_facing_deg).rem_euclid(360);
+    if rel > 180 {
+        rel -= 360;
+    }
+    let abs = rel.abs();
+    if abs <= 45 {
+        ImpactQuadrant::Front
+    } else if abs > 135 {
+        ImpactQuadrant::Rear
+    } else if rel < 0 {
+        ImpactQuadrant::LeftFlank
+    } else {
+        ImpactQuadrant::RightFlank
+    }
+}
 
 /// Which rules the world plays by. The default is SWTOR's own; anything
 /// the original doesn't have is opt-in here, so the faithful game is never
@@ -112,6 +223,20 @@ pub struct AbilityDef {
     pub heal: Option<Heal>,
     /// Centimetres; 0 means self only.
     pub range: i32,
+    /// Minimum range in centimetres (`ablMinRange`); 0 means no minimum.
+    pub min_range: i32,
+    /// SWTOR target rule (`ablTargetRule`).
+    pub target_rule: TargetRule,
+    /// Optional multi-target area-of-effect shape (`Sphere`, `Cone`, `GroundCircle`).
+    pub aoe: AoE,
+    /// Toggles stealth (`BecomeStealthed`, action 29).
+    pub stealth: bool,
+    /// Forces target onto caster and raises threat to top of threat table.
+    pub taunt: bool,
+    /// Threat multiplier in percent (default `100`; action 11).
+    pub threat_multiplier: i32,
+    /// Optional periodic DoT/HoT applied when the ability lands.
+    pub periodic: Option<PeriodicEffect>,
     /// A debuff it leaves on the target: (id, ms).
     pub debuff: Option<(AbilityId, Ms)>,
     /// Action style only: what a block does against it.
@@ -195,6 +320,17 @@ impl AbilityDef {
             damage,
             heal: None,
             range,
+            min_range: 0,
+            target_rule: if range > 0 {
+                TargetRule::Enemy
+            } else {
+                TargetRule::SelfOrNone
+            },
+            aoe: AoE::None,
+            stealth: false,
+            taunt: false,
+            threat_multiplier: 100,
+            periodic: None,
             debuff: None,
             defence: Defence::Blockable,
             attack: Attack::Melee,
@@ -254,6 +390,18 @@ pub struct Unit {
     pub stats: Stats,
     /// When true, the unit cannot lose health or die from incoming hits.
     pub god_mode: bool,
+    /// Facing yaw in integer degrees (`0..360`) for directional quadrant checks.
+    pub facing_deg: i32,
+    /// True while stealthed (reduces aggro radius; breaks on offensive action or damage).
+    pub stealthed: bool,
+    /// True while crouched in cover (+20% ranged defense, immune to leaps and pulls).
+    pub in_cover: bool,
+    /// Position when the current cast or channel began, for `CHANNEL_MOVE_TOLERANCE_CM`.
+    pub cast_origin: Option<[i32; 3]>,
+    /// Number of direct-damage pushbacks applied to the active cast (capped at 2).
+    pub cast_pushbacks: u8,
+    /// Tank stance flag (`2.5x` threat generation).
+    pub tank_stance: bool,
 }
 
 impl Unit {
@@ -285,6 +433,12 @@ impl Unit {
             resource: Pool::new(0, 10_000, 0, 0),
             caster: Caster::new(id.0),
             god_mode: false,
+            facing_deg: 0,
+            stealthed: false,
+            in_cover: false,
+            cast_origin: None,
+            cast_pushbacks: 0,
+            tank_stance: false,
         }
     }
     pub fn alive(&self) -> bool {
@@ -322,6 +476,9 @@ pub enum Refusal {
     Locked,
     NoTarget,
     OutOfRange,
+    TooClose,
+    TargetInCover,
+    InCombat,
     Cost,
     Staggered,
     Blocking,
@@ -417,6 +574,22 @@ pub enum Event {
         ability: AbilityId,
         until: Ms,
     },
+    /// A taunt forced `who` to focus on `by`.
+    Taunted {
+        who: EntityId,
+        by: EntityId,
+        ability: AbilityId,
+    },
+    /// A unit entered or exited stealth.
+    StealthChanged {
+        who: EntityId,
+        stealthed: bool,
+    },
+    /// A unit entered or exited cover.
+    CoverChanged {
+        who: EntityId,
+        in_cover: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -436,6 +609,8 @@ pub struct World {
     /// Buffs and debuffs that are no ability of their own (a DoT's effect),
     /// numbered after the abilities for `swtor_prep::combat::Buffs`.
     effects: Vec<AbilityId>,
+    /// Active periodic DoT/HoT instances ticked deterministically in `step`.
+    pub periodics: Vec<PeriodicInstance>,
 }
 
 /// `Buffs` numbers effects as u32: abilities by index, other effects from here.
@@ -532,11 +707,15 @@ impl World {
                     ..
                 } => {
                     let def = self.abilities[ability as usize].clone();
-                    self.land(EntityId(caster), &def, target.map(EntityId));
+                    self.land_with_ground(EntityId(caster), &def, target.map(EntityId), None);
                 }
                 CastEvent::Broken {
                     ability, caster, ..
                 } => {
+                    if let Some(u) = self.unit_mut(EntityId(caster)) {
+                        u.cast_origin = None;
+                        u.cast_pushbacks = 0;
+                    }
                     let id = self.abilities[ability as usize].id;
                     self.events.push(Event::CastBroken {
                         by: EntityId(caster),
@@ -545,7 +724,147 @@ impl World {
                 }
             }
         }
+        for u in &mut self.units {
+            if u.caster.activating.is_none() {
+                u.cast_origin = None;
+                u.cast_pushbacks = 0;
+            }
+        }
+        self.tick_periodics(now);
         self.buffs.advance(now);
+    }
+
+    /// Whether `who` is currently engaged in combat with any living opposing unit.
+    pub fn in_combat(&self, who: EntityId) -> bool {
+        let Some(me) = self.unit(who) else {
+            return false;
+        };
+        self.units
+            .iter()
+            .any(|u| u.alive() && u.hostile != me.hostile && u.target == Some(who))
+    }
+
+    /// Toggles cover state on `who` (crouching in portable or world cover).
+    pub fn toggle_cover(&mut self, who: EntityId) {
+        let Some(u) = self.unit_mut(who) else { return };
+        if !u.alive() {
+            return;
+        }
+        u.in_cover = !u.in_cover;
+        let in_cover = u.in_cover;
+        self.events.push(Event::CoverChanged { who, in_cover });
+    }
+
+    /// Sets stealth state on `who`, emitting `Event::StealthChanged` on change.
+    pub fn set_stealth(&mut self, who: EntityId, stealthed: bool) {
+        let Some(u) = self.unit_mut(who) else { return };
+        if u.stealthed != stealthed {
+            u.stealthed = stealthed;
+            self.events.push(Event::StealthChanged { who, stealthed });
+        }
+    }
+
+    fn tick_periodics(&mut self, now: Ms) {
+        let mut due = Vec::new();
+        for inst in &mut self.periodics {
+            if now >= inst.next_tick && now <= inst.ends {
+                due.push(*inst);
+                inst.next_tick = inst.next_tick.saturating_add(inst.interval_ms.max(TICK));
+            }
+        }
+        let units = &self.units;
+        self.periodics.retain(|inst| {
+            now < inst.ends
+                && units.iter().any(|u| u.id == inst.target && u.alive())
+        });
+        for inst in due {
+            if !self.unit(inst.target).is_some_and(|u| u.alive()) {
+                continue;
+            }
+            if inst.is_heal {
+                let (before, after) = {
+                    let u = self.unit_mut(inst.target).unwrap();
+                    let before = u.hp;
+                    u.hp = (u.hp + inst.tick_amount).min(u.max_hp);
+                    (before, u.hp)
+                };
+                self.events.push(Event::Healed {
+                    by: inst.source,
+                    on: inst.target,
+                    ability: inst.ability,
+                    amount: after - before,
+                    critical: false,
+                });
+                self.record_heal_threat(inst.source, after - before);
+            } else {
+                let strike = Strike {
+                    attack: inst.attack,
+                    damage_type: inst.damage_type,
+                    damage: inst.tick_amount,
+                    can_crit: inst.can_crit,
+                    periodic: true,
+                };
+                let attacker = self.unit(inst.source).map_or(Stats::PLAYER, |u| u.stats);
+                let target = self.unit(inst.target).unwrap().stats;
+                if let Outcome::Hit {
+                    amount,
+                    critical,
+                    shielded,
+                } = resolve::resolve(strike, &attacker, &target, &mut self.rng)
+                {
+                    let tu = self.unit_mut(inst.target).unwrap();
+                    if !tu.god_mode {
+                        tu.hp = (tu.hp - amount).max(0);
+                    }
+                    let died = !tu.alive();
+                    if died {
+                        tu.blocking = false;
+                        tu.in_cover = false;
+                    }
+                    self.events.push(Event::Hit {
+                        by: inst.source,
+                        on: inst.target,
+                        ability: inst.ability,
+                        amount,
+                        critical,
+                        shielded,
+                    });
+                    self.record_damage_threat(inst.source, inst.target, amount, 100);
+                    if died {
+                        self.events.push(Event::Died { who: inst.target });
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_damage_threat(&mut self, by: EntityId, on: EntityId, amount: Centi, mult_pct: i32) {
+        let tank = self.unit(by).is_some_and(|u| u.tank_stance);
+        let stance_mult: i64 = if tank { 250 } else { 100 };
+        let threat = (amount.max(0) * stance_mult / 100) * i64::from(mult_pct.max(0)) / 100;
+        if let Some(target_u) = self.unit_mut(on)
+            && let Some(brain) = &mut target_u.brain
+        {
+            brain.add_threat(by, threat);
+        }
+    }
+
+    fn record_heal_threat(&mut self, by: EntityId, amount: Centi) {
+        if amount <= 0 {
+            return;
+        }
+        let by_hostile = self.unit(by).map(|u| u.hostile);
+        let Some(by_hostile) = by_hostile else { return };
+        let threat = amount / 2;
+        for u in &mut self.units {
+            if u.alive()
+                && u.hostile != by_hostile
+                && u.target.is_some()
+                && let Some(brain) = &mut u.brain
+            {
+                brain.add_threat(by, threat);
+            }
+        }
     }
 
     fn apply(&mut self, who: EntityId, intent: &Intent) {
@@ -576,6 +895,13 @@ impl World {
                     (x * step as f32).round() as i32,
                     (y * step as f32).round() as i32,
                 );
+                // Active movement input (pressing movement keys) cancels casts
+                // and channels immediately, matching SWTOR's movement-cancel rule.
+                if (dx, dy) != (0, 0)
+                    && let Some(u) = self.unit_mut(who)
+                {
+                    u.cast_origin = None;
+                }
                 self.move_by(who, dx, dy);
             }
             // SWTOR has no player block: only the action style does.
@@ -599,13 +925,52 @@ impl World {
                     });
                 }
             }
-            Intent::Jump | Intent::Interact(_) => {}
+            Intent::Jump => {
+                // Jumping cancels any active cast or channel, and releases the
+                // remaining GCD when breaking a channel (matching SWTOR).
+                let now = self.now;
+                let mut exited_cover = false;
+                let mut broken_id = None;
+                if let Some(u) = self.unit_mut(who) {
+                    if u.in_cover {
+                        u.in_cover = false;
+                        exited_cover = true;
+                    }
+                    let was_channel = matches!(
+                        u.caster.activating.map(|a| a.activation),
+                        Some(Activation::Channel { .. })
+                    );
+                    if let Some(CastEvent::Broken { ability, .. }) =
+                        u.caster.break_off(now, combat::Break::Moved)
+                    {
+                        u.cast_origin = None;
+                        u.cast_pushbacks = 0;
+                        if was_channel {
+                            u.gcd_until = u.gcd_until.min(now);
+                        }
+                        broken_id = Some(self.abilities[ability as usize].id);
+                    }
+                }
+                if exited_cover {
+                    self.events.push(Event::CoverChanged {
+                        who,
+                        in_cover: false,
+                    });
+                }
+                if let Some(ability) = broken_id {
+                    self.events.push(Event::CastBroken { by: who, ability });
+                }
+            }
+            Intent::Interact(_) => {}
         }
     }
 
-    /// Moves a unit by whole centimetres; a move breaks its cast.
+    /// Moves a unit by whole centimetres; moving beyond `CHANNEL_MOVE_TOLERANCE_CM`
+    /// (`50 cm`) breaks an active cast or channel and exits cover.
     pub fn move_by(&mut self, who: EntityId, dx: i32, dy: i32) {
         let now = self.now;
+        let mut exited_cover = false;
+        let mut broken_id = None;
         if let Some(u) = self.unit_mut(who)
             && (dx, dy) != (0, 0)
             && u.alive()
@@ -614,22 +979,39 @@ impl World {
         {
             u.position[0] += dx;
             u.position[1] += dy;
-            let was_channel = matches!(
-                u.caster.activating.map(|a| a.activation),
-                Some(Activation::Channel { .. })
-            );
-            if let Some(CastEvent::Broken { ability, .. }) =
-                u.caster.break_off(now, combat::Break::Moved)
-            {
-                if was_channel {
-                    u.gcd_until = u.gcd_until.min(now);
-                }
-                let id = self.abilities[ability as usize].id;
-                self.events.push(Event::CastBroken {
-                    by: who,
-                    ability: id,
-                });
+            if u.in_cover {
+                u.in_cover = false;
+                exited_cover = true;
             }
+            let exceeded_tolerance = u.cast_origin.is_none_or(|orig| {
+                let d2 = dist2(u.position, orig);
+                d2 > i64::from(CHANNEL_MOVE_TOLERANCE_CM).pow(2)
+            });
+            if exceeded_tolerance {
+                let was_channel = matches!(
+                    u.caster.activating.map(|a| a.activation),
+                    Some(Activation::Channel { .. })
+                );
+                if let Some(CastEvent::Broken { ability, .. }) =
+                    u.caster.break_off(now, combat::Break::Moved)
+                {
+                    u.cast_origin = None;
+                    u.cast_pushbacks = 0;
+                    if was_channel {
+                        u.gcd_until = u.gcd_until.min(now);
+                    }
+                    broken_id = Some(self.abilities[ability as usize].id);
+                }
+            }
+        }
+        if exited_cover {
+            self.events.push(Event::CoverChanged {
+                who,
+                in_cover: false,
+            });
+        }
+        if let Some(ability) = broken_id {
+            self.events.push(Event::CastBroken { by: who, ability });
         }
     }
 
@@ -689,13 +1071,33 @@ impl World {
             }
             return Ok(());
         }
+        if def.stealth && !u.stealthed && self.in_combat(who) {
+            return Err(Refusal::InCombat);
+        }
+        // Ground-targeted AoEs validate range against the ground point rather
+        // than requiring a selected unit target.
+        if matches!(
+            def.target_rule,
+            TargetRule::GroundAoE | TargetRule::PersistentGround
+        ) && matches!(def.aoe, AoE::GroundCircle { .. })
+            && target.is_none()
+        {
+            return Ok(());
+        }
         if def.range > 0 {
             let t = target
                 .and_then(|t| self.unit(t))
                 .filter(|t| t.alive())
                 .ok_or(Refusal::NoTarget)?;
-            if dist2(u.position, t.position) > (def.range as i64).pow(2) {
+            let d2 = dist2(u.position, t.position);
+            if d2 > (def.range as i64).pow(2) {
                 return Err(Refusal::OutOfRange);
+            }
+            if def.min_range > 0 && d2 < (def.min_range as i64).pow(2) {
+                return Err(Refusal::TooClose);
+            }
+            if (def.leap || def.pull) && t.in_cover {
+                return Err(Refusal::TargetInCover);
             }
         }
         Ok(())
@@ -749,7 +1151,21 @@ impl World {
                 Ok(self.along(who, def.range, d))
             }
             Aim::Target(t) => self.check(who, ability, Some(t)).map(|_| Some(t)),
-            Aim::None | Aim::Ground(_) => {
+            Aim::Ground(pos) => {
+                self.check_ready(who, ability)?;
+                let def = self.ability(ability).unwrap();
+                let u = self.unit(who).unwrap();
+                let ground_cm = [
+                    (pos[0] * 100.0).round() as i32,
+                    (pos[1] * 100.0).round() as i32,
+                    (pos[2] * 100.0).round() as i32,
+                ];
+                if def.range > 0 && dist2(u.position, ground_cm) > (def.range as i64).pow(2) {
+                    return Err(Refusal::OutOfRange);
+                }
+                Ok(None)
+            }
+            Aim::None => {
                 let t = self.unit(who).and_then(|u| u.target);
                 self.check(who, ability, t).map(|_| t)
             }
@@ -806,18 +1222,18 @@ impl World {
         aim: Aim,
     ) -> Result<(), Refusal> {
         let target = self.check_aim(who, ability, aim)?;
+        let ground_cm = match aim {
+            Aim::Ground(pos) => Some([
+                (pos[0] * 100.0).round() as i32,
+                (pos[1] * 100.0).round() as i32,
+                (pos[2] * 100.0).round() as i32,
+            ]),
+            _ => None,
+        };
         let def = self.ability(ability).unwrap().clone();
         // A rest (a channel that restores health) waits for the fight to end.
-        if def.regen > 0 {
-            let me_hostile = self.unit(who).map(|me| me.hostile);
-            if let Some(me_hostile) = me_hostile
-                && self
-                    .units
-                    .iter()
-                    .any(|u| u.alive() && u.target == Some(who) && u.hostile != me_hostile)
-            {
-                return Err(Refusal::Busy);
-            }
+        if def.regen > 0 && self.in_combat(who) {
+            return Err(Refusal::Busy);
         }
         let idx = slot(self, ability).unwrap();
         let now = self.now;
@@ -828,6 +1244,8 @@ impl World {
             u.caster
                 .start(now, idx, target.map(|t| t.0), act, def.interruptible, pace)
                 .map_err(|_| Refusal::Busy)?;
+            u.cast_origin = Some(u.position);
+            u.cast_pushbacks = 0;
         }
         u.resource.spend(def.cost);
         if def.on_gcd {
@@ -843,6 +1261,13 @@ impl World {
             ability,
             at: now,
         });
+        if def.stealth {
+            let next = !self.unit(who).is_some_and(|u| u.stealthed);
+            self.set_stealth(who, next);
+        } else if def.damage > 0 || def.taunt || def.stun > 0 {
+            // Offensive abilities break stealth immediately.
+            self.set_stealth(who, false);
+        }
         if let Some(g) = def.guard
             && let Some(u) = self.unit_mut(who)
         {
@@ -855,9 +1280,141 @@ impl World {
             });
         }
         if def.activation.is_none() {
-            self.land(who, &def, target);
+            self.land_with_ground(who, &def, target, ground_cm);
         }
         Ok(())
+    }
+
+    fn collect_aoe_targets(
+        &self,
+        by: EntityId,
+        def: &AbilityDef,
+        primary: Option<EntityId>,
+        ground_cm: Option<[i32; 3]>,
+    ) -> Vec<EntityId> {
+        let Some(me) = self.unit(by) else {
+            return Vec::new();
+        };
+        match def.aoe {
+            AoE::None => primary.into_iter().collect(),
+            AoE::Sphere {
+                radius_cm,
+                max_targets,
+            } => {
+                let center = primary
+                    .and_then(|t| self.unit(t))
+                    .map_or(me.position, |u| u.position);
+                let r2 = i64::from(radius_cm).pow(2);
+                let mut list: Vec<(i64, EntityId)> = self
+                    .units
+                    .iter()
+                    .filter(|u| u.alive() && me.opposes(u))
+                    .map(|u| (dist2(u.position, center), u.id))
+                    .filter(|(d2, _)| *d2 <= r2)
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                list.truncate(usize::from(max_targets.max(1)));
+                list.into_iter().map(|(_, id)| id).collect()
+            }
+            AoE::GroundCircle {
+                radius_cm,
+                max_targets,
+            } => {
+                let center = ground_cm
+                    .or_else(|| primary.and_then(|t| self.unit(t)).map(|u| u.position))
+                    .unwrap_or(me.position);
+                let r2 = i64::from(radius_cm).pow(2);
+                let mut list: Vec<(i64, EntityId)> = self
+                    .units
+                    .iter()
+                    .filter(|u| u.alive() && me.opposes(u))
+                    .map(|u| (dist2(u.position, center), u.id))
+                    .filter(|(d2, _)| *d2 <= r2)
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                list.truncate(usize::from(max_targets.max(1)));
+                list.into_iter().map(|(_, id)| id).collect()
+            }
+            AoE::Cone {
+                range_cm,
+                half_arc_deg,
+                max_targets,
+            } => {
+                let dir_vec = primary
+                    .and_then(|t| self.unit(t))
+                    .map(|u| [
+                        (u.position[0] - me.position[0]) as f32,
+                        (u.position[1] - me.position[1]) as f32,
+                    ])
+                    .filter(|v| v[0] * v[0] + v[1] * v[1] > 1.0)
+                    .unwrap_or_else(|| {
+                        let rad = (me.facing_deg as f32).to_radians();
+                        [rad.sin(), rad.cos()]
+                    });
+                let len = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1]).sqrt();
+                let (fx, fy) = (dir_vec[0] / len, dir_vec[1] / len);
+                let cos_min = (f32::from(half_arc_deg).to_radians()).cos();
+                let r2 = i64::from(range_cm).pow(2);
+                let mut list: Vec<(i64, EntityId)> = self
+                    .units
+                    .iter()
+                    .filter(|u| u.alive() && me.opposes(u))
+                    .filter_map(|u| {
+                        let ox = (u.position[0] - me.position[0]) as i64;
+                        let oy = (u.position[1] - me.position[1]) as i64;
+                        let d2 = ox * ox + oy * oy;
+                        if d2 > r2 {
+                            return None;
+                        }
+                        if d2 == 0 {
+                            return Some((0, u.id));
+                        }
+                        let d = (d2 as f32).sqrt();
+                        let dot = (ox as f32 * fx + oy as f32 * fy) / d;
+                        (dot >= cos_min).then_some((d2, u.id))
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                list.truncate(usize::from(max_targets.max(1)));
+                list.into_iter().map(|(_, id)| id).collect()
+            }
+        }
+    }
+
+    fn land_with_ground(
+        &mut self,
+        by: EntityId,
+        def: &AbilityDef,
+        target: Option<EntityId>,
+        ground_cm: Option<[i32; 3]>,
+    ) {
+        if def.aoe != AoE::None && def.heal.is_none() {
+            let targets = self.collect_aoe_targets(by, def, target, ground_cm);
+            if targets.is_empty() {
+                if def.builds > 0
+                    && let Some(u) = self.unit_mut(by)
+                {
+                    u.resource.gain(def.builds);
+                }
+                self.events.push(Event::Whiffed {
+                    by,
+                    ability: def.id,
+                });
+                return;
+            }
+            for (i, t) in targets.into_iter().enumerate() {
+                let mut single = def.clone();
+                if i > 0 {
+                    // Builders and self-regen only trigger once per cast, not per AoE target.
+                    single.builds = 0;
+                    single.regen = 0;
+                    single.leap = false;
+                }
+                self.land(by, &single, Some(t));
+            }
+            return;
+        }
+        self.land(by, def, target);
     }
 
     fn land(&mut self, by: EntityId, def: &AbilityDef, target: Option<EntityId>) {
@@ -978,7 +1535,40 @@ impl World {
                 amount: after - before,
                 critical,
             });
+            self.record_heal_threat(by, after - before);
+            if let Some(p) = def.periodic {
+                self.periodics.push(PeriodicInstance {
+                    ability: def.id,
+                    source: by,
+                    target: t,
+                    tick_amount: p.tick_amount,
+                    interval_ms: p.interval_ms.max(TICK),
+                    next_tick: now + p.interval_ms.max(TICK),
+                    ends: now + p.duration_ms,
+                    is_heal: p.is_heal,
+                    attack: def.attack,
+                    damage_type: def.damage_type,
+                    can_crit: def.can_crit,
+                });
+            }
             return;
+        }
+        // Taunt forces the target onto the caster and raises threat to top.
+        if def.taunt {
+            if let Some(tu) = self.unit_mut(t) {
+                tu.target = Some(by);
+                if let Some(brain) = &mut tu.brain {
+                    brain.taunt(by);
+                }
+            }
+            self.events.push(Event::Taunted {
+                who: t,
+                by,
+                ability: def.id,
+            });
+            if def.damage == 0 {
+                return;
+            }
         }
         // SWTOR's own resolution first: hit, critical, shield, armour.
         let strike = Strike {
@@ -994,9 +1584,13 @@ impl World {
             .and_then(|u| u.guarded)
             .filter(|(_, until)| now < *until)
             .map(|(g, _)| g);
+        let target_in_cover = self.unit(t).is_some_and(|u| u.in_cover);
         let mut target = self.unit(t).unwrap().stats;
         if let Some(g) = guard {
             target.defence += g.defence;
+        }
+        if target_in_cover && def.attack == Attack::Ranged {
+            target.defence += COVER_RANGED_DEFENCE;
         }
         let (mut amount, critical, shielded) =
             match resolve::resolve(strike, &attacker, &target, &mut self.rng) {
@@ -1043,7 +1637,23 @@ impl World {
         let died = !tu.alive();
         if died {
             tu.blocking = false;
+            tu.in_cover = false;
+        } else {
+            // Direct damage breaks stealth and applies cast pushback (up to 2 x 500 ms).
+            if amount > 0 {
+                if let Some(act) = tu.caster.activating.as_mut()
+                    && matches!(act.activation, Activation::Cast { .. })
+                    && tu.cast_pushbacks < MAX_CAST_PUSHBACKS
+                {
+                    act.ends = act.ends.saturating_add(CAST_PUSHBACK_MS);
+                    tu.cast_pushbacks += 1;
+                }
+            }
         }
+        if amount > 0 && !died {
+            self.set_stealth(t, false);
+        }
+        self.record_damage_threat(by, t, amount, def.threat_multiplier);
         self.events.push(if blocked {
             Event::Blocked {
                 by,
@@ -1087,6 +1697,23 @@ impl World {
                 EFFECT_BASE + self.effects.len() as u32 - 1
             });
             self.buffs.apply(now, idx, by.0, &[t.0], ms, 1);
+        }
+        if let Some(p) = def.periodic
+            && !died
+        {
+            self.periodics.push(PeriodicInstance {
+                ability: def.id,
+                source: by,
+                target: t,
+                tick_amount: p.tick_amount,
+                interval_ms: p.interval_ms.max(TICK),
+                next_tick: now + p.interval_ms.max(TICK),
+                ends: now + p.duration_ms,
+                is_heal: p.is_heal,
+                attack: def.attack,
+                damage_type: def.damage_type,
+                can_crit: def.can_crit,
+            });
         }
         if died {
             self.events.push(Event::Died { who: t });
@@ -1188,6 +1815,9 @@ impl World {
                 (until as i64) ^ i64::from(g.defence) ^ (i64::from(g.weapon_cut) << 16)
             }));
             eat(u.target.map_or(-1, |t| t.0 as i64));
+            eat(i64::from(u.facing_deg));
+            eat(u.stealthed as i64);
+            eat(u.in_cover as i64);
         }
         for b in &self.buffs.running {
             eat(b.ability as i64);

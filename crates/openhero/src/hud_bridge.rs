@@ -447,19 +447,26 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 slots,
             });
         }
+        let queued_ability = g.queue.queued_ability();
         cache
             .as_ref()
             .unwrap()
             .slots
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(idx, slot)| {
                 let in_range = match target_distance {
-                    Some(dist) if slot.range_cm > 0 => dist <= slot.range_cm as f64 / 100.0,
+                    Some(dist) if slot.range_cm > 0 => {
+                        dist <= slot.range_cm as f64 / 100.0
+                            && dist >= f64::from(slot.ability.range_min)
+                    }
                     _ => true,
                 };
+                let is_queued = queued_ability.is_some_and(|qa| g.bar.get(idx).copied() == Some(qa));
                 flash::Slot {
                     id: slot.id,
                     in_range,
+                    is_queued,
                     ability: slot.ability.clone(),
                 }
             })

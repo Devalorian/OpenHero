@@ -35,6 +35,77 @@ const DYN_ROTATION: u64 = 0x4000_0004_950f_6076;
 const DYN_SCALE: u64 = 0x4000_0004_950f_6077;
 const DYN_OBJECT_STATES: u64 = 0x4000_0043_b5e2_c372;
 const DYN_STATE_NAMES: u64 = 0x4000_0004_950f_607c;
+const PLC_INTERACT_ABILITY: u64 = 0x4000_000a_1d6b_4924;
+const PLC_CATEGORY: u64 = 0x4000_0011_81e3_0207;
+const PLC_LOCALIZED_NAME: u64 = 0x4000_0013_a787_ee87;
+const PLC_STR_ID: u64 = 0x4000_0011_5ce8_7488;
+
+/// Interaction metadata decoded from a `plc.` prototype and its spawner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceableInfo {
+    pub record: String,
+    pub position: [f32; 3],
+    pub is_dynamic: bool,
+    pub is_door: bool,
+    pub category: Option<i64>,
+    pub has_interact_ability: bool,
+    pub string_id: Option<i64>,
+}
+
+/// Extracts interactive placeable metadata from area spawners and `plc.` GOM
+/// prototypes (doors, terminals, consoles, mission objects).
+pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Vec<PlaceableInfo> {
+    let mut out = Vec::new();
+    for spawner in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
+        let Ok(records) = spawned_records_from(source, spawner) else {
+            continue;
+        };
+        let Some((rec_name, fields)) = records.first() else {
+            continue;
+        };
+        let model = field(fields, PLC_MODEL).and_then(as_text).unwrap_or("");
+        let is_dynamic = model.starts_with("dyn.");
+        let lower = rec_name.to_ascii_lowercase();
+        let is_door = lower.contains("door") || lower.contains("gate") || lower.contains("airlock");
+        let category = field(fields, PLC_CATEGORY).and_then(|v| match v {
+            Value::Int(n) | Value::Enum(n) => Some(*n),
+            _ => None,
+        });
+        let has_interact_ability = field(fields, PLC_INTERACT_ABILITY).is_some();
+        let string_id = field(fields, PLC_LOCALIZED_NAME).and_then(|v| {
+            let Value::Map(entries) = v else {
+                return None;
+            };
+            entries.iter().find_map(|(_, entry)| {
+                let Value::Object(sub) = entry else {
+                    return None;
+                };
+                sub.iter().find_map(|f| {
+                    if f.id == PLC_STR_ID {
+                        match f.value {
+                            Value::Int(id) => Some(id),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+        if has_interact_ability || is_door || category.is_some() {
+            out.push(PlaceableInfo {
+                record: rec_name.clone(),
+                position: spawner.position,
+                is_dynamic,
+                is_door,
+                category,
+                has_interact_ability,
+                string_id,
+            });
+        }
+    }
+    out
+}
 
 /// The room name that placeable models carry in [`Placed::room`]. They
 /// belong to no room file.

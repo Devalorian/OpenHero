@@ -415,6 +415,7 @@ struct PlacedCollider {
     scale: V3,
     inv_scale: V3,
     active: bool,
+    ignore_camera: bool,
 }
 
 /// The side of one cell of [`Collision`]'s 2D terrain tile grid, in metres.
@@ -599,6 +600,15 @@ impl Collision {
         }
     }
 
+    /// Marks whether a placed collider blocks camera collision sweeps.
+    pub fn set_instance_camera_collision(&mut self, index: usize, blocks_camera: bool) {
+        if let Some(&bvh_idx) = self.instance_map.get(index)
+            && let Some(inst) = self.instances.get_mut(bvh_idx as usize)
+        {
+            inst.ignore_camera = !blocks_camera;
+        }
+    }
+
     /// Adds decoded `.hms` terrain tiles as O(1) heightfield colliders.
     pub fn add_terrain_tiles(&mut self, tiles: &[crate::terrain::PlacedTile]) {
         for tile in tiles {
@@ -649,6 +659,15 @@ impl Collision {
     /// zero heap allocations and zero locks. Returning `false` from `visit`
     /// stops traversal early.
     fn visit_solids_in_aabb(&self, query: &Aabb3, mut visit: impl FnMut(Solid) -> bool) -> bool {
+        self.visit_solids_filtered(query, false, &mut visit)
+    }
+
+    fn visit_solids_filtered(
+        &self,
+        query: &Aabb3,
+        for_camera: bool,
+        visit: &mut impl FnMut(Solid) -> bool,
+    ) -> bool {
         if !self.solids.is_empty()
             && !self.solid_bvh.visit_aabb(query, |i| {
                 let s = self.solids[i];
@@ -664,7 +683,10 @@ impl Collision {
         if !self.instances.is_empty() {
             return self.instance_bvh.visit_aabb(query, |inst_idx| {
                 let inst = &self.instances[inst_idx];
-                if !inst.active || !inst.bounds.overlaps(query) {
+                if !inst.active
+                    || (for_camera && inst.ignore_camera)
+                    || !inst.bounds.overlaps(query)
+                {
                     return true;
                 }
                 // Clip query to the instance's finite world bounds before
@@ -693,13 +715,14 @@ impl Collision {
         true
     }
 
-    /// Returns whether a sphere of `radius` at `p` touches any solid triangle.
+    /// Returns whether a sphere of `radius` at `p` touches any solid triangle
+    /// that blocks camera sweeps.
     fn sphere_blocked(&self, p: V3, radius: f32) -> bool {
         let query = Aabb3::from_min_max(
             V3::new(p.x - radius, p.y - radius, p.z - radius),
             V3::new(p.x + radius, p.y + radius, p.z + radius),
         );
-        !self.visit_solids_in_aabb(&query, |s| {
+        !self.visit_solids_filtered(&query, true, &mut |s| {
             !(s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
         })
     }
@@ -809,6 +832,7 @@ impl Collision {
                 scale,
                 inv_scale,
                 active: true,
+                ignore_camera: false,
             });
         }
         let instance_bvh = Bvh::build(&mut instances, |inst| inst.bounds);
@@ -831,37 +855,243 @@ impl Collision {
 
     /// One tick for a standing capsule. `horizontal` is the step the body
     /// wanted in the plane, in metres; walls push it back, low ledges lift
-    /// it, and gravity holds it to the floor (or drops it off an edge).
+    /// it, steep slopes slip downhill, and gravity holds it to the floor or
+    /// integrates freefall with air control.
     pub fn step(&self, body: &Body, motion: &mut Motion, horizontal: V3, dt: f32) {
+        self.step_with_cast_state(body, motion, horizontal, dt, false);
+    }
+
+    /// One tick for a capsule with explicit casting/channeling awareness for
+    /// ground snapping, matching the native character movement pipeline.
+    pub fn step_with_cast_state(
+        &self,
+        body: &Body,
+        motion: &mut Motion,
+        horizontal: V3,
+        dt: f32,
+        casting_or_channeling: bool,
+    ) {
         let dt = dt.clamp(0.0, 0.1);
-        motion.feet.x += horizontal.x;
-        motion.feet.z += horizontal.z;
+        let prev_feet = motion.feet;
+        motion.prev_feet = prev_feet;
+        motion.unstuck_triggered = false;
+
         if self.is_empty() {
+            motion.feet.x += horizontal.x;
+            motion.feet.z += horizontal.z;
             motion.grounded = false;
+            motion.slipping = false;
+            motion.falling = false;
+            motion.measured_velocity = if dt > 1e-6 {
+                (motion.feet - prev_feet - motion.teleport_delta) * (1.0 / dt)
+            } else {
+                V3::ZERO
+            };
+            motion.teleport_delta = V3::ZERO;
             return;
         }
-        self.push_out(body, &mut motion.feet);
-        let floor = self.floor_under(motion.feet, body);
-        // Standing: stepping up, or following the floor down a step.
-        if motion.grounded
-            && let Some(y) = floor
-            && motion.feet.y - y <= body.step + LIP
-        {
-            motion.feet.y = y;
-            motion.velocity_y = 0.0;
-            return;
+
+        let desired_vel_xz = if dt > 1e-6 {
+            [horizontal.x / dt, horizontal.z / dt]
+        } else {
+            [0.0, 0.0]
+        };
+
+        if motion.grounded && !motion.slipping {
+            // Grounded horizontal integration.
+            motion.feet.x += horizontal.x;
+            motion.feet.z += horizontal.z;
+            motion.velocity_xz = desired_vel_xz;
+            self.push_out(body, &mut motion.feet);
+
+            // Check walkable floor and steep slip surfaces beneath the capsule.
+            let floor = self.floor_under(motion.feet, body);
+            let snap_limit = if casting_or_channeling {
+                body.step + LIP
+            } else {
+                body.step.max(GROUND_SNAP_TOLERANCE) + LIP
+            };
+            if let Some(y) = floor
+                && motion.feet.y - y <= snap_limit
+            {
+                motion.feet.y = y;
+                motion.velocity_y = 0.0;
+                motion.fall_distance = 0.0;
+                motion.falling = false;
+                motion.slipping = false;
+                motion.stuck_timer = 0.0;
+            } else if let Some((sy, normal)) = self.steep_surface_under(motion.feet, body)
+                && (motion.feet.y - sy).abs() <= snap_limit
+            {
+                // Stepped onto a slope steeper than the standable angle: enter
+                // downhill slip and project velocity along the slope.
+                motion.slipping = true;
+                motion.grounded = false;
+                let slide_in = V3::new(motion.velocity_xz[0], -body.gravity * dt, motion.velocity_xz[1]);
+                let (out_vel, out_delta) = project_slope_slip(slide_in, normal, dt);
+                motion.velocity_xz = [out_vel.x, out_vel.z];
+                motion.velocity_y = out_vel.y;
+                motion.feet = motion.feet + out_delta;
+                self.push_out(body, &mut motion.feet);
+            } else {
+                // Walked off a ledge or jumped: enter airborne freefall.
+                motion.grounded = false;
+                motion.slipping = false;
+                motion.velocity_y = (motion.velocity_y - body.gravity * dt).max(-TERMINAL);
+                motion.feet.y += motion.velocity_y * dt;
+                if motion.velocity_y < 0.0 {
+                    motion.fall_distance += -motion.velocity_y * dt;
+                }
+                motion.falling = motion.velocity_y <= FALL_VELOCITY_THRESHOLD
+                    || motion.fall_distance >= FALL_DISTANCE_THRESHOLD;
+                if let Some(y) = floor
+                    && motion.feet.y <= y + LIP
+                {
+                    motion.feet.y = y;
+                    motion.velocity_y = 0.0;
+                    motion.grounded = true;
+                    motion.falling = false;
+                    motion.fall_distance = 0.0;
+                }
+            }
+        } else if motion.slipping {
+            // Active slope slipping: project gravity + momentum downhill so
+            // the character slides down without climbing the steep surface.
+            if let Some((sy, normal)) = self.steep_surface_under(motion.feet, body)
+                && (motion.feet.y - sy).abs() <= GROUND_SNAP_PROBE
+            {
+                let v = V3::new(
+                    motion.velocity_xz[0],
+                    (motion.velocity_y - body.gravity * dt).max(-TERMINAL),
+                    motion.velocity_xz[1],
+                );
+                let (out_vel, out_delta) = project_slope_slip(v, normal, dt);
+                motion.velocity_xz = [out_vel.x, out_vel.z];
+                motion.velocity_y = out_vel.y;
+                motion.feet = motion.feet + out_delta;
+                self.push_out(body, &mut motion.feet);
+                if let Some(y) = self.floor_under(motion.feet, body)
+                    && motion.feet.y <= y + LIP
+                {
+                    motion.feet.y = y;
+                    motion.velocity_y = 0.0;
+                    motion.velocity_xz = [0.0, 0.0];
+                    motion.grounded = true;
+                    motion.slipping = false;
+                    motion.falling = false;
+                    motion.fall_distance = 0.0;
+                }
+            } else {
+                motion.slipping = false;
+            }
+        } else {
+            // Airborne freefall integrator matching the native solver:
+            //   vy = max(vy - gravity * dt, -TERMINAL)
+            //   alpha = min(dt, 1.0)
+            //   vx += (desired_vx - vx) * alpha; vz += (desired_vz - vz) * alpha
+            //   snap |v| < AIR_VEL_SNAP to 0.0
+            let alpha = dt.min(1.0);
+            let mut vx = motion.velocity_xz[0] + (desired_vel_xz[0] - motion.velocity_xz[0]) * alpha;
+            let mut vz = motion.velocity_xz[1] + (desired_vel_xz[1] - motion.velocity_xz[1]) * alpha;
+            if vx.abs() < AIR_VEL_SNAP {
+                vx = 0.0;
+            }
+            if vz.abs() < AIR_VEL_SNAP {
+                vz = 0.0;
+            }
+            motion.velocity_xz = [vx, vz];
+            motion.velocity_y = (motion.velocity_y - body.gravity * dt).max(-TERMINAL);
+            motion.feet.x += vx * dt;
+            motion.feet.z += vz * dt;
+            self.push_out(body, &mut motion.feet);
+            motion.feet.y += motion.velocity_y * dt;
+            if motion.velocity_y < 0.0 {
+                motion.fall_distance += -motion.velocity_y * dt;
+            }
+            motion.falling = motion.velocity_y <= FALL_VELOCITY_THRESHOLD
+                || motion.fall_distance >= FALL_DISTANCE_THRESHOLD;
+
+            let floor = self.floor_under(motion.feet, body);
+            if let Some(y) = floor
+                && motion.feet.y <= y + LIP
+            {
+                motion.feet.y = y;
+                motion.velocity_y = 0.0;
+                motion.grounded = true;
+                motion.falling = false;
+                motion.slipping = false;
+                motion.fall_distance = 0.0;
+            }
         }
-        // In the air (or off an edge): gravity, then whatever it lands on.
-        motion.grounded = false;
-        motion.velocity_y = (motion.velocity_y - body.gravity * dt).max(-TERMINAL);
-        motion.feet.y += motion.velocity_y * dt;
-        if let Some(y) = floor
-            && motion.feet.y <= y + LIP
+
+        // Horizontal boundary leashing: if enabled and XZ moves outside
+        // max_radius^2 by more than 1e-8 m^2, restore XZ to prev_feet while
+        // preserving vertical height.
+        if let Some(leash) = motion.leash
+            && leash.enabled
+            && leash.max_radius > 0.0
         {
-            motion.feet.y = y;
-            motion.velocity_y = 0.0;
-            motion.grounded = true;
+            let dx = motion.feet.x - leash.center_xz[0];
+            let dz = motion.feet.z - leash.center_xz[1];
+            let move_sq = (motion.feet.x - prev_feet.x).powi(2)
+                + (motion.feet.z - prev_feet.z).powi(2);
+            if dx * dx + dz * dz > leash.max_radius * leash.max_radius
+                && move_sq > UNSTUCK_EPSILON_SQ
+            {
+                motion.feet.x = prev_feet.x;
+                motion.feet.z = prev_feet.z;
+                motion.velocity_xz = [0.0, 0.0];
+            }
         }
+
+        // Unstuck recovery: while falling or slipping with negligible
+        // displacement (< 1e-8 m^2), accumulate stuck_timer; trigger at 1.0 s.
+        if motion.falling || motion.slipping {
+            let delta = motion.feet - prev_feet;
+            let dist_sq = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+            if dist_sq < UNSTUCK_EPSILON_SQ {
+                motion.stuck_timer += dt;
+                if motion.stuck_timer >= UNSTUCK_THRESHOLD_SECS {
+                    motion.unstuck_triggered = true;
+                }
+            } else {
+                motion.stuck_timer = 0.0;
+            }
+        } else {
+            motion.stuck_timer = 0.0;
+        }
+
+        // Measured world velocity with pending teleport delta subtracted.
+        motion.measured_velocity = if dt > 1e-6 {
+            (motion.feet - prev_feet - motion.teleport_delta) * (1.0 / dt)
+        } else {
+            V3::ZERO
+        };
+        motion.teleport_delta = V3::ZERO;
+    }
+
+    /// Finds the highest non-walkable steep slope directly under `feet`
+    /// (steeper than `body.stand` but shallower than a sheer wall).
+    fn steep_surface_under(&self, feet: V3, body: &Body) -> Option<(f32, V3)> {
+        let mut best: Option<(f32, V3)> = None;
+        let query = Aabb3::from_min_max(
+            V3::new(feet.x - body.radius, feet.y - GROUND_SNAP_PROBE, feet.z - body.radius),
+            V3::new(feet.x + body.radius, feet.y + body.step + LIP, feet.z + body.radius),
+        );
+        self.visit_solids_in_aabb(&query, |solid| {
+            let ny = solid.normal.y;
+            if ny > 0.15
+                && ny < body.stand
+                && let Some((y, across)) = solid.tri.over(feet)
+                && across <= body.radius
+                && y <= feet.y + body.step + LIP
+                && best.is_none_or(|(by, _)| y > by)
+            {
+                best = Some((y, solid.normal));
+            }
+            true
+        });
+        best
     }
 
     /// Where a camera looking along `forward` can stand: the boom from
@@ -1014,6 +1244,7 @@ impl Collision {
                     feet: cur.pos,
                     velocity_y: 0.0,
                     grounded: true,
+                    ..Motion::default()
                 };
                 let sub = 8;
                 let micro = V3::new(step_vec.x / sub as f32, 0.0, step_vec.z / sub as f32);
@@ -1237,10 +1468,19 @@ impl Default for Body {
             height: 1.8,
             step: 0.45,
             stand: 0.7,
-            gravity: 20.0,
-            jump: 5.0,
+            gravity: SWTOR_GRAVITY,
+            jump: DEFAULT_JUMP_SPEED,
         }
     }
+}
+
+/// Optional horizontal boundary leash restoring XZ coordinates when a player
+/// attempts to move beyond `max_radius` from `center_xz`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MovementLeash {
+    pub enabled: bool,
+    pub center_xz: [f32; 2],
+    pub max_radius: f32,
 }
 
 /// Where a capsule is and how it is moving.
@@ -1251,7 +1491,83 @@ pub struct Motion {
     /// Upward speed, in metres a second; negative falling.
     pub velocity_y: f32,
     pub grounded: bool,
+    /// Horizontal velocity (metres per second) preserved across airborne ticks.
+    pub velocity_xz: [f32; 2],
+    /// Accumulated downward drop distance since leaving ground (metres).
+    pub fall_distance: f32,
+    /// True once airborne downward velocity or drop distance crosses the freefall threshold.
+    pub falling: bool,
+    /// True while sliding down a non-walkable steep slope.
+    pub slipping: bool,
+    /// Elapsed seconds spent falling or slipping with negligible displacement.
+    pub stuck_timer: f32,
+    /// Set to true on the tick `stuck_timer` reaches `UNSTUCK_THRESHOLD_SECS`.
+    pub unstuck_triggered: bool,
+    /// Previous frame foot position, used for velocity measurement and leashing.
+    pub prev_feet: V3,
+    /// Measured world velocity `(feet - prev_feet - teleport_delta) / dt`.
+    pub measured_velocity: V3,
+    /// Pending teleport displacement subtracted from `measured_velocity` once.
+    pub teleport_delta: V3,
+    /// Optional horizontal movement leash.
+    pub leash: Option<MovementLeash>,
 }
+
+/// Computes the unit downhill vector on a slope with unit `normal`:
+/// `normalize(cross(cross(normal, (0, -1, 0)), normal))`.
+pub fn slope_slip_vector(normal: V3) -> Option<V3> {
+    let down = V3::new(0.0, -1.0, 0.0);
+    normal.cross(down).cross(normal).normalized()
+}
+
+/// Projects velocity `v` onto the downhill vector of `normal` so the character
+/// slides down the slope without climbing it, returning `(out_vel, out_delta)`.
+pub fn project_slope_slip(mut v: V3, normal: V3, dt: f32) -> (V3, V3) {
+    if v.x.abs() < AIR_VEL_SNAP {
+        v.x = 0.0;
+    }
+    if v.z.abs() < AIR_VEL_SNAP {
+        v.z = 0.0;
+    }
+    let Some(downhill) = slope_slip_vector(normal) else {
+        return (V3::ZERO, V3::ZERO);
+    };
+    let speed = v.dot(downhill).max(0.0);
+    let out_vel = downhill * speed;
+    let out_delta = out_vel * dt;
+    (out_vel, out_delta)
+}
+
+/// Gravity acceleration in metres per second squared (`-2.5` world units/s^2).
+pub const SWTOR_GRAVITY: f32 = 25.0;
+/// Default upward jump launch speed in metres per second for `25.0 m/s^2` gravity.
+pub const DEFAULT_JUMP_SPEED: f32 = 9.0;
+/// Downward velocity threshold for entering freefall (`-0.6` world units/s).
+pub const FALL_VELOCITY_THRESHOLD: f32 = -6.0;
+/// Vertical drop distance threshold for entering freefall (`0.25` world units).
+pub const FALL_DISTANCE_THRESHOLD: f32 = 2.5;
+/// Reference slope slip threshold angle in degrees (`30.0` degrees).
+pub const SLIP_ANGLE_DEGREES: f32 = 30.0;
+/// Downward ground-snap probe length in metres (`0.2` world units).
+pub const GROUND_SNAP_PROBE: f32 = 2.0;
+/// Default ground-snap tolerance in metres (`0.05` world units).
+pub const GROUND_SNAP_TOLERANCE: f32 = 0.5;
+/// Universal character collision margin in metres (`0.008` world units).
+pub const COLLISION_MARGIN: f32 = 0.08;
+/// Eye height above feet in metres (`0.17` world units).
+pub const EYE_HEIGHT_METRES: f32 = 1.7;
+/// Vertical midpoint clearance offset in metres (`0.1` world units).
+pub const MIDPOINT_OFFSET_METRES: f32 = 1.0;
+/// Minimum squared displacement (m^2) considered non-zero for unstuck/leashing (`1e-10` wu^2).
+pub const UNSTUCK_EPSILON_SQ: f32 = 1e-8;
+/// Duration (seconds) stuck while falling/slipping before triggering unstuck recovery.
+pub const UNSTUCK_THRESHOLD_SECS: f32 = 1.0;
+/// Horizontal air-velocity deadzone snap (m/s, `0.0001` wu/s).
+pub const AIR_VEL_SNAP: f32 = 0.001;
+/// Camera collision sphere radius in metres (`0.01` world units).
+pub const CAMERA_COLLISION_RADIUS: f32 = 0.1;
+/// Camera forward pullback margin from hit geometry in metres (`0.05` world units).
+pub const CAMERA_PULLBACK_MARGIN: f32 = 0.5;
 
 /// Where the camera ended up, and whether it is first person.
 #[derive(Debug, Clone, Copy)]
@@ -1273,8 +1589,8 @@ const SPAWN_FLOOR_BELOW: f32 = 3.0;
 const SPAWN_SEARCH_UP: f32 = 10.0;
 const SPAWN_SEARCH_STEP: f32 = 0.25;
 
-/// The fastest the capsule falls, so a long drop can't pass through a floor.
-const TERMINAL: f32 = 40.0;
+/// Terminal fall speed in metres per second (`-7.0` world units/s).
+const TERMINAL: f32 = 70.0;
 
 /// How many times walls are pushed out of in one tick.
 const PUSHES: usize = 4;
@@ -1919,5 +2235,103 @@ mod tests {
         };
         walk(&world, &mut m, V3::new(0.0, 0.0, -0.1), 60);
         assert!(m.feet.z < -4.0, "upper-floor wall does not block ground deck: {m:?}");
+    }
+
+    #[test]
+    fn slope_slip_projects_strictly_downhill() {
+        // 45-degree slope facing +X and +Y.
+        let n = V3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let down = slope_slip_vector(n).expect("downhill vector");
+        assert!(down.x > 0.7 && down.y < -0.7 && down.z.abs() < 1e-5, "{down:?}");
+        // Attempting to move uphill (-X, +Y) produces zero slip velocity.
+        let (up_vel, _) = project_slope_slip(V3::new(-3.0, 3.0, 0.0), n, 0.05);
+        assert!(up_vel.length() < 1e-5, "must not climb slope: {up_vel:?}");
+        // Moving downward under gravity projects cleanly along downhill.
+        let (dn_vel, dn_delta) = project_slope_slip(V3::new(0.0, -10.0, 0.0), n, 0.1);
+        assert!(dn_vel.x > 4.9 && dn_vel.y < -4.9, "{dn_vel:?}");
+        assert!((dn_delta.x - dn_vel.x * 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn freefall_integrator_gravity_terminal_and_air_control() {
+        let world = Collision::from_triangles(floor(-500.0, 50.0));
+        let body = Body::default();
+        let mut m = Motion {
+            feet: V3::new(0.0, 0.0, 0.0),
+            velocity_y: 0.0,
+            grounded: false,
+            velocity_xz: [6.0, 0.0],
+            ..Motion::default()
+        };
+        // Step 0.1 s with zero desired input: air control steers vx by alpha=0.1 -> 5.4 m/s.
+        world.step(&body, &mut m, V3::ZERO, 0.1);
+        assert!((m.velocity_y - (-2.5)).abs() < 1e-4, "vy={}", m.velocity_y);
+        assert!((m.velocity_xz[0] - 5.4).abs() < 1e-4, "vx={}", m.velocity_xz[0]);
+        assert!(!m.falling, "below -6 m/s and 2.5 m drop");
+        // After 5 seconds of freefall, velocity clamps at -70 m/s terminal.
+        for _ in 0..50 {
+            world.step(&body, &mut m, V3::ZERO, 0.1);
+        }
+        assert!((m.velocity_y - (-TERMINAL)).abs() < 1e-4, "vy={}", m.velocity_y);
+        assert!(m.falling && m.fall_distance >= FALL_DISTANCE_THRESHOLD);
+    }
+
+    #[test]
+    fn movement_leash_restores_xz_and_preserves_y() {
+        let world = Collision::from_triangles(floor(0.0, 50.0));
+        let body = Body::default();
+        let mut m = Motion {
+            feet: V3::new(9.9, 0.0, 0.0),
+            grounded: true,
+            leash: Some(MovementLeash {
+                enabled: true,
+                center_xz: [0.0, 0.0],
+                max_radius: 10.0,
+            }),
+            ..Motion::default()
+        };
+        world.step(&body, &mut m, V3::new(0.5, 0.0, 0.0), 0.05);
+        assert!((m.feet.x - 9.9).abs() < 1e-4, "leashed back to prev x: {}", m.feet.x);
+    }
+
+    #[test]
+    fn unstuck_triggers_after_one_second_stuck_while_falling() {
+        let world = Collision::from_triangles(floor(-500.0, 10.0));
+        let body = Body {
+            gravity: 0.0,
+            ..Body::default()
+        };
+        let mut m = Motion {
+            feet: V3::new(0.0, 5.0, 0.0),
+            grounded: false,
+            falling: true,
+            fall_distance: 3.0,
+            ..Motion::default()
+        };
+        for _ in 0..9 {
+            world.step(&body, &mut m, V3::ZERO, 0.1);
+            assert!(!m.unstuck_triggered);
+        }
+        world.step(&body, &mut m, V3::ZERO, 0.15);
+        assert!(m.unstuck_triggered, "unstuck should fire at >= 1.0 s");
+    }
+
+    #[test]
+    fn ignore_camera_collision_flag_lets_camera_boom_pass_through() {
+        let model = Rc::new(floor_model());
+        let placed = Placed {
+            room: "corridor".into(),
+            path: "banner.gr2".into(),
+            position: [0.0, 2.0, 2.0],
+            rotation: [90.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            model,
+        };
+        let mut world = Collision::from_placed(&[placed]);
+        let blocked = world.camera(V3::new(0.0, 1.7, 0.0), V3::new(0.0, 0.0, -1.0), 6.0, CAMERA_COLLISION_RADIUS);
+        assert!(blocked.eye.z < 2.2, "solid banner pulls camera in: {blocked:?}");
+        world.set_instance_camera_collision(0, false);
+        let clear = world.camera(V3::new(0.0, 1.7, 0.0), V3::new(0.0, 0.0, -1.0), 6.0, CAMERA_COLLISION_RADIUS);
+        assert!((clear.eye.z - 6.0).abs() < 0.05, "ignored banner lets boom extend: {clear:?}");
     }
 }

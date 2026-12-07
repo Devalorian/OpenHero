@@ -38,6 +38,22 @@ pub struct Game {
     pub sprinting: bool,
     /// Whether the walk toggle is on. The player runs unless it is.
     pub walking: bool,
+    /// Whether autorun is toggled on (NumLock; cancelled by pressing W or S).
+    pub autorun: bool,
+    /// Persistent focus target (set/cleared via `Action::FocusTarget`).
+    pub focus_target: Option<EntityId>,
+    /// Vertical focus height smoother (20 samples, 3.0 m snap, 20/10 rates).
+    pub camera_height: play::camera::HeightSmoother,
+    /// Camera boom collision pull-in / smooth pull-out state.
+    pub camera_boom: play::camera::BoomState,
+    /// Current mouseover hover cursor action and range state.
+    pub hover: Option<play::interact::HoverResult>,
+    /// Interactive placeables (doors, terminals, consoles) in the current area.
+    pub interactables: Vec<play::interact::Interactable>,
+    /// Active timed placeable interaction channel, if any.
+    pub interact_channel: Option<play::interact::InteractChannel>,
+    /// Optional SWTOR-format combat log output file (`OPENHERO_COMBAT_LOG=1`).
+    pub combat_log_file: Option<std::fs::File>,
     /// The movement keys held this frame, for the classic camera's
     /// keyboard steering (`play::steer`). They are zero in the action
     /// camera, where the keys move relative to the camera.
@@ -154,13 +170,18 @@ impl Walk {
 
     /// One tick of walking: the step the sim took, made real by the area.
     pub fn step(&mut self, delta: Vec3, dt: f32) {
+        self.step_with_cast_state(delta, dt, false);
+    }
+
+    /// One tick of walking with casting/channeling awareness for ground snapping.
+    pub fn step_with_cast_state(&mut self, delta: Vec3, dt: f32, casting_or_channeling: bool) {
         let Walk {
             collision,
             body,
             motion,
             ..
         } = self;
-        collision.step(body, motion, bevy_to_area(delta), dt);
+        collision.step_with_cast_state(body, motion, bevy_to_area(delta), dt, casting_or_channeling);
     }
 
     pub fn jump(&mut self) {

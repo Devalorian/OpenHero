@@ -1464,6 +1464,51 @@ pub(crate) fn show_area(
                 };
                 let (mut models, missing) =
                     swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let infos = swtor_world::placeables::placeable_infos(&source, spawners);
+                game.interactables = infos
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, info)| {
+                        let lower = info.record.to_ascii_lowercase();
+                        let kind = if info.is_door {
+                            play::interact::InteractableKind::Door
+                        } else if lower.contains("mail") {
+                            play::interact::InteractableKind::Mailbox
+                        } else if lower.contains("bank") || lower.contains("cargo") || lower.contains("vault") {
+                            play::interact::InteractableKind::CargoHold
+                        } else if lower.contains("taxi") || lower.contains("speeder") {
+                            play::interact::InteractableKind::Taxi
+                        } else if lower.contains("vendor") || lower.contains("merchant") {
+                            play::interact::InteractableKind::Vendor
+                        } else if lower.contains("terminal") || lower.contains("console") || lower.contains("holo") {
+                            play::interact::InteractableKind::Terminal
+                        } else {
+                            play::interact::InteractableKind::MissionObject
+                        };
+                        let short = info
+                            .record
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&info.record)
+                            .replace('_', " ");
+                        play::interact::Interactable {
+                            id: 1_000_000 + idx as u64,
+                            name: short,
+                            record: info.record,
+                            kind,
+                            position: info.position,
+                            reach_m: play::interact::DEFAULT_INTERACT_REACH_M,
+                            channel_ms: if kind == play::interact::InteractableKind::Terminal {
+                                1_500
+                            } else {
+                                0
+                            },
+                            restricted: false,
+                            closed: info.is_door,
+                            collider_index: None,
+                        }
+                    })
+                    .collect();
                 let area_paths = if let Some(parsed) = parsed_area.as_deref()
                     && parsed.0.area_id == id
                 {

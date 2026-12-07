@@ -159,6 +159,8 @@ pub struct Slot {
     pub id: u32,
     /// Whether the current target is within this ability's range.
     pub in_range: bool,
+    /// Whether this ability is currently held in the ability queue.
+    pub is_queued: bool,
     /// Full tooltip and slot metadata answered via `as.GetsAbility`.
     pub ability: flash_hud::game::Ability,
 }
@@ -3358,7 +3360,7 @@ fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
                 n(0.0),                // maxQuantity
                 n(0.0),                // containerID
                 n(1.0),                // rank
-                Value::Bool(false),    // isQueued
+                Value::Bool(slot.is_queued), // isQueued
                 Value::Bool(false),    // isAutoCastOn
                 n(PLAYER_ID),          // abilityOwner
             ],

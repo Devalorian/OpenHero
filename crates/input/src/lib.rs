@@ -87,6 +87,16 @@ pub enum Action {
     Inventory,
     /// The walk toggle: the player walks instead of running.
     Walk,
+    /// Toggles autorun (forward movement until W, S, or AutoRun is pressed again).
+    AutoRun,
+    /// Sets or clears the persistent focus target.
+    FocusTarget,
+    /// Targets the player character directly (F1).
+    TargetSelf,
+    /// Toggles crouching in cover.
+    TakeCover,
+    /// Resets the camera behind the character.
+    CameraReset,
 }
 
 /// Held buttons that change what other buttons do (gamepad bars).
@@ -220,7 +230,12 @@ impl Profile {
             .bind(Source::Key("KeyI".into()), none, Action::Inventory)
             .bind(Source::Key("KeyR".into()), none, Action::Rotation)
             .bind(Source::Key("ShiftLeft".into()), none, Action::Sprint)
-            .bind(Source::Key("KeyZ".into()), none, Action::Walk);
+            .bind(Source::Key("KeyZ".into()), none, Action::Walk)
+            .bind(Source::Key("NumLock".into()), none, Action::AutoRun)
+            .bind(Source::Key("F1".into()), none, Action::TargetSelf)
+            .bind(Source::Key("F2".into()), none, Action::FocusTarget)
+            .bind(Source::Key("KeyC".into()), none, Action::TakeCover)
+            .bind(Source::Key("Home".into()), none, Action::CameraReset);
         p
     }
 
@@ -365,7 +380,7 @@ impl PadButton {
     }
 }
 
-const SIMPLE_ACTIONS: [(Action, &str); 18] = [
+const SIMPLE_ACTIONS: [(Action, &str); 23] = [
     (Action::Rotation, "rotation"),
     (Action::Attack, "attack"),
     (Action::LockTarget, "lock_target"),
@@ -375,10 +390,15 @@ const SIMPLE_ACTIONS: [(Action, &str); 18] = [
     (Action::Interact, "interact"),
     (Action::Sprint, "sprint"),
     (Action::Walk, "walk"),
+    (Action::AutoRun, "autorun"),
     (Action::TargetNext, "target_next"),
     (Action::TargetPrevious, "target_previous"),
     (Action::TargetNearest, "target_nearest"),
     (Action::ClearTarget, "clear_target"),
+    (Action::FocusTarget, "focus_target"),
+    (Action::TargetSelf, "target_self"),
+    (Action::TakeCover, "take_cover"),
+    (Action::CameraReset, "camera_reset"),
     (Action::ToggleActionCamera, "toggle_action_camera"),
     (Action::ShowCursor, "show_cursor"),
     (Action::Menu, "menu"),
@@ -596,6 +616,11 @@ impl HeldActions {
             Action::Map => 63,
             Action::Inventory => 64,
             Action::Walk => 65,
+            Action::AutoRun => 66,
+            Action::FocusTarget => 67,
+            Action::TargetSelf => 68,
+            Action::TakeCover => 69,
+            Action::CameraReset => 70,
         };
         Some(1u128 << idx)
     }

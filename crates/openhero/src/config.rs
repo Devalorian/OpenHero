@@ -520,6 +520,18 @@ pub(crate) fn set_style(g: &mut Game, action: bool, persist: bool) {
     }
 }
 
+pub(crate) fn open_combat_log_if_enabled() -> Option<std::fs::File> {
+    if !std::env::var("OPENHERO_COMBAT_LOG").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    let dir = std::path::PathBuf::from("CombatLogs");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    std::fs::File::create(dir.join(format!("combat_{ts}.txt"))).ok()
+}
+
 pub(crate) fn new_game(scripted: bool) -> Game {
     let mut log = vec![];
     let action =
@@ -561,6 +573,14 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         facing: 0.0,
         sprinting: false,
         walking: false,
+        autorun: false,
+        focus_target: None,
+        camera_height: play::camera::HeightSmoother::default(),
+        camera_boom: play::camera::BoomState::default(),
+        hover: None,
+        interactables: vec![],
+        interact_channel: None,
+        combat_log_file: open_combat_log_if_enabled(),
         steer_keys: Default::default(),
         picked_npc: None,
         sound_cues: vec![],

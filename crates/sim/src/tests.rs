@@ -987,3 +987,179 @@ fn a_pull_brings_the_target_to_the_user() {
     run(&mut w, LEAP_MS + TICK);
     assert_eq!(w.unit(FOE).unwrap().position, [0, LEAP_STOP_CM, 0]);
 }
+
+#[test]
+fn min_range_refuses_too_close_and_allows_inside_band() {
+    let mut w = world();
+    let mut leap = AbilityDef::instant(ability("t.leap"), 1_000, 3_000);
+    leap.min_range = 1_000;
+    leap.leap = true;
+    w.abilities.push(leap);
+    // 5 m away: closer than 10 m min_range -> Refusal::TooClose.
+    w.unit_mut(FOE).unwrap().position = [0, 500, 0];
+    let ev = use_(&mut w, "t.leap");
+    assert!(matches!(ev[0], Event::Refused { why: Refusal::TooClose, .. }));
+    // 15 m away: inside 10..30 m -> succeeds.
+    w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
+    let ev = use_(&mut w, "t.leap");
+    assert!(ev.iter().any(|e| matches!(e, Event::Used { .. })));
+}
+
+#[test]
+fn cover_blocks_leap_and_pull() {
+    let mut w = world();
+    let mut leap = AbilityDef::instant(ability("t.leap"), 1_000, 3_000);
+    leap.leap = true;
+    w.abilities.push(leap);
+    w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
+    w.toggle_cover(FOE);
+    let ev = use_(&mut w, "t.leap");
+    assert!(matches!(ev[0], Event::Refused { why: Refusal::TargetInCover, .. }));
+}
+
+#[test]
+fn aoe_sphere_and_ground_circle_hit_multiple_targets() {
+    let mut w = world();
+    let foe2 = EntityId(3);
+    let mut u2 = Unit::new(foe2, 100_000, [100, 400, 0], true);
+    u2.stats.defence = 0;
+    w.units.push(u2);
+    w.unit_mut(FOE).unwrap().position = [0, 400, 0];
+    w.unit_mut(FOE).unwrap().stats.defence = 0;
+
+    let mut sweep = AbilityDef::instant(ability("t.sweep"), 2_000, 500);
+    sweep.aoe = AoE::Sphere {
+        radius_cm: 500,
+        max_targets: 8,
+    };
+    w.abilities.push(sweep);
+    let ev = use_(&mut w, "t.sweep");
+    let hits: Vec<EntityId> = ev
+        .iter()
+        .filter_map(|e| match *e {
+            Event::Hit { on, .. } => Some(on),
+            _ => None,
+        })
+        .collect();
+    assert!(hits.contains(&FOE) && hits.contains(&foe2), "both foes hit: {hits:?}");
+
+    // Ground-targeted AoE via Aim::Ground.
+    let mut mortar = AbilityDef::instant(ability("t.mortar"), 2_000, 3_000);
+    mortar.target_rule = TargetRule::GroundAoE;
+    mortar.aoe = AoE::GroundCircle {
+        radius_cm: 600,
+        max_targets: 8,
+    };
+    mortar.on_gcd = false;
+    w.abilities.push(mortar);
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.mortar"),
+            aim: Aim::Ground([0.5, 4.0, 0.0]),
+        },
+    )]);
+    let g_hits: Vec<EntityId> = w
+        .events
+        .iter()
+        .filter_map(|e| match *e {
+            Event::Hit { on, .. } => Some(on),
+            _ => None,
+        })
+        .collect();
+    assert!(g_hits.contains(&FOE) && g_hits.contains(&foe2), "ground AoE hit both: {g_hits:?}");
+}
+
+#[test]
+fn channel_survives_small_settle_step_and_breaks_on_jump_releasing_gcd() {
+    let mut w = world();
+    let mut chan = AbilityDef::instant(ability("t.chan"), 1_000, 3_000);
+    chan.activation = Some(Activation::Channel {
+        ticks: 3,
+        interval: 1_000,
+    });
+    w.abilities.push(chan);
+    use_(&mut w, "t.chan");
+    assert!(w.unit(ME).unwrap().caster.activating.is_some());
+    // 20 cm settle step is within CHANNEL_MOVE_TOLERANCE_CM (50 cm): channel holds.
+    w.move_by(ME, 20, 0);
+    assert!(w.unit(ME).unwrap().caster.activating.is_some());
+    // Jumping cancels the channel and releases the remaining GCD.
+    w.step(&[(ME, Intent::Jump)]);
+    assert!(w.unit(ME).unwrap().caster.activating.is_none());
+    assert!(w.unit(ME).unwrap().gcd_until <= w.now);
+}
+
+#[test]
+fn cast_pushback_delays_cast_up_to_two_times() {
+    let mut w = world();
+    let mut cast = AbilityDef::instant(ability("t.cast"), 1_000, 3_000);
+    cast.activation = Some(Activation::Cast { ms: 2_000 });
+    w.abilities.push(cast);
+    let mut jab = AbilityDef::instant(ability("t.jab"), 500, 3_000);
+    jab.on_gcd = false;
+    w.abilities.push(jab);
+    w.unit_mut(ME).unwrap().stats.defence = 0;
+    use_(&mut w, "t.cast");
+    let orig_end = w.unit(ME).unwrap().caster.activating.unwrap().ends;
+    for _ in 0..3 {
+        w.step(&[(
+            FOE,
+            Intent::Use {
+                ability: ability("t.jab"),
+                aim: Aim::Target(ME),
+            },
+        )]);
+    }
+    let pushed_end = w.unit(ME).unwrap().caster.activating.unwrap().ends;
+    assert_eq!(pushed_end, orig_end + CAST_PUSHBACK_MS * u64::from(MAX_CAST_PUSHBACKS));
+}
+
+#[test]
+fn periodic_dot_ticks_and_taunt_forces_threat_target() {
+    let mut w = world();
+    let mut dot = AbilityDef::instant(ability("t.pdot"), 500, 3_000);
+    dot.periodic = Some(PeriodicEffect {
+        tick_amount: 1_000,
+        interval_ms: 100,
+        duration_ms: 250,
+        is_heal: false,
+    });
+    w.abilities.push(dot);
+    w.unit_mut(FOE).unwrap().stats.defence = 0;
+    w.unit_mut(FOE).unwrap().stats.armour = 0;
+    w.unit_mut(FOE).unwrap().stats.shield = 0;
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor(
+        [0, 300, 0],
+        vec![],
+        500,
+        1_200,
+        None,
+    ));
+    let start_hp = w.unit(FOE).unwrap().hp;
+    use_(&mut w, "t.pdot");
+    run(&mut w, 300);
+    assert!(
+        w.unit(FOE).unwrap().hp <= start_hp - 2_000,
+        "DoT ticked (hp={} vs start={})",
+        w.unit(FOE).unwrap().hp,
+        start_hp
+    );
+
+    let mut taunt = AbilityDef::instant(ability("t.taunt"), 0, 3_000);
+    taunt.taunt = true;
+    taunt.on_gcd = false;
+    w.abilities.push(taunt);
+    let ev = use_(&mut w, "t.taunt");
+    assert!(ev.iter().any(|e| matches!(e, Event::Taunted { who, by, .. } if *who == FOE && *by == ME)));
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
+}
+
+#[test]
+fn impact_quadrants_match_45_and_135_degree_splits() {
+    assert_eq!(impact_quadrant(0, 0), ImpactQuadrant::Front);
+    assert_eq!(impact_quadrant(0, 45), ImpactQuadrant::Front);
+    assert_eq!(impact_quadrant(0, 90), ImpactQuadrant::RightFlank);
+    assert_eq!(impact_quadrant(0, 270), ImpactQuadrant::LeftFlank);
+    assert_eq!(impact_quadrant(0, 180), ImpactQuadrant::Rear);
+}
