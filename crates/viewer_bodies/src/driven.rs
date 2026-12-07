@@ -1148,10 +1148,14 @@ impl Driven {
             .clip(install, &folder, &skeleton, &name)
             .and_then(|loaded| loaded.strike)
             .unwrap_or(0.3 * length);
-        // Too late to start from the top: skip in instead.
-        let after = (lands_in - contact).max(0.0);
+        // Anticipate impact by 30 ms and use a crisp 60 ms blend-in so the
+        // weapon reaches full guard position as the strike lands.
+        let lead = 0.03;
+        let after = (lands_in - contact - lead).max(0.0);
         let mut clip = ActionClip::once(&name, length);
-        clip.start = (contact - lands_in).max(0.0);
+        clip.start = (contact - lands_in + lead).max(0.0);
+        clip.blend_in = Some(0.06);
+        clip.blend_out = Some(0.22);
         let none = |_: &str| None;
         self.driver
             .request(Request::Defend { clip, after }, &self.sets, &none);
@@ -1192,9 +1196,12 @@ impl Driven {
             .clip(install, &folder, &skeleton, &name)
             .and_then(|loaded| loaded.strike)
             .unwrap_or(0.25 * length);
-        let after = (lands_in - contact).max(0.0);
+        let lead = 0.03;
+        let after = (lands_in - contact - lead).max(0.0);
         let mut clip = ActionClip::once(&name, length);
-        clip.start = (contact - lands_in).max(0.0);
+        clip.start = (contact - lands_in + lead).max(0.0);
+        clip.blend_in = Some(0.06);
+        clip.blend_out = Some(0.22);
         let none = |_: &str| None;
         self.driver
             .request(Request::Defend { clip, after }, &self.sets, &none);

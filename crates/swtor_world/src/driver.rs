@@ -620,11 +620,13 @@ impl Driver {
                 self.in_cover = false;
                 self.enter_combat(sets, lengths);
                 let loop_len = lengths.length(&loop_clip).unwrap_or(1.0);
-                let mut layer = if let Some(start_len) = lengths.length(&start) {
+                let mut layer = if !start.is_empty()
+                    && let Some(start_len) = lengths.length(&start)
+                {
                     let mut a = ActionClip::once(&start, start_len);
                     a.full_body = true;
                     a.locked = true;
-                    a.blend_in = Some(0.1);
+                    a.blend_in = Some(0.12);
                     let mut l = Layer::new(&a);
                     l.then.push_back((loop_clip.clone(), loop_len));
                     l
@@ -633,7 +635,7 @@ impl Driver {
                     a.full_body = true;
                     a.locked = true;
                     a.looped = true;
-                    a.blend_in = Some(0.1);
+                    a.blend_in = Some(0.15);
                     Layer::new(&a)
                 };
                 layer.holds = true;

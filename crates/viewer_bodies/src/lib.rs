@@ -3671,6 +3671,7 @@ pub fn animate_skinned_bodies(
                         )
                     {
                         let hold = anim_tune.saberlock_duration.max(0.4);
+                        let lock_wait = driven::Wait::Seconds((lands_in - 0.05).max(0.0));
                         asks.0.push((
                             by,
                             driven::Ask::SaberLock {
@@ -3678,7 +3679,7 @@ pub fn animate_skinned_bodies(
                                 variant,
                                 hold,
                             },
-                            driven::Wait::Seconds(0.0),
+                            lock_wait,
                         ));
                         asks.0.push((
                             *who,
@@ -3687,7 +3688,7 @@ pub fn animate_skinned_bodies(
                                 variant,
                                 hold,
                             },
-                            driven::Wait::Seconds(0.0),
+                            lock_wait,
                         ));
                         combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
                             swtor_world::combat_audio::SABER_CLASH,
@@ -3980,9 +3981,9 @@ pub fn animate_skinned_bodies(
                         };
                         if crossed(0.25) || crossed(0.75) {
                             let (ev, gain) = if motion.running {
-                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.35)
+                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.10)
                             } else {
-                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.25)
+                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.06)
                             };
                             combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
                                 ev,
@@ -5549,7 +5550,7 @@ pub fn saber_blades(
                         driven::LoopKind::SaberHum,
                         swtor_world::combat_audio::SABER_HUM_LOOP,
                         pos,
-                        0.20,
+                        0.126,
                     ));
                 } else {
                     combat_sounds.0.push(driven::CombatSoundEvent::one_shot(

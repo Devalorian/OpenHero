@@ -1812,9 +1812,26 @@ pub(crate) fn play_combat_sounds(
         if choices.is_empty() {
             continue;
         }
+        let is_loco = matches!(
+            ev.event,
+            swtor_world::combat_audio::FOOTSTEP_RUN
+                | swtor_world::combat_audio::FOOTSTEP_WALK
+                | swtor_world::combat_audio::ARMOR_FOLEY
+                | swtor_world::combat_audio::BODY_LAND
+        );
+        let reach = if is_loco {
+            tune.footstep_reach.max(1.0)
+        } else {
+            tune.effects_reach.max(1.0)
+        };
+        let loco_scale = if is_loco {
+            tune.footstep_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         let dist = ev.at.distance(ear);
-        let fade = (1.0 - dist / tune.effects_reach.max(1.0)).clamp(0.0, 1.0);
-        let vol = (tune.effects_volume * ev.gain * fade * fade).clamp(0.0, 1.5);
+        let fade = (1.0 - dist / reach).clamp(0.0, 1.0);
+        let vol = (tune.effects_volume * ev.gain * loco_scale * fade * fade).clamp(0.0, 1.5);
         if vol <= 0.01 {
             continue;
         }

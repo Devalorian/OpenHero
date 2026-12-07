@@ -121,10 +121,10 @@ pub fn outcome_bucket(conds: &[StepCondition], default_on_hit: bool) -> OutcomeB
 pub fn clip_event_sound(event_id: u32, weapon: Weapon) -> Option<(&'static str, f32)> {
     let is_blade = matches!(weapon, Weapon::Saber | Weapon::DualSaber | Weapon::Staff);
     match event_id {
-        aam::FS_LEFT_TOE_RUN | aam::FS_RIGHT_TOE_RUN => Some((FOOTSTEP_RUN, 0.35)),
-        aam::FS_LEFT_TOE_WALK | aam::FS_RIGHT_TOE_WALK => Some((FOOTSTEP_WALK, 0.25)),
-        aam::LAND => Some((BODY_LAND, 0.45)),
-        aam::ARMOR_MOVEMENT_FOLEY | aam::SFX_ROLL => Some((ARMOR_FOLEY, 0.30)),
+        aam::FS_LEFT_TOE_RUN | aam::FS_RIGHT_TOE_RUN => Some((FOOTSTEP_RUN, 0.10)),
+        aam::FS_LEFT_TOE_WALK | aam::FS_RIGHT_TOE_WALK => Some((FOOTSTEP_WALK, 0.06)),
+        aam::LAND => Some((BODY_LAND, 0.16)),
+        aam::ARMOR_MOVEMENT_FOLEY | aam::SFX_ROLL => Some((ARMOR_FOLEY, 0.07)),
         aam::RIGHT_WEAPON_ON | aam::LEFT_WEAPON_ON if is_blade => Some((SABER_IGNITE, 0.75)),
         aam::RIGHT_WEAPON_OFF | aam::LEFT_WEAPON_OFF if is_blade => Some((SABER_EXTINGUISH, 0.70)),
         aam::RIGHT_WEAPON_SWING_START | aam::RIGHT_WEAPON_SLOW_SWING_START if is_blade => {
@@ -202,7 +202,7 @@ mod tests {
     fn maps_clip_events_and_defence_outcomes() {
         assert_eq!(
             clip_event_sound(aam::FS_LEFT_TOE_RUN, Weapon::Saber),
-            Some((FOOTSTEP_RUN, 0.35))
+            Some((FOOTSTEP_RUN, 0.10))
         );
         assert_eq!(
             clip_event_sound(aam::RIGHT_WEAPON_ON, Weapon::Saber),

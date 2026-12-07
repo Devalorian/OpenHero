@@ -627,12 +627,14 @@ pub fn incap_clips(kind: IncapKind) -> (&'static str, &'static str, &'static str
 
 /// Returns the `(start, loop, end)` clip names for a paired lightsaber lock.
 /// `side_a` selects fighter A (`a`) versus fighter B (`b`), and `variant`
-/// selects variant 1 or 2.
+/// selects variant 1 or 2. `start` is intentionally empty because SWTOR's
+/// shipping `cb_saber_lock_start_*` files are frozen T-pose stubs; the driver
+/// blends directly into the real `loop` clip and exits via `end`.
 pub fn saber_lock_clips(side_a: bool, variant: u8) -> (String, String, String) {
     let side = if side_a { "a" } else { "b" };
     let v = if variant % 2 == 0 { 1 } else { 2 };
     (
-        format!("cb_saber_lock_start_{side}_right_{v}"),
+        String::new(),
         format!("cb_saber_lock_loop_{side}_right_{v}"),
         format!("cb_saber_lock_end_{side}_right_{v}"),
     )
@@ -913,7 +915,7 @@ mod tests {
         assert_eq!(
             saber_lock_clips(true, 0),
             (
-                "cb_saber_lock_start_a_right_1".to_string(),
+                String::new(),
                 "cb_saber_lock_loop_a_right_1".to_string(),
                 "cb_saber_lock_end_a_right_1".to_string(),
             )

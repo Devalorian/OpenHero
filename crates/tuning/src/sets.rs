@@ -164,6 +164,10 @@ crate::tunables! {
         effects_volume: f32 = 0.7,
         /// How far away, in metres, an ability's sound fades to silence.
         effects_reach: f32 = 40.0,
+        /// Multiplier on locomotion footsteps and armor foley loudness (0 to 2).
+        footstep_volume: f32 = 1.0,
+        /// How far away, in metres, footsteps and armor foley fade to silence.
+        footstep_reach: f32 = 14.0,
     }
 }
 
