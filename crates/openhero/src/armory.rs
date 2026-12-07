@@ -1009,28 +1009,23 @@ pub(crate) fn arm(
 /// table's weapon value (`Saber`, `Rifle`).
 /// Finds the seconds into a caster animation clip when `trigger_id` fires,
 /// using the humanoid `anim_library.mph` event track and `.jba` clip length.
-pub(crate) fn clip_trigger_times(
+/// Finds the seconds into a caster animation clip when `trigger_id` fires for
+/// a specific actor body type (e.g. `"bmn"`, `"bfn"`, `"bma"`), synthesizing
+/// built-in `*BEGIN` (`0`), `*END` (`1`), and `blendout` (`2`) notes when absent
+/// from `anim_library.mph`.
+pub(crate) fn clip_trigger_times_for_body(
     install: &tor_vfs::Install,
+    body_type: &str,
     clip_candidates: &[String],
     trigger_id: u32,
 ) -> Vec<f32> {
-    let folder = swtor_world::clips::body_folder(install, "bmn")
+    let folder = swtor_world::clips::body_folder(install, body_type)
+        .or_else(|| swtor_world::clips::body_folder(install, "bmn"))
         .unwrap_or_else(|| "/resources/anim/humanoid/bmnnew".to_string());
     let Some(lib) = swtor_world::clips::library(install, &folder) else {
         return Vec::new();
     };
     for clip_name in clip_candidates {
-        let Some(events) = lib.events_for(clip_name) else {
-            continue;
-        };
-        let fracs: Vec<f32> = events
-            .iter()
-            .filter(|ev| ev.id == trigger_id)
-            .map(|ev| ev.start.clamp(0.0, 1.0))
-            .collect();
-        if fracs.is_empty() {
-            continue;
-        }
         let jba_path = format!("{folder}/{}.jba", clip_name.trim_end_matches(".jba"));
         let length = install
             .read(&jba_path)
@@ -1038,9 +1033,33 @@ pub(crate) fn clip_trigger_times(
             .and_then(|bytes| fmt_swtor::jba::read(&bytes).ok())
             .map(|c| c.length)
             .unwrap_or(1.0);
-        return fracs.into_iter().map(|f| f * length).collect();
+        if let Some(events) = lib.events_for(clip_name) {
+            let fracs: Vec<f32> = events
+                .iter()
+                .filter(|ev| ev.id == trigger_id)
+                .map(|ev| ev.start.clamp(0.0, 1.0))
+                .collect();
+            if !fracs.is_empty() {
+                return fracs.into_iter().map(|f| f * length).collect();
+            }
+        }
+        // Synthesize built-in AnimMetadataSpec clip event IDs (0=*BEGIN, 1=*END, 2=blendout).
+        match trigger_id {
+            0 => return vec![0.0],
+            1 => return vec![length],
+            2 => return vec![(length * 0.85).max(0.0)],
+            _ => {}
+        }
     }
     Vec::new()
+}
+
+pub(crate) fn clip_trigger_times(
+    install: &tor_vfs::Install,
+    clip_candidates: &[String],
+    trigger_id: u32,
+) -> Vec<f32> {
+    clip_trigger_times_for_body(install, "bmn", clip_candidates, trigger_id)
 }
 
 pub(crate) fn clip_length(install: &tor_vfs::Install, clip_candidates: &[String]) -> Option<f32> {

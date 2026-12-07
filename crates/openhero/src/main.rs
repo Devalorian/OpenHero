@@ -98,6 +98,8 @@ mod creator;
 mod cursor_art;
 mod portrait;
 mod cast;
+#[allow(dead_code)]
+mod epp_runtime;
 mod spawner;
 mod story;
 use swtor_prep::combat::Refused;

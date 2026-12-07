@@ -103,7 +103,7 @@ pub struct FxRelevanceBudget {
 impl Default for FxRelevanceBudget {
     fn default() -> Self {
         Self {
-            tier: 4,
+            tier: 3,
             fx_limit_override: None,
             kp: DEFAULT_FX_PD_KP,
             kd: DEFAULT_FX_PD_KD,

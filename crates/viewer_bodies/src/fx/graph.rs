@@ -28,7 +28,38 @@ pub(super) enum FxEvent {
     ModelFaderRepeat(String),
     ModelFaderReverse(String),
     LostTarget(String),
+    AnimationNote(String),
     Tick(u32),
+}
+
+/// Evaluates HeroEngine's native `_fxStartIF` condition expression against
+/// the current FX instance state (supporting `!`, `==`, `!=`, `true`/`false`,
+/// and dynamic-data key lookups).
+pub(super) fn eval_start_if(expr: &str, inst: &FxInstance) -> bool {
+    let s = expr.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if let Some(inner) = s.strip_prefix('!') {
+        return !eval_start_if(inner, inst);
+    }
+    if s.eq_ignore_ascii_case("true") || s == "1" {
+        return true;
+    }
+    if s.eq_ignore_ascii_case("false") || s == "0" {
+        return false;
+    }
+    if let Some((lhs, rhs)) = s.split_once("!=") {
+        return lhs.trim().to_ascii_lowercase() != rhs.trim().to_ascii_lowercase();
+    }
+    if let Some((lhs, rhs)) = s.split_once("==") {
+        return lhs.trim().to_ascii_lowercase() == rhs.trim().to_ascii_lowercase();
+    }
+    // Check if named node/target is present on this instance.
+    if s.eq_ignore_ascii_case("HASTARGET") || s.eq_ignore_ascii_case("TARGET") {
+        return inst.target.is_some();
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -274,7 +305,11 @@ pub(super) fn trigger_matches(
                 src.eq_ignore_ascii_case(t)
             }
         }
-        (FxTrigger::OnAnimationNote, FxEvent::FxStart | FxEvent::Started(_)) => true,
+        (FxTrigger::OnAnimationNote, FxEvent::AnimationNote(note)) => {
+            let t = target_name.trim();
+            t.is_empty() || note.eq_ignore_ascii_case(t)
+        }
+        (FxTrigger::OnAnimationNote, FxEvent::FxStart) => target_name.trim().is_empty(),
         (FxTrigger::OnFxStop, FxEvent::Stopped(src)) => {
             let t = target_name.trim();
             if t.is_empty() {
@@ -1619,6 +1654,9 @@ pub fn step_fx_instances(
                 match action {
                     ActionKind::StartGroup(i) => {
                         let g = &spec.groups[i];
+                        if !eval_start_if(&g.start_if, &inst) {
+                            continue;
+                        }
                         if !g.name.is_empty() {
                             inst.events.push(FxEvent::Started(g.name.clone()));
                             if g.time_out > 0.0 {
@@ -2032,8 +2070,29 @@ pub fn step_fx_instances(
                     }
                     ActionKind::StopNode(name) => {
                         let key = name.to_ascii_lowercase();
+                        let hide_on_stop = inst
+                            .spec
+                            .emitters
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case(&name))
+                            .map(|e| e.hide_on_stop)
+                            .unwrap_or(true);
                         if let Some(ent) = inst.nodes.remove(&key) {
-                            commands.entity(ent).try_despawn();
+                            if hide_on_stop {
+                                commands.entity(ent).try_despawn();
+                            } else {
+                                // `NORMAL` emitter stop: halt further continuous spawning
+                                // while allowing living particles to finish their lifespan.
+                                commands.queue(move |world: &mut World| {
+                                    if let Ok(mut e) = world.get_entity_mut(ent) {
+                                        if let Some(mut ce) = e.get_mut::<FxContinuousEmitter>() {
+                                            ce.duration = ce.age;
+                                        } else {
+                                            e.despawn();
+                                        }
+                                    }
+                                });
+                            }
                             inst.movers.retain(|m| m.entity != ent);
                             inst.node_timeouts
                                 .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));

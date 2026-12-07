@@ -230,6 +230,7 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
+    pub start_if: String,
 }
 
 /// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
@@ -1189,29 +1190,53 @@ impl ResolvedFx {
         }
     }
 
-    /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
-    /// using actual runtime travel time, target range (in HeroEngine units), and
-    /// weapon crystal color.
-    pub fn apply_implicit_bindings(
+    /// Resolves all 12 `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
+    /// using actual runtime travel time, target range (in HeroEngine units), weapon crystal color,
+    /// and optional extended combat context (`effect_charges`, `melee_socket`, `ranged_socket`,
+    /// `result_number`, `trooper_ammo_type`, `seeker_droid_range_scale`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_implicit_bindings_full(
         &mut self,
         bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
         travel_time: Option<f32>,
         target_range_he: Option<f32>,
         weapon_color: Option<&str>,
+        effect_charges: Option<u32>,
+        melee_socket: Option<&str>,
+        ranged_socket: Option<&str>,
+        result_number: Option<u32>,
+        trooper_ammo_type: Option<&str>,
+        seeker_droid_range_scale: Option<f32>,
     ) {
         use fmt_swtor::gom::epp::ImplicitVar;
         let mut resolved_params = Vec::new();
         for (name, var) in bindings {
             match var {
+                ImplicitVar::EffectCharges => {
+                    if let Some(c) = effect_charges {
+                        resolved_params.push((name.clone(), c.to_string()));
+                    }
+                }
                 ImplicitVar::TargetRange => {
                     if let Some(r) = target_range_he.filter(|&r| r > 0.01) {
                         resolved_params.push((name.clone(), format!("{r:.3}")));
                     }
                 }
+                ImplicitVar::WeaponSocketMelee => {
+                    resolved_params.push((
+                        name.clone(),
+                        melee_socket.unwrap_or("rightweapon").to_string(),
+                    ));
+                }
+                ImplicitVar::WeaponSocketRanged => {
+                    resolved_params.push((
+                        name.clone(),
+                        ranged_socket.unwrap_or("fx_muzzle").to_string(),
+                    ));
+                }
                 ImplicitVar::ServerTravelTime => {
                     if let Some(t) = travel_time.filter(|&t| t > 0.01) {
                         resolved_params.push((name.clone(), format!("{t:.3}")));
-                        // Also apply directly to transformers and arcs when `@trDuration` is bound.
                         if name.to_ascii_lowercase().contains("trduration") {
                             for tr in &mut self.transformers {
                                 tr.duration = t;
@@ -1248,12 +1273,50 @@ impl ResolvedFx {
                         resolved_params.push((name.clone(), col.to_string()));
                     }
                 }
-                _ => {}
+                ImplicitVar::ResultNumber => {
+                    if let Some(rn) = result_number {
+                        resolved_params.push((name.clone(), rn.to_string()));
+                    }
+                }
+                ImplicitVar::TrooperAmmoType => {
+                    if let Some(ammo) = trooper_ammo_type {
+                        resolved_params.push((name.clone(), ammo.to_string()));
+                    }
+                }
+                ImplicitVar::SeekerDroidRangeScale => {
+                    if let Some(sc) = seeker_droid_range_scale {
+                        resolved_params.push((name.clone(), format!("{sc:.3}")));
+                    }
+                }
             }
         }
         if !resolved_params.is_empty() {
             self.apply_params(&resolved_params);
         }
+    }
+
+    /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
+    /// using actual runtime travel time, target range (in HeroEngine units), and
+    /// weapon crystal color.
+    pub fn apply_implicit_bindings(
+        &mut self,
+        bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
+        travel_time: Option<f32>,
+        target_range_he: Option<f32>,
+        weapon_color: Option<&str>,
+    ) {
+        self.apply_implicit_bindings_full(
+            bindings,
+            travel_time,
+            target_range_he,
+            weapon_color,
+            Some(1),
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
     }
 
     /// Applies optional `epp` `casterBone` / `targetBone` overrides to nodes
@@ -2209,6 +2272,7 @@ where
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
+            start_if: g.start_if.clone(),
         });
     }
 
