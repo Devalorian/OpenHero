@@ -250,6 +250,14 @@ pub(crate) fn update(
             close(&mut commands, g, &studio_entities);
             if let Some(pending) = pending_new_game.as_deref() {
                 let class = pending.0;
+                // A new character: it joins character select's list with its
+                // own copy of the look, and its story is saved as its own.
+                #[cfg(feature = "flash_hud")]
+                if let Some(look) = viewer_bodies::character_file()
+                    && let Some(id) = crate::charselect::register_created(&look, class)
+                {
+                    crate::story::set_toon(id);
+                }
                 commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
                 commands.insert_resource(crate::story::StoryTestRequest(class));
             }
@@ -582,10 +590,6 @@ fn save(
         Ok(()) => {
             g.log
                 .push(format!("character creator: saved {}", path.display()));
-            // A new character of the class being started joins character
-            // select's list, with its own copy of the look.
-            #[cfg(feature = "flash_hud")]
-            crate::charselect::register_created(&path);
         }
         Err(e) => {
             g.log

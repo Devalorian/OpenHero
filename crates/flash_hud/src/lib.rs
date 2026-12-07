@@ -1480,6 +1480,14 @@ impl FlashHud {
         let executor = NullExecutor::new();
         let navigator =
             NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
+        // Character select is laid out by Scaleform's measure of a clip, which
+        // leaves hidden children out: the selected row's collapsed status
+        // window would otherwise count its hidden 320-pixel text and stretch
+        // the row's end cap far to the left. The in-game HUD keeps Flash's.
+        ruffle_core::loader::SCALEFORM_VISIBLE_BOUNDS.store(
+            root_name == CHARACTER_SELECT_ROOT,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let root = game
             .movie(root_name)
             .ok_or_else(|| format!("{root_name} is not in the install"))?;

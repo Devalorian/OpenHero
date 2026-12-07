@@ -546,6 +546,7 @@ fn main() {
         )
         .add_systems(Update, charselect::hold_still.before(sync))
         .add_systems(Update, charselect::theme.before(MusicSet))
+        .add_systems(Update, charselect::autosave)
         .add_systems(Update, charselect::frame.after(sync).in_set(Stage::World));
     #[cfg(unix)]
     if let Some(socket_path) = control::socket_path_from_env() {

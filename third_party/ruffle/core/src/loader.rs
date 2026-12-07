@@ -3014,3 +3014,9 @@ pub fn upload_file<'gc>(
 /// Flash Player's order.
 pub static SCALEFORM_LOAD_ORDER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// When set, a clip's bounds (its `_width` and `_height`) leave out children
+/// that are not visible, as Scaleform measures them. Off by default, which is
+/// Flash Player's way: an invisible child still counts.
+pub static SCALEFORM_VISIBLE_BOUNDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

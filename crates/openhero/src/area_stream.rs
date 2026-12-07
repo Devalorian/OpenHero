@@ -1053,6 +1053,22 @@ pub(crate) fn choose_start(
         return;
     }
     match start_choice() {
+        // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees) with no taxi
+        // named: start at exactly that spot, as a saved character resumes
+        // where they were.
+        Some(AreaChoice { id, spawn: None })
+            if std::env::var("OPENHERO_TAXI").is_err()
+                && std::env::var("OPENHERO_SPAWN_AT").is_ok_and(|at| at.split(',').count() >= 3) =>
+        {
+            let at = std::env::var("OPENHERO_SPAWN_AT").unwrap_or_default();
+            let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let spawn = (v.len() >= 3).then(|| swtor_world::areas::TaxiPoint {
+                name: "saved spot".into(),
+                position: [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0],
+                rotation: [0.0, v.get(3).copied().unwrap_or(0.0), 0.0],
+            });
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
+        }
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
         Some(AreaChoice { id, spawn: None })

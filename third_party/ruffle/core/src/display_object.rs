@@ -1577,7 +1577,12 @@ pub trait TDisplayObject<'gc>:
         let mut bounds = *matrix * self.self_bounds(mode);
 
         if let Some(ctr) = self.as_container() {
+            let visible_only =
+                crate::loader::SCALEFORM_VISIBLE_BOUNDS.load(std::sync::atomic::Ordering::Relaxed);
             for child in ctr.iter_render_list() {
+                if visible_only && !child.visible() {
+                    continue;
+                }
                 let matrix = *matrix * child.base().matrix();
                 bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
             }

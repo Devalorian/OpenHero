@@ -910,7 +910,7 @@ pub(crate) fn prepare_missions(
     index.start(install.0.clone(), catalog.0.clone());
     if game.world.quests.is_empty()
         && let Some(text) =
-            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+            story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -937,8 +937,8 @@ pub(crate) fn tick_missions(
         // The saved log lives beside the settings, as it does for a
         // conversation, and is read here when no conversation opened first.
         if g.world.quests.is_empty()
-            && let Some(text) = input::settings_dir()
-                .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+            && let Some(text) = story::quests_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
         {
             let (log, bad) = sim::quests::Log::from_text(&text);
             g.world.quests = log;

@@ -546,12 +546,43 @@ fn task_line(missions: &swtor_world::quests::Missions, quest: u64, step: i64) ->
         .unwrap_or_else(|| "(no line)".into())
 }
 
+/// The saved character this run plays (`OPENHERO_TOON=<id>`, or the one
+/// the creator just made), whose quest log and place are kept apart from
+/// the others' in `characters/`.
+static TOON: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+pub(crate) fn current_toon() -> Option<u32> {
+    TOON.lock().ok().and_then(|t| *t).or_else(|| {
+        std::env::var("OPENHERO_TOON")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
+pub(crate) fn set_toon(id: u32) {
+    if let Ok(mut t) = TOON.lock() {
+        *t = Some(id);
+    }
+}
+
+/// Where the quest log is kept: the character's own `characters/<id>.quests`
+/// when a saved character is played, else `quests.txt` beside the settings.
+pub(crate) fn quests_path() -> Option<std::path::PathBuf> {
+    let dir = input::settings_dir()?;
+    Some(match current_toon() {
+        Some(id) => dir.join("characters").join(format!("{id}.quests")),
+        None => dir.join("quests.txt"),
+    })
+}
+
 /// Writes the quest log beside the settings, as conversations read it.
 pub(crate) fn save_quests(game: &mut Game) {
-    let Some(dir) = input::settings_dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    if let Err(e) = std::fs::write(dir.join("quests.txt"), game.world.quests.to_text()) {
-        game.log.push(format!("quests.txt not saved: {e}"));
+    let Some(path) = quests_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, game.world.quests.to_text()) {
+        game.log.push(format!("{} not saved: {e}", path.display()));
     }
 }
 
@@ -587,6 +618,11 @@ pub(crate) fn restart_into_with_creator(
     if let Some(record) = player {
         command.env("OPENHERO_PLAYER", record);
     }
+    // The saved character it is, so its quests and place are its own.
+    match current_toon() {
+        Some(id) => command.env("OPENHERO_TOON", id.to_string()),
+        None => command.env_remove("OPENHERO_TOON"),
+    };
     // The story picks its own area and spot, and starts clean.
     for key in [
         "OPENHERO_AREA",

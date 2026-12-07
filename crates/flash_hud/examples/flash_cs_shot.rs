@@ -62,6 +62,17 @@ fn main() -> Result<(), String> {
     for _ in 0..30 {
         hud.tick(step);
     }
+    // The selected row's layout, as the movie measures it.
+    let slot = "_global.CharacterSelect.SelectionPanel.m_selectionPanelInstance.m_currentSlot";
+    let status = format!("{slot}.m_statusWindow");
+    let play = format!("{status}.m_btnTxtStatus");
+    eprintln!("status window getWidth -> {:?}", hud.call(&status, "getWidth", vec![]));
+    eprintln!("play button getWidth -> {:?}", hud.call(&play, "getWidth", vec![]));
+    eprintln!("play button getBackgroundWidth -> {:?}", hud.call(&play, "getBackgroundWidth", vec![]));
+    for name in ["_x", "_width", "_xscale"] {
+        eprintln!("endcap {name} = {:?}", hud.get(&format!("{slot}.m_endcap"), name));
+    }
+    eprintln!("status clip _width = {:?}", hud.get(&format!("{status}.m_movieClip"), "_width"));
     for (name, count) in hud.calls() {
         eprintln!("call {name} x{count}");
     }

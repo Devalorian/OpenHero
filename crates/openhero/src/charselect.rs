@@ -69,6 +69,10 @@ pub(crate) struct Toon {
     pub planet: String,
     pub look: Option<PathBuf>,
     pub played: u64,
+    /// Where they were last: the area, and the spot as
+    /// `OPENHERO_SPAWN_AT` takes it (`x,y,z` metres). None until played.
+    pub area: Option<String>,
+    pub at: Option<String>,
 }
 
 impl Toon {
@@ -92,6 +96,9 @@ impl Toon {
         if let Some(look) = &self.look {
             out.push_str(&format!("look {}\n", look.display()));
         }
+        if let (Some(area), Some(at)) = (&self.area, &self.at) {
+            out.push_str(&format!("area {area}\nat {at}\n"));
+        }
         out
     }
 
@@ -104,6 +111,8 @@ impl Toon {
             planet: String::new(),
             look: None,
             played: 0,
+            area: None,
+            at: None,
         };
         for line in text.lines() {
             let line = line.trim();
@@ -119,6 +128,8 @@ impl Toon {
                 "planet" => toon.planet = value.to_string(),
                 "look" if !value.is_empty() => toon.look = Some(PathBuf::from(value)),
                 "played" => toon.played = value.parse().unwrap_or(0),
+                "area" if !value.is_empty() => toon.area = Some(value.to_string()),
+                "at" if !value.is_empty() => toon.at = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -195,6 +206,8 @@ pub(crate) fn roster() -> Vec<Toon> {
             planet: "Tython".into(),
             look: Some(look),
             played: now(),
+            area: None,
+            at: None,
         };
         save(&toon);
         toons.push(toon);
@@ -232,23 +245,18 @@ fn delete(toon: &Toon) {
 }
 
 /// Adds the look the character creator just saved (`saved`) as a new
-/// character of the class being started, with its own copy of the look.
-pub(crate) fn register_created(saved: &Path) {
-    let Some(dir) = roster_dir() else { return };
-    let class = std::env::var("OPENHERO_STORY")
-        .or_else(|_| std::env::var("OPENHERO_CLASS"))
-        .map(|c| c.trim().to_ascii_lowercase())
-        .ok()
-        .filter(|c| CLASSES.iter().any(|i| i.key == c))
-        .unwrap_or_else(|| "jedi_knight".into());
+/// character of `class`, with its own copy of the look. Answers its id.
+pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
+    let dir = roster_dir()?;
+    let class = if CLASSES.iter().any(|i| i.key == class) { class } else { "jedi_knight" };
     let toons = roster();
     let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
     let look = dir.join(format!("{id}.look"));
     if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(saved, &look).is_err() {
         eprintln!("character select: could not keep {}", saved.display());
-        return;
+        return None;
     }
-    let info = class_info(&class);
+    let info = class_info(class);
     let same = toons.iter().filter(|t| t.class == class).count();
     let name = if same == 0 {
         info.label.to_string()
@@ -258,12 +266,75 @@ pub(crate) fn register_created(saved: &Path) {
     save(&Toon {
         id,
         name,
-        class,
+        class: class.to_string(),
         level: 1,
         planet: info.planet.to_string(),
         look: Some(look),
         played: now(),
+        area: None,
+        at: None,
     });
+    Some(id)
+}
+
+/// While a saved character plays, where they are is written to their file
+/// every few seconds, so Play brings them back there.
+pub(crate) fn autosave(
+    time: Res<Time>,
+    area: Option<Res<viewer::AreaPlay>>,
+    bodies: Query<(&crate::Body, &GlobalTransform)>,
+    mut last: Local<f32>,
+) {
+    if active() {
+        return;
+    }
+    let Some(id) = crate::story::current_toon() else { return };
+    if time.elapsed_secs() - *last < 5.0 {
+        return;
+    }
+    *last = time.elapsed_secs();
+    let (Some(area), Some((_, body))) = (area, bodies.iter().find(|(b, _)| b.0 == crate::PLAYER)) else {
+        return;
+    };
+    let Some(mut toon) = roster().into_iter().find(|t| t.id == id) else { return };
+    let p = body.translation();
+    toon.area = Some(area.id.clone());
+    toon.at = Some(format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
+    toon.played = now();
+    save(&toon);
+}
+
+/// Starts a second viewer playing `toon`: where they were last, with their
+/// quest log, or at the start of their class story when they have not
+/// played yet.
+fn launch(toon: &Toon) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_STORY",
+        "OPENHERO_CHARSELECT_TOON",
+        "OPENHERO_CREATE",
+        "OPENHERO_PLAYER",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("OPENHERO_TOON", toon.id.to_string());
+    command.env("OPENHERO_CLASS", &toon.class);
+    if let Some(record) = toon.record() {
+        command.env("OPENHERO_PLAYER", record);
+    }
+    match (&toon.area, &toon.at) {
+        (Some(area), Some(at)) => {
+            command.env("OPENHERO_AREA", area);
+            command.env("OPENHERO_SPAWN_AT", at);
+        }
+        _ => {
+            command.env("OPENHERO_STORY", &toon.class);
+        }
+    }
+    command.spawn().is_ok()
 }
 
 /// Whether this run is the front end's character select.
@@ -519,9 +590,10 @@ pub(crate) fn act(
                 let mut played = toon.clone();
                 played.played = now();
                 save(&played);
-                let record = toon.record();
-                if crate::story::restart_into(&mut game, &toon.class, record.as_deref()) {
+                if launch(toon) {
                     exit.write(AppExit::Success);
+                } else {
+                    game.menu.note = "Could not start the game.".into();
                 }
             }
             "ccsCreate" | "create" => {
@@ -628,8 +700,11 @@ pub(crate) fn frame(
     // From chest height, the head near the top of the picture and the
     // body cut at mid-thigh.
     let chest = feet + Vec3::Y * 1.3;
-    let at = chest + ahead * 2.1 + Vec3::Y * 0.05;
-    let look = chest + Vec3::Y * 0.02 + right * 0.15;
+    // Close, and a little round to their left, so they are seen slightly
+    // three-quarter on with the head and shoulders large, as SWTOR does.
+    let side = Quat::from_rotation_y(-20f32.to_radians()) * ahead;
+    let at = chest + side * 1.5 + Vec3::Y * 0.1;
+    let look = chest + Vec3::Y * 0.05 + right * 0.1;
     *eye = Transform::from_translation(at).looking_at(look, Vec3::Y);
     let lamp = chest + ahead * 2.2 + right * 1.6 + Vec3::Y * 1.3;
     let aim = Transform::from_translation(lamp).looking_at(chest, Vec3::Y);
