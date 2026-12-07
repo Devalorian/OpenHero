@@ -113,6 +113,8 @@ use viewer_music::*;
 use viewer_talk::*;
 
 #[cfg(feature = "flash_hud")]
+mod charselect;
+#[cfg(feature = "flash_hud")]
 mod flash;
 mod grass;
 mod loading_screen;
@@ -182,6 +184,10 @@ fn main() {
         return;
     }
 
+    // Before anything reads the environment: a plain run opens on
+    // character select, standing the last played character on their ship.
+    #[cfg(feature = "flash_hud")]
+    charselect::prepare();
     ship_demo();
     apply_defaults();
     let shot = std::env::var("OPENHERO_SHOT").ok();
@@ -532,7 +538,15 @@ fn main() {
     );
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
-        .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
+        .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud))
+        .init_resource::<charselect::CharSelect>()
+        .add_systems(
+            Update,
+            (charselect::feed, charselect::act, charselect::shot).chain().in_set(Stage::Hud),
+        )
+        .add_systems(Update, charselect::hold_still.before(sync))
+        .add_systems(Update, charselect::theme.before(MusicSet))
+        .add_systems(Update, charselect::frame.after(sync).in_set(Stage::World));
     #[cfg(unix)]
     if let Some(socket_path) = control::socket_path_from_env() {
         app.add_plugins(control::ControlPlugin { socket_path });

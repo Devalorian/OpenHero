@@ -4,6 +4,9 @@
 //! a decompiler.
 //!
 //! cargo run --release -p fmt_swtor --example as2sigs -- <movie.gfx|swf> <filter>[,<filter>...]
+//!
+//! `AS2_FULL=1` lists every other action too (`<Add>`, `<If(..)>`, ...), to
+//! follow arithmetic such as an index into `arguments`.
 
 use swf::avm1::types::{Action, Value};
 
@@ -58,7 +61,12 @@ impl<'a> Scan<'a> {
                 Action::DefineFunction2(f) => {
                     self.function(f.name, f.params.iter().map(|p| p.name).collect(), f.actions, &pushed, depth);
                 }
-                _ => {}
+                other => {
+                    if std::env::var_os("AS2_FULL").is_some() {
+                        let text = format!("{other:?}");
+                        pushed.push(format!("<{}>", text.chars().take(70).collect::<String>()));
+                    }
+                }
             }
         }
         pushed

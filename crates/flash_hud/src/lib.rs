@@ -101,6 +101,11 @@ pub fn load_game_ttf(
 const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManager";
 /// The HUD's event hub: `dispatchInvokeEvent(name, [args])`.
 const INVOKES: &str = "api.invokes";
+/// The in-game HUD's root movie.
+pub const HUD_ROOT: &str = "ui_hud";
+/// The front end's character select: the character list, Play, Create,
+/// Delete and the origin stories, over the 3D scene behind it.
+pub const CHARACTER_SELECT_ROOT: &str = "bwaui_character_select";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 /// Live OpenHero option values mirrored into SWTOR's `PreferencesWindow`
@@ -695,7 +700,60 @@ pub const FORWARDED: &[&str] = &[
     "cmdSetCrewSkillsWindowEnabled",
     "cmdPlaySound",
     "cmdSetMiniMapZoom",
+    // Character select (`bwaui_character_select`): pick, Play, Create,
+    // Delete and Quit.
+    "cssSelect",
+    "login",
+    "ccsCreate",
+    "create",
+    "cssDelete",
+    "quitgame",
+    "cssShardSelect",
+    "cmdShowCinimaticsDialog",
+    "ccsRotate",
 ];
+
+/// What the front end's character select asks the game for besides its
+/// list of characters: the account's slots, the legacy name and the eight
+/// origin stories. The host sets it ([`set_front_end`]) before the list.
+#[derive(Debug, Clone, Default)]
+pub struct FrontEnd {
+    /// The legacy's surname ("Fuwar" shows as THE FUWAR LEGACY).
+    pub legacy: String,
+    /// How many characters the account has, and may have.
+    pub characters: u32,
+    pub max_characters: u32,
+    /// Each origin story's icon under `gfx/icons/larger/` and whether it
+    /// was finished, in the panel's order.
+    pub stories: Vec<(String, bool)>,
+}
+
+static FRONT_END: std::sync::Mutex<Option<FrontEnd>> = std::sync::Mutex::new(None);
+
+/// Sets what character select is told about the account.
+pub fn set_front_end(front: FrontEnd) {
+    if let Ok(mut slot) = FRONT_END.lock() {
+        *slot = Some(front);
+    }
+}
+
+fn front_end() -> FrontEnd {
+    FRONT_END.lock().ok().and_then(|f| f.clone()).unwrap_or_default()
+}
+
+static ROOT: std::sync::Mutex<&'static str> = std::sync::Mutex::new(HUD_ROOT);
+
+/// Which root movie the next HUD starts: [`HUD_ROOT`] unless the host asks
+/// for another, such as [`CHARACTER_SELECT_ROOT`] for the front end.
+pub fn use_root(root: &'static str) {
+    if let Ok(mut slot) = ROOT.lock() {
+        *slot = root;
+    }
+}
+
+fn chosen_root() -> &'static str {
+    ROOT.lock().map(|r| *r).unwrap_or(HUD_ROOT)
+}
 
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -748,6 +806,31 @@ impl Bridge {
             "cmdUseAbility" | "cmdUseQckLink" => Value::Bool(true),
             "getsInConversation" => Value::Bool(self.in_conversation),
             "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
+            // Character select. The account's slots, as six numbers: on this
+            // server and in all, the characters and the most allowed, then
+            // the active ones here and in all.
+            "GetsMaxCharacters" | "getsMaxCharacters" => {
+                let f = front_end();
+                let (n, max) = (f64::from(f.characters), f64::from(f.max_characters.max(1)));
+                Value::List(vec![
+                    Value::Number(n),
+                    Value::Number(max),
+                    Value::Number(n),
+                    Value::Number(max),
+                    Value::Number(n),
+                    Value::Number(n),
+                ])
+            }
+            "getsLegacySurname" => Value::String(front_end().legacy),
+            // The origin stories: icon and finished, in turn.
+            "cmdGetClassStoryCompletionData" => Value::List(
+                front_end()
+                    .stories
+                    .into_iter()
+                    .flat_map(|(icon, done)| [Value::String(icon), Value::Bool(done)])
+                    .collect(),
+            ),
+            "GetRotHCEnabled" | "cssIsCharacterLoggedIn" => Value::Bool(false),
             "cmdGuiNumberOfComponentsToLoad" => {
                 self.to_load = number(0).map(|n| n as u32);
                 Value::Undefined
@@ -1299,7 +1382,32 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, None)
+        Self::new_internal(install, width, height, font_swf, None, chosen_root())
+    }
+
+    /// Start another of the game's root movies instead of the HUD: the
+    /// front end's `bwaui_character_select` (see [`CHARACTER_SELECT_ROOT`]).
+    /// It answers the game's calls the way the HUD does.
+    pub fn new_root(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(install, width, height, font_swf, None, root)
+    }
+
+    /// [`FlashHud::new_root`] on the host's shared `wgpu` device.
+    pub fn new_root_with_shared_gpu(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        gpu: SharedGpu,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(install, width, height, font_swf, Some(gpu), root)
     }
 
     /// Start the HUD on a host-provided shared `wgpu` device so rendered
@@ -1311,7 +1419,7 @@ impl FlashHud {
         font_swf: Option<Vec<u8>>,
         gpu: SharedGpu,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, Some(gpu))
+        Self::new_internal(install, width, height, font_swf, Some(gpu), chosen_root())
     }
 
     fn new_internal(
@@ -1320,9 +1428,21 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
         shared_gpu: Option<SharedGpu>,
+        root_name: &str,
     ) -> Result<Self, String> {
-        let game = GameData::new(install);
-        install_hooks(&game)?;
+        // The player's file, text and picture hooks are process-wide, so a
+        // second root (character select, then the HUD) shares the first
+        // one's game data rather than failing.
+        static HOOKED: std::sync::OnceLock<Arc<GameData>> = std::sync::OnceLock::new();
+        let game = match HOOKED.get() {
+            Some(game) => game.clone(),
+            None => {
+                let game = GameData::new(install);
+                install_hooks(&game)?;
+                let _ = HOOKED.set(game.clone());
+                game
+            }
+        };
 
         let (width, height) = (width.max(1), height.max(1));
         let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
@@ -1360,10 +1480,12 @@ impl FlashHud {
         let executor = NullExecutor::new();
         let navigator =
             NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
-        let root = game.movie("ui_hud").ok_or("ui_hud is not in the install")?;
-        let url = format!("file://{}/ui_hud.swf", base.display());
+        let root = game
+            .movie(root_name)
+            .ok_or_else(|| format!("{root_name} is not in the install"))?;
+        let url = format!("file://{}/{root_name}.swf", base.display());
         let movie = ruffle_core::tag_utils::SwfMovieData::from_data(&root, url, None, None)
-            .map_err(|e| format!("ui_hud did not read: {e}"))?;
+            .map_err(|e| format!("{root_name} did not read: {e}"))?;
 
         let bridge = Rc::new(RefCell::new(Bridge {
             game: game.clone(),

@@ -1,0 +1,679 @@
+//! The front end's character select, as SWTOR shows it: the game's own
+//! `bwaui_character_select` movie (the character list, Play, Create,
+//! Delete, the origin stories and the button bar) over the chosen
+//! character standing aboard their class's ship.
+//!
+//! A run that names no area, story or other direct entry opens here instead
+//! of the testing main menu (`OPENHERO_CHARSELECT=0` turns it off). Each
+//! character is a file in the settings folder's `characters/`:
+//!
+//! ```text
+//! name Vekra
+//! class bounty_hunter
+//! level 1
+//! planet Hutta
+//! look C:/.../characters/2.look
+//! played 1765100000
+//! ```
+//!
+//! Play starts the character's class story wearing their look; Create runs
+//! the New Game flow (class, then the character creator), whose save adds
+//! the character here ([`register_created`]); Delete removes the file.
+//! Choosing a character on another class's ship restarts into that ship.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bevy::prelude::*;
+use flash_hud::Value;
+
+use crate::flash::Overlay;
+use crate::{Game, MainCamera};
+
+/// One playable class: its data key, how it is named, the area of its
+/// ship, its origin-story icon (under `gfx/icons/larger/`), where its story
+/// starts, and whether it is the Republic's.
+pub(crate) struct ClassInfo {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub ship: &'static str,
+    pub icon: &'static str,
+    pub planet: &'static str,
+    pub republic: bool,
+}
+
+/// The eight classes in the Origin Stories panel's order.
+pub(crate) const CLASSES: [ClassInfo; 8] = [
+    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true },
+    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true },
+    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true },
+    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true },
+    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false },
+    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false },
+    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false },
+    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false },
+];
+
+pub(crate) fn class_info(key: &str) -> &'static ClassInfo {
+    CLASSES.iter().find(|c| c.key == key).unwrap_or(&CLASSES[0])
+}
+
+/// One saved character.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Toon {
+    pub id: u32,
+    pub name: String,
+    pub class: String,
+    pub level: u32,
+    pub planet: String,
+    pub look: Option<PathBuf>,
+    pub played: u64,
+}
+
+impl Toon {
+    fn info(&self) -> &'static ClassInfo {
+        class_info(&self.class)
+    }
+
+    /// The look record the player wears (`look:<file>`), when there is one.
+    pub fn record(&self) -> Option<String> {
+        self.look
+            .as_ref()
+            .filter(|p| p.is_file())
+            .map(|p| format!("{}{}", viewer_bodies::LOOK_PREFIX, p.display()))
+    }
+
+    fn write(&self) -> String {
+        let mut out = format!(
+            "name {}\nclass {}\nlevel {}\nplanet {}\nplayed {}\n",
+            self.name, self.class, self.level, self.planet, self.played
+        );
+        if let Some(look) = &self.look {
+            out.push_str(&format!("look {}\n", look.display()));
+        }
+        out
+    }
+
+    fn read(id: u32, text: &str) -> Option<Toon> {
+        let mut toon = Toon {
+            id,
+            name: String::new(),
+            class: "jedi_knight".into(),
+            level: 1,
+            planet: String::new(),
+            look: None,
+            played: 0,
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.trim();
+            match key {
+                "name" => toon.name = value.to_string(),
+                "class" => toon.class = value.to_string(),
+                "level" => toon.level = value.parse().unwrap_or(1),
+                "planet" => toon.planet = value.to_string(),
+                "look" if !value.is_empty() => toon.look = Some(PathBuf::from(value)),
+                "played" => toon.played = value.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if toon.name.is_empty() {
+            toon.name = toon.info().label.to_string();
+        }
+        if toon.planet.is_empty() {
+            toon.planet = toon.info().planet.to_string();
+        }
+        Some(toon)
+    }
+
+    /// The fourteen values the movie's `createCharacterButtons` reads for
+    /// one character: name, id, Republic or not, where they are, the class
+    /// icon, level, the "Level n Class" line, refundable, boosted, needs a
+    /// new name, origin server, active, pending, and origin season.
+    fn row(&self) -> Vec<Value> {
+        let info = self.info();
+        vec![
+            Value::String(self.name.clone()),
+            Value::Number(f64::from(self.id)),
+            Value::Bool(info.republic),
+            Value::String(self.planet.clone()),
+            Value::String(format!("larger/{}", info.icon)),
+            Value::Number(f64::from(self.level)),
+            Value::String(format!("Level {} {}", self.level, info.label)),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::String(String::new()),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(false),
+        ]
+    }
+}
+
+/// The folder the characters are kept in.
+fn roster_dir() -> Option<PathBuf> {
+    input::settings_dir().map(|d| d.join("characters"))
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Every saved character, the last played first. The look the character
+/// creator saved before there was a roster becomes the first character.
+pub(crate) fn roster() -> Vec<Toon> {
+    let Some(dir) = roster_dir() else { return vec![] };
+    let mut toons: Vec<Toon> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
+                return None;
+            }
+            let id: u32 = path.file_stem()?.to_str()?.parse().ok()?;
+            Toon::read(id, &std::fs::read_to_string(&path).ok()?)
+        })
+        .collect();
+    if toons.is_empty()
+        && let Some(look) = viewer_bodies::character_file().filter(|p| p.is_file())
+    {
+        let toon = Toon {
+            id: 1,
+            name: "Hero".into(),
+            class: "jedi_knight".into(),
+            level: 1,
+            planet: "Tython".into(),
+            look: Some(look),
+            played: now(),
+        };
+        save(&toon);
+        toons.push(toon);
+    }
+    toons.sort_by(|a, b| b.played.cmp(&a.played).then(a.id.cmp(&b.id)));
+    toons
+}
+
+fn toon_path(id: u32) -> Option<PathBuf> {
+    roster_dir().map(|d| d.join(format!("{id}.toon")))
+}
+
+fn save(toon: &Toon) {
+    let Some(path) = toon_path(toon.id) else { return };
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, toon.write()));
+    if let Err(error) = written {
+        eprintln!("character select: {}: {error}", path.display());
+    }
+}
+
+fn delete(toon: &Toon) {
+    if let Some(path) = toon_path(toon.id) {
+        let _ = std::fs::remove_file(path);
+    }
+    // A look kept in the roster folder goes with its character; the
+    // creator's own `character.look` stays.
+    if let (Some(look), Some(dir)) = (&toon.look, roster_dir())
+        && look.starts_with(&dir)
+    {
+        let _ = std::fs::remove_file(look);
+    }
+}
+
+/// Adds the look the character creator just saved (`saved`) as a new
+/// character of the class being started, with its own copy of the look.
+pub(crate) fn register_created(saved: &Path) {
+    let Some(dir) = roster_dir() else { return };
+    let class = std::env::var("OPENHERO_STORY")
+        .or_else(|_| std::env::var("OPENHERO_CLASS"))
+        .map(|c| c.trim().to_ascii_lowercase())
+        .ok()
+        .filter(|c| CLASSES.iter().any(|i| i.key == c))
+        .unwrap_or_else(|| "jedi_knight".into());
+    let toons = roster();
+    let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let look = dir.join(format!("{id}.look"));
+    if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(saved, &look).is_err() {
+        eprintln!("character select: could not keep {}", saved.display());
+        return;
+    }
+    let info = class_info(&class);
+    let same = toons.iter().filter(|t| t.class == class).count();
+    let name = if same == 0 {
+        info.label.to_string()
+    } else {
+        format!("{} {}", info.label, same + 1)
+    };
+    save(&Toon {
+        id,
+        name,
+        class,
+        level: 1,
+        planet: info.planet.to_string(),
+        look: Some(look),
+        played: now(),
+    });
+}
+
+/// Whether this run is the front end's character select.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The character shown when the run started.
+static SHOWN: Mutex<Option<u32>> = Mutex::new(None);
+
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Commands the movie sent (`cssSelect`, `login`, `ccsCreate`, ...), which
+/// the HUD's command loop hands over here.
+static INBOX: Mutex<Vec<(String, Vec<Value>)>> = Mutex::new(Vec::new());
+
+/// Called by the HUD's command loop with each command it does not know.
+/// Answers whether it was character select's.
+pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
+    if !active() {
+        return false;
+    }
+    let ours = matches!(
+        name,
+        "cssSelect" | "login" | "ccsCreate" | "create" | "cssDelete" | "quitgame" | "cssShardSelect"
+    );
+    if ours && let Ok(mut inbox) = INBOX.lock() {
+        inbox.push((name.to_string(), args.to_vec()));
+    }
+    ours
+}
+
+/// Decides, before anything reads the environment, whether this run opens
+/// on character select, and if so stands the chosen character on their
+/// ship: `OPENHERO_AREA` is the ship, `OPENHERO_PLAYER` their look and
+/// `OPENHERO_CLASS` their class, and the HUD starts the character select
+/// movie instead of the in-game HUD.
+pub(crate) fn prepare() {
+    let off = std::env::var("OPENHERO_CHARSELECT")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"));
+    let hud_off = std::env::var("OPENHERO_FLASH_HUD").is_ok_and(|v| v.trim() == "0");
+    if off || hud_off || !crate::main_menu::MainMenuState::should_show_at_start() {
+        return;
+    }
+    let toons = roster();
+    let wanted: Option<u32> = std::env::var("OPENHERO_CHARSELECT_TOON")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    let toon = wanted
+        .and_then(|id| toons.iter().find(|t| t.id == id))
+        .or(toons.first());
+    let class = toon.map_or("jedi_knight", |t| t.class.as_str());
+    // SAFETY: this runs at the top of `main`, before the app (or anything
+    // else of ours) starts a thread that could read the environment.
+    unsafe {
+        std::env::set_var("OPENHERO_AREA", class_info(class).ship);
+        std::env::set_var("OPENHERO_CLASS", class);
+        if let Some(record) = toon.and_then(Toon::record) {
+            std::env::set_var("OPENHERO_PLAYER", record);
+        }
+    }
+    if let Ok(mut shown) = SHOWN.lock() {
+        *shown = toon.map(|t| t.id);
+    }
+    // The movie asks for the slots, the legacy and the origin stories as it
+    // loads, before the list is sent.
+    flash_hud::set_front_end(front_end(&toons));
+    flash_hud::use_root(flash_hud::CHARACTER_SELECT_ROOT);
+    ACTIVE.store(true, Ordering::Relaxed);
+    eprintln!(
+        "character select: {} character(s), showing {}",
+        toons.len(),
+        toon.map_or("none".to_string(), |t| format!("{} ({})", t.name, t.class))
+    );
+}
+
+/// What the movie has been told, so it is told once.
+#[derive(Resource, Default)]
+pub(crate) struct CharSelect {
+    fed: bool,
+    /// When the movie was fed, for `OPENHERO_CHARSELECT_SHOT`.
+    fed_at: Option<f32>,
+    shot: bool,
+}
+
+/// Gives the movie the account and its characters once it is ready.
+pub(crate) fn feed(
+    mut state: ResMut<CharSelect>,
+    overlay: Option<Res<Overlay>>,
+    time: Res<Time>,
+    load: Option<Res<crate::AreaLoad>>,
+) {
+    if state.fed || !active() || load.is_some() {
+        return;
+    }
+    let Some(overlay) = overlay else { return };
+    if !overlay.thread.status().ready {
+        return;
+    }
+    state.fed = true;
+    state.fed_at = Some(time.elapsed_secs());
+    send_roster(&overlay, &roster());
+}
+
+/// `OPENHERO_CHARSELECT_SHOT=<file.png>`: a picture of character select
+/// six seconds after it was filled, then the run ends; how the screen is
+/// checked with no one at the window.
+pub(crate) fn shot(
+    mut commands: Commands,
+    mut state: ResMut<CharSelect>,
+    time: Res<Time>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(path) = std::env::var("OPENHERO_CHARSELECT_SHOT") else { return };
+    let Some(at) = state.fed_at else { return };
+    let waited = time.elapsed_secs() - at;
+    if !state.shot && waited > 6.0 {
+        state.shot = true;
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(bevy::render::view::screenshot::save_to_disk(path));
+    }
+    if waited > 8.0 {
+        exit.write(AppExit::Success);
+    }
+}
+
+/// The account as the movie is told it: the legacy is named after the
+/// first character made, as SWTOR asks for it then.
+fn front_end(toons: &[Toon]) -> flash_hud::FrontEnd {
+    let legacy = toons
+        .iter()
+        .min_by_key(|t| t.id)
+        .map_or_else(|| "OpenHero".to_string(), |t| t.name.to_uppercase());
+    flash_hud::FrontEnd {
+        legacy,
+        characters: toons.len() as u32,
+        max_characters: 16,
+        stories: CLASSES.iter().map(|c| (c.icon.to_string(), false)).collect(),
+    }
+}
+
+fn send_roster(overlay: &Overlay, toons: &[Toon]) {
+    flash_hud::set_front_end(front_end(toons));
+    let rows: Vec<Value> = toons.iter().flat_map(Toon::row).collect();
+    overlay.thread.invoke("createCharacterButtons", rows);
+    overlay
+        .thread
+        .call("_global", "setShardName", vec![Value::String("OpenHero".into())]);
+    overlay.thread.invoke("guiLocaleStringTableLoaded", vec![]);
+    let shown = SHOWN.lock().ok().and_then(|s| *s);
+    if let Some(id) = shown {
+        overlay
+            .thread
+            .invoke("setSelectedCharacter", vec![Value::Number(f64::from(id))]);
+    }
+}
+
+fn number(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => Some(*n),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn text(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Restarts into character select showing `id`, on its ship.
+fn restart_showing(id: u32) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    command.env("OPENHERO_CHARSELECT_TOON", id.to_string());
+    for key in ["OPENHERO_AREA", "OPENHERO_PLAYER", "OPENHERO_CLASS", "OPENHERO_STORY"] {
+        command.env_remove(key);
+    }
+    command.spawn().is_ok()
+}
+
+/// Acts on what the player did in the movie.
+pub(crate) fn act(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    overlay: Option<Res<Overlay>>,
+    mut menu: ResMut<crate::main_menu::MainMenuState>,
+    mut players: Option<ResMut<viewer_bodies::TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if !active() {
+        return;
+    }
+    let inbox: Vec<(String, Vec<Value>)> = INBOX
+        .lock()
+        .map(|mut i| std::mem::take(&mut *i))
+        .unwrap_or_default();
+    for (name, args) in inbox {
+        let toons = roster();
+        match name.as_str() {
+            "cssSelect" => {
+                let Some(id) = number(args.first()).map(|n| n as u32) else { continue };
+                let shown = SHOWN.lock().ok().and_then(|s| *s);
+                if shown == Some(id) {
+                    continue;
+                }
+                let (Some(toon), current) = (
+                    toons.iter().find(|t| t.id == id),
+                    shown.and_then(|s| toons.iter().find(|t| t.id == s)),
+                ) else {
+                    continue;
+                };
+                let same_ship = current.is_some_and(|c| class_info(&c.class).ship == toon.info().ship);
+                if same_ship
+                    && let Some(players) = players.as_deref_mut()
+                    && let Some(record) = toon.record()
+                {
+                    // The same ship: only the body changes.
+                    let index = match players.slots.iter().position(|s| s.record == record) {
+                        Some(i) => i,
+                        None => {
+                            players.slots.push(viewer_bodies::TestSlot {
+                                label: toon.name.clone(),
+                                record,
+                                body: None,
+                            });
+                            game.menu.players.push(toon.name.clone());
+                            players.slots.len() - 1
+                        }
+                    };
+                    game.menu.player = index;
+                    commands.insert_resource(crate::PlayerModelRequest);
+                    if let Ok(mut s) = SHOWN.lock() {
+                        *s = Some(id);
+                    }
+                } else if restart_showing(id) {
+                    exit.write(AppExit::Success);
+                }
+            }
+            "login" => {
+                let name = text(args.first()).unwrap_or_default();
+                let shown = SHOWN.lock().ok().and_then(|s| *s);
+                let Some(toon) = toons
+                    .iter()
+                    .find(|t| t.name == name)
+                    .or_else(|| shown.and_then(|id| toons.iter().find(|t| t.id == id)))
+                else {
+                    continue;
+                };
+                let mut played = toon.clone();
+                played.played = now();
+                save(&played);
+                let record = toon.record();
+                if crate::story::restart_into(&mut game, &toon.class, record.as_deref()) {
+                    exit.write(AppExit::Success);
+                }
+            }
+            "ccsCreate" | "create" => {
+                // The New Game flow: pick a class, then the creator, whose
+                // save adds the character to this list.
+                menu.open = true;
+                menu.choosing_story = true;
+            }
+            "cssDelete" => {
+                let name = text(args.first()).unwrap_or_default();
+                if let Some(toon) = toons.iter().find(|t| t.name == name) {
+                    delete(toon);
+                    if let Some(overlay) = overlay.as_deref() {
+                        send_roster(overlay, &roster());
+                    }
+                }
+            }
+            "quitgame" => {
+                exit.write(AppExit::Success);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keeps the character standing where the ship put them while character
+/// select is up: no walking, no turning.
+pub(crate) fn hold_still(mut game: ResMut<Game>) {
+    if active() {
+        game.movement = (0.0, 0.0);
+    }
+}
+
+/// Films the character from the front, as SWTOR frames its character
+/// select: from chest height about two metres out, the body filling the
+/// picture from the knees up, a little left of the middle so the list
+/// beside them stays clear. Which way they face is read from the body
+/// itself: from the ankles to the toes.
+/// The light character select adds on the character: SWTOR's own key
+/// light for this screen (`SetCssDirectionalLight*` in the client), from
+/// in front and to the camera's left, above.
+#[derive(Component)]
+pub(crate) struct KeyLight;
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn frame(
+    mut commands: Commands,
+    mut bodies: Query<
+        (&viewer_bodies::SkinnedBody, &GlobalTransform, &mut Transform),
+        (Without<MainCamera>, Without<KeyLight>),
+    >,
+    joints: Query<&GlobalTransform, Without<MainCamera>>,
+    mut camera: Query<&mut Transform, (With<MainCamera>, Without<KeyLight>)>,
+    mut key: Query<&mut Transform, (With<KeyLight>, Without<MainCamera>)>,
+    mut held: Local<Option<(Vec3, Vec3)>>,
+) {
+    if !active() {
+        return;
+    }
+    let Ok(mut eye) = camera.single_mut() else { return };
+    // The player's body is the one no spawner placed.
+    let Some((body, root, mut placed)) = bodies.iter_mut().find(|(b, _, _)| b.spawner.is_none()) else {
+        return;
+    };
+    let joint = |name: &str| {
+        let at = body.set.skeleton.skeleton.iter().position(|b| b.name.eq_ignore_ascii_case(name))?;
+        joints.get(*body.joints.get(at)?).ok().map(GlobalTransform::translation)
+    };
+    let feet = root.translation();
+    let ahead = match (joint("LeftToe"), joint("RightToe"), joint("LeftAnkle"), joint("RightAnkle")) {
+        (Some(lt), Some(rt), Some(la), Some(ra)) => ((lt + rt) - (la + ra)).with_y(0.0).normalize_or_zero(),
+        _ => Vec3::ZERO,
+    };
+    // Once found, the framing holds still while the idle sways.
+    // Kept from the first frame on: the body is moved below, and reading
+    // its place again would move it again.
+    let (feet, ahead) = match *held {
+        Some((f, a)) => (f, a),
+        None if ahead != Vec3::ZERO => {
+            *held = Some((feet, ahead));
+            (feet, ahead)
+        }
+        _ => return,
+    };
+    // `OPENHERO_CHARSELECT_YAW=<degrees>` turns the framing about them.
+    let extra = std::env::var("OPENHERO_CHARSELECT_YAW")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(0.0)
+        .to_radians();
+    let ahead = Quat::from_rotation_y(extra) * ahead;
+    // Their right hand, which is the picture's left.
+    let right = Vec3::Y.cross(ahead).normalize_or(Vec3::X);
+    // SWTOR stands them out in the ship's hold, the way they came in well
+    // behind them: a few steps on from where the ship puts them
+    // (`OPENHERO_CHARSELECT_STEP=<metres>`). Where the ship puts them by
+    // default: how far is open differs from ship to ship.
+    let step = std::env::var("OPENHERO_CHARSELECT_STEP")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let feet = feet + ahead * step;
+    placed.translation = feet;
+    // From chest height, the head near the top of the picture and the
+    // body cut at mid-thigh.
+    let chest = feet + Vec3::Y * 1.3;
+    let at = chest + ahead * 2.1 + Vec3::Y * 0.05;
+    let look = chest + Vec3::Y * 0.02 + right * 0.15;
+    *eye = Transform::from_translation(at).looking_at(look, Vec3::Y);
+    let lamp = chest + ahead * 2.2 + right * 1.6 + Vec3::Y * 1.3;
+    let aim = Transform::from_translation(lamp).looking_at(chest, Vec3::Y);
+    match key.single_mut() {
+        Ok(mut t) => *t = aim,
+        Err(_) => {
+            commands.spawn((
+                SpotLight {
+                    intensity: 60_000.0,
+                    range: 12.0,
+                    outer_angle: 0.6,
+                    inner_angle: 0.3,
+                    shadow_maps_enabled: true,
+                    color: Color::srgb(1.0, 0.95, 0.88),
+                    ..default()
+                },
+                aim,
+                KeyLight,
+            ));
+        }
+    }
+}
+
+/// The front end's theme, "Clash of Destiny": the streamed
+/// `/resources/bnk2/streamed/128460524.wem`. It was the login music until
+/// Onslaught replaced it, so no event in the music bank names it any more;
+/// it is played by its source id.
+const THEME_SOURCE: u32 = 128_460_524;
+
+/// Plays the front end's theme instead of the ship's music while character
+/// select is up, over and over.
+pub(crate) fn theme(mut music: ResMut<viewer_music::MusicPlayer>) {
+    const LABEL: &str = "character select";
+    if !active() || music.bank.is_none() {
+        return;
+    }
+    if music.zone_label.as_deref() != Some(LABEL) {
+        // The ship's own music, or nothing yet: the theme takes over.
+        music.zone_label = Some(LABEL.into());
+        music.zone_tracks = vec![swtor_world::music::TrackSource {
+            stream_type: 1,
+            source_id: THEME_SOURCE,
+        }];
+        music.zone_index = 0;
+        music.resume_zone = true;
+    }
+}

@@ -1091,6 +1091,10 @@ fn pointer(
     let o = &mut *overlay;
     // Slot clicks and preference changes the HUD sent back.
     for (name, args) in o.thread.take_commands() {
+        // Character select's own (`cssSelect`, `login`, ...) go to it.
+        if crate::charselect::take_command(&name, &args) {
+            continue;
+        }
         let first = args.first().and_then(|v| match v {
             Value::Number(n) => Some(*n),
             Value::String(s) => s.parse::<f64>().ok(),

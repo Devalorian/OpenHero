@@ -579,9 +579,14 @@ fn save(
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&path, text));
     match written {
-        Ok(()) => g
-            .log
-            .push(format!("character creator: saved {}", path.display())),
+        Ok(()) => {
+            g.log
+                .push(format!("character creator: saved {}", path.display()));
+            // A new character of the class being started joins character
+            // select's list, with its own copy of the look.
+            #[cfg(feature = "flash_hud")]
+            crate::charselect::register_created(&path);
+        }
         Err(e) => {
             g.log
                 .push(format!("character creator: {}: {e}", path.display()));

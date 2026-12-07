@@ -25,6 +25,7 @@ pub struct Frame {
 enum Command {
     Invoke(String, Vec<Value>),
     Function(String, Vec<Value>),
+    Call(String, String, Vec<Value>),
     Ability(u32, crate::game::Ability),
     DynamicImage(String, crate::game::Image),
     Missions(f64, Vec<crate::panels::MissionEntry>),
@@ -250,6 +251,14 @@ impl HudThread {
             .send(Command::Function(name.to_string(), args));
     }
 
+    /// Call `method` on the movie's object at `path` (such as `_global`'s
+    /// `setShardName`), once the movie is ready.
+    pub fn call(&self, path: &str, method: &str, args: Vec<Value>) {
+        let _ = self
+            .commands
+            .send(Command::Call(path.to_string(), method.to_string(), args));
+    }
+
     /// Pass mouse input to the HUD.
     pub fn mouse(&self, input: crate::Mouse) {
         let _ = self.commands.send(Command::Mouse(input));
@@ -383,6 +392,10 @@ fn run(
                 }
                 Ok(Command::Function(name, args)) => {
                     hud.invoke_function(&name, args);
+                    discrete_event = true;
+                }
+                Ok(Command::Call(path, method, args)) => {
+                    hud.call(&path, &method, args);
                     discrete_event = true;
                 }
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
