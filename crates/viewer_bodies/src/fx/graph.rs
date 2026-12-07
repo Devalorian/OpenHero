@@ -373,6 +373,7 @@ pub fn spawn_fx(
     mut stops: ResMut<FxStops>,
     mut shake: ResMut<FxCameraShake>,
     mut sound_queue: ResMut<FxSoundQueue>,
+    game: Option<Res<Game>>,
     mut instances: Query<(Entity, &mut FxInstance)>,
     beams: Query<(Entity, &FxBeam)>,
     cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
@@ -388,13 +389,10 @@ pub fn spawn_fx(
                     if inst.sounds_fired {
                         for snd in &inst.spec.sounds {
                             if !snd.audio_stop_event.is_empty() {
-                                sound_queue.0.push(AttenuatedSoundEvent {
-                                    start_event: String::new(),
-                                    stop_event: snd.audio_stop_event.clone(),
-                                    gain: 0.0,
-                                    fade_in: 0.0,
-                                    fade_out: snd.fade_out_length,
-                                });
+                                sound_queue.0.push(AttenuatedSoundEvent::stop_only(
+                                    snd.audio_stop_event.clone(),
+                                    snd.fade_out_length,
+                                ));
                             }
                         }
                     }
@@ -472,13 +470,19 @@ pub fn spawn_fx(
             } else {
                 None
             };
-            for &(mag, dur) in &spec.camera_shakes {
-                shake.active.push(ActiveShake {
-                    age: 0.0,
-                    duration: dur.clamp(0.05, 2.5),
-                    magnitude: mag.clamp(0.05, 5.0),
-                    seed: (seed as f32) * 1.73,
-                });
+            let player_id = game
+                .as_deref()
+                .and_then(|g| g.world.units.first().map(|u| u.id));
+            for &(mag, dur, actor) in &spec.camera_shakes {
+                // Scope shake by `epp` `Actor`: `2 = Global` (always), `3 = Caster`, `4 = Target`.
+                let allowed = match actor {
+                    3 => player_id.is_none_or(|p| p == cue.caster),
+                    4 => player_id.is_none_or(|p| cue.target == Some(p)),
+                    _ => true,
+                };
+                if allowed {
+                    shake.active.push(ActiveShake::new(mag, dur, 0.0, actor, seed));
+                }
             }
             let start_delay = spec.instance_start_delay.max(0.0);
             let run_time = if let Some((chan_dur, chan_int)) = channel {
@@ -731,24 +735,47 @@ pub fn step_fx_instances(
             }
         }
         // Fire mid-ability combat grunt / bark voice cues into `FxSoundQueue`.
-        for (vc_evt, delay) in &inst.spec.voice_cues {
+        for (vc_evt, delay, actor_id, always_play) in &inst.spec.voice_cues {
             if prev_age <= *delay && inst.age > *delay {
+                let src_id = if *actor_id == 4 {
+                    inst.target.unwrap_or(inst.caster)
+                } else {
+                    inst.caster
+                };
+                let src_pos = bodies
+                    .iter()
+                    .find(|(_, b, _, _)| b.0 == src_id)
+                    .map(|(_, _, _, xf)| xf.translation());
                 sound_queue.0.push(AttenuatedSoundEvent {
                     start_event: vc_evt.clone(),
                     stop_event: String::new(),
                     gain: 0.9,
                     fade_in: 0.0,
                     fade_out: 0.0,
+                    is_3d: !*always_play,
+                    world_pos: src_pos,
+                    source_entity: Some(src_id),
+                    min_distance: 8.0,
+                    max_distance: 45.0,
+                    cutoff_distance: 55.0,
+                    volume_outside_cones: 1.0,
+                    delay: 0.0,
+                    always_play: *always_play,
                 });
             }
         }
         if !inst.sounds_fired && !inst.spec.sounds.is_empty() {
             inst.sounds_fired = true;
-            let src_pos = bodies
-                .iter()
-                .find(|(_, b, _, _)| b.0 == inst.caster)
-                .map(|(_, _, _, xf)| xf.translation());
             for snd in &inst.spec.sounds {
+                let src_id = match snd.attach_target {
+                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                    AttachTarget::Caster => inst.caster,
+                };
+                let src_xf = bodies
+                    .iter()
+                    .find(|(_, b, _, _)| b.0 == src_id)
+                    .map(|(_, _, _, xf)| *xf);
+                let src_pos = src_xf.map(|xf| xf.translation());
                 let mut gain = snd.volume.clamp(0.0, 2.0);
                 if snd.is_3d
                     && !snd.listener.eq_ignore_ascii_case("CAMERA")
@@ -768,6 +795,15 @@ pub fn step_fx_instances(
                         let span = (cut - snd.min_distance).max(1.0);
                         gain *= (1.0 - (dist - snd.min_distance) / span).clamp(0.0, 1.0);
                     }
+                    // Apply `_fxVolumeOutsideCones` when the listener lies behind the emitter's forward cone.
+                    if snd.volume_outside_cones < 0.999
+                        && let Some(xf) = src_xf
+                    {
+                        let to_cam = (cp - sp).normalize_or_zero();
+                        let fwd = xf.forward().as_vec3().normalize_or_zero();
+                        let cone_t = ((fwd.dot(to_cam) + 0.25) / 0.75).clamp(0.0, 1.0);
+                        gain *= snd.volume_outside_cones + (1.0 - snd.volume_outside_cones) * cone_t;
+                    }
                 }
                 if gain > 0.01 {
                     let size_mult = match snd.sound_size.trim().to_ascii_uppercase().as_str() {
@@ -783,6 +819,15 @@ pub fn step_fx_instances(
                         gain: (gain * size_mult).clamp(0.0, 2.0),
                         fade_in: snd.fade_in_length,
                         fade_out: snd.fade_out_length,
+                        is_3d: snd.is_3d && !snd.listener.eq_ignore_ascii_case("CAMERA"),
+                        world_pos: src_pos,
+                        source_entity: Some(src_id),
+                        min_distance: snd.min_distance,
+                        max_distance: snd.max_distance,
+                        cutoff_distance: snd.cutoff_distance,
+                        volume_outside_cones: snd.volume_outside_cones,
+                        delay: snd.start_delay.max(0.0),
+                        always_play: false,
                     });
                 }
             }
@@ -882,13 +927,10 @@ pub fn step_fx_instances(
                 if inst.sounds_fired {
                     for snd in &inst.spec.sounds {
                         if !snd.audio_stop_event.is_empty() {
-                            sound_queue.0.push(AttenuatedSoundEvent {
-                                start_event: String::new(),
-                                stop_event: snd.audio_stop_event.clone(),
-                                gain: 0.0,
-                                fade_in: 0.0,
-                                fade_out: snd.fade_out_length,
-                            });
+                            sound_queue.0.push(AttenuatedSoundEvent::stop_only(
+                                snd.audio_stop_event.clone(),
+                                snd.fade_out_length,
+                            ));
                         }
                     }
                 }

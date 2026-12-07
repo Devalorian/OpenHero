@@ -80,22 +80,115 @@ pub(super) fn ability_buff(id: AbilityId) -> Option<f32> {
 #[derive(Resource, Default)]
 pub struct FxStops(pub Vec<(EntityId, Option<AbilityId>)>);
 
-/// Active damped camera shake impulses from `epp::CAMERA_SHAKE`.
+/// Active camera shake instances driven by the `0xd000f534bd0c832d` algorithm
+/// (continuous 3D random-jitter decay and frequency-stepped 2D target lerp).
 #[derive(Resource, Default)]
 pub struct FxCameraShake {
     pub active: Vec<ActiveShake>,
     pub last_offset: Vec3,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ActiveShake {
     pub age: f32,
     pub duration: f32,
+    /// Authored amplitude in HeroEngine 10 m units (`0.005` = `5 cm`).
     pub magnitude: f32,
-    pub seed: f32,
+    /// Current decaying magnitude in HeroEngine 10 m units.
+    pub current_mag: f32,
+    /// Linear magnitude decay rate (`magnitude / duration`).
+    pub decay_rate: f32,
+    /// Frequency in Hz (`0.0` = continuous 3D random-jitter decay mode;
+    /// `> 0.0` = frequency-stepped 2D target-lerp mode).
+    pub frequency: f32,
+    /// Elapsed time within the current frequency step.
+    pub step_elapsed: f32,
+    /// Previous and current interpolated offset targets in metres.
+    pub prev_target: Vec3,
+    pub cur_target: Vec3,
+    pub current_offset: Vec3,
+    /// Actor scope (`2 = Global`, `3 = Caster`, `4 = Target`).
+    pub actor: u8,
+    /// Deterministic LCG state for per-frame random jitter draws.
+    pub rng_state: u32,
 }
 
-/// 3D-attenuated sound cues emitted by `_fx3DSoundList` / `_fxSoundList` nodes.
+impl ActiveShake {
+    pub fn new(magnitude: f32, duration: f32, frequency: f32, actor: u8, seed: u32) -> Self {
+        let dur = duration.clamp(0.05, 5.0);
+        // HeroEngine `Magnitude` is in 10 m units (`0.005` = 5 cm); clamp
+        // runaway values so camera offsets stay readable (`<= 0.5 m`).
+        let mag = magnitude.clamp(0.0005, 0.05);
+        Self {
+            age: 0.0,
+            duration: dur,
+            magnitude: mag,
+            current_mag: mag,
+            decay_rate: mag / dur,
+            frequency: frequency.max(0.0),
+            step_elapsed: 0.0,
+            prev_target: Vec3::ZERO,
+            cur_target: Vec3::ZERO,
+            current_offset: Vec3::ZERO,
+            actor,
+            rng_state: seed.wrapping_mul(1664525).wrapping_add(1013904223),
+        }
+    }
+
+    #[inline]
+    fn next_rand_unit(&mut self) -> f32 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(0x0003_43fd)
+            .wrapping_add(0x0026_9ec3);
+        let bits = (self.rng_state >> 16) & 0x7fff;
+        (bits as f32) / 32767.0
+    }
+}
+
+/// Steps one [`ActiveShake`] instance by `dt` seconds using the exact
+/// `0xd000f534bd0c832d` continuous 3D decay or frequency-stepped 2D mode.
+pub fn step_shake_instance(s: &mut ActiveShake, dt: f32) -> Vec3 {
+    const HE_TO_METRES: f32 = 10.0;
+    s.age += dt;
+    s.current_mag = (s.current_mag - s.decay_rate * dt).max(0.0);
+    let amp_m = s.current_mag * HE_TO_METRES;
+    if s.frequency <= 0.001 {
+        // Continuous 3D decay mode: draw three centered random floats scaled by
+        // decaying magnitude and linearly interpolate active offset toward it.
+        let jitter = Vec3::new(
+            (s.next_rand_unit() - 0.5) * amp_m,
+            (s.next_rand_unit() - 0.5) * amp_m,
+            (s.next_rand_unit() - 0.5) * amp_m,
+        );
+        let t = (dt * 24.0).clamp(0.0, 1.0);
+        s.current_offset = s.current_offset.lerp(jitter, t);
+    } else {
+        // Frequency-stepped 2D shake mode: draw a new 2D target every `1 / freq`
+        // seconds, lerp over `step_elapsed / period`, and ease to zero at the end.
+        let period = (1.0 / s.frequency).max(0.005);
+        s.step_elapsed += dt;
+        if s.step_elapsed >= period || s.cur_target == Vec3::ZERO {
+            s.step_elapsed %= period;
+            s.prev_target = s.cur_target;
+            if s.age + period >= s.duration {
+                s.cur_target = Vec3::ZERO;
+            } else {
+                s.cur_target = Vec3::new(
+                    (s.next_rand_unit() - 0.5) * amp_m,
+                    (s.next_rand_unit() - 0.5) * amp_m,
+                    0.0,
+                );
+            }
+        }
+        let frac = (s.step_elapsed / period).clamp(0.0, 1.0);
+        s.current_offset = s.prev_target.lerp(s.cur_target, frac);
+    }
+    s.current_offset
+}
+
+/// 3D-attenuated sound cues emitted by `_fx3DSoundList`, `_fxSoundList`,
+/// `PlaySound`, `PlayGrunt`, and `PlayBark`.
 #[derive(Resource, Default)]
 pub struct FxSoundQueue(pub Vec<AttenuatedSoundEvent>);
 
@@ -106,9 +199,39 @@ pub struct AttenuatedSoundEvent {
     pub gain: f32,
     pub fade_in: f32,
     pub fade_out: f32,
+    pub is_3d: bool,
+    pub world_pos: Option<Vec3>,
+    pub source_entity: Option<EntityId>,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub cutoff_distance: f32,
+    pub volume_outside_cones: f32,
+    pub delay: f32,
+    pub always_play: bool,
 }
 
-/// Applies active `epp::CAMERA_SHAKE` impulses as a damped micro-offset on the camera.
+impl AttenuatedSoundEvent {
+    pub fn stop_only(stop_event: String, fade_out: f32) -> Self {
+        Self {
+            start_event: String::new(),
+            stop_event,
+            gain: 0.0,
+            fade_in: 0.0,
+            fade_out,
+            is_3d: false,
+            world_pos: None,
+            source_entity: None,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            cutoff_distance: 0.0,
+            volume_outside_cones: 1.0,
+            delay: 0.0,
+            always_play: false,
+        }
+    }
+}
+
+/// Applies active `epp::CAMERA_SHAKE` impulses on the active 3D camera.
 pub fn apply_camera_shake(
     time: Res<Time>,
     mut shake: ResMut<FxCameraShake>,
@@ -116,20 +239,12 @@ pub fn apply_camera_shake(
 ) {
     let dt = time.delta_secs().min(0.05);
     let prev = shake.last_offset;
+    let mut offset = Vec3::ZERO;
     shake.active.retain_mut(|s| {
-        s.age += dt;
+        let delta = step_shake_instance(s, dt);
+        offset += delta;
         s.age < s.duration
     });
-    let mut offset = Vec3::ZERO;
-    for s in &shake.active {
-        let t = (s.age / s.duration.max(0.05)).clamp(0.0, 1.0);
-        let damp = (1.0 - t) * (1.0 - t);
-        let amp = (s.magnitude * 0.025).clamp(0.0, 0.14) * damp;
-        let phase = s.age * 42.0 + s.seed;
-        offset.x += phase.sin() * amp;
-        offset.y += (phase * 1.37).cos() * amp * 0.8;
-        offset.z += (phase * 0.73).sin() * amp * 0.5;
-    }
     if let Ok(mut cam_tf) = cams.single_mut() {
         cam_tf.translation += offset - prev;
     }

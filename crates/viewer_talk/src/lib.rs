@@ -623,12 +623,13 @@ fn scene_shakes(
             shake.active.retain(|s| s.duration < 30.0);
             continue;
         }
-        shake.active.push(viewer_bodies::fx::ActiveShake {
-            age: 0.0,
-            duration: seconds.clamp(0.05, 30.0),
-            magnitude: magnitude.clamp(0.05, 5.0),
-            seed: time.elapsed_secs() * 1.37,
-        });
+        shake.active.push(viewer_bodies::fx::ActiveShake::new(
+            magnitude,
+            seconds.clamp(0.05, 30.0),
+            0.0,
+            2,
+            (time.elapsed_secs() * 1000.0) as u32,
+        ));
     }
 }
 
@@ -636,13 +637,7 @@ fn scene_shakes(
 /// `Stop_` twin ends, or a stop.
 fn scene_sound(event: &str, stop: bool) -> viewer_bodies::fx::AttenuatedSoundEvent {
     if stop {
-        viewer_bodies::fx::AttenuatedSoundEvent {
-            start_event: String::new(),
-            stop_event: event.to_string(),
-            gain: 0.0,
-            fade_in: 0.0,
-            fade_out: 0.4,
-        }
+        viewer_bodies::fx::AttenuatedSoundEvent::stop_only(event.to_string(), 0.4)
     } else {
         viewer_bodies::fx::AttenuatedSoundEvent {
             start_event: event.to_string(),
@@ -650,6 +645,15 @@ fn scene_sound(event: &str, stop: bool) -> viewer_bodies::fx::AttenuatedSoundEve
             gain: 1.0,
             fade_in: 0.0,
             fade_out: 0.4,
+            is_3d: false,
+            world_pos: None,
+            source_entity: None,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            cutoff_distance: 0.0,
+            volume_outside_cones: 1.0,
+            delay: 0.0,
+            always_play: true,
         }
     }
 }

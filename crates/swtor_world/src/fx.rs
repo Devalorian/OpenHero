@@ -880,6 +880,8 @@ pub struct ResolvedSound {
     pub min_distance: f32,
     pub max_distance: f32,
     pub cutoff_distance: f32,
+    /// Attenuation multiplier outside the directional sound cone (`_fxVolumeOutsideCones`).
+    pub volume_outside_cones: f32,
 }
 
 /// All visual components and scene-graph rules resolved from one `.fxspec` file.
@@ -932,12 +934,13 @@ pub struct ResolvedFx {
     pub model_faders: Vec<ResolvedModelFader>,
     pub sub_spawners: Vec<ResolvedSubFxSpawner>,
     pub sounds: Vec<ResolvedSound>,
-    /// Camera shake cues `(magnitude, duration_sec)` from `epp::CAMERA_SHAKE`.
-    pub camera_shakes: Vec<(f32, f32)>,
+    /// Camera shake cues `(magnitude, duration_sec, actor_role_id)` from `epp::CAMERA_SHAKE`.
+    /// `actor_role_id`: `2 = Global`, `3 = Caster`, `4 = Target`.
+    pub camera_shakes: Vec<(f32, f32, u8)>,
     /// Mid-ability weapon state cues `(epp_kind, delay_sec)` (`DRAW`/`STOW`/`TURN_ON`/`TURN_OFF`/`POP_OUT`/`POP_IN`).
     pub weapon_events: Vec<(i64, f32)>,
-    /// Combat grunt / bark cues `(wwise_event_name, delay_sec)` from `PLAY_GRUNT` / `PLAY_BARK`.
-    pub voice_cues: Vec<(String, f32)>,
+    /// Combat grunt / bark cues `(wwise_event_name, delay_sec, actor_role_id, always_play)` from `PLAY_GRUNT` / `PLAY_BARK`.
+    pub voice_cues: Vec<(String, f32, u8, bool)>,
     /// Weighted random target-bone choices from `epp::ROLL` (`varTargetBone`).
     pub rolled_target_bones: Vec<(String, i64)>,
 }
@@ -959,6 +962,53 @@ impl ResolvedFx {
                         && d > 0.0
                     {
                         self.instance_start_delay += d;
+                    }
+                }
+                "@audio" => {
+                    let (start_ev, stop_ev) = match val.split_once(',') {
+                        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+                        None => (val.to_string(), String::new()),
+                    };
+                    if !start_ev.is_empty() {
+                        if self.sounds.is_empty() {
+                            self.sounds.push(ResolvedSound {
+                                name: "epp_audio".to_string(),
+                                owner_name: self.master_name.clone(),
+                                audio_start_event: start_ev,
+                                audio_stop_event: stop_ev,
+                                attach_target: self.caster_override.unwrap_or(AttachTarget::Caster),
+                                attach_bone: String::new(),
+                                when_to_start: FxTrigger::OnFxStart,
+                                start_delay: 0.0,
+                                volume: 1.0,
+                                is_3d: true,
+                                sound_size: "MEDIUM".to_string(),
+                                listener: String::new(),
+                                fade_in_length: 0.0,
+                                fade_out_length: 0.0,
+                                min_distance: 10.0,
+                                max_distance: 50.0,
+                                cutoff_distance: 60.0,
+                                volume_outside_cones: 1.0,
+                            });
+                        } else {
+                            for snd in &mut self.sounds {
+                                snd.audio_start_event = start_ev.clone();
+                                if !stop_ev.is_empty() {
+                                    snd.audio_stop_event = stop_ev.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                "@audiostartdelay" => {
+                    if let Some(d) = fxspec::parse_duration(val)
+                        .or_else(|| val.parse::<f32>().ok())
+                        && d >= 0.0
+                    {
+                        for snd in &mut self.sounds {
+                            snd.start_delay = d;
+                        }
                     }
                 }
                 "@stop_delay" | "@fxstopdelay" | "@fxduration" | "@duration" | "@timeout"
@@ -4211,6 +4261,7 @@ where
             min_distance: s.min_distance.max(0.0) * FX_TO_METRES,
             max_distance: s.max_distance.max(0.0) * FX_TO_METRES,
             cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
+            volume_outside_cones: s.volume_outside_cones.clamp(0.0, 2.0),
         });
     }
 

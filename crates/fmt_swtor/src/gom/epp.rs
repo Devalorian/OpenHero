@@ -405,8 +405,10 @@ pub struct WeaponEvent {
 pub struct VoiceCue {
     pub is_bark: bool,
     pub grunt_event: Option<i64>,
+    pub always_play_sound: bool,
     pub bark_cnv: Option<String>,
     pub bark_line: Option<i64>,
+    pub bark_broadcast_filter: Option<i64>,
     pub actor: Option<ActorRole>,
     pub step: usize,
     pub trigger: Option<u32>,
@@ -975,11 +977,17 @@ pub fn read(fields: &[Field]) -> Script {
                     });
                 }
                 Some(PLAY_GRUNT) => {
+                    let always_play_sound = matches!(
+                        map_get(c, COMMAND_BOOLS, 82),
+                        Some(Value::Bool(true))
+                    );
                     script.voice_cues.push(VoiceCue {
                         is_bark: false,
                         grunt_event: map_get(c, COMMAND_INTS, KEY_GRUNT_EVENT).and_then(key),
+                        always_play_sound,
                         bark_cnv: None,
                         bark_line: None,
+                        bark_broadcast_filter: None,
                         actor: role(KEY_ACTOR),
                         step: number,
                         trigger: None,
@@ -989,8 +997,10 @@ pub fn read(fields: &[Field]) -> Script {
                     script.voice_cues.push(VoiceCue {
                         is_bark: true,
                         grunt_event: None,
+                        always_play_sound: false,
                         bark_cnv: text(91),
                         bark_line: map_get(c, COMMAND_INTS, 92).and_then(key),
+                        bark_broadcast_filter: map_get(c, COMMAND_INTS, 101).and_then(key),
                         actor: role(KEY_ACTOR),
                         step: number,
                         trigger: None,

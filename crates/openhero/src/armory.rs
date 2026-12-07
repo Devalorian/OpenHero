@@ -1483,11 +1483,20 @@ pub(crate) fn ability_clips_and_fx(
                 }
             }
         }
-        let shakes: Vec<(f32, f32)> = script
+        let actor_role_u8 = |r: Option<fmt_swtor::gom::epp::ActorRole>| -> u8 {
+            use fmt_swtor::gom::epp::ActorRole;
+            match r {
+                Some(ActorRole::Global) => 2,
+                Some(ActorRole::Caster) => 3,
+                Some(ActorRole::Target) => 4,
+                _ => 2,
+            }
+        };
+        let shakes: Vec<(f32, f32, u8)> = script
             .camera_shakes
             .iter()
-            .filter(|sh| step_passes(sh.step) && sh.magnitude > 0.01 && sh.duration > 0.01)
-            .map(|sh| (sh.magnitude, sh.duration))
+            .filter(|sh| step_passes(sh.step) && sh.magnitude > 0.0001 && sh.duration > 0.01)
+            .map(|sh| (sh.magnitude, sh.duration, actor_role_u8(sh.actor)))
             .collect();
         if !shakes.is_empty() {
             if let Some(first) = fx_hit.first_mut().or_else(|| fx_use.first_mut()) {
@@ -1497,7 +1506,7 @@ pub(crate) fn ability_clips_and_fx(
                     name: format!("shake:{}", script.script),
                     master_timeout: shakes
                         .iter()
-                        .map(|(_, d)| *d)
+                        .map(|(_, d, _)| *d)
                         .fold(0.5f32, f32::max),
                     camera_shakes: shakes,
                     ..Default::default()
@@ -1525,7 +1534,7 @@ pub(crate) fn ability_clips_and_fx(
                 (we.kind, d)
             })
             .collect();
-        let vcues: Vec<(String, f32)> = script
+        let vcues: Vec<(String, f32, u8, bool)> = script
             .voice_cues
             .iter()
             .filter(|vc| step_passes(vc.step))
@@ -1541,7 +1550,13 @@ pub(crate) fn ability_clips_and_fx(
                         _ => return None,
                     }
                 } else {
-                    return None;
+                    let cnv = vc.bark_cnv.as_deref()?.trim();
+                    let line = vc.bark_line?;
+                    if cnv.is_empty() || line <= 0 {
+                        return None;
+                    }
+                    let short = cnv.rsplit('.').next().unwrap_or(cnv);
+                    format!("Play_vo_{short}_{line}")
                 };
                 let d = vc
                     .trigger
@@ -1554,7 +1569,9 @@ pub(crate) fn ability_clips_and_fx(
                             .copied()
                     })
                     .unwrap_or(0.0);
-                Some((evt, d))
+                // Broadcast filter `1` (self/local) or `AlwaysPlaySound` bypasses 3D culling.
+                let always_play = vc.always_play_sound || vc.bark_broadcast_filter == Some(1);
+                Some((evt, d, actor_role_u8(vc.actor), always_play))
             })
             .collect();
         let rolled_bones: Vec<(String, i64)> = script
@@ -1578,13 +1595,34 @@ pub(crate) fn ability_clips_and_fx(
     (out, fx_use, fx_hit)
 }
 
-/// Smoothly ramps volume for 3D-attenuated FX sound cues with `fade_in` / `fade_out`.
+/// Smoothly ramps volume for FX sound cues with `fade_in` and stop-event-driven `fade_out`.
 #[derive(Component)]
 pub(crate) struct FxSoundFade {
     pub(crate) age: f32,
     pub(crate) target_vol: f32,
     pub(crate) fade_in: f32,
     pub(crate) fade_out: f32,
+    pub(crate) stopping: bool,
+    pub(crate) stop_age: f32,
+}
+
+/// Live per-frame 3D attenuation state for a playing FX sound.
+#[derive(Component)]
+pub(crate) struct FxSound3d {
+    pub(crate) base_vol: f32,
+    pub(crate) world_pos: Vec3,
+    pub(crate) source_entity: Option<EntityId>,
+    pub(crate) min_distance: f32,
+    pub(crate) max_distance: f32,
+    pub(crate) cutoff_distance: f32,
+    pub(crate) volume_outside_cones: f32,
+}
+
+/// Delayed FX sound waiting on `@audiostartdelay` or `_fxStartDelay`.
+#[derive(Component)]
+pub(crate) struct DelayedFxSound {
+    pub(crate) remaining: f32,
+    pub(crate) ev: viewer_bodies::fx::AttenuatedSoundEvent,
 }
 
 /// Tags a playing FX sound with its Wwise `stop_event` so it can be stopped early.
@@ -1629,6 +1667,22 @@ pub(crate) fn spawn_fx_sound_entity(
             target_vol,
             fade_in: ev.fade_in,
             fade_out: ev.fade_out,
+            stopping: false,
+            stop_age: 0.0,
+        });
+    }
+    if ev.is_3d
+        && !ev.always_play
+        && let Some(world_pos) = ev.world_pos
+    {
+        ec.insert(FxSound3d {
+            base_vol: target_vol,
+            world_pos,
+            source_entity: ev.source_entity,
+            min_distance: ev.min_distance,
+            max_distance: ev.max_distance,
+            cutoff_distance: ev.cutoff_distance,
+            volume_outside_cones: ev.volume_outside_cones,
         });
     }
     true
@@ -1639,16 +1693,28 @@ pub(crate) fn spawn_fx_sound_entity(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn play_fx_sounds(
     mut commands: Commands,
+    time: Res<Time>,
     mut queue: ResMut<viewer_bodies::fx::FxSoundQueue>,
     install: Option<Res<viewer::SharedInstall>>,
     banks: Option<Res<viewer_music::sfx::SfxBanks>>,
     sounds: Option<ResMut<viewer_music::sfx::AbilitySounds>>,
     mut audio: ResMut<Assets<AudioSource>>,
     playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
-    tagged: Query<(Entity, &FxSoundTag)>,
+    mut tagged: Query<(Entity, &FxSoundTag, Option<&mut FxSoundFade>)>,
+    mut delayed: Query<(Entity, &mut DelayedFxSound)>,
     mut pending: Query<(Entity, &mut PendingFxSound)>,
 ) {
     let _slow = SlowSystem::new("play_fx_sounds");
+    let dt = time.delta_secs();
+    for (ent, mut d) in &mut delayed {
+        d.remaining -= dt;
+        if d.remaining <= 0.0 {
+            let mut ev = d.ev.clone();
+            ev.delay = 0.0;
+            queue.0.push(ev);
+            commands.entity(ent).try_despawn();
+        }
+    }
     let tune = viewer::tune::Music::current();
     let mut count = playing.iter().count();
 
@@ -1681,12 +1747,38 @@ pub(crate) fn play_fx_sounds(
             return;
         };
         for ev in events {
+            if ev.delay > 0.01 && !ev.start_event.is_empty() {
+                commands.spawn(DelayedFxSound {
+                    remaining: ev.delay,
+                    ev,
+                });
+                continue;
+            }
             // Stop-only cue emitted when an FxInstance ends or is cancelled.
             if ev.start_event.is_empty() {
                 if !ev.stop_event.is_empty() {
-                    for (ent, tag) in &tagged {
+                    for (ent, tag, fade_opt) in &mut tagged {
                         if tag.stop_event.eq_ignore_ascii_case(&ev.stop_event) {
-                            commands.entity(ent).try_despawn();
+                            if let Some(mut fade) = fade_opt {
+                                let fo = ev.fade_out.max(fade.fade_out);
+                                if fo > 0.02 {
+                                    fade.stopping = true;
+                                    fade.fade_out = fo;
+                                } else {
+                                    commands.entity(ent).try_despawn();
+                                }
+                            } else if ev.fade_out > 0.02 {
+                                commands.entity(ent).insert(FxSoundFade {
+                                    age: 0.0,
+                                    target_vol: tune.effects_volume.clamp(0.05, 2.0),
+                                    fade_in: 0.0,
+                                    fade_out: ev.fade_out,
+                                    stopping: true,
+                                    stop_age: 0.0,
+                                });
+                            } else {
+                                commands.entity(ent).try_despawn();
+                            }
                         }
                     }
                 }
@@ -1748,28 +1840,73 @@ pub(crate) fn play_fx_sounds(
 pub(crate) fn step_fx_sound_fades(
     mut commands: Commands,
     time: Res<Time>,
-    mut sinks: Query<(Entity, &mut FxSoundFade, &mut AudioSink)>,
+    cameras: Query<&GlobalTransform, With<MainCamera>>,
+    bodies: Query<(&Body, &GlobalTransform)>,
+    mut sinks: Query<(
+        Entity,
+        Option<&mut FxSoundFade>,
+        Option<&FxSound3d>,
+        &mut AudioSink,
+    )>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut fade, mut sink) in &mut sinks {
-        fade.age += dt;
-        let mut vol = fade.target_vol;
-        let fading_in = fade.fade_in > 0.02 && fade.age < fade.fade_in;
-        let has_fade_out = fade.fade_out > 0.02;
-        if fading_in {
-            vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
-        } else if has_fade_out && fade.age > fade.fade_in + 0.5 {
-            let fo_t = ((fade.age - (fade.fade_in + 0.5)) / fade.fade_out).clamp(0.0, 1.0);
-            vol *= 1.0 - fo_t;
-            if fo_t >= 1.0 {
-                commands.entity(entity).try_despawn();
-                continue;
+    let cam_pos = cameras.iter().next().map(|xf| xf.translation());
+    for (entity, fade_opt, sound3d_opt, mut sink) in &mut sinks {
+        if fade_opt.is_none() && sound3d_opt.is_none() {
+            continue;
+        }
+        let mut atten = 1.0f32;
+        if let (Some(s3d), Some(cp)) = (sound3d_opt, cam_pos) {
+            let (sp, sfwd) = s3d
+                .source_entity
+                .and_then(|id| {
+                    bodies
+                        .iter()
+                        .find(|(b, _)| b.0 == id)
+                        .map(|(_, xf)| (xf.translation(), Some(xf.forward().as_vec3())))
+                })
+                .unwrap_or((s3d.world_pos, None));
+            let dist = cp.distance(sp);
+            let cut = if s3d.cutoff_distance > 0.1 {
+                s3d.cutoff_distance
+            } else if s3d.max_distance > 0.1 {
+                s3d.max_distance
+            } else {
+                60.0
+            };
+            if dist >= cut {
+                atten = 0.0;
+            } else if dist > s3d.min_distance {
+                let span = (cut - s3d.min_distance).max(1.0);
+                atten = (1.0 - (dist - s3d.min_distance) / span).clamp(0.0, 1.0);
+            }
+            if s3d.volume_outside_cones < 0.999
+                && let Some(fwd) = sfwd
+            {
+                let to_cam = (cp - sp).normalize_or_zero();
+                let cone_t = ((fwd.normalize_or_zero().dot(to_cam) + 0.25) / 0.75).clamp(0.0, 1.0);
+                atten *= s3d.volume_outside_cones + (1.0 - s3d.volume_outside_cones) * cone_t;
             }
         }
-        sink.set_volume(bevy::audio::Volume::Linear(vol));
-        if !fading_in && !has_fade_out {
-            commands.entity(entity).remove::<FxSoundFade>();
+        let mut vol = sound3d_opt.map_or(1.0, |s| s.base_vol);
+        if let Some(mut fade) = fade_opt {
+            fade.age += dt;
+            vol = fade.target_vol;
+            if fade.stopping && fade.fade_out > 0.02 {
+                fade.stop_age += dt;
+                let fo_t = (fade.stop_age / fade.fade_out).clamp(0.0, 1.0);
+                vol *= 1.0 - fo_t;
+                if fo_t >= 1.0 {
+                    commands.entity(entity).try_despawn();
+                    continue;
+                }
+            } else if fade.fade_in > 0.02 && fade.age < fade.fade_in {
+                vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
+            } else if fade.fade_out <= 0.02 {
+                commands.entity(entity).remove::<FxSoundFade>();
+            }
         }
+        sink.set_volume(bevy::audio::Volume::Linear((vol * atten).clamp(0.0, 2.0)));
     }
 }
 
