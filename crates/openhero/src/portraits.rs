@@ -2,11 +2,16 @@
 //! transparent motionless busts) into SWTOR's `img://rtt_1` (player) and
 //! `img://rtt_uitarget` (target) Flash HUD portraits.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 
 use crate::flash::{Overlay, PLAYER_ID};
-use crate::portrait::Portraits;
+use crate::portrait::{
+    Portraits, VIRTUAL_ROOM_HEIGHT, VIRTUAL_ROOM_WIDTH, VirtualRoomState,
+};
 
 const PORTRAIT_SIZE: u32 = 192;
 
@@ -14,6 +19,8 @@ const PORTRAIT_SIZE: u32 = 192;
 pub struct PortraitState {
     player_gen: u64,
     target_gen: u64,
+    virtual_room_gen: u64,
+    virtual_room_inflight: Arc<AtomicBool>,
 }
 
 /// Extract tightly packed RGBA rows from a GPU texture readback buffer,
@@ -64,93 +71,130 @@ fn mask_circle(rgba: &mut [u8], size: u32) {
 /// once `PortraitPlugin` has created `Portraits`.
 pub fn setup_portraits() {}
 
-/// Spawn one-shot GPU readbacks for `Portraits.player` and `Portraits.target`
-/// only when a portrait camera finishes a capture, then despawn immediately.
+/// Spawn one-shot GPU readbacks for `Portraits.player`, `Portraits.target`,
+/// and `VirtualRoomState.image` when their cameras finish rendering.
 pub fn update_portraits(
     mut commands: Commands,
     mut state: ResMut<PortraitState>,
     portraits: Option<Res<Portraits>>,
+    virtual_room: Option<Res<VirtualRoomState>>,
 ) {
-    let Some(portraits) = portraits else { return };
+    if let Some(portraits) = portraits {
+        if portraits.player_capture_gen != state.player_gen
+            && let Some(player_tex) = portraits.player.clone()
+        {
+            state.player_gen = portraits.player_capture_gen;
+            let player_addr = format!("img://rtt_{}", PLAYER_ID as u64);
+            commands.spawn(Readback::texture(player_tex)).observe(
+                move |trigger: On<ReadbackComplete>,
+                      mut commands: Commands,
+                      overlay: Option<Res<Overlay>>| {
+                    commands.entity(trigger.entity).try_despawn();
+                    let Some(overlay) = overlay else { return };
+                    let Some(mut rgba) = unpack_readback_rgba(
+                        &trigger.event().data,
+                        PORTRAIT_SIZE,
+                        PORTRAIT_SIZE,
+                    ) else {
+                        return;
+                    };
+                    if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
+                        return;
+                    }
+                    mask_circle(&mut rgba, PORTRAIT_SIZE);
+                    overlay.thread.set_dynamic_image(
+                        &player_addr,
+                        flash_hud::game::Image {
+                            width: PORTRAIT_SIZE,
+                            height: PORTRAIT_SIZE,
+                            rgba,
+                        },
+                    );
+                },
+            );
+        }
 
-    if portraits.player_capture_gen != state.player_gen
-        && let Some(player_tex) = portraits.player.clone()
-    {
-        state.player_gen = portraits.player_capture_gen;
-        let player_addr = format!("img://rtt_{}", PLAYER_ID as u64);
-        commands.spawn(Readback::texture(player_tex)).observe(
-            move |trigger: On<ReadbackComplete>,
-                  mut commands: Commands,
-                  overlay: Option<Res<Overlay>>| {
-                commands.entity(trigger.entity).try_despawn();
-                let Some(overlay) = overlay else { return };
-                let Some(mut rgba) =
-                    unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
-                else {
-                    return;
-                };
-                if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
-                    return;
-                }
-                // Feed the unmasked 3D player render to the Character Sheet and
-                // Dressing Room virtual rooms (`rtt_csheet_pc`, `rtt_legacydressingroom`).
-                let unmasked = rgba.clone();
-                overlay.thread.set_dynamic_image(
-                    "img://rtt_csheet_pc",
-                    flash_hud::game::Image {
-                        width: PORTRAIT_SIZE,
-                        height: PORTRAIT_SIZE,
-                        rgba: unmasked.clone(),
-                    },
-                );
-                overlay.thread.set_dynamic_image(
-                    "img://rtt_legacydressingroom",
-                    flash_hud::game::Image {
-                        width: PORTRAIT_SIZE,
-                        height: PORTRAIT_SIZE,
-                        rgba: unmasked,
-                    },
-                );
-                mask_circle(&mut rgba, PORTRAIT_SIZE);
-                overlay.thread.set_dynamic_image(
-                    &player_addr,
-                    flash_hud::game::Image {
-                        width: PORTRAIT_SIZE,
-                        height: PORTRAIT_SIZE,
-                        rgba,
-                    },
-                );
-            },
-        );
+        if portraits.target_capture_gen != state.target_gen
+            && let Some(target_tex) = portraits.target.clone()
+        {
+            state.target_gen = portraits.target_capture_gen;
+            commands.spawn(Readback::texture(target_tex)).observe(
+                move |trigger: On<ReadbackComplete>,
+                      mut commands: Commands,
+                      overlay: Option<Res<Overlay>>| {
+                    commands.entity(trigger.entity).try_despawn();
+                    let Some(overlay) = overlay else { return };
+                    let Some(mut rgba) = unpack_readback_rgba(
+                        &trigger.event().data,
+                        PORTRAIT_SIZE,
+                        PORTRAIT_SIZE,
+                    ) else {
+                        return;
+                    };
+                    if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
+                        return;
+                    }
+                    mask_circle(&mut rgba, PORTRAIT_SIZE);
+                    overlay.thread.set_dynamic_image(
+                        "img://rtt_uitarget",
+                        flash_hud::game::Image {
+                            width: PORTRAIT_SIZE,
+                            height: PORTRAIT_SIZE,
+                            rgba,
+                        },
+                    );
+                },
+            );
+        }
     }
 
-    if portraits.target_capture_gen != state.target_gen
-        && let Some(target_tex) = portraits.target.clone()
+    if let Some(vr) = virtual_room
+        && vr.active
+        && vr.capture_gen != state.virtual_room_gen
+        && let Some(vr_tex) = vr.image.clone()
+        && state
+            .virtual_room_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
     {
-        state.target_gen = portraits.target_capture_gen;
-        commands.spawn(Readback::texture(target_tex)).observe(
+        state.virtual_room_gen = vr.capture_gen;
+        let inflight = Arc::clone(&state.virtual_room_inflight);
+        let rtt_addr = format!("img://{}", vr.rtt_name);
+        commands.spawn(Readback::texture(vr_tex)).observe(
             move |trigger: On<ReadbackComplete>,
                   mut commands: Commands,
                   overlay: Option<Res<Overlay>>| {
                 commands.entity(trigger.entity).try_despawn();
+                inflight.store(false, Ordering::Release);
                 let Some(overlay) = overlay else { return };
-                let Some(mut rgba) =
-                    unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
-                else {
+                let Some(rgba) = unpack_readback_rgba(
+                    &trigger.event().data,
+                    VIRTUAL_ROOM_WIDTH,
+                    VIRTUAL_ROOM_HEIGHT,
+                ) else {
                     return;
                 };
                 if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
                     return;
                 }
-                mask_circle(&mut rgba, PORTRAIT_SIZE);
                 overlay.thread.set_dynamic_image(
-                    "img://rtt_uitarget",
+                    &rtt_addr,
                     flash_hud::game::Image {
-                        width: PORTRAIT_SIZE,
-                        height: PORTRAIT_SIZE,
-                        rgba,
+                        width: VIRTUAL_ROOM_WIDTH,
+                        height: VIRTUAL_ROOM_HEIGHT,
+                        rgba: rgba.clone(),
                     },
                 );
+                if rtt_addr != "img://rtt_csheet_pc" {
+                    overlay.thread.set_dynamic_image(
+                        "img://rtt_csheet_pc",
+                        flash_hud::game::Image {
+                            width: VIRTUAL_ROOM_WIDTH,
+                            height: VIRTUAL_ROOM_HEIGHT,
+                            rgba,
+                        },
+                    );
+                }
             },
         );
     }

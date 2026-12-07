@@ -872,19 +872,27 @@ fn start(
     // registered at their full sizes before the HUD's map windows load them:
     // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
     // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
-    for (address, side) in [
-        ("img://rtt_minimap", MINIMAP_SIZE),
-        ("img://rtt_worldmap", WORLDMAP_SIZE),
-        ("img://rtt_smallmap", SMALLMAP_SIZE),
-        ("img://rtt_csheet_pc", 192),
-        ("img://rtt_legacydressingroom", 192),
+    for (address, width, height) in [
+        ("img://rtt_minimap", MINIMAP_SIZE, MINIMAP_SIZE),
+        ("img://rtt_worldmap", WORLDMAP_SIZE, WORLDMAP_SIZE),
+        ("img://rtt_smallmap", SMALLMAP_SIZE, SMALLMAP_SIZE),
+        (
+            "img://rtt_csheet_pc",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
+        (
+            "img://rtt_legacydressingroom",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
     ] {
         thread.set_dynamic_image(
             address,
             flash_hud::game::Image {
-                width: side,
-                height: side,
-                rgba: vec![0; (side * side * 4) as usize],
+                width,
+                height,
+                rgba: vec![0; (width * height * 4) as usize],
             },
         );
     }
@@ -1018,6 +1026,7 @@ fn pointer(
     gpu_bridge: Res<SharedHudGpuBridge>,
     mut flytext: ResMut<flytext_ui::FlytextState>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
+    mut virtual_room: Option<ResMut<crate::portrait::VirtualRoomState>>,
 ) {
     let main_menu_blocking = main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs);
     if main_menu_blocking {
@@ -1088,6 +1097,13 @@ fn pointer(
                 "onChangedCharacterSheetEnabled",
                 vec![Value::Bool(overlay.char_sheet_open)],
             );
+            if let Some(ref mut vr) = virtual_room {
+                if overlay.char_sheet_open {
+                    vr.activate("rtt_csheet_pc");
+                } else {
+                    vr.deactivate();
+                }
+            }
             if overlay.char_sheet_open {
                 schedule_sync(&mut overlay);
             }
@@ -1181,6 +1197,57 @@ fn pointer(
                     .position(|a| ((a.0 as u32).max(1)) == want)
                 {
                     game.hud_clicks.push(idx as u8);
+                }
+            }
+            ("cmdActivateVirtualRoom", _) => {
+                if let Some(ref mut vr) = virtual_room {
+                    let rtt = match args.first() {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => "rtt_csheet_pc",
+                    };
+                    vr.activate(rtt);
+                }
+            }
+            ("cmdDeactivateVirtualRoom", _) => {
+                if let Some(ref mut vr) = virtual_room {
+                    vr.deactivate();
+                }
+            }
+            ("cmdRotateVirtualCamera", _) => {
+                if let Some(ref mut vr) = virtual_room
+                    && let Some(Value::Number(delta)) = args.get(1)
+                {
+                    vr.rotate(*delta as f32);
+                }
+            }
+            ("cmdPreviewerLeftMouseDrag", _) => {
+                if let Some(ref mut vr) = virtual_room {
+                    let dx = match args.get(1) {
+                        Some(Value::Number(n)) => *n as f32,
+                        _ => 0.0,
+                    };
+                    let dy = match args.get(2) {
+                        Some(Value::Number(n)) => *n as f32,
+                        _ => 0.0,
+                    };
+                    vr.drag(dx, dy);
+                }
+            }
+            ("cmdPreviewerMouseScroll", _) => {
+                if let Some(ref mut vr) = virtual_room
+                    && let Some(Value::Number(delta)) = args.get(1)
+                {
+                    vr.scroll_zoom(*delta as f32);
+                }
+            }
+            ("cmdPreviewerResetTransforms", _) => {
+                if let Some(ref mut vr) = virtual_room {
+                    vr.reset();
+                }
+            }
+            ("cmdPreviewerToggleWeapon", _) => {
+                if let Some(ref mut vr) = virtual_room {
+                    vr.request_refresh();
                 }
             }
             ("cmdDragIconBegin", Some(src)) => {

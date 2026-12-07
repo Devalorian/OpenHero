@@ -798,6 +798,17 @@ impl Bridge {
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
+            "cmdActivateVirtualRoom" => {
+                let id = match args.first() {
+                    Some(Value::String(s)) if s.eq_ignore_ascii_case("rtt_csheet_pc") => 1.0,
+                    Some(Value::String(s)) if s.eq_ignore_ascii_case("rtt_legacydressingroom") => {
+                        2.0
+                    }
+                    Some(Value::String(s)) if s.eq_ignore_ascii_case("rtt_csheet_cc") => 3.0,
+                    _ => 4.0,
+                };
+                Value::Number(id)
+            }
             "cmdUseAbility" | "cmdUseQckLink" => Value::Bool(true),
             "getsInConversation" => Value::Bool(self.in_conversation),
             "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
