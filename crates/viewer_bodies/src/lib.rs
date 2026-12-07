@@ -11,10 +11,16 @@
 //! [`BodiesPlugin`] adds the resources the bodies need and puts the body
 //! systems in the animation stage, and lip sync in the audio stage.
 
+pub mod accum_trails;
+pub mod blaster;
+pub mod distortion;
 pub mod driven;
 pub mod fx;
+pub mod fx_batches;
+pub mod fx_budget;
+pub mod fx_eval;
+pub mod projectile_oracle;
 
-use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use play::EntityId;
 use play::camera::Mode;
@@ -33,13 +39,26 @@ impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "soft_particle.wgsl");
         bevy::asset::embedded_asset!(app, "projector_decal.wgsl");
+        bevy::asset::embedded_asset!(app, "blaster_bolt.wgsl");
+        bevy::asset::embedded_asset!(app, "post_accum_blend.wgsl");
+        bevy::asset::embedded_asset!(app, "distortion.wgsl");
         app.add_plugins(MaterialPlugin::<fx::SoftParticleMaterial>::default())
             .add_plugins(MaterialPlugin::<fx::ProjectorDecalMaterial>::default())
+            .add_plugins(MaterialPlugin::<blaster::BlasterBoltMaterial>::default())
+            .add_plugins(MaterialPlugin::<accum_trails::PostAccumBlendMaterial>::default())
+            .add_plugins(MaterialPlugin::<distortion::DistortionMaterial>::default())
             .insert_resource(LookPreview::from_env())
             .init_resource::<driven::ClipBank>()
             .init_resource::<driven::Asks>()
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
+            .init_resource::<blaster::BlasterBatchSystem>()
+            .init_resource::<fx_batches::FxTrailBatches>()
+            .init_resource::<fx_batches::FxLightningBatches>()
+            .init_resource::<fx_batches::FxModelBatches>()
+            .init_resource::<fx_batches::FxAccumTrailState>()
+            .init_resource::<fx_budget::FxRelevanceBudget>()
+            .init_resource::<projectile_oracle::ProjectileOracle>()
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
             .init_resource::<fx::FxCameraShake>()
@@ -70,7 +89,12 @@ impl Plugin for BodiesPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (fx::step_fx_instances, fx::step_fx, fx::step_decal_shells)
+                (
+                    fx::step_fx_instances,
+                    fx::step_fx,
+                    fx::step_decal_shells,
+                    accum_trails::sync_post_accum_blend,
+                )
                     .chain()
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
@@ -3638,7 +3662,21 @@ pub fn animate_skinned_bodies(
                         };
                         let start = from + (to - from).normalize_or_zero() * 0.6;
                         let fire = d.fire.unwrap_or(0.0);
-                        bolts.0.push((body.muzzle, start, to, fire));
+                        let config_id = if *who == PLAYER {
+                            blaster::BLUE_BLASTER_CONFIG_ID
+                        } else {
+                            blaster::DEFAULT_BLASTER_CONFIG_ID
+                        };
+                        bolts.0.push(driven::BoltRequest {
+                            muzzle: body.muzzle,
+                            fallback_from: start,
+                            to,
+                            wait_secs: fire,
+                            config_id,
+                            caster: Some(*who),
+                            target: me.target,
+                            ability: None,
+                        });
                         // A shot's blow lands when its bolt arrives, unless
                         // its clip marks a blow of its own.
                         if d.strike.is_none() {
@@ -5178,107 +5216,39 @@ pub fn fly_bolts(
     mut commands: Commands,
     time: Res<Time>,
     mut bolts: ResMut<driven::Bolts>,
-    mut flying: Query<(Entity, &mut driven::Bolt, &mut Transform)>,
+    mut blaster_sys: ResMut<blaster::BlasterBatchSystem>,
+    mut oracle: ResMut<projectile_oracle::ProjectileOracle>,
     places: Query<&GlobalTransform>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut look: Local<
-        Option<(
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-            Handle<Mesh>,
-            Handle<StandardMaterial>,
-        )>,
-    >,
-    mut waiting: Local<Vec<(Option<Entity>, Vec3, Vec3, f32)>>,
+    mut materials: ResMut<Assets<blaster::BlasterBoltMaterial>>,
 ) {
-    let (mesh, material, inner_mesh, inner_mat, outer_mesh, outer_mat) = look
-        .get_or_insert_with(|| {
+    for req in bolts.0.drain(..) {
+        let oracle_meta = req.caster.map(|c| {
             (
-                meshes.add(Mesh::from(Capsule3d::new(0.010, 0.55))),
-                materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    emissive: LinearRgba::rgb(12.0, 6.0, 4.0),
-                    unlit: true,
-                    ..default()
-                }),
-                meshes.add(Mesh::from(Capsule3d::new(0.022, 0.60))),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgba(1.0, 0.25, 0.15, 0.45),
-                    emissive: LinearRgba::rgb(6.0, 0.8, 0.4),
-                    unlit: true,
-                    alpha_mode: AlphaMode::Add,
-                    ..default()
-                }),
-                meshes.add(Mesh::from(Capsule3d::new(0.042, 0.66))),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgba(1.0, 0.15, 0.10, 0.14),
-                    emissive: LinearRgba::rgb(2.0, 0.25, 0.15),
-                    unlit: true,
-                    alpha_mode: AlphaMode::Add,
-                    ..default()
-                }),
+                c,
+                req.target,
+                req.ability.unwrap_or(play::AbilityId(0)),
+                1.5f32,
             )
-        })
-        .clone();
-    // A bolt waits for its clip's shot before it leaves the muzzle.
-    waiting.extend(bolts.0.drain(..));
-    let frame = time.delta_secs();
-    let mut due = Vec::new();
-    waiting.retain_mut(|(muzzle, fallback, to, wait)| {
-        *wait -= frame;
-        if *wait <= 0.0 {
-            due.push((*muzzle, *fallback, *to));
-            false
-        } else {
-            true
-        }
-    });
-    for (muzzle, fallback, to) in due {
-        // A gun's muzzle where its model marks one; else in front of the
-        // shooter's chest.
-        let from = muzzle
-            .and_then(|m| places.get(m).ok())
-            .map_or(fallback, GlobalTransform::translation);
-        let way = (to - from).normalize_or_zero();
-        commands
-            .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
-                Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
-                NotShadowCaster,
-                driven::Bolt {
-                    from,
-                    to,
-                    travelled: 0.0,
-                },
-            ))
-            .with_children(|c| {
-                c.spawn((
-                    Mesh3d(inner_mesh.clone()),
-                    MeshMaterial3d(inner_mat.clone()),
-                    NotShadowCaster,
-                ));
-                c.spawn((
-                    Mesh3d(outer_mesh.clone()),
-                    MeshMaterial3d(outer_mat.clone()),
-                    NotShadowCaster,
-                ));
-            });
+        });
+        blaster_sys.fire_bolt(
+            req.config_id,
+            req.muzzle,
+            req.fallback_from,
+            req.to,
+            req.wait_secs,
+            Some(driven::BOLT_SPEED),
+            oracle_meta,
+            Some(&mut oracle),
+        );
     }
-    let step = driven::BOLT_SPEED * time.delta_secs();
-    for (entity, mut bolt, mut transform) in &mut flying {
-        bolt.travelled += step;
-        let length = bolt.from.distance(bolt.to);
-        if bolt.travelled >= length {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        let way = (bolt.to - bolt.from).normalize_or_zero();
-        transform.translation = bolt.from + way * bolt.travelled;
-    }
+    blaster_sys.step(
+        time.delta_secs(),
+        &places,
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+    );
 }
 
 /// Moves a driven body's weapon between its hands and its sockets: in hand

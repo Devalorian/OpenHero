@@ -1,0 +1,1052 @@
+//! Ground-up clean-room FX runtime evaluators matching the specification in
+//! `docs/LIGHTING-AND-VFX-SPEC.md`.
+//!
+//! Every formula in this module is derived strictly from the documented
+//! particle physics, billboard orientation, transform arc, and scale rules with
+//! zero ad-hoc heuristics.
+
+use bevy::prelude::*;
+use fmt_swtor::fxspec::Curve;
+use swtor_world::fx::{EmitterShape, OrientationAxis, TransformCurve};
+
+/// Result of a single particle physics step.
+#[derive(Debug, Clone, Copy)]
+pub struct ParticleStepResult {
+    pub delta_pos: Vec3,
+    pub arrived_at_attractor: bool,
+}
+
+/// Integrates one frame of particle motion:
+/// - `drag_factor = clamp(1.0 - Drag(age, lifespan), 0.0, 1.0)`
+/// - `buoyancy_vel += (1.0 - Buoyancy(age, lifespan)) * (-5.0) * dt` (m/s^2, neutral at 1.0)
+/// - Inverse-square attractor acceleration in 10-meter units (`dist_sq >= 1e-5`)
+/// - Per-frame additive `trajectory` velocity offset
+/// - `delta_pos = (velocity + trajectory) * dt * drag_factor + Vec3::Y * (buoyancy_vel * dt * drag_factor) + wind * dt`
+/// - Endpoint (`< 1.0 m^2`) and swept-segment (`0.0 <= t <= 1.0`) attractor arrival checks
+#[allow(clippy::too_many_arguments)]
+pub fn step_particle_motion(
+    pos: Vec3,
+    velocity: &mut Vec3,
+    buoyancy_vel: &mut f32,
+    elapsed: f32,
+    lifespan: f32,
+    dt: f32,
+    drag_curve: &Curve<f32>,
+    buoyancy_curve: &Curve<f32>,
+    trajectory_vel: Vec3,
+    wind_vel: Vec3,
+    attractor_pos: Vec3,
+    attractor_strength: f32,
+    collide_with_attractor: bool,
+) -> ParticleStepResult {
+    let drag_factor = (1.0 - drag_curve.sample_at(elapsed, lifespan)).clamp(0.0, 1.0);
+    if drag_factor <= 1e-6 {
+        return ParticleStepResult {
+            delta_pos: Vec3::ZERO,
+            arrived_at_attractor: false,
+        };
+    }
+
+    let buoy = buoyancy_curve.sample_at(elapsed, lifespan);
+    let buoy_accel = (1.0 - buoy) * (-5.0);
+    if buoy_accel.abs() > 1e-6 {
+        *buoyancy_vel += buoy_accel * dt;
+    }
+
+    if attractor_strength.abs() > 1e-5 {
+        let diff = attractor_pos - pos;
+        let diff_he = diff * 0.1;
+        let dist_sq_he = diff_he.length_squared().max(1e-5);
+        *velocity += (attractor_strength / dist_sq_he) * diff * dt;
+    }
+
+    let total_vel = *velocity + trajectory_vel;
+    let mut delta_pos = total_vel * (dt * drag_factor);
+    delta_pos.y += *buoyancy_vel * (dt * drag_factor);
+    delta_pos += wind_vel * dt;
+
+    let mut arrived_at_attractor = false;
+    if collide_with_attractor && attractor_strength.abs() > 1e-5 {
+        let new_pos = pos + delta_pos;
+        if (attractor_pos - new_pos).length_squared() < 1.0 {
+            arrived_at_attractor = true;
+        } else {
+            let seg_len_sq = delta_pos.length_squared();
+            if seg_len_sq > 1e-6 {
+                let t = (attractor_pos - pos).dot(delta_pos) / seg_len_sq;
+                if (0.0..=1.0).contains(&t) {
+                    let closest = pos + delta_pos * t;
+                    if (attractor_pos - closest).length_squared() < 1.0 {
+                        arrived_at_attractor = true;
+                    }
+                }
+            }
+        }
+    }
+
+    ParticleStepResult {
+        delta_pos,
+        arrived_at_attractor,
+    }
+}
+
+/// Evaluates billboard world rotation:
+/// - `lock_rotation`: preserves `base_rot`
+/// - `lie_flat`: horizontal ground quad with 2D Z spin
+/// - `OrientationAxis::None | X | Z`: emitter-space quad with 2D Z spin
+/// - `AlignToTrajectory`: projects `pos` and `pos + vel` through `cam_view_proj`
+///   into NDC space to compute the exact 2D screen-space velocity angle, clamping
+///   the base 2D rotation to `[-PI/2, PI/2]`.
+/// - `OrientationAxis::Y`: cylindrical camera-facing around world Y
+/// - `OrientationAxis::XYZ`: full spherical camera-facing billboard
+#[allow(clippy::too_many_arguments)]
+pub fn eval_billboard_rotation(
+    pos: Vec3,
+    velocity: Vec3,
+    base_rot: Quat,
+    rot_2d: f32,
+    lock_rotation: bool,
+    lie_flat: bool,
+    orientation: OrientationAxis,
+    align_to_trajectory: bool,
+    cam_pos: Option<Vec3>,
+    cam_view_proj: Option<Mat4>,
+) -> Quat {
+    if lock_rotation {
+        return base_rot;
+    }
+    if lie_flat {
+        return base_rot
+            * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+            * Quat::from_rotation_z(rot_2d);
+    }
+    if matches!(
+        orientation,
+        OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
+    ) {
+        return base_rot * Quat::from_rotation_z(rot_2d);
+    }
+    let Some(cam) = cam_pos else {
+        return base_rot * Quat::from_rotation_z(rot_2d);
+    };
+
+    let mut look = cam - pos;
+    if orientation == OrientationAxis::Y {
+        look.y = 0.0;
+    }
+    let dir = look.normalize_or_zero();
+    if dir.length_squared() <= 1e-6 {
+        return base_rot * Quat::from_rotation_z(rot_2d);
+    }
+
+    let mut tf = Transform::from_translation(pos);
+    tf.look_to(-dir, Vec3::Y);
+
+    if align_to_trajectory && velocity.length_squared() > 1e-4 {
+        let clamped_rot = rot_2d.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        let traj_angle = if let Some(vp) = cam_view_proj {
+            let c0 = vp * pos.extend(1.0);
+            let c1 = vp * (pos + velocity).extend(1.0);
+            if c0.w.abs() > 1e-4 && c1.w.abs() > 1e-4 {
+                let p0 = c0.truncate() / c0.w;
+                let p1 = c1.truncate() / c1.w;
+                let d2 = Vec2::new(p1.x - p0.x, p1.y - p0.y);
+                if d2.length_squared() > 1e-8 {
+                    d2.y.atan2(d2.x) - std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            let local_v = tf.rotation.inverse() * velocity;
+            if local_v.truncate().length_squared() > 1e-8 {
+                local_v.y.atan2(local_v.x) - std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            }
+        };
+        tf.rotate_local_z(clamped_rot + traj_angle);
+    } else {
+        tf.rotate_local_z(rot_2d);
+    }
+    tf.rotation
+}
+
+/// Evaluates billboard `(width, height)` using spawn-cached values when
+/// `resize_each_update` / `scale_each_update` are false, plus camera distance
+/// scaling and the `8192.0` maximum size clamp.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_billboard_scale(
+    elapsed: f32,
+    lifespan: f32,
+    resize_each_update: bool,
+    scale_each_update: bool,
+    init_size: f32,
+    init_x_scale: f32,
+    init_y_scale: f32,
+    size_curve: &Curve<f32>,
+    x_scale_curve: &Curve<f32>,
+    y_scale_curve: &Curve<f32>,
+    emitter_scale: [f32; 2],
+    distance_scale_adj: f32,
+    scale_clamp_distance: f32,
+    cam_dist: Option<f32>,
+) -> Vec2 {
+    let s = if resize_each_update {
+        size_curve.sample_at(elapsed, lifespan).max(0.01)
+    } else {
+        init_size.max(0.01)
+    };
+    let (sx, sy) = if scale_each_update {
+        (
+            x_scale_curve.sample_at(elapsed, lifespan).max(0.01) * emitter_scale[0],
+            y_scale_curve.sample_at(elapsed, lifespan).max(0.01) * emitter_scale[1],
+        )
+    } else {
+        (
+            init_x_scale.max(0.01) * emitter_scale[0],
+            init_y_scale.max(0.01) * emitter_scale[1],
+        )
+    };
+    let dist_mult = if distance_scale_adj > 0.01
+        && (distance_scale_adj - 1.0).abs() > 1e-3
+        && let Some(d) = cam_dist
+    {
+        let d_clamped = if scale_clamp_distance > 0.01 {
+            d.min(scale_clamp_distance)
+        } else {
+            d
+        };
+        (1.0 + (d_clamped * 0.1) * (distance_scale_adj - 1.0)).clamp(0.1, 8.0)
+    } else {
+        1.0
+    };
+    Vec2::new(
+        (sx * s * 10.0 * dist_mult).clamp(0.01, 8192.0),
+        (sy * s * 10.0 * dist_mult).clamp(0.01, 8192.0),
+    )
+}
+
+/// Evaluates a two-part parabolic transform arc meeting at the exact apex
+/// `((s.x+e.x)*0.5, (s.y+e.y)*0.5 + |s.y-e.y|*0.5 + arc_size, (s.z+e.z)*0.5)`.
+/// Returns `(position, tangent)`.
+pub fn eval_transform_arc(start: Vec3, end: Vec3, arc_size: f32, u: f32) -> (Vec3, Vec3) {
+    let u = u.clamp(0.0, 1.0);
+    let apex = Vec3::new(
+        (start.x + end.x) * 0.5,
+        (start.y + end.y) * 0.5 + (start.y - end.y).abs() * 0.5 + arc_size,
+        (start.z + end.z) * 0.5,
+    );
+    // Quadratic Bezier passing smoothly through the apex at u = 0.5:
+    // control point P1 = 2 * apex - 0.5 * (start + end) guarantees B(0.5) == apex.
+    let ctrl = apex * 2.0 - (start + end) * 0.5;
+    let inv = 1.0 - u;
+    let pos = start * (inv * inv) + ctrl * (2.0 * inv * u) + end * (u * u);
+    let tangent = (ctrl - start) * (2.0 * inv) + (end - ctrl) * (2.0 * u);
+    (pos, tangent)
+}
+
+/// Evaluates the exact particle/projector hue ramp luminance weight
+/// `(0.33 * R + 0.34 * G + 0.33 * B)` clamped to `[0.0, 1.0]`.
+#[inline]
+pub fn eval_hue_luminance(r: f32, g: f32, b: f32) -> f32 {
+    (r * 0.33 + g * 0.34 + b * 0.33).clamp(0.0, 1.0)
+}
+
+/// Evaluates a standard FX transform easing curve for normalized time `u` in `[0.0, 1.0]`.
+#[inline]
+pub fn eval_transform_curve(u: f32, curve: TransformCurve) -> f32 {
+    let t = u.clamp(0.0, 1.0);
+    match curve {
+        TransformCurve::Linear => t,
+        TransformCurve::EaseIn => t * t,
+        TransformCurve::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+        TransformCurve::Smooth => t * t * (3.0 - 2.0 * t),
+        TransformCurve::Square => t * t * t,
+        TransformCurve::InvSquare => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
+        TransformCurve::Twist => 0.5 - 0.5 * (t * std::f32::consts::PI).cos(),
+        TransformCurve::Hold => {
+            if t < 1.0 {
+                0.0
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+/// Wraps an angular delta in degrees across `+-360.0` into `[-180.0, 180.0]`.
+#[inline]
+pub fn eval_shortest_angle_delta_deg(start_deg: f32, target_deg: f32) -> f32 {
+    let mut d = (target_deg - start_deg) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Wraps an angular delta in radians across `+-2*PI` into `[-PI, PI]`.
+#[inline]
+pub fn eval_shortest_angle_delta_rad(start_rad: f32, target_rad: f32) -> f32 {
+    let mut d = (target_rad - start_rad) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    d
+}
+
+#[inline]
+fn fx_hash01(seed: u32, idx: u32, salt: u32) -> f32 {
+    let mut x = seed
+        .wrapping_mul(0x9e37_79b1)
+        .wrapping_add(idx.wrapping_mul(0x85eb_ca77))
+        .wrapping_add(salt.wrapping_mul(0xc2b2_ae3d));
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    (x & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+#[inline]
+fn random_unit_dir(seed: u32, i: u32, salt_base: u32) -> Vec3 {
+    let rx = fx_hash01(seed, i, salt_base) * 2.0 - 1.0;
+    let ry = fx_hash01(seed, i, salt_base + 1) * 2.0 - 1.0;
+    let rz = fx_hash01(seed, i, salt_base + 2) * 2.0 - 1.0;
+    let v = Vec3::new(rx, ry, rz);
+    if v.length_squared() > 1e-6 {
+        v.normalize()
+    } else {
+        Vec3::Y
+    }
+}
+
+/// Evaluates initial emitter-local `(offset, velocity)` for all six emitter
+/// shapes (`Point`, `Box`, `Ellipsoid`, `Cylinder`, `Capsule`, `Spray`).
+///
+/// `radius` is in meters (converted from decameters by `swtor_world`).
+/// For `Point` and `Box`, `radius` is the full axis span (`[-0.5*r, +0.5*r]`).
+/// For `Ellipsoid`, `Cylinder`, and `Capsule`, `radius` gives the semi-axes
+/// `(rx, ry, rz)` (`ry` is height for `Cylinder`/`Capsule`).
+/// When `offset != Vec3::ZERO`, outward velocity follows `normalize(offset) * speed`;
+/// when `offset == Vec3::ZERO`, `Point` draws a uniform random unit direction.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_emitter_shape(
+    shape: EmitterShape,
+    radius: [f32; 3],
+    shell_thickness: f32,
+    spray_angle: f32,
+    speed: f32,
+    seed: u32,
+    i: u32,
+) -> (Vec3, Vec3) {
+    let r0 = fx_hash01(seed, i, 1);
+    let r1 = fx_hash01(seed, i, 2);
+    let r2 = fx_hash01(seed, i, 3);
+    let r3 = fx_hash01(seed, i, 4);
+    let r4 = fx_hash01(seed, i, 5);
+    let shell = shell_thickness.clamp(0.0, 1.0);
+
+    match shape {
+        EmitterShape::Point => {
+            let off = Vec3::new(
+                (r0 - 0.5) * radius[0],
+                (r1 - 0.5) * radius[1],
+                (r2 - 0.5) * radius[2],
+            );
+            let dir = if off.length_squared() > 1e-8 {
+                off.normalize()
+            } else {
+                random_unit_dir(seed, i, 10)
+            };
+            (off, dir * speed)
+        }
+        EmitterShape::Box => {
+            let mut nx = r0 * 2.0 - 1.0;
+            let mut ny = r1 * 2.0 - 1.0;
+            let mut nz = r2 * 2.0 - 1.0;
+            if shell < 0.999 {
+                let inner = (1.0 - shell).clamp(0.0, 1.0);
+                let band = inner + r3 * (1.0 - inner);
+                let face = (r4 * 6.0) as u32 % 6;
+                match face {
+                    0 => nx = band,
+                    1 => nx = -band,
+                    2 => ny = band,
+                    3 => ny = -band,
+                    4 => nz = band,
+                    _ => nz = -band,
+                }
+            }
+            let off = Vec3::new(
+                nx * radius[0] * 0.5,
+                ny * radius[1] * 0.5,
+                nz * radius[2] * 0.5,
+            );
+            let dir = if off.length_squared() > 1e-8 {
+                off.normalize()
+            } else {
+                random_unit_dir(seed, i, 10)
+            };
+            (off, dir * speed)
+        }
+        EmitterShape::Ellipsoid => {
+            let cos_phi = 1.0 - 2.0 * r0;
+            let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+            let theta = r1 * std::f32::consts::TAU;
+            let unit = Vec3::new(sin_phi * theta.cos(), cos_phi, sin_phi * theta.sin());
+            let vol_r = r2.cbrt();
+            let r_frac = 1.0 - (1.0 - vol_r) * shell;
+            let off = Vec3::new(
+                unit.x * radius[0] * r_frac,
+                unit.y * radius[1] * r_frac,
+                unit.z * radius[2] * r_frac,
+            );
+            let dir = if off.length_squared() > 1e-8 {
+                off.normalize()
+            } else {
+                unit
+            };
+            (off, dir * speed)
+        }
+        EmitterShape::Cylinder => {
+            let theta = r0 * std::f32::consts::TAU;
+            let radial_r = r1.sqrt();
+            let r_frac = 1.0 - (1.0 - radial_r) * shell;
+            let y = (r2 - 0.5) * radius[1];
+            let off = Vec3::new(
+                theta.cos() * radius[0] * r_frac,
+                y,
+                theta.sin() * radius[2] * r_frac,
+            );
+            let dir = Vec3::new(theta.cos(), 0.0, theta.sin());
+            (off, dir * speed)
+        }
+        EmitterShape::Capsule => {
+            let half_h = (radius[1] * 0.5).max(0.0);
+            let r_xz = radius[0].max(radius[2]);
+            let cyl_weight = if half_h + r_xz > 1e-5 {
+                half_h / (half_h + r_xz)
+            } else {
+                0.5
+            };
+            let theta = r0 * std::f32::consts::TAU;
+            if r3 < cyl_weight {
+                let r_frac = 1.0 - (1.0 - r1.sqrt()) * shell;
+                let y = (r2 - 0.5) * radius[1];
+                let off = Vec3::new(
+                    theta.cos() * radius[0] * r_frac,
+                    y,
+                    theta.sin() * radius[2] * r_frac,
+                );
+                let dir = Vec3::new(theta.cos(), 0.0, theta.sin());
+                (off, dir * speed)
+            } else {
+                let sign = if r4 >= 0.5 { 1.0 } else { -1.0 };
+                let cos_phi = r1;
+                let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+                let unit = Vec3::new(
+                    sin_phi * theta.cos(),
+                    sign * cos_phi,
+                    sin_phi * theta.sin(),
+                );
+                let r_frac = 1.0 - (1.0 - r2.cbrt()) * shell;
+                let off = Vec3::new(
+                    unit.x * radius[0] * r_frac,
+                    sign * half_h + unit.y * r_xz * r_frac,
+                    unit.z * radius[2] * r_frac,
+                );
+                (off, unit * speed)
+            }
+        }
+        EmitterShape::Spray => {
+            let cone_rad = if spray_angle > std::f32::consts::PI {
+                spray_angle.to_radians()
+            } else {
+                spray_angle
+            }
+            .clamp(0.01, std::f32::consts::PI);
+            let effective_shell = if shell_thickness <= 1e-4 { 1.0 } else { shell };
+            let theta = (1.0 - r0 * effective_shell) * cone_rad;
+            let phi = r1 * std::f32::consts::TAU;
+            let dir = Vec3::new(
+                phi.cos() * theta.sin(),
+                theta.cos(),
+                phi.sin() * theta.sin(),
+            )
+            .normalize_or_zero();
+            let off = Vec3::new(
+                (r2 - 0.5) * radius[0],
+                (r3 - 0.5) * radius[1],
+                (r4 - 0.5) * radius[2],
+            );
+            (off, dir * speed)
+        }
+    }
+}
+
+/// Result of a single projectile mover frame step.
+#[derive(Debug, Clone, Copy)]
+pub struct MoverStepResult {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub arrived: bool,
+}
+
+/// Advances a projectile mover node toward `dest`, honoring velocity-curve
+/// deceleration, per-axis speed and lock flags, max drift distance, and
+/// shortest-angle wrapped drift clamps and rotation speed.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_mover_step(
+    current_pos: Vec3,
+    current_rot: Quat,
+    dest: Vec3,
+    speed: f32,
+    tolerance: f32,
+    velocity_curve: Option<TransformCurve>,
+    velocity_curve_radius: f32,
+    move_speed: [f32; 3],
+    move_mode_none: [bool; 3],
+    max_drift_distance: [f32; 3],
+    rotation_mode_none: bool,
+    rotation_speed: f32,
+    drift_min_deg: [f32; 3],
+    drift_max_deg: [f32; 3],
+    dt: f32,
+) -> MoverStepResult {
+    let delta = dest - current_pos;
+    let dist = delta.length();
+    let vel_mult = if let Some(vc) = velocity_curve
+        && velocity_curve_radius > 0.05
+        && dist < velocity_curve_radius
+    {
+        eval_transform_curve((dist / velocity_curve_radius).clamp(0.05, 1.0), vc).clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    let step = speed * vel_mult * dt;
+    if dist <= step.max(tolerance.max(0.15)) {
+        return MoverStepResult {
+            pos: dest,
+            rot: current_rot,
+            arrived: true,
+        };
+    }
+
+    let mut next_pos = current_pos;
+    let has_axis_speed = move_speed[0] > 1e-3 || move_speed[1] > 1e-3 || move_speed[2] > 1e-3;
+    if has_axis_speed {
+        let sx = if move_speed[0] > 1e-3 { move_speed[0] } else { speed } * vel_mult * dt;
+        let sy = if move_speed[1] > 1e-3 { move_speed[1] } else { speed } * vel_mult * dt;
+        let sz = if move_speed[2] > 1e-3 { move_speed[2] } else { speed } * vel_mult * dt;
+        if !move_mode_none[0] {
+            next_pos.x += delta.x.clamp(-sx, sx);
+        }
+        if !move_mode_none[1] {
+            next_pos.y += delta.y.clamp(-sy, sy);
+        }
+        if !move_mode_none[2] {
+            next_pos.z += delta.z.clamp(-sz, sz);
+        }
+    } else {
+        let dir = delta / dist;
+        if !move_mode_none[0] {
+            next_pos.x += dir.x * step;
+        }
+        if !move_mode_none[1] {
+            next_pos.y += dir.y * step;
+        }
+        if !move_mode_none[2] {
+            next_pos.z += dir.z * step;
+        }
+    }
+    for axis in 0..3 {
+        let lim = max_drift_distance[axis];
+        if lim > 1e-3 {
+            let d = next_pos[axis] - dest[axis];
+            if d.abs() > lim {
+                next_pos[axis] = dest[axis] + d.clamp(-lim, lim);
+            }
+        }
+    }
+
+    let mut next_rot = current_rot;
+    if !rotation_mode_none {
+        let dir = delta / dist;
+        let mut target_rot = Transform::from_translation(next_pos)
+            .looking_to(-dir, Vec3::Y)
+            .rotation;
+        if drift_min_deg.iter().any(|&v| v.abs() > 1e-3)
+            || drift_max_deg.iter().any(|&v| v.abs() > 1e-3)
+        {
+            let (mut y, mut x, mut z) = target_rot.to_euler(EulerRot::YXZ);
+            let (cy, cx, cz) = current_rot.to_euler(EulerRot::YXZ);
+            if drift_min_deg[0].abs() > 1e-3 || drift_max_deg[0].abs() > 1e-3 {
+                let dx = eval_shortest_angle_delta_rad(cx, x)
+                    .clamp(drift_min_deg[0].to_radians(), drift_max_deg[0].to_radians());
+                x = cx + dx;
+            }
+            if drift_min_deg[1].abs() > 1e-3 || drift_max_deg[1].abs() > 1e-3 {
+                let dy = eval_shortest_angle_delta_rad(cy, y)
+                    .clamp(drift_min_deg[1].to_radians(), drift_max_deg[1].to_radians());
+                y = cy + dy;
+            }
+            if drift_min_deg[2].abs() > 1e-3 || drift_max_deg[2].abs() > 1e-3 {
+                let dz = eval_shortest_angle_delta_rad(cz, z)
+                    .clamp(drift_min_deg[2].to_radians(), drift_max_deg[2].to_radians());
+                z = cz + dz;
+            }
+            target_rot = Quat::from_euler(EulerRot::YXZ, y, x, z);
+        }
+        if rotation_speed > 1e-3 {
+            let max_angle = (rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
+            let angle = current_rot.angle_between(target_rot);
+            let frac = if angle > 1e-4 {
+                (max_angle / angle).min(1.0)
+            } else {
+                1.0
+            };
+            next_rot = current_rot.slerp(target_rot, frac);
+        } else {
+            next_rot = target_rot;
+        }
+    }
+
+    MoverStepResult {
+        pos: next_pos,
+        rot: next_rot,
+        arrived: false,
+    }
+}
+
+/// Evaluates an Euler degree triplet `(pitch_x, yaw_y, roll_z)` in YXZ order.
+#[inline]
+pub fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
+    Quat::from_euler(
+        EulerRot::YXZ,
+        deg[1].to_radians(),
+        deg[0].to_radians(),
+        deg[2].to_radians(),
+    )
+}
+
+/// Result of a single 3D transformer fader step.
+#[derive(Debug, Clone, Copy)]
+pub struct TransformerStepResult {
+    pub pos: Option<Vec3>,
+    pub rot: Option<Quat>,
+    pub scale: Option<Vec3>,
+    pub cycle_idx: u32,
+    pub repeated: bool,
+    pub reversed: bool,
+    pub finished: bool,
+}
+
+/// Evaluates a 3D transform fader step, wrapping angular deltas across `+-360`
+/// degrees for shortest-angle interpolation between `start_rotation` and
+/// `target_rotation`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_transformer_step(
+    age: f32,
+    last_cycle: u32,
+    duration: f32,
+    repeat_count: u32,
+    reverse: bool,
+    forward_curve: TransformCurve,
+    reverse_curve: Option<TransformCurve>,
+    pos_curves: Option<[TransformCurve; 3]>,
+    rev_pos_curves: Option<[TransformCurve; 3]>,
+    rot_curves: Option<[TransformCurve; 3]>,
+    rev_rot_curves: Option<[TransformCurve; 3]>,
+    scale_curves: Option<[TransformCurve; 3]>,
+    rev_scale_curves: Option<[TransformCurve; 3]>,
+    base_pos: Vec3,
+    base_rot: Quat,
+    base_scale: Vec3,
+    ignore_position: bool,
+    use_offset_position: bool,
+    start_position: [f32; 3],
+    target_position: [f32; 3],
+    offset_position: [f32; 3],
+    ignore_rotation: bool,
+    use_offset_rotation: bool,
+    start_rotation: [f32; 3],
+    target_rotation: [f32; 3],
+    offset_rotation: [f32; 3],
+    ignore_scale: bool,
+    use_offset_scale: bool,
+    start_scale: [f32; 3],
+    target_scale: [f32; 3],
+    offset_scale: [f32; 3],
+) -> TransformerStepResult {
+    let dur = duration.max(0.01);
+    let total_cycles = repeat_count.max(1) as f32;
+    let cycles_done = age / dur;
+    let finished = cycles_done >= total_cycles;
+    let cycle_idx = (cycles_done.floor() as u32).min(repeat_count.saturating_sub(1));
+    let repeated = cycle_idx > last_cycle && !finished;
+    let is_rev_cycle = reverse && cycle_idx % 2 == 1;
+    let reversed = repeated && is_rev_cycle;
+
+    let mut raw_u = if finished { 1.0 } else { cycles_done.fract() };
+    if is_rev_cycle {
+        raw_u = 1.0 - raw_u;
+    }
+    let curve = if is_rev_cycle {
+        reverse_curve.unwrap_or(forward_curve)
+    } else {
+        forward_curve
+    };
+    let u = eval_transform_curve(raw_u, curve);
+    let eval3 = |axes: Option<[TransformCurve; 3]>| -> [f32; 3] {
+        if let Some(c3) = axes {
+            [
+                eval_transform_curve(raw_u, c3[0]),
+                eval_transform_curve(raw_u, c3[1]),
+                eval_transform_curve(raw_u, c3[2]),
+            ]
+        } else {
+            [u, u, u]
+        }
+    };
+    let upos = eval3(if is_rev_cycle {
+        rev_pos_curves.or(pos_curves)
+    } else {
+        pos_curves
+    });
+    let urot = eval3(if is_rev_cycle {
+        rev_rot_curves.or(rot_curves)
+    } else {
+        rot_curves
+    });
+    let uscl = eval3(if is_rev_cycle {
+        rev_scale_curves.or(scale_curves)
+    } else {
+        scale_curves
+    });
+    let non_zero = |v: [f32; 3]| v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4;
+
+    let pos = if !ignore_position {
+        if use_offset_position {
+            non_zero(offset_position).then(|| {
+                base_pos
+                    + Vec3::new(
+                        offset_position[0] * upos[0],
+                        offset_position[1] * upos[1],
+                        offset_position[2] * upos[2],
+                    )
+            })
+        } else if non_zero(start_position) || non_zero(target_position) {
+            Some(
+                base_pos
+                    + Vec3::new(
+                        start_position[0] + (target_position[0] - start_position[0]) * upos[0],
+                        start_position[1] + (target_position[1] - start_position[1]) * upos[1],
+                        start_position[2] + (target_position[2] - start_position[2]) * upos[2],
+                    ),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let rot = if !ignore_rotation {
+        if use_offset_rotation {
+            non_zero(offset_rotation).then(|| {
+                base_rot
+                    * rot_deg_yxz([
+                        offset_rotation[0] * urot[0],
+                        offset_rotation[1] * urot[1],
+                        offset_rotation[2] * urot[2],
+                    ])
+            })
+        } else if non_zero(start_rotation) || non_zero(target_rotation) {
+            let r = [
+                start_rotation[0]
+                    + eval_shortest_angle_delta_deg(start_rotation[0], target_rotation[0])
+                        * urot[0],
+                start_rotation[1]
+                    + eval_shortest_angle_delta_deg(start_rotation[1], target_rotation[1])
+                        * urot[1],
+                start_rotation[2]
+                    + eval_shortest_angle_delta_deg(start_rotation[2], target_rotation[2])
+                        * urot[2],
+            ];
+            Some(base_rot * rot_deg_yxz(r))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let scale = if !ignore_scale {
+        if use_offset_scale {
+            non_zero(offset_scale).then(|| {
+                (base_scale
+                    + Vec3::new(
+                        offset_scale[0] * uscl[0],
+                        offset_scale[1] * uscl[1],
+                        offset_scale[2] * uscl[2],
+                    ))
+                .max(Vec3::splat(0.01))
+            })
+        } else if non_zero(start_scale) || non_zero(target_scale) {
+            let s = Vec3::new(
+                start_scale[0] + (target_scale[0] - start_scale[0]) * uscl[0],
+                start_scale[1] + (target_scale[1] - start_scale[1]) * uscl[1],
+                start_scale[2] + (target_scale[2] - start_scale[2]) * uscl[2],
+            );
+            Some((base_scale * s).max(Vec3::splat(0.01)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    TransformerStepResult {
+        pos,
+        rot,
+        scale,
+        cycle_idx,
+        repeated,
+        reversed,
+        finished,
+    }
+}
+
+/// Result of a single model alpha fader step.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelFaderStepResult {
+    pub alpha: f32,
+    pub cycle_idx: u32,
+    pub repeated: bool,
+    pub reversed: bool,
+    pub finished: bool,
+}
+
+/// Evaluates a model opacity fader step with repeat and ping-pong reverse cycles.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_model_fader_step(
+    age: f32,
+    last_cycle: u32,
+    duration: f32,
+    repeat_count: u32,
+    reverse: bool,
+    curve: TransformCurve,
+    reverse_curve: Option<TransformCurve>,
+    start_alpha: f32,
+    target_alpha: f32,
+) -> ModelFaderStepResult {
+    let dur = duration.max(0.01);
+    let total_cycles = repeat_count.max(1) as f32;
+    let cycles_done = age / dur;
+    let finished = cycles_done >= total_cycles;
+    let cycle_idx = (cycles_done.floor() as u32).min(repeat_count.saturating_sub(1));
+    let repeated = cycle_idx > last_cycle && !finished;
+    let is_rev_cycle = reverse && cycle_idx % 2 == 1;
+    let reversed = repeated && is_rev_cycle;
+
+    let mut raw_u = if finished { 1.0 } else { cycles_done.fract() };
+    if is_rev_cycle {
+        raw_u = 1.0 - raw_u;
+    }
+    let fcurve = if is_rev_cycle {
+        reverse_curve.unwrap_or(curve)
+    } else {
+        curve
+    };
+    let u = eval_transform_curve(raw_u, fcurve);
+    let alpha = (start_alpha + (target_alpha - start_alpha) * u).clamp(0.0, 1.0);
+    ModelFaderStepResult {
+        alpha,
+        cycle_idx,
+        repeated,
+        reversed,
+        finished,
+    }
+}
+
+/// Evaluates a ribbon trail sample's RGBA vertex color using linear age decay
+/// between `head_color` (newest sample) and `tail_color` (oldest sample).
+#[inline]
+pub fn eval_trail_sample_color(
+    head_color: [f32; 4],
+    tail_color: [f32; 4],
+    age: f32,
+    sample_time: f32,
+    decay: f32,
+) -> [f32; 4] {
+    let life = (1.0 - (age - sample_time) / decay.max(0.05)).clamp(0.0, 1.0);
+    [
+        tail_color[0] + (head_color[0] - tail_color[0]) * life,
+        tail_color[1] + (head_color[1] - tail_color[1]) * life,
+        tail_color[2] + (head_color[2] - tail_color[2]) * life,
+        (tail_color[3] + (head_color[3] - tail_color[3]) * life) * life,
+    ]
+}
+
+/// Converted runtime parameters for an FX point or spot light.
+#[derive(Debug, Clone, Copy)]
+pub struct LightEvalParams {
+    pub lumens: f32,
+    pub range_m: f32,
+    pub inner_angle_rad: f32,
+    pub outer_angle_rad: f32,
+}
+
+/// Converts authored FX light parameters (intensity, range in decameters,
+/// profile-map presence, and inner/outer cone angles) into Bevy light units.
+#[inline]
+pub fn eval_light_params(
+    intensity: f32,
+    range_he: f32,
+    has_profile: bool,
+    inner_angle: f32,
+    outer_angle: f32,
+) -> LightEvalParams {
+    let profile_gain = if has_profile { 1.15 } else { 1.0 };
+    let lumens = (intensity.max(0.0) * 600.0 * profile_gain).clamp(0.0, 4000.0);
+    let range_m = (range_he * 10.0).clamp(0.5, 40.0);
+    let outer_angle_rad = if outer_angle > std::f32::consts::FRAC_PI_2 {
+        outer_angle.to_radians()
+    } else if outer_angle > 0.01 {
+        outer_angle
+    } else {
+        0.7
+    }
+    .clamp(0.1, std::f32::consts::FRAC_PI_2 - 0.02);
+    let inner_angle_rad = if inner_angle > std::f32::consts::FRAC_PI_2 {
+        inner_angle.to_radians()
+    } else {
+        inner_angle
+    }
+    .clamp(0.0, (outer_angle_rad - 0.02).max(0.0));
+    LightEvalParams {
+        lumens,
+        range_m,
+        inner_angle_rad,
+        outer_angle_rad,
+    }
+}
+
+/// Resolves comma-separated SWTOR `.fxspec` bone aliases into a deduplicated
+/// priority list of humanoid and weapon skeleton joint names.
+pub fn resolve_bone_candidates(bone: &str) -> Vec<&str> {
+    fn push_unique<'a>(out: &mut Vec<&'a str>, name: &'a str) {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            out.push(name);
+        }
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for part in bone.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(&mut out, part);
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("fx_saber_02")
+            || lower.starts_with("fx_saber02")
+            || lower == "vfx_weapon_left"
+        {
+            push_unique(&mut out, "LeftWeapon");
+            push_unique(&mut out, "RightWeapon");
+        } else if lower.starts_with("fx_saber")
+            || lower.starts_with("fx_muzzle")
+            || lower.starts_with("fx_scope")
+            || lower == "vfx_weapon_right"
+        {
+            push_unique(&mut out, "RightWeapon");
+        } else if lower.contains("right")
+            && (lower.contains("finger")
+                || lower.contains("thumb")
+                || lower.contains("hand")
+                || lower.contains("wrist")
+                || lower.contains("forearm"))
+        {
+            push_unique(&mut out, "vfx_hand_right");
+            push_unique(&mut out, "RightWeapon");
+        } else if lower.contains("left")
+            && (lower.contains("finger")
+                || lower.contains("thumb")
+                || lower.contains("hand")
+                || lower.contains("wrist")
+                || lower.contains("forearm"))
+        {
+            push_unique(&mut out, "vfx_hand_left");
+            push_unique(&mut out, "LeftWeapon");
+        } else if lower.contains("right") && (lower.contains("thruster") || lower.contains("heel"))
+        {
+            push_unique(&mut out, "vfx_jetpack_heel_right");
+            push_unique(&mut out, "vfx_jetpack_back");
+            push_unique(&mut out, "vfx_foot_right");
+            push_unique(&mut out, "Chest");
+        } else if lower.contains("left") && (lower.contains("thruster") || lower.contains("heel")) {
+            push_unique(&mut out, "vfx_jetpack_heel_left");
+            push_unique(&mut out, "vfx_jetpack_back");
+            push_unique(&mut out, "vfx_foot_left");
+            push_unique(&mut out, "Chest");
+        } else if lower.contains("thruster")
+            || lower.contains("jetpack")
+            || lower.starts_with("engine_")
+        {
+            push_unique(&mut out, "vfx_jetpack_back");
+            push_unique(&mut out, "Chest");
+        } else if lower.contains("right")
+            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
+        {
+            push_unique(&mut out, "vfx_foot_right");
+            push_unique(&mut out, "vfx_knee_right");
+        } else if lower.contains("left")
+            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
+        {
+            push_unique(&mut out, "vfx_foot_left");
+            push_unique(&mut out, "vfx_knee_left");
+        } else if lower == "rightelbow" {
+            push_unique(&mut out, "vfx_elbow_right");
+        } else if lower == "leftelbow" {
+            push_unique(&mut out, "vfx_elbow_left");
+        } else if lower == "rightshoulder" {
+            push_unique(&mut out, "vfx_shoulder_right");
+        } else if lower == "leftshoulder" {
+            push_unique(&mut out, "vfx_shoulder_left");
+        } else if lower == "rightknee" {
+            push_unique(&mut out, "vfx_knee_right");
+        } else if lower == "leftknee" {
+            push_unique(&mut out, "vfx_knee_left");
+        } else if lower == "righthip" {
+            push_unique(&mut out, "vfx_hip_right");
+        } else if lower == "lefthip" {
+            push_unique(&mut out, "vfx_hip_left");
+        } else if lower == "fx_core" || lower == "chest" || lower == "chest1" || lower == "vfx_chest"
+        {
+            push_unique(&mut out, "vfx_chest");
+            push_unique(&mut out, "Chest");
+            push_unique(&mut out, "vfx_aim01");
+        } else if lower == "vfx_aim01" {
+            push_unique(&mut out, "vfx_chest");
+            push_unique(&mut out, "Chest");
+        } else if lower == "head"
+            || lower == "vfx_head"
+            || lower == "neck"
+            || lower == "vfx_neck"
+            || lower.starts_with("fc_eye")
+        {
+            push_unique(&mut out, "vfx_head");
+            push_unique(&mut out, "Head");
+            push_unique(&mut out, "vfx_neck");
+        } else if lower == "bip01" || lower == "pelvis" || lower == "root" || lower == "fxroot" {
+            push_unique(&mut out, "Pelvis");
+            push_unique(&mut out, "Bip01");
+            push_unique(&mut out, "Root");
+        }
+    }
+    out
+}

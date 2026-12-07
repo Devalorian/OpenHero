@@ -1352,6 +1352,40 @@ impl Collision {
         at
     }
 
+    /// Returns the highest walkable surface Y at `(at.x, at.z)` no higher than
+    /// `at.y + max_above`, used to drape ground VFX projectors onto slopes and stairs.
+    pub fn floor_y_near(&self, at: V3, max_above: f32) -> Option<f32> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        let query = Aabb3::from_min_max(
+            V3::new(at.x - 0.15, at.y - 6.0, at.z - 0.15),
+            V3::new(at.x + 0.15, at.y + max_above, at.z + 0.15),
+        );
+        self.visit_solids_in_aabb(&query, |solid| {
+            if solid.upright() >= 0.45
+                && let Some((y, across)) = solid.tri.over(at)
+                && across <= 0.15
+                && y <= at.y + max_above
+                && y >= at.y - 6.0
+                && best.is_none_or(|b| y > b)
+            {
+                best = Some(y);
+            }
+            true
+        });
+        if let Some((y, upright)) = self.terrain_height_at(at)
+            && upright >= 0.45
+            && y <= at.y + max_above
+            && y >= at.y - 6.0
+            && best.is_none_or(|b| y > b)
+        {
+            best = Some(y);
+        }
+        best
+    }
+
     /// The highest floor under the capsule's footprint, as high as the feet
     /// could step onto it.
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {

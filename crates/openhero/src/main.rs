@@ -260,6 +260,7 @@ fn main() {
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
+    .add_plugins(viewer::force_ghost::ForceGhostPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
     .add_plugins(viewer::terrain_splat::TerrainSplatPlugin)

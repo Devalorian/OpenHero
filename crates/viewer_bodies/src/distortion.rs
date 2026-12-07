@@ -1,0 +1,55 @@
+//! Screen-space shockwave and Force-push distortion material (`Distortion`).
+
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+
+/// Material implementing the `Distortion` (`DistortionPan`, `DistortionRot`) shader.
+pub type DistortionMaterial = ExtendedMaterial<StandardMaterial, DistortionExt>;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct DistortionUniform {
+    pub pan_xy_rot_z_scale_w: Vec4,
+    pub strength_alpha_max: Vec4,
+    pub fresnel_hue0: Vec4,
+    pub has_second_map: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, DistortionUniform)]
+pub struct DistortionExt {
+    pub pan: Vec2,
+    pub rot_speed: f32,
+    pub uv_scale: f32,
+    pub strength: f32,
+    pub alpha_max: f32,
+    pub fresnel_hue0: Vec4,
+    pub has_second_map: u32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub second_map: Option<Handle<Image>>,
+}
+
+impl From<&DistortionExt> for DistortionUniform {
+    fn from(ext: &DistortionExt) -> Self {
+        Self {
+            pan_xy_rot_z_scale_w: Vec4::new(ext.pan.x, ext.pan.y, ext.rot_speed, ext.uv_scale),
+            strength_alpha_max: Vec4::new(ext.strength, ext.alpha_max, 0.0, 0.0),
+            fresnel_hue0: ext.fresnel_hue0,
+            has_second_map: ext.has_second_map,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
+}
+
+impl MaterialExtension for DistortionExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer_bodies/distortion.wgsl".into()
+    }
+}

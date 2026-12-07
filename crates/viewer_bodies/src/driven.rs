@@ -239,12 +239,22 @@ impl SaberBlade {
     }
 }
 
-/// Blaster bolts to fire: the gun's muzzle point when it has one, a start
-/// to use otherwise, where the bolt goes, in Bevy's metres, and how many
-/// seconds from now it leaves the muzzle (the shooting clip's first
-/// `right_weapon_fire` event).
+/// One queued blaster bolt request for [`crate::blaster::BlasterBatchSystem`].
+#[derive(Debug, Clone)]
+pub struct BoltRequest {
+    pub muzzle: Option<Entity>,
+    pub fallback_from: Vec3,
+    pub to: Vec3,
+    pub wait_secs: f32,
+    pub config_id: u64,
+    pub caster: Option<play::EntityId>,
+    pub target: Option<play::EntityId>,
+    pub ability: Option<play::AbilityId>,
+}
+
+/// Blaster bolts queued for the dedicated batched blaster bolt renderer.
 #[derive(Resource, Default)]
-pub struct Bolts(pub Vec<(Option<Entity>, Vec3, Vec3, f32)>);
+pub struct Bolts(pub Vec<BoltRequest>);
 
 /// How fast a drawn blaster bolt flies, in metres a second.
 pub const BOLT_SPEED: f32 = 40.0;

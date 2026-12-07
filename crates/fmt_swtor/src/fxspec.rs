@@ -906,6 +906,7 @@ pub struct FxAttacher {
     pub attach_position: [f32; 3],
     pub attach_rotation: [f32; 3],
     pub attach_relative: bool,
+    pub attach_delay: f32,
 }
 
 /// A model alpha-fader action in `_fxModelFaderList`.
@@ -940,6 +941,17 @@ pub struct FxGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
+    pub start_if: String,
+    pub start_anim_note: String,
+    pub start_if_note_interrupted: bool,
+    pub stop_anim_note: String,
+    pub stop_if_note_interrupted: bool,
+    pub collide_event: String,
+    pub expire_event: String,
+    pub use_expired_position: bool,
+    pub position: [f32; 3],
+    pub start_offset: [f32; 3],
+    pub ambient_type: String,
 }
 
 /// A sound entry in `_fx3DSoundList` or `_fxSoundList` inside an `_FxSpec`.
@@ -965,6 +977,9 @@ pub struct FxSound {
     pub min_distance: f32,
     pub max_distance: f32,
     pub cutoff_distance: f32,
+    pub fade_sound_in: bool,
+    pub fade_sound_out: bool,
+    pub volume_outside_cones: f32,
 }
 
 /// A homing/lazy follower entry in `_fxFollowerList` inside an `_FxSpec`.
@@ -1029,6 +1044,12 @@ pub struct FxSpecXml {
     pub followers: Vec<FxFollower>,
     pub groups: Vec<FxGroup>,
     pub sounds: Vec<FxSound>,
+    pub animation_cmds: Vec<FxGroup>,
+    pub asset_list: Vec<String>,
+    pub attach_names: Vec<String>,
+    pub flares: Vec<FxGroup>,
+    pub mirrors: Vec<FxGroup>,
+    pub zaps: Vec<FxGroup>,
 }
 
 fn field_map(el: &crate::mat::Element) -> BTreeMap<&str, &str> {
@@ -1726,6 +1747,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        attach_delay: m.get("_fxAttachDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                     });
                 }
             }
@@ -1849,10 +1871,17 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                     });
                 }
             }
-            "_fxList" => {
+            "_fxList" | "_fxAnimationCmdList" | "_fxFlareList" | "_fxMirrorList" | "_fxZapList" => {
+                let target_vec = match fname {
+                    "_fxAnimationCmdList" => &mut out.animation_cmds,
+                    "_fxFlareList" => &mut out.flares,
+                    "_fxMirrorList" => &mut out.mirrors,
+                    "_fxZapList" => &mut out.zaps,
+                    _ => &mut out.groups,
+                };
                 for e in &field.children {
                     let m = field_map(e);
-                    out.groups.push(FxGroup {
+                    target_vec.push(FxGroup {
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
@@ -1864,7 +1893,34 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         time_out: m.get("_fxTimeOut").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_if: str_field(&m, "_fxStartIF"),
+                        start_anim_note: str_field(&m, "_fxStartAnimNote"),
+                        start_if_note_interrupted: m.get("_fxStartIfNoteInterrupted").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        stop_anim_note: str_field(&m, "_fxStopAnimNote"),
+                        stop_if_note_interrupted: m.get("_fxStopIfNoteInterrupted").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        collide_event: str_field(&m, "_fxCollideEvent"),
+                        expire_event: str_field(&m, "_fxExpireEvent"),
+                        use_expired_position: m.get("_fxUseExpiredPosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        position: m.get("_fxPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        start_offset: m.get("_fxStartOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        ambient_type: str_field(&m, "_fxAmbientType"),
                     });
+                }
+            }
+            "_fxAssetList" | "_fxAssetList_DEPRECATED" => {
+                for e in &field.children {
+                    let s = e.text.trim();
+                    if !s.is_empty() {
+                        out.asset_list.push(s.to_string());
+                    }
+                }
+            }
+            "_fxAttachNameList" => {
+                for e in &field.children {
+                    let s = e.text.trim();
+                    if !s.is_empty() {
+                        out.attach_names.push(s.to_string());
+                    }
                 }
             }
             "_fx3DSoundList" | "_fxSoundList" => {
@@ -1891,6 +1947,9 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         min_distance: m.get("_fxMinDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         max_distance: m.get("_fxMaxDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0),
                         cutoff_distance: m.get("_fxCutoffDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(6.0),
+                        fade_sound_in: m.get("_fxFadeSoundIn").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        fade_sound_out: m.get("_fxFadeSoundOut").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        volume_outside_cones: m.get("_fxVolumeOutsideCones").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                     });
                 }
             }

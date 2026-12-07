@@ -87,6 +87,10 @@ crate::tunables! {
         /// Post-tonemapping colour saturation across the 3D scene (`1.0` keeps
         /// full PBR saturation, `0.0` is greyscale).
         saturation: f32 = 0.90,
+        /// Combat FX relevance quality tier (`0` unlimited through `4` very high).
+        fx_relevance_tier: f32 = 4.0,
+        /// Target active combat FX cap for the PD feedback budget controller (`5` to `50`).
+        fx_limit: f32 = 25.0,
     }
 }
 

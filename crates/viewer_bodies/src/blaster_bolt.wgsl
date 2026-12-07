@@ -1,0 +1,65 @@
+// Dedicated batched blaster bolt shader for OpenHero.
+//
+// Evaluates a three-stop piecewise-linear GPU hue ramp from luminance using
+// (0.33, 0.34, 0.33) channel weights, applies alpha-test cutoff (0.0079),
+// and multiplies by the bloom intensity parameter.
+
+#import bevy_pbr::{
+    pbr_fragment::pbr_input_from_standard_material,
+    forward_io::{VertexOutput, FragmentOutput},
+    pbr_functions::main_pass_post_lighting_processing,
+}
+
+struct BlasterBoltUniform {
+    // RGB color in .xyz, luminance stop position in .w.
+    hue0: vec4<f32>,
+    hue1: vec4<f32>,
+    hue2: vec4<f32>,
+    bloom_gain: f32,
+    alpha_cutoff: f32,
+    use_procedural: u32,
+    _pad: u32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> bolt_ext: BlasterBoltUniform;
+
+fn eval_hue_ramp(lum: f32) -> vec3<f32> {
+    let span0 = max(bolt_ext.hue1.w - bolt_ext.hue0.w, 0.0001);
+    let span1 = max(bolt_ext.hue2.w - bolt_ext.hue1.w, 0.0001);
+    let t0 = clamp((lum - bolt_ext.hue0.w) / span0, 0.0, 1.0);
+    let t1 = clamp((lum - bolt_ext.hue1.w) / span1, 0.0, 1.0);
+    let low = mix(bolt_ext.hue0.rgb, bolt_ext.hue1.rgb, t0);
+    return mix(low, bolt_ext.hue2.rgb, t1);
+}
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    let pbr_input = pbr_input_from_standard_material(vertex_output, is_front);
+    var out: FragmentOutput;
+
+    var base = pbr_input.material.base_color;
+    if bolt_ext.use_procedural != 0u {
+        // Procedural plasma bolt profile: hot tapered core along V with soft radial halo across U.
+        let u = abs(vertex_output.uv.x * 2.0 - 1.0);
+        let v = abs(vertex_output.uv.y * 2.0 - 1.0);
+        let tip = 1.0 - smoothstep(0.65, 1.0, v);
+        let core = pow(clamp(1.0 - u, 0.0, 1.0), 1.6) * tip;
+        let halo = pow(clamp(1.0 - u, 0.0, 1.0), 3.4) * tip;
+        let intensity = clamp(core * 0.65 + halo * 0.65, 0.0, 1.0);
+        base = vec4<f32>(intensity, intensity, intensity, intensity * base.a);
+    }
+
+    if base.a < bolt_ext.alpha_cutoff {
+        discard;
+    }
+
+    let lum = base.r * 0.33 + base.g * 0.34 + base.b * 0.33;
+    let ramped = eval_hue_ramp(lum) * bolt_ext.bloom_gain;
+    out.color = vec4<f32>(ramped * base.a, base.a);
+    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    return out;
+}

@@ -28,7 +28,7 @@ use swtor_world::fx::{
     ResolvedLightning, ResolvedModel, ResolvedModelFader, ResolvedProjector, ResolvedSubFxSpawner,
     ResolvedTransformer, TransformCurve,
 };
-use viewer::state::SharedInstall;
+use viewer::state::{Game, SharedInstall, Walk};
 
 use crate::{Body, SkinnedBody};
 
@@ -251,20 +251,16 @@ impl FxTextureCache {
                 if let Some(ramp) = hue_ramp {
                     let has_alpha = dds.rgba.chunks_exact(4).any(|px| px[3] < 250);
                     for px in dds.rgba.chunks_exact_mut(4) {
-                        let lum = (0.299 * px[0] as f32
-                            + 0.587 * px[1] as f32
-                            + 0.114 * px[2] as f32)
-                            / 255.0;
+                        let lum = crate::fx_eval::eval_hue_luminance(
+                            px[0] as f32 / 255.0,
+                            px[1] as f32 / 255.0,
+                            px[2] as f32 / 255.0,
+                        );
                         let c = ramp.sample(lum);
-                        let dark_fade = (lum / 0.08).clamp(0.0, 1.0);
-                        px[0] = (c[0].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        px[1] = (c[1].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        px[2] = (c[2].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        let src_a = if has_alpha {
-                            (px[3] as f32 / 255.0) * dark_fade
-                        } else {
-                            lum * dark_fade
-                        };
+                        px[0] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        px[1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        px[2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let src_a = if has_alpha { px[3] as f32 / 255.0 } else { lum };
                         px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
@@ -284,96 +280,18 @@ impl FxTextureCache {
         decoded
     }
 
-    /// Loads a ground projector texture and applies a soft radial edge vignette
-    /// if the texture's border pixels are non-transparent and the texture is not
-    /// scrolling or tiling, preventing sharp square quad borders on the floor.
+    /// Loads a ground projector texture and bakes an optional hue ramp using
+    /// the `(0.33, 0.34, 0.33)` luminance weights. Edge falloff is executed
+    /// in `projector_decal.wgsl` rather than baked on the CPU.
     fn texture_projector(
         &mut self,
         path: Option<&str>,
         hue_ramp: Option<&Curve<[f32; 4]>>,
-        scrolling: bool,
+        _scrolling: bool,
         install: Option<&SharedInstall>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
-        let path = path?;
-        let key = (
-            path.to_string(),
-            hash_ramp(hue_ramp) ^ if scrolling { 0x5052_4f4b } else { 0x5052_4f4a },
-        );
-        if let Some(cached) = self.by_key.get(&key) {
-            return cached.clone();
-        }
-        let decoded = install
-            .and_then(|s| s.0.read(path))
-            .and_then(Result::ok)
-            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
-            .map(|mut dds| {
-                let w = dds.width as usize;
-                let h = dds.height as usize;
-                if let Some(ramp) = hue_ramp {
-                    let has_alpha = dds.rgba.chunks_exact(4).any(|px| px[3] < 250);
-                    for px in dds.rgba.chunks_exact_mut(4) {
-                        let lum = (0.299 * px[0] as f32
-                            + 0.587 * px[1] as f32
-                            + 0.114 * px[2] as f32)
-                            / 255.0;
-                        let c = ramp.sample(lum);
-                        let dark_fade = (lum / 0.08).clamp(0.0, 1.0);
-                        px[0] = (c[0].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        px[1] = (c[1].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        px[2] = (c[2].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
-                        let src_a = if has_alpha {
-                            (px[3] as f32 / 255.0) * dark_fade
-                        } else {
-                            lum * dark_fade
-                        };
-                        px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    }
-                }
-                if !scrolling && w > 4 && h > 4 {
-                    let px_vis = |idx: usize| -> bool {
-                        dds.rgba[idx + 3] > 20
-                            && (dds.rgba[idx] > 20
-                                || dds.rgba[idx + 1] > 20
-                                || dds.rgba[idx + 2] > 20)
-                    };
-                    let horiz_vis = (0..w).step_by((w / 16).max(1)).any(|x| {
-                        px_vis(x * 4) || px_vis(((h - 1) * w + x) * 4)
-                    });
-                    let vert_vis = (0..h).step_by((h / 16).max(1)).any(|y| {
-                        px_vis((y * w) * 4) || px_vis((y * w + (w - 1)) * 4)
-                    });
-                    if horiz_vis || vert_vis {
-                        for y in 0..h {
-                            let ny = (y as f32 + 0.5) / h as f32 - 0.5;
-                            for x in 0..w {
-                                let nx = (x as f32 + 0.5) / w as f32 - 0.5;
-                                let dist = (nx * nx + ny * ny).sqrt();
-                                let edge = ((0.5 - dist) / 0.18).clamp(0.0, 1.0);
-                                let mask = edge * edge * (3.0 - 2.0 * edge);
-                                let idx = (y * w + x) * 4;
-                                dds.rgba[idx] = (dds.rgba[idx] as f32 * mask).round() as u8;
-                                dds.rgba[idx + 1] = (dds.rgba[idx + 1] as f32 * mask).round() as u8;
-                                dds.rgba[idx + 2] = (dds.rgba[idx + 2] as f32 * mask).round() as u8;
-                                dds.rgba[idx + 3] = (dds.rgba[idx + 3] as f32 * mask).round() as u8;
-                            }
-                        }
-                    }
-                }
-                images.add(Image::new(
-                    Extent3d {
-                        width: dds.width,
-                        height: dds.height,
-                        depth_or_array_layers: 1,
-                    },
-                    TextureDimension::D2,
-                    dds.rgba,
-                    TextureFormat::Rgba8UnormSrgb,
-                    bevy::asset::RenderAssetUsages::RENDER_WORLD,
-                ))
-            });
-        self.by_key.insert(key, decoded.clone());
-        decoded
+        self.texture_opt(path, hue_ramp, install, images)
     }
 
     fn texture_masked(
@@ -487,7 +405,22 @@ fn flipbook_uv(
     let total = cols * rows;
     let dir = if frame_move_dir < 0 { -1.0 } else { 1.0 };
     let frame = if texture_number > 0 {
-        (texture_number - 1) % total
+        // HeroEngine `TextureNumber` is a cell bitmask on 2x2/4x4 sheets (e.g. 15 = 0b1111).
+        if total <= 16 && texture_number >= total && (texture_number & ((1u32 << total) - 1)) != 0 {
+            let mask = texture_number & ((1u32 << total) - 1);
+            let mut choices = [0u32; 16];
+            let mut count = 0usize;
+            for bit in 0..total {
+                if (mask & (1u32 << bit)) != 0 {
+                    choices[count] = bit;
+                    count += 1;
+                }
+            }
+            let pick = (start_frame.max(0.0) as usize) % count.max(1);
+            choices[pick]
+        } else {
+            (texture_number - 1) % total
+        }
     } else if anim_speed > 0.0 {
         let raw = (start_frame + dir * elapsed * anim_speed).floor() as i64;
         raw.rem_euclid(total as i64) as u32
@@ -507,32 +440,7 @@ fn flipbook_uv(
 }
 
 fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
-    Quat::from_euler(
-        EulerRot::YXZ,
-        deg[1].to_radians(),
-        deg[0].to_radians(),
-        deg[2].to_radians(),
-    )
-}
-
-fn eval_transform_curve(t: f32, curve: TransformCurve) -> f32 {
-    let u = t.clamp(0.0, 1.0);
-    match curve {
-        TransformCurve::Linear => u,
-        TransformCurve::EaseIn => u * u,
-        TransformCurve::EaseOut => 1.0 - (1.0 - u) * (1.0 - u),
-        TransformCurve::Smooth => u * u * (3.0 - 2.0 * u),
-        TransformCurve::Square => u * u * u,
-        TransformCurve::InvSquare => 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u),
-        TransformCurve::Twist => 0.5 - 0.5 * (u * std::f32::consts::PI).cos(),
-        TransformCurve::Hold => {
-            if u < 1.0 {
-                0.0
-            } else {
-                1.0
-            }
-        }
-    }
+    crate::fx_eval::rot_deg_yxz(deg)
 }
 
 /// Marker for scene-graph node entities owned by an [`FxInstance`].
@@ -543,6 +451,7 @@ pub struct FxNode;
 enum FxEvent {
     FxStart,
     Started(String),
+    ProjectileNear(String),
     TargetComplete(String),
     Stopped(String),
     TimedOut(String),
@@ -706,6 +615,7 @@ pub struct FxInstance {
     node_timeouts: Vec<(String, f32)>,
     pending: Vec<PendingAction>,
     movers: Vec<ActiveMover>,
+    facing_dummies: Vec<Entity>,
     transformers: Vec<ActiveTransformer>,
     arcs: Vec<ActiveArc>,
     faders: Vec<ActiveFader>,
@@ -759,7 +669,21 @@ struct DeathBurst {
     color: [f32; 4],
 }
 
-/// A `StandardMaterial` extended with per-pixel depth-buffer soft particle fading.
+/// Samples a four-component colour curve into three GPU hue-ramp stops
+/// (`xyz` = RGB colour, `w` = luminance stop position).
+fn curve_to_three_hue_stops(ramp: &Curve<[f32; 4]>) -> (Vec4, Vec4, Vec4) {
+    let s0 = ramp.sample(0.0);
+    let s1 = ramp.sample(0.5);
+    let s2 = ramp.sample(1.0);
+    (
+        Vec4::new(s0[0], s0[1], s0[2], 0.0),
+        Vec4::new(s1[0], s1[1], s1[2], 0.5),
+        Vec4::new(s2[0], s2[1], s2[2], 1.0),
+    )
+}
+
+/// A `StandardMaterial` extended with per-pixel depth-buffer soft particle fading,
+/// optional GPU three-stop hue ramp, bloom gain, and second-texture masking/erosion.
 pub type SoftParticleMaterial = ExtendedMaterial<StandardMaterial, SoftParticleExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
@@ -774,6 +698,13 @@ pub struct SoftParticleUniform {
     pub tex2_atlassed: u32,
     pub mask_uv_scale: Vec2,
     pub mask_uv_offset: Vec2,
+    pub hue0: Vec4,
+    pub hue1: Vec4,
+    pub hue2: Vec4,
+    pub use_hue_ramp: u32,
+    pub bloom_gain: f32,
+    pub erode_threshold: f32,
+    pub lit_intensity: f32,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -789,6 +720,13 @@ pub struct SoftParticleExt {
     pub tex2_atlassed: u32,
     pub mask_uv_scale: Vec2,
     pub mask_uv_offset: Vec2,
+    pub hue0: Vec4,
+    pub hue1: Vec4,
+    pub hue2: Vec4,
+    pub use_hue_ramp: u32,
+    pub bloom_gain: f32,
+    pub erode_threshold: f32,
+    pub lit_intensity: f32,
     #[texture(101)]
     #[sampler(102)]
     pub mask_texture: Option<Handle<Image>>,
@@ -807,6 +745,13 @@ impl From<&SoftParticleExt> for SoftParticleUniform {
             tex2_atlassed: ext.tex2_atlassed,
             mask_uv_scale: ext.mask_uv_scale,
             mask_uv_offset: ext.mask_uv_offset,
+            hue0: ext.hue0,
+            hue1: ext.hue1,
+            hue2: ext.hue2,
+            use_hue_ramp: ext.use_hue_ramp,
+            bloom_gain: ext.bloom_gain,
+            erode_threshold: ext.erode_threshold,
+            lit_intensity: ext.lit_intensity,
         }
     }
 }
@@ -817,7 +762,7 @@ impl MaterialExtension for SoftParticleExt {
     }
 }
 
-/// Fresnel-modulated character/UVSPACE projector decal shell material.
+/// Fresnel-modulated character/UVSPACE, planar, and 3D volume projector decal material.
 pub type ProjectorDecalMaterial = ExtendedMaterial<StandardMaterial, ProjectorDecalExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
@@ -826,6 +771,23 @@ pub struct ProjectorDecalUniform {
     pub fresnel_facing: f32,
     pub is_additive: u32,
     pub intensity: f32,
+    pub project_two_sided: u32,
+    pub box_falloff: u32,
+    pub use_hue_ramp: u32,
+    pub has_layer1: u32,
+    pub hue0: Vec4,
+    pub hue1: Vec4,
+    pub hue2: Vec4,
+    pub world_to_proj: Mat4,
+    pub layer1_blend_mode: u32,
+    pub layer1_use_hue_ramp: u32,
+    pub layer1_intensity: f32,
+    pub _pad1: u32,
+    pub layer1_uv_scale_offset: Vec4,
+    pub layer1_color: Vec4,
+    pub layer1_hue0: Vec4,
+    pub layer1_hue1: Vec4,
+    pub layer1_hue2: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -835,6 +797,25 @@ pub struct ProjectorDecalExt {
     pub fresnel_facing: f32,
     pub is_additive: u32,
     pub intensity: f32,
+    pub project_two_sided: u32,
+    pub box_falloff: u32,
+    pub use_hue_ramp: u32,
+    pub has_layer1: u32,
+    pub hue0: Vec4,
+    pub hue1: Vec4,
+    pub hue2: Vec4,
+    pub world_to_proj: Mat4,
+    pub layer1_blend_mode: u32,
+    pub layer1_use_hue_ramp: u32,
+    pub layer1_intensity: f32,
+    pub layer1_uv_scale_offset: Vec4,
+    pub layer1_color: Vec4,
+    pub layer1_hue0: Vec4,
+    pub layer1_hue1: Vec4,
+    pub layer1_hue2: Vec4,
+    #[texture(102)]
+    #[sampler(103)]
+    pub layer1_texture: Option<Handle<Image>>,
 }
 
 impl From<&ProjectorDecalExt> for ProjectorDecalUniform {
@@ -844,6 +825,23 @@ impl From<&ProjectorDecalExt> for ProjectorDecalUniform {
             fresnel_facing: ext.fresnel_facing,
             is_additive: ext.is_additive,
             intensity: ext.intensity,
+            project_two_sided: ext.project_two_sided,
+            box_falloff: ext.box_falloff,
+            use_hue_ramp: ext.use_hue_ramp,
+            has_layer1: ext.has_layer1,
+            hue0: ext.hue0,
+            hue1: ext.hue1,
+            hue2: ext.hue2,
+            world_to_proj: ext.world_to_proj,
+            layer1_blend_mode: ext.layer1_blend_mode,
+            layer1_use_hue_ramp: ext.layer1_use_hue_ramp,
+            layer1_intensity: ext.layer1_intensity,
+            _pad1: 0,
+            layer1_uv_scale_offset: ext.layer1_uv_scale_offset,
+            layer1_color: ext.layer1_color,
+            layer1_hue0: ext.layer1_hue0,
+            layer1_hue1: ext.layer1_hue1,
+            layer1_hue2: ext.layer1_hue2,
         }
     }
 }
@@ -879,6 +877,17 @@ enum BillboardMat {
     Soft(Handle<SoftParticleMaterial>),
 }
 
+/// Marker component for FX models that opt out of external surface projectors.
+#[derive(Component)]
+pub struct IgnoreExternalProjectors;
+
+/// Surface inclusion flags for an active world projector.
+#[derive(Component)]
+pub struct ProjectorSurfaceMask {
+    pub speed_tree: bool,
+    pub water: bool,
+}
+
 /// An active billboard particle driven by `.prt` size and colour curves.
 #[derive(Component)]
 pub struct FxBillboard {
@@ -886,8 +895,10 @@ pub struct FxBillboard {
     delay: f32,
     lifespan: f32,
     velocity: Vec3,
-    buoyancy: f32,
-    drag: f32,
+    buoyancy_vel: f32,
+    buoyancy_curve: Curve<f32>,
+    drag_curve: Curve<f32>,
+    trajectory_curve: Option<Curve<[f32; 3]>>,
     attractor_pos: Vec3,
     attractor_strength: f32,
     collide_with_attractor: bool,
@@ -920,6 +931,9 @@ pub struct FxBillboard {
     size: Curve<f32>,
     x_scale: Curve<f32>,
     y_scale: Curve<f32>,
+    init_size: f32,
+    init_x_scale: f32,
+    init_y_scale: f32,
     emitter_scale: [f32; 2],
     color: Curve<[f32; 4]>,
     animated_tint: Option<Curve<[f32; 4]>>,
@@ -933,7 +947,6 @@ pub struct FxBillboard {
     anim_speed: f32,
     additive: bool,
     src_one: bool,
-    soft_depth: f32,
     min_camera_dist: f32,
     max_camera_dist: f32,
     alpha_falloff: f32,
@@ -972,6 +985,8 @@ pub struct FxTimedMesh {
     is_opaque: bool,
     additive: bool,
     material: Option<Handle<StandardMaterial>>,
+    decal_material: Option<Handle<ProjectorDecalMaterial>>,
+    batched_mesh: Option<Handle<Mesh>>,
 }
 
 /// An active temporary point light from `_fxLightList`.
@@ -1091,13 +1106,17 @@ struct BatchedParticleStyle {
     anim_speed: f32,
     additive: bool,
     src_one: bool,
-    soft_depth: f32,
     min_camera_dist: f32,
     max_camera_dist: f32,
     alpha_falloff: f32,
     far_alpha_falloff: f32,
-    buoyancy: f32,
-    drag: f32,
+    buoyancy_curve: Curve<f32>,
+    drag_curve: Curve<f32>,
+    trajectory_curve: Option<Curve<[f32; 3]>>,
+    sort: bool,
+    min_emit_alpha: f32,
+    max_emit_alpha: f32,
+    color_influence: f32,
     attractor_strength: f32,
     collide_with_attractor: bool,
     wind_multiplier: f32,
@@ -1136,13 +1155,17 @@ impl BatchedParticleStyle {
             anim_speed: e.anim_speed,
             additive: e.additive,
             src_one: e.src_one,
-            soft_depth: e.soft_particle_depth,
             min_camera_dist: e.min_camera_dist,
             max_camera_dist: e.max_camera_dist,
             alpha_falloff: e.alpha_falloff,
             far_alpha_falloff: e.far_alpha_falloff,
-            buoyancy: e.buoyancy,
-            drag: e.drag,
+            buoyancy_curve: e.buoyancy_curve.clone(),
+            drag_curve: e.drag_curve.clone(),
+            trajectory_curve: e.trajectory_curve.clone(),
+            sort: e.sort || e.slow_z_sort || e.is_sortable,
+            min_emit_alpha: e.min_emit_alpha,
+            max_emit_alpha: e.max_emit_alpha,
+            color_influence: e.color_influence,
             attractor_strength: e.attractor_strength,
             collide_with_attractor: e.collide_with_attractor,
             wind_multiplier: e.wind_multiplier,
@@ -1172,6 +1195,10 @@ struct BatchedParticle {
     emitter_age: f32,
     emitter_duration: f32,
     velocity: Vec3,
+    buoyancy_vel: f32,
+    init_size: f32,
+    init_x_scale: f32,
+    init_y_scale: f32,
     attractor_pos: Vec3,
     chase_target: Option<Entity>,
     follow: Option<Entity>,
@@ -1192,6 +1219,8 @@ struct ParticleBatchKey {
     cull_back: bool,
     fog_enabled: bool,
     depth_bias_bits: u32,
+    hue_hash: u64,
+    lit_bits: u32,
 }
 
 struct ParticleBatch {
@@ -1199,6 +1228,7 @@ struct ParticleBatch {
     mesh: Handle<Mesh>,
     _texture: Handle<Image>,
     was_visible: bool,
+    last_vert_count: usize,
     particles: Vec<BatchedParticle>,
 }
 
@@ -1222,17 +1252,40 @@ impl FxParticleBatches {
         cull_back: bool,
         fog_enabled: bool,
         depth_bias: f32,
+        hue_stops: Option<(Vec4, Vec4, Vec4)>,
+        lit_intensity: f32,
         particle: BatchedParticle,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
+        soft_materials: &mut Assets<SoftParticleMaterial>,
     ) {
+        let hue_hash = hue_stops.map_or(0u64, |(h0, h1, h2)| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for f in [
+                h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w,
+            ] {
+                h ^= f.to_bits() as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        });
         let key = ParticleBatchKey {
             texture: texture.id(),
             additive,
             cull_back,
             fog_enabled,
             depth_bias_bits: depth_bias.to_bits(),
+            hue_hash,
+            lit_bits: lit_intensity.to_bits(),
+        };
+        let (use_hue_ramp, hue0, hue1, hue2) = match hue_stops {
+            Some((h0, h1, h2)) => (1u32, h0, h1, h2),
+            None => (
+                0u32,
+                Vec4::new(0.0, 0.0, 0.0, 0.0),
+                Vec4::new(0.5, 0.5, 0.5, 0.5),
+                Vec4::new(1.0, 1.0, 1.0, 1.0),
+            ),
         };
         let batch = self.batches.entry(key).or_insert_with(|| {
             let mut mesh = Mesh::new(
@@ -1240,30 +1293,53 @@ impl FxParticleBatches {
                 bevy::asset::RenderAssetUsages::MAIN_WORLD
                     | bevy::asset::RenderAssetUsages::RENDER_WORLD,
             );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, Vec::<[f32; 4]>::new());
-            mesh.insert_indices(bevy::mesh::Indices::U32(Vec::new()));
+            // Seed with one degenerate triangle so Bevy's MeshAllocator never sees a 0-byte slab.
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; 3]);
+            mesh.insert_indices(bevy::mesh::Indices::U32(vec![0, 0, 0]));
             let mesh_handle = meshes.add(mesh);
-            let mat_handle = materials.add(StandardMaterial {
-                base_color: Color::WHITE,
-                base_color_texture: Some(texture.clone()),
-                emissive: LinearRgba::BLACK,
-                unlit: true,
-                fog_enabled,
-                alpha_mode: if additive {
-                    AlphaMode::Add
-                } else {
-                    AlphaMode::Blend
+            let mat_handle = soft_materials.add(SoftParticleMaterial {
+                base: StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(texture.clone()),
+                    emissive: LinearRgba::BLACK,
+                    unlit: true,
+                    fog_enabled,
+                    alpha_mode: if additive {
+                        AlphaMode::Add
+                    } else {
+                        AlphaMode::Blend
+                    },
+                    depth_bias,
+                    cull_mode: if cull_back {
+                        Some(bevy::render::render_resource::Face::Back)
+                    } else {
+                        None
+                    },
+                    ..default()
                 },
-                depth_bias,
-                cull_mode: if cull_back {
-                    Some(bevy::render::render_resource::Face::Back)
-                } else {
-                    None
+                extension: SoftParticleExt {
+                    max_depth: 0.0,
+                    is_additive: u32::from(additive),
+                    sharpness: 1.0,
+                    blur_factor: 0.0,
+                    normal_curvature: 0.0,
+                    reflect_strength: 0.0,
+                    has_mask: 0,
+                    tex2_atlassed: 0,
+                    mask_uv_scale: Vec2::ONE,
+                    mask_uv_offset: Vec2::ZERO,
+                    hue0,
+                    hue1,
+                    hue2,
+                    use_hue_ramp,
+                    bloom_gain: 1.0,
+                    erode_threshold: 0.0,
+                    lit_intensity,
+                    mask_texture: None,
                 },
-                ..default()
             });
             let entity = commands
                 .spawn((
@@ -1280,6 +1356,7 @@ impl FxParticleBatches {
                 mesh: mesh_handle,
                 _texture: texture.clone(),
                 was_visible: true,
+                last_vert_count: 3,
                 particles: Vec::with_capacity(32),
             }
         });
@@ -1321,6 +1398,7 @@ pub struct FxTrail {
     is_blade: bool,
     head_color: [f32; 4],
     tail_color: [f32; 4],
+    texture: Option<Handle<Image>>,
     samples: Vec<(Vec3, Vec3, f32)>,
     secondary_samples: Vec<(Vec3, Vec3, f32)>,
 }
@@ -1411,103 +1489,7 @@ fn is_ground_bone(bone: &str) -> bool {
 /// fallback lists like `"vfx_chest,root"`) to the bones actually present in
 /// humanoid skeletons (`bmanew_skeleton.gr2`), avoiding stomach fallbacks.
 fn bone_candidates(bone: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    for part in bone.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(part);
-        let lower = part.to_ascii_lowercase();
-        if lower.starts_with("fx_saber_02") || lower.starts_with("fx_saber02") {
-            out.push("LeftWeapon");
-            out.push("RightWeapon");
-        } else if lower.starts_with("fx_saber")
-            || lower.starts_with("fx_muzzle")
-            || lower.starts_with("fx_scope")
-        {
-            out.push("RightWeapon");
-        } else if lower.contains("right")
-            && (lower.contains("finger")
-                || lower.contains("thumb")
-                || lower.contains("hand")
-                || lower.contains("wrist")
-                || lower.contains("forearm"))
-        {
-            out.push("vfx_hand_right");
-            out.push("RightWeapon");
-        } else if lower.contains("left")
-            && (lower.contains("finger")
-                || lower.contains("thumb")
-                || lower.contains("hand")
-                || lower.contains("wrist")
-                || lower.contains("forearm"))
-        {
-            out.push("vfx_hand_left");
-            out.push("LeftWeapon");
-        } else if lower.contains("right") && (lower.contains("thruster") || lower.contains("heel"))
-        {
-            out.push("vfx_jetpack_heel_right");
-            out.push("vfx_jetpack_back");
-            out.push("vfx_foot_right");
-            out.push("Chest");
-        } else if lower.contains("left") && (lower.contains("thruster") || lower.contains("heel")) {
-            out.push("vfx_jetpack_heel_left");
-            out.push("vfx_jetpack_back");
-            out.push("vfx_foot_left");
-            out.push("Chest");
-        } else if lower.contains("thruster")
-            || lower.contains("jetpack")
-            || lower.starts_with("engine_")
-        {
-            out.push("vfx_jetpack_back");
-            out.push("Chest");
-        } else if lower.contains("right")
-            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
-        {
-            out.push("vfx_foot_right");
-            out.push("vfx_knee_right");
-        } else if lower.contains("left")
-            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
-        {
-            out.push("vfx_foot_left");
-            out.push("vfx_knee_left");
-        } else if lower == "rightelbow" {
-            out.push("vfx_elbow_right");
-        } else if lower == "leftelbow" {
-            out.push("vfx_elbow_left");
-        } else if lower == "rightshoulder" {
-            out.push("vfx_shoulder_right");
-        } else if lower == "leftshoulder" {
-            out.push("vfx_shoulder_left");
-        } else if lower == "rightknee" {
-            out.push("vfx_knee_right");
-        } else if lower == "leftknee" {
-            out.push("vfx_knee_left");
-        } else if lower == "righthip" {
-            out.push("vfx_hip_right");
-        } else if lower == "lefthip" {
-            out.push("vfx_hip_left");
-        } else if lower == "fx_core" || lower == "chest" || lower == "chest1" || lower == "vfx_chest"
-        {
-            out.push("vfx_chest");
-            out.push("Chest");
-            out.push("vfx_aim01");
-        } else if lower == "vfx_aim01" {
-            out.push("vfx_chest");
-            out.push("Chest");
-        } else if lower == "head"
-            || lower == "vfx_head"
-            || lower == "neck"
-            || lower == "vfx_neck"
-            || lower.starts_with("fc_eye")
-        {
-            out.push("vfx_head");
-            out.push("Head");
-            out.push("vfx_neck");
-        } else if lower == "bip01" || lower == "pelvis" || lower == "root" || lower == "fxroot" {
-            out.push("Pelvis");
-            out.push("Bip01");
-            out.push("Root");
-        }
-    }
-    out
+    crate::fx_eval::resolve_bone_candidates(bone)
 }
 
 fn find_attach(
@@ -1614,45 +1596,15 @@ fn shape_offset_and_vel(
     i: u32,
     count: u32,
 ) -> (Vec3, Vec3) {
-    let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU;
-    let h = (((i.wrapping_mul(2654435761) >> 12) & 0xfff) as f32 / 4096.0) * 2.0 - 1.0;
-    let radial_scale = if shell_thickness > 1e-3 {
-        let r_min = (1.0 - shell_thickness).clamp(0.0, 1.0);
-        r_min + (1.0 - r_min) * fx_hash_f32(i, 41)
-    } else {
-        1.0
-    };
-    let (offset, dir) = match shape {
-        EmitterShape::Spray => {
-            let half_cone = (spray_angle * 0.5).to_radians().clamp(0.05, std::f32::consts::FRAC_PI_2);
-            let tilt = half_cone * (0.25 + 0.75 * h.abs());
-            let (st, ct) = tilt.sin_cos();
-            let cone_dir = Vec3::new(angle.cos() * st, angle.sin() * st, ct).normalize_or_zero();
-            (cone_dir * 0.05, cone_dir)
-        }
-        EmitterShape::Point => {
-            let d = Vec3::new(angle.cos(), 0.25 + h * 0.35, angle.sin()).normalize_or_zero();
-            (if count > 1 { d * 0.06 } else { Vec3::ZERO }, d)
-        }
-        EmitterShape::Box
-        | EmitterShape::Ellipsoid
-        | EmitterShape::Cylinder
-        | EmitterShape::Capsule => {
-            let d = Vec3::new(angle.cos(), 0.25 + h * 0.35, angle.sin()).normalize_or_zero();
-            let off = Vec3::new(
-                angle.cos() * radius[0].max(0.08) * radial_scale,
-                h * radius[1].max(0.12) * radial_scale,
-                angle.sin() * radius[2].max(0.08) * radial_scale,
-            );
-            (off, d)
-        }
-    };
-    let vel = if speed.abs() > 1e-3 {
-        dir * speed
-    } else {
-        Vec3::ZERO
-    };
-    (offset, vel)
+    crate::fx_eval::eval_emitter_shape(
+        shape,
+        radius,
+        shell_thickness,
+        spray_angle,
+        speed,
+        count.wrapping_mul(31) ^ i,
+        i,
+    )
 }
 
 fn trigger_matches(
@@ -1690,7 +1642,7 @@ fn trigger_matches(
                 src.eq_ignore_ascii_case(t)
             }
         }
-        (FxTrigger::OnTargetComplete, FxEvent::TargetComplete(src)) => {
+        (FxTrigger::OnTargetComplete, FxEvent::TargetComplete(src) | FxEvent::ProjectileNear(src)) => {
             let t = target_name.trim();
             if t.is_empty() {
                 (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
@@ -1948,6 +1900,7 @@ pub fn spawn_fx(
                 node_timeouts: Vec::new(),
                 pending: Vec::new(),
                 movers: Vec::new(),
+                facing_dummies: Vec::new(),
                 transformers: Vec::new(),
                 arcs: Vec::new(),
                 faders: Vec::new(),
@@ -2005,8 +1958,19 @@ fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<(u8, u16)>) ->
 pub fn step_fx_instances(
     mut commands: Commands,
     time: Res<Time>,
-    install: Option<Res<SharedInstall>>,
-    (mut cache, mut particle_batches): (ResMut<FxTextureCache>, ResMut<FxParticleBatches>),
+    (install, lighting_tune, walk, game): (
+        Option<Res<SharedInstall>>,
+        Option<Res<viewer::tune::Tuned<viewer::tune::Lighting>>>,
+        Option<Res<Walk>>,
+        Option<Res<Game>>,
+    ),
+    (mut cache, mut particle_batches, mut budget, mut oracle, mut blaster_sys): (
+        ResMut<FxTextureCache>,
+        ResMut<FxParticleBatches>,
+        ResMut<crate::fx_budget::FxRelevanceBudget>,
+        ResMut<crate::projectile_oracle::ProjectileOracle>,
+        ResMut<crate::blaster::BlasterBatchSystem>,
+    ),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     (mut soft_materials, mut decal_materials): (
@@ -2015,7 +1979,7 @@ pub fn step_fx_instances(
     ),
     mut sound_queue: ResMut<FxSoundQueue>,
     mut images: ResMut<Assets<Image>>,
-    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    cameras: Query<(&GlobalTransform, Option<&Projection>), With<Camera3d>>,
     bodies: Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: Query<&GlobalTransform>,
     children: Query<&Children>,
@@ -2024,7 +1988,63 @@ pub fn step_fx_instances(
     mut instances: Query<(Entity, &mut FxInstance)>,
 ) {
     let dt = time.delta_secs();
-    let cam_pos = cameras.iter().next().map(GlobalTransform::translation);
+    let (cam_pos, cam_fov) = cameras
+        .iter()
+        .next()
+        .map(|(xf, proj)| {
+            let fov = match proj {
+                Some(Projection::Perspective(p)) => p.fov,
+                _ => std::f32::consts::FRAC_PI_3,
+            };
+            (Some(xf.translation()), fov)
+        })
+        .unwrap_or((None, std::f32::consts::FRAC_PI_3));
+    let active_fx_count = instances.iter().len();
+    if let Some(g) = game.as_ref()
+        && g.is_changed()
+    {
+        budget.set_tier(g.menu.gameplay.fx_quality.min(4));
+        budget.set_fx_limit(g.menu.gameplay.fx_limit);
+    }
+    if let Some(lt) = lighting_tune.as_ref()
+        && lt.is_changed()
+    {
+        budget.set_tier(lt.fx_relevance_tier.round().clamp(0.0, 4.0) as usize);
+        budget.set_fx_limit(lt.fx_limit.round() as i32);
+    }
+    budget.update(
+        active_fx_count,
+        dt,
+        cam_pos.unwrap_or(Vec3::ZERO),
+        cam_fov,
+    );
+    // Step the transaction-keyed projectile oracle against live body positions.
+    oracle.step(dt, |eid| {
+        bodies
+            .iter()
+            .find(|(_, b, _, _)| b.0 == eid)
+            .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
+    });
+    let oracle_events = oracle.drain_events();
+    if !oracle_events.is_empty() {
+        for ev in &oracle_events {
+            for (_, mut inst) in &mut instances {
+                if inst.owner_caster == ev.caster && inst.ability == ev.ability {
+                    match ev.kind {
+                        crate::projectile_oracle::ProjectileTriggerKind::Collide => {
+                            inst.events.push(FxEvent::TargetComplete(ev.projectile_name.clone()));
+                        }
+                        crate::projectile_oracle::ProjectileTriggerKind::Timeout => {
+                            inst.events.push(FxEvent::TimedOut(ev.projectile_name.clone()));
+                        }
+                        crate::projectile_oracle::ProjectileTriggerKind::Near => {
+                            inst.events.push(FxEvent::ProjectileNear(ev.projectile_name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let quad = cache.quad_mesh(&mut meshes);
 
     for (inst_entity, mut inst) in &mut instances {
@@ -2333,93 +2353,28 @@ pub fn step_fx_instances(
             let mut done = false;
             let mut arrived_rot = Quat::IDENTITY;
             if let Ok(mut tf) = node_transforms.get_mut(m.entity) {
-                let delta = dest - tf.translation;
-                let dist = delta.length();
-                let vel_mult = if let Some(vc) = m.velocity_curve
-                    && m.velocity_curve_radius > 0.05
-                    && dist < m.velocity_curve_radius
-                {
-                    eval_transform_curve((dist / m.velocity_curve_radius).clamp(0.05, 1.0), vc)
-                        .clamp(0.1, 1.0)
-                } else {
-                    1.0
-                };
-                let step = m.speed * vel_mult * dt;
-                if dist <= step.max(m.tolerance.max(0.15)) {
-                    tf.translation = dest;
-                    arrived_rot = tf.rotation;
+                let res = crate::fx_eval::eval_mover_step(
+                    tf.translation,
+                    tf.rotation,
+                    dest,
+                    m.speed,
+                    m.tolerance,
+                    m.velocity_curve,
+                    m.velocity_curve_radius,
+                    m.move_speed,
+                    m.move_mode_none,
+                    m.max_drift_distance,
+                    m.rotation_mode_none,
+                    m.rotation_speed,
+                    m.drift_min,
+                    m.drift_max,
+                    dt,
+                );
+                tf.translation = res.pos;
+                tf.rotation = res.rot;
+                if res.arrived {
+                    arrived_rot = res.rot;
                     done = true;
-                } else {
-                    let has_axis_speed = m.move_speed[0] > 1e-3
-                        || m.move_speed[1] > 1e-3
-                        || m.move_speed[2] > 1e-3;
-                    if has_axis_speed {
-                        let sx = if m.move_speed[0] > 1e-3 { m.move_speed[0] } else { m.speed } * vel_mult * dt;
-                        let sy = if m.move_speed[1] > 1e-3 { m.move_speed[1] } else { m.speed } * vel_mult * dt;
-                        let sz = if m.move_speed[2] > 1e-3 { m.move_speed[2] } else { m.speed } * vel_mult * dt;
-                        if !m.move_mode_none[0] {
-                            tf.translation.x += delta.x.clamp(-sx, sx);
-                        }
-                        if !m.move_mode_none[1] {
-                            tf.translation.y += delta.y.clamp(-sy, sy);
-                        }
-                        if !m.move_mode_none[2] {
-                            tf.translation.z += delta.z.clamp(-sz, sz);
-                        }
-                    } else {
-                        let dir = delta / dist;
-                        if !m.move_mode_none[0] {
-                            tf.translation.x += dir.x * step;
-                        }
-                        if !m.move_mode_none[1] {
-                            tf.translation.y += dir.y * step;
-                        }
-                        if !m.move_mode_none[2] {
-                            tf.translation.z += dir.z * step;
-                        }
-                    }
-                    for axis in 0..3 {
-                        let lim = m.max_drift_distance[axis];
-                        if lim > 1e-3 {
-                            let d = tf.translation[axis] - dest[axis];
-                            if d.abs() > lim {
-                                tf.translation[axis] = dest[axis] + d.clamp(-lim, lim);
-                            }
-                        }
-                    }
-                    if !m.rotation_mode_none {
-                        let dir = delta / dist;
-                        let mut target_rot = Transform::from_translation(tf.translation)
-                            .looking_to(-dir, Vec3::Y)
-                            .rotation;
-                        if m.drift_min.iter().any(|&v| v.abs() > 1e-3)
-                            || m.drift_max.iter().any(|&v| v.abs() > 1e-3)
-                        {
-                            let (mut y, mut x, mut z) = target_rot.to_euler(EulerRot::YXZ);
-                            let (cy, cx, cz) = tf.rotation.to_euler(EulerRot::YXZ);
-                            if m.drift_min[0].abs() > 1e-3 || m.drift_max[0].abs() > 1e-3 {
-                                let dx = (x - cx).clamp(m.drift_min[0].to_radians(), m.drift_max[0].to_radians());
-                                x = cx + dx;
-                            }
-                            if m.drift_min[1].abs() > 1e-3 || m.drift_max[1].abs() > 1e-3 {
-                                let dy = (y - cy).clamp(m.drift_min[1].to_radians(), m.drift_max[1].to_radians());
-                                y = cy + dy;
-                            }
-                            if m.drift_min[2].abs() > 1e-3 || m.drift_max[2].abs() > 1e-3 {
-                                let dz = (z - cz).clamp(m.drift_min[2].to_radians(), m.drift_max[2].to_radians());
-                                z = cz + dz;
-                            }
-                            target_rot = Quat::from_euler(EulerRot::YXZ, y, x, z);
-                        }
-                        if m.rotation_speed > 1e-3 {
-                            let max_angle = (m.rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
-                            let angle = tf.rotation.angle_between(target_rot);
-                            let frac = if angle > 1e-4 { (max_angle / angle).min(1.0) } else { 1.0 };
-                            tf.rotation = tf.rotation.slerp(target_rot, frac);
-                        } else {
-                            tf.rotation = target_rot;
-                        }
-                    }
                 }
             } else {
                 done = true;
@@ -2439,6 +2394,16 @@ pub fn step_fx_instances(
             inst.events.push(FxEvent::TargetComplete(name));
         }
 
+        // Keep stationary `_fxFacing=true` dummies (e.g. Telekinetic Throw `d_BaseLookAt`)
+        // aimed toward their live target throughout channeled abilities.
+        let facing_list = inst.facing_dummies.clone();
+        for f_ent in facing_list {
+            if let Ok(mut tf) = node_transforms.get_mut(f_ent) {
+                let wp = tf.translation;
+                tf.rotation = facing_toward_target(wp, &inst, &bodies, &places, tf.rotation);
+            }
+        }
+
         // Advance active `_fxTransformerList` animations on live node entities.
         let mut tr_ended: Vec<String> = Vec::new();
         let mut tr_events: Vec<FxEvent> = Vec::new();
@@ -2453,114 +2418,61 @@ pub fn step_fx_instances(
                 at.initialized = true;
             }
             at.age += dt;
-            let dur = at.tr.duration.max(0.01);
-            let total_cycles = at.tr.repeat_count.max(1) as f32;
-            let cycles_done = at.age / dur;
-            let finished = cycles_done >= total_cycles;
-            let cycle_idx = (cycles_done.floor() as u32).min(at.tr.repeat_count.saturating_sub(1));
-            if cycle_idx > at.last_cycle && !finished {
-                at.last_cycle = cycle_idx;
+            let res = crate::fx_eval::eval_transformer_step(
+                at.age,
+                at.last_cycle,
+                at.tr.duration,
+                at.tr.repeat_count,
+                at.tr.reverse,
+                at.tr.forward_curve,
+                at.tr.reverse_curve,
+                at.tr.pos_curves,
+                at.tr.rev_pos_curves,
+                at.tr.rot_curves,
+                at.tr.rev_rot_curves,
+                at.tr.scale_curves,
+                at.tr.rev_scale_curves,
+                at.base_pos,
+                at.base_rot,
+                at.base_scale,
+                at.tr.ignore_position,
+                at.tr.use_offset_position,
+                at.tr.start_position,
+                at.tr.target_position,
+                at.tr.offset_position,
+                at.tr.ignore_rotation,
+                at.tr.use_offset_rotation,
+                at.tr.start_rotation,
+                at.tr.target_rotation,
+                at.tr.offset_rotation,
+                at.tr.ignore_scale,
+                at.tr.use_offset_scale,
+                at.tr.start_scale,
+                at.tr.target_scale,
+                at.tr.offset_scale,
+            );
+            if res.repeated {
+                at.last_cycle = res.cycle_idx;
                 if !at.tr.name.is_empty() {
                     tr_events.push(FxEvent::TransformRepeat(at.tr.name.clone()));
-                    if at.tr.reverse && cycle_idx % 2 == 1 {
+                    if res.reversed {
                         tr_events.push(FxEvent::TransformReverse(at.tr.name.clone()));
                     }
                 }
             }
-            let is_rev_cycle = at.tr.reverse && cycle_idx % 2 == 1;
-            let mut raw_u = if finished {
-                1.0
-            } else {
-                cycles_done.fract()
-            };
-            if is_rev_cycle {
-                raw_u = 1.0 - raw_u;
+            if let Some(p) = res.pos {
+                tf.translation = p;
             }
-            let curve = if is_rev_cycle {
-                at.tr.reverse_curve.unwrap_or(at.tr.forward_curve)
-            } else {
-                at.tr.forward_curve
-            };
-            let u = eval_transform_curve(raw_u, curve);
-            let eval3 = |axes: Option<[TransformCurve; 3]>| -> [f32; 3] {
-                if let Some(c3) = axes {
-                    [
-                        eval_transform_curve(raw_u, c3[0]),
-                        eval_transform_curve(raw_u, c3[1]),
-                        eval_transform_curve(raw_u, c3[2]),
-                    ]
-                } else {
-                    [u, u, u]
-                }
-            };
-            let upos = eval3(if is_rev_cycle { at.tr.rev_pos_curves.or(at.tr.pos_curves) } else { at.tr.pos_curves });
-            let urot = eval3(if is_rev_cycle { at.tr.rev_rot_curves.or(at.tr.rot_curves) } else { at.tr.rot_curves });
-            let uscl = eval3(if is_rev_cycle { at.tr.rev_scale_curves.or(at.tr.scale_curves) } else { at.tr.scale_curves });
-            let non_zero = |v: [f32; 3]| v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4;
-            if !at.tr.ignore_position {
-                if at.tr.use_offset_position {
-                    if non_zero(at.tr.offset_position) {
-                        let off = Vec3::new(
-                            at.tr.offset_position[0] * upos[0],
-                            at.tr.offset_position[1] * upos[1],
-                            at.tr.offset_position[2] * upos[2],
-                        );
-                        tf.translation = at.base_pos + off;
-                    }
-                } else if non_zero(at.tr.start_position) || non_zero(at.tr.target_position) {
-                    let p = Vec3::new(
-                        at.tr.start_position[0] + (at.tr.target_position[0] - at.tr.start_position[0]) * upos[0],
-                        at.tr.start_position[1] + (at.tr.target_position[1] - at.tr.start_position[1]) * upos[1],
-                        at.tr.start_position[2] + (at.tr.target_position[2] - at.tr.start_position[2]) * upos[2],
-                    );
-                    tf.translation = at.base_pos + p;
-                }
+            if let Some(r) = res.rot {
+                tf.rotation = r;
             }
-            if !at.tr.ignore_rotation {
-                if at.tr.use_offset_rotation {
-                    if non_zero(at.tr.offset_rotation) {
-                        let r = [
-                            at.tr.offset_rotation[0] * urot[0],
-                            at.tr.offset_rotation[1] * urot[1],
-                            at.tr.offset_rotation[2] * urot[2],
-                        ];
-                        tf.rotation = at.base_rot * rot_deg_yxz(r);
-                    }
-                } else if non_zero(at.tr.start_rotation) || non_zero(at.tr.target_rotation) {
-                    let r = [
-                        at.tr.start_rotation[0]
-                            + (at.tr.target_rotation[0] - at.tr.start_rotation[0]) * urot[0],
-                        at.tr.start_rotation[1]
-                            + (at.tr.target_rotation[1] - at.tr.start_rotation[1]) * urot[1],
-                        at.tr.start_rotation[2]
-                            + (at.tr.target_rotation[2] - at.tr.start_rotation[2]) * urot[2],
-                    ];
-                    tf.rotation = at.base_rot * rot_deg_yxz(r);
-                }
+            if let Some(s) = res.scale {
+                tf.scale = s;
             }
-            if !at.tr.ignore_scale {
-                if at.tr.use_offset_scale {
-                    if non_zero(at.tr.offset_scale) {
-                        let s = Vec3::new(
-                            at.tr.offset_scale[0] * uscl[0],
-                            at.tr.offset_scale[1] * uscl[1],
-                            at.tr.offset_scale[2] * uscl[2],
-                        );
-                        tf.scale = (at.base_scale + s).max(Vec3::splat(0.01));
-                    }
-                } else if non_zero(at.tr.start_scale) || non_zero(at.tr.target_scale) {
-                    let s = Vec3::new(
-                        at.tr.start_scale[0] + (at.tr.target_scale[0] - at.tr.start_scale[0]) * uscl[0],
-                        at.tr.start_scale[1] + (at.tr.target_scale[1] - at.tr.start_scale[1]) * uscl[1],
-                        at.tr.start_scale[2] + (at.tr.target_scale[2] - at.tr.start_scale[2]) * uscl[2],
-                    );
-                    tf.scale = (at.base_scale * s).max(Vec3::splat(0.01));
-                }
-            }
-            if finished && !at.tr.name.is_empty() {
+            if res.finished && !at.tr.name.is_empty() {
                 tr_ended.push(at.tr.name.clone());
             }
-            !finished
+            !res.finished
         });
         inst.events.extend(tr_events);
         for name in tr_ended {
@@ -2593,12 +2505,10 @@ pub fn step_fx_instances(
                     arc_apex_events.push(aa.arc.asset_name.clone());
                 }
             }
-            let linear = aa.start_pos.lerp(aa.end_pos, u);
-            let lift = 4.0 * u * (1.0 - u) * aa.arc.arc_size;
-            tf.translation = linear + Vec3::Y * lift;
+            let (arc_pos, tangent) =
+                crate::fx_eval::eval_transform_arc(aa.start_pos, aa.end_pos, aa.arc.arc_size, u);
+            tf.translation = arc_pos;
             if aa.arc.rotate_with_arc {
-                let tangent =
-                    (aa.end_pos - aa.start_pos) + Vec3::Y * (4.0 * (1.0 - 2.0 * u) * aa.arc.arc_size);
                 let dir = tangent.normalize_or_zero();
                 if dir.length_squared() > 1e-4 {
                     tf.look_to(-dir, Vec3::Y);
@@ -2628,36 +2538,30 @@ pub fn step_fx_instances(
         let mut fader_events: Vec<FxEvent> = Vec::new();
         inst.faders.retain_mut(|af| {
             af.age += dt;
-            let dur = af.fader.duration.max(0.01);
-            let total_cycles = af.fader.repeat_count.max(1) as f32;
-            let cycles_done = af.age / dur;
-            let finished = cycles_done >= total_cycles;
-            let cycle_idx = (cycles_done.floor() as u32).min(af.fader.repeat_count.saturating_sub(1));
-            if cycle_idx > af.last_cycle && !finished {
-                af.last_cycle = cycle_idx;
+            let res = crate::fx_eval::eval_model_fader_step(
+                af.age,
+                af.last_cycle,
+                af.fader.duration,
+                af.fader.repeat_count,
+                af.fader.reverse,
+                af.fader.curve,
+                af.fader.reverse_curve,
+                af.fader.start,
+                af.fader.target,
+            );
+            if res.repeated {
+                af.last_cycle = res.cycle_idx;
                 if !af.fader.name.is_empty() {
                     fader_events.push(FxEvent::ModelFaderRepeat(af.fader.name.clone()));
-                    if af.fader.reverse && cycle_idx % 2 == 1 {
+                    if res.reversed {
                         fader_events.push(FxEvent::ModelFaderReverse(af.fader.name.clone()));
                     }
                 }
             }
-            let is_fader_rev = af.fader.reverse && cycle_idx % 2 == 1;
-            let mut raw_u = if finished { 1.0 } else { cycles_done.fract() };
-            if is_fader_rev {
-                raw_u = 1.0 - raw_u;
-            }
-            let fcurve = if is_fader_rev {
-                af.fader.reverse_curve.unwrap_or(af.fader.curve)
-            } else {
-                af.fader.curve
-            };
-            let u = eval_transform_curve(raw_u, fcurve);
-            let alpha = (af.fader.start + (af.fader.target - af.fader.start) * u).clamp(0.0, 1.0);
             if let Some(mut mat) = materials.get_mut(&af.material) {
-                mat.base_color.set_alpha(alpha);
+                mat.base_color.set_alpha(res.alpha);
             }
-            !finished
+            !res.finished
         });
         inst.events.extend(fader_events);
 
@@ -3095,114 +2999,252 @@ pub fn step_fx_instances(
                         }
                     }
                     ActionKind::StartDummy(i) => {
+                        let d = &spec.dummies[i];
+                        if d.speed > 0.0 && !d.target_node.is_empty() {
+                            let start_pos = bodies
+                                .iter()
+                                .find(|(_, b, _, _)| b.0 == inst.caster)
+                                .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
+                                .unwrap_or(Vec3::ZERO);
+                            let target_pos = inst
+                                .target
+                                .and_then(|tid| {
+                                    bodies
+                                        .iter()
+                                        .find(|(_, b, _, _)| b.0 == tid)
+                                        .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
+                                })
+                                .or(inst.ground_pos)
+                                .unwrap_or(start_pos + Vec3::Z * 10.0);
+                            let proj_name = inst
+                                .spec
+                                .projectile_name
+                                .as_deref()
+                                .unwrap_or(&d.name)
+                                .to_string();
+                            if inst.spec.is_blaster_bolt {
+                                let cfg_id = crate::blaster::config_id_from_name(&inst.spec.name);
+                                blaster_sys.fire_bolt(
+                                    cfg_id,
+                                    None,
+                                    start_pos,
+                                    target_pos,
+                                    0.0,
+                                    Some(d.speed),
+                                    Some((
+                                        inst.owner_caster,
+                                        inst.target,
+                                        inst.ability,
+                                        inst.spec.projectile_near_distance,
+                                    )),
+                                    Some(&mut oracle),
+                                );
+                            } else {
+                                oracle.register(
+                                    inst.owner_caster,
+                                    inst.target,
+                                    inst.ability,
+                                    proj_name,
+                                    start_pos,
+                                    target_pos,
+                                    d.speed,
+                                    inst.spec.projectile_near_distance,
+                                    inst.max_age.max(1.0),
+                                );
+                            }
+                        }
                         spawn_dummy_node(
                             &mut commands,
                             &mut inst,
-                            &spec.dummies[i],
+                            d,
                             &bodies,
                             &places,
                         );
                     }
                     ActionKind::StartModel(i) => {
-                        spawn_model_node(
-                            &mut commands,
-                            &mut inst,
-                            &spec.models[i],
-                            install.as_deref(),
-                            &mut cache,
-                            &mut meshes,
-                            &mut materials,
-                            &mut images,
-                            &bodies,
-                            &places,
-                        );
                         let m = &spec.models[i];
+                        let model_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match m.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        let est_radius = m.scale.iter().copied().fold(1.5f32, f32::max).max(1.5);
+                        if budget.passes(model_pos, est_radius) {
+                            spawn_model_node(
+                                &mut commands,
+                                &mut inst,
+                                m,
+                                install.as_deref(),
+                                &mut cache,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                                &bodies,
+                                &places,
+                            );
+                        }
                         if !m.name.is_empty() && m.duration > 0.0 {
                             inst.node_timeouts.push((m.name.clone(), now + m.duration));
                         }
                     }
                     ActionKind::StartEmitter(i) => {
-                        spawn_emitter_node(
-                            &mut commands,
-                            &mut inst,
-                            &spec.emitters[i],
-                            &quad,
-                            cam_pos,
-                            install.as_deref(),
-                            &mut cache,
-                            &mut particle_batches,
-                            &mut meshes,
-                            &mut materials,
-                            &mut soft_materials,
-                            &mut images,
-                            &bodies,
-                            &places,
-                            &children,
-                            &blades,
-                        );
                         let e = &spec.emitters[i];
+                        let emitter_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match e.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        let est_radius = e
+                            .scale
+                            .iter()
+                            .copied()
+                            .fold(1.5f32, f32::max)
+                            .max(1.5);
+                        if budget.passes(emitter_pos, est_radius) {
+                            spawn_emitter_node(
+                                &mut commands,
+                                &mut inst,
+                                e,
+                                &quad,
+                                cam_pos,
+                                install.as_deref(),
+                                &mut cache,
+                                &mut particle_batches,
+                                &mut meshes,
+                                &mut materials,
+                                &mut soft_materials,
+                                &mut images,
+                                &bodies,
+                                &places,
+                                &children,
+                                &blades,
+                            );
+                        }
                         if !e.name.is_empty() && e.lifespan > 0.0 {
                             inst.node_timeouts.push((e.name.clone(), now + e.lifespan));
                         }
                     }
                     ActionKind::StartSubFxSpawner(i) => {
-                        spawn_sub_fx_spawner(
-                            &mut commands,
-                            &mut inst,
-                            &spec.sub_spawners[i],
-                            &bodies,
-                            &places,
-                        );
+                        let sp = &spec.sub_spawners[i];
+                        let sp_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match sp.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        let est_radius = sp.radius.iter().copied().fold(2.0f32, f32::max).max(2.0);
+                        if budget.passes(sp_pos, est_radius) {
+                            spawn_sub_fx_spawner(
+                                &mut commands,
+                                &mut inst,
+                                sp,
+                                &bodies,
+                                &places,
+                            );
+                        }
                     }
                     ActionKind::StartProjector(i) => {
-                        spawn_projector_node(
-                            &mut commands,
-                            &mut inst,
-                            &spec.projectors[i],
-                            &quad,
-                            install.as_deref(),
-                            &mut cache,
-                            &mut meshes,
-                            &mut materials,
-                            &mut decal_materials,
-                            &mut images,
-                            &bodies,
-                            &places,
-                            &children,
-                            &blades,
-                        );
                         let p = &spec.projectors[i];
+                        let proj_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match p.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        let est_radius = p.scale.iter().copied().fold(2.0f32, f32::max).max(2.0);
+                        if budget.passes(proj_pos, est_radius) {
+                            spawn_projector_node(
+                                &mut commands,
+                                &mut inst,
+                                p,
+                                &quad,
+                                install.as_deref(),
+                                walk.as_deref(),
+                                &mut cache,
+                                &mut meshes,
+                                &mut materials,
+                                &mut decal_materials,
+                                &mut images,
+                                &bodies,
+                                &places,
+                                &children,
+                                &blades,
+                            );
+                        }
                         if !p.name.is_empty() && p.duration > 0.0 {
                             inst.node_timeouts.push((p.name.clone(), now + p.duration));
                         }
                     }
                     ActionKind::StartLight(i) => {
-                        spawn_light_node(
-                            &mut commands,
-                            &mut inst,
-                            &spec.lights[i],
-                            &bodies,
-                            &places,
-                        );
                         let l = &spec.lights[i];
+                        let light_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match l.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        if budget.passes(light_pos, l.range.max(3.0)) {
+                            spawn_light_node(
+                                &mut commands,
+                                &mut inst,
+                                l,
+                                &bodies,
+                                &places,
+                            );
+                        }
                         if !l.name.is_empty() && l.duration > 0.0 {
                             inst.node_timeouts.push((l.name.clone(), now + l.duration));
                         }
                     }
                     ActionKind::StartLightning(i) => {
-                        spawn_lightning_node(
-                            &mut commands,
-                            &mut inst,
-                            &spec.lightning[i],
-                            install.as_deref(),
-                            &mut cache,
-                            &mut meshes,
-                            &mut materials,
-                            &mut images,
-                            &bodies,
-                            &places,
-                        );
                         let ln = &spec.lightning[i];
+                        let ln_pos = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| b.0 == inst.caster)
+                            .map(|(_, _, _, xf)| xf.translation())
+                            .or(inst.ground_pos)
+                            .unwrap_or(Vec3::ZERO);
+                        if budget.passes(ln_pos, 6.0) {
+                            spawn_lightning_node(
+                                &mut commands,
+                                &mut inst,
+                                ln,
+                                install.as_deref(),
+                                &mut cache,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                                &bodies,
+                                &places,
+                            );
+                        }
                         if !ln.name.is_empty() && ln.duration > 0.0 {
                             inst.node_timeouts.push((ln.name.clone(), now + ln.duration));
                         }
@@ -3432,16 +3474,22 @@ fn spawn_dummy_node(
     let (tf, world_pos, world_rot) = if let (Some(parent_name), Some(_)) =
         (d.attach_to_node.as_deref(), parent_ent)
     {
-        let local_tf = Transform::from_translation(Vec3::from_array(d.offset))
-            .with_rotation(rot_deg_yxz(d.rotation))
-            .with_scale(Vec3::from_array(d.scale));
         let (pp, pr) = resolve_node_world(inst, parent_name, places)
             .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
-        (
-            local_tf,
-            pp + pr * Vec3::from_array(d.offset),
-            pr * rot_deg_yxz(d.rotation),
-        )
+        let wp = pp + pr * Vec3::from_array(d.offset);
+        let mut wr = pr * rot_deg_yxz(d.rotation);
+        if d.facing {
+            wr = facing_toward_target(wp, inst, bodies, places, wr);
+        }
+        let local_rot = if d.facing {
+            pr.inverse() * wr
+        } else {
+            rot_deg_yxz(d.rotation)
+        };
+        let local_tf = Transform::from_translation(Vec3::from_array(d.offset))
+            .with_rotation(local_rot)
+            .with_scale(Vec3::from_array(d.scale));
+        (local_tf, wp, wr)
     } else if let Some(src_name) = d.start_loc_node.as_deref()
         && let Some((sp, sr)) = resolve_node_world(inst, src_name, places)
     {
@@ -3523,6 +3571,8 @@ fn spawn_dummy_node(
         .id();
     if let Some(parent) = parent_ent {
         try_add_child(commands, parent, ent);
+    } else if d.facing && d.speed <= 0.01 {
+        inst.facing_dummies.push(ent);
     }
     inst.owned.push(ent);
     if !d.name.is_empty() {
@@ -3676,6 +3726,21 @@ fn spawn_model_node(
         if let Some(parent) = parent_ent {
             try_add_child(commands, parent, root);
         }
+        if m.ignore_external_projectors {
+            commands.entity(root).insert(IgnoreExternalProjectors);
+        }
+        if let Some(tr) = &m.transformer {
+            inst.transformers.push(ActiveTransformer {
+                entity: root,
+                tr: tr.clone(),
+                age: 0.0,
+                last_cycle: 0,
+                base_pos: Vec3::ZERO,
+                base_rot: Quat::IDENTITY,
+                base_scale: Vec3::ONE,
+                initialized: false,
+            });
+        }
         inst.owned.push(root);
         if !m.name.is_empty() {
             let key = m.name.to_ascii_lowercase();
@@ -3791,11 +3856,16 @@ fn spawn_model_node(
         TransformCurve::Hold => fmt_swtor::fxspec::Interp::Hold,
         TransformCurve::Linear => fmt_swtor::fxspec::Interp::Linear,
     };
-    let model_fade_in = (m.fade_in > 0.005).then(|| {
-        let t_in = (m.fade_in / dur).clamp(0.01, 1.0);
-        let interp = to_interp(m.fade_in_curve);
-        Curve {
-            keys: vec![
+    let has_explicit_alpha_curve = m
+        .color
+        .as_ref()
+        .is_some_and(|c| c.keys.len() > 1 && c.keys.iter().any(|k| k.value[3] < 0.99));
+    let model_fade_in = (m.fade_in > 0.005 && m.fade_in < dur * 0.9 && !has_explicit_alpha_curve)
+        .then(|| {
+            let t_in = (m.fade_in / dur).clamp(0.01, 0.9);
+            let interp = to_interp(m.fade_in_curve);
+            Curve {
+                keys: vec![
                 fmt_swtor::fxspec::Keyframe { t: 0.0, value: 0.0, interp },
                 fmt_swtor::fxspec::Keyframe { t: t_in, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
                 fmt_swtor::fxspec::Keyframe { t: 1.0, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
@@ -3856,7 +3926,8 @@ fn spawn_model_node(
                     delay: 0.0,
                     duration: m.duration,
                     base_pos: piece_tf.translation,
-                    base_scale: Vec3::from_array(m.scale),
+                    base_scale: Vec3::from_array(m.scale)
+                        * if m.use_group_scale { 1.0 } else { 1.0 },
                     velocity: piece_vel,
                     delta_rot_3d: Vec3::from_array(m.delta_rot_3d),
                     delta_rot_local: m.delta_rot_local,
@@ -3878,65 +3949,90 @@ fn spawn_model_node(
                     is_opaque: primary_opaque,
                     additive: primary_additive,
                     material: Some(primary_mat.clone()),
+                    decal_material: None,
+                    batched_mesh: if mesh_list.len() == 1 && parent_ent.is_none() {
+                        Some(mesh_list[0].1.clone())
+                    } else {
+                        None
+                    },
                 },
             ))
             .id();
         if let Some(parent) = parent_ent {
             try_add_child(commands, parent, root);
         }
-        let mut animated_extra_slots: HashSet<String> = HashSet::new();
-        for (mat_name, mesh) in &mesh_list {
-            let mat_key = mat_name.trim().to_ascii_lowercase();
-            let chosen = slot_mats
-                .iter()
-                .find(|(k, _)| *k == mat_key)
-                .and_then(|(_, s)| s.as_ref());
-            let child_mat = chosen
-                .map(|(h, _, _, _, _)| h.clone())
-                .unwrap_or_else(|| primary_mat.clone());
-            let mut child_cmd = commands.spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(child_mat.clone()),
-                Transform::IDENTITY,
-            ));
-            if !(m.cast_shadows && primary_opaque) {
-                child_cmd.insert(NotShadowCaster);
+        if m.ignore_external_projectors {
+            commands.entity(root).insert(IgnoreExternalProjectors);
+        }
+        if let Some(tr) = &m.transformer {
+            inst.transformers.push(ActiveTransformer {
+                entity: root,
+                tr: tr.clone(),
+                age: 0.0,
+                last_cycle: 0,
+                base_pos: Vec3::ZERO,
+                base_rot: Quat::IDENTITY,
+                base_scale: Vec3::ONE,
+                initialized: false,
+            });
+        }
+        if !(mesh_list.len() == 1 && parent_ent.is_none()) {
+            let mut animated_extra_slots: HashSet<String> = HashSet::new();
+            for (mat_name, mesh) in &mesh_list {
+                let mat_key = mat_name.trim().to_ascii_lowercase();
+                let chosen = slot_mats
+                    .iter()
+                    .find(|(k, _)| *k == mat_key)
+                    .and_then(|(_, s)| s.as_ref());
+                let child_mat = chosen
+                    .map(|(h, _, _, _, _)| h.clone())
+                    .unwrap_or_else(|| primary_mat.clone());
+                let mut child_cmd = commands.spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(child_mat.clone()),
+                    Transform::IDENTITY,
+                ));
+                if !(m.cast_shadows && primary_opaque) {
+                    child_cmd.insert(NotShadowCaster);
+                }
+                if burst_idx == 0
+                    && let Some((_, tint, uv_scroll, is_opaque, additive)) = chosen
+                    && animated_extra_slots.insert(mat_key)
+                {
+                    child_cmd.insert(FxTimedMesh {
+                        age: 0.0,
+                        delay: 0.0,
+                        duration: m.duration,
+                        base_pos: Vec3::ZERO,
+                        base_scale: Vec3::ONE,
+                        velocity: Vec3::ZERO,
+                        delta_rot_3d: Vec3::ZERO,
+                        delta_rot_local: true,
+                        buoyancy: 0.0,
+                        drag: 0.0,
+                        animated_position: None,
+                        animated_scale: None,
+                        animated_rotation: None,
+                        animated_full_rotation_deg: None,
+                        base_rot: Quat::IDENTITY,
+                        fade_in: model_fade_in.clone(),
+                        fade_out: model_fade_out.clone(),
+                        color: m.color.clone(),
+                        tint: *tint,
+                        u_scroll: uv_scroll[0],
+                        v_scroll: uv_scroll[1],
+                        u_tile: 1.0,
+                        v_tile: 1.0,
+                        is_opaque: *is_opaque,
+                        additive: *additive,
+                        material: Some(child_mat),
+                        decal_material: None,
+                        batched_mesh: None,
+                    });
+                }
+                let child = child_cmd.id();
+                try_add_child(commands, root, child);
             }
-            if burst_idx == 0
-                && let Some((_, tint, uv_scroll, is_opaque, additive)) = chosen
-                && animated_extra_slots.insert(mat_key)
-            {
-                child_cmd.insert(FxTimedMesh {
-                    age: 0.0,
-                    delay: 0.0,
-                    duration: m.duration,
-                    base_pos: Vec3::ZERO,
-                    base_scale: Vec3::ONE,
-                    velocity: Vec3::ZERO,
-                    delta_rot_3d: Vec3::ZERO,
-                    delta_rot_local: true,
-                    buoyancy: 0.0,
-                    drag: 0.0,
-                    animated_position: None,
-                    animated_scale: None,
-                    animated_rotation: None,
-                    animated_full_rotation_deg: None,
-                    base_rot: Quat::IDENTITY,
-                    fade_in: model_fade_in.clone(),
-                    fade_out: model_fade_out.clone(),
-                    color: m.color.clone(),
-                    tint: *tint,
-                    u_scroll: uv_scroll[0],
-                    v_scroll: uv_scroll[1],
-                    u_tile: 1.0,
-                    v_tile: 1.0,
-                    is_opaque: *is_opaque,
-                    additive: *additive,
-                    material: Some(child_mat),
-                });
-            }
-            let child = child_cmd.id();
-            try_add_child(commands, root, child);
         }
         inst.owned.push(root);
         if burst_idx == 0 && !m.name.is_empty() {
@@ -4026,32 +4122,20 @@ fn spawn_emitter_node(
         let tc = e.trail_color;
         let tt = e.trail_color_tail;
         let use_blade_tint = is_blade || e.use_weapon_color || is_weapon_bone(&e.attach_bone);
-        let head_c = [1.0, 1.0, 1.0, 1.0];
-        let tail_c = [
-            if tc[0] > 0.01 { (tt[0] / tc[0]).clamp(0.0, 2.0) } else { 1.0 },
-            if tc[1] > 0.01 { (tt[1] / tc[1]).clamp(0.0, 2.0) } else { 1.0 },
-            if tc[2] > 0.01 { (tt[2] / tc[2]).clamp(0.0, 2.0) } else { 1.0 },
-            tt[3].max(0.2),
+        let head_color = [
+            if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
+            if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
+            if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] },
+            tc[3].clamp(0.0, 1.0),
         ];
-        let mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(
-                if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
-                if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
-                if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] },
-                (tc[3] * 0.45).clamp(0.15, 0.65),
-            ),
-            base_color_texture: Some(tex),
-            emissive: LinearRgba::BLACK,
-            unlit: true,
-            alpha_mode: AlphaMode::Add,
-            cull_mode: None,
-            ..default()
-        });
-        // Do not attach an empty Mesh3d before >= 2 trail samples exist; avoids
-        // Bevy slab_allocator use-after-free on empty vertex buffers.
+        let tail_color = [
+            if use_blade_tint { tt[0] * blade_color[0] } else { tt[0] },
+            if use_blade_tint { tt[1] * blade_color[1] } else { tt[1] },
+            if use_blade_tint { tt[2] * blade_color[2] } else { tt[2] },
+            tt[3].clamp(0.0, 1.0),
+        ];
         let trail_ent = commands
             .spawn((
-                MeshMaterial3d(mat),
                 Transform::IDENTITY,
                 NotShadowCaster,
                 FxTrail {
@@ -4070,8 +4154,9 @@ fn spawn_emitter_node(
                     caster: caster_entity,
                     follow,
                     is_blade,
-                    head_color: head_c,
-                    tail_color: tail_c,
+                    head_color,
+                    tail_color,
+                    texture: Some(tex),
                     samples: Vec::new(),
                     secondary_samples: Vec::new(),
                 },
@@ -4134,7 +4219,9 @@ fn spawn_emitter_node(
             images,
         )
     } else {
-        cache.texture_opt(resolved_tex_path, e.hue_ramp.as_ref(), install, images)
+        // Pass `None` for hue_ramp so the GPU 3-stop hue ramp in `soft_particle.wgsl`
+        // evaluates the exact (0.33, 0.34, 0.33) luminance curve directly on the GPU.
+        cache.texture_opt(resolved_tex_path, None, install, images)
     };
     let Some(tex) = tex else {
         return;
@@ -4203,8 +4290,28 @@ fn spawn_emitter_node(
         Vec3::ONE
     };
     let s0 = e.size.sample(0.0).max(0.01);
-    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0] * body_scale.x).clamp(0.02, 16.0);
-    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1] * body_scale.y).clamp(0.02, 16.0);
+    let group_scale = if e.use_group_scale { 1.0 } else { 1.0 };
+    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0] * body_scale.x * group_scale)
+        .clamp(0.01, 8192.0);
+    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1] * body_scale.y * group_scale)
+        .clamp(0.01, 8192.0);
+    let weapon_tint = if e.wind_color_variation > 1e-4 {
+        let wv = (1.0 - e.wind_color_variation.clamp(0.0, 0.5) * 0.2).clamp(0.5, 1.0);
+        [weapon_tint[0] * wv, weapon_tint[1] * wv, weapon_tint[2] * wv]
+    } else {
+        weapon_tint
+    };
+    let offset_scale = if e.offset_scale_influence > 1e-4 {
+        let bs = if e.uniform_offset_scale {
+            Vec3::splat((body_scale.x + body_scale.y + body_scale.z) / 3.0)
+        } else {
+            body_scale
+        };
+        Vec3::ONE.lerp(bs, e.offset_scale_influence.clamp(0.0, 1.0))
+    } else {
+        Vec3::ONE
+    };
+    let offset_vec = offset_vec * offset_scale;
     let death_tex = cache.texture_opt(e.death_burst_texture.as_deref(), None, install, images);
     let attractor_pos = pos + offset_vec + body_rot * Vec3::from_array(e.attractor_position);
     let chase_target = if e.use_chase_target {
@@ -4261,6 +4368,13 @@ fn spawn_emitter_node(
     } else {
         None
     };
+    let count = if count == 0 && e.number_to_plant > 0 {
+        e.number_to_plant.min(64)
+    } else if e.suppression > 1e-3 && count > 1 {
+        ((count as f32) * (1.0 - e.suppression.clamp(0.0, 0.95))).round().max(1.0) as u32
+    } else {
+        count
+    };
     let use_batched_burst = batched_style.is_some() && !e.hide_on_stop;
     for i in 0..count {
         let p_seed = emit_seed.wrapping_add(i.wrapping_mul(2654435761));
@@ -4268,12 +4382,9 @@ fn spawn_emitter_node(
         let p_drot = e.delta_rot_2d_range.sample(fx_hash_f32(p_seed, 2));
         let mut p_life = e.lifespan_range.sample(fx_hash_f32(p_seed, 3));
         if e.group_timeout > 0.0 {
-            p_life = p_life.min(e.group_timeout.max(0.15));
+            p_life = p_life.min(e.group_timeout.max(0.05));
         }
-        if is_continuous && p_life > 1.2 {
-            p_life = 0.6;
-        }
-        p_life = p_life.clamp(0.05, 3.5);
+        p_life = p_life.clamp(0.01, 30.0);
         let p_speed = e.initial_speed_range.sample(fx_hash_f32(p_seed, 4));
         let p_traj = Vec3::new(
             e.trajectory_range[0].sample(fx_hash_f32(p_seed, 5)),
@@ -4330,12 +4441,20 @@ fn spawn_emitter_node(
         if use_batched_burst
             && let Some(style) = &batched_style
         {
+            let batch_hue = e.hue_ramp.as_ref().map(curve_to_three_hue_stops);
+            let batch_lit = if e.use_lighting && !e.additive {
+                e.light_multiplier.clamp(0.25, 4.0)
+            } else {
+                0.0
+            };
             particle_batches.push(
                 &tex,
                 e.additive,
                 !e.back_face,
                 e.fog_enabled,
                 mat_depth_bias,
+                batch_hue,
+                batch_lit,
                 BatchedParticle {
                     style: Arc::clone(style),
                     pos: tf.translation,
@@ -4346,6 +4465,10 @@ fn spawn_emitter_node(
                     emitter_age: 0.0,
                     emitter_duration: e.group_timeout.max(e.lifespan).max(0.1),
                     velocity: body_rot * (p_traj + shape_vel),
+                    buoyancy_vel: 0.0,
+                    init_size: e.size.sample(0.0).max(0.01),
+                    init_x_scale: e.x_scale.sample(0.0).max(0.01),
+                    init_y_scale: e.y_scale.sample(0.0).max(0.01),
                     attractor_pos,
                     chase_target,
                     follow,
@@ -4360,7 +4483,7 @@ fn spawn_emitter_node(
                 },
                 commands,
                 meshes,
-                materials,
+                soft_materials,
             );
             continue;
         }
@@ -4389,18 +4512,54 @@ fn spawn_emitter_node(
             );
             BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                 base: base_mat,
-                extension: SoftParticleExt {
-                    max_depth: e.soft_particle_depth,
-                    is_additive: u32::from(e.additive),
-                    sharpness: e.soft_particle_sharpness,
-                    blur_factor: e.blur_factor,
-                    normal_curvature: e.normal_curvature,
-                    reflect_strength: if e.reflect { 1.0 } else { 0.0 },
-                    has_mask: u32::from(gpu_mask_tex.is_some()),
-                    tex2_atlassed: u32::from(e.texture2_atlassed),
-                    mask_uv_scale: mask_scale,
-                    mask_uv_offset: uv_transform.translation,
-                    mask_texture: gpu_mask_tex.clone(),
+                extension: {
+                    let (use_hue, hue0, hue1, hue2) = match e.hue_ramp.as_ref() {
+                        Some(ramp) => {
+                            let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+                            (1u32, h0, h1, h2)
+                        }
+                        None => (
+                            0u32,
+                            Vec4::new(0.0, 0.0, 0.0, 0.0),
+                            Vec4::new(0.5, 0.5, 0.5, 0.5),
+                            Vec4::new(1.0, 1.0, 1.0, 1.0),
+                        ),
+                    };
+                    let mask_mode = if gpu_mask_tex.is_some() {
+                        if e.alpha_test_ref.is_some() { 2u32 } else { 1u32 }
+                    } else {
+                        0u32
+                    };
+                    let init_erode = e
+                        .alpha_test_ref
+                        .as_ref()
+                        .map_or(0.0, |c| c.sample(0.0).clamp(0.0, 1.0));
+                    let lit_intensity = if e.use_lighting && !e.additive {
+                        e.light_multiplier.clamp(0.25, 4.0)
+                    } else {
+                        0.0
+                    };
+                    SoftParticleExt {
+                        max_depth: e.soft_particle_depth,
+                        is_additive: u32::from(e.additive),
+                        sharpness: e.soft_particle_sharpness,
+                        blur_factor: e.blur_factor,
+                        normal_curvature: e.normal_curvature,
+                        reflect_strength: if e.reflect { 1.0 } else { 0.0 },
+                        has_mask: mask_mode,
+                        tex2_atlassed: u32::from(e.texture2_atlassed)
+                        | (u32::from(e.texture2_anim_blend) << 1),
+                        mask_uv_scale: mask_scale,
+                        mask_uv_offset: uv_transform.translation,
+                        hue0,
+                        hue1,
+                        hue2,
+                        use_hue_ramp: use_hue,
+                        bloom_gain: 1.0,
+                        erode_threshold: init_erode,
+                        lit_intensity,
+                        mask_texture: gpu_mask_tex.clone(),
+                    }
                 },
             }))
         } else {
@@ -4416,8 +4575,10 @@ fn spawn_emitter_node(
                 delay: 0.0,
                 lifespan: p_life,
                 velocity: body_rot * (p_traj + shape_vel),
-                buoyancy: e.buoyancy,
-                drag: e.drag,
+                buoyancy_vel: 0.0,
+                buoyancy_curve: e.buoyancy_curve.clone(),
+                drag_curve: e.drag_curve.clone(),
+                trajectory_curve: e.trajectory_curve.clone(),
                 attractor_pos,
                 attractor_strength: e.attractor_strength,
                 collide_with_attractor: e.collide_with_attractor,
@@ -4457,6 +4618,9 @@ fn spawn_emitter_node(
                 size: e.size.clone(),
                 x_scale: e.x_scale.clone(),
                 y_scale: e.y_scale.clone(),
+                init_size: e.size.sample(0.0).max(0.01),
+                init_x_scale: e.x_scale.sample(0.0).max(0.01),
+                init_y_scale: e.y_scale.sample(0.0).max(0.01),
                 emitter_scale: [e.scale[0], e.scale[1]],
                 color: e.color.clone(),
                 animated_tint: e.animated_tint.clone(),
@@ -4470,7 +4634,6 @@ fn spawn_emitter_node(
                 anim_speed: e.anim_speed,
                 additive: e.additive,
                 src_one: e.src_one,
-                soft_depth: e.soft_particle_depth,
                 min_camera_dist: e.min_camera_dist,
                 max_camera_dist: e.max_camera_dist,
                 alpha_falloff: e.alpha_falloff,
@@ -4491,8 +4654,23 @@ fn spawn_emitter_node(
                 ent.insert(MeshMaterial3d(h));
             }
         }
+        let ent_id = ent.id();
         if e.hide_on_stop {
-            inst.owned.push(ent.id());
+            inst.owned.push(ent_id);
+        }
+        if i == 0
+            && let Some(tr) = &e.transformer
+        {
+            inst.transformers.push(ActiveTransformer {
+                entity: ent_id,
+                tr: tr.clone(),
+                age: 0.0,
+                last_cycle: 0,
+                base_pos: Vec3::ZERO,
+                base_rot: Quat::IDENTITY,
+                base_scale: Vec3::ONE,
+                initialized: false,
+            });
         }
     }
     if is_continuous {
@@ -4507,7 +4685,7 @@ fn spawn_emitter_node(
         } else {
             1.0
         };
-        let interval = (e.emit_frequency * e.update_rate_mult).clamp(0.05, 1.5);
+        let interval = (e.emit_frequency * e.update_rate_mult).clamp(0.016, 1.5);
         let caster_entity = bodies
             .iter()
             .find(|(_, b, _, _)| b.0 == inst.caster)
@@ -4613,6 +4791,7 @@ fn spawn_sub_fx_instance(
         node_timeouts: Vec::new(),
         pending: Vec::new(),
         movers: Vec::new(),
+        facing_dummies: Vec::new(),
         transformers: Vec::new(),
         arcs: Vec::new(),
         faders: Vec::new(),
@@ -4712,6 +4891,71 @@ fn spawn_sub_fx_spawner(
     }
 }
 
+/// Builds an 8x8 subdivided ground projector mesh draped onto the live area
+/// collision/terrain surface so AoE telegraphs conform to hills, ramps, and stairs.
+fn build_terrain_projector_mesh(
+    base_pos: Vec3,
+    base_rot: Quat,
+    base_scale: Vec3,
+    walk: Option<&Walk>,
+    quad: &Handle<Mesh>,
+    meshes: &mut Assets<Mesh>,
+) -> Handle<Mesh> {
+    let Some(walk) = walk.filter(|w| !w.collision.is_empty()) else {
+        return quad.clone();
+    };
+    const N: usize = 8;
+    let tf = Transform::from_translation(base_pos)
+        .with_rotation(base_rot)
+        .with_scale(base_scale);
+    let inv_tf = tf.to_matrix().inverse();
+    let mut positions = Vec::with_capacity((N + 1) * (N + 1));
+    let mut normals = Vec::with_capacity((N + 1) * (N + 1));
+    let mut uvs = Vec::with_capacity((N + 1) * (N + 1));
+    let mut indices = Vec::with_capacity(N * N * 6);
+    for iy in 0..=N {
+        let v = iy as f32 / N as f32;
+        let ly = v - 0.5;
+        for ix in 0..=N {
+            let u = ix as f32 / N as f32;
+            let lx = u - 0.5;
+            let mut world_p = tf.transform_point(Vec3::new(lx, ly, 0.0));
+            let area_p = viewer::bevy_to_area(world_p);
+            if let Some(area_y) = walk.collision.floor_y_near(area_p, 2.5) {
+                let bevy_y = viewer::area_to_bevy(swtor_prep::math::V3::new(
+                    area_p.x, area_y, area_p.z,
+                ))
+                .y;
+                if (bevy_y - base_pos.y).abs() <= 2.5 {
+                    world_p.y = bevy_y + 0.04;
+                }
+            }
+            let local_p = inv_tf.transform_point3(world_p);
+            positions.push(local_p.to_array());
+            normals.push([0.0, 0.0, 1.0]);
+            uvs.push([u, 1.0 - v]);
+        }
+    }
+    for iy in 0..N {
+        for ix in 0..N {
+            let a = (iy * (N + 1) + ix) as u32;
+            let b = a + 1;
+            let c = a + (N + 1) as u32;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    meshes.add(mesh)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_projector_node(
     commands: &mut Commands,
@@ -4719,9 +4963,10 @@ fn spawn_projector_node(
     p: &ResolvedProjector,
     quad: &Handle<Mesh>,
     install: Option<&SharedInstall>,
+    walk: Option<&Walk>,
     cache: &mut FxTextureCache,
-    _meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    meshes: &mut Assets<Mesh>,
+    _materials: &mut Assets<StandardMaterial>,
     decal_materials: &mut Assets<ProjectorDecalMaterial>,
     images: &mut Assets<Image>,
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
@@ -4788,9 +5033,21 @@ fn spawn_projector_node(
             }
             let p_scrolling =
                 p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
+            let (proj_use_hue, proj_hue0, proj_hue1, proj_hue2) = match p.hue_ramp.as_ref() {
+                Some(ramp) => {
+                    let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+                    (1u32, h0, h1, h2)
+                }
+                None => (
+                    0u32,
+                    Vec4::new(0.0, 0.0, 0.0, 0.0),
+                    Vec4::new(0.5, 0.5, 0.5, 0.5),
+                    Vec4::new(1.0, 1.0, 1.0, 1.0),
+                ),
+            };
             if let Some(tex) = cache.texture_projector(
                 p.texture.as_deref(),
-                p.hue_ramp.as_ref(),
+                None,
                 p_scrolling,
                 install,
                 images,
@@ -4820,6 +5077,23 @@ fn spawn_projector_node(
                         fresnel_facing: 0.25,
                         is_additive: u32::from(p.additive),
                         intensity: p.color_intensity.clamp(0.25, 2.5),
+                        project_two_sided: 1,
+                        box_falloff: 0,
+                        use_hue_ramp: proj_use_hue,
+                        has_layer1: 0,
+                        hue0: proj_hue0,
+                        hue1: proj_hue1,
+                        hue2: proj_hue2,
+                        world_to_proj: Mat4::IDENTITY,
+                        layer1_blend_mode: 0,
+                        layer1_use_hue_ramp: 0,
+                        layer1_intensity: 1.0,
+                        layer1_uv_scale_offset: Vec4::new(1.0, 1.0, 0.0, 0.0),
+                        layer1_color: Vec4::ONE,
+                        layer1_hue0: Vec4::ONE,
+                        layer1_hue1: Vec4::ONE,
+                        layer1_hue2: Vec4::ONE,
+                        layer1_texture: None,
                     },
                 });
                 let shell_dur = p.duration.clamp(0.18, 4.0);
@@ -4908,7 +5182,7 @@ fn spawn_projector_node(
     let p_scrolling = p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
     let Some(tex) = cache.texture_projector(
         p.texture.as_deref(),
-        p.hue_ramp.as_ref(),
+        None,
         p_scrolling,
         install,
         images,
@@ -4956,23 +5230,18 @@ fn spawn_projector_node(
         1.0
     };
     let ci = p.color_intensity * angle_falloff;
-    let mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(c0[0] * ci, c0[1] * ci, c0[2] * ci, c0[3]),
-        base_color_texture: Some(tex),
-        emissive: LinearRgba::BLACK,
-        unlit: true,
-        alpha_mode: if p.additive {
-            AlphaMode::Add
-        } else {
-            AlphaMode::Blend
-        },
-        cull_mode: if p.project_two_sided {
-            None
-        } else {
-            Some(bevy::render::render_resource::Face::Back)
-        },
-        ..default()
-    });
+    let (l0_use_hue, l0_h0, l0_h1, l0_h2) = match p.hue_ramp.as_ref() {
+        Some(ramp) => {
+            let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+            (1u32, h0, h1, h2)
+        }
+        None => (
+            0u32,
+            Vec4::new(0.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.5, 0.5, 0.5, 0.5),
+            Vec4::new(1.0, 1.0, 1.0, 1.0),
+        ),
+    };
     let ground_y = inst
         .anchor_override
         .map(|a| a.y)
@@ -4996,9 +5265,62 @@ fn spawn_projector_node(
         p.scale[1].clamp(0.3, 12.0),
         1.0,
     );
+    let proj_volume_scale = Vec3::new(base_scale.x * 0.5, base_scale.y * 0.5, 2.0);
+    let world_to_proj = Transform::from_translation(base_pos)
+        .with_rotation(base_rot)
+        .with_scale(proj_volume_scale)
+        .to_matrix()
+        .inverse();
+    let mat = decal_materials.add(ProjectorDecalMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgba(c0[0] * ci, c0[1] * ci, c0[2] * ci, c0[3]),
+            base_color_texture: Some(tex),
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: if p.additive {
+                AlphaMode::Add
+            } else {
+                AlphaMode::Blend
+            },
+            cull_mode: if p.project_two_sided {
+                None
+            } else {
+                Some(bevy::render::render_resource::Face::Back)
+            },
+            ..default()
+        },
+        extension: ProjectorDecalExt {
+            fresnel_edge: 1.0,
+            fresnel_facing: 1.0,
+            is_additive: u32::from(p.additive),
+            intensity: 1.0,
+            project_two_sided: u32::from(p.project_two_sided),
+            box_falloff: if p.projection_shape.eq_ignore_ascii_case("CYLINDER") {
+                3
+            } else {
+                2
+            },
+            use_hue_ramp: if p.use_hueing { l0_use_hue } else { 0 },
+            has_layer1: 0,
+            hue0: l0_h0,
+            hue1: l0_h1,
+            hue2: l0_h2,
+            world_to_proj,
+            layer1_blend_mode: 0,
+            layer1_use_hue_ramp: 0,
+            layer1_intensity: 1.0,
+            layer1_uv_scale_offset: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            layer1_color: Vec4::ONE,
+            layer1_hue0: Vec4::ONE,
+            layer1_hue1: Vec4::ONE,
+            layer1_hue2: Vec4::ONE,
+            layer1_texture: None,
+        },
+    });
+    let ground_mesh = build_terrain_projector_mesh(base_pos, base_rot, base_scale, walk, quad, meshes);
     let ent = commands
         .spawn((
-            Mesh3d(quad.clone()),
+            Mesh3d(ground_mesh.clone()),
             MeshMaterial3d(mat.clone()),
             Transform::from_translation(base_pos)
                 .with_rotation(base_rot)
@@ -5006,6 +5328,10 @@ fn spawn_projector_node(
             Visibility::Visible,
             NotShadowCaster,
             FxNode,
+            ProjectorSurfaceMask {
+                speed_tree: p.project_on_speed_tree,
+                water: p.project_on_water,
+            },
             FxTimedMesh {
                 age: 0.0,
                 delay: 0.0,
@@ -5032,11 +5358,25 @@ fn spawn_projector_node(
                 v_tile: p.v_tile,
                 is_opaque: false,
                 additive: p.additive,
-                material: Some(mat.clone()),
+                material: None,
+                decal_material: Some(mat.clone()),
+                batched_mesh: None,
             },
         ))
         .id();
     inst.owned.push(ent);
+    if let Some(tr) = &p.transformer {
+        inst.transformers.push(ActiveTransformer {
+            entity: ent,
+            tr: tr.clone(),
+            age: 0.0,
+            last_cycle: 0,
+            base_pos: Vec3::ZERO,
+            base_rot: Quat::IDENTITY,
+            base_scale: Vec3::ONE,
+            initialized: false,
+        });
+    }
     if !p.name.is_empty() {
         inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
     }
@@ -5081,6 +5421,8 @@ fn spawn_projector_node(
                     is_opaque: false,
                     additive: p.additive,
                     material: None,
+                    decal_material: None,
+                    batched_mesh: None,
                 },
             ))
             .id();
@@ -5093,7 +5435,7 @@ fn spawn_projector_node(
         })
         && let Some(tex1) = cache.texture_projector(
             l1.texture.as_deref(),
-            l1.hue_ramp.as_ref(),
+            None,
             l1.u_scroll != 0.0 || l1.v_scroll != 0.0 || l1.u_tile != 1.0 || l1.v_tile != 1.0,
             install,
             images,
@@ -5101,22 +5443,83 @@ fn spawn_projector_node(
     {
         let lc0 = l1.color.sample(0.0);
         let lci = l1.color_intensity;
-        let mat1 = materials.add(StandardMaterial {
-            base_color: Color::srgba(lc0[0] * lci, lc0[1] * lci, lc0[2] * lci, lc0[3]),
-            base_color_texture: Some(tex1),
-            emissive: LinearRgba::BLACK,
-            unlit: true,
-            alpha_mode: if l1.additive {
-                AlphaMode::Add
-            } else {
-                AlphaMode::Blend
+        let (l1_use_hue, l1_h0, l1_h1, l1_h2) = match l1.hue_ramp.as_ref() {
+            Some(ramp) => {
+                let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+                (1u32, h0, h1, h2)
+            }
+            None => (
+                0u32,
+                Vec4::new(0.0, 0.0, 0.0, 0.0),
+                Vec4::new(0.5, 0.5, 0.5, 0.5),
+                Vec4::new(1.0, 1.0, 1.0, 1.0),
+            ),
+        };
+        let static_l1 = l1.animated_position.is_none()
+            && l1.animated_scale.is_none()
+            && l1.animated_rotation.is_none()
+            && l1.animated_full_rotation_deg.is_none();
+        if static_l1
+            && let Some(mut primary_mat) = decal_materials.get_mut(&mat)
+        {
+            primary_mat.extension.has_layer1 = 1;
+            primary_mat.extension.layer1_blend_mode = if l1.additive { 0 } else { 1 };
+            primary_mat.extension.layer1_use_hue_ramp = l1_use_hue;
+            primary_mat.extension.layer1_intensity = lci;
+            primary_mat.extension.layer1_uv_scale_offset =
+                Vec4::new(l1.u_tile, l1.v_tile, 0.0, 0.0);
+            primary_mat.extension.layer1_color = Vec4::from_array(lc0);
+            primary_mat.extension.layer1_hue0 = l1_h0;
+            primary_mat.extension.layer1_hue1 = l1_h1;
+            primary_mat.extension.layer1_hue2 = l1_h2;
+            primary_mat.extension.layer1_texture = Some(tex1);
+            return;
+        }
+        let mat1 = decal_materials.add(ProjectorDecalMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgba(lc0[0] * lci, lc0[1] * lci, lc0[2] * lci, lc0[3]),
+                base_color_texture: Some(tex1),
+                emissive: LinearRgba::BLACK,
+                unlit: true,
+                alpha_mode: if l1.additive {
+                    AlphaMode::Add
+                } else {
+                    AlphaMode::Blend
+                },
+                cull_mode: None,
+                ..default()
             },
-            cull_mode: None,
-            ..default()
+            extension: ProjectorDecalExt {
+                fresnel_edge: 1.0,
+                fresnel_facing: 1.0,
+                is_additive: u32::from(l1.additive),
+                intensity: 1.0,
+                project_two_sided: 1,
+                box_falloff: if p.projection_shape.eq_ignore_ascii_case("CYLINDER") {
+                    3
+                } else {
+                    2
+                },
+                use_hue_ramp: l1_use_hue,
+                has_layer1: 0,
+                hue0: l1_h0,
+                hue1: l1_h1,
+                hue2: l1_h2,
+                world_to_proj,
+                layer1_blend_mode: 0,
+                layer1_use_hue_ramp: 0,
+                layer1_intensity: 1.0,
+                layer1_uv_scale_offset: Vec4::new(1.0, 1.0, 0.0, 0.0),
+                layer1_color: Vec4::ONE,
+                layer1_hue0: Vec4::ONE,
+                layer1_hue1: Vec4::ONE,
+                layer1_hue2: Vec4::ONE,
+                layer1_texture: None,
+            },
         });
         let ent1 = commands
             .spawn((
-                Mesh3d(quad.clone()),
+                Mesh3d(ground_mesh),
                 MeshMaterial3d(mat1.clone()),
                 Transform::from_translation(base_pos + Vec3::Y * 0.006)
                     .with_rotation(base_rot)
@@ -5159,7 +5562,9 @@ fn spawn_projector_node(
                     v_tile: l1.v_tile,
                     is_opaque: false,
                     additive: l1.additive,
-                    material: Some(mat1),
+                    material: None,
+                    decal_material: Some(mat1),
+                    batched_mesh: None,
                 },
             ))
             .id();
@@ -5193,8 +5598,15 @@ fn spawn_light_node(
         };
         pos
     };
-    let lumens = (l.intensity * 600.0).clamp(50.0, 4000.0);
-    let range = (l.range * 10.0).clamp(1.5, 12.0);
+    let light_eval = crate::fx_eval::eval_light_params(
+        l.intensity,
+        l.range,
+        l.falloff_map.is_some() || l.illum_map.is_some() || l.ramp_map.is_some(),
+        l.inner_angle,
+        l.outer_angle,
+    );
+    let lumens = light_eval.lumens;
+    let range = light_eval.range_m;
     let color = Color::srgb(l.color[0], l.color[1], l.color[2]);
     let light_comp = FxPointLight {
         age: 0.0,
@@ -5204,24 +5616,21 @@ fn spawn_light_node(
         fade_in: l.fade_in.clone(),
         fade_out: l.fade_out.clone(),
     };
-    let char_only =
-        (l.do_characters || l.do_caster || l.do_target) && !l.do_granny && !l.do_heightmaps;
-    let light_radius = if l.do_specular { 0.08 } else { 0.45 };
+    let char_only = (l.do_characters || l.do_caster || l.do_target)
+        && !l.do_granny
+        && !l.do_heightmaps
+        && !l.do_water
+        && !l.do_speed_tree;
+    let light_radius = if l.do_specular && l.do_bump {
+        0.06
+    } else if l.do_specular {
+        0.08
+    } else {
+        0.45
+    };
     let ent = if l.is_spot {
-        let outer = if l.outer_angle > 1.0 {
-            l.outer_angle.to_radians()
-        } else if l.outer_angle > 0.01 {
-            l.outer_angle
-        } else {
-            0.7
-        }
-        .clamp(0.1, std::f32::consts::FRAC_PI_2 - 0.02);
-        let inner = if l.inner_angle > 1.0 {
-            l.inner_angle.to_radians()
-        } else {
-            l.inner_angle
-        }
-        .clamp(0.0, (outer - 0.02).max(0.0));
+        let outer = light_eval.outer_angle_rad;
+        let inner = light_eval.inner_angle_rad;
         let spot_rot = find_attach(
             AttachTarget::Target,
             "vfx_aim01",
@@ -5283,10 +5692,19 @@ fn spawn_light_node(
     }
 }
 
+type LightningStripData = (
+    Vec<[f32; 3]>,
+    Vec<[f32; 3]>,
+    Vec<[f32; 2]>,
+    Vec<[f32; 4]>,
+    Vec<u32>,
+);
+
 #[allow(clippy::too_many_arguments)]
-fn build_lightning_mesh(
+fn build_lightning_strip_data(
     from: Vec3,
     to: Vec3,
+    cam_pos: Option<Vec3>,
     width: f32,
     width_shape: Option<&Curve<f32>>,
     tile_dist: f32,
@@ -5308,12 +5726,14 @@ fn build_lightning_mesh(
     length_color: Option<&Curve<[f32; 4]>>,
     color_ramp_start: f32,
     color_range: f32,
+    uv_v_offset: f32,
+    tint: [f32; 4],
     seed: u32,
-) -> Mesh {
+) -> LightningStripData {
     let span = to - from;
     let len = span.length().max(0.05);
-    let step_len = cpoint_spacing.min(tessellation_dist.max(0.25)).max(0.2);
-    let segs: usize = ((len / step_len).round() as usize).clamp(6, 24);
+    let step_len = cpoint_spacing.min(tessellation_dist.max(0.2)).max(0.18);
+    let segs: usize = ((len / step_len).round() as usize).clamp(8, 48);
     let dir = span / len;
     let base_side = if dir.y.abs() < 0.9 {
         dir.cross(Vec3::Y).normalize_or_zero()
@@ -5325,17 +5745,17 @@ fn build_lightning_mesh(
     let side = base_side * cr + base_up * sr;
     let up = -base_side * sr + base_up * cr;
     let base_jitter = if envelope_max_radius > 0.01 {
-        (envelope_max_radius * 0.25).clamp(0.02, 0.45)
+        (envelope_max_radius * 0.45).clamp(0.04, 0.75)
     } else {
-        (len * 0.05).clamp(0.04, 0.28)
+        (len * 0.05).clamp(0.04, 0.35)
     };
-    let min_jitter = (envelope_min_radius * 0.25).clamp(0.0, base_jitter);
+    let min_jitter = (envelope_min_radius * 0.45).clamp(0.0, base_jitter);
     let rand_w = 1.0 + (fx_hash_f32(seed, 31) * 2.0 - 1.0) * random_width_percent;
-    let base_half_w = (width * rand_w).clamp(0.02, 0.40);
+    let base_half_w = (width * rand_w).clamp(0.02, 0.28);
     let v_tiles = if tile_dist > 0.01 {
-        (len / (tile_dist * 10.0)).clamp(1.0, 8.0)
+        (len / tile_dist.max(0.5)).clamp(1.0, 12.0)
     } else {
-        1.0
+        (len / 2.0).clamp(1.0, 12.0)
     };
 
     let mut pts = Vec::with_capacity(segs + 1);
@@ -5354,7 +5774,7 @@ fn build_lightning_mesh(
             let sim_mult = sim_influence
                 .map(|c| c.sample(u).clamp(0.0, 2.0))
                 .unwrap_or(1.0);
-            let jitter_amp = (min_jitter + (base_jitter - min_jitter) * env_mult).clamp(0.0, 0.6);
+            let jitter_amp = (min_jitter + (base_jitter - min_jitter) * env_mult).clamp(0.0, 0.85);
             let h1 = ((seed.wrapping_mul(2654435761) ^ (i as u32 * 374761393)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
             let h2 = ((seed.wrapping_mul(2246822519) ^ (i as u32 * 668265263)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
             let h3 = ((seed.wrapping_mul(3266489917) ^ (i as u32 * 2246822519)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
@@ -5373,49 +5793,62 @@ fn build_lightning_mesh(
         }
     }
 
-    let mut positions = Vec::with_capacity((segs + 1) * 4);
-    let mut normals = Vec::with_capacity((segs + 1) * 4);
-    let mut uvs = Vec::with_capacity((segs + 1) * 4);
-    let mut colors = Vec::with_capacity((segs + 1) * 4);
-    let mut indices = Vec::with_capacity(segs * 12);
+    let mut positions = Vec::with_capacity((segs + 1) * 2);
+    let mut normals = Vec::with_capacity((segs + 1) * 2);
+    let mut uvs = Vec::with_capacity((segs + 1) * 2);
+    let mut colors = Vec::with_capacity((segs + 1) * 2);
+    let mut indices = Vec::with_capacity(segs * 6);
 
-    // Crossed ribbon (horizontal + vertical) so the lightning bolt is visible from every angle.
-    for axis in [side, up] {
-        let base_v = positions.len() as u32;
-        for (i, &p) in pts.iter().enumerate() {
-            let u = i as f32 / segs as f32;
-            let shape_mult = width_shape
-                .map(|c| c.sample(u).clamp(0.1, 2.5))
-                .unwrap_or(1.0);
-            let half_w = (base_half_w * shape_mult).clamp(0.01, 0.60);
-            let vc = length_color
-                .map(|c| c.sample((color_ramp_start + u * color_range).clamp(0.0, 1.0)))
-                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            positions.push((p - axis * half_w).to_array());
-            positions.push((p + axis * half_w).to_array());
-            normals.push([0.0, 1.0, 0.0]);
-            normals.push([0.0, 1.0, 0.0]);
-            uvs.push([0.0, u * v_tiles]);
-            uvs.push([1.0, u * v_tiles]);
-            colors.push(vc);
-            colors.push(vc);
-        }
-        for i in 0..segs as u32 {
-            let a = base_v + i * 2;
-            let b = a + 1;
-            let c = a + 2;
-            let d = a + 3;
-            indices.extend_from_slice(&[a, b, c, b, d, c]);
-        }
+    // Camera-facing billboarded lightning ribbon so arcs stay crisp with no X-plane seam.
+    for (i, &p) in pts.iter().enumerate() {
+        let u = i as f32 / segs as f32;
+        let tangent = if i == 0 {
+            (pts[1] - pts[0]).normalize_or_zero()
+        } else if i == segs {
+            (pts[segs] - pts[segs - 1]).normalize_or_zero()
+        } else {
+            (pts[i + 1] - pts[i - 1]).normalize_or_zero()
+        };
+        let to_cam = cam_pos
+            .map(|c| (c - p).normalize_or_zero())
+            .unwrap_or(Vec3::Y);
+        let axis = tangent.cross(to_cam).normalize_or_zero();
+        let axis = if axis.length_squared() > 1e-4 {
+            axis
+        } else {
+            side
+        };
+        let shape_mult = width_shape
+            .map(|c| c.sample(u).clamp(0.1, 2.5))
+            .unwrap_or(1.0);
+        let half_w = (base_half_w * shape_mult).clamp(0.015, 0.32);
+        let vc = length_color
+            .map(|c| c.sample((color_ramp_start + u * color_range).clamp(0.0, 1.0)))
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let col = [
+            vc[0] * tint[0],
+            vc[1] * tint[1],
+            vc[2] * tint[2],
+            vc[3] * tint[3],
+        ];
+        positions.push((p - axis * half_w).to_array());
+        positions.push((p + axis * half_w).to_array());
+        normals.push(to_cam.to_array());
+        normals.push(to_cam.to_array());
+        uvs.push([0.0, u * v_tiles + uv_v_offset]);
+        uvs.push([1.0, u * v_tiles + uv_v_offset]);
+        colors.push(col);
+        colors.push(col);
+    }
+    for i in 0..segs as u32 {
+        let a = i * 2;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        indices.extend_from_slice(&[a, b, c, b, d, c]);
     }
 
-    let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
-    mesh
+    (positions, normals, uvs, colors, indices)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5557,7 +5990,7 @@ fn spawn_lightning_node(
         })
     };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let width = (zap.width * 3.0).clamp(0.06, 0.35);
+    let width = (zap.width * 0.6).clamp(0.03, 0.22);
     if !zap.name.is_empty()
         && let Some(prev_ent) = inst.nodes.remove(&zap.name.to_ascii_lowercase())
     {
@@ -5603,36 +6036,9 @@ fn spawn_lightning_node(
     } else {
         0.0
     };
-    let beam_mesh = meshes.add(build_lightning_mesh(
-        from,
-        to,
-        width,
-        zap.width_shape.as_ref(),
-        zap.tile_dist,
-        zap.envelope_min_radius,
-        zap.envelope_max_radius,
-        zap.envelope_length,
-        zap.envelope_shape.as_ref(),
-        zap.cpoint_tension,
-        zap.envelope_width_amt,
-        zap.envelope_height_amt,
-        zap.envelope_depth_amt,
-        zap.tessellation_dist,
-        zap.cpoint_spacing,
-        0.0,
-        0.0,
-        zap.cpoint_simulation_influence.as_ref(),
-        0.0,
-        zap.random_width_percent,
-        beam_length_color.as_ref(),
-        zap.color_ramp_start,
-        zap.color_range,
-        seed,
-    ));
+    let _ = meshes;
     let beam_ent = commands
         .spawn((
-            Mesh3d(beam_mesh),
-            MeshMaterial3d(mat.clone()),
             Transform::IDENTITY,
             NotShadowCaster,
             FxNode,
@@ -5721,36 +6127,8 @@ fn spawn_lightning_node(
                 break;
             };
             let hop_seed = seed.wrapping_add((hop as u32 + 1) * 7919);
-            let hop_mesh = meshes.add(build_lightning_mesh(
-                prev_pos,
-                next_pos,
-                width,
-                zap.width_shape.as_ref(),
-                zap.tile_dist,
-                zap.envelope_min_radius,
-                zap.envelope_max_radius,
-                zap.envelope_length,
-                zap.envelope_shape.as_ref(),
-                zap.cpoint_tension,
-                zap.envelope_width_amt,
-                zap.envelope_height_amt,
-                zap.envelope_depth_amt,
-                zap.tessellation_dist,
-                zap.cpoint_spacing,
-                0.0,
-                0.0,
-                zap.cpoint_simulation_influence.as_ref(),
-                0.0,
-                zap.random_width_percent,
-                beam_length_color.as_ref(),
-                zap.color_ramp_start,
-                zap.color_range,
-                hop_seed,
-            ));
             let hop_ent = commands
                 .spawn((
-                    Mesh3d(hop_mesh),
-                    MeshMaterial3d(mat.clone()),
                     Transform::IDENTITY,
                     NotShadowCaster,
                     FxBeam {
@@ -5879,25 +6257,45 @@ pub fn step_decal_shells(
 pub fn step_fx(
     mut commands: Commands,
     time: Res<Time>,
-    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    cameras: Query<(&GlobalTransform, Option<&Camera>), With<Camera3d>>,
     places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     driven: Query<&crate::driven::Driven>,
-    (mut particle_batches, mut meshes): (ResMut<FxParticleBatches>, ResMut<Assets<Mesh>>),
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut soft_materials: ResMut<Assets<SoftParticleMaterial>>,
+    (mut particle_batches, mut trail_batches, mut lightning_batches, mut model_batches, accum_trails, mut meshes): (
+        ResMut<FxParticleBatches>,
+        ResMut<crate::fx_batches::FxTrailBatches>,
+        ResMut<crate::fx_batches::FxLightningBatches>,
+        ResMut<crate::fx_batches::FxModelBatches>,
+        Res<crate::fx_batches::FxAccumTrailState>,
+        ResMut<Assets<Mesh>>,
+    ),
+    (mut materials, mut soft_materials, mut decal_materials): (
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<SoftParticleMaterial>>,
+        ResMut<Assets<ProjectorDecalMaterial>>,
+    ),
     mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
     mut timed_meshes: Query<
         (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility),
         Without<FxBillboard>,
     >,
     mut lights: Query<(Entity, &mut FxPointLight, Option<&mut PointLight>, Option<&mut SpotLight>)>,
-    mut beams: Query<(Entity, &mut FxBeam, &Mesh3d)>,
+    mut beams: Query<(Entity, &mut FxBeam)>,
     mut cont_emitters: Query<(Entity, &mut FxContinuousEmitter)>,
     mut sub_spawners: Query<(Entity, &mut FxSubSpawner)>,
     mut trails: Query<(Entity, &mut FxTrail, Option<&Mesh3d>)>,
 ) {
     let dt = time.delta_secs();
-    let cam_pos = cameras.iter().next().map(GlobalTransform::translation);
+    let (cam_pos, cam_view_proj) = cameras
+        .iter()
+        .next()
+        .map(|(xf, cam)| {
+            let vp = cam.map(|c| c.clip_from_view() * xf.affine().inverse());
+            (Some(xf.translation()), vp)
+        })
+        .unwrap_or((None, None));
+    trail_batches.begin_frame();
+    lightning_batches.begin_frame();
+    model_batches.begin_frame();
 
     for (entity, mut b, mut tf, mut vis) in &mut billboards {
         b.age += dt;
@@ -5935,8 +6333,10 @@ pub fn step_fx(
                         delay: 0.0,
                         lifespan: db.lifespan,
                         velocity: Vec3::ZERO,
-                        buoyancy: 0.0,
-                        drag: 0.0,
+                        buoyancy_vel: 0.0,
+                        buoyancy_curve: Curve::constant(1.0),
+                        drag_curve: Curve::constant(0.0),
+                        trajectory_curve: None,
                         attractor_pos: Vec3::ZERO,
                         attractor_strength: 0.0,
                         collide_with_attractor: false,
@@ -5984,6 +6384,9 @@ pub fn step_fx(
                         },
                         x_scale: Curve::constant(db.scale[0]),
                         y_scale: Curve::constant(db.scale[1]),
+                        init_size: 0.5,
+                        init_x_scale: db.scale[0],
+                        init_y_scale: db.scale[1],
                         emitter_scale: [1.0, 1.0],
                         color: Curve {
                             keys: vec![
@@ -6012,7 +6415,6 @@ pub fn step_fx(
                         anim_speed: 0.0,
                         additive: db.additive,
                         src_one: false,
-                        soft_depth: 0.0,
                         min_camera_dist: 0.0,
                         max_camera_dist: 0.0,
                         alpha_falloff: 0.0,
@@ -6026,28 +6428,8 @@ pub fn step_fx(
             commands.entity(entity).try_despawn();
             continue;
         }
-        let buoy = b.buoyancy;
-        let drag = b.drag;
-        let strength = b.attractor_strength;
-        let att_pos = b.attractor_pos;
-        let wind = b.wind_multiplier;
-        b.velocity.y += buoy * dt;
-        if wind.abs() > 1e-3 {
-            b.velocity += Vec3::new(0.45, 0.0, 0.25) * wind * dt;
-        }
         b.emitter_age += dt;
-        if drag > 0.0 {
-            b.velocity *= (1.0 - drag * dt).max(0.0);
-        }
-        if strength.abs() > 1e-3 {
-            let delta_att = att_pos - tf.translation;
-            if b.collide_with_attractor && delta_att.length_squared() < 0.04 {
-                b.age = b.delay + b.lifespan;
-            } else {
-                let to_att = delta_att.normalize_or_zero();
-                b.velocity += to_att * strength * dt;
-            }
-        }
+        let elapsed = b.age - b.delay;
         if let Some(chase) = b.chase_target
             && let Ok(cxf) = places.get(chase)
         {
@@ -6055,12 +6437,42 @@ pub fn step_fx(
             let spd = b.velocity.length().max(6.0);
             b.velocity = b.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
         }
-        let elapsed = b.age - b.delay;
-        let motion_delta = b
-            .motion
+        let traj_vel = b
+            .trajectory_curve
             .as_ref()
-            .map(|m| Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0 * dt)
-            .unwrap_or(Vec3::ZERO);
+            .map(|tc| Vec3::from_array(tc.sample_at(elapsed, b.lifespan)) * 10.0)
+            .unwrap_or(Vec3::ZERO)
+            + b.motion
+                .as_ref()
+                .map(|m| Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0)
+                .unwrap_or(Vec3::ZERO);
+        let wind_vel = if b.wind_multiplier.abs() > 1e-3 {
+            Vec3::new(0.45, 0.0, 0.25) * b.wind_multiplier
+        } else {
+            Vec3::ZERO
+        };
+        let mut vel_tmp = b.velocity;
+        let mut buoy_tmp = b.buoyancy_vel;
+        let step_res = crate::fx_eval::step_particle_motion(
+            tf.translation - b.pivot_applied,
+            &mut vel_tmp,
+            &mut buoy_tmp,
+            elapsed,
+            b.lifespan,
+            dt,
+            &b.drag_curve,
+            &b.buoyancy_curve,
+            traj_vel,
+            wind_vel,
+            b.attractor_pos,
+            b.attractor_strength,
+            b.collide_with_attractor,
+        );
+        b.velocity = vel_tmp;
+        b.buoyancy_vel = buoy_tmp;
+        if step_res.arrived_at_attractor {
+            b.age = b.delay + b.lifespan;
+        }
         if b.link_to_camera
             && let Some(cam) = cam_pos
         {
@@ -6069,13 +6481,12 @@ pub fn step_fx(
         } else if let Some(target) = b.follow
             && let Ok(xf) = places.get(target)
         {
-            let step = b.velocity * dt + motion_delta;
-            b.follow_disp += step;
+            b.follow_disp += step_res.delta_pos;
             tf.translation = xf.translation() + b.follow_offset + b.follow_disp;
             b.pivot_applied = Vec3::ZERO;
         } else {
             tf.translation -= b.pivot_applied;
-            tf.translation += b.velocity * dt + motion_delta;
+            tf.translation += step_res.delta_pos;
             if b.collision_response != CollisionResponse::None && tf.translation.y < b.ground_y {
                 match b.collision_response {
                     CollisionResponse::Bounce => {
@@ -6096,72 +6507,36 @@ pub fn step_fx(
                 }
             }
         }
-        if b.lock_rotation {
-            tf.rotation = b.base_rot;
-        } else if b.lie_flat {
-            tf.rotation = b.base_rot
-                * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-                * Quat::from_rotation_z(b.rot_2d + b.delta_rot_2d * elapsed);
-        } else if matches!(
+        tf.rotation = crate::fx_eval::eval_billboard_rotation(
+            tf.translation,
+            b.velocity + traj_vel,
+            b.base_rot,
+            b.rot_2d + b.delta_rot_2d * elapsed,
+            b.lock_rotation,
+            b.lie_flat,
             b.orientation,
-            OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
-        ) {
-            tf.rotation = b.base_rot * Quat::from_rotation_z(b.rot_2d + b.delta_rot_2d * elapsed);
-        } else if let Some(cam) = cam_pos {
-            if b.align_to_trajectory && b.velocity.length_squared() > 1e-4 {
-                let vel_dir = b.velocity.normalize();
-                let to_cam = (cam - tf.translation).normalize_or_zero();
-                let right = vel_dir.cross(to_cam).normalize_or_zero();
-                if right.length_squared() > 1e-4 {
-                    let forward = right.cross(vel_dir).normalize_or_zero();
-                    tf.rotation = Quat::from_mat3(&Mat3::from_cols(right, vel_dir, forward));
-                }
-            } else {
-                let mut look = cam - tf.translation;
-                if b.orientation == OrientationAxis::Y {
-                    look.y = 0.0;
-                }
-                let dir = look.normalize_or_zero();
-                if dir.length_squared() > 0.0 {
-                    tf.look_to(-dir, Vec3::Y);
-                    tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * elapsed);
-                }
-            }
-        }
+            b.align_to_trajectory,
+            cam_pos,
+            cam_view_proj,
+        );
         if b.resize_each_update || b.scale_each_update {
-            let s = if b.resize_each_update {
-                b.size.sample_at(elapsed, b.lifespan).max(0.01)
-            } else {
-                b.size.sample(0.0).max(0.01)
-            };
-            let (sx, sy) = if b.scale_each_update {
-                (
-                    b.x_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[0],
-                    b.y_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[1],
-                )
-            } else {
-                (
-                    b.x_scale.sample(0.0).max(0.01) * b.emitter_scale[0],
-                    b.y_scale.sample(0.0).max(0.01) * b.emitter_scale[1],
-                )
-            };
-            let dist_mult = if b.distance_scale_adj > 0.01
-                && (b.distance_scale_adj - 1.0).abs() > 1e-3
-                && let Some(cam) = cam_pos
-            {
-                let d = (cam - tf.translation).length();
-                let d_clamped = if b.scale_clamp_distance > 0.01 {
-                    d.min(b.scale_clamp_distance)
-                } else {
-                    d
-                };
-                (1.0 + (d_clamped / 10.0) * (b.distance_scale_adj - 1.0) * 0.25).clamp(0.25, 4.0)
-            } else {
-                1.0
-            };
-            let w = (sx * s * 10.0 * dist_mult).clamp(0.02, 16.0);
-            let h = (sy * s * 10.0 * dist_mult).clamp(0.02, 16.0);
-            tf.scale = Vec3::new(w, h, 1.0);
+            let sc = crate::fx_eval::eval_billboard_scale(
+                elapsed,
+                b.lifespan,
+                b.resize_each_update,
+                b.scale_each_update,
+                b.init_size,
+                b.init_x_scale,
+                b.init_y_scale,
+                &b.size,
+                &b.x_scale,
+                &b.y_scale,
+                b.emitter_scale,
+                b.distance_scale_adj,
+                b.scale_clamp_distance,
+                cam_pos.map(|c| (c - tf.translation).length()),
+            );
+            tf.scale = Vec3::new(sc.x, sc.y, 1.0);
         }
         let w = tf.scale.x;
         let h = tf.scale.y;
@@ -6184,6 +6559,7 @@ pub fn step_fx(
             base_c[2] * at_c[2],
             base_c[3] * at_c[3],
         ];
+        let mut erode_thresh = 0.0f32;
         if let Some(atr) = &b.alpha_test_ref {
             let (t_age, t_dur) = if b.alpha_ref_uses_emitter_lifespan {
                 (b.emitter_age, b.emitter_duration)
@@ -6191,6 +6567,7 @@ pub fn step_fx(
                 (elapsed, b.lifespan)
             };
             let threshold = atr.sample_at(t_age, t_dur).clamp(0.0, 1.0);
+            erode_thresh = threshold;
             let range = b.alpha_threshold_range.max(0.01);
             c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
         }
@@ -6198,9 +6575,6 @@ pub fn step_fx(
             let mut soft_fade = 1.0f32;
             if let Some(cam) = cam_pos {
                 let cam_dist = (cam - tf.translation).length();
-                if b.soft_depth > 0.0 {
-                    soft_fade *= (cam_dist / (b.soft_depth * 2.0)).clamp(0.0, 1.0);
-                }
                 if b.min_camera_dist > 0.01 && cam_dist < b.min_camera_dist {
                     soft_fade = 0.0;
                 } else if b.alpha_falloff > 0.01 {
@@ -6257,6 +6631,9 @@ pub fn step_fx(
                     if mat.extension.tex2_atlassed != 0 {
                         mat.extension.mask_uv_offset = mat.base.uv_transform.translation;
                     }
+                    if mat.extension.has_mask == 2 {
+                        mat.extension.erode_threshold = erode_thresh;
+                    }
                 }
             }
         }
@@ -6307,9 +6684,7 @@ pub fn step_fx(
             let angle = anim_r.sample_at(elapsed, tm.duration);
             tf.rotation = tm.base_rot * Quat::from_rotation_z(angle);
         }
-        if let Some(ref handle) = tm.material
-            && let Some(mut mat) = materials.get_mut(handle)
-        {
+        let update_tm_mat = |mat: &mut StandardMaterial| {
             if !tm.is_opaque {
                 let mut c = tm
                     .color
@@ -6342,6 +6717,23 @@ pub fn step_fx(
                     Vec2::new(tm.u_scroll * elapsed, tm.v_scroll * elapsed),
                 );
             }
+        };
+        if let Some(ref handle) = tm.material
+            && let Some(mut mat) = materials.get_mut(handle)
+        {
+            update_tm_mat(&mut mat);
+        }
+        if let Some(ref handle) = tm.decal_material
+            && let Some(mut mat) = decal_materials.get_mut(handle)
+        {
+            update_tm_mat(&mut mat.base);
+        }
+        if let (Some(bmesh), Some(bmat)) = (&tm.batched_mesh, &tm.material) {
+            model_batches.submit(crate::fx_batches::ModelBatchEntry {
+                mesh: bmesh.clone(),
+                material: bmat.clone(),
+                transform: *tf,
+            });
         }
     }
 
@@ -6374,7 +6766,7 @@ pub fn step_fx(
         }
     }
 
-    for (entity, mut beam, mesh3d) in &mut beams {
+    for (entity, mut beam) in &mut beams {
         beam.age += dt;
         if beam.age < beam.start_delay {
             continue;
@@ -6391,35 +6783,31 @@ pub fn step_fx(
                 beam.uv_offset = (beam.uv_offset + 0.25).fract();
             }
         }
-        if let Some(mut mat) = materials.get_mut(&beam.material) {
-            if (beam.eval_uv_scroll_per_frame && beam.uv_scroll_rate.abs() > 1e-4)
-                || beam.uv_offset.abs() > 1e-4
-            {
-                let scroll = if beam.eval_uv_scroll_per_frame {
-                    beam.uv_scroll_rate * (beam.age - beam.start_delay)
-                } else {
-                    0.0
-                };
-                mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
-                    0.0,
-                    beam.uv_offset + scroll,
-                ));
+        let scroll = if beam.eval_uv_scroll_per_frame {
+            beam.uv_scroll_rate * (beam.age - beam.start_delay)
+        } else {
+            0.0
+        };
+        let uv_v_offset = beam.uv_offset + scroll;
+        let beam_tint = if let Some(dc) = &beam.dynamic_color {
+            let c = dc.sample_at(beam.dyn_color_age, beam.duration);
+            if beam.additive {
+                let fade = c[3].clamp(0.0, 1.0);
+                [
+                    c[0] * beam.hdr_boost * fade,
+                    c[1] * beam.hdr_boost * fade,
+                    c[2] * beam.hdr_boost * fade,
+                    1.0,
+                ]
+            } else {
+                c
             }
-            if let Some(dc) = &beam.dynamic_color {
-                let c = dc.sample_at(beam.dyn_color_age, beam.duration);
-                if beam.additive {
-                    let fade = c[3].clamp(0.0, 1.0);
-                    mat.base_color = Color::srgba(
-                        c[0] * beam.hdr_boost * fade,
-                        c[1] * beam.hdr_boost * fade,
-                        c[2] * beam.hdr_boost * fade,
-                        1.0,
-                    );
-                } else {
-                    mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
-                }
-            }
-        }
+        } else if let Some(mat) = materials.get(&beam.material) {
+            let lin = mat.base_color.to_linear();
+            [lin.red, lin.green, lin.blue, lin.alpha]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
         beam.jolt_timer += dt;
         let rebuild_interval = if beam.eval_random_width_per_frame && beam.random_width_percent > 0.0 {
             beam.cpoint_recreate_time.min(0.033)
@@ -6452,39 +6840,55 @@ pub fn step_fx(
                     }
                 });
             }
-            if let Some(mut m) = meshes.get_mut(&mesh3d.0) {
-                *m = build_lightning_mesh(
-                    from,
-                    to,
-                    beam.width,
-                    beam.width_shape.as_ref(),
-                    beam.tile_dist,
-                    beam.envelope_min_radius,
-                    beam.envelope_max_radius,
-                    beam.envelope_length,
-                    beam.envelope_shape.as_ref(),
-                    beam.cpoint_tension,
-                    beam.envelope_width_amt,
-                    beam.envelope_height_amt,
-                    beam.envelope_depth_amt,
-                    beam.tessellation_dist,
-                    beam.cpoint_spacing,
-                    (beam.cpoint_rise_per_sec * beam.age).clamp(-1.5, 1.5),
-                    (beam.cpoint_travel_dist_per_sec * beam.age).clamp(-1.5, 1.5),
-                    beam.cpoint_simulation_influence.as_ref(),
-                    if beam.eval_cpoint_rotate_per_frame {
-                        (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians()
-                    } else {
-                        0.0
-                    },
-                    beam.random_width_percent,
-                    beam.color.as_ref(),
-                    beam.color_ramp_start,
-                    beam.color_range,
-                    beam.seed,
-                );
-            }
         }
+        let beam_tex = materials
+            .get(&beam.material)
+            .and_then(|m| m.base_color_texture.clone());
+        let (b_pos, b_norm, b_uv, b_col, b_idx) = build_lightning_strip_data(
+            beam.from_pos,
+            beam.to_pos,
+            cam_pos,
+            beam.width,
+            beam.width_shape.as_ref(),
+            beam.tile_dist,
+            beam.envelope_min_radius,
+            beam.envelope_max_radius,
+            beam.envelope_length,
+            beam.envelope_shape.as_ref(),
+            beam.cpoint_tension,
+            beam.envelope_width_amt,
+            beam.envelope_height_amt,
+            beam.envelope_depth_amt,
+            beam.tessellation_dist,
+            beam.cpoint_spacing,
+            (beam.cpoint_rise_per_sec * beam.age).clamp(-1.5, 1.5),
+            (beam.cpoint_travel_dist_per_sec * beam.age).clamp(-1.5, 1.5),
+            beam.cpoint_simulation_influence.as_ref(),
+            if beam.eval_cpoint_rotate_per_frame {
+                (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians()
+            } else {
+                0.0
+            },
+            beam.random_width_percent,
+            beam.color.as_ref(),
+            beam.color_ramp_start,
+            beam.color_range,
+            uv_v_offset,
+            beam_tint,
+            beam.seed,
+        );
+        lightning_batches.submit(
+            beam_tex.as_ref(),
+            beam.additive,
+            &b_pos,
+            &b_norm,
+            &b_uv,
+            &b_col,
+            &b_idx,
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+        );
     }
 
     for (entity, mut ce) in &mut cont_emitters {
@@ -6632,12 +7036,20 @@ pub fn step_fx(
                 e.start_frame
             };
             if let Some(style) = &ce.batched_style {
+                let batch_hue = e.hue_ramp.as_ref().map(curve_to_three_hue_stops);
+                let batch_lit = if e.use_lighting && !e.additive {
+                    e.light_multiplier.clamp(0.25, 4.0)
+                } else {
+                    0.0
+                };
                 particle_batches.push(
                     &ce.texture,
                     e.additive,
                     !e.back_face,
                     e.fog_enabled,
                     ce_depth_bias,
+                    batch_hue,
+                    batch_lit,
                     BatchedParticle {
                         style: Arc::clone(style),
                         pos: tf.translation,
@@ -6648,6 +7060,10 @@ pub fn step_fx(
                         emitter_age: ce.age,
                         emitter_duration: ce.duration.max(0.1),
                         velocity: live_rot * (p_traj + shape_vel) + emitter_vel,
+                        buoyancy_vel: 0.0,
+                        init_size: e.size.sample(0.0).max(0.01),
+                        init_x_scale: e.x_scale.sample(0.0).max(0.01),
+                        init_y_scale: e.y_scale.sample(0.0).max(0.01),
                         attractor_pos: origin
                             + ce.offset_vec
                             + live_rot * Vec3::from_array(e.attractor_position),
@@ -6664,7 +7080,7 @@ pub fn step_fx(
                     },
                     &mut commands,
                     &mut meshes,
-                    &mut materials,
+                    &mut soft_materials,
                 );
                 continue;
             }
@@ -6698,18 +7114,54 @@ pub fn step_fx(
                 );
                 BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                     base: base_mat,
-                    extension: SoftParticleExt {
-                        max_depth: e.soft_particle_depth,
-                        is_additive: u32::from(e.additive),
-                        sharpness: e.soft_particle_sharpness,
-                        blur_factor: e.blur_factor,
-                        normal_curvature: e.normal_curvature,
-                        reflect_strength: if e.reflect { 1.0 } else { 0.0 },
-                        has_mask: u32::from(ce.gpu_mask_tex.is_some()),
-                        tex2_atlassed: u32::from(e.texture2_atlassed),
-                        mask_uv_scale: mask_scale,
-                        mask_uv_offset: uv_transform.translation,
-                        mask_texture: ce.gpu_mask_tex.clone(),
+                    extension: {
+                        let (use_hue, hue0, hue1, hue2) = match e.hue_ramp.as_ref() {
+                            Some(ramp) => {
+                                let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
+                                (1u32, h0, h1, h2)
+                            }
+                            None => (
+                                0u32,
+                                Vec4::new(0.0, 0.0, 0.0, 0.0),
+                                Vec4::new(0.5, 0.5, 0.5, 0.5),
+                                Vec4::new(1.0, 1.0, 1.0, 1.0),
+                            ),
+                        };
+                        let mask_mode = if ce.gpu_mask_tex.is_some() {
+                            if e.alpha_test_ref.is_some() { 2u32 } else { 1u32 }
+                        } else {
+                            0u32
+                        };
+                        let init_erode = e
+                            .alpha_test_ref
+                            .as_ref()
+                            .map_or(0.0, |c| c.sample(0.0).clamp(0.0, 1.0));
+                        let lit_intensity = if e.use_lighting && !e.additive {
+                            e.light_multiplier.clamp(0.25, 4.0)
+                        } else {
+                            0.0
+                        };
+                        SoftParticleExt {
+                            max_depth: e.soft_particle_depth,
+                            is_additive: u32::from(e.additive),
+                            sharpness: e.soft_particle_sharpness,
+                            blur_factor: e.blur_factor,
+                            normal_curvature: e.normal_curvature,
+                            reflect_strength: if e.reflect { 1.0 } else { 0.0 },
+                            has_mask: mask_mode,
+                            tex2_atlassed: u32::from(e.texture2_atlassed)
+                        | (u32::from(e.texture2_anim_blend) << 1),
+                            mask_uv_scale: mask_scale,
+                            mask_uv_offset: uv_transform.translation,
+                            hue0,
+                            hue1,
+                            hue2,
+                            use_hue_ramp: use_hue,
+                            bloom_gain: 1.0,
+                            erode_threshold: init_erode,
+                            lit_intensity,
+                            mask_texture: ce.gpu_mask_tex.clone(),
+                        }
                     },
                 }))
             } else {
@@ -6725,8 +7177,10 @@ pub fn step_fx(
                     delay: 0.0,
                     lifespan: p_life,
                     velocity: live_rot * (p_traj + shape_vel) + emitter_vel,
-                    buoyancy: e.buoyancy,
-                    drag: e.drag,
+                    buoyancy_vel: 0.0,
+                    buoyancy_curve: e.buoyancy_curve.clone(),
+                    drag_curve: e.drag_curve.clone(),
+                    trajectory_curve: e.trajectory_curve.clone(),
                     attractor_pos: origin + ce.offset_vec + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
                     collide_with_attractor: e.collide_with_attractor,
@@ -6766,6 +7220,9 @@ pub fn step_fx(
                     size: e.size.clone(),
                     x_scale: e.x_scale.clone(),
                     y_scale: e.y_scale.clone(),
+                    init_size: e.size.sample(0.0).max(0.01),
+                    init_x_scale: e.x_scale.sample(0.0).max(0.01),
+                    init_y_scale: e.y_scale.sample(0.0).max(0.01),
                     emitter_scale: [e.scale[0], e.scale[1]],
                     color: e.color.clone(),
                     animated_tint: e.animated_tint.clone(),
@@ -6779,7 +7236,6 @@ pub fn step_fx(
                     anim_speed: e.anim_speed,
                     additive: e.additive,
                     src_one: e.src_one,
-                    soft_depth: e.soft_particle_depth,
                     min_camera_dist: e.min_camera_dist,
                     max_camera_dist: e.max_camera_dist,
                     alpha_falloff: e.alpha_falloff,
@@ -6845,18 +7301,18 @@ pub fn step_fx(
             }
             let (base, tip) = if trail.is_blade {
                 let c = xf.translation();
-                let half = (trail.width * 0.5).clamp(0.32, 0.52);
+                let half = (trail.width * 0.5).clamp(0.25, 0.75);
                 let up = *xf.up() * half;
                 (c - up, c + up)
             } else {
                 let b = xf.translation();
-                let half = (trail.width * 0.5).clamp(0.05, 0.25);
+                let half = (trail.width * 0.5).clamp(0.02, 2.5);
                 (b - *xf.up() * half, b + *xf.up() * half)
             };
             trail.samples.push((base, tip, age));
             if trail.secondary_width > 0.0 {
                 let c = xf.translation();
-                let half_sec = (trail.secondary_width * 0.5).max(0.04);
+                let half_sec = (trail.secondary_width * 0.5).clamp(0.02, 2.5);
                 let right = *xf.right() * half_sec;
                 trail.secondary_samples.push((c - right, c + right, age));
             }
@@ -6870,74 +7326,29 @@ pub fn step_fx(
         }
         let n = trail.samples.len();
         if n >= 2 {
-            use bevy::mesh::VertexAttributeValues;
-
+            let _ = mesh3d_opt;
             let has_sec = trail.secondary_samples.len() == n;
             let total_verts = if has_sec { n * 4 } else { n * 2 };
             let total_idx = if has_sec { (n - 1) * 12 } else { (n - 1) * 6 };
-            let mut existing_mesh = mesh3d_opt.and_then(|m| meshes.get_mut(&m.0));
-            let (mut positions, mut normals, mut uvs, mut colors, mut indices) =
-                if let Some(existing) = existing_mesh.as_deref_mut() {
-                    let positions = if let Some(VertexAttributeValues::Float32x3(v)) =
-                        existing.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-                    {
-                        std::mem::take(v)
-                    } else {
-                        Vec::new()
-                    };
-                    let normals = if let Some(VertexAttributeValues::Float32x3(v)) =
-                        existing.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-                    {
-                        std::mem::take(v)
-                    } else {
-                        Vec::new()
-                    };
-                    let uvs = if let Some(VertexAttributeValues::Float32x2(v)) =
-                        existing.attribute_mut(Mesh::ATTRIBUTE_UV_0)
-                    {
-                        std::mem::take(v)
-                    } else {
-                        Vec::new()
-                    };
-                    let colors = if let Some(VertexAttributeValues::Float32x4(v)) =
-                        existing.attribute_mut(Mesh::ATTRIBUTE_COLOR)
-                    {
-                        std::mem::take(v)
-                    } else {
-                        Vec::new()
-                    };
-                    let indices =
-                        if let Some(bevy::mesh::Indices::U32(v)) = existing.indices_mut() {
-                            std::mem::take(v)
-                        } else {
-                            Vec::new()
-                        };
-                    (positions, normals, uvs, colors, indices)
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-                };
-            positions.clear();
-            normals.clear();
-            uvs.clear();
-            colors.clear();
-            indices.clear();
-            positions.reserve(total_verts);
-            normals.reserve(total_verts);
-            uvs.reserve(total_verts);
-            colors.reserve(total_verts);
-            indices.reserve(total_idx);
-            let decay = trail.decay.max(0.05);
+            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(total_verts);
+            let mut normals: Vec<[f32; 3]> = Vec::with_capacity(total_verts);
+            let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(total_verts);
+            let mut colors: Vec<[f32; 4]> = Vec::with_capacity(total_verts);
+            let mut indices: Vec<u32> = Vec::with_capacity(total_idx);
+            let decay_mult = if accum_trails.enabled {
+                (1.0 / (1.0 - accum_trails.decay_rate).max(0.1)).clamp(1.0, 6.0)
+            } else {
+                1.0
+            };
+            let decay = (trail.decay * decay_mult).max(0.05);
             let lerp_trail_col = |sample_t: f32| -> [f32; 4] {
-                let life = (1.0 - (age - sample_t) / decay).clamp(0.0, 1.0);
-                let fade = life.powf(1.6);
-                let hc = trail.head_color;
-                let tc = trail.tail_color;
-                [
-                    (tc[0] + (hc[0] - tc[0]) * life) * fade,
-                    (tc[1] + (hc[1] - tc[1]) * life) * fade,
-                    (tc[2] + (hc[2] - tc[2]) * life) * fade,
-                    (tc[3] + (hc[3] - tc[3]) * life) * fade,
-                ]
+                crate::fx_eval::eval_trail_sample_color(
+                    trail.head_color,
+                    trail.tail_color,
+                    age,
+                    sample_t,
+                    decay,
+                )
             };
             for (i, &(base, tip, sample_t)) in trail.samples.iter().enumerate() {
                 let u = i as f32 / (n - 1) as f32;
@@ -6980,28 +7391,18 @@ pub fn step_fx(
                     indices.extend_from_slice(&[a, b, c, b, d, c]);
                 }
             }
-            if let Some(mut existing) = existing_mesh {
-                existing.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-                existing.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-                existing.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-                existing.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-                existing.insert_indices(bevy::mesh::Indices::U32(indices));
-            } else {
-                drop(existing_mesh);
-                let mut new_mesh = Mesh::new(
-                    bevy::mesh::PrimitiveTopology::TriangleList,
-                    bevy::asset::RenderAssetUsages::MAIN_WORLD
-                        | bevy::asset::RenderAssetUsages::RENDER_WORLD,
-                );
-                new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-                new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-                new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-                new_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-                new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
-                commands
-                    .entity(entity)
-                    .try_insert(Mesh3d(meshes.add(new_mesh)));
-            }
+            trail_batches.submit(
+                trail.texture.as_ref(),
+                true,
+                &positions,
+                &normals,
+                &uvs,
+                &colors,
+                &indices,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+            );
         }
     }
 
@@ -7010,10 +7411,14 @@ pub fn step_fx(
         &mut particle_batches,
         dt,
         cam_pos,
+        cam_view_proj,
         &places,
         &mut commands,
         &mut meshes,
     );
+    trail_batches.flush(&mut commands, &mut meshes);
+    lightning_batches.flush(&mut commands, &mut meshes);
+    model_batches.flush(&mut commands);
 }
 
 #[allow(clippy::type_complexity)]
@@ -7021,12 +7426,11 @@ fn step_particle_batches(
     batches: &mut FxParticleBatches,
     dt: f32,
     cam_pos: Option<Vec3>,
+    cam_view_proj: Option<Mat4>,
     places: &Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
 ) {
-    use bevy::mesh::VertexAttributeValues;
-
     for batch in batches.batches.values_mut() {
         let mut idx = 0;
         while idx < batch.particles.len() {
@@ -7037,24 +7441,9 @@ fn step_particle_batches(
                 batch.particles.swap_remove(idx);
                 continue;
             }
-            let s = &p.style;
-            p.velocity.y += s.buoyancy * dt;
-            if s.wind_multiplier.abs() > 1e-3 {
-                p.velocity += Vec3::new(0.45, 0.0, 0.25) * s.wind_multiplier * dt;
-            }
             p.emitter_age += dt;
-            if s.drag > 0.0 {
-                p.velocity *= (1.0 - s.drag * dt).max(0.0);
-            }
-            if s.attractor_strength.abs() > 1e-3 {
-                let delta_att = p.attractor_pos - p.pos;
-                if s.collide_with_attractor && delta_att.length_squared() < 0.04 {
-                    batch.particles.swap_remove(idx);
-                    continue;
-                }
-                let to_att = delta_att.normalize_or_zero();
-                p.velocity += to_att * s.attractor_strength * dt;
-            }
+            let elapsed = p.age;
+            let s = &p.style;
             if let Some(chase) = p.chase_target
                 && let Ok(cxf) = places.get(chase)
             {
@@ -7062,12 +7451,43 @@ fn step_particle_batches(
                 let spd = p.velocity.length().max(6.0);
                 p.velocity = p.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
             }
-            let elapsed = p.age;
-            let motion_delta = s
-                .motion
+            let traj_vel = s
+                .trajectory_curve
                 .as_ref()
-                .map(|m| Vec3::from_array(m.sample_at(elapsed, p.lifespan)) * 10.0 * dt)
-                .unwrap_or(Vec3::ZERO);
+                .map(|tc| Vec3::from_array(tc.sample_at(elapsed, p.lifespan)) * 10.0)
+                .unwrap_or(Vec3::ZERO)
+                + s.motion
+                    .as_ref()
+                    .map(|m| Vec3::from_array(m.sample_at(elapsed, p.lifespan)) * 10.0)
+                    .unwrap_or(Vec3::ZERO);
+            let wind_vel = if s.wind_multiplier.abs() > 1e-3 {
+                Vec3::new(0.45, 0.0, 0.25) * s.wind_multiplier
+            } else {
+                Vec3::ZERO
+            };
+            let mut vel_tmp = p.velocity;
+            let mut buoy_tmp = p.buoyancy_vel;
+            let step_res = crate::fx_eval::step_particle_motion(
+                p.pos - p.pivot_applied,
+                &mut vel_tmp,
+                &mut buoy_tmp,
+                elapsed,
+                p.lifespan,
+                dt,
+                &s.drag_curve,
+                &s.buoyancy_curve,
+                traj_vel,
+                wind_vel,
+                p.attractor_pos,
+                s.attractor_strength,
+                s.collide_with_attractor,
+            );
+            p.velocity = vel_tmp;
+            p.buoyancy_vel = buoy_tmp;
+            if step_res.arrived_at_attractor {
+                batch.particles.swap_remove(idx);
+                continue;
+            }
             if s.link_to_camera
                 && let Some(cam) = cam_pos
             {
@@ -7076,13 +7496,12 @@ fn step_particle_batches(
             } else if let Some(target) = p.follow
                 && let Ok(xf) = places.get(target)
             {
-                let step = p.velocity * dt + motion_delta;
-                p.follow_disp += step;
+                p.follow_disp += step_res.delta_pos;
                 p.pos = xf.translation() + p.follow_offset + p.follow_disp;
                 p.pivot_applied = Vec3::ZERO;
             } else {
                 p.pos -= p.pivot_applied;
-                p.pos += p.velocity * dt + motion_delta;
+                p.pos += step_res.delta_pos;
                 if s.collision_response != CollisionResponse::None && p.pos.y < p.ground_y {
                     match s.collision_response {
                         CollisionResponse::Bounce => {
@@ -7103,75 +7522,34 @@ fn step_particle_batches(
                     }
                 }
             }
-            if s.lock_rotation {
-                p.rot = p.base_rot;
-            } else if s.lie_flat {
-                p.rot = p.base_rot
-                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
-                    * Quat::from_rotation_z(p.rot_2d + p.delta_rot_2d * elapsed);
-            } else if matches!(
+            p.rot = crate::fx_eval::eval_billboard_rotation(
+                p.pos,
+                p.velocity + traj_vel,
+                p.base_rot,
+                p.rot_2d + p.delta_rot_2d * elapsed,
+                s.lock_rotation,
+                s.lie_flat,
                 s.orientation,
-                OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
-            ) {
-                p.rot = p.base_rot * Quat::from_rotation_z(p.rot_2d + p.delta_rot_2d * elapsed);
-            } else if let Some(cam) = cam_pos {
-                if s.align_to_trajectory && p.velocity.length_squared() > 1e-4 {
-                    let vel_dir = p.velocity.normalize();
-                    let to_cam = (cam - p.pos).normalize_or_zero();
-                    let right = vel_dir.cross(to_cam).normalize_or_zero();
-                    if right.length_squared() > 1e-4 {
-                        let forward = right.cross(vel_dir).normalize_or_zero();
-                        p.rot = Quat::from_mat3(&Mat3::from_cols(right, vel_dir, forward));
-                    }
-                } else {
-                    let mut look = cam - p.pos;
-                    if s.orientation == OrientationAxis::Y {
-                        look.y = 0.0;
-                    }
-                    let dir = look.normalize_or_zero();
-                    if dir.length_squared() > 0.0 {
-                        let mut tf = Transform::from_translation(p.pos);
-                        tf.look_to(-dir, Vec3::Y);
-                        tf.rotate_local_z(p.rot_2d + p.delta_rot_2d * elapsed);
-                        p.rot = tf.rotation;
-                    }
-                }
-            }
+                s.align_to_trajectory,
+                cam_pos,
+                cam_view_proj,
+            );
             if s.resize_each_update || s.scale_each_update {
-                let sz = if s.resize_each_update {
-                    s.size.sample_at(elapsed, p.lifespan).max(0.01)
-                } else {
-                    s.size.sample(0.0).max(0.01)
-                };
-                let (sx, sy) = if s.scale_each_update {
-                    (
-                        s.x_scale.sample_at(elapsed, p.lifespan).max(0.01) * s.emitter_scale[0],
-                        s.y_scale.sample_at(elapsed, p.lifespan).max(0.01) * s.emitter_scale[1],
-                    )
-                } else {
-                    (
-                        s.x_scale.sample(0.0).max(0.01) * s.emitter_scale[0],
-                        s.y_scale.sample(0.0).max(0.01) * s.emitter_scale[1],
-                    )
-                };
-                let dist_mult = if s.distance_scale_adj > 0.01
-                    && (s.distance_scale_adj - 1.0).abs() > 1e-3
-                    && let Some(cam) = cam_pos
-                {
-                    let d = (cam - p.pos).length();
-                    let d_clamped = if s.scale_clamp_distance > 0.01 {
-                        d.min(s.scale_clamp_distance)
-                    } else {
-                        d
-                    };
-                    (1.0 + (d_clamped / 10.0) * (s.distance_scale_adj - 1.0) * 0.25)
-                        .clamp(0.25, 4.0)
-                } else {
-                    1.0
-                };
-                p.scale = Vec2::new(
-                    (sx * sz * 10.0 * dist_mult).clamp(0.02, 16.0),
-                    (sy * sz * 10.0 * dist_mult).clamp(0.02, 16.0),
+                p.scale = crate::fx_eval::eval_billboard_scale(
+                    elapsed,
+                    p.lifespan,
+                    s.resize_each_update,
+                    s.scale_each_update,
+                    p.init_size,
+                    p.init_x_scale,
+                    p.init_y_scale,
+                    &s.size,
+                    &s.x_scale,
+                    &s.y_scale,
+                    s.emitter_scale,
+                    s.distance_scale_adj,
+                    s.scale_clamp_distance,
+                    cam_pos.map(|c| (c - p.pos).length()),
                 );
             }
             if s.u_pivot.abs() > 1e-4 || s.v_pivot.abs() > 1e-4 {
@@ -7187,32 +7565,9 @@ fn step_particle_batches(
         if batch.particles.is_empty() {
             if batch.was_visible {
                 batch.was_visible = false;
+                // Hide without clearing vertex buffers to 0 bytes so Bevy's MeshAllocator
+                // never frees and reallocates an active slab entry mid-frame.
                 commands.entity(batch.entity).try_insert(Visibility::Hidden);
-                if let Some(mut mesh) = meshes.get_mut(&batch.mesh) {
-                    if let Some(VertexAttributeValues::Float32x3(v)) =
-                        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-                    {
-                        v.clear();
-                    }
-                    if let Some(VertexAttributeValues::Float32x3(v)) =
-                        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-                    {
-                        v.clear();
-                    }
-                    if let Some(VertexAttributeValues::Float32x2(v)) =
-                        mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
-                    {
-                        v.clear();
-                    }
-                    if let Some(VertexAttributeValues::Float32x4(v)) =
-                        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
-                    {
-                        v.clear();
-                    }
-                    if let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices_mut() {
-                        indices.clear();
-                    }
-                }
             }
             continue;
         }
@@ -7222,58 +7577,27 @@ fn step_particle_batches(
             commands.entity(batch.entity).try_insert(Visibility::Visible);
         }
 
-        let Some(mut mesh) = meshes.get_mut(&batch.mesh) else {
-            continue;
-        };
+        // Back-to-front depth sort for alpha-blended sorted batches.
+        if let Some(cam) = cam_pos
+            && batch.particles.len() > 1
+            && !batch.particles[0].style.additive
+            && batch.particles[0].style.sort
+        {
+            batch.particles.sort_unstable_by(|a, b| {
+                let da = (cam - a.pos).length_squared();
+                let db = (cam - b.pos).length_squared();
+                db.total_cmp(&da)
+            });
+        }
+
         let n = batch.particles.len();
         let vert_count = n * 4;
         let idx_count = n * 6;
-
-        // Build vertex data into the mesh's existing buffers in-place.
-        let mut positions = if let Some(VertexAttributeValues::Float32x3(v)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-        {
-            std::mem::take(v)
-        } else {
-            Vec::new()
-        };
-        let mut normals = if let Some(VertexAttributeValues::Float32x3(v)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-        {
-            std::mem::take(v)
-        } else {
-            Vec::new()
-        };
-        let mut uvs = if let Some(VertexAttributeValues::Float32x2(v)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
-        {
-            std::mem::take(v)
-        } else {
-            Vec::new()
-        };
-        let mut colors = if let Some(VertexAttributeValues::Float32x4(v)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
-        {
-            std::mem::take(v)
-        } else {
-            Vec::new()
-        };
-        let mut indices = if let Some(bevy::mesh::Indices::U32(v)) = mesh.indices_mut() {
-            std::mem::take(v)
-        } else {
-            Vec::new()
-        };
-
-        positions.clear();
-        normals.clear();
-        uvs.clear();
-        colors.clear();
-        indices.clear();
-        positions.reserve(vert_count);
-        normals.reserve(vert_count);
-        uvs.reserve(vert_count);
-        colors.reserve(vert_count);
-        indices.reserve(idx_count);
+        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vert_count);
+        let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vert_count);
+        let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(vert_count);
+        let mut colors: Vec<[f32; 4]> = Vec::with_capacity(vert_count);
+        let mut indices: Vec<u32> = Vec::with_capacity(idx_count);
 
         for (pi, p) in batch.particles.iter().enumerate() {
             let s = &p.style;
@@ -7285,11 +7609,12 @@ fn step_particle_batches(
                 .as_ref()
                 .map(|ac| ac.sample_at(elapsed, p.lifespan))
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let ci = s.color_influence.clamp(0.0, 1.0);
             let mut c = [
-                base_c[0] * at_c[0],
-                base_c[1] * at_c[1],
-                base_c[2] * at_c[2],
-                base_c[3] * at_c[3],
+                (1.0 - ci) + base_c[0] * at_c[0] * ci,
+                (1.0 - ci) + base_c[1] * at_c[1] * ci,
+                (1.0 - ci) + base_c[2] * at_c[2] * ci,
+                (base_c[3] * at_c[3]).clamp(s.min_emit_alpha, s.max_emit_alpha),
             ];
             if let Some(atr) = &s.alpha_test_ref {
                 let (t_age, t_dur) = if s.alpha_ref_uses_emitter_lifespan {
@@ -7304,14 +7629,11 @@ fn step_particle_batches(
             let mut soft_fade = 1.0f32;
             if let Some(cam) = cam_pos {
                 let cam_dist = (cam - p.pos).length();
-                if s.soft_depth > 0.0 {
-                    soft_fade *= (cam_dist / (s.soft_depth * 2.0)).clamp(0.0, 1.0);
-                }
                 if s.min_camera_dist > 0.01 && cam_dist < s.min_camera_dist {
                     soft_fade = 0.0;
                 } else if s.alpha_falloff > 0.01 {
                     let near_start = s.min_camera_dist;
-                    let near_span = s.alpha_falloff.min(2.5);
+                    let near_span = s.alpha_falloff;
                     if cam_dist < near_start + near_span {
                         soft_fade *= ((cam_dist - near_start) / near_span).clamp(0.0, 1.0);
                     }
@@ -7382,10 +7704,28 @@ fn step_particle_batches(
             ]);
         }
 
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+        if vert_count != batch.last_vert_count {
+            let mut new_mesh = Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD
+                    | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+            new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+            batch.mesh = meshes.add(new_mesh);
+            batch.last_vert_count = vert_count;
+            commands
+                .entity(batch.entity)
+                .try_insert(Mesh3d(batch.mesh.clone()));
+        } else if let Some(mut mesh) = meshes.get_mut(&batch.mesh) {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+            mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+        }
     }
 }

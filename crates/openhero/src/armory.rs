@@ -1236,6 +1236,14 @@ pub(crate) fn ability_clips_and_fx(
             resolved.apply_params(&fx.params);
             resolved.is_looping = fx.is_looping;
             resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
+            resolved.projectile_near_distance =
+                (fx.projectile_near_distance.unwrap_or(0.0) * 10.0).clamp(0.0, 40.0);
+            if fx.projectile_name.is_some() {
+                resolved.projectile_name = fx.projectile_name.clone();
+            }
+            if fx.fx.to_ascii_lowercase().contains("blaster") {
+                resolved.is_blaster_bolt = true;
+            }
             if fx.projectile_trajectory == fmt_swtor::gom::epp::ProjectileTrajectory::Straight {
                 for arc in &mut resolved.arcs {
                     arc.arc_size = 0.0;

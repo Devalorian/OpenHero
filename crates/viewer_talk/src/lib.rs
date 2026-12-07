@@ -707,7 +707,8 @@ pub fn restore_cutscene(
     for (entity, mut body, _, _, _) in actors.iter_mut() {
         commands
             .entity(entity)
-            .remove::<viewer::hologram::HologramActor>();
+            .remove::<viewer::hologram::HologramActor>()
+            .remove::<viewer::force_ghost::ForceGhostActor>();
         body.cutscene_anim.clear();
         body.look_at_target = None;
         body.weapon_drawn = true;
@@ -1807,14 +1808,29 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
+                    let is_force_ghost = g.talk.as_ref().is_some_and(|t| {
+                        t.walk
+                            .at
+                            .and_then(|id| t.walk.conversation.node(id))
+                            .and_then(|n| n.holocom_scale.as_deref())
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("ghost"))
+                            || t.name.to_ascii_lowercase().contains("ghost")
+                    });
                     if enabled {
-                        commands
-                            .entity(entity)
-                            .insert(viewer::hologram::HologramActor);
+                        if is_force_ghost {
+                            commands
+                                .entity(entity)
+                                .insert(viewer::force_ghost::ForceGhostActor);
+                        } else {
+                            commands
+                                .entity(entity)
+                                .insert(viewer::hologram::HologramActor);
+                        }
                     } else {
                         commands
                             .entity(entity)
-                            .remove::<viewer::hologram::HologramActor>();
+                            .remove::<viewer::hologram::HologramActor>()
+                            .remove::<viewer::force_ghost::ForceGhostActor>();
                     }
                 }
                 g.log

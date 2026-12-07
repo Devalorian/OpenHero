@@ -10,6 +10,7 @@ pub mod dds;
 pub mod display;
 pub mod drawn;
 pub mod eye;
+pub mod force_ghost;
 pub mod garment;
 pub mod hair;
 pub mod hologram;

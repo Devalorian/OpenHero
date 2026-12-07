@@ -372,12 +372,22 @@ pub struct ResolvedEmitter {
     pub use_chase_target: bool,
     pub trajectory: [f32; 3],
     pub trajectory_range: [Range; 3],
+    pub trajectory_curve: Option<Curve<[f32; 3]>>,
     pub motion: Option<Curve<[f32; 3]>>,
     pub buoyancy: f32,
+    pub buoyancy_curve: Curve<f32>,
     pub drag: f32,
+    pub drag_curve: Curve<f32>,
     pub attractor_position: [f32; 3],
     pub attractor_strength: f32,
     pub collide_with_attractor: bool,
+    pub texture2_anim_blend: bool,
+    pub number_to_plant: u32,
+    pub wind_color_variation: f32,
+    pub color_influence: f32,
+    pub min_emit_alpha: f32,
+    pub max_emit_alpha: f32,
+    pub suppression: f32,
     pub death_burst_texture: Option<String>,
     pub death_burst_additive: bool,
     pub death_burst_lifespan: f32,
@@ -820,6 +830,12 @@ pub struct ResolvedFx {
     pub is_looping: bool,
     /// Forward launch offset in metres (from `epp` `projectileStartOffset`).
     pub projectile_start_offset: f32,
+    /// Proximity trigger radius in metres (from `epp` `NearDistance`, key 49).
+    pub projectile_near_distance: f32,
+    /// Optional named projectile handle (from `epp` `ProjectileName`, key 53).
+    pub projectile_name: Option<String>,
+    /// True when this effect represents a blaster bolt that can use the batched blaster fast path.
+    pub is_blaster_bolt: bool,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
@@ -1296,6 +1312,8 @@ pub fn resolve_projectile_fallback(
         name: format!("proj:{kind}"),
         master_name: "epp_proj_master".to_string(),
         master_timeout: 1.5,
+        projectile_name: Some(kind.to_string()),
+        is_blaster_bolt: lower.contains("blaster"),
         ..Default::default()
     };
     out.dummies.push(ResolvedDummy {
@@ -1415,12 +1433,22 @@ pub fn resolve_projectile_fallback(
         use_chase_target: false,
         trajectory: [0.0; 3],
         trajectory_range: [Range::fixed(0.0); 3],
+        trajectory_curve: None,
         motion: None,
         buoyancy: 0.0,
+        buoyancy_curve: Curve::constant(1.0),
         drag: 0.0,
+        drag_curve: Curve::constant(0.0),
         attractor_position: [0.0; 3],
         attractor_strength: 0.0,
         collide_with_attractor: false,
+        texture2_anim_blend: false,
+        number_to_plant: 0,
+        wind_color_variation: 0.0,
+        color_influence: 1.0,
+        min_emit_alpha: 0.0,
+        max_emit_alpha: 1.0,
+        suppression: 0.0,
         death_burst_texture: None,
         death_burst_additive: true,
         death_burst_lifespan: 0.2,
@@ -2109,7 +2137,7 @@ where
                 attach_to: att.attach_to.clone(),
                 when_to_start: trig,
                 start_fx_name: att.start_fx_name.clone(),
-                start_delay: att.start_delay,
+                start_delay: att.start_delay + att.attach_delay,
                 attach_position: mul_scale3(att.attach_position, FX_TO_METRES),
                 attach_rotation: att.attach_rotation,
                 attach_relative: att.attach_relative,
@@ -2181,6 +2209,13 @@ where
                 } else {
                     attach_target
                 };
+                let dummy_offset = if e.attach_to.eq_ignore_ascii_case("NOTHING")
+                    && start_loc_node.is_some()
+                {
+                    mul_scale3(e.start_loc_offset, FX_TO_METRES)
+                } else {
+                    raw_local_pos
+                };
                 out.dummies.push(ResolvedDummy {
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
@@ -2202,7 +2237,7 @@ where
                     velocity_curve: None,
                     velocity_curve_radius: 0.0,
                     rotation_speed: 0.0,
-                    offset: raw_local_pos,
+                    offset: dummy_offset,
                     rotation: raw_local_rot,
                     scale: e.scale,
                     facing: e.facing,
@@ -2360,10 +2395,10 @@ where
                 let g_cast_shadows = prop(particle, ".DirectionalShadowCastingStyle")
                     .or_else(|| prop(particle, ".OmniShadowCastingStyle"))
                     .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS"));
-                // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
+                // Buoyancy neutral is 1.0: accel = (1.0 - buoyancy) * (-5.0 m/s²).
                 let g_buoyancy = prop(particle, ".Buoyancy")
                     .and_then(fxspec::parse_range)
-                    .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
+                    .map(|r| ((r.midpoint() - 1.0) * 5.0).clamp(-30.0, 30.0))
                     .unwrap_or(0.0);
                 let g_drag = prop(particle, ".Drag")
                     .and_then(fxspec::parse_range)
@@ -2592,17 +2627,48 @@ where
             trajectory_range[1].midpoint(),
             trajectory_range[2].midpoint(),
         ];
+        let trajectory_curve = prop(particle, ".Trajectory").and_then(fxspec::parse_vec3_curve);
         let motion = prop(particle, ".Motion").and_then(|s| {
             fxspec::parse_vec3_curve(s).or_else(|| fxspec::parse_vec3(s).map(Curve::constant))
         });
-        // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
-        let buoyancy = prop(particle, ".Buoyancy")
-            .and_then(fxspec::parse_range)
-            .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
+        // Buoyancy neutral is 1.0: vertical accel is (1.0 - buoyancy(age, lifespan)) * (-5.0 m/s²).
+        let buoyancy_curve = prop(particle, ".Buoyancy")
+            .and_then(|s| {
+                fxspec::parse_scalar_curve(s)
+                    .or_else(|| fxspec::parse_range(s).map(|r| Curve::constant(r.midpoint())))
+            })
+            .unwrap_or_else(|| Curve::constant(1.0));
+        let buoyancy = ((buoyancy_curve.sample(0.0) - 1.0) * 5.0).clamp(-30.0, 30.0);
+        let drag_curve = prop(particle, ".Drag")
+            .and_then(|s| {
+                fxspec::parse_scalar_curve(s)
+                    .or_else(|| fxspec::parse_range(s).map(|r| Curve::constant(r.midpoint())))
+            })
+            .unwrap_or_else(|| Curve::constant(0.0));
+        let drag = drag_curve.sample(0.0).clamp(0.0, 1.0);
+        let texture2_anim_blend = prop(particle, ".Texture2AnimBlend")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let number_to_plant = prop(&emitter_prt, ".NumberToPlant")
+            .or_else(|| prop(particle, ".NumberToPlant"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let wind_color_variation = prop(particle, ".WindColorVariation")
+            .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.0);
-        let drag = prop(particle, ".Drag")
-            .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(0.0, 10.0))
+        let color_influence = prop(particle, ".ColorInfluence")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let min_emit_alpha = prop(&emitter_prt, ".MinEmitAlpha")
+            .or_else(|| prop(particle, ".MinEmitAlpha"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let max_emit_alpha = prop(&emitter_prt, ".MaxEmitAlpha")
+            .or_else(|| prop(particle, ".MaxEmitAlpha"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let suppression = prop(&emitter_prt, ".Suppression")
+            .or_else(|| prop(particle, ".Suppression"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.0);
         let attractor_position = prop(&emitter_prt, ".AttractorPosition")
             .or_else(|| prop(particle, ".AttractorPosition"))
@@ -3041,12 +3107,22 @@ where
             use_chase_target,
             trajectory,
             trajectory_range,
+            trajectory_curve,
             motion,
             buoyancy,
+            buoyancy_curve,
             drag,
+            drag_curve,
             attractor_position,
             attractor_strength,
             collide_with_attractor,
+            texture2_anim_blend,
+            number_to_plant,
+            wind_color_variation,
+            color_influence,
+            min_emit_alpha,
+            max_emit_alpha,
+            suppression,
             death_burst_texture,
             death_burst_additive,
             death_burst_lifespan,
@@ -3774,10 +3850,20 @@ where
         if when_to_start == FxTrigger::Never {
             continue;
         }
+        // `_fxResourceName` frequently packs `"Play_...,Stop_..."` into one comma-separated string.
+        let (res_start, res_stop) = match s.resource.trim().split_once(',') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (s.resource.trim(), ""),
+        };
         let start_event = if !s.audio_start_event.trim().is_empty() {
             s.audio_start_event.trim().to_string()
         } else {
-            s.resource.trim().to_string()
+            res_start.to_string()
+        };
+        let stop_event = if !s.audio_stop_event.trim().is_empty() {
+            s.audio_stop_event.trim().to_string()
+        } else {
+            res_stop.to_string()
         };
         if start_event.is_empty() {
             continue;
@@ -3786,7 +3872,7 @@ where
             name: s.name.clone(),
             owner_name: s.owner_name.clone(),
             audio_start_event: start_event,
-            audio_stop_event: s.audio_stop_event.trim().to_string(),
+            audio_stop_event: stop_event,
             attach_target: default_target,
             attach_bone: String::new(),
             when_to_start,
@@ -3795,8 +3881,16 @@ where
             is_3d: s.is_3d,
             sound_size: s.sound_size.clone(),
             listener: s.listener.clone(),
-            fade_in_length: s.fade_in_length.max(0.0),
-            fade_out_length: s.fade_out_length.max(0.0),
+            fade_in_length: if s.fade_sound_in || s.fade_in_length > 0.0 {
+                s.fade_in_length.max(0.0)
+            } else {
+                0.0
+            },
+            fade_out_length: if s.fade_sound_out || s.fade_out_length > 0.0 {
+                s.fade_out_length.max(0.0)
+            } else {
+                0.0
+            },
             min_distance: s.min_distance.max(0.0) * FX_TO_METRES,
             max_distance: s.max_distance.max(0.0) * FX_TO_METRES,
             cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
