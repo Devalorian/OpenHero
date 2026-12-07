@@ -668,6 +668,59 @@ pub struct PrefsDockState {
     pub menubar_page_active: bool,
     pub testing_page_active: bool,
     pub rect: Option<[f32; 4]>,
+    pub char_sheet_open: bool,
+    pub char_sheet_rect: Option<[f32; 4]>,
+}
+
+fn find_character_sheet_rect<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<[f32; 4]> {
+    let wm_cls = avm1_object_at_path(activation, "as.UI.Window.WindowManager.WindowManager")?;
+    let get_wm = AvmString::new_utf8(activation.gc(), "getWindowManager");
+    let wm_val = wm_cls
+        .call_method(
+            get_wm,
+            &[],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()?;
+    let wm = wm_val.coerce_to_object(activation).ok().flatten()?;
+    let get_win = AvmString::new_utf8(activation.gc(), "getWindow");
+    let cs_name = AvmString::new_utf8(activation.gc(), "CharacterSheet");
+    let win_val = wm
+        .call_method(
+            get_win,
+            &[Avm1Value::String(cs_name)],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()?;
+    let win = win_val.coerce_to_object(activation).ok().flatten()?;
+    let is_vis_key = AvmString::new_utf8(activation.gc(), "isVisible");
+    let visible = win
+        .call_method(
+            is_vis_key,
+            &[],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .is_ok_and(|v| v.as_bool(activation.swf_version()));
+    if !visible {
+        return None;
+    }
+    let dobj = win.as_display_object()?;
+    let b = dobj.world_bounds(crate::display_object::BoundsMode::Engine);
+    let vm = activation.context.stage.view_matrix();
+    let p0 = vm * swf::Point::new(b.x_min, b.y_min);
+    let p1 = vm * swf::Point::new(b.x_max, b.y_max);
+    let x0 = p0.x.to_pixels() as f32;
+    let y0 = p0.y.to_pixels() as f32;
+    let x1 = p1.x.to_pixels() as f32;
+    let y1 = p1.y.to_pixels() as f32;
+    if (x1 - x0) > 40.0 && (y1 - y0) > 40.0 {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
 }
 
 fn find_prefs_window<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<Avm1Object<'gc>> {
@@ -773,15 +826,25 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
         Avm1ActivationIdentifier::root("[PrefsDockState]"),
         base_clip,
     );
+    let char_sheet_rect = find_character_sheet_rect(&mut activation);
+    let char_sheet_open = char_sheet_rect.is_some();
     let Some(win) = find_prefs_window(&mut activation) else {
-        return PrefsDockState::default();
+        return PrefsDockState {
+            char_sheet_open,
+            char_sheet_rect,
+            ..PrefsDockState::default()
+        };
     };
     let is_vis_key = AvmString::new_utf8(activation.gc(), "isVisible");
     let open = win
         .call_method(is_vis_key, &[], &mut activation, crate::avm1::ExecutionReason::Special)
         .is_ok_and(|v| v.as_bool(activation.swf_version()));
     if !open {
-        return PrefsDockState::default();
+        return PrefsDockState {
+            char_sheet_open,
+            char_sheet_rect,
+            ..PrefsDockState::default()
+        };
     }
 
     // Populate the left-hand category list if ScrollingList wiped dataProvider
@@ -944,6 +1007,8 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
         menubar_page_active: page_active,
         testing_page_active: testing_active,
         rect,
+        char_sheet_open,
+        char_sheet_rect,
     }
 }
 

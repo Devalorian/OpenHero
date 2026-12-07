@@ -11,6 +11,8 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
+#[path = "bevy_char_sheet.rs"]
+mod bevy_char_sheet;
 #[path = "flytext_ui.rs"]
 mod flytext_ui;
 #[path = "inventory_ui.rs"]
@@ -206,6 +208,8 @@ pub(crate) struct Overlay {
     /// on screen, so docked Bevy panels never lag or drift behind Flash windows.
     frame_dock: flash_hud::PrefsDockState,
     frame_size: (u32, u32),
+    /// Whether the optional native Bevy Character Sheet replacement is enabled.
+    pub(crate) bevy_char_sheet_enabled: bool,
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
     /// Zero-alloc fingerprint of `build_options` inputs.
@@ -519,7 +523,7 @@ fn build_dialog(g: &crate::Game) -> flash_hud::dialog::DialogState {
     }
 }
 
-fn options_fingerprint(g: &crate::Game) -> u64 {
+fn options_fingerprint(g: &crate::Game, bevy_char_sheet: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let kb = &g.mapper.profiles[input::options::KEYBOARD];
@@ -534,6 +538,7 @@ fn options_fingerprint(g: &crate::Game) -> u64 {
     g.menu.gameplay.god_mode.hash(&mut h);
     g.menu.gameplay.autoplay.hash(&mut h);
     g.menu.gameplay.cloth_physics.hash(&mut h);
+    bevy_char_sheet.hash(&mut h);
     g.menu.gameplay.prop_detail_name().hash(&mut h);
     kb.mouse_speed.to_bits().hash(&mut h);
     pad.look_speed.to_bits().hash(&mut h);
@@ -548,7 +553,7 @@ fn options_fingerprint(g: &crate::Game) -> u64 {
     h.finish()
 }
 
-fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
+fn build_options(g: &crate::Game, bevy_char_sheet: bool) -> flash_hud::OpenHeroOptions {
     let kb = &g.mapper.profiles[input::options::KEYBOARD];
     let pad = &g.mapper.profiles[input::options::PAD];
     flash_hud::OpenHeroOptions {
@@ -576,6 +581,7 @@ fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
         god_mode: g.menu.gameplay.god_mode,
         autoplay: g.menu.gameplay.autoplay,
         cloth_physics: g.menu.gameplay.cloth_physics,
+        bevy_char_sheet,
         prop_detail: g.menu.gameplay.prop_detail_name().to_string(),
         mouse_speed: f64::from(kb.mouse_speed),
         stick_speed: f64::from(pad.look_speed),
@@ -657,6 +663,7 @@ impl Plugin for FlashHudPlugin {
         app.init_resource::<Feed>()
             .init_resource::<inventory_ui::PlayerInventory>()
             .init_resource::<menubar_ui::MenubarState>()
+            .init_resource::<bevy_char_sheet::BevyCharSheetState>()
             .init_resource::<portraits::PortraitState>()
             .add_systems(
                 Startup,
@@ -679,6 +686,7 @@ impl Plugin for FlashHudPlugin {
                     show,
                     menubar_dock,
                     issue_dock,
+                    bevy_char_sheet::update_dock,
                     hide_own_combat_panels,
                     step_aside,
                 )
@@ -941,6 +949,7 @@ fn start(
         .unwrap_or_default();
     commands.insert_resource(SavedProfiles(saved.0));
     menubar_ui::setup_dock(&mut commands);
+    bevy_char_sheet::setup_dock(&mut commands);
     commands.insert_resource(Overlay {
         thread,
         image,
@@ -958,6 +967,7 @@ fn start(
         dock_open: false,
         frame_dock: flash_hud::PrefsDockState::default(),
         frame_size: size,
+        bevy_char_sheet_enabled: false,
         last_options: None,
         last_options_hash: None,
         last_dialog: flash_hud::dialog::DialogState::default(),
@@ -1033,10 +1043,10 @@ fn pointer(
         game.hud_pointer = false;
         return;
     }
-    let opts_hash = options_fingerprint(&game);
+    let opts_hash = options_fingerprint(&game, overlay.bevy_char_sheet_enabled);
     if overlay.last_options_hash != Some(opts_hash) {
         overlay.last_options_hash = Some(opts_hash);
-        let opts = build_options(&game);
+        let opts = build_options(&game, overlay.bevy_char_sheet_enabled);
         if overlay.last_options.as_ref() != Some(&opts) {
             overlay.thread.set_options(opts.clone());
             overlay.last_options = Some(opts);
@@ -1590,6 +1600,9 @@ fn pointer(
                     "openhero_cloth_physics" => {
                         game.menu.gameplay.cloth_physics = val == "true" || val == "1";
                     }
+                    "openhero_bevy_char_sheet" => {
+                        o.bevy_char_sheet_enabled = val == "true" || val == "1";
+                    }
                     // `occlude` reads the level from the menu.
                     "openhero_prop_detail" => {
                         if let Some(i) = input::options::PROP_DETAIL
@@ -2007,7 +2020,13 @@ fn pointer(
             let [x0, y0, x1, y1] = menubar_ui::issue_button_rect(rect, o.size);
             x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
         });
-    let in_dock = in_menubar_dock || in_issue_dock;
+    let in_bevy_char_sheet = o.bevy_char_sheet_enabled
+        && dock.char_sheet_open
+        && dock.char_sheet_rect.is_some_and(|rect| {
+            let [x0, y0, x1, y1] = bevy_char_sheet::inset_char_sheet_rect(rect);
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    let in_dock = in_menubar_dock || in_issue_dock || in_bevy_char_sheet;
     if in_dock && !o.held {
         if o.cursor.take().is_some() {
             o.thread.mouse(flash_hud::Mouse::Leave);

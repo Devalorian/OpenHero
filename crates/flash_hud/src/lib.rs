@@ -129,6 +129,7 @@ pub struct OpenHeroOptions {
     pub god_mode: bool,
     pub autoplay: bool,
     pub cloth_physics: bool,
+    pub bevy_char_sheet: bool,
     /// The prop detail level's name, such as "High".
     pub prop_detail: String,
     pub mouse_speed: f64,
@@ -158,6 +159,7 @@ impl Default for OpenHeroOptions {
             god_mode: false,
             autoplay: false,
             cloth_physics: true,
+            bevy_char_sheet: false,
             prop_detail: "High".to_string(),
             mouse_speed: 1.0,
             stick_speed: 2.5,
@@ -402,6 +404,16 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         "Move hair, skirts, and robes with physics.",
         true,
         opts.cloth_physics,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_bevy_char_sheet",
+        "Bevy Character Sheet",
+        "Dock an experimental native Bevy Character Sheet inside the SWTOR window frame.",
+        false,
+        opts.bevy_char_sheet,
     );
     push_bool(
         &mut out,

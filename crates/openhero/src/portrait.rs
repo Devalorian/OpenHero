@@ -107,8 +107,10 @@ impl VirtualRoomState {
             self.rtt_name = rtt.to_ascii_lowercase();
         }
         if let Some((w, h)) = size {
-            let cw = w.clamp(128, 768);
-            let ch = h.clamp(128, 768);
+            let max_dim = w.max(h).max(1) as f32;
+            let scale = (768.0 / max_dim).min(1.0);
+            let cw = ((w as f32) * scale).round().max(64.0) as u32;
+            let ch = ((h as f32) * scale).round().max(64.0) as u32;
             self.desired_size = (cw, ch);
         }
         self.dirty = true;
