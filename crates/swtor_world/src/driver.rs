@@ -28,7 +28,7 @@ pub const DEFAULT_BLEND_IN: f32 = 0.2;
 /// Seconds a layer takes to fade out when nothing names a time.
 pub const DEFAULT_BLEND_OUT: f32 = 0.4;
 /// Falling faster than this (metres a second) makes a hard landing.
-pub const HARD_LANDING_SPEED: f32 = 9.0;
+pub const HARD_LANDING_SPEED: f32 = 15.0;
 /// How long a body stays in the combat stance after its last fight event,
 /// in seconds, before it puts its weapon away.
 pub const COMBAT_LINGER: f32 = 6.0;
@@ -184,6 +184,10 @@ pub struct Pose {
     pub stance: Stance,
     /// The body plays a turn-in-place clip instead of the idle.
     pub turn: Option<Play>,
+    /// The outgoing full-body clip held beneath `full` while `full` blends in,
+    /// so clip-to-clip transitions crossfade directly instead of dipping to
+    /// the ground locomotion pose.
+    pub full_prev: Option<Play>,
     /// Replaces the movement while its weight is above zero.
     pub full: Option<Play>,
     /// Plays over the legs.
@@ -241,13 +245,8 @@ impl Layer {
         l
     }
 
-    fn weight(&self) -> f32 {
-        let fade_in = if self.blend_in <= 0.0 {
-            1.0
-        } else {
-            (self.time / self.blend_in).min(1.0)
-        };
-        let fade_out = match self.leaving {
+    fn fade_out(&self) -> f32 {
+        match self.leaving {
             None => 1.0,
             Some(t) if self.blend_out <= 0.0 => {
                 if t > 0.0 {
@@ -257,8 +256,16 @@ impl Layer {
                 }
             }
             Some(t) => (1.0 - t / self.blend_out).max(0.0),
+        }
+    }
+
+    fn weight(&self) -> f32 {
+        let fade_in = if self.blend_in <= 0.0 {
+            1.0
+        } else {
+            (self.time / self.blend_in).min(1.0)
         };
-        smoothstep(fade_in.min(fade_out))
+        smoothstep(fade_in.min(self.fade_out()))
     }
 
     /// Moves the layer on by `dt`. Returns false once it has faded out.
@@ -377,6 +384,15 @@ impl Sets {
     }
 }
 
+/// An outgoing full-body clip kept beneath its replacement while the new clip
+/// blends in.
+#[derive(Debug, Clone, PartialEq)]
+struct OutgoingFull {
+    layer: Layer,
+    /// Weight of the outgoing clip at the moment it was replaced.
+    weight: f32,
+}
+
 /// One body's animation state.
 #[derive(Debug, Clone)]
 pub struct Driver {
@@ -384,6 +400,7 @@ pub struct Driver {
     stance: Stance,
     air: Air,
     full: Option<Layer>,
+    full_prev: Option<OutgoingFull>,
     upper: Option<Layer>,
     turn: Option<Layer>,
     dead: bool,
@@ -417,6 +434,7 @@ impl Driver {
             stance: Stance::Normal,
             air: Air::Grounded,
             full: None,
+            full_prev: None,
             upper: None,
             turn: None,
             dead: false,
@@ -478,7 +496,7 @@ impl Driver {
                 self.saber_lock = None;
                 self.enter_combat(sets, lengths);
                 if a.full_body {
-                    self.full = Some(Layer::new(&a));
+                    self.replace_full(Layer::new(&a));
                 } else {
                     self.upper = Some(Layer::new(&a));
                 }
@@ -533,11 +551,18 @@ impl Driver {
                 } else {
                     sets.death_pose_front.as_deref()
                 };
-                self.full = match (clip, pose) {
+                let next = match (clip, pose) {
                     (Some(c), _) => lengths.length(&c).map(|len| Layer::holding(&c, len)),
                     (None, Some(p)) => lengths.length(p).map(|len| Layer::holding(p, len)),
                     (None, None) => None,
                 };
+                match next {
+                    Some(layer) => self.replace_full(layer),
+                    None => {
+                        self.full = None;
+                        self.full_prev = None;
+                    }
+                }
             }
             Request::KnockDown { on_back } => {
                 self.defence = None;
@@ -559,7 +584,7 @@ impl Driver {
                         .map(|up| (up.clip, up.length))
                         .into_iter()
                         .collect();
-                    self.full = Some(layer);
+                    self.replace_full(layer);
                 }
             }
             Request::Revive => {
@@ -569,6 +594,7 @@ impl Driver {
                 self.in_cover = false;
                 self.dead = false;
                 self.full = None;
+                self.full_prev = None;
                 self.upper = None;
                 self.stance = Stance::Normal;
             }
@@ -598,7 +624,7 @@ impl Driver {
                     Layer::new(&a)
                 };
                 layer.holds = true;
-                self.full = Some(layer);
+                self.replace_full(layer);
                 self.upper = None;
                 self.stun = Some((duration.max(0.25), end));
             }
@@ -639,7 +665,7 @@ impl Driver {
                     Layer::new(&a)
                 };
                 layer.holds = true;
-                self.full = Some(layer);
+                self.replace_full(layer);
                 self.upper = None;
                 self.saber_lock = Some((hold.max(0.4), end));
             }
@@ -740,6 +766,28 @@ impl Driver {
         self.defence.is_some()
     }
 
+    /// Replaces the full-body layer while keeping the outgoing clip underneath
+    /// for the duration of `next`'s blend-in so transitions crossfade directly
+    /// instead of dipping to the ground locomotion pose.
+    fn replace_full(&mut self, next: Layer) {
+        if let Some(old) = self.full.take() {
+            let w = old.weight();
+            if next.blend_in > 0.0 && w > 0.0 {
+                if w >= 0.5 || self.full_prev.is_none() {
+                    self.full_prev = Some(OutgoingFull {
+                        layer: old,
+                        weight: w,
+                    });
+                }
+            } else {
+                self.full_prev = None;
+            }
+        } else {
+            self.full_prev = None;
+        }
+        self.full = Some(next);
+    }
+
     fn transition_full_to_end(&mut self, end_clip: &str, lengths: &dyn Lengths) {
         if let Some(len) = lengths.length(end_clip) {
             let mut a = ActionClip::once(end_clip, len);
@@ -747,7 +795,7 @@ impl Driver {
             a.locked = false;
             a.blend_in = Some(0.1);
             a.blend_out = Some(0.25);
-            self.full = Some(Layer::new(&a));
+            self.replace_full(Layer::new(&a));
         } else if let Some(l) = self.full.as_mut() {
             l.holds = false;
             l.looped = false;
@@ -808,6 +856,18 @@ impl Driver {
                 *slot = None;
             }
         }
+        let full_prev = match (self.full.as_ref(), self.full_prev.as_mut()) {
+            (Some(full), Some(prev)) if full.blend_in > 0.0 && full.time < full.blend_in => {
+                prev.layer.time += dt;
+                let mut play = prev.layer.play();
+                play.weight = prev.weight * smoothstep(full.fade_out());
+                Some(play)
+            }
+            _ => {
+                self.full_prev = None;
+                None
+            }
+        };
         let locked = self.dead
             || self
                 .full
@@ -820,6 +880,7 @@ impl Driver {
         Pose {
             stance: self.stance,
             turn: self.turn.as_ref().map(Layer::play),
+            full_prev,
             full: self.full.as_ref().map(Layer::play),
             upper: self.upper.as_ref().map(Layer::play),
             locked,
@@ -859,7 +920,12 @@ impl Driver {
                     shown: jumped,
                 };
                 if jumped && let Some(a) = clip(Role::JumpStart) {
-                    self.full = Some(Layer::new(&a));
+                    // Hold the take-off pose until the airborne loop or landing
+                    // takes over; otherwise `blend_out` (0.2 s) marks the 0.3 s
+                    // `mv_jump_start` clip as leaving at 0.1 s.
+                    let mut layer = Layer::new(&a);
+                    layer.holds = true;
+                    self.replace_full(layer);
                 }
             }
             (
@@ -899,7 +965,7 @@ impl Driver {
                         && let Some(mut a) = clip(role)
                     {
                         a.looped = true;
-                        self.full = Some(Layer::new(&a));
+                        self.replace_full(Layer::new(&a));
                     }
                 }
             }
@@ -928,7 +994,7 @@ impl Driver {
                         a.full_body = role != Role::RunJumpLand;
                         a.locked = role == Role::HardLand;
                         if a.full_body {
-                            self.full = Some(Layer::new(&a));
+                            self.replace_full(Layer::new(&a));
                         } else {
                             if let Some(l) = self.full.as_mut() {
                                 l.leave();
@@ -1205,7 +1271,7 @@ mod tests {
         let mut d = settled(Weapon::Saber, &s);
         let falling = Motion {
             grounded: false,
-            vertical_speed: -12.0,
+            vertical_speed: -16.0,
             ..Motion::default()
         };
         let pose = run(&mut d, 0.5, falling, &s);
@@ -1616,5 +1682,179 @@ mod tests {
             p2.full.as_ref().unwrap().clip,
             "cb_saber_lock_end_a_right_1"
         );
+    }
+
+    #[test]
+    fn jump_transitions_crossfade_without_ground_pose_dip() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        // Real SWTOR humanoid archive clip lengths.
+        let real_lengths = |name: &str| match name {
+            "mv_jump_start" => Some(0.30),
+            "mv_jump_mid_idle" => Some(2.13),
+            "mv_fall" => Some(2.13),
+            "mv_jump_end" => Some(0.60),
+            "mv_run_jump_end" => Some(0.70),
+            _ => Some(0.80),
+        };
+        let dt = 1.0 / 60.0;
+        let mut y = 0.0_f32;
+        let mut vy = 10.5_f32;
+        let gravity = 25.0_f32;
+        let mut t = 0.0_f32;
+        let mut saw_air = false;
+        let mut saw_fall = false;
+        let mut saw_land = false;
+        let mut max_start_time = 0.0_f32;
+        let mut crossfade_pairs: Vec<(String, String)> = Vec::new();
+
+        for _ in 0..90 {
+            let grounded = if t > 0.0 && y <= 0.0 {
+                y = 0.0;
+                vy = 0.0;
+                true
+            } else {
+                false
+            };
+            let motion = Motion {
+                grounded,
+                vertical_speed: vy,
+                ..Motion::default()
+            };
+            let pose = d.step(dt, motion, &s, &real_lengths);
+            if let Some(full) = &pose.full {
+                if full.clip == "mv_jump_start" {
+                    max_start_time = max_start_time.max(full.time);
+                }
+                if full.clip == "mv_jump_mid_idle" {
+                    saw_air = true;
+                }
+                if full.clip == "mv_fall" {
+                    saw_fall = true;
+                }
+                if full.clip == "mv_jump_end" {
+                    saw_land = true;
+                }
+                if let Some(prev) = &pose.full_prev {
+                    let pair = (prev.clip.clone(), full.clip.clone());
+                    if crossfade_pairs.last() != Some(&pair) {
+                        crossfade_pairs.push(pair);
+                    }
+                }
+                // After the initial 0.1 s take-off blend-in and before the
+                // landing clip begins its 0.2 s blend-out, the ground pose
+                // must never bleed back in during any clip switch.
+                let after_takeoff_fade = t >= 0.12;
+                let before_land_fade_out = !(full.clip == "mv_jump_end" && full.time >= 0.38);
+                if after_takeoff_fade && before_land_fade_out {
+                    let prev_w = pose.full_prev.as_ref().map_or(0.0, |p| p.weight);
+                    let ground_share = (1.0 - full.weight) * (1.0 - prev_w);
+                    assert!(
+                        ground_share <= 1e-5,
+                        "ground pose leaked ({ground_share:.3}) at t={t:.3}s on {} (w={:.3}, prev={:?})",
+                        full.clip,
+                        full.weight,
+                        pose.full_prev
+                    );
+                }
+            }
+            if !grounded {
+                vy -= gravity * dt;
+                y += vy * dt;
+            }
+            t += dt;
+        }
+        assert!(
+            max_start_time >= 0.22,
+            "mv_jump_start should play to ~80% of 0.30s, stopped at {max_start_time:.3}s"
+        );
+        assert!(saw_air && saw_fall && saw_land);
+        assert_eq!(
+            crossfade_pairs,
+            vec![
+                ("mv_jump_start".into(), "mv_jump_mid_idle".into()),
+                ("mv_jump_mid_idle".into(), "mv_fall".into()),
+                ("mv_fall".into(), "mv_jump_end".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn running_landing_during_crossfade_fades_outgoing_full_clip() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        let real_lengths = |name: &str| match name {
+            "mv_jump_start" => Some(0.30),
+            "mv_jump_mid_idle" => Some(2.13),
+            "mv_fall" => Some(2.13),
+            "mv_run_jump_end" => Some(0.70),
+            _ => Some(0.80),
+        };
+        let dt = 1.0 / 60.0;
+        // Reach mv_jump_mid_idle at full weight.
+        for _ in 0..24 {
+            d.step(
+                dt,
+                Motion {
+                    grounded: false,
+                    vertical_speed: 3.0,
+                    moving: true,
+                    running: true,
+                    ..Motion::default()
+                },
+                &s,
+                &real_lengths,
+            );
+        }
+        // Trigger apex switch to mv_fall (starts a 0.1 s crossfade from mv_jump_mid_idle).
+        let mid = d.step(
+            dt,
+            Motion {
+                grounded: false,
+                vertical_speed: -1.0,
+                moving: true,
+                running: true,
+                ..Motion::default()
+            },
+            &s,
+            &real_lengths,
+        );
+        assert_eq!(mid.full.as_ref().unwrap().clip, "mv_fall");
+        assert_eq!(mid.full_prev.as_ref().unwrap().clip, "mv_jump_mid_idle");
+        // Land on the move immediately while the crossfade is still active.
+        let mut prev_w = 1.0_f32;
+        for _ in 0..20 {
+            let p = d.step(
+                dt,
+                Motion {
+                    grounded: true,
+                    moving: true,
+                    running: true,
+                    ..Motion::default()
+                },
+                &s,
+                &real_lengths,
+            );
+            if let Some(prev) = &p.full_prev {
+                assert!(
+                    prev.weight <= prev_w + 1e-5,
+                    "outgoing clip weight should decrease during fade-out"
+                );
+                prev_w = prev.weight;
+            }
+        }
+        let end = d.step(
+            dt,
+            Motion {
+                grounded: true,
+                moving: true,
+                running: true,
+                ..Motion::default()
+            },
+            &s,
+            &real_lengths,
+        );
+        assert!(end.full.is_none());
+        assert!(end.full_prev.is_none());
     }
 }

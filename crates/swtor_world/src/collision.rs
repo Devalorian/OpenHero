@@ -1598,7 +1598,7 @@ pub fn project_slope_slip(mut v: V3, normal: V3, dt: f32) -> (V3, V3) {
 /// Gravity acceleration in metres per second squared (`-2.5` world units/s^2).
 pub const SWTOR_GRAVITY: f32 = 25.0;
 /// Default upward jump launch speed in metres per second for `25.0 m/s^2` gravity.
-pub const DEFAULT_JUMP_SPEED: f32 = 9.0;
+pub const DEFAULT_JUMP_SPEED: f32 = 10.5;
 /// Downward velocity threshold for entering freefall (`-0.6` world units/s).
 pub const FALL_VELOCITY_THRESHOLD: f32 = -6.0;
 /// Vertical drop distance threshold for entering freefall (`0.25` world units).

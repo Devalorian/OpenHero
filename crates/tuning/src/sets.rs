@@ -214,7 +214,7 @@ crate::tunables! {
         /// How fast the body turns to the way it moves, as a rate a second.
         body_turn_rate: f32 = 12.0,
         /// Upward speed a jump leaves the feet with, in metres a second.
-        jump_speed: f32 = 9.0,
+        jump_speed: f32 = 10.5,
         /// Gravity, in metres a second squared (`-2.5` world units/s^2).
         gravity: f32 = 25.0,
         /// Ability queue window in milliseconds (SWTOR supports 0, 250, 500, 750, 1000).

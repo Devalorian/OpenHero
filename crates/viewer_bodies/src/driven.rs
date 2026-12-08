@@ -1410,6 +1410,9 @@ impl Driven {
             if let Some(turn) = &pose.turn {
                 layer(local, turn, None);
             }
+            if let Some(full_prev) = &pose.full_prev {
+                layer(local, full_prev, None);
+            }
             if let Some(full) = &pose.full {
                 layer(local, full, None);
             }
