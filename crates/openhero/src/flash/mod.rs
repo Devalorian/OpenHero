@@ -199,7 +199,7 @@ pub(crate) struct Overlay {
     /// When the HUD's cost was last written to the log.
     pub(super) logged: Option<std::time::Instant>,
     /// The cursor's last position sent to the HUD, in HUD pixels.
-    pub(super) cursor: Option<(f64, f64)>,
+    pub(crate) cursor: Option<(f64, f64)>,
     /// A mouse button went down on the HUD and is still held, so the HUD
     /// keeps the mouse until it comes up, as when dragging.
     pub(super) held: bool,

@@ -583,6 +583,7 @@ fn main() {
                 .in_set(Stage::Hud),
         )
         .add_systems(Update, ccs::film.before(sync))
+        .add_systems(Update, ccs::wheel)
         .add_systems(Update, ccs::preview.before(sync))
         .add_systems(Update, ccs::crawl)
         .add_systems(Update, ccs::scene_tint)

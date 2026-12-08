@@ -2005,6 +2005,60 @@ fn go_to(overlay: Option<&Overlay>, page: u32) {
     }
 }
 
+/// Zooms Customize's camera in (`up`) or out with the mouse wheel, as in
+/// SWTOR, by pressing the movie's own zoom button where it is, so its
+/// sound, its look and `ccsZoomIn`/`ccsZoomOut` stay as a click leaves
+/// them. The movie's pointer goes back to the cursor after.
+fn wheel_zoom(overlay: &Overlay, up: bool) {
+    // The movie answers a press a frame or two later: a flick of several
+    // notches presses once.
+    static PRESSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if picks().page != CUSTOMIZE || ZOOM.load(Ordering::Relaxed) == up {
+        return;
+    }
+    let Ok(mut pressed) = PRESSED.lock() else {
+        return;
+    };
+    if pressed.is_some_and(|t| t.elapsed().as_secs_f32() < 0.4) {
+        return;
+    }
+    *pressed = Some(std::time::Instant::now());
+    let Some(button) = overlay
+        .thread
+        .inspect_ui(Some("zoomBtn".to_string()))
+        .into_iter()
+        .find(|e| e.name == "zoomBtn")
+    else {
+        return;
+    };
+    let (x, y) = (
+        button.x + button.width / 2.0,
+        button.y + button.height / 2.0,
+    );
+    let mouse = |m| overlay.thread.mouse(m);
+    mouse(flash_hud::Mouse::Move { x, y });
+    mouse(flash_hud::Mouse::Down { x, y, right: false });
+    mouse(flash_hud::Mouse::Up { x, y, right: false });
+    match overlay.cursor {
+        Some((x, y)) => mouse(flash_hud::Mouse::Move { x, y }),
+        None => mouse(flash_hud::Mouse::Leave),
+    }
+}
+
+/// The mouse wheel over the character (not over the movie's own lists)
+/// zooms Customize's camera.
+pub(crate) fn wheel(
+    overlay: Option<Res<Overlay>>,
+    game: Option<Res<crate::Game>>,
+    scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+) {
+    let Some(overlay) = overlay else { return };
+    if !active() || scroll.delta.y == 0.0 || game.is_some_and(|g| g.hud_pointer) {
+        return;
+    }
+    wheel_zoom(&overlay, scroll.delta.y > 0.0);
+}
+
 /// Passes the keyboard to the movie while the creator is open, so a name
 /// can be typed into its name field.
 pub(crate) fn typing(
@@ -2101,6 +2155,8 @@ pub(crate) fn script(
     eprintln!("character creator script: {cmd}");
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
+        // `wheel:up` or `wheel:down`: the mouse wheel over the character.
+        "wheel" => wheel_zoom(&overlay, arg == "up"),
         "click" => {
             let v: Vec<f64> = arg
                 .split(',')
