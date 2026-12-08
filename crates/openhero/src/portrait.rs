@@ -47,6 +47,9 @@ const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.0;
 /// the top of the shoulders, which is the framing the game uses.
 const REACH: f32 = 0.62;
 
+/// How far round from straight in front a portrait camera stands, radians.
+const THREE_QUARTER: f32 = 0.5;
+
 /// How far a portrait camera sees. A character behind this one is further
 /// from the camera than this, so it cannot appear in the frame.
 const SIGHT: f32 = 1.15;
@@ -196,7 +199,14 @@ struct SnapshotState {
     target_frames_left: u8,
     player_retries: u8,
     target_retries: u8,
+    /// Seconds until each portrait is drawn again: a face whose skin came
+    /// in after the first snapshot (or a new helmet) shows up then.
+    player_refresh: f32,
+    target_refresh: f32,
 }
+
+/// Seconds between a portrait's snapshots.
+const REFRESH: f32 = 3.0;
 
 impl Plugin for PortraitPlugin {
     fn build(&self, app: &mut App) {
@@ -398,6 +408,7 @@ fn mark_pieces(
 /// that body first appears, then freezes it so the portrait stays motionless.
 fn aim(
     game: Res<Game>,
+    time: Res<Time>,
     mut snap: ResMut<SnapshotState>,
     mut portraits: ResMut<Portraits>,
     mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
@@ -454,10 +465,25 @@ fn aim(
             Portrait::Player => (&mut snap.player_entity, &mut snap.player_frames_left),
             Portrait::Target => (&mut snap.target_entity, &mut snap.target_frames_left),
         };
-        let (empty, retries) = match kind {
-            Portrait::Player => (&PLAYER_EMPTY, &mut snap.player_retries),
-            Portrait::Target => (&TARGET_EMPTY, &mut snap.target_retries),
+        let (empty, retries, refresh) = match kind {
+            Portrait::Player => (
+                &PLAYER_EMPTY,
+                &mut snap.player_retries,
+                &mut snap.player_refresh,
+            ),
+            Portrait::Target => (
+                &TARGET_EMPTY,
+                &mut snap.target_retries,
+                &mut snap.target_refresh,
+            ),
         };
+        *refresh -= time.delta_secs();
+        if *frames_left == 0 && *refresh <= 0.0 {
+            *frames_left = 2;
+        }
+        if *frames_left > 0 {
+            *refresh = REFRESH;
+        }
         if *tracked != Some(entity) {
             *tracked = Some(entity);
             // Render several frames after spawn so skinning, textures, and RenderLayers settle.
@@ -476,17 +502,25 @@ fn aim(
             camera.is_active = false;
             continue;
         };
-        // A character's model faces +Z in its rest pose, and the root's turn
-        // is what carries that into the world. Angle slightly 3/4 like SWTOR.
-        let turn = root.rotation() * Vec3::Z;
-        let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
+        // The face looks along the head joint's +Z (the body's, through the
+        // root, if that is level), so an idle that turns the head does not
+        // swing the shot round to the back of it. Seen three-quarters on,
+        // as SWTOR's portraits are.
+        let level = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
+        let mut flat = level(head.rotation() * Vec3::Z);
+        if flat.length_squared() == 0.0 {
+            flat = level(root.rotation() * Vec3::Z);
+        }
         let facing = if flat.length_squared() > 0.0 {
-            Quat::from_rotation_y(0.30) * flat
+            Quat::from_rotation_y(THREE_QUARTER) * flat
         } else {
-            Quat::from_rotation_y(0.30) * Vec3::Z
+            Quat::from_rotation_y(THREE_QUARTER) * Vec3::Z
         };
         let at = head.translation();
-        let look = at - Vec3::Y * 0.04;
+        // The face is in front of the head joint: aimed a little ahead of
+        // it, and level with it, the head sits in the middle of the disc
+        // with its crown in.
+        let look = at + flat * 0.05;
         transform.translation = look + facing * (REACH + 0.04);
         transform.look_at(look, Vec3::Y);
         camera.is_active = true;

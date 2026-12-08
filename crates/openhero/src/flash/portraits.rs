@@ -44,6 +44,22 @@ fn unpack_readback_rgba(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>>
 
 /// Apply a soft circular alpha mask so the bust stays cleanly inside SWTOR's
 /// circular portrait ring without square corners poking past the bezel.
+/// Lays the face over the dark blue backdrop SWTOR's portrait discs have
+/// (lighter at the top), instead of the world showing through around it.
+fn backdrop(rgba: &mut [u8], size: u32) {
+    const TOP: [f32; 3] = [22.0, 36.0, 52.0];
+    const BOTTOM: [f32; 3] = [5.0, 9.0, 15.0];
+    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+        let t = (i as u32 / size) as f32 / size.max(1) as f32;
+        let a = f32::from(p[3]) / 255.0;
+        for c in 0..3 {
+            let back = TOP[c] + (BOTTOM[c] - TOP[c]) * t;
+            p[c] = (f32::from(p[c]) * a + back * (1.0 - a)).round() as u8;
+        }
+        p[3] = 255;
+    }
+}
+
 fn mask_circle(rgba: &mut [u8], size: u32) {
     let half = size as f32 * 0.5;
     let radius = half - 6.0;
@@ -99,6 +115,7 @@ pub fn update_portraits(
                         crate::portrait::player_came_back_empty();
                         return;
                     }
+                    backdrop(&mut rgba, PORTRAIT_SIZE);
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
                     overlay.thread.set_dynamic_image(
                         &player_addr,
@@ -131,6 +148,7 @@ pub fn update_portraits(
                         crate::portrait::target_came_back_empty();
                         return;
                     }
+                    backdrop(&mut rgba, PORTRAIT_SIZE);
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
                     overlay.thread.set_dynamic_image(
                         "img://rtt_uitarget",
