@@ -2698,7 +2698,7 @@ pub(crate) struct Crawl {
 }
 
 /// Plays a new character's class crawl full screen, then starts their
-/// game. A key or a click skips it; with no `ffmpeg`, or no movie, the game
+/// game. Escape skips it; with no `ffmpeg`, or no movie, the game
 /// starts at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn crawl(
@@ -2706,7 +2706,6 @@ pub(crate) fn crawl(
     mut images: ResMut<Assets<Image>>,
     mut audio: ResMut<Assets<AudioSource>>,
     keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
     time: Res<Time>,
     mut playing: Local<Option<Crawl>>,
     sounding: Query<Entity, With<AudioPlayer>>,
@@ -2866,19 +2865,11 @@ pub(crate) fn crawl(
     {
         img.data = Some(rgba);
     }
-    // Escape, Space, Enter or a click skips, once the crawl has shown a
-    // moment (a window gaining focus can report a press).
-    let skip_key = keys
-        .get_just_pressed()
-        .find(|k| matches!(k, KeyCode::Escape | KeyCode::Space | KeyCode::Enter))
-        .copied();
-    let skipped =
-        now - started > 1.0 && (skip_key.is_some() || mouse.just_pressed(MouseButton::Left));
+    // Only Escape skips, as in SWTOR (a click or Space does not), once the
+    // crawl has shown a moment (a window gaining focus can report a press).
+    let skipped = now - started > 1.0 && keys.just_pressed(KeyCode::Escape);
     if skipped {
-        eprintln!(
-            "character creator: crawl skip by {:?}",
-            skip_key.map_or("click".to_string(), |k| format!("{k:?}"))
-        );
+        eprintln!("character creator: crawl skip by Escape");
     }
     let ended = c.shown > 0 && now - c.last_frame > 2.0;
     if skipped || ended {
