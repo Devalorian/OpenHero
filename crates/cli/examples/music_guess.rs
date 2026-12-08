@@ -11,7 +11,21 @@ fn main() {
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let bank = swtor_world::music::MusicBank::load(&install).expect("music bank");
-    let prefixes = ["", "playmusic_", "play_music_", "play_mus_", "play_", "mus_", "music_", "eventtheme.", "event.", "theme.", "playmusic_regionbackground_", "playmusic_regionevent_", "stop_"];
+    let prefixes = [
+        "",
+        "playmusic_",
+        "play_music_",
+        "play_mus_",
+        "play_",
+        "mus_",
+        "music_",
+        "eventtheme.",
+        "event.",
+        "theme.",
+        "playmusic_regionbackground_",
+        "playmusic_regionevent_",
+        "stop_",
+    ];
     for name in std::env::args().skip(1) {
         for p in prefixes {
             let cue = format!("{p}{name}");
@@ -19,7 +33,11 @@ fn main() {
             let by_event = bank.resolve_event_id(id);
             let by_state = bank.resolve_state_id(id);
             if !by_event.is_empty() || !by_state.is_empty() {
-                println!("HIT {cue}: {} event tracks, {} state tracks", by_event.len(), by_state.len());
+                println!(
+                    "HIT {cue}: {} event tracks, {} state tracks",
+                    by_event.len(),
+                    by_state.len()
+                );
                 if let Ok(dir) = std::env::var("MUSIC_OUT") {
                     for (i, track) in by_event.iter().chain(&by_state).enumerate() {
                         match swtor_world::music::read_track_ogg(&install, *track) {

@@ -220,7 +220,14 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        Self::new_internal(Some(install), width, height, font_swf, None, front_end::chosen_root())
+        Self::new_internal(
+            Some(install),
+            width,
+            height,
+            font_swf,
+            None,
+            front_end::chosen_root(),
+        )
     }
 
     /// Start another of the game's root movies instead of the HUD: the
@@ -270,7 +277,14 @@ impl FlashHud {
         font_swf: Option<Vec<u8>>,
         gpu: SharedGpu,
     ) -> Result<Self, String> {
-        Self::new_internal(Some(install), width, height, font_swf, Some(gpu), front_end::chosen_root())
+        Self::new_internal(
+            Some(install),
+            width,
+            height,
+            font_swf,
+            Some(gpu),
+            front_end::chosen_root(),
+        )
     }
 
     fn new_internal(

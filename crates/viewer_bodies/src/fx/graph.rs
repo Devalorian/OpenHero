@@ -2262,7 +2262,8 @@ pub fn mirror_body_ids(
 
 /// Ids for cutscene actors the sim does not hold, counted down from the
 /// top so they never meet a sim unit's.
-static NEXT_ACTOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+static NEXT_ACTOR_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX - 1);
 
 /// The [`FxId`] effects use for `actor`: its body's sim id when it has one,
 /// else a fresh one given to it now.
@@ -2304,7 +2305,15 @@ fn spawn_on_actor(
     target: Option<EntityId>,
 ) -> Entity {
     let run_time = until_stopped(&fx);
-    let entity = spawn_fx_instance(commands, Arc::new(fx), actor, target, AbilityId(0), Vec3::ZERO, run_time);
+    let entity = spawn_fx_instance(
+        commands,
+        Arc::new(fx),
+        actor,
+        target,
+        AbilityId(0),
+        Vec3::ZERO,
+        run_time,
+    );
     commands.entity(entity).queue(|mut e: EntityWorldMut| {
         if let Some(mut inst) = e.get_mut::<FxInstance>() {
             inst.anchor_override = None;

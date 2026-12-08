@@ -52,7 +52,7 @@ impl MainMenuState {
         ];
         if direct_envs
             .iter()
-            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+            .any(|k| viewer::run_env::var(k).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
         {
             return false;
         }

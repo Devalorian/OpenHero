@@ -11,7 +11,9 @@ fn main() {
     let pattern = a[1].to_ascii_lowercase();
     let out = a.get(2);
     for e in &entries {
-        let Ok(bytes) = tor_vfs::myp::read(&map, e) else { continue };
+        let Ok(bytes) = tor_vfs::myp::read(&map, e) else {
+            continue;
+        };
         let swf: Vec<u8> = match bytes.get(..3) {
             Some(b"GFX") | Some(b"FWS") => bytes.to_vec(),
             Some(b"CFX") | Some(b"CWS") => {
@@ -31,7 +33,13 @@ fn main() {
             .collect();
         names.sort();
         names.dedup();
-        println!("{:016x} {:>9} bytes  {} hits {}", e.hash, bytes.len(), names.len(), names.iter().take(12).cloned().collect::<Vec<_>>().join(" "));
+        println!(
+            "{:016x} {:>9} bytes  {} hits {}",
+            e.hash,
+            bytes.len(),
+            names.len(),
+            names.iter().take(12).cloned().collect::<Vec<_>>().join(" ")
+        );
         if let Some(dir) = out
             && !names.is_empty()
         {

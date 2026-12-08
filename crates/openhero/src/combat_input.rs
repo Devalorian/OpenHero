@@ -675,17 +675,18 @@ pub(crate) fn switch_to_bounty_hunter(
     g: &mut Game,
     players: Option<&TestPlayers>,
 ) -> bool {
-    // SAFETY: the area's start-up reads these from the environment; Rust's
-    // own environment calls are serialised and nothing outside Rust reads
-    // them while the area changes.
-    unsafe {
-        std::env::set_var("OPENHERO_CLASS", "bounty_hunter");
-        if let Some(record) = players.and_then(TestPlayers::record) {
-            std::env::set_var("OPENHERO_PLAYER", record);
-        }
-        for key in ["OPENHERO_CNV", "OPENHERO_DEMO", "OPENHERO_DEMO_SHIP", "OPENHERO_SHOT", "OPENHERO_APPEARANCE"] {
-            std::env::remove_var(key);
-        }
+    viewer::run_env::set("OPENHERO_CLASS", "bounty_hunter");
+    if let Some(record) = players.and_then(TestPlayers::record) {
+        viewer::run_env::set("OPENHERO_PLAYER", record);
+    }
+    for key in [
+        "OPENHERO_CNV",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_SHOT",
+        "OPENHERO_APPEARANCE",
+    ] {
+        viewer::run_env::remove(key);
     }
     g.menu.note = "Loading the bounty hunter ship...".into();
     let choice = crate::area_stream::AreaChoice {
@@ -1112,8 +1113,7 @@ pub(crate) fn prepare_missions(
     // the loading screen is not waiting on them.
     index.start(install.0.clone(), catalog.0.clone());
     if game.world.quests.is_empty()
-        && let Some(text) =
-            story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
+        && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -1140,8 +1140,7 @@ pub(crate) fn tick_missions(
         // The saved log lives beside the settings, as it does for a
         // conversation, and is read here when no conversation opened first.
         if g.world.quests.is_empty()
-            && let Some(text) = story::quests_path()
-                .and_then(|p| std::fs::read_to_string(p).ok())
+            && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
         {
             let (log, bad) = sim::quests::Log::from_text(&text);
             g.world.quests = log;
@@ -2310,7 +2309,10 @@ pub(crate) fn sync(
         // can be seen; the shapes vanish as before.
         let shown = u.alive() || skinned.is_some();
         // SWTOR's creator shows no one on its Allegiance page.
-        let off_stage = u.id == PLAYER && creating.as_deref().is_some_and(|s| s.hidden && s.shot.is_some());
+        let off_stage = u.id == PLAYER
+            && creating
+                .as_deref()
+                .is_some_and(|s| s.hidden && s.shot.is_some());
         let wanted_vis = if shown && !(u.id == PLAYER && first_person) && !off_stage {
             Visibility::Inherited
         } else {

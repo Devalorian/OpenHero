@@ -554,7 +554,12 @@ fn load() -> Data {
         for k in keys {
             let st = &data.styles[k];
             let name = |id: Option<u64>| {
-                id.and_then(|id| catalog.fields_and_name_by_id(&install, id).ok().map(|(n, _)| n))
+                id.and_then(|id| {
+                    catalog
+                        .fields_and_name_by_id(&install, id)
+                        .ok()
+                        .map(|(n, _)| n)
+                })
             };
             eprintln!(
                 "character creator: {k}: ccsMainhand {:?}, ccsOffhand {:?}, ccsCharacterRotation {:?}",
@@ -1072,7 +1077,11 @@ fn species_name_roll() -> Option<String> {
                 let (install, catalog) = source.as_ref()?;
                 let (name, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
                 if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
-                    eprintln!("character creator: names from {name} ({} for {})", row.species, if p.gender == FEMALE { "her" } else { "him" });
+                    eprintln!(
+                        "character creator: names from {name} ({} for {})",
+                        row.species,
+                        if p.gender == FEMALE { "her" } else { "him" }
+                    );
                 }
                 swtor_world::names::Generator::read(&fields)
             };
@@ -1130,18 +1139,15 @@ fn random_name() -> String {
 /// the preview needs an area's install, so it loads the shown character's
 /// ship, far above which the creator's studio stands.
 pub(crate) fn prepare(_ship: &str) -> bool {
-    let on = std::env::var("OPENHERO_CHARCREATE").is_ok_and(|v| v.trim() == "1");
+    let on = viewer::run_env::var("OPENHERO_CHARCREATE").is_ok_and(|v| v.trim() == "1");
     if !on {
         return false;
     }
-    // SAFETY: this runs at the top of `main`, before any thread starts.
-    unsafe {
-        // SWTOR's own front end: the backdrops and stages the creator
-        // films are placed in it (`char_create_backdrop`, `faction_select`).
-        std::env::set_var("OPENHERO_AREA", FRONT_END_AREA);
-        std::env::remove_var("OPENHERO_PLAYER");
-        std::env::remove_var("OPENHERO_STORY");
-    }
+    // SWTOR's own front end: the backdrops and stages the creator
+    // films are placed in it (`char_create_backdrop`, `faction_select`).
+    viewer::run_env::set("OPENHERO_AREA", FRONT_END_AREA);
+    viewer::run_env::remove("OPENHERO_PLAYER");
+    viewer::run_env::remove("OPENHERO_STORY");
     activate();
     flash_hud::use_root(flash_hud::CHARACTER_CREATE_ROOT);
     eprintln!("character creator: SWTOR's creator");
@@ -1398,7 +1404,10 @@ pub(crate) fn act(
                 let by = first.unwrap_or(0.0) as f32;
                 TURN.store_f32((TURN.load_f32() + by).rem_euclid(std::f32::consts::TAU));
                 if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
-                    eprintln!("character creator: turned by {by}, now {:.2} rad", TURN.load_f32());
+                    eprintln!(
+                        "character creator: turned by {by}, now {:.2} rad",
+                        TURN.load_f32()
+                    );
                 }
             }
             "ccsZoomIn" | "ccsZoomOut" => ZOOM.store(name == "ccsZoomIn", Ordering::Relaxed),
@@ -1870,7 +1879,8 @@ pub(crate) fn film(
         let shot = g.at(now);
         if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
             let since = now - g.started;
-            if since <= 2.0 && (since * 4.0).floor() != ((since - time.delta_secs()) * 4.0).floor() {
+            if since <= 2.0 && (since * 4.0).floor() != ((since - time.delta_secs()) * 4.0).floor()
+            {
                 eprintln!(
                     "character creator: glide {since:.2} s: fov {:.1}, eye {:?}",
                     shot.fov_degrees, shot.eye
@@ -2043,7 +2053,9 @@ pub(crate) fn script(
         let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
         overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
         if done + 1 >= frames {
-            overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+            overlay
+                .thread
+                .mouse(flash_hud::Mouse::Up { x, y, right: false });
             *drag = None;
         } else {
             *drag = Some((x0, y0, x1, y1, frames, done + 1));
@@ -2104,8 +2116,14 @@ pub(crate) fn script(
                 let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
                 let (x0, y0, x1, y1) = (v[0] * w, v[1] * h, v[2] * w, v[3] * h);
                 let frames = v[4].max(1.0) as usize;
-                overlay.thread.mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
-                overlay.thread.mouse(flash_hud::Mouse::Down { x: x0, y: y0, right: false });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
+                overlay.thread.mouse(flash_hud::Mouse::Down {
+                    x: x0,
+                    y: y0,
+                    right: false,
+                });
                 *drag = Some((x0, y0, x1, y1, frames, 0));
             }
             *until = now + 0.1;
@@ -2129,7 +2147,10 @@ pub(crate) fn script(
         "movie" => {
             let mut parts = arg.split(',').map(str::trim);
             if let Some(call) = parts.next().filter(|c| !c.is_empty()) {
-                let args: Vec<Value> = parts.filter_map(|v| v.parse().ok()).map(Value::Number).collect();
+                let args: Vec<Value> = parts
+                    .filter_map(|v| v.parse().ok())
+                    .map(Value::Number)
+                    .collect();
                 answer(call, &args);
                 take_command(call, &args);
             }
@@ -2148,8 +2169,14 @@ pub(crate) fn script(
         "ask" => {
             let mut parts = arg.split(',').map(str::trim);
             if let Some(call) = parts.next().filter(|c| !c.is_empty()) {
-                let args: Vec<Value> = parts.filter_map(|v| v.parse().ok()).map(Value::Number).collect();
-                eprintln!("character creator script: {call} answers {:?}", answer(call, &args));
+                let args: Vec<Value> = parts
+                    .filter_map(|v| v.parse().ok())
+                    .map(Value::Number)
+                    .collect();
+                eprintln!(
+                    "character creator script: {call} answers {:?}",
+                    answer(call, &args)
+                );
             }
             *until = now + 0.5;
         }
@@ -2211,8 +2238,14 @@ mod tests {
         for style in &STYLES {
             let (loadout, discipline) = crate::charselect::kit_of_style(style.key)
                 .unwrap_or_else(|| panic!("{} has no kit", style.key));
-            let li = input::options::LOADOUTS.iter().position(|(k, _)| *k == loadout).unwrap();
-            let d = input::options::DISCIPLINES[li].iter().find(|d| d.key == discipline).unwrap();
+            let li = input::options::LOADOUTS
+                .iter()
+                .position(|(k, _)| *k == loadout)
+                .unwrap();
+            let d = input::options::DISCIPLINES[li]
+                .iter()
+                .find(|d| d.key == discipline)
+                .unwrap();
             assert_eq!(d.advanced, style.key);
         }
         // A Jedi Knight who picked Sorcerer fights as an Inquisitor's Sorcerer.
@@ -2582,7 +2615,11 @@ pub(crate) fn preview(
                             None => {
                                 *aim = Some(
                                     commands
-                                        .spawn((at, viewer_bodies::fx::FxId(PREVIEW_TARGET), PreviewTarget))
+                                        .spawn((
+                                            at,
+                                            viewer_bodies::fx::FxId(PREVIEW_TARGET),
+                                            PreviewTarget,
+                                        ))
                                         .id(),
                                 );
                             }
@@ -2684,7 +2721,9 @@ pub(crate) fn crawl(
                     commands.entity(e).try_despawn();
                     stopped += 1;
                 }
-                eprintln!("character creator: the crawl stops {stopped} other sound(s) and the music");
+                eprintln!(
+                    "character creator: the crawl stops {stopped} other sound(s) and the music"
+                );
                 music.active = None;
                 music.zone_tracks.clear();
                 music.resume_zone = false;

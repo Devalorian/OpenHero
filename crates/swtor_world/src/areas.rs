@@ -98,7 +98,7 @@ pub struct ParsedArea {
 impl ParsedArea {
     /// Reads `area.dat` and parses every `{room}.dat` in parallel.
     pub fn read(install: &tor_vfs::Install, area_id: &str) -> Result<Self, String> {
-        let base = area_folder(&area_id);
+        let base = area_folder(area_id);
         let area_bytes = install
             .read(&format!("{base}/area.dat"))
             .ok_or("area.dat is not in the install")?
@@ -525,7 +525,7 @@ const TAXI_SPAWN_LIFT: f32 = 0.05;
 /// Reads an area's taxi points from `/resources/world/areas/<id>/mapnotes.not`.
 /// Returns an empty list when the area has no map notes or no taxi terminals.
 pub fn taxi_points(install: &tor_vfs::Install, area_id: &str) -> Vec<TaxiPoint> {
-    let path = format!("{}/mapnotes.not", area_folder(&area_id));
+    let path = format!("{}/mapnotes.not", area_folder(area_id));
     let Some(Ok(bytes)) = install.read(&path) else {
         return Vec::new();
     };

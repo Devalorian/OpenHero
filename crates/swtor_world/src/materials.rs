@@ -40,7 +40,7 @@ pub fn area_environment_blends(
     install: &tor_vfs::Install,
     area_id: &str,
 ) -> (Vec<EnvironmentBlend>, Vec<usize>) {
-    let path = format!("{}/area.dat", crate::areas::area_folder(&area_id));
+    let path = format!("{}/area.dat", crate::areas::area_folder(area_id));
     let Some(Ok(dat)) = install.read(&path) else {
         return (Vec::new(), Vec::new());
     };

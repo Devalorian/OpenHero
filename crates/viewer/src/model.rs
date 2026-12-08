@@ -706,8 +706,18 @@ mod tests {
         let bone = |name: &str| gr2::Bone {
             name: name.into(),
             parent: None,
-            local: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
-            inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            local: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            inverse_bind: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         };
         let skeleton = gr2::Model {
             kind: gr2::Kind::Skeleton,
@@ -720,15 +730,32 @@ mod tests {
         let turned = Quat::from_rotation_x(1.0);
         let key = fmt_swtor::facefx::SkeletonKey {
             name: "fc_jaw".into(),
-            turn: fmt_swtor::math::Quat { x: turned.x, y: turned.y, z: turned.z, w: turned.w },
+            turn: fmt_swtor::math::Quat {
+                x: turned.x,
+                y: turned.y,
+                z: turned.z,
+                w: turned.w,
+            },
             place: fmt_swtor::math::V3::new(0.0, 0.2, 0.0),
         };
-        let rest = || vec![LocalBone { rotation: Quat::IDENTITY, translation: Vec3::ZERO }; 2];
+        let rest = || {
+            vec![
+                LocalBone {
+                    rotation: Quat::IDENTITY,
+                    translation: Vec3::ZERO
+                };
+                2
+            ]
+        };
         let mut half = rest();
         apply_face_local_weighted(&skeleton, &mut half, std::slice::from_ref(&key), 0.5);
         assert!((half[1].translation.y - 0.1).abs() < 1e-5);
         assert!((half[1].rotation.angle_between(Quat::IDENTITY) - 0.5).abs() < 1e-4);
-        assert_eq!(half[0].rotation, Quat::IDENTITY, "the head is not a face bone");
+        assert_eq!(
+            half[0].rotation,
+            Quat::IDENTITY,
+            "the head is not a face bone"
+        );
         let mut whole = rest();
         apply_face_local(&skeleton, &mut whole, std::slice::from_ref(&key));
         assert!((whole[1].translation.y - 0.2).abs() < 1e-6);

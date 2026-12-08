@@ -195,7 +195,10 @@ impl Sliders {
     /// sliders goes with it. Answers its option id; `None` when the record
     /// has no such body.
     pub fn add_head(&mut self, body: &str, slot: Slot) -> Option<u32> {
-        let at = self.bodies.iter().position(|b| b.code.eq_ignore_ascii_case(body))?;
+        let at = self
+            .bodies
+            .iter()
+            .position(|b| b.code.eq_ignore_ascii_case(body))?;
         let id = self
             .options
             .keys()

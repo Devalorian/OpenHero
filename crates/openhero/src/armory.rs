@@ -1848,7 +1848,11 @@ pub(crate) fn play_fx_sounds(
                     eprintln!(
                         "fx sound {}: {}",
                         p.event_key,
-                        if decoded.is_some() { "decoded, playing" } else { "would not decode" }
+                        if decoded.is_some() {
+                            "decoded, playing"
+                        } else {
+                            "would not decode"
+                        }
                     );
                 }
                 let handle = decoded.map(|ogg| audio.add(AudioSource { bytes: ogg.into() }));

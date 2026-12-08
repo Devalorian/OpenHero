@@ -19,6 +19,7 @@ pub mod materials;
 pub mod mips;
 pub mod model;
 pub mod options;
+pub mod run_env;
 pub mod saber;
 pub mod setup;
 pub mod skin;

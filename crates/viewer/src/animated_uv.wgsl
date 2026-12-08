@@ -1,6 +1,6 @@
-// SWTOR's layered `AnimatedUV` effects (light fogs, god rays, starry skies),
-// following the game's own pixel shader (`AnimatedUV`, ps_3_0, disassembled
-// from `swtor/retailclient/shaders/shaders.bin`):
+// SWTOR's layered `AnimatedUV` effects (light fogs, god rays, starry skies).
+// The layers combine from the material's parameters, matched against how
+// the effects look in game:
 //
 //   c      = diffuse(uv0) * animTexTint0
 //   c.rgb  = c.rgb * diffuseFlatColorProp + (layer1(uv1).rgb - 0.5) * animTexTint1 * 0.5
@@ -9,11 +9,10 @@
 //   colour = c.rgb * hue.rgb, alpha = c.a * hue.a
 //   screen += colour * bloomMaterialParams.x, bloom += colour * bloomMaterialParams.y
 //
-// The game works in gamma space on the values as stored (layer 1 is centred
-// on a mid grey, the colours are used as written), so this does too, and
-// turns the result linear at the end. Its second target is its bloom
-// buffer, blurred and added over the frame: a light's fog (`0, 2`) shows
-// only there. Here both go to the frame, the bloom share weighted by
+// The blend works in gamma space on the values as stored (layer 1 is centred
+// on a mid grey, the colours are used as written), and the result turns
+// linear at the end. `bloomMaterialParams` splits the colour between the
+// frame and the bloom: a light's fog (`0, 2`) shows only as bloom. Here both go to the frame, the bloom share weighted by
 // BLOOM_SHARE; the camera's bloom and depth of field soften it.
 //
 // Its distance fog and alpha test are left out.
@@ -53,9 +52,9 @@ struct Varyings {
     @location(4) uv2: vec2<f32>,
 }
 
-// The game's vertex shader hands each layer its own UV set: the diffuse the
-// first, layer 1 the second, layer 2 the third. A set the mesh lacks is the
-// first.
+// Each layer tiles on its own UV set, as the models are made: the diffuse
+// on the first, layer 1 on the second, layer 2 on the third. A set the mesh
+// lacks is the first.
 @vertex
 fn vertex(v: Vertex) -> Varyings {
     var out: Varyings;
@@ -111,7 +110,7 @@ var fresnel_sampler: sampler;
 // How much the colour is weighted by its alpha when added.
 const ALPHA_WEIGHT: f32 = 1.0;
 
-// How much of the game's bloom target lands on the frame. Measured against
+// How much of the bloom share lands on the frame. Measured against
 // the game: with 10, the Allegiance page's blue smoke has the brightness of
 // a screenshot of SWTOR's, blue channel in linear light within about 20%
 // over three patches (ratios 1.12, 1.04, 0.79).

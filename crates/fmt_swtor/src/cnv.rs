@@ -1125,7 +1125,9 @@ fn parse_stage_groups(fields: &[Field]) -> Vec<StageGroup> {
                         groups[i].holocalls.push((*npc_id, role.trim().to_string()));
                     }
                     if let Some(Value::Str(posture)) = get(member, STAGE_POSTURE) {
-                        groups[i].postures.push((*npc_id, posture.trim().to_string()));
+                        groups[i]
+                            .postures
+                            .push((*npc_id, posture.trim().to_string()));
                     }
                 }
             }

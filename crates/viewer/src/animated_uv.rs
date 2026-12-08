@@ -5,10 +5,11 @@
 //! the surface turns from the camera. A `StandardMaterial` draws one map,
 //! so such a fog was a flat white slab; this extension blends them all.
 //!
-//! `animated_uv.wgsl` follows the game's own pixel shader for `AnimatedUV`,
-//! disassembled from `swtor/retailclient/shaders/shaders.bin`. A
-//! placement's own colour (`0x1aa15a81`) is its `diffuseFlatColorProp`: it
-//! is what makes the front end's fogs blue on one side and red on the other.
+//! `animated_uv.wgsl` combines the layers from the material's own
+//! parameters (its tints, hues and bloom weights), matched against how the
+//! effects look in game. A placement's own colour (`0x1aa15a81`) is its
+//! `diffuseFlatColorProp`: it is what makes the front end's fogs blue on one
+//! side and red on the other.
 //!
 //! [`crate::materials::Library`] registers each such material's layers by
 //! its `StandardMaterial`; [`upgrade_animated_uv`] swaps every mesh drawn
@@ -84,8 +85,8 @@ impl MaterialExtension for AnimatedUvExt {
         "embedded://viewer/animated_uv.wgsl".into()
     }
 
-    /// Reads each UV set the mesh has, so its layers tile where the game's
-    /// do; one it lacks falls back to the first.
+    /// Reads each UV set the mesh has, so each layer tiles on its own; one
+    /// it lacks falls back to the first.
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,

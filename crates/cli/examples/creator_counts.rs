@@ -14,9 +14,17 @@ fn main() {
     for p in problems {
         eprintln!("{p}");
     }
-    let s = SPECIES.iter().find(|s| s.label == species).expect("species");
+    let s = SPECIES
+        .iter()
+        .find(|s| s.label == species)
+        .expect("species");
     for part in PARTS {
         let (options, own) = catalog.options(part, body, s);
-        println!("{:<12} {:>4} options{}", part.label(), options.len(), if own { "" } else { " (shared)" });
+        println!(
+            "{:<12} {:>4} options{}",
+            part.label(),
+            options.len(),
+            if own { "" } else { " (shared)" }
+        );
     }
 }

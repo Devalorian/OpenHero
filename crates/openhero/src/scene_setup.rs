@@ -565,7 +565,7 @@ pub(crate) fn setup(
     // `show_area` builds the player's dressed body (defaulting to Vette) once
     // the install is open; the placeholder would otherwise stand in the same place.
     let dressed_player = area_mode
-        && !std::env::var("OPENHERO_PLAYER").is_ok_and(|value| {
+        && !viewer::run_env::var("OPENHERO_PLAYER").is_ok_and(|value| {
             let v = value.trim();
             v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off")
         });

@@ -132,7 +132,11 @@ pub fn set_front_end(front: FrontEnd) {
 }
 
 fn front_end() -> FrontEnd {
-    FRONT_END.lock().ok().and_then(|f| f.clone()).unwrap_or_default()
+    FRONT_END
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .unwrap_or_default()
 }
 
 /// Character select's questions about the account, answered from

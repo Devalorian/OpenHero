@@ -662,7 +662,13 @@ fn run(
                 }
                 Ok(Command::ChangeRoot(root)) => {
                     crate::use_root(root);
-                    match FlashHud::reopen_root(width, height, np_fonts.clone(), np_gpu.clone(), root) {
+                    match FlashHud::reopen_root(
+                        width,
+                        height,
+                        np_fonts.clone(),
+                        np_gpu.clone(),
+                        root,
+                    ) {
                         Ok(next) => {
                             hud = next;
                             if let Some(scale) = global_scale {

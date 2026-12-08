@@ -68,7 +68,9 @@ fn main() {
                 && name.to_str_lossy(enc).contains(want.as_str())
             {
                 let child = match p.action {
-                    swf::PlaceObjectAction::Place(c) | swf::PlaceObjectAction::Replace(c) => Some(c),
+                    swf::PlaceObjectAction::Place(c) | swf::PlaceObjectAction::Replace(c) => {
+                        Some(c)
+                    }
                     _ => None,
                 };
                 println!(
@@ -77,7 +79,12 @@ fn main() {
                     exports.get(id),
                     name.to_str_lossy(enc),
                     p.depth,
-                    p.matrix.map(|m| (m.tx.to_pixels(), m.ty.to_pixels(), m.a.to_f32(), m.d.to_f32())),
+                    p.matrix.map(|m| (
+                        m.tx.to_pixels(),
+                        m.ty.to_pixels(),
+                        m.a.to_f32(),
+                        m.d.to_f32()
+                    )),
                     p.blend_mode
                 );
                 if let Some(c) = child {
@@ -97,7 +104,11 @@ fn main() {
             println!("character {c} is not a sprite");
             continue;
         };
-        println!("== sprite {c}: {} frames, exported as {:?}", sprite.num_frames, exports.get(&c));
+        println!(
+            "== sprite {c}: {} frames, exported as {:?}",
+            sprite.num_frames,
+            exports.get(&c)
+        );
         let mut frame = 1;
         for tag in &sprite.tags {
             match tag {
@@ -111,14 +122,21 @@ fn main() {
                         _ => "move".into(),
                     },
                     p.name.map(|n| n.to_str_lossy(enc).into_owned()),
-                    p.matrix.map(|m| (m.tx.to_pixels(), m.ty.to_pixels(), m.a.to_f32(), m.d.to_f32())),
+                    p.matrix.map(|m| (
+                        m.tx.to_pixels(),
+                        m.ty.to_pixels(),
+                        m.a.to_f32(),
+                        m.d.to_f32()
+                    )),
                     p.color_transform.map(|t| t.a_multiply.to_f32()),
                     p.blend_mode,
                     p.filters.as_ref().map_or(0, |f| f.len())
                 ),
                 swf::Tag::RemoveObject(r) => println!("  f{frame} remove depth {}", r.depth),
                 swf::Tag::DoAction(_) => println!("  f{frame} action"),
-                swf::Tag::FrameLabel(l) => println!("  f{frame} label {}", l.label.to_str_lossy(enc)),
+                swf::Tag::FrameLabel(l) => {
+                    println!("  f{frame} label {}", l.label.to_str_lossy(enc))
+                }
                 _ => {}
             }
         }

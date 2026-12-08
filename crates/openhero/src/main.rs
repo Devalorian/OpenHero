@@ -196,7 +196,7 @@ fn main() {
     charselect::prepare();
     ship_demo();
     apply_defaults();
-    let shot = std::env::var("OPENHERO_SHOT").ok();
+    let shot = viewer::run_env::var("OPENHERO_SHOT").ok();
     let cmds = console_commands();
     let player_run = viewer::crash::PlayerRun::of(shot.is_some() || cmds.is_some());
     viewer::crash::dialog_on_lost_device(player_run);
@@ -598,7 +598,7 @@ fn main() {
         app.add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
     }
     if let Some(path) = shot {
-        let at = std::env::var("OPENHERO_SHOT_FRAME")
+        let at = viewer::run_env::var("OPENHERO_SHOT_FRAME")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(420);
@@ -619,7 +619,7 @@ fn main() {
         .add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
     }
     if std::env::args().any(|a| a == "--demo")
-        || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
+        || viewer::run_env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
     {
         app.init_resource::<Demo>().add_systems(
             Update,

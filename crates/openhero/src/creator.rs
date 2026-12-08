@@ -34,7 +34,7 @@ pub(crate) struct CreatorRequest;
 /// `--create` or `OPENHERO_CREATE=1` asks for the creator at start-up.
 pub(crate) fn ask_at_start(mut commands: Commands) {
     let flag = std::env::args().any(|a| a == "--create");
-    let env = std::env::var("OPENHERO_CREATE").is_ok_and(|v| v.trim() == "1");
+    let env = viewer::run_env::var("OPENHERO_CREATE").is_ok_and(|v| v.trim() == "1");
     if flag || env {
         commands.insert_resource(CreatorRequest);
     }
@@ -246,7 +246,11 @@ pub(crate) fn update(
     };
     let mut outcome = Outcome::Stay;
     // SWTOR's screen moves the model itself.
-    let mut pressed = if swtor_screen() { vec![] } else { moves(&controls) };
+    let mut pressed = if swtor_screen() {
+        vec![]
+    } else {
+        moves(&controls)
+    };
     // A scripted move waits for the preview to catch up with the last one,
     // so a screenshot shows each step.
     if !screen.script.is_empty() && screen.changed_at.is_none() && now - screen.scripted_at >= 0.6 {

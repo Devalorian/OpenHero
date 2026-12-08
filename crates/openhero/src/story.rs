@@ -97,7 +97,7 @@ impl StoryIndex {
 
 /// The class `OPENHERO_STORY` names, if any.
 pub(crate) fn requested_class() -> Option<String> {
-    std::env::var(STORY_ENV)
+    viewer::run_env::var(STORY_ENV)
         .ok()
         .map(|c| c.trim().to_ascii_lowercase())
         .filter(|c| !c.is_empty())
@@ -553,7 +553,7 @@ static TOON: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
 pub(crate) fn current_toon() -> Option<u32> {
     TOON.lock().ok().and_then(|t| *t).or_else(|| {
-        std::env::var("OPENHERO_TOON")
+        viewer::run_env::var("OPENHERO_TOON")
             .ok()
             .and_then(|v| v.trim().parse().ok())
     })
@@ -612,33 +612,28 @@ pub(crate) fn save_quests(game: &mut Game) {
 /// the current area goes, and the story's start is read and loaded behind
 /// the loading screen, as a run started with `OPENHERO_STORY` does.
 pub(crate) fn start_in_process(commands: &mut Commands, game: &mut Game, class: &'static str, player: Option<&str>) {
-    // SAFETY: the area's start-up reads these from the environment; Rust's
-    // own environment calls are serialised and nothing outside Rust reads
-    // them while the area changes.
-    unsafe {
-        std::env::set_var(STORY_ENV, class);
-        std::env::set_var("OPENHERO_CLASS", class);
-        if let Some(record) = player {
-            std::env::set_var("OPENHERO_PLAYER", record);
-        }
-        // The story picks its own area and spot, and starts clean.
-        for key in [
-            "OPENHERO_AREA",
-            "OPENHERO_TAXI",
-            "OPENHERO_SPAWN_AT",
-            "OPENHERO_SPAWN_TURN",
-            "OPENHERO_CNV",
-            "OPENHERO_TALK_TO",
-            "OPENHERO_QUEST_STEP",
-            "OPENHERO_DEMO",
-            "OPENHERO_DEMO_SHIP",
-            "OPENHERO_SHOT",
-            "OPENHERO_SHOT_FRAME",
-            "OPENHERO_APPEARANCE",
-            "OPENHERO_CREATE",
-        ] {
-            std::env::remove_var(key);
-        }
+    viewer::run_env::set(STORY_ENV, class);
+    viewer::run_env::set("OPENHERO_CLASS", class);
+    if let Some(record) = player {
+        viewer::run_env::set("OPENHERO_PLAYER", record);
+    }
+    // The story picks its own area and spot, and starts clean.
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_TAXI",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_SPAWN_TURN",
+        "OPENHERO_CNV",
+        "OPENHERO_TALK_TO",
+        "OPENHERO_QUEST_STEP",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_SHOT",
+        "OPENHERO_SHOT_FRAME",
+        "OPENHERO_APPEARANCE",
+        "OPENHERO_CREATE",
+    ] {
+        viewer::run_env::remove(key);
     }
     game.menu.note = format!("Starting the {} story...", story::words(class));
     commands.queue(move |world: &mut World| {

@@ -1000,7 +1000,7 @@ pub(crate) struct AreaChoice {
 /// What the run asked for at start-up, if anything: `OPENHERO_AREA`.
 /// `None` opens the area picker.
 pub(crate) fn start_choice() -> Option<AreaChoice> {
-    match std::env::var("OPENHERO_AREA") {
+    match viewer::run_env::var("OPENHERO_AREA") {
         Ok(id) if !id.trim().is_empty() => Some(AreaChoice {
             id: id.trim().to_string(),
             spawn: None,
@@ -1018,7 +1018,10 @@ pub(crate) const SKY_DEPTH: f32 = 7000.0;
 /// A spot written as `x,y,z[,yaw]` (metres, degrees), as a saved
 /// character's place and `OPENHERO_SPAWN_AT` are, to arrive at.
 pub(crate) fn saved_spot(at: &str) -> Option<swtor_world::areas::TaxiPoint> {
-    let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let v: Vec<f32> = at
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
     (v.len() >= 3).then(|| swtor_world::areas::TaxiPoint {
         name: "saved spot".into(),
         position: [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0],
@@ -1075,31 +1078,41 @@ pub(crate) fn choose_start(
         // named: start at exactly that spot, as a saved character resumes
         // where they were.
         Some(AreaChoice { id, spawn: None })
-            if std::env::var("OPENHERO_TAXI").is_err()
-                && std::env::var("OPENHERO_SPAWN_AT").is_ok_and(|at| at.split(',').count() >= 3) =>
+            if viewer::run_env::var("OPENHERO_TAXI").is_err()
+                && viewer::run_env::var("OPENHERO_SPAWN_AT")
+                    .is_ok_and(|at| at.split(',').count() >= 3) =>
         {
-            let spawn = saved_spot(&std::env::var("OPENHERO_SPAWN_AT").unwrap_or_default());
+            let spawn = saved_spot(&viewer::run_env::var("OPENHERO_SPAWN_AT").unwrap_or_default());
             begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
         }
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
         Some(AreaChoice { id, spawn: None })
-            if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
+            if viewer::run_env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
         {
-            let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
-            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(|install| {
-                // The exact name first: "Jeditemple" is also part of
-                // "Gnarlsoutpost To Jeditemple".
-                let taxis = swtor_world::areas::taxi_points(&install, &id);
-                let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
-                let want = squash(&want);
-                let pick = taxis
-                    .iter()
-                    .position(|t| squash(&t.name) == want)
-                    .or_else(|| taxis.iter().position(|t| squash(&t.name).starts_with(&want)))
-                    .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
-                pick.map(|i| taxis[i].clone())
-            });
+            let want = viewer::run_env::var("OPENHERO_TAXI")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(
+                |install| {
+                    // The exact name first: "Jeditemple" is also part of
+                    // "Gnarlsoutpost To Jeditemple".
+                    let taxis = swtor_world::areas::taxi_points(&install, &id);
+                    let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
+                    let want = squash(&want);
+                    let pick = taxis
+                        .iter()
+                        .position(|t| squash(&t.name) == want)
+                        .or_else(|| {
+                            taxis
+                                .iter()
+                                .position(|t| squash(&t.name).starts_with(&want))
+                        })
+                        .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
+                    pick.map(|i| taxis[i].clone())
+                },
+            );
             if spawn.is_none() {
                 game.log.push(format!("no taxi point named like {want:?} in area {id}"));
             }
@@ -1108,14 +1121,21 @@ pub(crate) fn choose_start(
             let mut spawn = spawn;
             if let (Some(taxi), Some(turn)) = (
                 spawn.as_mut(),
-                std::env::var("OPENHERO_SPAWN_TURN").ok().and_then(|t| t.trim().parse::<f32>().ok()),
+                viewer::run_env::var("OPENHERO_SPAWN_TURN")
+                    .ok()
+                    .and_then(|t| t.trim().parse::<f32>().ok()),
             ) {
                 taxi.rotation[1] += turn;
             }
             // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees): start at that
             // spot instead of the taxi's, to look at one place.
-            if let (Some(taxi), Ok(at)) = (spawn.as_mut(), std::env::var("OPENHERO_SPAWN_AT")) {
-                let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if let (Some(taxi), Ok(at)) =
+                (spawn.as_mut(), viewer::run_env::var("OPENHERO_SPAWN_AT"))
+            {
+                let v: Vec<f32> = at
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect();
                 if v.len() >= 3 {
                     taxi.position = [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0];
                     if let Some(yaw) = v.get(3) {
@@ -1148,7 +1168,12 @@ pub(crate) fn begin_load(
 }
 
 /// [`begin_load`] given the renderer's count of complete frames.
-pub(crate) fn begin_load_at(commands: &mut Commands, drawn: u32, choice: AreaChoice, name: Option<&str>) {
+pub(crate) fn begin_load_at(
+    commands: &mut Commands,
+    drawn: u32,
+    choice: AreaChoice,
+    name: Option<&str>,
+) {
     let title = match (&choice.spawn, name) {
         (Some(taxi), Some(name)) => format!("Loading {name} ({})...", taxi.name),
         (None, Some(name)) => format!("Loading {name}..."),
@@ -1440,7 +1465,9 @@ pub(crate) fn reveal_area(
         commands.entity(entity).despawn();
     }
     if crate::area_switch::debug() {
-        commands.queue(|world: &mut bevy::ecs::world::World| crate::area_switch::report(world, "area shown"));
+        commands.queue(|world: &mut bevy::ecs::world::World| {
+            crate::area_switch::report(world, "area shown")
+        });
     }
 }
 

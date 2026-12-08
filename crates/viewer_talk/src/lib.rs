@@ -200,7 +200,7 @@ pub fn report_conversation(game: &mut Game) {
     // `OPENHERO_TALK_TO=<spawner>` talks to that NPC as the interact key
     // would, wherever the player stands, so a run with no one at it can
     // watch an NPC say its lines.
-    if let Ok(wanted) = std::env::var("OPENHERO_TALK_TO") {
+    if let Ok(wanted) = viewer::run_env::var("OPENHERO_TALK_TO") {
         let found = game
             .npcs
             .iter()
@@ -219,7 +219,7 @@ pub fn report_conversation(game: &mut Game) {
         }
         return;
     }
-    let Ok(spec) = std::env::var("OPENHERO_CNV") else {
+    let Ok(spec) = viewer::run_env::var("OPENHERO_CNV") else {
         return;
     };
     open_conversation(game, &spec);
@@ -300,9 +300,9 @@ pub fn open_conversation_with(
     let checked = viewer::talk::quests_checked(&c);
     // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
     // step would put its first mission back to step 1.
-    if let Some(step) = std::env::var("OPENHERO_QUEST_STEP")
+    if let Some(step) = viewer::run_env::var("OPENHERO_QUEST_STEP")
         .ok()
-        .filter(|_| std::env::var("OPENHERO_STORY").is_err())
+        .filter(|_| viewer::run_env::var("OPENHERO_STORY").is_err())
         .and_then(|v| v.parse().ok())
     {
         for q in &checked {
@@ -409,7 +409,7 @@ pub fn open_conversation_with(
                 .get(game.menu.gameplay.loadout)
                 .map(|(key, _)| *key)
                 .unwrap_or("jedi_knight");
-            let class = std::env::var("OPENHERO_CLASS")
+            let class = viewer::run_env::var("OPENHERO_CLASS")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
@@ -917,7 +917,10 @@ pub fn film(
                     body.spawner
                         .as_deref()
                         .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                }) || g.npcs.iter().any(|n| norm(&n.name).contains(&short) && near(n.position));
+                }) || g
+                    .npcs
+                    .iter()
+                    .any(|n| norm(&n.name).contains(&short) && near(n.position));
                 if already_present {
                     continue;
                 }
@@ -1379,7 +1382,10 @@ pub fn film(
                             Some(viewer_bodies::fx::spawn_actor_fx(&mut commands, spec, id))
                         }
                         (None, Some(at)) => {
-                            println!("cutscene effect: {fx} at [{:.1}, {:.1}, {:.1}]", at.x, at.y, at.z);
+                            println!(
+                                "cutscene effect: {fx} at [{:.1}, {:.1}, {:.1}]",
+                                at.x, at.y, at.z
+                            );
                             Some(viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at))
                         }
                         (None, None) => None,

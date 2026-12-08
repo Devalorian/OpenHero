@@ -54,14 +54,86 @@ pub(crate) struct ClassInfo {
 
 /// The eight classes in the Origin Stories panel's order.
 pub(crate) const CLASSES: [ClassInfo; 8] = [
-    ClassInfo { key: "jedi_knight", label: "Jedi Knight", ship: "4611686051284476033", icon: "jediknight", planet: "Tython", republic: true, stand: (0.0, 0.0), room: "Knight" },
-    ClassInfo { key: "jedi_wizard", label: "Jedi Consular", ship: "4611686051284471420", icon: "jediconsular", planet: "Tython", republic: true, stand: (0.0, 0.0), room: "Consular" },
-    ClassInfo { key: "trooper", label: "Trooper", ship: "4611686053134031672", icon: "trooper", planet: "Ord Mantell", republic: true, stand: (0.0, 0.0), room: "Trooper" },
-    ClassInfo { key: "smuggler", label: "Smuggler", ship: "4611686053487831502", icon: "smuggler", planet: "Ord Mantell", republic: true, stand: (270.0, 0.0), room: "Smuggler" },
-    ClassInfo { key: "sith_warrior", label: "Sith Warrior", ship: "4611686051284477081", icon: "sithwarrior", planet: "Korriban", republic: false, stand: (90.0, 0.0), room: "Warrior" },
-    ClassInfo { key: "sith_sorcerer", label: "Sith Inquisitor", ship: "4611686051284477465", icon: "sorcerer", planet: "Korriban", republic: false, stand: (90.0, 0.0), room: "Inquisitor" },
-    ClassInfo { key: "bounty_hunter", label: "Bounty Hunter", ship: "4611686051849071023", icon: "bountyhunter", planet: "Hutta", republic: false, stand: (180.0, 0.0), room: "BountyHunter" },
-    ClassInfo { key: "spy", label: "Imperial Agent", ship: "4611686051849071159", icon: "spy", planet: "Hutta", republic: false, stand: (270.0, 0.0), room: "Agent" },
+    ClassInfo {
+        key: "jedi_knight",
+        label: "Jedi Knight",
+        ship: "4611686051284476033",
+        icon: "jediknight",
+        planet: "Tython",
+        republic: true,
+        stand: (0.0, 0.0),
+        room: "Knight",
+    },
+    ClassInfo {
+        key: "jedi_wizard",
+        label: "Jedi Consular",
+        ship: "4611686051284471420",
+        icon: "jediconsular",
+        planet: "Tython",
+        republic: true,
+        stand: (0.0, 0.0),
+        room: "Consular",
+    },
+    ClassInfo {
+        key: "trooper",
+        label: "Trooper",
+        ship: "4611686053134031672",
+        icon: "trooper",
+        planet: "Ord Mantell",
+        republic: true,
+        stand: (0.0, 0.0),
+        room: "Trooper",
+    },
+    ClassInfo {
+        key: "smuggler",
+        label: "Smuggler",
+        ship: "4611686053487831502",
+        icon: "smuggler",
+        planet: "Ord Mantell",
+        republic: true,
+        stand: (270.0, 0.0),
+        room: "Smuggler",
+    },
+    ClassInfo {
+        key: "sith_warrior",
+        label: "Sith Warrior",
+        ship: "4611686051284477081",
+        icon: "sithwarrior",
+        planet: "Korriban",
+        republic: false,
+        stand: (90.0, 0.0),
+        room: "Warrior",
+    },
+    ClassInfo {
+        key: "sith_sorcerer",
+        label: "Sith Inquisitor",
+        ship: "4611686051284477465",
+        icon: "sorcerer",
+        planet: "Korriban",
+        republic: false,
+        stand: (90.0, 0.0),
+        room: "Inquisitor",
+    },
+    ClassInfo {
+        key: "bounty_hunter",
+        label: "Bounty Hunter",
+        ship: "4611686051849071023",
+        icon: "bountyhunter",
+        planet: "Hutta",
+        republic: false,
+        stand: (180.0, 0.0),
+        room: "BountyHunter",
+    },
+    ClassInfo {
+        key: "spy",
+        label: "Imperial Agent",
+        ship: "4611686051849071159",
+        icon: "spy",
+        planet: "Hutta",
+        republic: false,
+        stand: (270.0, 0.0),
+        room: "Agent",
+    },
 ];
 
 pub(crate) fn class_info(key: &str) -> &'static ClassInfo {
@@ -89,20 +161,36 @@ pub(crate) fn spot(class: &str) -> Option<Spot> {
     SPOTS
         .get_or_init(|| {
             let mut out = std::collections::HashMap::new();
-            let Some(root) = tor_vfs::Install::find() else { return out };
-            let Ok(install) = tor_vfs::Install::open(&root) else { return out };
+            let Some(root) = tor_vfs::Install::find() else {
+                return out;
+            };
+            let Ok(install) = tor_vfs::Install::open(&root) else {
+                return out;
+            };
             let base = swtor_world::areas::area_folder(crate::ccs::FRONT_END_AREA);
-            let Some(Ok(dat)) = install.read(&format!("{base}/area.dat")) else { return out };
-            let Ok(area) = fmt_swtor::area::read_area(&dat) else { return out };
+            let Some(Ok(dat)) = install.read(&format!("{base}/area.dat")) else {
+                return out;
+            };
+            let Ok(area) = fmt_swtor::area::read_area(&dat) else {
+                return out;
+            };
             let assets = area.asset_map();
             for info in &CLASSES {
                 let room = format!("Char_Select_{}", info.room);
-                let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else { continue };
-                let Ok(objects) = fmt_swtor::area::read_room(&bytes) else { continue };
+                let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
+                    continue;
+                };
+                let Ok(objects) = fmt_swtor::area::read_room(&bytes) else {
+                    continue;
+                };
                 let find = |want: &dyn Fn(&str) -> bool| {
                     objects
                         .iter()
-                        .find(|o| assets.get(&o.asset).is_some_and(|a| want(&a.to_ascii_lowercase())))
+                        .find(|o| {
+                            assets
+                                .get(&o.asset)
+                                .is_some_and(|a| want(&a.to_ascii_lowercase()))
+                        })
                         .and_then(|o| o.position())
                 };
                 let (Some(mark), Some(droid)) = (
@@ -113,10 +201,14 @@ pub(crate) fn spot(class: &str) -> Option<Spot> {
                 };
                 let to_m = viewer::model::GR2_TO_METRES;
                 let at = Vec3::new(mark[0], droid[1], mark[2]) * to_m;
-                let away = Vec3::new(mark[0] - droid[0], 0.0, mark[2] - droid[2]).normalize_or(Vec3::Z);
+                let away =
+                    Vec3::new(mark[0] - droid[0], 0.0, mark[2] - droid[2]).normalize_or(Vec3::Z);
                 out.insert(info.key, Spot { at, facing: away });
             }
-            eprintln!("character select: {} class spots in the front end", out.len());
+            eprintln!(
+                "character select: {} class spots in the front end",
+                out.len()
+            );
             out
         })
         .get(class)
@@ -287,7 +379,9 @@ fn now() -> u64 {
 /// Every saved character, the last played first. The look the character
 /// creator saved before there was a roster becomes the first character.
 pub(crate) fn roster() -> Vec<Toon> {
-    let Some(dir) = roster_dir() else { return vec![] };
+    let Some(dir) = roster_dir() else {
+        return vec![];
+    };
     let mut toons: Vec<Toon> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -328,7 +422,9 @@ fn toon_path(id: u32) -> Option<PathBuf> {
 }
 
 fn save(toon: &Toon) {
-    let Some(path) = toon_path(toon.id) else { return };
+    let Some(path) = toon_path(toon.id) else {
+        return;
+    };
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -357,7 +453,11 @@ fn delete(toon: &Toon) {
 /// character of `class`, with its own copy of the look. Answers its id.
 pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
     let dir = roster_dir()?;
-    let class = if CLASSES.iter().any(|i| i.key == class) { class } else { "jedi_knight" };
+    let class = if CLASSES.iter().any(|i| i.key == class) {
+        class
+    } else {
+        "jedi_knight"
+    };
     let toons = roster();
     let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
     let look = dir.join(format!("{id}.look"));
@@ -418,11 +518,14 @@ fn kit_keys(loadout: usize, discipline: usize) -> (String, String) {
 /// The kit of a combat style (an advanced class, `sorcerer`): its class's
 /// loadout at the style's first discipline.
 pub(crate) fn kit_of_style(style: &str) -> Option<(String, String)> {
-    input::options::DISCIPLINES.iter().enumerate().find_map(|(li, list)| {
-        list.iter()
-            .position(|d| d.advanced == style)
-            .map(|di| kit_keys(li, di))
-    })
+    input::options::DISCIPLINES
+        .iter()
+        .enumerate()
+        .find_map(|(li, list)| {
+            list.iter()
+                .position(|d| d.advanced == style)
+                .map(|di| kit_keys(li, di))
+        })
 }
 
 /// Writes the played character's area and spot to their file.
@@ -445,7 +548,10 @@ fn save_place(
     toon.area = Some(area.id.clone());
     toon.at = Some(format!("{:.2},{:.2},{:.2}", p.x, p.y, p.z));
     // The kit they fight with now, changed in the options or not, is theirs.
-    toon.kit = Some(kit_keys(game.menu.gameplay.loadout, game.menu.gameplay.discipline));
+    toon.kit = Some(kit_keys(
+        game.menu.gameplay.loadout,
+        game.menu.gameplay.discipline,
+    ));
     toon.played = now();
     save(&toon);
 }
@@ -521,14 +627,15 @@ pub(crate) fn creator_to_select(world: &mut World) {
 /// becomes the creator's. Leaving it comes back to the character shown.
 fn select_to_creator(world: &mut World) {
     leave_select();
-    // SAFETY: the area's start-up reads these from the environment; Rust's
-    // own environment calls are serialised and nothing of ours reads them
-    // from outside Rust while the area changes.
-    unsafe {
-        std::env::set_var("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
-        for key in ["OPENHERO_PLAYER", "OPENHERO_CLASS", "OPENHERO_STORY", "OPENHERO_SPAWN_AT", "OPENHERO_TAXI"] {
-            std::env::remove_var(key);
-        }
+    viewer::run_env::set("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
+    for key in [
+        "OPENHERO_PLAYER",
+        "OPENHERO_CLASS",
+        "OPENHERO_STORY",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_TAXI",
+    ] {
+        viewer::run_env::remove(key);
     }
     crate::ccs::activate();
     crate::flash::change_root(world, flash_hud::CHARACTER_CREATE_ROOT);
@@ -551,25 +658,22 @@ pub(crate) fn play(world: &mut World, toon: &Toon) {
     played.played = now();
     save(&played);
     crate::story::set_toon(toon.id);
-    // SAFETY: as in `select_to_creator`.
-    unsafe {
-        for key in [
-            "OPENHERO_AREA",
-            "OPENHERO_SPAWN_AT",
-            "OPENHERO_STORY",
-            "OPENHERO_TAXI",
-            "OPENHERO_CHARSELECT_TOON",
-            "OPENHERO_CREATE",
-            "OPENHERO_CHARCREATE",
-            "OPENHERO_PLAYER",
-        ] {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("OPENHERO_TOON", toon.id.to_string());
-        std::env::set_var("OPENHERO_CLASS", &toon.class);
-        if let Some(record) = toon.record() {
-            std::env::set_var("OPENHERO_PLAYER", record);
-        }
+    for key in [
+        "OPENHERO_AREA",
+        "OPENHERO_SPAWN_AT",
+        "OPENHERO_STORY",
+        "OPENHERO_TAXI",
+        "OPENHERO_CHARSELECT_TOON",
+        "OPENHERO_CREATE",
+        "OPENHERO_CHARCREATE",
+        "OPENHERO_PLAYER",
+    ] {
+        viewer::run_env::remove(key);
+    }
+    viewer::run_env::set("OPENHERO_TOON", toon.id.to_string());
+    viewer::run_env::set("OPENHERO_CLASS", &toon.class);
+    if let Some(record) = toon.record() {
+        viewer::run_env::set("OPENHERO_PLAYER", record);
     }
     // Their own quest log is read as the area starts, and they fight with
     // their own kit: each character keeps a combat style of their own.
@@ -594,7 +698,10 @@ pub(crate) fn play(world: &mut World, toon: &Toon) {
     }
     crate::flash::change_root(world, flash_hud::HUD_ROOT);
     eprintln!("character select: playing {} ({})", toon.name, toon.class);
-    match (&toon.area, toon.at.as_deref().and_then(crate::area_stream::saved_spot)) {
+    match (
+        &toon.area,
+        toon.at.as_deref().and_then(crate::area_stream::saved_spot),
+    ) {
         (Some(area), Some(spawn)) => {
             let choice = crate::area_stream::AreaChoice {
                 id: area.clone(),
@@ -688,7 +795,10 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
                     eprintln!("character select: rotate {by}");
                 }
                 // A fraction of a whole turn: 0.08 for a 200-pixel drag.
-                TURN.fetch_add((by * std::f64::consts::TAU * 1000.0) as i64, Ordering::Relaxed);
+                TURN.fetch_add(
+                    (by * std::f64::consts::TAU * 1000.0) as i64,
+                    Ordering::Relaxed,
+                );
             }
             return true;
         }
@@ -697,7 +807,13 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
     };
     let ours = matches!(
         name,
-        "cssSelect" | "login" | "ccsCreate" | "create" | "cssDelete" | "quitgame" | "cssShardSelect"
+        "cssSelect"
+            | "login"
+            | "ccsCreate"
+            | "create"
+            | "cssDelete"
+            | "quitgame"
+            | "cssShardSelect"
     );
     if ours && let Ok(mut inbox) = INBOX.lock() {
         inbox.push((name.to_string(), args));
@@ -717,8 +833,13 @@ pub(crate) fn prepare() {
     if off || hud_off || !crate::main_menu::MainMenuState::should_show_at_start() {
         return;
     }
+    // Character select needs the game's files; without them the run keeps
+    // to the setup screen and the main menu (`main` opens setup first).
+    if tor_vfs::Install::find().is_none() {
+        return;
+    }
     let toons = roster();
-    let wanted: Option<u32> = std::env::var("OPENHERO_CHARSELECT_TOON")
+    let wanted: Option<u32> = viewer::run_env::var("OPENHERO_CHARSELECT_TOON")
         .ok()
         .and_then(|v| v.trim().parse().ok());
     let toon = wanted
@@ -752,27 +873,21 @@ fn show_select(toons: &[Toon], toon: Option<&Toon>) -> Option<Spot> {
         *shown = spot;
     }
     TURN.store(0, Ordering::Relaxed);
-    // SAFETY: at the top of `main`, before the app (or anything else of
-    // ours) starts a thread that could read the environment; later, Rust's
-    // own environment calls are serialised and nothing of ours reads them
-    // from outside Rust while the area changes.
-    unsafe {
-        match spot {
-            Some(spot) => {
-                std::env::set_var("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
-                std::env::set_var("OPENHERO_SPAWN_AT", spot_text(spot));
-                std::env::remove_var("OPENHERO_TAXI");
-            }
-            None => std::env::set_var("OPENHERO_AREA", class_info(class).ship),
+    match spot {
+        Some(spot) => {
+            viewer::run_env::set("OPENHERO_AREA", crate::ccs::FRONT_END_AREA);
+            viewer::run_env::set("OPENHERO_SPAWN_AT", spot_text(spot));
+            viewer::run_env::remove("OPENHERO_TAXI");
         }
-        std::env::set_var("OPENHERO_CLASS", class);
-        match toon.and_then(Toon::record) {
-            Some(record) => std::env::set_var("OPENHERO_PLAYER", record),
-            None => std::env::remove_var("OPENHERO_PLAYER"),
-        }
-        for key in ["OPENHERO_TOON", "OPENHERO_STORY"] {
-            std::env::remove_var(key);
-        }
+        None => viewer::run_env::set("OPENHERO_AREA", class_info(class).ship),
+    }
+    viewer::run_env::set("OPENHERO_CLASS", class);
+    match toon.and_then(Toon::record) {
+        Some(record) => viewer::run_env::set("OPENHERO_PLAYER", record),
+        None => viewer::run_env::remove("OPENHERO_PLAYER"),
+    }
+    for key in ["OPENHERO_TOON", "OPENHERO_STORY"] {
+        viewer::run_env::remove(key);
     }
     // The movie asks for the slots, the legacy and the origin stories as it
     // loads, before the list is sent.
@@ -823,7 +938,9 @@ pub(crate) fn shot(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Ok(path) = std::env::var("OPENHERO_CHARSELECT_SHOT") else { return };
+    let Ok(path) = std::env::var("OPENHERO_CHARSELECT_SHOT") else {
+        return;
+    };
     let Some(at) = state.fed_at else { return };
     let waited = time.elapsed_secs() - at;
     if !state.shot && waited > 6.0 {
@@ -848,7 +965,10 @@ fn front_end(toons: &[Toon]) -> flash_hud::FrontEnd {
         legacy,
         characters: toons.len() as u32,
         max_characters: 16,
-        stories: CLASSES.iter().map(|c| (c.icon.to_string(), false)).collect(),
+        stories: CLASSES
+            .iter()
+            .map(|c| (c.icon.to_string(), false))
+            .collect(),
     }
 }
 
@@ -856,9 +976,11 @@ fn send_roster(overlay: &Overlay, toons: &[Toon]) {
     flash_hud::set_front_end(front_end(toons));
     let rows: Vec<Value> = toons.iter().flat_map(Toon::row).collect();
     overlay.thread.invoke("createCharacterButtons", rows);
-    overlay
-        .thread
-        .call("_global", "setShardName", vec![Value::String("OpenHero".into())]);
+    overlay.thread.call(
+        "_global",
+        "setShardName",
+        vec![Value::String("OpenHero".into())],
+    );
     overlay.thread.invoke("guiLocaleStringTableLoaded", vec![]);
     let shown = SHOWN.lock().ok().and_then(|s| *s);
     if let Some(id) = shown {
@@ -912,9 +1034,19 @@ pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> R
     let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
     let path = dir.join(format!("{id}.look"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("# {name}, made in the character creator.
-{look}")).map_err(|e| e.to_string())?;
-    let class = if CLASSES.iter().any(|i| i.key == class) { class } else { "jedi_knight" };
+    std::fs::write(
+        &path,
+        format!(
+            "# {name}, made in the character creator.
+{look}"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let class = if CLASSES.iter().any(|i| i.key == class) {
+        class
+    } else {
+        "jedi_knight"
+    };
     let toon = Toon {
         id,
         name: name.to_string(),
@@ -947,17 +1079,18 @@ fn move_to_spot(game: &mut Game, walk: Option<&mut viewer::Walk>, class: &str) {
     }
     TURN.store(0, Ordering::Relaxed);
     let sim = viewer::from_bevy(spot.at).map(|x| x.round() as i32);
-    if let Some(player) = game.world.units.iter_mut().find(|u| u.id == sim::demo::PLAYER) {
+    if let Some(player) = game
+        .world
+        .units
+        .iter_mut()
+        .find(|u| u.id == sim::demo::PLAYER)
+    {
         player.position = sim;
     }
     if let Some(walk) = walk {
         walk.motion.feet = viewer::bevy_to_area(spot.at);
     }
-    // SAFETY: read when the player's body is built; Rust's own environment
-    // calls are serialised.
-    unsafe {
-        std::env::set_var("OPENHERO_CLASS", class);
-    }
+    viewer::run_env::set("OPENHERO_CLASS", class);
 }
 
 /// Shows `toon` on their own ship, which is another area than the one up:
@@ -969,23 +1102,22 @@ fn switch_ship(commands: &mut Commands, toon: &Toon) {
         *shown = Some(toon.id);
     }
     let info = class_info(&toon.class);
-    // SAFETY: the area's start-up reads these from the environment; Rust's
-    // own environment calls are serialised, and nothing of ours reads them
-    // from outside Rust while the area changes.
-    unsafe {
-        std::env::set_var("OPENHERO_CLASS", &toon.class);
-        match toon.record() {
-            Some(record) => std::env::set_var("OPENHERO_PLAYER", record),
-            None => std::env::remove_var("OPENHERO_PLAYER"),
-        }
+    viewer::run_env::set("OPENHERO_CLASS", &toon.class);
+    match toon.record() {
+        Some(record) => viewer::run_env::set("OPENHERO_PLAYER", record),
+        None => viewer::run_env::remove("OPENHERO_PLAYER"),
     }
     let choice = crate::area_stream::AreaChoice {
         id: info.ship.to_string(),
         spawn: None,
     };
     let name = format!("{}'s ship", toon.name);
-    eprintln!("character select: showing {} on their ship ({})", toon.name, info.ship);
-    commands.queue(move |world: &mut World| crate::area_switch::switch_area(world, choice, Some(name)));
+    eprintln!(
+        "character select: showing {} on their ship ({})",
+        toon.name, info.ship
+    );
+    commands
+        .queue(move |world: &mut World| crate::area_switch::switch_area(world, choice, Some(name)));
 }
 
 /// Acts on what the player did in the movie.
@@ -1008,7 +1140,9 @@ pub(crate) fn act(
         let toons = roster();
         match name.as_str() {
             "cssSelect" => {
-                let Some(id) = number(args.first()).map(|n| n as u32) else { continue };
+                let Some(id) = number(args.first()).map(|n| n as u32) else {
+                    continue;
+                };
                 let shown = SHOWN.lock().ok().and_then(|s| *s);
                 if shown == Some(id) {
                     continue;
@@ -1128,7 +1262,9 @@ pub(crate) fn script(
         let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
         overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
         if done + 1 >= 30 {
-            overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+            overlay
+                .thread
+                .mouse(flash_hud::Mouse::Up { x, y, right: false });
             *drag = None;
         } else {
             *drag = Some((x0, y0, x1, y1, done + 1));
@@ -1143,7 +1279,11 @@ pub(crate) fn script(
     if now < *until {
         return;
     }
-    let steps: Vec<&str> = text.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let steps: Vec<&str> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     let Some(cmd) = steps.get(*step) else { return };
     *step += 1;
     let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
@@ -1151,20 +1291,36 @@ pub(crate) fn script(
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
         "click" => {
-            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
             if v.len() == 2 {
-                let (x, y) = (v[0] * f64::from(overlay.size.0), v[1] * f64::from(overlay.size.1));
+                let (x, y) = (
+                    v[0] * f64::from(overlay.size.0),
+                    v[1] * f64::from(overlay.size.1),
+                );
                 overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
-                overlay.thread.mouse(flash_hud::Mouse::Down { x, y, right: false });
-                overlay.thread.mouse(flash_hud::Mouse::Up { x, y, right: false });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Down { x, y, right: false });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Up { x, y, right: false });
             }
             *until = now + 0.5;
         }
         // `hover:x,y`: the mouse moved there, nothing pressed.
         "hover" => {
-            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
             if v.len() == 2 {
-                let (x, y) = (v[0] * f64::from(overlay.size.0), v[1] * f64::from(overlay.size.1));
+                let (x, y) = (
+                    v[0] * f64::from(overlay.size.0),
+                    v[1] * f64::from(overlay.size.1),
+                );
                 overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
             }
             *until = now + 0.5;
@@ -1172,18 +1328,29 @@ pub(crate) fn script(
         "shot" => {
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
-                .observe(bevy::render::view::screenshot::save_to_disk(arg.to_string()));
+                .observe(bevy::render::view::screenshot::save_to_disk(
+                    arg.to_string(),
+                ));
             *until = now + 0.5;
         }
         // `drag:x0,y0,x1,y1`: held down at the first point, moved to the
         // second in twenty steps, let go.
         "drag" => {
-            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
             if v.len() == 4 {
                 let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
                 let (x0, y0) = (v[0] * w, v[1] * h);
-                overlay.thread.mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
-                overlay.thread.mouse(flash_hud::Mouse::Down { x: x0, y: y0, right: false });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Move { x: x0, y: y0 });
+                overlay.thread.mouse(flash_hud::Mouse::Down {
+                    x: x0,
+                    y: y0,
+                    right: false,
+                });
                 *drag = Some((x0, y0, v[2] * w, v[3] * h, 0));
             }
             *until = now + 0.1;
@@ -1206,7 +1373,8 @@ pub(crate) fn script(
             } else if name == "testarea" {
                 commands.insert_resource(crate::TestAreaRequest);
             } else if name == "story" {
-                let class = class_info(&crate::charselect::text(args.first()).unwrap_or_default()).key;
+                let class =
+                    class_info(&crate::charselect::text(args.first()).unwrap_or_default()).key;
                 commands.insert_resource(crate::story::StoryTestRequest(class));
             } else if !take_command(&name, &args) && !crate::ccs::take_command(&name, &args) {
                 eprintln!("character select script: nothing takes {name}");
@@ -1249,7 +1417,13 @@ pub(crate) struct KeyLight;
 pub(crate) fn frame(
     mut commands: Commands,
     mut bodies: Query<
-        (Entity, &viewer_bodies::SkinnedBody, &viewer_bodies::Body, &GlobalTransform, &mut Transform),
+        (
+            Entity,
+            &viewer_bodies::SkinnedBody,
+            &viewer_bodies::Body,
+            &GlobalTransform,
+            &mut Transform,
+        ),
         (Without<MainCamera>, Without<KeyLight>),
     >,
     joints: Query<&GlobalTransform, Without<MainCamera>>,
@@ -1270,7 +1444,9 @@ pub(crate) fn frame(
         *held = None;
         *stand = None;
     }
-    let Ok(mut eye) = camera.single_mut() else { return };
+    let Ok(mut eye) = camera.single_mut() else {
+        return;
+    };
     // The player's body: by its id, not as the one no spawner placed (the
     // front end's rooms place companion droids that no spawner placed).
     let Some((entity, body, _, root, mut placed)) = bodies
@@ -1287,12 +1463,27 @@ pub(crate) fn frame(
         *held = None;
     }
     let joint = |name: &str| {
-        let at = body.set.skeleton.skeleton.iter().position(|b| b.name.eq_ignore_ascii_case(name))?;
-        joints.get(*body.joints.get(at)?).ok().map(GlobalTransform::translation)
+        let at = body
+            .set
+            .skeleton
+            .skeleton
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))?;
+        joints
+            .get(*body.joints.get(at)?)
+            .ok()
+            .map(GlobalTransform::translation)
     };
     let feet = root.translation();
-    let ahead = match (joint("LeftToe"), joint("RightToe"), joint("LeftAnkle"), joint("RightAnkle")) {
-        (Some(lt), Some(rt), Some(la), Some(ra)) => ((lt + rt) - (la + ra)).with_y(0.0).normalize_or_zero(),
+    let ahead = match (
+        joint("LeftToe"),
+        joint("RightToe"),
+        joint("LeftAnkle"),
+        joint("RightAnkle"),
+    ) {
+        (Some(lt), Some(rt), Some(la), Some(ra)) => {
+            ((lt + rt) - (la + ra)).with_y(0.0).normalize_or_zero()
+        }
         _ => Vec3::ZERO,
     };
     // Once found, the framing holds still while the idle sways.
@@ -1317,14 +1508,24 @@ pub(crate) fn frame(
             .and_then(|id| roster().into_iter().find(|t| t.id == id))
             .map_or((0.0, 0.0), |t| class_info(&t.class).stand)
     });
-    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok());
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+    };
     // In the front end: the class's spot in its room, facing its way.
     let shown_spot = SHOWN_SPOT.lock().ok().and_then(|s| *s);
     let (turn_q, feet, step) = match shown_spot {
         Some(spot) => (Quat::from_rotation_arc(ahead, spot.facing), spot.at, 0.0),
         None => {
-            let turn = env("OPENHERO_CHARSELECT_YAW").unwrap_or(turn_deg).to_radians();
-            (Quat::from_rotation_y(turn), feet, env("OPENHERO_CHARSELECT_STEP").unwrap_or(step))
+            let turn = env("OPENHERO_CHARSELECT_YAW")
+                .unwrap_or(turn_deg)
+                .to_radians();
+            (
+                Quat::from_rotation_y(turn),
+                feet,
+                env("OPENHERO_CHARSELECT_STEP").unwrap_or(step),
+            )
         }
     };
     let ahead = turn_q * ahead;

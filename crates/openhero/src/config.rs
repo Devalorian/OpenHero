@@ -11,7 +11,7 @@ use super::*;
 /// which would look like the demo and not be it.
 pub(crate) fn ship_demo() {
     let asked = std::env::args().any(|arg| arg == "--demo-ship" || arg == "--preset")
-        || std::env::var("OPENHERO_DEMO_SHIP").is_ok_and(|value| value == "1");
+        || viewer::run_env::var("OPENHERO_DEMO_SHIP").is_ok_and(|value| value == "1");
     if !asked {
         return;
     }

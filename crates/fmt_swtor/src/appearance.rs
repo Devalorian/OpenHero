@@ -1368,7 +1368,11 @@ mod tests {
         assert_eq!(slot.model, 1_005_291);
         assert_eq!(slot.material, Some(1_105_588));
         assert_eq!(slot.attachments, vec![1_005_292]);
-        let empty = Fields { header_ids: vec![], class: 0, fields: vec![field(SLOT_TYPE, Value::Enum(2))] };
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![field(SLOT_TYPE, Value::Enum(2))],
+        };
         assert!(slot_record(&empty).is_none());
     }
 

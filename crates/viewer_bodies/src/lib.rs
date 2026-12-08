@@ -1882,7 +1882,9 @@ pub fn dress_unit(
             let mesh = |id: Option<u64>| {
                 let path = swtor_world::appearance::weapon_mesh_from_item(install, catalog, id?)?;
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                let melee = name.contains("saber") || name.contains("vibro") || name.contains("electrostaff");
+                let melee = name.contains("saber")
+                    || name.contains("vibro")
+                    || name.contains("electrostaff");
                 let blade = (melee && name.contains("saber")).then_some([0.25, 0.45, 1.0]);
                 Some((path, melee, blade))
             };
@@ -2031,7 +2033,7 @@ pub fn dress_env_player(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> viewer::materials::Library {
-    let from_env = match std::env::var("OPENHERO_PLAYER") {
+    let from_env = match viewer::run_env::var("OPENHERO_PLAYER") {
         Ok(name) => {
             let trimmed = name.trim();
             if trimmed.is_empty()
@@ -3084,7 +3086,7 @@ pub fn load_face_line(
         game.log.push(line);
         return;
     };
-    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    let class = viewer::run_env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
     let line = match swtor_world::face::spoken_line(install, conversation, node, body_type, &class)
     {
         Ok(line) => {
@@ -4091,7 +4093,10 @@ pub fn animate_skinned_bodies(
                 Some(speaker) => speaker == entity,
                 None => body.speaks,
             };
-        let face_keys = keys.as_ref().filter(|_| speaks).map(|(k, w)| (k.as_slice(), *w));
+        let face_keys = keys
+            .as_ref()
+            .filter(|_| speaks)
+            .map(|(k, w)| (k.as_slice(), *w));
         let sample_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
             let t = t.min(clip.length.max(0.0));
             viewer::model::sample_local(&set.skeleton, clip, bone_map, t)
@@ -4716,7 +4721,7 @@ pub fn spawn_dressed_standin(
     images: &mut Assets<Image>,
     set: &std::sync::Arc<AnimationSet>,
 ) -> Option<Entity> {
-    let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
+    let Ok(name) = viewer::run_env::var("OPENHERO_APPEARANCE") else {
         return None;
     };
     let name = name.trim().to_string();
@@ -4943,7 +4948,7 @@ pub fn watch_look_preview(
     let name = record
         .key
         .clone()
-        .or_else(|| std::env::var("OPENHERO_APPEARANCE").ok())
+        .or_else(|| viewer::run_env::var("OPENHERO_APPEARANCE").ok())
         .unwrap_or_default();
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -5711,8 +5716,16 @@ pub fn holster_weapons(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility, Has<DrawnForShow>)>,
-    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility), Without<SkinnedBody>>,
+    mut bodies: Query<(
+        &mut SkinnedBody,
+        Has<driven::Driven>,
+        &Visibility,
+        Has<DrawnForShow>,
+    )>,
+    mut blades: Query<
+        (&mut driven::SaberBlade, &mut Transform, &mut Visibility),
+        Without<SkinnedBody>,
+    >,
 ) {
     let talking = game.talk.is_some();
     let dt = time.delta_secs();
