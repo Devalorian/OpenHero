@@ -385,7 +385,7 @@ impl MenubarConfig {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::from("version 2\n");
         for cat in MenubarCategory::ALL {
             let i = cat as usize;
             out.push_str(&format!(
@@ -397,6 +397,9 @@ impl MenubarConfig {
                 out.push_str(&format!("item {} {id}\n", cat.key()));
             }
         }
+        for def in self.unplaced_items() {
+            out.push_str(&format!("hidden {}\n", def.id));
+        }
         out
     }
 
@@ -407,9 +410,22 @@ impl MenubarConfig {
         };
         let mut saw_any = false;
         let mut saw_debug = false;
+        let mut version = 1u32;
+        let mut hidden = std::collections::HashSet::new();
         for line in text.lines() {
             let mut words = line.split_whitespace();
             match (words.next(), words.next(), words.next()) {
+                (Some("version"), Some(v), _) => {
+                    if let Ok(parsed) = v.parse::<u32>() {
+                        version = parsed;
+                    }
+                }
+                (Some("hidden"), Some(id), _) => {
+                    if find_item(id).is_some() {
+                        hidden.insert(id.to_string());
+                        saw_any = true;
+                    }
+                }
                 (Some("category"), Some(key), Some(val)) => {
                     if let Some(cat) = MenubarCategory::from_key(key) {
                         out.enabled[cat as usize] = val == "1" || val == "true";
@@ -436,8 +452,20 @@ impl MenubarConfig {
         if !saw_any {
             return Self::default();
         }
-        // Migrate older 6-category configs so the new Debug dropdown gets its defaults.
-        if !saw_debug {
+        if version >= 2 {
+            // Any known item that is neither placed nor explicitly hidden was
+            // added after this file was saved, so place it in its default category.
+            for def in ALL_MENU_ITEMS {
+                let placed = out
+                    .items
+                    .iter()
+                    .any(|list| list.iter().any(|id| id == def.id));
+                if !placed && !hidden.contains(def.id) {
+                    out.move_item(def.id, def.default_category, None);
+                }
+            }
+        } else if !saw_debug {
+            // Migrate older 6-category configs so the new Debug dropdown gets its defaults.
             for def in ALL_MENU_ITEMS {
                 if def.default_category == MenubarCategory::Debug {
                     out.move_item(def.id, MenubarCategory::Debug, None);
@@ -464,6 +492,32 @@ mod tests {
         assert_eq!(
             parsed.items[MenubarCategory::Character as usize][0],
             "collections"
+        );
+        assert!(
+            parsed
+                .unplaced_items()
+                .iter()
+                .any(|d| d.id == "pack_explorer")
+        );
+    }
+
+    #[test]
+    fn v2_config_places_new_items_and_keeps_hidden_items_hidden() {
+        let mut cfg = MenubarConfig::default();
+        cfg.hide_item("pack_explorer");
+        // Simulate a v2 file saved before `openhero_map_picker` existed by
+        // removing its `item` line without adding a `hidden` line for it.
+        let saved: String = cfg
+            .to_text()
+            .lines()
+            .filter(|line| *line != "item debug openhero_map_picker")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let parsed = MenubarConfig::from_text(&saved);
+        assert!(
+            parsed.items[MenubarCategory::Debug as usize]
+                .iter()
+                .any(|id| id == "openhero_map_picker")
         );
         assert!(
             parsed
