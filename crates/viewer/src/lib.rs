@@ -1,6 +1,7 @@
 //! What the viewer needs that can be tested without a window: device names
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
+pub mod animated_uv;
 pub mod appearance;
 pub mod blend;
 pub mod chooser;
@@ -18,6 +19,7 @@ pub mod materials;
 pub mod mips;
 pub mod model;
 pub mod options;
+pub mod run_env;
 pub mod saber;
 pub mod setup;
 pub mod skin;
@@ -28,6 +30,7 @@ pub mod terrain;
 pub mod terrain_hms;
 pub mod terrain_splat;
 pub mod tune;
+pub mod upgrades;
 pub mod vegetation;
 
 pub use stages::{Stage, StagesPlugin};

@@ -35,6 +35,7 @@ pub mod target;
 
 pub mod backend;
 mod blend;
+pub use blend::SCALEFORM_ADD_KEEPS_ALPHA;
 mod buffer_builder;
 mod buffer_pool;
 #[cfg(feature = "clap")]

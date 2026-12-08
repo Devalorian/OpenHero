@@ -94,6 +94,7 @@ impl Plugin for BodiesPlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    fx::mirror_body_ids,
                     fx::step_fx_instances,
                     fx::sync_stealth_and_interact_vfx,
                     fx::step_fx,
@@ -1874,18 +1875,54 @@ pub fn dress_unit(
             Some(r) => (true, r),
             None => (false, weapon_record.as_str()),
         };
-        let mut w = catalog
-            .fields_by_name(install, rec_name)
-            .ok()
-            .map(|record| {
-                viewer::appearance::weapon_meshes_for_record(
-                    install,
-                    catalog,
-                    &record,
-                    &outfit.body_type,
-                )
-            })
-            .unwrap_or_default();
+        // `item:<id>[+<id>]`: `itm.` records' own weapons, a main-hand one
+        // and an off-hand one, such as the character creator's preview
+        // weapons for a style.
+        let mut w = if let Some(ids) = rec_name.strip_prefix("item:") {
+            let mesh = |id: Option<u64>| {
+                let path = swtor_world::appearance::weapon_mesh_from_item(install, catalog, id?)?;
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                let melee = name.contains("saber")
+                    || name.contains("vibro")
+                    || name.contains("electrostaff");
+                let blade = (melee && name.contains("saber")).then_some([0.25, 0.45, 1.0]);
+                Some((path, melee, blade))
+            };
+            let (main, off) = ids.split_once('+').unwrap_or((ids, ""));
+            let main = mesh(main.parse().ok());
+            let off = mesh(off.parse().ok());
+            let mut w = swtor_world::appearance::WeaponMeshes::default();
+            if let Some((path, melee, blade)) = main {
+                if melee {
+                    w.melee = Some(path);
+                    w.blade = blade;
+                } else {
+                    w.ranged = Some(path);
+                }
+            }
+            if let Some((path, melee, blade)) = off {
+                if melee {
+                    w.melee_offhand = Some(path);
+                    w.blade_offhand = blade;
+                } else {
+                    w.ranged_offhand = Some(path);
+                }
+            }
+            w
+        } else {
+            catalog
+                .fields_by_name(install, rec_name)
+                .ok()
+                .map(|record| {
+                    viewer::appearance::weapon_meshes_for_record(
+                        install,
+                        catalog,
+                        &record,
+                        &outfit.body_type,
+                    )
+                })
+                .unwrap_or_default()
+        };
         if dual {
             if w.melee.is_some() && w.melee_offhand.is_none() {
                 w.melee_offhand = w.melee.clone();
@@ -1996,7 +2033,7 @@ pub fn dress_env_player(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> viewer::materials::Library {
-    let from_env = match std::env::var("OPENHERO_PLAYER") {
+    let from_env = match viewer::run_env::var("OPENHERO_PLAYER") {
         Ok(name) => {
             let trimmed = name.trim();
             if trimmed.is_empty()
@@ -3049,7 +3086,7 @@ pub fn load_face_line(
         game.log.push(line);
         return;
     };
-    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    let class = viewer::run_env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
     let line = match swtor_world::face::spoken_line(install, conversation, node, body_type, &class)
     {
         Ok(line) => {
@@ -3301,10 +3338,10 @@ pub fn finish_local_pose(
     mut local: Vec<viewer::model::LocalBone>,
     aim: f32,
     look_at: Option<(f32, f32)>,
-    face_keys: Option<&[fmt_swtor::facefx::SkeletonKey]>,
+    face_keys: Option<(&[fmt_swtor::facefx::SkeletonKey], f32)>,
 ) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
-    if let Some(keys) = face_keys {
-        viewer::model::apply_face_local(skeleton, &mut local, keys);
+    if let Some((keys, weight)) = face_keys {
+        viewer::model::apply_face_local_weighted(skeleton, &mut local, keys, weight);
     }
     let world_fk = viewer::model::world_from_local(skeleton, &local);
     let mut places = viewer::model::joint_transforms(&world_fk);
@@ -3488,7 +3525,14 @@ pub fn animate_skinned_bodies(
             // A line that has been said leaves the face at rest.
             return None;
         }
-        Some(face.line.keys_at(clock.face))
+        // A line's face fades in over its first quarter second; a looped
+        // one (`OPENHERO_FACE_LINE`) stays whole.
+        let weight = if face.looping {
+            1.0
+        } else {
+            (clock.face * viewer::model::FACE_FADE_IN_PER_SECOND).min(1.0)
+        };
+        Some((face.line.keys_at(clock.face), weight))
     });
     let speaker = face.as_deref().and_then(|face| face.body);
     let player_pos = player_entity.and_then(|e| actor_positions.get(&e).copied());
@@ -4049,7 +4093,10 @@ pub fn animate_skinned_bodies(
                 Some(speaker) => speaker == entity,
                 None => body.speaks,
             };
-        let face_keys = keys.as_deref().filter(|_| speaks);
+        let face_keys = keys
+            .as_ref()
+            .filter(|_| speaks)
+            .map(|(k, w)| (k.as_slice(), *w));
         let sample_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
             let t = t.min(clip.length.max(0.0));
             viewer::model::sample_local(&set.skeleton, clip, bone_map, t)
@@ -4674,7 +4721,7 @@ pub fn spawn_dressed_standin(
     images: &mut Assets<Image>,
     set: &std::sync::Arc<AnimationSet>,
 ) -> Option<Entity> {
-    let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
+    let Ok(name) = viewer::run_env::var("OPENHERO_APPEARANCE") else {
         return None;
     };
     let name = name.trim().to_string();
@@ -4901,7 +4948,7 @@ pub fn watch_look_preview(
     let name = record
         .key
         .clone()
-        .or_else(|| std::env::var("OPENHERO_APPEARANCE").ok())
+        .or_else(|| viewer::run_env::var("OPENHERO_APPEARANCE").ok())
         .unwrap_or_default();
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -5615,12 +5662,17 @@ pub fn fly_bolts(
 /// in the combat stance, on the hip or back otherwise. Putting it away waits
 /// [`driven::STOW_DELAY`] so the sheathe clip's hand reaches the socket
 /// first. Conversations keep their own weapon handling, and
+/// A body showing its weapons drawn and lit whatever it is doing, as the
+/// character creator's Origin page shows a style.
+#[derive(Component)]
+pub struct DrawnForShow;
+
 /// `OPENHERO_STOW=0` keeps every weapon in hand.
 pub fn stow_weapons(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
+    mut bodies: Query<(&mut SkinnedBody, &driven::Driven, Has<DrawnForShow>)>,
 ) {
     static STOW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if game.talk.is_some()
@@ -5628,12 +5680,13 @@ pub fn stow_weapons(
     {
         return;
     }
-    for (mut body, d) in &mut bodies {
+    for (mut body, d, shown) in &mut bodies {
         if body.weapon_homes.is_empty() {
             continue;
         }
-        let in_hand = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
-            && !d.driver.dead();
+        let in_hand = shown
+            || (matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+                && !d.driver.dead());
         let want_stowed = !in_hand;
         if want_stowed == body.stowed {
             body.stow_wait = driven::STOW_DELAY;
@@ -5663,16 +5716,24 @@ pub fn holster_weapons(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility)>,
-    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility), Without<SkinnedBody>>,
+    mut bodies: Query<(
+        &mut SkinnedBody,
+        Has<driven::Driven>,
+        &Visibility,
+        Has<DrawnForShow>,
+    )>,
+    mut blades: Query<
+        (&mut driven::SaberBlade, &mut Transform, &mut Visibility),
+        Without<SkinnedBody>,
+    >,
 ) {
     let talking = game.talk.is_some();
     let dt = time.delta_secs();
-    for (mut body, fights, shown) in &mut bodies {
-        if fights && !talking {
+    for (mut body, fights, shown, for_show) in &mut bodies {
+        if fights && !talking && !for_show {
             continue;
         }
-        let in_hand = talking && body.weapon_drawn;
+        let in_hand = for_show || (talking && body.weapon_drawn);
         let want_stowed = !in_hand;
         if !body.weapon_homes.is_empty() && want_stowed != body.stowed {
             for (piece, hand, socket) in body.weapon_homes.clone() {

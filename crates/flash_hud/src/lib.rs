@@ -21,6 +21,7 @@ pub mod convert;
 pub mod dialog;
 pub mod ext;
 pub mod flytext;
+pub mod front_end;
 pub mod game;
 pub mod gpu_blit;
 pub mod hsl_enums;
@@ -66,6 +67,10 @@ use ruffle_render_wgpu::target::TextureTarget;
 pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use bridge::{
     FORWARDED, decode_hyperlink_aux, decode_hyperlink_format, decode_hyperlink_payload,
+};
+pub use front_end::{
+    CHARACTER_CREATE_ROOT, CHARACTER_SELECT_ROOT, FrontEnd, HUD_ROOT, Typing, clear_answerer,
+    multiply_tint, set_answer, set_answerer, set_front_end, use_root,
 };
 pub use options::OpenHeroOptions;
 pub use thread::{Frame, HudThread, Status};
@@ -215,7 +220,52 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, None)
+        Self::new_internal(
+            Some(install),
+            width,
+            height,
+            font_swf,
+            None,
+            front_end::chosen_root(),
+        )
+    }
+
+    /// Start another of the game's root movies instead of the HUD: the
+    /// front end's `bwaui_character_select` (see [`CHARACTER_SELECT_ROOT`]).
+    /// It answers the game's calls the way the HUD does.
+    pub fn new_root(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(Some(install), width, height, font_swf, None, root)
+    }
+
+    /// [`FlashHud::new_root`] on the host's shared `wgpu` device.
+    pub fn new_root_with_shared_gpu(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        gpu: SharedGpu,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(Some(install), width, height, font_swf, Some(gpu), root)
+    }
+
+    /// Another root movie in a process that has started one already (the
+    /// game's data is read once and shared): how the front end changes
+    /// from character select to the creator or the HUD while it runs.
+    pub fn reopen_root(
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        gpu: Option<SharedGpu>,
+        root: &str,
+    ) -> Result<Self, String> {
+        Self::new_internal(None, width, height, font_swf, gpu, root)
     }
 
     /// Start the HUD on a host-provided shared `wgpu` device so rendered
@@ -227,18 +277,39 @@ impl FlashHud {
         font_swf: Option<Vec<u8>>,
         gpu: SharedGpu,
     ) -> Result<Self, String> {
-        Self::new_internal(install, width, height, font_swf, Some(gpu))
+        Self::new_internal(
+            Some(install),
+            width,
+            height,
+            font_swf,
+            Some(gpu),
+            front_end::chosen_root(),
+        )
     }
 
     fn new_internal(
-        install: tor_vfs::Install,
+        install: Option<tor_vfs::Install>,
         width: u32,
         height: u32,
         font_swf: Option<Vec<u8>>,
         shared_gpu: Option<SharedGpu>,
+        root_name: &str,
     ) -> Result<Self, String> {
-        let game = GameData::new(install);
-        install_hooks(&game)?;
+        // The player's file, text and picture hooks are process-wide, so a
+        // second root (character select, then the HUD) shares the first
+        // one's game data rather than failing.
+        static HOOKED: std::sync::OnceLock<Arc<GameData>> = std::sync::OnceLock::new();
+        let game = match HOOKED.get() {
+            Some(game) => game.clone(),
+            None => {
+                let install = install.ok_or("no HUD has started yet to share its game data")?;
+                let game = GameData::new(install);
+                install_hooks(&game)?;
+                let _ = HOOKED.set(game.clone());
+                game
+            }
+        };
+        front_end::scaleform_switches(root_name);
 
         let (width, height) = (width.max(1), height.max(1));
         let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
@@ -276,10 +347,12 @@ impl FlashHud {
         let executor = NullExecutor::new();
         let navigator =
             NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
-        let root = game.movie("ui_hud").ok_or("ui_hud is not in the install")?;
-        let url = format!("file://{}/ui_hud.swf", base.display());
+        let root = game
+            .movie(root_name)
+            .ok_or_else(|| format!("{root_name} is not in the install"))?;
+        let url = format!("file://{}/{root_name}.swf", base.display());
         let movie = ruffle_core::tag_utils::SwfMovieData::from_data(&root, url, None, None)
-            .map_err(|e| format!("ui_hud did not read: {e}"))?;
+            .map_err(|e| format!("{root_name} did not read: {e}"))?;
 
         let bridge = Rc::new(RefCell::new(Bridge {
             game: game.clone(),
@@ -1028,6 +1101,73 @@ impl FlashHud {
     }
 
     /// Pass keyboard, character, clipboard, or focus input to the HUD.
+    /// Typing into the text field that has the focus.
+    pub fn type_text(&mut self, typing: Typing) {
+        self.key(typing.key());
+    }
+
+    /// Every visible display object whose bounds hold the point (`x`, `y`,
+    /// in HUD pixels), in drawing order: its path, what it is, and its own
+    /// alpha and blend mode. To find what is drawn over a spot.
+    pub fn objects_at(&mut self, x: f64, y: f64) -> Vec<String> {
+        use ruffle_core::display_object::{
+            BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+        };
+        let Ok(mut player) = self.player.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        player.mutate_with_update_context(|ctx| {
+            fn walk<'gc>(d: DisplayObject<'gc>, prefix: &str, x: f64, y: f64, out: &mut Vec<String>) {
+                if !d.visible() || out.len() >= 400 {
+                    return;
+                }
+                let name = d.name().map(|n| n.to_string()).unwrap_or_default();
+                let path = if name.is_empty() {
+                    format!("{prefix}.#{}", d.depth())
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let b = d.world_bounds(BoundsMode::Engine);
+                let inside = b.x_min.to_pixels() <= x
+                    && x <= b.x_max.to_pixels()
+                    && b.y_min.to_pixels() <= y
+                    && y <= b.y_max.to_pixels();
+                if inside {
+                    let kind = if d.as_edit_text().is_some() {
+                        "text"
+                    } else if d.as_movie_clip().is_some() {
+                        "clip"
+                    } else if d.as_bitmap().is_some() {
+                        "bitmap"
+                    } else {
+                        "shape"
+                    };
+                    let ct = d.base().color_transform();
+                    out.push(format!(
+                        "{path} [{kind} id {}] alpha {:.2} blend {:?} tint r{:.2} g{:.2} b{:.2} +({},{},{})",
+                        d.id(),
+                        d.alpha(),
+                        d.blend_mode(),
+                        f32::from(ct.r_multiply),
+                        f32::from(ct.g_multiply),
+                        f32::from(ct.b_multiply),
+                        ct.r_add,
+                        ct.g_add,
+                        ct.b_add
+                    ));
+                }
+                if let Some(c) = d.as_container() {
+                    for ch in c.iter_render_list() {
+                        walk(ch, &path, x, y, out);
+                    }
+                }
+            }
+            walk(ctx.stage.into(), "", x, y, &mut out);
+        });
+        out
+    }
+
     pub fn key(&mut self, input: KeyInput) {
         use ruffle_core::events::PlayerEvent;
         let event = match input {

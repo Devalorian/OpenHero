@@ -209,7 +209,7 @@ fn model_path(path: &str) -> String {
 
 /// Read an area's own files: each room once, and the models they place.
 fn walk(files: &dyn Files, area_id: &str) -> Result<Walk, String> {
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(area_id);
     let bytes = match files.read(&format!("{base}/area.dat")) {
         None => return Err(format!("{base}/area.dat is not in the install")),
         Some(Err(error)) => return Err(format!("{base}/area.dat: {error}")),

@@ -14,7 +14,10 @@ mod registry;
 mod spawn_nodes;
 mod step;
 
-pub use graph::{FxInstance, spawn_fx, spawn_world_fx, step_fx_instances};
+pub use graph::{
+    FxId, FxInstance, FxStopNow, actor_fx_id, mirror_body_ids, spawn_actor_fx, spawn_actor_fx_at,
+    spawn_fx, spawn_world_fx, step_fx_instances, stop_world_fx,
+};
 pub use lightning::sync_stealth_and_interact_vfx;
 pub use materials::{
     FxDecalOverlay, FxDecalShell, FxProjectorLayer1Scroll, FxTextureCache,

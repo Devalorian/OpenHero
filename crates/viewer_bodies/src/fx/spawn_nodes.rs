@@ -10,14 +10,14 @@ use swtor_world::fx::{
 };
 use viewer::state::SharedInstall;
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 pub(super) fn spawn_dummy_node(
     commands: &mut Commands,
     inst: &mut FxInstance,
     d: &ResolvedDummy,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let mut parent_ent = d
@@ -200,7 +200,7 @@ pub(super) fn spawn_model_node(
     materials: &mut Assets<StandardMaterial>,
     distortion_materials: &mut Assets<crate::distortion::DistortionMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let mut parent_ent = m
@@ -806,7 +806,7 @@ pub(super) fn spawn_emitter_node(
     materials: &mut Assets<StandardMaterial>,
     soft_materials: &mut Assets<SoftParticleMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     children: &Query<&Children>,
     blades: &Query<&crate::driven::SaberBlade>,
@@ -1549,7 +1549,7 @@ pub(super) fn spawn_sub_fx_spawner(
     commands: &mut Commands,
     inst: &mut FxInstance,
     sp: &ResolvedSubFxSpawner,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     if !sp.name.is_empty() {

@@ -34,7 +34,7 @@ pub(crate) struct CreatorRequest;
 /// `--create` or `OPENHERO_CREATE=1` asks for the creator at start-up.
 pub(crate) fn ask_at_start(mut commands: Commands) {
     let flag = std::env::args().any(|a| a == "--create");
-    let env = std::env::var("OPENHERO_CREATE").is_ok_and(|v| v.trim() == "1");
+    let env = viewer::run_env::var("OPENHERO_CREATE").is_ok_and(|v| v.trim() == "1");
     if flag || env {
         commands.insert_resource(CreatorRequest);
     }
@@ -73,6 +73,31 @@ pub(crate) struct CreatorScreen {
     /// one was played.
     script: Vec<Move>,
     scripted_at: f32,
+    /// The camera looks away from the preview: SWTOR's creator shows only
+    /// its own art on its Allegiance page.
+    pub(crate) hidden: bool,
+    /// A look to dress instead of the model's: SWTOR's creator keeps its
+    /// own sliders (`swtor_world::pcs`).
+    pub(crate) record_override: Option<fmt_swtor::appearance::Record>,
+    /// The camera and its field of view, when the screen films from its
+    /// own stage marks (SWTOR's creator).
+    pub(crate) shot: Option<(Transform, f32)>,
+    /// Where the character stands, when not in the studio (SWTOR's creator
+    /// stands them on its stage marks in the front-end area).
+    pub(crate) stand: Option<Vec3>,
+}
+
+/// Whether the creator is SWTOR's own screen ([`crate::ccs`]), which
+/// drives the model itself and draws its own panel.
+pub(crate) fn swtor_screen() -> bool {
+    #[cfg(feature = "flash_hud")]
+    {
+        crate::ccs::active()
+    }
+    #[cfg(not(feature = "flash_hud"))]
+    {
+        false
+    }
 }
 
 /// `OPENHERO_CREATOR_MOVES`: moves for a run with no one at it, one every
@@ -105,6 +130,11 @@ fn scripted_moves() -> Vec<Move> {
 }
 
 impl CreatorScreen {
+    /// The look changed: dress the preview again once it settles.
+    pub(crate) fn touch(&mut self, now: f32) {
+        self.changed_at = Some(now);
+    }
+
     /// Where the camera stands: in front of the character, at its face or
     /// far enough back for the whole body. It looks a little to the left of
     /// the character, so the character stands right of centre, clear of the
@@ -115,15 +145,24 @@ impl CreatorScreen {
         // Checked on a headless shot, which showed the back of the head with
         // +Z.
         let toward_camera = Quat::from_rotation_y(-self.yaw + std::f32::consts::PI) * Vec3::NEG_Z;
-        let (height, distance) = match self.model.view {
-            View::Face => (self.head_height, 0.95),
-            View::Body => (self.head_height * 0.55, 3.2),
+        let (height, distance) = match (self.model.view, swtor_screen()) {
+            (View::Face, false) => (self.head_height, 0.95),
+            (View::Body, false) => (self.head_height * 0.55, 3.2),
+            // SWTOR's pages film the character in the middle: Origin from
+            // the head to below the knees, Customize the head and chest.
+            (View::Face, true) => (self.head_height - 0.3, 1.45),
+            (View::Body, true) => (self.head_height * 0.6, 2.5),
         };
         let distance = distance * self.zoom;
         let target = feet + Vec3::Y * height;
         let eye = target + toward_camera * distance;
+        if self.hidden {
+            // Away from the character, at the studio's dark wall.
+            return Transform::from_translation(eye).looking_at(eye + toward_camera, Vec3::Y);
+        }
         let right = (target - eye).normalize_or_zero().cross(Vec3::Y);
-        let aim = target - right * distance * 0.3;
+        let aside = if swtor_screen() { 0.0 } else { 0.3 };
+        let aim = target - right * distance * aside;
         Transform::from_translation(eye).looking_at(aim, Vec3::Y)
     }
 
@@ -206,7 +245,12 @@ pub(crate) fn update(
         return;
     };
     let mut outcome = Outcome::Stay;
-    let mut pressed = moves(&controls);
+    // SWTOR's screen moves the model itself.
+    let mut pressed = if swtor_screen() {
+        vec![]
+    } else {
+        moves(&controls)
+    };
     // A scripted move waits for the preview to catch up with the last one,
     // so a screenshot shows each step.
     if !screen.script.is_empty() && screen.changed_at.is_none() && now - screen.scripted_at >= 0.6 {
@@ -226,7 +270,9 @@ pub(crate) fn update(
             }
         }
     }
-    turn_and_zoom(g, screen, &controls, time.delta_secs());
+    if !swtor_screen() {
+        turn_and_zoom(g, screen, &controls, time.delta_secs());
+    }
 
     let settled = screen.changed_at.is_some_and(|at| now - at >= SETTLE);
     let saving = outcome == Outcome::Save;
@@ -250,6 +296,14 @@ pub(crate) fn update(
             close(&mut commands, g, &studio_entities);
             if let Some(pending) = pending_new_game.as_deref() {
                 let class = pending.0;
+                // A new character: it joins character select's list with its
+                // own copy of the look, and its story is saved as its own.
+                #[cfg(feature = "flash_hud")]
+                if let Some(look) = viewer_bodies::character_file()
+                    && let Some(id) = crate::charselect::register_created(&look, class)
+                {
+                    crate::story::set_toon(id);
+                }
                 commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
                 commands.insert_resource(crate::story::StoryTestRequest(class));
             }
@@ -325,7 +379,8 @@ fn open(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64),
     );
-    if let Some(path) = character_file().filter(|p| p.is_file()) {
+    // A new character in SWTOR's creator starts from the default face.
+    if let Some(path) = character_file().filter(|p| p.is_file() && !swtor_screen()) {
         match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|text| fmt_swtor::appearance::parse(&text).map_err(|e| e.to_string()))
@@ -363,6 +418,10 @@ fn open(
         zoom: 1.0,
         script: scripted_moves(),
         scripted_at: now,
+        hidden: swtor_screen(),
+        record_override: None,
+        shot: None,
+        stand: None,
     });
 }
 
@@ -478,7 +537,10 @@ fn dress(
     stores: &mut Stores,
     bodies: &Query<(Entity, &Body)>,
 ) {
-    let record = screen.model.record();
+    let record = screen
+        .record_override
+        .clone()
+        .unwrap_or_else(|| screen.model.record());
     let appearance = match record.appearance() {
         Ok(appearance) => appearance,
         Err(e) => {
@@ -579,9 +641,10 @@ fn save(
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&path, text));
     match written {
-        Ok(()) => g
-            .log
-            .push(format!("character creator: saved {}", path.display())),
+        Ok(()) => {
+            g.log
+                .push(format!("character creator: saved {}", path.display()));
+        }
         Err(e) => {
             g.log
                 .push(format!("character creator: {}: {e}", path.display()));

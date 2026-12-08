@@ -319,6 +319,7 @@ pub fn placeable_models(
                 scale: visual.scale,
                 rotation: placement_angles(turn),
                 model,
+                tint: None,
             });
         }
     }

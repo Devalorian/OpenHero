@@ -199,40 +199,7 @@ pub(super) fn start(
         font_swf.0.take(),
         shared,
     );
-    let saved_scale = game.menu.hud_scale_value();
-    if (saved_scale - 1.0).abs() > 0.001 {
-        thread.set_scale(f64::from(saved_scale));
-    }
-    // Ruffle keeps a render target at the size it first had, and one the
-    // HUD asks for before the host has drawn it is reserved at 64 by 64, so
-    // every later picture would be squeezed into that. The map targets are
-    // registered at their full sizes before the HUD's map windows load them:
-    // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
-    // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
-    for (address, width, height) in [
-        ("img://rtt_minimap", MINIMAP_SIZE, MINIMAP_SIZE),
-        ("img://rtt_worldmap", WORLDMAP_SIZE, WORLDMAP_SIZE),
-        ("img://rtt_smallmap", SMALLMAP_SIZE, SMALLMAP_SIZE),
-        (
-            "img://rtt_csheet_pc",
-            crate::portrait::VIRTUAL_ROOM_WIDTH,
-            crate::portrait::VIRTUAL_ROOM_HEIGHT,
-        ),
-        (
-            "img://rtt_legacydressingroom",
-            crate::portrait::VIRTUAL_ROOM_WIDTH,
-            crate::portrait::VIRTUAL_ROOM_HEIGHT,
-        ),
-    ] {
-        thread.set_dynamic_image(
-            address,
-            flash_hud::game::Image {
-                width,
-                height,
-                rgba: vec![0; (width * height * 4) as usize],
-            },
-        );
-    }
+    prime(&thread, &game);
     let image = images.add(blank(size.0, size.1));
     let nameplates_image = images.add(blank(size.0, size.1));
     if using_shared_gpu
@@ -279,62 +246,7 @@ pub(super) fn start(
     commands.insert_resource(SavedProfiles(saved.0));
     menubar_ui::setup_dock(&mut commands);
     bevy_char_sheet::setup_dock(&mut commands);
-    commands.insert_resource(Overlay {
-        thread,
-        image,
-        nameplates_image,
-        size,
-        pending_resize: None,
-        sent: Feed::default(),
-        shown: false,
-        nameplates_shown: false,
-        reported: false,
-        logged: None,
-        cursor: None,
-        held: false,
-        prefs_open: false,
-        dock_open: false,
-        frame_dock: flash_hud::PrefsDockState::default(),
-        frame_size: size,
-        bevy_char_sheet_enabled: false,
-        last_options: None,
-        last_options_hash: None,
-        last_dialog: flash_hud::dialog::DialogState::default(),
-        last_dialog_active: false,
-        last_hotkeys: std::array::from_fn(|_| String::new()),
-        hotkeys_dirty: true,
-        last_missions_hash: None,
-        last_char_sheet_key: None,
-        drag_source: None,
-        untracked_quests: std::collections::HashSet::new(),
-        player_xp: 0,
-        player_level: 1,
-        last_missions: Vec::new(),
-        last_map_info: flash_hud::panels::MapInfo::default(),
-        last_pos: None,
-        last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
-        char_sheet_open: false,
-        inventory_open: false,
-        mission_log_open: false,
-        abilities_open: false,
-        map_open: false,
-        layout_editor_open: false,
-        ship_open: false,
-        crew_skills_open: false,
-        inventory_init_sent: false,
-        area_map: None,
-        area_map_rx: None,
-        map_page: None,
-        minimap_zoom: MINIMAP_ZOOM_DEFAULT,
-        last_minimap: None,
-        panel_sync_due: None,
-        panel_sync_follow_up: None,
-        last_codex_area: None,
-        last_discipline_loadout: None,
-        area_map_notes: Vec::new(),
-        last_map_notes_hash: 0,
-        synthetic_mouse_until: None,
-    });
+    commands.insert_resource(Overlay::fresh(thread, image, nameplates_image, size));
 }
 
 /// Below this alpha (of 255) a HUD pixel counts as see-through, so a click
@@ -483,3 +395,126 @@ pub(super) fn show(
     }
 }
 
+impl Overlay {
+    /// A HUD nothing has been sent to yet.
+    fn fresh(
+        thread: HudThread,
+        image: Handle<Image>,
+        nameplates_image: Handle<Image>,
+        size: (u32, u32),
+    ) -> Self {
+        Overlay {
+            thread,
+            image,
+            nameplates_image,
+            size,
+            pending_resize: None,
+            sent: Feed::default(),
+            shown: false,
+            nameplates_shown: false,
+            reported: false,
+            logged: None,
+            cursor: None,
+            held: false,
+            prefs_open: false,
+            dock_open: false,
+            frame_dock: flash_hud::PrefsDockState::default(),
+            frame_size: size,
+            bevy_char_sheet_enabled: false,
+            last_options: None,
+            last_options_hash: None,
+            last_dialog: flash_hud::dialog::DialogState::default(),
+            last_dialog_active: false,
+            last_hotkeys: std::array::from_fn(|_| String::new()),
+            hotkeys_dirty: true,
+            last_missions_hash: None,
+            last_char_sheet_key: None,
+            drag_source: None,
+            untracked_quests: std::collections::HashSet::new(),
+            player_xp: 0,
+            player_level: 1,
+            last_missions: Vec::new(),
+            last_map_info: flash_hud::panels::MapInfo::default(),
+            last_pos: None,
+            last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
+            char_sheet_open: false,
+            inventory_open: false,
+            mission_log_open: false,
+            abilities_open: false,
+            map_open: false,
+            layout_editor_open: false,
+            ship_open: false,
+            crew_skills_open: false,
+            inventory_init_sent: false,
+            area_map: None,
+            area_map_rx: None,
+            map_page: None,
+            minimap_zoom: MINIMAP_ZOOM_DEFAULT,
+            last_minimap: None,
+            panel_sync_due: None,
+            panel_sync_follow_up: None,
+            last_codex_area: None,
+            last_discipline_loadout: None,
+            area_map_notes: Vec::new(),
+            last_map_notes_hash: 0,
+            synthetic_mouse_until: None,
+        }
+    }
+}
+
+/// What a new movie is given before anything else: the player's HUD scale
+/// and the render targets at their full sizes.
+fn prime(thread: &HudThread, game: &crate::Game) {
+    let saved_scale = game.menu.hud_scale_value();
+    if (saved_scale - 1.0).abs() > 0.001 {
+        thread.set_scale(f64::from(saved_scale));
+    }
+    // Ruffle keeps a render target at the size it first had, and one the
+    // HUD asks for before the host has drawn it is reserved at 64 by 64, so
+    // every later picture would be squeezed into that. The map targets are
+    // registered at their full sizes before the HUD's map windows load them:
+    // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
+    // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
+    for (address, width, height) in [
+        ("img://rtt_minimap", MINIMAP_SIZE, MINIMAP_SIZE),
+        ("img://rtt_worldmap", WORLDMAP_SIZE, WORLDMAP_SIZE),
+        ("img://rtt_smallmap", SMALLMAP_SIZE, SMALLMAP_SIZE),
+        (
+            "img://rtt_csheet_pc",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
+        (
+            "img://rtt_legacydressingroom",
+            crate::portrait::VIRTUAL_ROOM_WIDTH,
+            crate::portrait::VIRTUAL_ROOM_HEIGHT,
+        ),
+    ] {
+        thread.set_dynamic_image(
+            address,
+            flash_hud::game::Image {
+                width,
+                height,
+                rgba: vec![0; (width * height * 4) as usize],
+            },
+        );
+    }
+}
+
+/// Replaces the movie on screen with another of the game's root movies
+/// while the game runs: character select, the creator, or the HUD. The
+/// new movie starts from nothing, as at start-up, so everything the host
+/// keeps about what it sent is forgotten and sent again.
+pub(crate) fn change_root(world: &mut World, root: &'static str) {
+    let Some(old) = world.remove_resource::<Overlay>() else {
+        flash_hud::use_root(root);
+        return;
+    };
+    let Overlay { thread, image, nameplates_image, size, .. } = old;
+    thread.change_root(root);
+    if let Some(game) = world.get_resource::<crate::Game>() {
+        prime(&thread, game);
+    }
+    world.insert_resource(Overlay::fresh(thread, image, nameplates_image, size));
+    eprintln!("flash hud: now {root}");
+}

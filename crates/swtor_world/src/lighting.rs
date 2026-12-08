@@ -725,7 +725,7 @@ fn text_prop(instance: &area::Instance, id: u32) -> Option<String> {
 
 /// Every light an area's rooms place, in room order.
 pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(area_id);
     let bytes = files
         .read(&format!("{base}/area.dat"))
         .ok_or("area.dat is not in the install")??;
@@ -1174,7 +1174,7 @@ pub fn sky_anchor_from(parsed: &crate::areas::ParsedArea, room: &str) -> Option<
 /// its placed geometry. Skyscene models are shifted by `camera - anchor` so
 /// stars, planets and skies surround the player from any room.
 pub fn sky_anchor(install: &Install, area_id: &str, room: &str) -> Option<[f32; 3]> {
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(area_id);
     let bytes = install.read(&format!("{base}/area.dat"))?.ok()?;
     let area = area::read_area(&bytes).ok()?;
     let rbytes = install.read(&format!("{base}/{room}.dat"))?.ok()?;
@@ -1239,7 +1239,7 @@ pub fn of_area_from(
 }
 
 pub fn of_area(install: &Install, area_id: &str, named: Option<&str>) -> Result<Lighting, String> {
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(area_id);
     let bytes = install
         .read(&format!("{base}/area.dat"))
         .ok_or("area.dat is not in the install")?

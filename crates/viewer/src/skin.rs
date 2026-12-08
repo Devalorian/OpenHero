@@ -67,6 +67,12 @@ pub struct SkinMesh {
 #[derive(Resource, Default)]
 struct UpgradedSkins(HashMap<(AssetId<StandardMaterial>, [u32; 4]), Handle<SkinMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedSkins {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|(id, _), _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded skin fragment shader, `SkinMaterial` plugin, and the
 /// automatic upgrade system for tagged skin meshes.
 pub struct SkinPlugin;
@@ -76,7 +82,8 @@ impl Plugin for SkinPlugin {
         embedded_asset!(app, "skin.wgsl");
         app.add_plugins(MaterialPlugin::<SkinMaterial>::default())
             .init_resource::<UpgradedSkins>()
-            .add_systems(PostUpdate, upgrade_skin_materials);
+            .add_systems(PostUpdate, upgrade_skin_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedSkins>);
     }
 }
 

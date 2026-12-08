@@ -1000,7 +1000,7 @@ pub(crate) struct AreaChoice {
 /// What the run asked for at start-up, if anything: `OPENHERO_AREA`.
 /// `None` opens the area picker.
 pub(crate) fn start_choice() -> Option<AreaChoice> {
-    match std::env::var("OPENHERO_AREA") {
+    match viewer::run_env::var("OPENHERO_AREA") {
         Ok(id) if !id.trim().is_empty() => Some(AreaChoice {
             id: id.trim().to_string(),
             spawn: None,
@@ -1014,6 +1014,44 @@ pub(crate) fn start_choice() -> Option<AreaChoice> {
 /// geometry, and inside the 10,000 m far plane with room for a dome's own
 /// size.
 pub(crate) const SKY_DEPTH: f32 = 7000.0;
+
+/// A spot written as `x,y,z[,yaw]` (metres, degrees), as a saved
+/// character's place and `OPENHERO_SPAWN_AT` are, to arrive at.
+pub(crate) fn saved_spot(at: &str) -> Option<swtor_world::areas::TaxiPoint> {
+    let v: Vec<f32> = at
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    (v.len() >= 3).then(|| swtor_world::areas::TaxiPoint {
+        name: "saved spot".into(),
+        position: [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0],
+        rotation: [0.0, v.get(3).copied().unwrap_or(0.0), 0.0],
+    })
+}
+
+/// Starts a new character of `class` at their story's intro: where it
+/// starts is read on a worker behind a loading screen
+/// ([`story_start_progress`]), which then loads the area.
+pub(crate) fn begin_story(commands: &mut Commands, class: String) {
+    let camera = commands
+        .spawn((
+            Camera2d,
+            Camera {
+                order: 1,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            story::StoryWait,
+        ))
+        .id();
+    let screen = spawn_loading_screen(
+        commands,
+        camera,
+        format!("Reading the {} story...", swtor_world::story::words(&class)),
+    );
+    commands.entity(screen).insert(story::StoryWait);
+    commands.insert_resource(story::StoryStart { class, task: None });
+}
 
 pub(crate) fn choose_start(
     mut commands: Commands,
@@ -1031,47 +1069,50 @@ pub(crate) fn choose_start(
     if let Some(class) = story::requested_class()
         && open_or_shared_install(&mut commands, shared_install.as_deref()).is_some()
     {
-        let camera = commands
-            .spawn((
-                Camera2d,
-                Camera {
-                    order: 1,
-                    clear_color: ClearColorConfig::None,
-                    ..default()
-                },
-                story::StoryWait,
-            ))
-            .id();
-        let screen = spawn_loading_screen(
-            &mut commands,
-            camera,
-            format!("Reading the {} story...", swtor_world::story::words(&class)),
-        );
-        commands.entity(screen).insert(story::StoryWait);
-        commands.insert_resource(story::StoryStart { class, task: None });
+        begin_story(&mut commands, class);
         let _ = (shared_catalog, catalog_build, &mut index, &mut stories);
         return;
     }
     match start_choice() {
+        // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees) with no taxi
+        // named: start at exactly that spot, as a saved character resumes
+        // where they were.
+        Some(AreaChoice { id, spawn: None })
+            if viewer::run_env::var("OPENHERO_TAXI").is_err()
+                && viewer::run_env::var("OPENHERO_SPAWN_AT")
+                    .is_ok_and(|at| at.split(',').count() >= 3) =>
+        {
+            let spawn = saved_spot(&viewer::run_env::var("OPENHERO_SPAWN_AT").unwrap_or_default());
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
+        }
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
         Some(AreaChoice { id, spawn: None })
-            if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
+            if viewer::run_env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
         {
-            let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
-            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(|install| {
-                // The exact name first: "Jeditemple" is also part of
-                // "Gnarlsoutpost To Jeditemple".
-                let taxis = swtor_world::areas::taxi_points(&install, &id);
-                let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
-                let want = squash(&want);
-                let pick = taxis
-                    .iter()
-                    .position(|t| squash(&t.name) == want)
-                    .or_else(|| taxis.iter().position(|t| squash(&t.name).starts_with(&want)))
-                    .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
-                pick.map(|i| taxis[i].clone())
-            });
+            let want = viewer::run_env::var("OPENHERO_TAXI")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(
+                |install| {
+                    // The exact name first: "Jeditemple" is also part of
+                    // "Gnarlsoutpost To Jeditemple".
+                    let taxis = swtor_world::areas::taxi_points(&install, &id);
+                    let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
+                    let want = squash(&want);
+                    let pick = taxis
+                        .iter()
+                        .position(|t| squash(&t.name) == want)
+                        .or_else(|| {
+                            taxis
+                                .iter()
+                                .position(|t| squash(&t.name).starts_with(&want))
+                        })
+                        .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
+                    pick.map(|i| taxis[i].clone())
+                },
+            );
             if spawn.is_none() {
                 game.log.push(format!("no taxi point named like {want:?} in area {id}"));
             }
@@ -1080,14 +1121,21 @@ pub(crate) fn choose_start(
             let mut spawn = spawn;
             if let (Some(taxi), Some(turn)) = (
                 spawn.as_mut(),
-                std::env::var("OPENHERO_SPAWN_TURN").ok().and_then(|t| t.trim().parse::<f32>().ok()),
+                viewer::run_env::var("OPENHERO_SPAWN_TURN")
+                    .ok()
+                    .and_then(|t| t.trim().parse::<f32>().ok()),
             ) {
                 taxi.rotation[1] += turn;
             }
             // `OPENHERO_SPAWN_AT=x,y,z[,yaw]` (metres, degrees): start at that
             // spot instead of the taxi's, to look at one place.
-            if let (Some(taxi), Ok(at)) = (spawn.as_mut(), std::env::var("OPENHERO_SPAWN_AT")) {
-                let v: Vec<f32> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if let (Some(taxi), Ok(at)) =
+                (spawn.as_mut(), viewer::run_env::var("OPENHERO_SPAWN_AT"))
+            {
+                let v: Vec<f32> = at
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect();
                 if v.len() >= 3 {
                     taxi.position = [v[0] / 10.0, v[1] / 10.0, v[2] / 10.0];
                     if let Some(yaw) = v.get(3) {
@@ -1116,6 +1164,16 @@ pub(crate) fn begin_load(
     choice: AreaChoice,
     name: Option<&str>,
 ) {
+    begin_load_at(commands, drawn.count(), choice, name);
+}
+
+/// [`begin_load`] given the renderer's count of complete frames.
+pub(crate) fn begin_load_at(
+    commands: &mut Commands,
+    drawn: u32,
+    choice: AreaChoice,
+    name: Option<&str>,
+) {
     let title = match (&choice.spawn, name) {
         (Some(taxi), Some(name)) => format!("Loading {name} ({})...", taxi.name),
         (None, Some(name)) => format!("Loading {name}..."),
@@ -1136,7 +1194,7 @@ pub(crate) fn begin_load(
         .id();
     commands.insert_resource(choice);
     commands.insert_resource(AreaLoad {
-        drawn: drawn.count(),
+        drawn,
         since: std::time::Instant::now(),
     });
     spawn_loading_screen(commands, camera, title);
@@ -1199,8 +1257,10 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
     let waiting_catalog = world.contains_resource::<CatalogBuild>();
     let waiting_clips = world.contains_resource::<ClipsBuild>();
     let waiting_arm = world.contains_resource::<ArmBuild>();
-    let waiting_arm_ready =
-        world.contains_resource::<viewer::SharedInstall>() && !world.contains_resource::<ArmReady>();
+    // A later area of the run (`area_switch`) arms from the armory kept.
+    let waiting_arm_ready = world.contains_resource::<viewer::SharedInstall>()
+        && !world.contains_resource::<ArmReady>()
+        && !world.contains_resource::<crate::armory::Armory>();
     if waiting_catalog || waiting_clips || waiting_arm || waiting_arm_ready {
         if let Some(load) = world.get_resource::<AreaLoad>()
             && load.since.elapsed() >= std::time::Duration::from_secs(3)
@@ -1242,6 +1302,7 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
         load.since.elapsed().as_secs_f32()
     );
     world.remove_resource::<AreaLoad>();
+    crate::area_switch::remember_baseline(world);
     world.run_schedule(AreaStartup);
     if let Some(name) = world
         .get_resource::<AreaPlay>()
@@ -1403,6 +1464,11 @@ pub(crate) fn reveal_area(
     for entity in &screens {
         commands.entity(entity).despawn();
     }
+    if crate::area_switch::debug() {
+        commands.queue(|world: &mut bevy::ecs::world::World| {
+            crate::area_switch::report(world, "area shown")
+        });
+    }
 }
 
 /// and placed as the game places them, with each placement's rotation.
@@ -1536,7 +1602,10 @@ pub(crate) fn show_area(
                     parsed.0.area.paths.clone()
                 } else {
                     install
-                        .read(&format!("/resources/world/areas/{id}/area.dat"))
+                        .read(&format!(
+                            "{}/area.dat",
+                            swtor_world::areas::area_folder(&id)
+                        ))
                         .and_then(Result::ok)
                         .and_then(|bytes| fmt_swtor::area::read_area(&bytes).ok())
                         .map(|area| area.paths)
@@ -1661,54 +1730,55 @@ pub(crate) fn show_area(
                         .map(|p| p.get())
                         .unwrap_or(4)
                         .min(n_tiles.max(1));
-                    let built_tiles: Vec<(usize, Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
-                        if t_workers <= 1 || n_tiles <= 4 {
-                            terrain_tiles
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, t)| {
-                                    let (low, high) = t.bounds()?;
-                                    let bounds = Box3::new(low.to_array(), high.to_array());
-                                    let fine = t.to_mesh_lod(0);
-                                    let coarse = (!t.tile.lod_triangles.is_empty())
-                                        .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                                    Some((i, bounds, fine, coarse))
-                                })
-                                .collect()
-                        } else {
-                            let next = std::sync::atomic::AtomicUsize::new(0);
-                            std::thread::scope(|scope| {
-                                let mut handles = Vec::with_capacity(t_workers);
-                                for _ in 0..t_workers {
-                                    handles.push(scope.spawn(|| {
-                                        let mut out = Vec::new();
-                                        loop {
-                                            let i = next
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            if i >= n_tiles {
-                                                break;
-                                            }
-                                            let t = &terrain_tiles[i];
-                                            if let Some((low, high)) = t.bounds() {
-                                                let bounds =
-                                                    Box3::new(low.to_array(), high.to_array());
-                                                let fine = t.to_mesh_lod(0);
-                                                let coarse = (!t.tile.lod_triangles.is_empty())
-                                                    .then(|| {
-                                                        t.to_mesh_lod(t.tile.lod_triangles.len())
-                                                    });
-                                                out.push((i, bounds, fine, coarse));
-                                            }
-                                        }
-                                        out
-                                    }));
-                                }
-                                handles
-                                    .into_iter()
-                                    .flat_map(|h| h.join().unwrap_or_default())
-                                    .collect()
+                    let built_tiles: Vec<(
+                        usize,
+                        Box3,
+                        swtor_world::terrain::TerrainMesh,
+                        Option<swtor_world::terrain::TerrainMesh>,
+                    )> = if t_workers <= 1 || n_tiles <= 4 {
+                        terrain_tiles
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| {
+                                let (low, high) = t.bounds()?;
+                                let bounds = Box3::new(low.to_array(), high.to_array());
+                                let fine = t.to_mesh_lod(0);
+                                let coarse = (!t.tile.lod_triangles.is_empty())
+                                    .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+                                Some((i, bounds, fine, coarse))
                             })
-                        };
+                            .collect()
+                    } else {
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(t_workers);
+                            for _ in 0..t_workers {
+                                handles.push(scope.spawn(|| {
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let i =
+                                            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= n_tiles {
+                                            break;
+                                        }
+                                        let t = &terrain_tiles[i];
+                                        if let Some((low, high)) = t.bounds() {
+                                            let bounds = Box3::new(low.to_array(), high.to_array());
+                                            let fine = t.to_mesh_lod(0);
+                                            let coarse = (!t.tile.lod_triangles.is_empty())
+                                                .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+                                            out.push((i, bounds, fine, coarse));
+                                        }
+                                    }
+                                    out
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .flat_map(|h| h.join().unwrap_or_default())
+                                .collect()
+                        })
+                    };
                     let mut terrain_tris = 0usize;
                     let spawned_tiles = built_tiles.len();
                     let mut painted = 0usize;

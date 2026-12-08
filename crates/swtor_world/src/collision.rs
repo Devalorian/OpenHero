@@ -1809,6 +1809,7 @@ mod tests {
             scale: [1.0, 1.0, 1.0],
             rotation: [0.0, 0.0, 0.0],
             model: model.clone(),
+            tint: None,
         };
         // One model, placed twice: two floors, not one read twice.
         let collision = Collision::from_placed(&[placed(0.0), placed(20.0)]);
@@ -2241,6 +2242,7 @@ mod tests {
             rotation: [90.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             model,
+            tint: None,
         };
         let mut world = Collision::from_placed(&[placed]);
         world.add_triangles(floor(0.0, 10.0));
@@ -2359,6 +2361,7 @@ mod tests {
             position: [0.0, 2.0, 2.0],
             rotation: [90.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            tint: None,
             model,
         };
         let mut world = Collision::from_placed(&[placed]);

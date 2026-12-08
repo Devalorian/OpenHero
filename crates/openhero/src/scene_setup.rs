@@ -565,7 +565,7 @@ pub(crate) fn setup(
     // `show_area` builds the player's dressed body (defaulting to Vette) once
     // the install is open; the placeholder would otherwise stand in the same place.
     let dressed_player = area_mode
-        && !std::env::var("OPENHERO_PLAYER").is_ok_and(|value| {
+        && !viewer::run_env::var("OPENHERO_PLAYER").is_ok_and(|value| {
             let v = value.trim();
             v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off")
         });
@@ -833,6 +833,11 @@ pub(crate) fn light_focus(
     if let Some(screen) = creating.as_deref() {
         studio.facing = screen.yaw;
     }
+    // SWTOR's creator films from its stage marks with its own lighting.
+    studio.css = creating
+        .as_deref()
+        .and_then(|s| s.shot)
+        .map(|(t, _)| t.forward().as_vec3());
     let in_cutscene = cutscene.player_pose.is_some()
         || game
             .talk

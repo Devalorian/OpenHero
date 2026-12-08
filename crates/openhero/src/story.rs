@@ -97,7 +97,7 @@ impl StoryIndex {
 
 /// The class `OPENHERO_STORY` names, if any.
 pub(crate) fn requested_class() -> Option<String> {
-    std::env::var(STORY_ENV)
+    viewer::run_env::var(STORY_ENV)
         .ok()
         .map(|c| c.trim().to_ascii_lowercase())
         .filter(|c| !c.is_empty())
@@ -546,46 +546,76 @@ fn task_line(missions: &swtor_world::quests::Missions, quest: u64, step: i64) ->
         .unwrap_or_else(|| "(no line)".into())
 }
 
+/// The saved character this run plays (`OPENHERO_TOON=<id>`, or the one
+/// the creator just made), whose quest log and place are kept apart from
+/// the others' in `characters/`.
+static TOON: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+pub(crate) fn current_toon() -> Option<u32> {
+    TOON.lock().ok().and_then(|t| *t).or_else(|| {
+        viewer::run_env::var("OPENHERO_TOON")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
+pub(crate) fn set_toon(id: u32) {
+    if let Ok(mut t) = TOON.lock() {
+        *t = Some(id);
+    }
+}
+
+/// No saved character plays any more (back at character select).
+pub(crate) fn clear_toon() {
+    if let Ok(mut t) = TOON.lock() {
+        *t = None;
+    }
+    set_toon_name(None);
+}
+
+/// The name of the saved character being played, as the HUD shows it.
+static TOON_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_toon_name(name: Option<String>) {
+    if let Ok(mut n) = TOON_NAME.lock() {
+        *n = name;
+    }
+}
+
+/// The played character's name, when a saved character plays.
+pub(crate) fn toon_name() -> Option<String> {
+    TOON_NAME.lock().ok().and_then(|n| n.clone())
+}
+
+/// Where the quest log is kept: the character's own `characters/<id>.quests`
+/// when a saved character is played, else `quests.txt` beside the settings.
+pub(crate) fn quests_path() -> Option<std::path::PathBuf> {
+    let dir = input::settings_dir()?;
+    Some(match current_toon() {
+        Some(id) => dir.join("characters").join(format!("{id}.quests")),
+        None => dir.join("quests.txt"),
+    })
+}
+
 /// Writes the quest log beside the settings, as conversations read it.
 pub(crate) fn save_quests(game: &mut Game) {
-    let Some(dir) = input::settings_dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    if let Err(e) = std::fs::write(dir.join("quests.txt"), game.world.quests.to_text()) {
-        game.log.push(format!("quests.txt not saved: {e}"));
+    let Some(path) = quests_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, game.world.quests.to_text()) {
+        game.log.push(format!("{} not saved: {e}", path.display()));
     }
 }
 
-/// Starts a second viewer in the class's story and reports whether it did:
-/// the caller exits then, as the Bounty Hunter ship button does.
-pub(crate) fn restart_into(game: &mut Game, class: &str, player: Option<&str>) -> bool {
-    restart_into_with_creator(game, class, player, false)
-}
-
-/// Starts a second viewer in the class's story, optionally opening Character
-/// Creation first (`OPENHERO_CREATE=1`) before the class intro plays.
-pub(crate) fn restart_into_with_creator(
-    game: &mut Game,
-    class: &str,
-    player: Option<&str>,
-    open_creator: bool,
-) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            game.menu.note = format!("Could not find the viewer: {error}");
-            return false;
-        }
-    };
-    let mut command = std::process::Command::new(exe);
-    command.env(STORY_ENV, class);
-    command.env("OPENHERO_CLASS", class);
-    if open_creator {
-        command.env("OPENHERO_CREATE", "1");
-    } else {
-        command.env_remove("OPENHERO_CREATE");
-    }
+/// Starts the class's story in this run, with `player`'s look when given:
+/// the current area goes, and the story's start is read and loaded behind
+/// the loading screen, as a run started with `OPENHERO_STORY` does.
+pub(crate) fn start_in_process(commands: &mut Commands, game: &mut Game, class: &'static str, player: Option<&str>) {
+    viewer::run_env::set(STORY_ENV, class);
+    viewer::run_env::set("OPENHERO_CLASS", class);
     if let Some(record) = player {
-        command.env("OPENHERO_PLAYER", record);
+        viewer::run_env::set("OPENHERO_PLAYER", record);
     }
     // The story picks its own area and spot, and starts clean.
     for key in [
@@ -601,17 +631,12 @@ pub(crate) fn restart_into_with_creator(
         "OPENHERO_SHOT",
         "OPENHERO_SHOT_FRAME",
         "OPENHERO_APPEARANCE",
+        "OPENHERO_CREATE",
     ] {
-        command.env_remove(key);
+        viewer::run_env::remove(key);
     }
-    match command.spawn() {
-        Ok(_) => {
-            game.menu.note = format!("Starting the {} story...", story::words(class));
-            true
-        }
-        Err(error) => {
-            game.menu.note = format!("Could not start the viewer: {error}");
-            false
-        }
-    }
+    game.menu.note = format!("Starting the {} story...", story::words(class));
+    commands.queue(move |world: &mut World| {
+        crate::area_switch::switch_to_story(world, class.to_string());
+    });
 }

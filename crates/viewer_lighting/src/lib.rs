@@ -34,6 +34,11 @@ pub struct LightFocus(pub Option<(Vec3, bool)>);
 pub struct StudioLighting {
     pub active: bool,
     pub facing: f32,
+    /// Character-screen lighting: one directional key light and an ambient
+    /// light, with no fill or rim. Holds the camera's forward direction, with
+    /// the key coming from in front of the character, to the camera's left
+    /// and above.
+    pub css: Option<Vec3>,
 }
 
 /// The lighting systems that follow the camera. They run in the lighting
@@ -912,6 +917,26 @@ pub fn update_room_lighting(
                 params.blend = 0.0;
                 params.strength = 0.0;
             }
+        }
+        if let Some(forward) = studio.css {
+            let back = -forward.normalize_or(Vec3::NEG_Z);
+            let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+            let key_dir = back * 0.70 - right * 0.45 + Vec3::Y * 0.55;
+            if let Ok((_, mut ambient, ..)) = camera.single_mut() {
+                ambient.color = Color::srgb(0.62, 0.72, 0.95);
+                ambient.brightness = 260.0;
+            }
+            clear_color.0 = Color::srgb(0.01, 0.015, 0.03);
+            for (slot, mut light, mut transform) in &mut dir_lights {
+                if slot.0 == 0 {
+                    light.color = Color::srgb(1.0, 0.95, 0.88);
+                    light.illuminance = 2600.0;
+                    *transform = light_transform(key_dir);
+                } else {
+                    light.illuminance = 0.0;
+                }
+            }
+            return;
         }
         let turn = Quat::from_rotation_y(-studio.facing + std::f32::consts::PI);
         let key_dir = turn * Vec3::new(0.45, 0.55, 0.70);

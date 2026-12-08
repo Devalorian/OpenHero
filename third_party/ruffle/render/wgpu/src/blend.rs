@@ -74,6 +74,14 @@ pub enum TrivialBlend {
     Screen,
 }
 
+/// When set before the renderer is made, an `add` blend adds light only and
+/// leaves the target's coverage alone, as Scaleform draws it: an additive
+/// glow whose picture is opaque black around its light no longer covers a
+/// transparent target (the HUD over the 3D scene) in black. Off by default,
+/// which is Flash Player's way (OpenHero patch).
+pub static SCALEFORM_ADD_KEEPS_ALPHA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl TrivialBlend {
     pub fn blend_state(self) -> wgpu::BlendState {
         // out = <src_factor> * src <operation> <dst_factor> * dst
@@ -85,7 +93,15 @@ impl TrivialBlend {
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::Add,
                 },
-                alpha: wgpu::BlendComponent::OVER,
+                alpha: if SCALEFORM_ADD_KEEPS_ALPHA.load(std::sync::atomic::Ordering::Relaxed) {
+                    wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    }
+                } else {
+                    wgpu::BlendComponent::OVER
+                },
             },
             TrivialBlend::Screen => wgpu::BlendState {
                 color: wgpu::BlendComponent {

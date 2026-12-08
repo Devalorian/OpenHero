@@ -92,12 +92,12 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
+mod cast;
 #[cfg(unix)]
 mod control;
 mod creator;
 mod cursor_art;
 mod portrait;
-mod cast;
 #[allow(dead_code)]
 mod epp_runtime;
 mod spawner;
@@ -115,17 +115,22 @@ use viewer_lighting::*;
 use viewer_music::*;
 use viewer_talk::*;
 
+mod area_stream;
+mod area_switch;
+mod armory;
+#[cfg(feature = "flash_hud")]
+mod ccs;
+#[cfg(feature = "flash_hud")]
+mod charselect;
+mod combat_input;
+mod config;
 #[cfg(feature = "flash_hud")]
 mod flash;
 mod grass;
-mod loading_screen;
-mod main_menu;
-mod area_stream;
-mod armory;
-mod combat_input;
-mod config;
 mod harness;
 mod hud_bridge;
+mod loading_screen;
+mod main_menu;
 mod perf;
 mod scene_setup;
 
@@ -185,9 +190,13 @@ fn main() {
         return;
     }
 
+    // Before anything reads the environment: a plain run opens on
+    // character select, standing the last played character on their ship.
+    #[cfg(feature = "flash_hud")]
+    charselect::prepare();
     ship_demo();
     apply_defaults();
-    let shot = std::env::var("OPENHERO_SHOT").ok();
+    let shot = viewer::run_env::var("OPENHERO_SHOT").ok();
     let cmds = console_commands();
     let player_run = viewer::crash::PlayerRun::of(shot.is_some() || cmds.is_some());
     viewer::crash::dialog_on_lost_device(player_run);
@@ -263,6 +272,7 @@ fn main() {
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
+    .add_plugins(viewer::animated_uv::AnimatedUvPlugin)
     .add_plugins(viewer::force_ghost::ForceGhostPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
@@ -308,6 +318,7 @@ fn main() {
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
+    .init_resource::<area_switch::AreaGeneration>()
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
@@ -325,6 +336,7 @@ fn main() {
             scene_setup::sync_cinematic_light_data,
         ),
     )
+    .add_systems(Update, area_switch::cycle_for_testing)
     .add_systems(
         AreaStartup,
         (
@@ -545,7 +557,23 @@ fn main() {
     );
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
-        .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
+        .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud))
+        .init_resource::<charselect::CharSelect>()
+        .add_systems(
+            Update,
+            (charselect::feed, charselect::act, charselect::shot, charselect::script).chain().in_set(Stage::Hud),
+        )
+        .add_systems(Update, (ccs::open, ccs::typing, ccs::act, ccs::script).chain().in_set(Stage::Hud))
+        .add_systems(Update, ccs::film.before(sync))
+        .add_systems(Update, ccs::preview.before(sync))
+        .add_systems(Update, ccs::crawl)
+        .add_systems(Update, ccs::scene_tint)
+        .add_systems(Update, charselect::hold_still.before(sync))
+        .add_systems(Update, charselect::theme.before(MusicSet))
+        .add_systems(Update, charselect::autosave)
+        .add_systems(Update, charselect::logout_after)
+        .add_systems(Update, charselect::back_to_select.run_if(resource_exists::<charselect::BackToSelect>))
+        .add_systems(Update, charselect::frame.after(sync).in_set(Stage::World));
     #[cfg(unix)]
     if let Some(socket_path) = control::socket_path_from_env() {
         app.add_plugins(control::ControlPlugin { socket_path });
@@ -564,8 +592,13 @@ fn main() {
         ))
         .add_systems(Last, log_draw_stats);
     }
+    // `OPENHERO_TALK_PICKS` answers conversations in any run with no one at
+    // the window (a story run's intro too), not only a screenshot run's.
+    if shot.is_none() && std::env::var_os("OPENHERO_TALK_PICKS").is_some() {
+        app.add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
+    }
     if let Some(path) = shot {
-        let at = std::env::var("OPENHERO_SHOT_FRAME")
+        let at = viewer::run_env::var("OPENHERO_SHOT_FRAME")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(420);
@@ -586,7 +619,7 @@ fn main() {
         .add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
     }
     if std::env::args().any(|a| a == "--demo")
-        || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
+        || viewer::run_env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
     {
         app.init_resource::<Demo>().add_systems(
             Update,

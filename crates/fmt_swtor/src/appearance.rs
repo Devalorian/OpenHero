@@ -237,6 +237,15 @@ fn slot_type_number(value: &Value) -> Option<String> {
 /// hue and nothing to draw, and a body type leaves some slots empty on
 /// purpose. Such an entry answers `None` rather than failing the record,
 /// because one empty slot must not cost the look every other slot it has.
+/// One slot from a record that is a slot on its own, such as an `ipp.`
+/// item appearance (the creator's preview gear names these): `None` when it
+/// has no model, or its type is not one of [`SLOT_TYPES`].
+pub fn slot_record(fields: &Fields) -> Option<Slot> {
+    struct NoNames;
+    impl Names for NoNames {}
+    read_slot(&fields.fields, None, &NoNames).ok().flatten()
+}
+
 fn read_slot(
     fields: &[Field],
     key: Option<&Value>,
@@ -1337,6 +1346,34 @@ mod tests {
             field(SLOT_HUE_PRIMARY, Value::Int(1_000_696)),
             field(SLOT_HUE_SECONDARY, Value::Int(1_000_701)),
         ])
+    }
+
+    #[test]
+    fn an_item_appearance_is_one_slot_of_its_own() {
+        // `ipp.ccs.smu.feet`: a numbered slot type (2, boots), a model, a
+        // material, an attachment and two dyes.
+        let ipp = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                field(SLOT_TYPE, Value::Enum(2)),
+                field(SLOT_MODEL, Value::Int(1_005_291)),
+                field(SLOT_MATERIAL, Value::Int(1_105_588)),
+                field(SLOT_ATTACHMENTS, Value::List(vec![Value::Int(1_005_292)])),
+                field(SLOT_HUE_PRIMARY, Value::Int(1_000_787)),
+            ],
+        };
+        let slot = slot_record(&ipp).unwrap();
+        assert_eq!(slot.slot, "boot");
+        assert_eq!(slot.model, 1_005_291);
+        assert_eq!(slot.material, Some(1_105_588));
+        assert_eq!(slot.attachments, vec![1_005_292]);
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![field(SLOT_TYPE, Value::Enum(2))],
+        };
+        assert!(slot_record(&empty).is_none());
     }
 
     #[test]

@@ -105,6 +105,7 @@ pub struct AnimatedMaterial {
 pub fn decode_named_maps(install: &Install, name: &str) -> swtor_world::materials::Library {
     let mut library = swtor_world::materials::Library::with_budget(TEXEL_BUDGET);
     library.set_prefer_gpu_textures(true);
+    let (name, _) = swtor_world::areas::split_tint(name);
     if let Some(path) = fmt_swtor::mat::install_path(name) {
         library.capped_maps_dyed(install, &path, PROP_MAX_SIDE, swtor_world::materials::Maps::All, None);
     }
@@ -189,7 +190,9 @@ impl Library {
         }
     }
 
-    /// The material a model names, at a prop's cap.
+    /// The material a model names, at a prop's cap. A name carrying its
+    /// placement's colour ([`swtor_world::areas::tinted_material`]) is a
+    /// layered effect drawn in that colour: a material of its own.
     pub fn named(
         &mut self,
         install: &Install,
@@ -197,8 +200,72 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        let path = fmt_swtor::mat::install_path(name)?;
-        self.capped(install, &path, PROP_MAX_SIDE, materials, images)
+        let (base_name, tint) = swtor_world::areas::split_tint(name);
+        let path = fmt_swtor::mat::install_path(base_name)?;
+        let base = self.capped(install, &path, PROP_MAX_SIDE, materials, images)?;
+        let Some(tint) = tint else {
+            return Some(base);
+        };
+        if let Some(Some(made)) = self.materials.get(name) {
+            return Some(made.clone());
+        }
+        let Some(mut layered) = crate::animated_uv::layered(base.id()) else {
+            return Some(base);
+        };
+        let own = materials.get(base.id())?.clone();
+        let handle = materials.add(own);
+        layered.ext.uniform.flat = Vec4::from_array(tint);
+        crate::animated_uv::register(handle.id(), layered);
+        self.materials
+            .insert(name.to_string(), Some(handle.clone()));
+        Some(handle)
+    }
+
+    /// The extension that draws a layered `AnimatedUV` effect. Its layers
+    /// are read as stored, not decoded from sRGB, because the layered blend
+    /// works on the raw values (layer 1 is centred on a mid grey).
+    fn layered_ext(
+        &mut self,
+        layers: &swtor_world::materials::Layers,
+        images: &mut Assets<Image>,
+    ) -> crate::animated_uv::AnimatedUvExt {
+        let p = &layers.params;
+        let v = |a: [f32; 4]| Vec4::from_array(a);
+        crate::animated_uv::AnimatedUvExt {
+            uniform: crate::animated_uv::AnimatedUvUniform {
+                tint0: v(p.tints[0]),
+                tint1: v(p.tints[1]),
+                tint2: v(p.tints[2]),
+                hue0: v(p.hues[0]),
+                hue1: v(p.hues[1]),
+                flat: Vec4::ONE,
+                scroll01: Vec4::new(
+                    p.scrolls[0][0],
+                    p.scrolls[0][1],
+                    p.scrolls[1][0],
+                    p.scrolls[1][1],
+                ),
+                scroll2: Vec4::new(
+                    p.scrolls[2][0],
+                    p.scrolls[2][1],
+                    if layers.fresnel.is_some() { 1.0 } else { 0.0 },
+                    0.0,
+                ),
+                bloom: Vec4::new(p.bloom[0], p.bloom[1], 0.0, 0.0),
+            },
+            layer1: layers
+                .layer1
+                .as_ref()
+                .map(|d| self.image(d, images, true, None)),
+            layer2: layers
+                .layer2
+                .as_ref()
+                .map(|d| self.image(d, images, true, None)),
+            fresnel: layers
+                .fresnel
+                .as_ref()
+                .map(|d| self.image(d, images, true, None)),
+        }
     }
 
     /// The material at an install path, at a head's cap, which is how an
@@ -552,6 +619,10 @@ impl Library {
                 }
             }
             let handle = materials.add(out);
+            if let Some(layers) = &resolved.layers {
+                let ext = self.layered_ext(layers, images);
+                crate::animated_uv::register(handle.id(), crate::animated_uv::Layered { ext });
+            }
             if is_eye {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Eye);

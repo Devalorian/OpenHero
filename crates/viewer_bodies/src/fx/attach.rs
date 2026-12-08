@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use play::EntityId;
 use swtor_world::fx::{AttachTarget, EmitterShape, ResolvedEmitter};
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 pub(super) fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
@@ -84,7 +84,7 @@ pub(super) fn find_attach(
     bone: &str,
     caster: EntityId,
     target_id: Option<EntityId>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) -> Option<(Vec3, Option<Entity>, Entity, Quat)> {
     let want = match target {
@@ -214,7 +214,7 @@ pub(super) fn fx_log_enabled() -> bool {
 pub(super) fn facing_toward_target(
     from: Vec3,
     inst: &FxInstance,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     fallback: Quat,
 ) -> Quat {

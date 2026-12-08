@@ -3014,3 +3014,35 @@ pub fn upload_file<'gc>(
 /// Flash Player's order.
 pub static SCALEFORM_LOAD_ORDER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// When set, a clip's bounds (its `_width` and `_height`) leave out children
+/// that are not visible, as Scaleform measures them. Off by default, which is
+/// Flash Player's way: an invisible child still counts.
+pub static SCALEFORM_VISIBLE_BOUNDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// When set, a cached (filtered) group whose content all blends additively
+/// is composited additively, as Scaleform draws it. Off by default, which is
+/// Flash Player's way: the group is laid over the scene normally.
+pub static SCALEFORM_ADDITIVE_GROUPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// When set, a shape or clip blended `Multiply` is not drawn: its factor,
+/// `lerp(1, colour, alpha)` of white through its colour transform, is
+/// multiplied into [`SCALEFORM_MULTIPLY_TINT`] for the host to apply to the
+/// scene under the movie. Scaleform draws straight over the game's frame,
+/// so a multiply tints it; a movie drawn alone onto a transparent layer
+/// has nothing under it to multiply. Off by default.
+pub static SCALEFORM_MULTIPLY_TO_HOST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The last frame's multiply factor (linear 0..1 in the movie's gamma
+/// space, red, green, blue), `None` when nothing multiplied. Written by the
+/// renderer each frame while [`SCALEFORM_MULTIPLY_TO_HOST`] is set.
+pub static SCALEFORM_MULTIPLY_TINT: std::sync::Mutex<Option<[f32; 3]>> =
+    std::sync::Mutex::new(None);
+
+/// The multiply factor of the frame being drawn, published to
+/// [`SCALEFORM_MULTIPLY_TINT`] when it is done.
+pub static SCALEFORM_MULTIPLY_PENDING: std::sync::Mutex<Option<[f32; 3]>> =
+    std::sync::Mutex::new(None);

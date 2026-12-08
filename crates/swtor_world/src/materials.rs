@@ -40,7 +40,7 @@ pub fn area_environment_blends(
     install: &tor_vfs::Install,
     area_id: &str,
 ) -> (Vec<EnvironmentBlend>, Vec<usize>) {
-    let path = format!("/resources/world/areas/{area_id}/area.dat");
+    let path = format!("{}/area.dat", crate::areas::area_folder(area_id));
     let Some(Ok(dat)) = install.read(&path) else {
         return (Vec::new(), Vec::new());
     };
@@ -712,6 +712,8 @@ pub struct Resolved {
     pub reflection_blur: f32,
     /// `ReflectionSpecInfluence` scalar from `.mat` (1.0 default).
     pub reflection_spec: f32,
+    /// An `AnimatedUV` effect's other layers, when it has them.
+    pub layers: Option<Layers>,
     /// Colour tint applied to `base_color` (from `animTexTint0` on `AnimatedUV`
     /// displays, white otherwise).
     pub tint: [f32; 4],
@@ -739,6 +741,16 @@ pub struct Resolved {
     /// the install has no `.tex` there, and the map then repeats and filters
     /// linearly on both axes the way every texture did before.
     pub sampler: Option<SamplerSpec>,
+}
+
+/// An `AnimatedUV` effect's layers beyond its diffuse, decoded
+/// ([`mat::Material::anim_layers`]). A texture the install lacks is `None`.
+#[derive(Debug)]
+pub struct Layers {
+    pub layer1: Option<Arc<Decoded>>,
+    pub layer2: Option<Arc<Decoded>>,
+    pub fresnel: Option<Arc<Decoded>>,
+    pub params: mat::AnimLayers,
 }
 
 /// One run's resolved materials and decoded textures, by file and cap, so a
@@ -1130,7 +1142,27 @@ impl Library {
         } else {
             None
         };
+        // An effect that draws more than its diffuse (a light's fog, a god
+        // ray) blends its layers in its own shader, which scrolls each.
+        let layers = material.anim_layers().map(|params| Layers {
+            layer1: self.raw(files, &params.layer1, max_side),
+            layer2: params
+                .layer2
+                .as_deref()
+                .and_then(|p| self.raw(files, p, max_side)),
+            fresnel: params
+                .fresnel
+                .as_deref()
+                .and_then(|p| self.raw(files, p, max_side)),
+            params,
+        });
+        let (uv_scroll, uv_rotation) = if layers.is_some() {
+            (None, None)
+        } else {
+            (uv_scroll, uv_rotation)
+        };
         Some(Arc::new(Resolved {
+            layers,
             path: path.to_string(),
             cap: max_side,
             shader,

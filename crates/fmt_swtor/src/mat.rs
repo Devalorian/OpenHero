@@ -551,6 +551,51 @@ impl Material {
         matches!(&self.alpha_mode, AlphaMode::Other(kind) if kind.eq_ignore_ascii_case("multiply"))
     }
 
+    /// The layers of an `AnimatedUV` effect (a light's fog, a god ray, a
+    /// starry sky) that draws more than its diffuse: `AnimatedTexture1`
+    /// and `AnimatedTexture2`, each with its own tint and scroll, and the
+    /// `FresnelGradient` between `animFresnelHue0` and `animFresnelHue1`.
+    /// `None` for one that names no `AnimatedTexture1` (a plain screen).
+    pub fn anim_layers(&self) -> Option<AnimLayers> {
+        if !self.is(&["AnimatedUV"]) {
+            return None;
+        }
+        let layer1 = full_path(self.texture("AnimatedTexture1")?);
+        let scroll = |n: usize| {
+            self.uv_pair(&format!("animTexUVScrollSpeed{n}"))
+                .unwrap_or([0.0, 0.0])
+        };
+        // `animTexTint1` is one number (a strength), the others colours.
+        let tint1 = self
+            .vector::<4>("animTexTint1", 1.0)
+            .map(
+                |v| match self.input("animTexTint1").and_then(|i| i.value.numbers()) {
+                    Some(n) if n.len() == 1 => [v[0]; 4],
+                    _ => v,
+                },
+            )
+            .unwrap_or([1.0; 4]);
+        Some(AnimLayers {
+            layer1,
+            layer2: self.texture("AnimatedTexture2").map(full_path),
+            fresnel: self.texture("FresnelGradient").map(full_path),
+            tints: [
+                self.vector::<4>("animTexTint0", 1.0).unwrap_or([1.0; 4]),
+                tint1,
+                self.vector::<4>("animTexTint2", 1.0)
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            ],
+            scrolls: [scroll(0), scroll(1), scroll(2)],
+            hues: [
+                self.vector::<4>("animFresnelHue0", 1.0).unwrap_or([1.0; 4]),
+                self.vector::<4>("animFresnelHue1", 1.0).unwrap_or([1.0; 4]),
+            ],
+            bloom: self
+                .vector::<2>("BloomMaterialParams", 0.0)
+                .unwrap_or([1.0, 0.0]),
+        })
+    }
+
     /// Animated-screen settings for `AnimatedUV` materials: tint colour, UV
     /// scroll velocity (cycles per second), and bloom gain.
     pub fn anim_uv(&self) -> Option<AnimUv> {
@@ -899,6 +944,27 @@ pub struct SurfacePalette {
     pub metallic_specular: [f32; 3],
 }
 
+/// The layers of an `AnimatedUV` effect ([`Material::anim_layers`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimLayers {
+    /// `AnimatedTexture1`'s install path.
+    pub layer1: String,
+    pub layer2: Option<String>,
+    pub fresnel: Option<String>,
+    /// `animTexTint0` (the diffuse's), `animTexTint1` (a strength, written
+    /// out to all four), `animTexTint2`.
+    pub tints: [[f32; 4]; 3],
+    /// Each texture's scroll, in repeats a second.
+    pub scrolls: [[f32; 2]; 3],
+    /// The colours the fresnel gradient runs between.
+    pub hues: [[f32; 4]; 2],
+    /// `BloomMaterialParams`' first two numbers: how much of its colour the
+    /// game draws on screen and how much into the bloom it blurs and adds
+    /// (`0, 2` on a light's fog, which shows only as glow; `0.35, 0` on a
+    /// sky).
+    pub bloom: [f32; 2],
+}
+
 /// Settings for an `AnimatedUV` screen or hologram material.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimUv {
@@ -1040,6 +1106,40 @@ pub struct Recolour {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A light's fog, made here in the shape of `standard_light_fog_box_suv`.
+    const FOG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Material>
+  <Derived>AnimatedUV</Derived>
+  <AlphaMode>Add</AlphaMode>
+  <input><semantic>DiffuseMap</semantic><type>texture</type><value>\art\fx\texture\gradient\edge</value></input>
+  <input><semantic>AnimatedTexture1</semantic><type>texture</type><value>\art\fx\texture\smoke\fog</value></input>
+  <input><semantic>AnimatedTexture2</semantic><type>texture</type><value>\art\fx\texture\wave</value></input>
+  <input><semantic>animTexTint1</semantic><type>float</type><value>1.64</value></input>
+  <input><semantic>animTexTint2</semantic><type>vector4</type><value>1,1,1,0.85</value></input>
+  <input><semantic>animTexUVScrollSpeed1</semantic><type>uvscale</type><value>0.15,-0.65</value></input>
+  <input><semantic>animFresnelHue1</semantic><type>vector4</type><value>0,0,0,1</value></input>
+</Material>"#;
+
+    #[test]
+    fn an_effect_reads_its_layers() {
+        let m = Material::read(FOG).unwrap();
+        let l = m.anim_layers().unwrap();
+        assert_eq!(l.layer1, "resources/art/fx/texture/smoke/fog.dds");
+        assert_eq!(
+            l.layer2.as_deref(),
+            Some("resources/art/fx/texture/wave.dds")
+        );
+        assert_eq!(l.fresnel, None);
+        assert_eq!(l.tints[0], [1.0; 4]);
+        assert_eq!(l.tints[1], [1.64; 4]);
+        assert_eq!(l.tints[2], [1.0, 1.0, 1.0, 0.85]);
+        assert_eq!(l.scrolls, [[0.0, 0.0], [0.15, -0.65], [0.0, 0.0]]);
+        assert_eq!(l.hues, [[1.0; 4], [0.0, 0.0, 0.0, 1.0]]);
+        assert_eq!(l.bloom, [1.0, 0.0]);
+        // The diffuse stays the gradient.
+        assert_eq!(m.diffuse(), Some(r"\art\fx\texture\gradient\edge"));
+    }
 
     /// A head material made here, in the shape the wiki shows.
     const HEAD: &str = r#"<?xml version="1.0" encoding="utf-8"?>

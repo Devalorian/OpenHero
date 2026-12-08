@@ -8,7 +8,21 @@ fn main() {
     let path = std::env::args().nth(1).expect("usage: model_info <path>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
-    let model = swtor_world::areas::read_model(&install, &path).expect("model");
+    // A 16-hex-digit file hash reads a model whose path is not known.
+    let model = match u64::from_str_radix(&path, 16)
+        .ok()
+        .filter(|_| path.len() == 16)
+    {
+        Some(hash) => fmt_swtor::gr2::read(
+            &install
+                .read_hash(hash)
+                .expect("not in the install")
+                .expect("read"),
+        )
+        .expect("model")
+        .into(),
+        None => swtor_world::areas::read_model(&install, &path).expect("model"),
+    };
     println!("materials: {:?}", model.materials);
     println!("bounds: {:?} .. {:?}", model.bounds.min, model.bounds.max);
     for m in &model.meshes {

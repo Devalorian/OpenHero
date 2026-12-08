@@ -64,7 +64,7 @@ pub fn stage_asset_fqn(path: &str) -> Option<String> {
 /// Reads every placed `.stg` instance in an area's rooms.
 pub fn area_stages(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<PlacedStage>, String> {
     use fmt_swtor::area::{read_area, read_room};
-    let base = format!("/resources/world/areas/{area_id}");
+    let base = crate::areas::area_folder(area_id);
     let bytes = install
         .read(&format!("{base}/area.dat"))
         .ok_or("area.dat is not in the install")?
@@ -196,8 +196,10 @@ impl Easing {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::EaseIn => t * t,
-            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            // Cubic, as the engine's EASE_IN and EASE_OUT camera curves are
+            // (docs/CUTSCENE-SPEC.md).
+            Self::EaseIn => t * t * t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
             Self::EaseInOut => t * t * (3.0 - 2.0 * t),
         }
     }
@@ -1187,6 +1189,13 @@ impl Director {
                         primary_placed = true;
                         self.npc_pose = pose;
                     }
+                    // A caller the group puts on a holocall (`Cell (Personal
+                    // Holocall)`) is seen as a hologram while it lasts; one
+                    // there in person is not.
+                    events.push(CutsceneEvent::HologramMode {
+                        target: target.clone(),
+                        enabled: group.is_hologram(*npc),
+                    });
                     events.push(CutsceneEvent::PlaceActor { target, pose });
                 }
             }
@@ -1986,6 +1995,8 @@ mod tests {
                         mark: "NPC1".into(),
                     },
                 )],
+                holocalls: vec![],
+                postures: vec![],
             }],
             ..Default::default()
         };

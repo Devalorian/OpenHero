@@ -660,12 +660,12 @@ pub fn step_fx_instances(
     mut sound_queue: ResMut<FxSoundQueue>,
     mut images: ResMut<Assets<Image>>,
     cameras: Query<(&GlobalTransform, Option<&Projection>), With<Camera3d>>,
-    bodies: Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: Query<&GlobalTransform>,
     children: Query<&Children>,
     blades: Query<&crate::driven::SaberBlade>,
     mut node_transforms: Query<&mut Transform, With<FxNode>>,
-    mut instances: Query<(Entity, &mut FxInstance)>,
+    mut instances: Query<(Entity, &mut FxInstance, Has<FxStopNow>)>,
 ) {
     let dt = time.delta_secs();
     let (cam_pos, cam_fov) = cameras
@@ -708,7 +708,7 @@ pub fn step_fx_instances(
     let oracle_events = oracle.drain_events();
     if !oracle_events.is_empty() {
         for ev in &oracle_events {
-            for (_, mut inst) in &mut instances {
+            for (_, mut inst, _) in &mut instances {
                 if inst.owner_caster == ev.caster && inst.ability == ev.ability {
                     match ev.kind {
                         crate::projectile_oracle::ProjectileTriggerKind::Collide => {
@@ -727,9 +727,17 @@ pub fn step_fx_instances(
     }
     let quad = cache.quad_mesh(&mut meshes);
 
-    for (inst_entity, mut inst) in &mut instances {
+    for (inst_entity, mut inst, stop_now) in &mut instances {
         let prev_age = inst.age;
         inst.age += dt;
+        // `stop_world_fx`: end it now, as a timeout would, so its stop
+        // effects and sounds play and its pieces go with it.
+        if stop_now {
+            commands.entity(inst_entity).remove::<FxStopNow>();
+            if !inst.stopping {
+                inst.max_age = inst.max_age.min(inst.age);
+            }
+        }
         // Fire mid-ability `epp` weapon draw/stow/toggle events at their scheduled delay.
         for &(wkind, delay) in &inst.spec.weapon_events {
             if prev_age <= delay && inst.age > delay {
@@ -2203,15 +2211,127 @@ pub fn step_fx_instances(
 /// Starts an effect at a place in the world, on no unit: a cutscene's
 /// `Play VFX` on an actor the sim does not hold. Answers its entity, so the
 /// scene's `Stop Character VFX` can end it.
+///
+/// An effect whose master group has no timeout runs until it is stopped
+/// ([`stop_world_fx`]): the holocom's loop and a ship's engine wash play
+/// for as long as the scene keeps them. One with a timeout keeps it whole.
 pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Entity {
-    spawn_sub_fx_instance(
+    let run_time = until_stopped(&fx);
+    spawn_fx_instance(
         commands,
         Arc::new(fx),
         EntityId(u32::MAX),
         None,
         AbilityId(0),
         at,
+        run_time,
     )
+}
+
+/// How long a scene's effect runs: its master timeout, or until stopped.
+fn until_stopped(fx: &ResolvedFx) -> f32 {
+    if fx.master_timeout > 0.0 {
+        fx.master_timeout
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// The id an effect finds a body by: every [`Body`]'s sim id
+/// ([`mirror_body_ids`]), and one a cutscene gives an actor the sim does not
+/// hold, so its effects can sit on its bones and follow it.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FxId(pub EntityId);
+
+/// Keeps each body's [`FxId`] the same as its [`Body`], as a body is dressed
+/// or the player's moves to another model.
+pub fn mirror_body_ids(
+    mut commands: Commands,
+    changed: Query<(Entity, &Body), Changed<Body>>,
+    mut removed: RemovedComponents<Body>,
+) {
+    for entity in removed.read() {
+        if let Ok(mut e) = commands.get_entity(entity) {
+            e.remove::<FxId>();
+        }
+    }
+    for (entity, body) in &changed {
+        commands.entity(entity).insert(FxId(body.0));
+    }
+}
+
+/// Ids for cutscene actors the sim does not hold, counted down from the
+/// top so they never meet a sim unit's.
+static NEXT_ACTOR_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+
+/// The [`FxId`] effects use for `actor`: its body's sim id when it has one,
+/// else a fresh one given to it now.
+pub fn actor_fx_id(commands: &mut Commands, actor: Entity, body: Option<&Body>) -> EntityId {
+    match body {
+        Some(body) => body.0,
+        None => {
+            let id = EntityId(NEXT_ACTOR_ID.fetch_sub(1, std::sync::atomic::Ordering::Relaxed));
+            commands.entity(actor).insert(FxId(id));
+            id
+        }
+    }
+}
+
+/// Starts an effect on an actor, as a cutscene's `Play VFX` does: its
+/// nodes sit on the actor's bones and move with it. Runs as long as
+/// [`spawn_world_fx`] says.
+pub fn spawn_actor_fx(commands: &mut Commands, fx: ResolvedFx, actor: EntityId) -> Entity {
+    spawn_on_actor(commands, fx, actor, None)
+}
+
+/// Starts an effect on an actor aimed at `target` (another [`FxId`]): what
+/// the effect places on its target, such as the end of a lightning arc,
+/// lands there. A character creator's style preview casts at a point in
+/// front of the character this way.
+pub fn spawn_actor_fx_at(
+    commands: &mut Commands,
+    fx: ResolvedFx,
+    actor: EntityId,
+    target: EntityId,
+) -> Entity {
+    spawn_on_actor(commands, fx, actor, Some(target))
+}
+
+fn spawn_on_actor(
+    commands: &mut Commands,
+    fx: ResolvedFx,
+    actor: EntityId,
+    target: Option<EntityId>,
+) -> Entity {
+    let run_time = until_stopped(&fx);
+    let entity = spawn_fx_instance(
+        commands,
+        Arc::new(fx),
+        actor,
+        target,
+        AbilityId(0),
+        Vec3::ZERO,
+        run_time,
+    );
+    commands.entity(entity).queue(|mut e: EntityWorldMut| {
+        if let Some(mut inst) = e.get_mut::<FxInstance>() {
+            inst.anchor_override = None;
+            inst.ground_pos = None;
+        }
+    });
+    entity
+}
+
+/// Marks a running effect to end on its next step, as its timeout would:
+/// a cutscene's `Stop Character VFX`, or the scene closing.
+#[derive(Component)]
+pub struct FxStopNow;
+
+/// Ends an effect [`spawn_world_fx`] started (see [`FxStopNow`]). Unlike
+/// despawning it, its pieces and looping sounds end with it.
+pub fn stop_world_fx(commands: &mut Commands, effect: Entity) {
+    commands.entity(effect).try_insert(FxStopNow);
 }
 
 pub(super) fn spawn_sub_fx_instance(
@@ -2222,12 +2342,24 @@ pub(super) fn spawn_sub_fx_instance(
     ability: AbilityId,
     anchor: Vec3,
 ) -> Entity {
-    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let run_time = if sub_fx.master_timeout > 0.0 {
         sub_fx.master_timeout.clamp(0.5, 4.0)
     } else {
         1.5
     };
+    spawn_fx_instance(commands, sub_fx, caster, target, ability, anchor, run_time)
+}
+
+fn spawn_fx_instance(
+    commands: &mut Commands,
+    sub_fx: Arc<ResolvedFx>,
+    caster: EntityId,
+    target: Option<EntityId>,
+    ability: AbilityId,
+    anchor: Vec3,
+    run_time: f32,
+) -> Entity {
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let debris_picks = build_debris_picks(&sub_fx, seed);
     let mut initial_events = vec![FxEvent::FxStart];
     if !sub_fx.master_name.is_empty() {

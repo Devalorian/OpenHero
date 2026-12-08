@@ -204,6 +204,12 @@ impl SaberMesh {
 #[derive(Resource, Default)]
 struct UpgradedSabers(HashMap<(AssetId<StandardMaterial>, [u32; 3]), Handle<SaberMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedSabers {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|(id, _), _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded lightsaber fragment shader, `SaberMaterial` plugin,
 /// and the automatic upgrade system for tagged blade meshes.
 pub struct SaberPlugin;
@@ -213,7 +219,8 @@ impl Plugin for SaberPlugin {
         embedded_asset!(app, "saber.wgsl");
         app.add_plugins(MaterialPlugin::<SaberMaterial>::default())
             .init_resource::<UpgradedSabers>()
-            .add_systems(PostUpdate, upgrade_saber_materials);
+            .add_systems(PostUpdate, upgrade_saber_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedSabers>);
     }
 }
 

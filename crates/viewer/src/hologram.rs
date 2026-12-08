@@ -188,6 +188,15 @@ pub struct HologramCache(
     std::collections::HashMap<bevy::asset::UntypedAssetId, Handle<HologramMaterial>>,
 );
 
+impl crate::upgrades::ForgetMaterials for HologramCache {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| {
+            id.try_typed::<StandardMaterial>()
+                .map_or(true, |id| !gone.contains(&id))
+        });
+    }
+}
+
 /// Registers the hologram shader, `HologramMaterial` plugin, and the enter/exit
 /// swap systems for [`HologramActor`].
 pub struct HologramPlugin;
@@ -201,7 +210,8 @@ impl Plugin for HologramPlugin {
             .add_systems(
                 PostUpdate,
                 (apply_hologram_mode, restore_hologram_mode, sync_hologram_settings),
-            );
+            )
+            .add_systems(PostUpdate, crate::upgrades::prune::<HologramCache>);
     }
 }
 

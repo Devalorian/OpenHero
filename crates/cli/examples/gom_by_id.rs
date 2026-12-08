@@ -11,7 +11,15 @@ fn main() {
     use swtor_world::catalog::PrototypeSource;
     if let Ok(id) = a[0].parse::<u64>() {
         match source.fields_and_name_by_id(id) {
-            Ok((name, fields)) => println!("{id}: {name} ({} fields)", fields.fields.len()),
+            Ok((name, fields)) => {
+                println!("{id}: {name} ({} fields)", fields.fields.len());
+                // `GOM_FIELDS=1`: every field too.
+                if std::env::var_os("GOM_FIELDS").is_some() {
+                    for f in &fields.fields {
+                        println!("  {:#x} = {:?}", f.id, f.value);
+                    }
+                }
+            }
             Err(e) => println!("{id}: {e}"),
         }
     }

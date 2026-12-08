@@ -115,8 +115,11 @@ impl Bridge {
         {
             eprintln!("flash call: {name} {args:?}");
         }
-        if ext::should_forward_command(name) {
+        if ext::should_forward_command(name) || crate::front_end::forwarded(name) {
             self.commands.push((name.to_string(), args.to_vec()));
+        }
+        if let Some(answer) = crate::front_end::host_answer(name, args) {
+            return answer;
         }
         let number = |i: usize| match args.get(i) {
             Some(Value::Number(n)) => Some(*n),

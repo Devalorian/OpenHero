@@ -17,6 +17,11 @@ pub(super) fn drain_hud_commands(
 ) {
     // Slot clicks and preference changes the HUD sent back.
     for (name, args) in o.thread.take_commands() {
+        // Character select's own (`cssSelect`, `login`, ...) and the
+        // creator's go to them.
+        if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
+            continue;
+        }
         let first = args.first().and_then(|v| match v {
             Value::Number(n) => Some(*n),
             Value::String(s) => s.parse::<f64>().ok(),
@@ -693,12 +698,20 @@ pub(super) fn drain_hud_commands(
                     }
                 }
             }
+            // The Escape menu's Log Out.
+            ("cmdLogout", _) => {
+                commands.insert_resource(crate::charselect::BackToSelect);
+            }
             ("cmdOpenHeroMenubarSelect", _) => {
                 let id = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
                     _ => "",
                 };
                 match id {
+                    // SWTOR's Log Out: back to character select.
+                    "logout" => {
+                        commands.insert_resource(crate::charselect::BackToSelect);
+                    }
                     "openhero_creator" => {
                         commands.insert_resource(crate::creator::CreatorRequest);
                     }

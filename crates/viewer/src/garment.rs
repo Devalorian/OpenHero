@@ -60,6 +60,12 @@ pub struct GarmentMesh;
 #[derive(Resource, Default)]
 struct UpgradedGarments(HashMap<AssetId<StandardMaterial>, Handle<GarmentMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedGarments {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded garment fragment shader, `GarmentMaterial` plugin,
 /// and the automatic upgrade system for tagged character armor/clothing meshes.
 pub struct GarmentPlugin;
@@ -69,7 +75,8 @@ impl Plugin for GarmentPlugin {
         embedded_asset!(app, "garment.wgsl");
         app.add_plugins(MaterialPlugin::<GarmentMaterial>::default())
             .init_resource::<UpgradedGarments>()
-            .add_systems(PostUpdate, upgrade_garment_materials);
+            .add_systems(PostUpdate, upgrade_garment_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedGarments>);
     }
 }
 

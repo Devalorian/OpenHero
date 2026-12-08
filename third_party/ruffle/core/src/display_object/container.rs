@@ -519,8 +519,18 @@ pub trait TDisplayObjectContainer<'gc>:
     fn render_children(self, context: &mut RenderContext<'_, 'gc>) {
         let mut clip_depth = 0;
         let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
+        // A clip drawn through its 9-slice grid renders its own shapes in
+        // the slices and its other children once, normally (OpenHero patch).
+        let (owner, pass) = SCALE9_PASS.with(|p| p.get());
+        let sliced = owner != 0 && owner == DisplayObject::from(self).as_ptr() as usize;
         for child in self.iter_render_list() {
             let depth = child.depth();
+            if sliced && child.clip_depth() == 0 {
+                let shape = matches!(child, DisplayObject::Graphic(_) | DisplayObject::MorphShape(_));
+                if shape != (pass == Scale9Pass::Shapes) {
+                    continue;
+                }
+            }
 
             child.pre_render(context);
 
@@ -557,6 +567,22 @@ pub trait TDisplayObjectContainer<'gc>:
             context.commands.pop_mask();
         }
     }
+}
+
+/// Which children a clip drawn through its 9-slice grid renders in the
+/// current pass (OpenHero patch): its shapes, in each slice, then its other
+/// children once with the clip's own transform, as Flash scales them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scale9Pass {
+    Shapes,
+    Children,
+}
+
+thread_local! {
+    /// The clip being drawn through its 9-slice grid (by address, 0 for
+    /// none) and the pass.
+    pub static SCALE9_PASS: std::cell::Cell<(usize, Scale9Pass)> =
+        const { std::cell::Cell::new((0, Scale9Pass::Shapes)) };
 }
 
 impl<'gc> From<DisplayObjectContainer<'gc>> for DisplayObject<'gc> {

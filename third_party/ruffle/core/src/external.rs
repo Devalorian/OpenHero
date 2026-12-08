@@ -2581,6 +2581,7 @@ fn menubar_on_change<'gc>(
                 | "preferences"
                 | "ship"
                 | "crew_skills"
+                | "logout"
         ) {
         Some(item_id.as_str())
     } else if type_str.starts_with("openhero_") {

@@ -286,8 +286,10 @@ pub fn update_dock(
         }
     }
 
-    let player_name = "HERO";
-    let class_name = game.menu.gameplay.loadout_name();
+    let name = crate::story::toon_name();
+    let player_name = name.as_deref().unwrap_or("HERO");
+    // The character's origin; the kit may be another class's combat style.
+    let class_name = crate::charselect::origin_label().unwrap_or(game.menu.gameplay.loadout_name());
     let level = overlay.player_level;
     let (hp, max_hp) = game
         .world

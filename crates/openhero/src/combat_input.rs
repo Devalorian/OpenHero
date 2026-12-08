@@ -253,7 +253,7 @@ pub(crate) fn menu_input(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    exit: &mut MessageWriter<AppExit>,
+    _exit: &mut MessageWriter<AppExit>,
 ) {
     // Only presses after the rebind began count, not the one that began it.
     let awaiting = g.menu.awaiting.is_some();
@@ -347,9 +347,12 @@ pub(crate) fn menu_input(
                 );
             }
             Outcome::AreaChanged if !starting => {
-                starting = spawn_bounty_hunter(g, players.as_deref());
+                // The bounty hunter's ship, loaded in place of this area
+                // while the game runs (`area_switch`).
+                starting = switch_to_bounty_hunter(commands, g, players.as_deref());
                 if starting {
-                    exit.write(AppExit::Success);
+                    close_menu(g);
+                    return;
                 }
             }
             Outcome::AreaChanged => {}
@@ -429,14 +432,13 @@ pub(crate) fn swap_player_model(
     );
 }
 
-/// The Preferences story button: a second viewer starts in the class's
-/// story with the chosen body, and this one exits.
+/// The Preferences story button: the class's story starts in this run with
+/// the chosen body.
 pub(crate) fn restart_into_story(
     mut commands: Commands,
     mut game: ResMut<Game>,
     request: Res<story::StoryTestRequest>,
     players: Option<Res<TestPlayers>>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     let class = request.0;
     commands.remove_resource::<story::StoryTestRequest>();
@@ -448,9 +450,7 @@ pub(crate) fn restart_into_story(
         save_gameplay(&mut game);
     }
     let player = players.as_deref().and_then(TestPlayers::record);
-    if story::restart_into(&mut game, class, player) {
-        exit.write(AppExit::Success);
-    }
+    story::start_in_process(&mut commands, &mut game, class, player.as_deref());
 }
 
 pub(crate) fn handle_open_picker(
@@ -462,16 +462,14 @@ pub(crate) fn handle_open_picker(
     open_picker(&mut commands, shared_install.as_deref(), &mut game);
 }
 
+/// The test area (the bounty hunter's ship), loaded in this run.
 pub(crate) fn restart_test_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
     players: Option<Res<TestPlayers>>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     commands.remove_resource::<TestAreaRequest>();
-    if spawn_bounty_hunter(&mut game, players.as_deref()) {
-        exit.write(AppExit::Success);
-    }
+    switch_to_bounty_hunter(&mut commands, &mut game, players.as_deref());
 }
 
 /// Shows the options screen's chosen body at the player's feet and hides
@@ -669,49 +667,36 @@ pub(crate) fn picker(
 
 /// Starts a second viewer in the bounty hunter's ship, carrying the chosen
 /// body and class over. The caller exits once this returns true.
-pub(crate) fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            g.menu.note = format!("Could not find the viewer: {error}");
-            return false;
-        }
-    };
-    let mut command = std::process::Command::new(exe);
-    command.env("OPENHERO_AREA", BOUNTY_HUNTER_SHIP);
-    command.env("OPENHERO_CLASS", "bounty_hunter");
+/// Changes to the bounty hunter's ship as a test scene, without starting
+/// the program again: the player keeps their look, as a bounty hunter, and
+/// the ship opens clean (no conversation or screenshot run carried over).
+pub(crate) fn switch_to_bounty_hunter(
+    commands: &mut Commands,
+    g: &mut Game,
+    players: Option<&TestPlayers>,
+) -> bool {
+    viewer::run_env::set("OPENHERO_CLASS", "bounty_hunter");
     if let Some(record) = players.and_then(TestPlayers::record) {
-        command.env("OPENHERO_PLAYER", record);
+        viewer::run_env::set("OPENHERO_PLAYER", record);
     }
-    // The ship is a test scene, so it opens clean: no conversation, no demo
-    // preset, no screenshot run carried in from the viewer that started it.
     for key in [
         "OPENHERO_CNV",
         "OPENHERO_DEMO",
         "OPENHERO_DEMO_SHIP",
         "OPENHERO_SHOT",
-        "OPENHERO_SHOT_FRAME",
-        "OPENHERO_SHOT_ACTION",
-        "OPENHERO_SHOT_WALK",
-        "OPENHERO_SHOT_RUN",
-        "OPENHERO_SHOT_BACK",
-        "OPENHERO_SHOT_STRAFE",
-        "OPENHERO_SHOT_DIAGONAL",
-        "OPENHERO_AIM",
         "OPENHERO_APPEARANCE",
     ] {
-        command.env_remove(key);
+        viewer::run_env::remove(key);
     }
-    match command.spawn() {
-        Ok(_) => {
-            g.menu.note = "Starting the bounty hunter ship...".into();
-            true
-        }
-        Err(error) => {
-            g.menu.note = format!("Could not start the viewer: {error}");
-            false
-        }
-    }
+    g.menu.note = "Loading the bounty hunter ship...".into();
+    let choice = crate::area_stream::AreaChoice {
+        id: BOUNTY_HUNTER_SHIP.to_string(),
+        spawn: None,
+    };
+    commands.queue(move |world: &mut bevy::ecs::world::World| {
+        crate::area_switch::switch_area(world, choice, Some("the bounty hunter's ship".into()));
+    });
+    true
 }
 
 pub(crate) fn close_menu(g: &mut Game) {
@@ -1128,8 +1113,7 @@ pub(crate) fn prepare_missions(
     // the loading screen is not waiting on them.
     index.start(install.0.clone(), catalog.0.clone());
     if game.world.quests.is_empty()
-        && let Some(text) =
-            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+        && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -1156,8 +1140,7 @@ pub(crate) fn tick_missions(
         // The saved log lives beside the settings, as it does for a
         // conversation, and is read here when no conversation opened first.
         if g.world.quests.is_empty()
-            && let Some(text) = input::settings_dir()
-                .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+            && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
         {
             let (log, bad) = sim::quests::Log::from_text(&text);
             g.world.quests = log;
@@ -2272,8 +2255,8 @@ pub(crate) fn sync(
             0.9
         };
         let at = if u.id == PLAYER {
-            if creating.is_some() {
-                creator::STUDIO_ORIGIN
+            if let Some(screen) = creating.as_deref() {
+                screen.stand.unwrap_or(creator::STUDIO_ORIGIN)
             } else {
                 cutscene
                     .player_pose
@@ -2325,7 +2308,12 @@ pub(crate) fn sync(
         // dressed body stays on show while dead, so its death clip and pose
         // can be seen; the shapes vanish as before.
         let shown = u.alive() || skinned.is_some();
-        let wanted_vis = if shown && !(u.id == PLAYER && first_person) {
+        // SWTOR's creator shows no one on its Allegiance page.
+        let off_stage = u.id == PLAYER
+            && creating
+                .as_deref()
+                .is_some_and(|s| s.hidden && s.shot.is_some());
+        let wanted_vis = if shown && !(u.id == PLAYER && first_person) && !off_stage {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -2337,8 +2325,12 @@ pub(crate) fn sync(
     let mut fov = 0.0;
     if let Some(screen) = creating.as_deref() {
         if let Ok(mut c) = camera.single_mut() {
-            *c = screen.camera(creator::STUDIO_ORIGIN);
+            *c = match screen.shot {
+                Some((shot, _)) => shot,
+                None => screen.camera(creator::STUDIO_ORIGIN),
+            };
         }
+        fov = screen.shot.map_or(0.0, |(_, f)| f);
     } else if let Some(shot) = director_shot {
         let turn = viewer::model::bevy_turn(shot.rotation);
         if let Ok(mut c) = camera.single_mut() {

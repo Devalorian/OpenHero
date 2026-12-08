@@ -622,6 +622,11 @@ impl<'gc> Stage<'gc> {
     /// You can easily observe the difference between render_viewport and render
     /// in FP by checking which stuff can be rendered using `BitmapData.draw`.
     pub fn render_viewport(self, context: &mut RenderContext<'_, 'gc>) {
+        // Each frame gathers its own multiply factor afresh.
+        let multiply = crate::loader::SCALEFORM_MULTIPLY_TO_HOST.load(std::sync::atomic::Ordering::Relaxed);
+        if multiply && let Ok(mut pending) = crate::loader::SCALEFORM_MULTIPLY_PENDING.lock() {
+            *pending = None;
+        }
         context.transform_stack.push(&Transform {
             matrix: self.0.viewport_matrix.get(),
             color_transform: Default::default(),
@@ -651,6 +656,15 @@ impl<'gc> Stage<'gc> {
         }
 
         context.transform_stack.pop();
+
+        if multiply
+            && let (Ok(pending), Ok(mut tint)) = (
+                crate::loader::SCALEFORM_MULTIPLY_PENDING.lock(),
+                crate::loader::SCALEFORM_MULTIPLY_TINT.lock(),
+            )
+        {
+            *tint = *pending;
+        }
     }
 
     /// Draw the stage's letterbox.

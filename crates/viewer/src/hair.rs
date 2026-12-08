@@ -67,6 +67,12 @@ pub struct HairMesh {
 #[derive(Resource, Default)]
 struct UpgradedHair(HashMap<(AssetId<StandardMaterial>, [u32; 2]), Handle<HairMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedHair {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|(id, _), _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded hair fragment shader, `HairMaterial` plugin, and the
 /// automatic upgrade system for tagged hair meshes.
 pub struct HairPlugin;
@@ -76,7 +82,8 @@ impl Plugin for HairPlugin {
         embedded_asset!(app, "hair.wgsl");
         app.add_plugins(MaterialPlugin::<HairMaterial>::default())
             .init_resource::<UpgradedHair>()
-            .add_systems(PostUpdate, upgrade_hair_materials);
+            .add_systems(PostUpdate, upgrade_hair_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedHair>);
     }
 }
 

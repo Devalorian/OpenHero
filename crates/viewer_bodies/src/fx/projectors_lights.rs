@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use swtor_world::fx::{AttachTarget, ResolvedLight, ResolvedProjector};
 use viewer::state::{SharedInstall, Walk};
 
-use crate::{Body, SkinnedBody};
+use crate::SkinnedBody;
 use super::*;
 
 /// Builds an 8x8 subdivided ground projector mesh draped onto the live area
@@ -84,7 +84,7 @@ pub(super) fn spawn_projector_node(
     _materials: &mut Assets<StandardMaterial>,
     decal_materials: &mut Assets<ProjectorDecalMaterial>,
     images: &mut Assets<Image>,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     children: &Query<&Children>,
     blades: &Query<&crate::driven::SaberBlade>,
@@ -765,7 +765,7 @@ pub(super) fn spawn_light_node(
     commands: &mut Commands,
     inst: &mut FxInstance,
     l: &ResolvedLight,
-    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
     let pos = if let Some(parent_name) = l.attach_to_node.as_deref()

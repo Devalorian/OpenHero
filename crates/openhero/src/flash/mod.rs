@@ -34,6 +34,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use flash_hud::HudThread;
 
 use maps::AreaMapCache;
+pub(crate) use render::change_root;
 use render::{
     apply_game_ui_font, force_cpu_readback, FontLibrarySwf, GameUiFont, SharedHudGpuBridge,
     SharedRenderGpu,

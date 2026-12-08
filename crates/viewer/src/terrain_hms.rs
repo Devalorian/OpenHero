@@ -92,6 +92,12 @@ pub struct HmsTerrainMesh {
 #[derive(Resource, Default)]
 struct UpgradedTerrain(std::collections::HashMap<AssetId<StandardMaterial>, Handle<HmsTerrainMaterial>>);
 
+impl crate::upgrades::ForgetMaterials for UpgradedTerrain {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|id, _| !gone.contains(id));
+    }
+}
+
 /// Registers the embedded terrain splat shader, `HmsTerrainMaterial` plugin,
 /// and the automatic upgrade system for tagged terrain tiles.
 pub struct HmsTerrainPlugin;
@@ -101,7 +107,8 @@ impl Plugin for HmsTerrainPlugin {
         embedded_asset!(app, "terrain_hms.wgsl");
         app.add_plugins(MaterialPlugin::<HmsTerrainMaterial>::default())
             .init_resource::<UpgradedTerrain>()
-            .add_systems(PostUpdate, upgrade_hms_terrain_materials);
+            .add_systems(PostUpdate, upgrade_hms_terrain_materials)
+            .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedTerrain>);
     }
 }
 
