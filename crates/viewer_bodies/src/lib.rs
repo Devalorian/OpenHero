@@ -401,6 +401,33 @@ pub fn take_cloth(
     });
 }
 
+/// Whether a part is an NPC's own head (`head_nautolan_bfa_non_a01`):
+/// player heads are `_pc_` or named for a species' look, NPC heads `_non_`.
+fn is_npc_head(slot: &str, mesh: &str) -> bool {
+    slot == "head"
+        && mesh
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|file| file.to_ascii_lowercase().contains("_non_"))
+}
+
+/// An NPC's head hangs its head-tails from the chest and collar of the
+/// body it was made on, and its owner's poses keep the head over that
+/// chest. Worn by the player (the creator's poses turn the head across the
+/// chest, and another body's chest sits elsewhere) the tails bend and sink
+/// into the body, so they follow the upper neck instead: at rest nothing
+/// moves, and posed they keep the shape they were made in.
+fn tails_follow_the_neck(model: &mut fmt_swtor::gr2::Model) {
+    const CHEST: [&str; 5] = ["Chest", "Chest1", "Chest2", "LeftCollar", "RightCollar"];
+    for mesh in &mut model.meshes {
+        for bone in &mut mesh.bones {
+            if CHEST.iter().any(|c| bone.eq_ignore_ascii_case(c)) {
+                *bone = "Neck1".into();
+            }
+        }
+    }
+}
+
 /// Whether a slot's parts belong on the skeleton's head joint: the head, the
 /// helmet or mask over it, the hair, and the paint on it. Everything else is
 /// authored around the body's origin.
@@ -485,11 +512,15 @@ pub fn outfit_assets_cached(
         let mut shapes = if part.mesh.is_empty() {
             vec![]
         } else {
-            let cache_key = (set.folder.clone(), part.mesh.to_ascii_lowercase());
+            let npc_head = outfit.player && is_npc_head(&part.slot, &part.mesh);
+            let mut cache_key = (set.folder.clone(), part.mesh.to_ascii_lowercase());
+            if npc_head {
+                cache_key.1.push_str("#player");
+            }
             if let Some(cached) = mesh_cache.pieces.get(&cache_key) {
                 cached.clone()
             } else {
-                let model = match read(&part.mesh)
+                let mut model = match read(&part.mesh)
                     .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
                 {
                     Ok(model) => model,
@@ -498,6 +529,9 @@ pub fn outfit_assets_cached(
                         continue;
                     }
                 };
+                if npc_head {
+                    tails_follow_the_neck(&mut model);
+                }
                 let is_cloth = model.kind == fmt_swtor::gr2::Kind::Cloth;
                 take_cloth(
                     &model,
@@ -1291,6 +1325,7 @@ pub fn placeable_look(
             }],
             no_index: vec![],
             unresolved: vec![],
+            player: false,
         },
         skin: None,
         dyes: Default::default(),
@@ -1884,7 +1919,8 @@ pub fn dress_unit(
         game.log.push(line);
     };
     let appearance = appearance.clone();
-    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    let mut outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    outfit.player = id == PLAYER;
     let skin = viewer::appearance::skin_colour(install, &appearance);
     let dyes = viewer::appearance::look_dyes(install, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
