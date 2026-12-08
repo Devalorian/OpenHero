@@ -56,10 +56,22 @@ impl<'a> Scan<'a> {
                 Action::SetMember => pushed.push("=set".into()),
                 Action::DefineFunction(f) => {
                     let f: swf::avm1::types::DefineFunction2 = f.into();
-                    self.function(f.name, f.params.iter().map(|p| p.name).collect(), f.actions, &pushed, depth);
+                    self.function(
+                        f.name,
+                        f.params.iter().map(|p| p.name).collect(),
+                        f.actions,
+                        &pushed,
+                        depth,
+                    );
                 }
                 Action::DefineFunction2(f) => {
-                    self.function(f.name, f.params.iter().map(|p| p.name).collect(), f.actions, &pushed, depth);
+                    self.function(
+                        f.name,
+                        f.params.iter().map(|p| p.name).collect(),
+                        f.actions,
+                        &pushed,
+                        depth,
+                    );
                 }
                 other => {
                     if std::env::var_os("AS2_FULL").is_some() {
@@ -96,7 +108,12 @@ impl<'a> Scan<'a> {
             f.strip_prefix("body:")
                 .is_some_and(|b| inner.iter().any(|s| s.to_ascii_lowercase().contains(b)))
         });
-        if body_hit || self.filters.iter().any(|f| !f.starts_with("body:") && lower.contains(f.as_str())) {
+        if body_hit
+            || self
+                .filters
+                .iter()
+                .any(|f| !f.starts_with("body:") && lower.contains(f.as_str()))
+        {
             let params: Vec<String> = params
                 .iter()
                 .map(|p| p.to_str_lossy(self.enc).into_owned())

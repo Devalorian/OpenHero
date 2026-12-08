@@ -774,8 +774,7 @@ impl World {
         }
         let units = &self.units;
         self.periodics.retain(|inst| {
-            now < inst.ends
-                && units.iter().any(|u| u.id == inst.target && u.alive())
+            now < inst.ends && units.iter().any(|u| u.id == inst.target && u.alive())
         });
         for inst in due {
             if !self.unit(inst.target).is_some_and(|u| u.alive()) {
@@ -1342,10 +1341,12 @@ impl World {
             } => {
                 let dir_vec = primary
                     .and_then(|t| self.unit(t))
-                    .map(|u| [
-                        (u.position[0] - me.position[0]) as f32,
-                        (u.position[1] - me.position[1]) as f32,
-                    ])
+                    .map(|u| {
+                        [
+                            (u.position[0] - me.position[0]) as f32,
+                            (u.position[1] - me.position[1]) as f32,
+                        ]
+                    })
                     .filter(|v| v[0] * v[0] + v[1] * v[1] > 1.0)
                     .unwrap_or_else(|| {
                         let rad = (me.facing_deg as f32).to_radians();
@@ -1460,8 +1461,9 @@ impl World {
             let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
             if length > LEAP_STOP_CM {
                 let keep = length - LEAP_STOP_CM;
-                let end: [i32; 3] =
-                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                let end: [i32; 3] = std::array::from_fn(|i| {
+                    from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32
+                });
                 if let Some(u) = self.unit_mut(t) {
                     u.leaping = Some(Leap {
                         from,
@@ -1483,8 +1485,9 @@ impl World {
             let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
             if length > LEAP_STOP_CM {
                 let keep = length - LEAP_STOP_CM;
-                let end: [i32; 3] =
-                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                let end: [i32; 3] = std::array::from_fn(|i| {
+                    from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32
+                });
                 if let Some(u) = self.unit_mut(by) {
                     u.leaping = Some(Leap {
                         from,
@@ -1640,14 +1643,13 @@ impl World {
             tu.in_cover = false;
         } else {
             // Direct damage breaks stealth and applies cast pushback (up to 2 x 500 ms).
-            if amount > 0 {
-                if let Some(act) = tu.caster.activating.as_mut()
-                    && matches!(act.activation, Activation::Cast { .. })
-                    && tu.cast_pushbacks < MAX_CAST_PUSHBACKS
-                {
-                    act.ends = act.ends.saturating_add(CAST_PUSHBACK_MS);
-                    tu.cast_pushbacks += 1;
-                }
+            if amount > 0
+                && let Some(act) = tu.caster.activating.as_mut()
+                && matches!(act.activation, Activation::Cast { .. })
+                && tu.cast_pushbacks < MAX_CAST_PUSHBACKS
+            {
+                act.ends = act.ends.saturating_add(CAST_PUSHBACK_MS);
+                tu.cast_pushbacks += 1;
             }
         }
         if amount > 0 && !died {
@@ -1810,7 +1812,9 @@ impl World {
             eat(u.staggered_until as i64);
             eat(u.stunned_until as i64);
             eat(i64::from(u.slowed.0) ^ (u.slowed.1 as i64));
-            eat(u.leaping.map_or(-1, |l| (l.end as i64) ^ i64::from(l.to[0]) ^ i64::from(l.to[1])));
+            eat(u.leaping.map_or(-1, |l| {
+                (l.end as i64) ^ i64::from(l.to[0]) ^ i64::from(l.to[1])
+            }));
             eat(u.guarded.map_or(-1, |(g, until)| {
                 (until as i64) ^ i64::from(g.defence) ^ (i64::from(g.weapon_cut) << 16)
             }));

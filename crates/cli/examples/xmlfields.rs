@@ -33,13 +33,20 @@ fn text(bytes: &[u8]) -> Option<String> {
     let utf16 = bytes.starts_with(&[0xff, 0xfe])
         || (bytes.get(1) == Some(&0) && bytes.first().is_some_and(|b| b.is_ascii()));
     if utf16 {
-        let skip = if bytes.starts_with(&[0xff, 0xfe]) { 2 } else { 0 };
+        let skip = if bytes.starts_with(&[0xff, 0xfe]) {
+            2
+        } else {
+            0
+        };
         let units: Vec<u16> = bytes[skip..]
             .chunks(2)
             .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
             .collect();
         Some(String::from_utf16_lossy(&units))
-    } else if bytes.starts_with(&[0xef, 0xbb, 0xbf]) || bytes.starts_with(b"<?xm") || bytes.starts_with(b"<") {
+    } else if bytes.starts_with(&[0xef, 0xbb, 0xbf])
+        || bytes.starts_with(b"<?xm")
+        || bytes.starts_with(b"<")
+    {
         Some(String::from_utf8_lossy(bytes).into_owned())
     } else {
         None
@@ -109,9 +116,7 @@ fn scan(s: &str, root: &mut Root) -> Option<String> {
         }
         let self_closing = tag.ends_with('/');
         let tag = tag.trim_end_matches('/');
-        let name_end = tag
-            .find(|c: char| c.is_whitespace())
-            .unwrap_or(tag.len());
+        let name_end = tag.find(|c: char| c.is_whitespace()).unwrap_or(tag.len());
         let name = &tag[..name_end];
         if name.is_empty() {
             continue;
@@ -284,7 +289,7 @@ fn main() {
         MAX_BYTES / 1024 / 1024
     );
     let mut list: Vec<_> = roots.iter().collect();
-    list.sort_by(|a, b| b.1.files.cmp(&a.1.files));
+    list.sort_by_key(|a| std::cmp::Reverse(a.1.files));
     for (name, r) in &list {
         let m = r.items.keys().filter(|k| mentioned(k)).count();
         let _ = writeln!(
@@ -317,7 +322,12 @@ fn main() {
             r.files
         );
         for (k, it) in items.iter().filter(|(k, _)| !mentioned(k)).take(PER_ROOT) {
-            let _ = writeln!(report, "  {k:<52} {:>7}  {}", it.files, it.samples.join(" | "));
+            let _ = writeln!(
+                report,
+                "  {k:<52} {:>7}  {}",
+                it.files,
+                it.samples.join(" | ")
+            );
         }
     }
     std::fs::write(out_dir.join("xml.csv"), csv).expect("csv");

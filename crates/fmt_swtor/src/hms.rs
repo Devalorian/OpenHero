@@ -313,10 +313,16 @@ pub fn read_field_from_stream(stream: &[u8]) -> Result<Field, Error> {
     if slots == 0 || slots > 32 {
         return Err(Error::Short { at });
     }
-    let layers = stream.get(at..at + slots).ok_or(Error::Short { at })?.to_vec();
+    let layers = stream
+        .get(at..at + slots)
+        .ok_or(Error::Short { at })?
+        .to_vec();
     at += slots;
     let count = (2 * width - 1) * (2 * depth - 1) * slots;
-    let weights = stream.get(at..at + count).ok_or(Error::Short { at })?.to_vec();
+    let weights = stream
+        .get(at..at + count)
+        .ok_or(Error::Short { at })?
+        .to_vec();
     at += count;
     // A colour map (flag, then an RGB triple per grid point, x-major), and
     // only after one, the detail (grass and scatter) paint: a count, then
@@ -347,7 +353,9 @@ pub fn read_field_from_stream(stream: &[u8]) -> Result<Field, Error> {
                 at += 1;
                 for _ in 0..n {
                     let Some(&id) = stream.get(at) else { break };
-                    let Some(paint) = stream.get(at + 1..at + 1 + points) else { break };
+                    let Some(paint) = stream.get(at + 1..at + 1 + points) else {
+                        break;
+                    };
                     detail.push((id, reorder(paint, 1)));
                     at += 1 + points;
                 }

@@ -10,7 +10,9 @@ use bevy::asset::{RenderAssetUsages, embedded_asset, load_internal_asset, uuid_h
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat,
+};
 use bevy::shader::ShaderRef;
 
 use crate::eye::EyeMesh;
@@ -407,6 +409,7 @@ mod tests {
             1.2,
             1.0,
             0.5,
+            SwtorFogParams::default(),
             true,
         );
         assert_eq!(pixels.len(), RAMP_WIDTH * RAMP_HEIGHT * 4);

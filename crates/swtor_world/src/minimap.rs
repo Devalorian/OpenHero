@@ -68,7 +68,8 @@ impl Page {
     }
 
     fn contains_xz(&self, x: f32, z: f32) -> bool {
-        (self.min_xz[0]..=self.max_xz[0]).contains(&x) && (self.min_xz[1]..=self.max_xz[1]).contains(&z)
+        (self.min_xz[0]..=self.max_xz[0]).contains(&x)
+            && (self.min_xz[1]..=self.max_xz[1]).contains(&z)
     }
 }
 
@@ -335,7 +336,10 @@ mod tests {
     fn map_names_hash_as_the_game_files_them() {
         // Ids read from Tython's `mapdata`.
         assert_eq!(map_name_hash("map_overworld"), 0xc661_dfb6_9e26_89bc);
-        assert_eq!(map_name_hash("map_int_jedi_temple_fl01"), 0xd239_e587_3c03_cc62);
+        assert_eq!(
+            map_name_hash("map_int_jedi_temple_fl01"),
+            0xd239_e587_3c03_cc62
+        );
     }
 
     #[test]

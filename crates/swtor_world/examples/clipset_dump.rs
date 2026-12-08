@@ -11,7 +11,10 @@ fn main() {
     let install = tor_vfs::Install::open(&root).expect("install");
     let mut args = std::env::args().skip(1);
     let token = args.next().unwrap_or_else(|| "unarmed".into());
-    let weapon = Weapon::ALL.into_iter().find(|w| w.token() == token).expect("weapon");
+    let weapon = Weapon::ALL
+        .into_iter()
+        .find(|w| w.token() == token)
+        .expect("weapon");
     let dictionary = swtor_world::clips::game_clip_names(&install);
     for body in args {
         let mut clips = std::collections::BTreeSet::new();
@@ -26,7 +29,11 @@ fn main() {
         }
         let sets = Sets::from_clips(&clips, weapon);
         println!("== {body} ({short}, {} clips)", clips.len());
-        for (name, stance) in [("normal", Stance::Normal), ("ready", Stance::Ready(weapon)), ("combat", Stance::Combat(weapon))] {
+        for (name, stance) in [
+            ("normal", Stance::Normal),
+            ("ready", Stance::Ready(weapon)),
+            ("combat", Stance::Combat(weapon)),
+        ] {
             for role in swtor_world::clipset::Role::ALL {
                 if let Some(c) = sets.clip(stance, role) {
                     println!("{name}\t{role:?}\t{c}");

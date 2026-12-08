@@ -206,11 +206,14 @@ pub fn decode(file: &[u8]) -> Result<DecodedScript, Error> {
     }
 
     // 4. Locate AOT x86-64 machine code prologues and `movabs reg, 0; call reg` relocation sites.
-    let code_offset = plain.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]).or_else(|| {
-        plain
-            .windows(9)
-            .position(|w| w == [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53])
-    });
+    let code_offset = plain
+        .windows(4)
+        .position(|w| w == [0x55, 0x48, 0x89, 0xe5])
+        .or_else(|| {
+            plain
+                .windows(9)
+                .position(|w| w == [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53])
+        });
     let mut relocation_sites = 0usize;
     let code_len = if let Some(start) = code_offset {
         let tail = &plain[start..];

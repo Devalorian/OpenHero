@@ -58,7 +58,10 @@ impl WaterBody {
         Ok(WaterBody {
             room: room.to_string(),
             instance: inst.id,
-            position: inst.position().unwrap_or([0.0; 3]).map(|x| x * GR2_TO_METRES),
+            position: inst
+                .position()
+                .unwrap_or([0.0; 3])
+                .map(|x| x * GR2_TO_METRES),
             turn: placement_turn(inst.rotation().unwrap_or([0.0; 3])),
             scale: inst.scale().unwrap_or([1.0; 3]),
             surface,
@@ -72,7 +75,11 @@ impl WaterBody {
 
     /// A surface point in the area's metres.
     pub fn place(&self, p: [f32; 3]) -> V3 {
-        let local = V3::new(p[0] * self.scale[0], p[1] * self.scale[1], p[2] * self.scale[2]) * GR2_TO_METRES;
+        let local = V3::new(
+            p[0] * self.scale[0],
+            p[1] * self.scale[1],
+            p[2] * self.scale[2],
+        ) * GR2_TO_METRES;
         V3::from_array(self.position) + self.turn.rotate(local)
     }
 
@@ -86,7 +93,7 @@ impl WaterBody {
     pub fn upward_indices(&self) -> Vec<u32> {
         let pts = self.world_points();
         let mut out = Vec::with_capacity(self.surface.indices.len());
-        for t in self.surface.indices.chunks_exact(3) {
+        for t in self.surface.indices.as_chunks::<3>().0 {
             let [a, b, c] = [t[0], t[1], t[2]].map(usize::from);
             let n = (pts[b] - pts[a]).cross(pts[c] - pts[a]);
             if n.y >= 0.0 {
@@ -117,7 +124,9 @@ pub fn area_water(parsed: &crate::areas::ParsedArea) -> (Vec<WaterBody>, Vec<Str
         return (bodies, problems);
     }
     for (room, instances) in &parsed.rooms {
-        let Some(Ok(instances)) = instances else { continue };
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
         for inst in instances.iter().filter(|i| assets.contains(&i.asset)) {
             match WaterBody::from_instance(room, inst) {
                 Ok(b) => bodies.push(b),
@@ -164,7 +173,13 @@ mod tests {
 
     #[test]
     fn archive_paths() {
-        assert_eq!(archive_path(r"\art\water\water_bump_map_n.dds"), "/resources/art/water/water_bump_map_n.dds");
-        assert_eq!(archive_path("/art/defaultassets/blacknoalpha.dds"), "/resources/art/defaultassets/blacknoalpha.dds");
+        assert_eq!(
+            archive_path(r"\art\water\water_bump_map_n.dds"),
+            "/resources/art/water/water_bump_map_n.dds"
+        );
+        assert_eq!(
+            archive_path("/art/defaultassets/blacknoalpha.dds"),
+            "/resources/art/defaultassets/blacknoalpha.dds"
+        );
     }
 }

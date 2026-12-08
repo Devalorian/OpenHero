@@ -9,7 +9,8 @@ use fmt_swtor::area::{Prop, read_room};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let bytes = std::fs::read(args.first().expect("usage: hms_front <room.dat> [n] [hex]")).expect("read");
+    let bytes =
+        std::fs::read(args.first().expect("usage: hms_front <room.dat> [n] [hex]")).expect("read");
     let want: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(0);
     let hex: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(256);
     let instances = read_room(&bytes).expect("room");
@@ -48,7 +49,11 @@ fn main() {
                 let end = w + records * n;
                 end <= raw.len()
                     && (0..records).step_by(97).chain([records - 1]).all(|r| {
-                        raw[w + r * n..w + (r + 1) * n].iter().map(|b| u32::from(*b)).sum::<u32>() == 255
+                        raw[w + r * n..w + (r + 1) * n]
+                            .iter()
+                            .map(|b| u32::from(*b))
+                            .sum::<u32>()
+                            == 255
                     })
             });
             match found {
@@ -56,30 +61,44 @@ fn main() {
                     let n = raw[o] as usize;
                     let ids = &raw[o + 1..o + 1 + n];
                     if t < 6 {
-                        println!("  tile {t}: table at {o}, {n} layers (mesh says {layers}), ids {ids:?}");
+                        println!(
+                            "  tile {t}: table at {o}, {n} layers (mesh says {layers}), ids {ids:?}"
+                        );
                     }
                     *counts.entry((n == layers, n)).or_insert(0) += 1;
                     ok += 1;
                 }
                 None => {
-                    println!("  tile {t}: no table found (mesh says {layers} layers, {} bytes)", raw.len());
+                    println!(
+                        "  tile {t}: no table found (mesh says {layers} layers, {} bytes)",
+                        raw.len()
+                    );
                     bad += 1;
                 }
             }
         }
-        println!("{ok} tiles with a table, {bad} without; (matches mesh layer count, layers): {counts:?}");
+        println!(
+            "{ok} tiles with a table, {bad} without; (matches mesh layer count, layers): {counts:?}"
+        );
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--find-str") {
         let needle = args[i + 1].to_ascii_lowercase();
         let mut shown = 0;
         for inst in &instances {
-            let hit = inst.props.iter().any(|(_, v)| matches!(v, Prop::Str(s) if s.to_ascii_lowercase().contains(&needle)));
+            let hit = inst.props.iter().any(
+                |(_, v)| matches!(v, Prop::Str(s) if s.to_ascii_lowercase().contains(&needle)),
+            );
             if !hit || shown >= 3 {
                 continue;
             }
             shown += 1;
-            println!("instance {:x}, asset {:x}, {} props:", inst.id, inst.asset, inst.props.len());
+            println!(
+                "instance {:x}, asset {:x}, {} props:",
+                inst.id,
+                inst.asset,
+                inst.props.len()
+            );
             for (p, v) in &inst.props {
                 match v {
                     Prop::Blob(b) => println!("  {p:08x} blob {} bytes", b.len()),
@@ -90,7 +109,11 @@ fn main() {
         }
         let total = instances
             .iter()
-            .filter(|inst| inst.props.iter().any(|(_, v)| matches!(v, Prop::Str(s) if s.to_ascii_lowercase().contains(&needle))))
+            .filter(|inst| {
+                inst.props.iter().any(
+                    |(_, v)| matches!(v, Prop::Str(s) if s.to_ascii_lowercase().contains(&needle)),
+                )
+            })
             .count();
         println!("{total} instances hold a string with {needle:?}");
         return;
@@ -98,14 +121,25 @@ fn main() {
     if args.iter().any(|a| a == "--props") {
         let tiles: Vec<_> = instances
             .iter()
-            .filter(|i| i.props.iter().any(|(p, _)| *p == fmt_swtor::hms::HEIGHT_BLOB))
+            .filter(|i| {
+                i.props
+                    .iter()
+                    .any(|(p, _)| *p == fmt_swtor::hms::HEIGHT_BLOB)
+            })
             .collect();
         if let Some(inst) = tiles.get(want) {
-            println!("instance {:x}, asset {:x}, {} props:", inst.id, inst.asset, inst.props.len());
+            println!(
+                "instance {:x}, asset {:x}, {} props:",
+                inst.id,
+                inst.asset,
+                inst.props.len()
+            );
             for (p, v) in &inst.props {
                 match v {
                     Prop::Blob(b) => println!("  {p:08x} blob {} bytes", b.len()),
-                    Prop::Word(w) => println!("  {p:08x} word {:?} = {:.4}", w, f32::from_le_bytes(*w)),
+                    Prop::Word(w) => {
+                        println!("  {p:08x} word {:?} = {:.4}", w, f32::from_le_bytes(*w))
+                    }
                     other => println!("  {p:08x} {other:?}"),
                 }
             }
@@ -193,20 +227,41 @@ fn main() {
         let mut o = 10;
         while o + block <= marks.last().copied().unwrap_or(at) {
             let vals: Vec<f32> = (o..o + block).step_by(4).map(f32_at).collect();
-            let finite: Vec<f32> = vals.iter().copied().filter(|v| v.is_finite() && v.abs() < 1e6).collect();
-            let (lo, hi) = finite.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+            let finite: Vec<f32> = vals
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && v.abs() < 1e6)
+                .collect();
+            let (lo, hi) = finite
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
             let unit = finite.iter().filter(|v| (0.0..=1.0).contains(*v)).count();
             let tiny = vals.len() - finite.len();
-            println!("  @{o:6}: floats {lo:9.3}..{hi:9.3}  in 0..1: {unit:3}/{}  not-float: {tiny:3}  first {:?}", vals.len(), &vals[..4]);
+            println!(
+                "  @{o:6}: floats {lo:9.3}..{hi:9.3}  in 0..1: {unit:3}/{}  not-float: {tiny:3}  first {:?}",
+                vals.len(),
+                &vals[..4]
+            );
             o += block;
         }
         for &m in &marks {
-            let before: Vec<String> = (m.saturating_sub(24)..m).map(|o| format!("{:02x}", raw[o])).collect();
-            let after: Vec<String> = (m + 8..(m + 40).min(at)).map(|o| format!("{:02x}", raw[o])).collect();
-            println!("  @{m}: before {}  after {}", before.join(""), after.join(" "));
+            let before: Vec<String> = (m.saturating_sub(24)..m)
+                .map(|o| format!("{:02x}", raw[o]))
+                .collect();
+            let after: Vec<String> = (m + 8..(m + 40).min(at))
+                .map(|o| format!("{:02x}", raw[o]))
+                .collect();
+            println!(
+                "  @{m}: before {}  after {}",
+                before.join(""),
+                after.join(" ")
+            );
         }
         let from = at.saturating_sub(4 * 120);
-        let words: Vec<String> = (from..at).step_by(4).map(|o| format!("{}", u32_at(o))).collect();
+        let words: Vec<String> = (from..at)
+            .step_by(4)
+            .map(|o| format!("{}", u32_at(o)))
+            .collect();
         println!("u32s before the header:\n  {}", words.join(" "));
         return;
     }
@@ -224,7 +279,9 @@ fn main() {
         tile.layers,
         mesh_bytes
     );
-    let front_end = raw.len().saturating_sub(mesh_bytes + tile.triangles.len() * 6 * 4);
+    let front_end = raw
+        .len()
+        .saturating_sub(mesh_bytes + tile.triangles.len() * 6 * 4);
     let front = &raw[..front_end.min(raw.len())];
     println!("front (approx) {} bytes. Strings:", front.len());
     let mut run = String::new();
@@ -242,7 +299,9 @@ fn main() {
     for (row, chunk) in raw[..hex.min(raw.len())].chunks(16).enumerate() {
         let h: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let f: Vec<String> = chunk
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|w| format!("{:>10.4}", f32::from_le_bytes([w[0], w[1], w[2], w[3]])))
             .collect();
         println!("  {:5}: {}  | {}", row * 16, h.join(" "), f.join(" "));

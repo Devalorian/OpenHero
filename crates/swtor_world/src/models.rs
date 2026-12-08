@@ -59,7 +59,8 @@ pub fn lod_level(name: &str) -> Option<u32> {
     for tag in ["_lod", "_l"] {
         if let Some(at) = lower.rfind(tag) {
             let digits = &lower[at + tag.len()..];
-            if !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit())
+            {
                 return digits.parse().ok();
             }
         }

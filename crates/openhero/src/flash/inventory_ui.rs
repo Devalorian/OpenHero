@@ -37,9 +37,18 @@ pub(crate) use flash_hud::hsl_enums::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UseItemOutcome {
     None,
-    Equipped { item_name: String, slot: u8 },
-    Unequipped { item_name: String, bag_slot: u8 },
-    ConsumedHeal { item_name: String, heal_percent: u32 },
+    Equipped {
+        item_name: String,
+        slot: u8,
+    },
+    Unequipped {
+        item_name: String,
+        bag_slot: u8,
+    },
+    ConsumedHeal {
+        item_name: String,
+        heal_percent: u32,
+    },
 }
 
 /// Live player inventory, equipped gear, and Character Sheet vanity state.
@@ -129,30 +138,24 @@ impl PlayerInventory {
             "itm.gen.lots.relics.operation.ilvl_0160.artifact.fixed.relic_dps_power_onuse",
         )
         .unwrap_or_default();
-        let chest_icon = resolve_icon(
-            "itm.gen.lots.armor.inq_jco_dps.operation.ilvl_0160.artifact.armor_chest",
-        )
-        .unwrap_or_default();
-        let legs_icon = resolve_icon(
-            "itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_legs",
-        )
-        .unwrap_or_default();
-        let hands_icon = resolve_icon(
-            "itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_hands",
-        )
-        .unwrap_or_default();
-        let feet_icon = resolve_icon(
-            "itm.gen.lots.armor.agnt_smu_dps.operation.ilvl_0160.artifact.armor_feet",
-        )
-        .unwrap_or_default();
-        let head_icon = resolve_icon(
-            "itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head",
-        )
-        .unwrap_or_default();
-        let waist_icon = resolve_icon(
-            "itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_waist",
-        )
-        .unwrap_or_default();
+        let chest_icon =
+            resolve_icon("itm.gen.lots.armor.inq_jco_dps.operation.ilvl_0160.artifact.armor_chest")
+                .unwrap_or_default();
+        let legs_icon =
+            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_legs")
+                .unwrap_or_default();
+        let hands_icon =
+            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_hands")
+                .unwrap_or_default();
+        let feet_icon =
+            resolve_icon("itm.gen.lots.armor.agnt_smu_dps.operation.ilvl_0160.artifact.armor_feet")
+                .unwrap_or_default();
+        let head_icon =
+            resolve_icon("itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head")
+                .unwrap_or_default();
+        let waist_icon =
+            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_waist")
+                .unwrap_or_default();
 
         let base_rating = 8 + level * 4;
         let base_armor = 40 + level * 5;
@@ -176,10 +179,24 @@ impl PlayerInventory {
         };
 
         // Starter equipped gear so the Character Sheet starts populated.
-        self.equipped[(SLOT_MAIN_HAND - 1) as usize] =
-            Some(make(9001, "Training Lightsaber", &saber_icon, 2, SLOT_MAIN_HAND, 0, 0));
-        self.equipped[(SLOT_OFFHAND - 1) as usize] =
-            Some(make(9002, "Force Focus", &offhand_icon, 2, SLOT_OFFHAND, 0, 0));
+        self.equipped[(SLOT_MAIN_HAND - 1) as usize] = Some(make(
+            9001,
+            "Training Lightsaber",
+            &saber_icon,
+            2,
+            SLOT_MAIN_HAND,
+            0,
+            0,
+        ));
+        self.equipped[(SLOT_OFFHAND - 1) as usize] = Some(make(
+            9002,
+            "Force Focus",
+            &offhand_icon,
+            2,
+            SLOT_OFFHAND,
+            0,
+            0,
+        ));
         self.equipped[(SLOT_CHEST - 1) as usize] = Some(make(
             9003,
             "Initiate's Tunic",
@@ -436,7 +453,7 @@ impl PlayerInventory {
             sum += item.item_rating;
             count += 1;
         }
-        if count == 0 { 0 } else { sum / count }
+        sum.checked_div(count).unwrap_or(0)
     }
 
     /// Sum of armor rating across all currently equipped items.

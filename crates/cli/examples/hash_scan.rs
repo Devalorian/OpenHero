@@ -17,7 +17,10 @@ fn main() {
             continue;
         }
         if let Some(Ok(data)) = install.read_hash_prefix(h, 4) {
-            let size = install.read_hash(h).and_then(|r| r.ok()).map_or(0, |d| d.len());
+            let size = install
+                .read_hash(h)
+                .and_then(|r| r.ok())
+                .map_or(0, |d| d.len());
             println!(
                 "@{at:7} {h:016x} {size:9} bytes, starts {:02x?} {:?}",
                 &data[..data.len().min(4)],

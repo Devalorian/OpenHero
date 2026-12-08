@@ -314,9 +314,9 @@ pub fn update_dock(
 
     let font_handle = font.and_then(|f| f.0.clone());
     let vr_image = virtual_room.as_ref().and_then(|vr| vr.image.clone());
-    let vr_aspect = virtual_room
-        .as_ref()
-        .map_or(338.0 / 480.0, |vr| vr.width as f32 / vr.height.max(1) as f32);
+    let vr_aspect = virtual_room.as_ref().map_or(338.0 / 480.0, |vr| {
+        vr.width as f32 / vr.height.max(1) as f32
+    });
     let item_rating = inventory.average_item_rating();
     let armor_rating = inventory.total_armor_rating();
     let equipped_count = inventory.equipped.iter().filter(|s| s.is_some()).count();

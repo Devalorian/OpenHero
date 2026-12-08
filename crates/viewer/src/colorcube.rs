@@ -292,7 +292,12 @@ fn prepare_colorcube_pipelines(
     }
 }
 
-type ColorCubeBindKey = (TextureViewId, TextureViewId, TextureViewId, Option<BufferId>);
+type ColorCubeBindKey = (
+    TextureViewId,
+    TextureViewId,
+    TextureViewId,
+    Option<BufferId>,
+);
 
 #[derive(Default)]
 struct ColorCubeBindGroupCache {
@@ -350,11 +355,7 @@ fn apply_colorcube(
     let post = target.post_process_write();
     let uniform_buf_id = uniforms.uniforms().buffer().map(|b| b.id());
     let key: ColorCubeBindKey = (post.source.id(), lut_a.id(), lut_b.id(), uniform_buf_id);
-    let slot = if let Some(idx) = bg_cache
-        .entries
-        .iter()
-        .position(|(k, _)| *k == Some(key))
-    {
+    let slot = if let Some(idx) = bg_cache.entries.iter().position(|(k, _)| *k == Some(key)) {
         idx
     } else {
         let idx = bg_cache.next;

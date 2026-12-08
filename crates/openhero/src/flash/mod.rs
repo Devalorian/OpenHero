@@ -11,13 +11,14 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
-
 mod bevy_char_sheet;
 mod commands;
 mod docks;
 mod flytext_ui;
 mod input;
 mod inventory_ui;
+#[cfg(test)]
+mod live_trace_tests;
 mod maps;
 mod menubar_ui;
 mod panel_data;
@@ -25,8 +26,6 @@ mod panels_sync;
 mod portraits;
 mod render;
 mod sync;
-#[cfg(test)]
-mod live_trace_tests;
 
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderInstance, RenderQueue};
@@ -36,8 +35,8 @@ use flash_hud::HudThread;
 use maps::AreaMapCache;
 pub(crate) use render::change_root;
 use render::{
-    apply_game_ui_font, force_cpu_readback, FontLibrarySwf, GameUiFont, SharedHudGpuBridge,
-    SharedRenderGpu,
+    FontLibrarySwf, GameUiFont, SharedHudGpuBridge, SharedRenderGpu, apply_game_ui_font,
+    force_cpu_readback,
 };
 
 /// The HUD's id for the player. Any number works, as long as it stays put.
@@ -258,7 +257,8 @@ pub(crate) struct Overlay {
     /// Cached real SWTOR area map texture + world-space bounds for the active area.
     pub(super) area_map: Option<AreaMapCache>,
     /// Background loader channel for the active area's SWTOR map `.dds`.
-    pub(super) area_map_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<AreaMapCache>>>>,
+    pub(super) area_map_rx:
+        Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<AreaMapCache>>>>,
     /// The map page the player is on (an index into the cache's pages).
     pub(super) map_page: Option<usize>,
     /// The minimap zoom the HUD last asked for (`cmdSetMiniMapZoom`).
@@ -290,7 +290,6 @@ impl Overlay {
     }
 }
 
-
 impl Overlay {
     pub(crate) fn schedule_panel_sync(&mut self) {
         let now = std::time::Instant::now();
@@ -298,7 +297,6 @@ impl Overlay {
         self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(350));
     }
 }
-
 
 pub struct FlashHudPlugin;
 
@@ -328,7 +326,10 @@ impl Plugin for FlashHudPlugin {
             .init_resource::<portraits::PortraitState>()
             .add_systems(
                 Startup,
-                (render::start.after(render::load_game_ui_font), portraits::setup_portraits),
+                (
+                    render::start.after(render::load_game_ui_font),
+                    portraits::setup_portraits,
+                ),
             )
             .add_systems(
                 PreUpdate,
@@ -381,9 +382,10 @@ impl Plugin for FlashHudPlugin {
                 queue: (**queue.0).clone(),
             }
         };
-        render_app
-            .insert_resource(bridge)
-            .add_systems(Render, render::swap_hud_gpu_texture.in_set(RenderSystems::Prepare));
+        render_app.insert_resource(bridge).add_systems(
+            Render,
+            render::swap_hud_gpu_texture.in_set(RenderSystems::Prepare),
+        );
         app.world_mut().resource_mut::<render::SharedRenderGpu>().0 = Some(shared_gpu);
     }
 }

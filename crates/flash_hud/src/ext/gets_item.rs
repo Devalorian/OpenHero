@@ -3,6 +3,7 @@
 //! Every method name, parameter expectation, and return type in this module
 //! was verified against `ui_hud.swf`.
 
+use crate::Value;
 use crate::game::GameData;
 use crate::hsl_enums::{
     EQUIP_SLOT_CHEST, EQUIP_SLOT_EAR, EQUIP_SLOT_FEET, EQUIP_SLOT_HANDS, EQUIP_SLOT_HEAD,
@@ -10,7 +11,6 @@ use crate::hsl_enums::{
     EQUIP_SLOT_OFFHAND, EQUIP_SLOT_RELIC_1, EQUIP_SLOT_RELIC_2, EQUIP_SLOT_TACTICAL,
     EQUIP_SLOT_WAIST, EQUIP_SLOT_WRISTS,
 };
-use crate::Value;
 
 fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
     match args.get(idx) {

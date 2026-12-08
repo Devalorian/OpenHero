@@ -18,13 +18,17 @@ fn corr(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn main() {
-    let id = std::env::args().nth(1).expect("usage: terrain_weights_order <area id>");
+    let id = std::env::args()
+        .nth(1)
+        .expect("usage: terrain_weights_order <area id>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let palette = swtor_world::terrain::area_terrain_materials(&install, &id);
     let rocky: Vec<u8> = palette
         .iter()
-        .filter(|m| m.name.contains("rock") || m.name.contains("mountain") || m.name.contains("boulder"))
+        .filter(|m| {
+            m.name.contains("rock") || m.name.contains("mountain") || m.name.contains("boulder")
+        })
         .map(|m| m.id as u8)
         .collect();
     let (_, tiles, _) = swtor_world::terrain::area_tiles(&install, &id).expect("tiles");
@@ -32,7 +36,11 @@ fn main() {
     for t in &tiles {
         let Some(f) = &t.tile.field else { continue };
         let slots = f.layers.len();
-        let rock_slots: Vec<usize> = f.used_layers().filter(|(_, lid)| rocky.contains(lid)).map(|(k, _)| k).collect();
+        let rock_slots: Vec<usize> = f
+            .used_layers()
+            .filter(|(_, lid)| rocky.contains(lid))
+            .map(|(k, _)| k)
+            .collect();
         if rock_slots.is_empty() {
             continue;
         }
@@ -43,7 +51,12 @@ fn main() {
                 let dy = (f.height(x, y + 1) - f.height(x, y - 1)) / 0.4;
                 slope.push((dx * dx + dy * dy).sqrt());
                 let (wx, wy) = (2 * x, 2 * y);
-                let rock = |p: usize| rock_slots.iter().map(|k| f32::from(f.weights[p * slots + k])).sum::<f32>();
+                let rock = |p: usize| {
+                    rock_slots
+                        .iter()
+                        .map(|k| f32::from(f.weights[p * slots + k]))
+                        .sum::<f32>()
+                };
                 row_major.push(rock(wy * gw + wx));
                 col_major.push(rock(wx * gd + wy));
             }
@@ -66,13 +79,20 @@ fn main() {
         let Some(fa) = &a.tile.field else { continue };
         for b in &tiles {
             let Some(fb) = &b.tile.field else { continue };
-            let d = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
+            let d = [
+                b.position[0] - a.position[0],
+                b.position[1] - a.position[1],
+                b.position[2] - a.position[2],
+            ];
             if (d[0] - 126.0).abs() > 0.5 || d[2].abs() > 0.5 || fa.depth != fb.depth {
                 continue;
             }
             for (o, col) in [false, true].into_iter().enumerate() {
                 for y in 0..fa.weight_depth() {
-                    if let (Some(ma), Some(mb)) = (dominant(fa, fa.weight_width() - 1, y, col), dominant(fb, 0, y, col)) {
+                    if let (Some(ma), Some(mb)) = (
+                        dominant(fa, fa.weight_width() - 1, y, col),
+                        dominant(fb, 0, y, col),
+                    ) {
                         seam[o].1 += 1;
                         if ma == mb {
                             seam[o].0 += 1;

@@ -81,9 +81,7 @@ pub fn resolve_image_address(address: &str) -> Option<ParsedImageAddress> {
     }
     let builtin_size = builtin_rtt_default_size(&path);
     let is_render_target = builtin_size.is_some() || path.starts_with("rtt_");
-    let target_size = explicit_size
-        .or(builtin_size)
-        .unwrap_or(DEFAULT_IMAGE_SIZE);
+    let target_size = explicit_size.or(builtin_size).unwrap_or(DEFAULT_IMAGE_SIZE);
     Some(ParsedImageAddress {
         path,
         explicit_size,
@@ -159,15 +157,15 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Image {
 
 /// Decode a `.dds`, `.tga`, or `.pvr` texture into RGBA8 [`Image`] pixels.
 pub(super) fn decode_texture_rgba(bytes: &[u8], path: &str) -> Option<Image> {
-    if path.ends_with(".tga") {
-        if let Some(img) = decode_tga(bytes) {
-            return Some(img);
-        }
+    if path.ends_with(".tga")
+        && let Some(img) = decode_tga(bytes)
+    {
+        return Some(img);
     }
-    if path.ends_with(".pvr") {
-        if let Some(img) = decode_pvr(bytes) {
-            return Some(img);
-        }
+    if path.ends_with(".pvr")
+        && let Some(img) = decode_pvr(bytes)
+    {
+        return Some(img);
     }
     if let Ok(decoded) = fmt_swtor::dds::read(bytes) {
         return Some(Image {
@@ -211,27 +209,39 @@ pub fn decode_pvr(bytes: &[u8]) -> Option<Image> {
                 return None;
             }
             rgba.copy_from_slice(&bytes[data_start..end]);
-            return Some(Image { width, height, rgba });
+            return Some(Image {
+                width,
+                height,
+                rgba,
+            });
         }
         if channels == b"bgra" && bits == [8, 8, 8, 8] {
             let end = data_start.checked_add(pixel_count * 4)?;
             if end > bytes.len() {
                 return None;
             }
-            for (i, p) in bytes[data_start..end].chunks_exact(4).enumerate() {
+            for (i, p) in bytes[data_start..end].as_chunks::<4>().0.iter().enumerate() {
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
-            return Some(Image { width, height, rgba });
+            return Some(Image {
+                width,
+                height,
+                rgba,
+            });
         }
         if channels == b"rgb\0" && bits == [8, 8, 8, 0] {
             let end = data_start.checked_add(pixel_count * 3)?;
             if end > bytes.len() {
                 return None;
             }
-            for (i, p) in bytes[data_start..end].chunks_exact(3).enumerate() {
+            for (i, p) in bytes[data_start..end].as_chunks::<3>().0.iter().enumerate() {
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
             }
-            return Some(Image { width, height, rgba });
+            return Some(Image {
+                width,
+                height,
+                rgba,
+            });
         }
         if channels == b"l\0\0\0" && bits == [8, 0, 0, 0] {
             let end = data_start.checked_add(pixel_count)?;
@@ -241,7 +251,11 @@ pub fn decode_pvr(bytes: &[u8]) -> Option<Image> {
             for (i, &l) in bytes[data_start..end].iter().enumerate() {
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
             }
-            return Some(Image { width, height, rgba });
+            return Some(Image {
+                width,
+                height,
+                rgba,
+            });
         }
         return None;
     }
@@ -264,17 +278,30 @@ pub fn decode_pvr(bytes: &[u8]) -> Option<Image> {
                     return None;
                 }
                 rgba.copy_from_slice(&data[..pixel_count * 4]);
-                return Some(Image { width, height, rgba });
+                return Some(Image {
+                    width,
+                    height,
+                    rgba,
+                });
             }
             // OGL_RGB_888 (0x15)
             0x15 => {
                 if data.len() < pixel_count * 3 {
                     return None;
                 }
-                for (i, p) in data[..pixel_count * 3].chunks_exact(3).enumerate() {
+                for (i, p) in data[..pixel_count * 3]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
                 }
-                return Some(Image { width, height, rgba });
+                return Some(Image {
+                    width,
+                    height,
+                    rgba,
+                });
             }
             // OGL_I_8 (0x16)
             0x16 => {
@@ -284,17 +311,30 @@ pub fn decode_pvr(bytes: &[u8]) -> Option<Image> {
                 for (i, &l) in data[..pixel_count].iter().enumerate() {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
                 }
-                return Some(Image { width, height, rgba });
+                return Some(Image {
+                    width,
+                    height,
+                    rgba,
+                });
             }
             // OGL_BGRA_8888 (0x1A)
             0x1A => {
                 if data.len() < pixel_count * 4 {
                     return None;
                 }
-                for (i, p) in data[..pixel_count * 4].chunks_exact(4).enumerate() {
+                for (i, p) in data[..pixel_count * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
                 }
-                return Some(Image { width, height, rgba });
+                return Some(Image {
+                    width,
+                    height,
+                    rgba,
+                });
             }
             _ => return None,
         }
@@ -493,10 +533,7 @@ mod image_tests {
             }
         };
         assert_eq!(translate_with("plain text", lookup), None);
-        assert_eq!(
-            translate_with("loc:42", lookup).as_deref(),
-            Some("Confirm")
-        );
+        assert_eq!(translate_with("loc:42", lookup).as_deref(), Some("Confirm"));
         assert_eq!(
             translate_with("loc:42:u", lookup).as_deref(),
             Some("CONFIRM")
@@ -556,6 +593,12 @@ mod image_tests {
         };
         let out = resize(&image, 5, 3);
         assert_eq!((out.width, out.height, out.rgba.len()), (5, 3, 60));
-        assert!(out.rgba.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        assert!(
+            out.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 20, 30, 255])
+        );
     }
 }

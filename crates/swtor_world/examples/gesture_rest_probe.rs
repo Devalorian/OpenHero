@@ -8,9 +8,16 @@
 //! Usage: `gesture_rest_probe <folder under /resources/anim/> <idle,idle,...> <gesture> [<gesture> ...]`
 use fmt_swtor::jba::Jba;
 
-fn load(install: &tor_vfs::Install, folder: &str, name: &str, skeleton: &fmt_swtor::gr2::Model) -> Option<(Jba, Vec<Option<usize>>)> {
+fn load(
+    install: &tor_vfs::Install,
+    folder: &str,
+    name: &str,
+    skeleton: &fmt_swtor::gr2::Model,
+) -> Option<(Jba, Vec<Option<usize>>)> {
     let path = format!("/resources/anim/{folder}/{name}.jba");
-    let Some(Ok(bytes)) = install.read(&path) else { return None };
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return None;
+    };
     let mut clip = fmt_swtor::jba::read(&bytes).ok()?;
     if !clip.bones.iter().all(|b| b.name.is_some()) {
         let names = swtor_world::clips::network_names(install, &path)?;
@@ -45,7 +52,9 @@ fn gap(a: &[Option<Q>], b: &[Option<Q>]) -> f32 {
         .zip(b)
         .filter_map(|(x, y)| {
             let (x, y) = (x.as_ref()?, y.as_ref()?);
-            let dot = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3]).abs().min(1.0);
+            let dot = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3])
+                .abs()
+                .min(1.0);
             Some((2.0 * dot.acos()).to_degrees())
         })
         .fold(0.0, f32::max)
@@ -57,7 +66,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let folder = &args[0];
     let last = folder.rsplit('/').next().unwrap();
-    let Some(Ok(b)) = install.read(&format!("/resources/art/dynamic/spec/{last}_skeleton.gr2")) else { panic!("skeleton") };
+    let Some(Ok(b)) = install.read(&format!("/resources/art/dynamic/spec/{last}_skeleton.gr2"))
+    else {
+        panic!("skeleton")
+    };
     let skeleton = fmt_swtor::gr2::read(&b).expect("skeleton");
     let joints = skeleton.skeleton.len();
     let idles: Vec<(String, Vec<Option<Q>>)> = args[1]

@@ -20,10 +20,16 @@ pub const FLAG_HAS_LOD_DISTANCES: u32 = 1 << 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Short { at: usize },
+    Short {
+        at: usize,
+    },
     BadMagic([u8; 4]),
     UnsupportedVersion(u32),
-    BadTableBounds { table: &'static str, end: usize, len: usize },
+    BadTableBounds {
+        table: &'static str,
+        end: usize,
+        len: usize,
+    },
     BadColliderType(u32),
 }
 
@@ -34,7 +40,10 @@ impl fmt::Display for Error {
             Error::BadMagic(m) => write!(f, "unexpected cloth magic {m:?} (expected OLCB)"),
             Error::UnsupportedVersion(v) => write!(f, "unsupported cloth version {v} (expected 3)"),
             Error::BadTableBounds { table, end, len } => {
-                write!(f, "cloth table {table} ends at byte {end} past file length {len}")
+                write!(
+                    f,
+                    "cloth table {table} ends at byte {end} past file length {len}"
+                )
             }
             Error::BadColliderType(t) => write!(f, "unknown cloth collider type {t}"),
         }
@@ -224,7 +233,9 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
         return Err(Error::UnsupportedVersion(version));
     }
     let data_offset = u32_at(bytes, 8)? as usize;
-    let header_end = data_offset.checked_add(0x90).ok_or(Error::Short { at: usize::MAX })?;
+    let header_end = data_offset
+        .checked_add(0x90)
+        .ok_or(Error::Short { at: usize::MAX })?;
     if bytes.len() < header_end {
         return Err(Error::Short { at: header_end });
     }
@@ -266,7 +277,14 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     let mut bone_names = Vec::with_capacity(num_bone_names);
     let mut bone_name_hashes = Vec::with_capacity(num_bone_names);
     if num_bone_names > 0 {
-        let start = table_start(bytes, data_offset, bone_names_off, num_bone_names, 32, "bone_names")?;
+        let start = table_start(
+            bytes,
+            data_offset,
+            bone_names_off,
+            num_bone_names,
+            32,
+            "bone_names",
+        )?;
         for i in 0..num_bone_names {
             let slot = &bytes[start + i * 32..start + (i + 1) * 32];
             let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
@@ -279,7 +297,14 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     // 2. Cloth bones (96 bytes each).
     let mut cloth_bones = Vec::with_capacity(num_cloth_bones);
     if num_cloth_bones > 0 {
-        let start = table_start(bytes, data_offset, cloth_bones_off, num_cloth_bones, 96, "cloth_bones")?;
+        let start = table_start(
+            bytes,
+            data_offset,
+            cloth_bones_off,
+            num_cloth_bones,
+            96,
+            "cloth_bones",
+        )?;
         for i in 0..num_cloth_bones {
             let o = start + i * 96;
             cloth_bones.push(ClothBone {
@@ -321,7 +346,14 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     // 3. Particles (36 bytes each).
     let mut particles = Vec::with_capacity(num_particles);
     if num_particles > 0 {
-        let start = table_start(bytes, data_offset, particles_off, num_particles, 36, "particles")?;
+        let start = table_start(
+            bytes,
+            data_offset,
+            particles_off,
+            num_particles,
+            36,
+            "particles",
+        )?;
         for i in 0..num_particles {
             let o = start + i * 36;
             particles.push(Particle {
@@ -337,21 +369,29 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     }
 
     // Optional initial particle positions (16 bytes each).
-    let init_positions = if (flags & FLAG_HAS_INIT_POSITIONS) != 0 && num_particles > 0 && init_positions_off != 0 {
-        let start = table_start(bytes, data_offset, init_positions_off, num_particles, 16, "init_positions")?;
-        let mut positions = Vec::with_capacity(num_particles);
-        for i in 0..num_particles {
-            let o = start + i * 16;
-            positions.push([
-                f32_at(bytes, o)?,
-                f32_at(bytes, o + 4)?,
-                f32_at(bytes, o + 8)?,
-            ]);
-        }
-        Some(positions)
-    } else {
-        None
-    };
+    let init_positions =
+        if (flags & FLAG_HAS_INIT_POSITIONS) != 0 && num_particles > 0 && init_positions_off != 0 {
+            let start = table_start(
+                bytes,
+                data_offset,
+                init_positions_off,
+                num_particles,
+                16,
+                "init_positions",
+            )?;
+            let mut positions = Vec::with_capacity(num_particles);
+            for i in 0..num_particles {
+                let o = start + i * 16;
+                positions.push([
+                    f32_at(bytes, o)?,
+                    f32_at(bytes, o + 4)?,
+                    f32_at(bytes, o + 8)?,
+                ]);
+            }
+            Some(positions)
+        } else {
+            None
+        };
 
     // 4. Collidable particles (40 bytes each).
     let mut collidable_particles = Vec::with_capacity(num_collidable_particles);
@@ -395,7 +435,14 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     // 6. Colliders (64 bytes each).
     let mut colliders = Vec::with_capacity(num_colliders);
     if num_colliders > 0 {
-        let start = table_start(bytes, data_offset, colliders_off, num_colliders, 64, "colliders")?;
+        let start = table_start(
+            bytes,
+            data_offset,
+            colliders_off,
+            num_colliders,
+            64,
+            "colliders",
+        )?;
         for i in 0..num_colliders {
             let o = start + i * 64;
             colliders.push(Collider {
@@ -448,7 +495,14 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     // 8. Triangles (16 bytes each).
     let mut triangles = Vec::with_capacity(num_triangles);
     if num_triangles > 0 {
-        let start = table_start(bytes, data_offset, triangles_off, num_triangles, 16, "triangles")?;
+        let start = table_start(
+            bytes,
+            data_offset,
+            triangles_off,
+            num_triangles,
+            16,
+            "triangles",
+        )?;
         for i in 0..num_triangles {
             let o = start + i * 16;
             triangles.push(Triangle {
@@ -486,11 +540,13 @@ fn table_start(
     stride: usize,
     table: &'static str,
 ) -> Result<usize, Error> {
-    let start = data_offset.checked_add(rel_offset).ok_or(Error::BadTableBounds {
-        table,
-        end: usize::MAX,
-        len: bytes.len(),
-    })?;
+    let start = data_offset
+        .checked_add(rel_offset)
+        .ok_or(Error::BadTableBounds {
+            table,
+            end: usize::MAX,
+            len: bytes.len(),
+        })?;
     let size = count.checked_mul(stride).ok_or(Error::BadTableBounds {
         table,
         end: usize::MAX,
@@ -592,7 +648,10 @@ mod tests {
         }
         // 2. cloth_bones (1 * 96)
         let off_bones = (buf.len() - base) as u64;
-        for v in [0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3, 0.1, 0.0, 0.0, 0.0, 1.0, -0.1, -0.2, -0.3, -0.1, 0.0, -1.0, 0.0, 0.0] {
+        for v in [
+            0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3, 0.1, 0.0, 0.0, 0.0, 1.0, -0.1, -0.2, -0.3, -0.1,
+            0.0, -1.0, 0.0, 0.0,
+        ] {
             push_f32(&mut buf, v);
         }
         push_i32(&mut buf, 0);

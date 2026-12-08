@@ -125,14 +125,10 @@ enum SavedFromForceGhost {
 }
 
 #[derive(Resource, Default)]
-pub struct ForceGhostCache(
-    HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>,
-);
+pub struct ForceGhostCache(HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>);
 
 #[derive(Resource, Default)]
-pub struct StealthCache(
-    HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>,
-);
+pub struct StealthCache(HashMap<bevy::asset::UntypedAssetId, Handle<ForceGhostMaterial>>);
 
 /// Registers the Force Ghost and Stealth shaders, material plugin, and actor swap systems.
 pub struct ForceGhostPlugin;
@@ -190,27 +186,52 @@ fn apply_force_ghost(
                 let s = std_mats.get(&m.0);
                 let tex = s.and_then(|s| s.base_color_texture.clone());
                 let gloss = s.and_then(|s| s.metallic_roughness_texture.clone());
-                (SavedFromForceGhost::Standard(m.0.clone()), m.0.id().untyped(), tex, gloss)
+                (
+                    SavedFromForceGhost::Standard(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                    gloss,
+                )
             } else if let Some(m) = skin_m {
                 let s = skin_mats.get(&m.0);
                 let tex = s.and_then(|s| s.base.base_color_texture.clone());
                 let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
-                (SavedFromForceGhost::Skin(m.0.clone()), m.0.id().untyped(), tex, gloss)
+                (
+                    SavedFromForceGhost::Skin(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                    gloss,
+                )
             } else if let Some(m) = hair_m {
                 let s = hair_mats.get(&m.0);
                 let tex = s.and_then(|s| s.base.base_color_texture.clone());
                 let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
-                (SavedFromForceGhost::Hair(m.0.clone()), m.0.id().untyped(), tex, gloss)
+                (
+                    SavedFromForceGhost::Hair(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                    gloss,
+                )
             } else if let Some(m) = eye_m {
                 let s = eye_mats.get(&m.0);
                 let tex = s.and_then(|s| s.base.base_color_texture.clone());
                 let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
-                (SavedFromForceGhost::Eye(m.0.clone()), m.0.id().untyped(), tex, gloss)
+                (
+                    SavedFromForceGhost::Eye(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                    gloss,
+                )
             } else if let Some(m) = gar_m {
                 let s = garment_mats.get(&m.0);
                 let tex = s.and_then(|s| s.base.base_color_texture.clone());
                 let gloss = s.and_then(|s| s.base.metallic_roughness_texture.clone());
-                (SavedFromForceGhost::Garment(m.0.clone()), m.0.id().untyped(), tex, gloss)
+                (
+                    SavedFromForceGhost::Garment(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                    gloss,
+                )
             } else {
                 continue;
             };
@@ -313,20 +334,50 @@ fn apply_stealth(
                 continue;
             };
             let (saved, src_id, base_tex) = if let Some(m) = std_m {
-                let tex = std_mats.get(&m.0).and_then(|s| s.base_color_texture.clone());
-                (SavedFromForceGhost::Standard(m.0.clone()), m.0.id().untyped(), tex)
+                let tex = std_mats
+                    .get(&m.0)
+                    .and_then(|s| s.base_color_texture.clone());
+                (
+                    SavedFromForceGhost::Standard(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                )
             } else if let Some(m) = skin_m {
-                let tex = skin_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Skin(m.0.clone()), m.0.id().untyped(), tex)
+                let tex = skin_mats
+                    .get(&m.0)
+                    .and_then(|s| s.base.base_color_texture.clone());
+                (
+                    SavedFromForceGhost::Skin(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                )
             } else if let Some(m) = hair_m {
-                let tex = hair_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Hair(m.0.clone()), m.0.id().untyped(), tex)
+                let tex = hair_mats
+                    .get(&m.0)
+                    .and_then(|s| s.base.base_color_texture.clone());
+                (
+                    SavedFromForceGhost::Hair(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                )
             } else if let Some(m) = eye_m {
-                let tex = eye_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Eye(m.0.clone()), m.0.id().untyped(), tex)
+                let tex = eye_mats
+                    .get(&m.0)
+                    .and_then(|s| s.base.base_color_texture.clone());
+                (
+                    SavedFromForceGhost::Eye(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                )
             } else if let Some(m) = gar_m {
-                let tex = garment_mats.get(&m.0).and_then(|s| s.base.base_color_texture.clone());
-                (SavedFromForceGhost::Garment(m.0.clone()), m.0.id().untyped(), tex)
+                let tex = garment_mats
+                    .get(&m.0)
+                    .and_then(|s| s.base.base_color_texture.clone());
+                (
+                    SavedFromForceGhost::Garment(m.0.clone()),
+                    m.0.id().untyped(),
+                    tex,
+                )
             } else {
                 continue;
             };

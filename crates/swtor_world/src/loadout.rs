@@ -167,12 +167,15 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                 _ => false,
             };
             let ref_id = |wanted: u64| match value {
-                Value::Object(fields) => fields.iter().find(|f| f.id == wanted).and_then(|f| {
-                    match f.value {
-                        Value::Ref(r) | Value::Ref2(r) => Some(r),
-                        _ => None,
-                    }
-                }),
+                Value::Object(fields) => {
+                    fields
+                        .iter()
+                        .find(|f| f.id == wanted)
+                        .and_then(|f| match f.value {
+                            Value::Ref(r) | Value::Ref2(r) => Some(r),
+                            _ => None,
+                        })
+                }
                 _ => None,
             };
             let int_list = |wanted: u64| match value {

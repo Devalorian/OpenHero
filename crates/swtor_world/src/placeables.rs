@@ -247,7 +247,7 @@ pub fn placeable_visuals(
         .filter(|object| shows_in(object, start.as_deref()))
         .filter_map(|object| {
             let path = object_field(object, DYN_VISUAL).and_then(as_text)?;
-            path.to_ascii_lowercase().ends_with(".gr2").then(|| ())?;
+            path.to_ascii_lowercase().ends_with(".gr2").then_some(())?;
             Some(Visual {
                 path: path.to_string(),
                 offset: vec3(object, DYN_POSITION).unwrap_or([0.0; 3]),

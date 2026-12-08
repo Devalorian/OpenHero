@@ -27,7 +27,12 @@ pub fn is_cutout(rgba: &[u8]) -> bool {
     if n == 0 {
         return false;
     }
-    let solid = rgba.iter().skip(3).step_by(4).filter(|&&a| f32::from(a) >= CUT * 255.0).count();
+    let solid = rgba
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .filter(|&&a| f32::from(a) >= CUT * 255.0)
+        .count();
     let share = solid as f32 / n as f32;
     (0.05..=0.95).contains(&share)
 }
@@ -40,7 +45,7 @@ fn coverage(rgba: &[u8], scale: f32) -> f32 {
 /// How many texels hold each alpha value.
 fn histogram(rgba: &[u8]) -> [u32; 256] {
     let mut h = [0u32; 256];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         h[usize::from(px[3])] += 1;
     }
     h
@@ -72,19 +77,31 @@ fn half(level: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
         let r0 = &level[(2 * y).min(h - 1) * row..][..row];
         let r1 = &level[(2 * y + 1).min(h - 1) * row..][..row];
         let out = &mut next[y * nw * 4..][..nw * 4];
-        if w >= 2 && w % 2 == 0 {
+        if w >= 2 && w.is_multiple_of(2) {
             // Zipped fixed-size chunks: no index checks, so it vectorises.
-            for ((o, a), b) in out.chunks_exact_mut(4).zip(r0.chunks_exact(8)).zip(r1.chunks_exact(8)) {
+            for ((o, a), b) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(r0.as_chunks::<8>().0.iter())
+                .zip(r1.as_chunks::<8>().0.iter())
+            {
                 for c in 0..4 {
-                    let sum = u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+                    let sum = u16::from(a[c])
+                        + u16::from(a[c + 4])
+                        + u16::from(b[c])
+                        + u16::from(b[c + 4]);
                     o[c] = ((sum + 2) / 4) as u8;
                 }
             }
         } else {
-            for (x, o) in out.chunks_exact_mut(4).enumerate() {
+            for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (x0, x1) = ((2 * x).min(w - 1) * 4, (2 * x + 1).min(w - 1) * 4);
                 for c in 0..4 {
-                    let sum = u16::from(r0[x0 + c]) + u16::from(r0[x1 + c]) + u16::from(r1[x0 + c]) + u16::from(r1[x1 + c]);
+                    let sum = u16::from(r0[x0 + c])
+                        + u16::from(r0[x1 + c])
+                        + u16::from(r1[x0 + c])
+                        + u16::from(r1[x1 + c]);
                     o[c] = ((sum + 2) / 4) as u8;
                 }
             }
@@ -105,7 +122,11 @@ pub fn chain(width: u32, height: u32, rgba: &[u8], keep_coverage: bool) -> (Vec<
     }
     let levels = level_count(width, height);
     let (mut w, mut h) = (width.max(1) as usize, height.max(1) as usize);
-    let target = if keep_coverage { coverage(rgba, 1.0) } else { 0.0 };
+    let target = if keep_coverage {
+        coverage(rgba, 1.0)
+    } else {
+        0.0
+    };
     let mut out = Vec::with_capacity(rgba.len() * 4 / 3 + 64);
     out.extend_from_slice(rgba);
     let mut level = rgba.to_vec();
@@ -130,8 +151,9 @@ pub fn chain(width: u32, height: u32, rgba: &[u8], keep_coverage: bool) -> (Vec<
                 }
             }
             let scale = hi;
-            let lut: [u8; 256] = std::array::from_fn(|a| (a as f32 * scale).round().min(255.0) as u8);
-            for px in next.chunks_exact_mut(4) {
+            let lut: [u8; 256] =
+                std::array::from_fn(|a| (a as f32 * scale).round().min(255.0) as u8);
+            for px in next.as_chunks_mut::<4>().0 {
                 px[3] = lut[usize::from(px[3])];
             }
         }

@@ -190,13 +190,34 @@ mod tests {
     fn classifies_epp_outcome_conditions() {
         assert_eq!(outcome_bucket(&[], false), OutcomeBucket::Cast);
         assert_eq!(outcome_bucket(&[], true), OutcomeBucket::Hit);
-        assert_eq!(outcome_bucket(&[cond(8, vec![])], true), OutcomeBucket::DeathBlow);
-        assert_eq!(outcome_bucket(&[cond(17, vec![53])], true), OutcomeBucket::Deflect);
-        assert_eq!(outcome_bucket(&[cond(17, vec![31])], true), OutcomeBucket::Parry);
-        assert_eq!(outcome_bucket(&[cond(17, vec![62])], true), OutcomeBucket::Dodge);
-        assert_eq!(outcome_bucket(&[cond(17, vec![3])], true), OutcomeBucket::Resist);
-        assert_eq!(outcome_bucket(&[cond(17, vec![32])], true), OutcomeBucket::Crit);
-        assert_eq!(outcome_bucket(&[cond(17, vec![1, 32])], true), OutcomeBucket::Hit);
+        assert_eq!(
+            outcome_bucket(&[cond(8, vec![])], true),
+            OutcomeBucket::DeathBlow
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![53])], true),
+            OutcomeBucket::Deflect
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![31])], true),
+            OutcomeBucket::Parry
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![62])], true),
+            OutcomeBucket::Dodge
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![3])], true),
+            OutcomeBucket::Resist
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![32])], true),
+            OutcomeBucket::Crit
+        );
+        assert_eq!(
+            outcome_bucket(&[cond(17, vec![1, 32])], true),
+            OutcomeBucket::Hit
+        );
     }
 
     #[test]

@@ -20,7 +20,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -70,12 +74,18 @@ fn write_png(path: &str, rgba: &[u8], w: usize, h: usize) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 6 {
-        eprintln!("usage: floorplan <area> <min_x> <min_z> <max_x> <max_z> <out.png> [--y lo,hi] [--map f.dds] [--flip-u] [--flip-v] [--swap]");
+        eprintln!(
+            "usage: floorplan <area> <min_x> <min_z> <max_x> <max_z> <out.png> [--y lo,hi] [--map f.dds] [--flip-u] [--flip-v] [--swap]"
+        );
         std::process::exit(2);
     }
     let num = |i: usize| args[i].parse::<f32>().expect("number") * GR2_TO_METRES;
     let (min_x, min_z, max_x, max_z) = (num(1), num(2), num(3), num(4));
-    let flag = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .map(|i| args[i + 1].clone())
+    };
     let has = |name: &str| args.iter().any(|a| a == name);
     let y_range = flag("--y").map(|s| {
         let v: Vec<f32> = s.split(',').map(|x| x.parse().unwrap()).collect();
@@ -95,7 +105,7 @@ fn main() {
     if let Some(map) = flag("--map") {
         let img = fmt_swtor::dds::read(&std::fs::read(map).expect("read map")).expect("dds");
         assert_eq!((img.width as usize, img.height as usize), (SIZE, SIZE));
-        for (i, px) in img.rgba.chunks_exact(4).enumerate() {
+        for (i, px) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
             let a = u32::from(px[3]);
             for c in 0..3 {
                 rgba[i * 4 + c] = (u32::from(px[c]) * a / 255 / 2) as u8;
@@ -142,17 +152,28 @@ fn main() {
             let k = ((y - 0.0) / 30.0).clamp(0.0, 1.0);
             let colour = [(255.0 * (1.0 - k)) as u8, (255.0 * k) as u8, 80, 255];
             let (a, b, c) = (to_px(t.a), to_px(t.b), to_px(t.c));
-            let (x0, x1) = (a.0.min(b.0).min(c.0).floor() as i32, a.0.max(b.0).max(c.0).ceil() as i32);
-            let (y0, y1) = (a.1.min(b.1).min(c.1).floor() as i32, a.1.max(b.1).max(c.1).ceil() as i32);
-            let edge = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+            let (x0, x1) = (
+                a.0.min(b.0).min(c.0).floor() as i32,
+                a.0.max(b.0).max(c.0).ceil() as i32,
+            );
+            let (y0, y1) = (
+                a.1.min(b.1).min(c.1).floor() as i32,
+                a.1.max(b.1).max(c.1).ceil() as i32,
+            );
+            let edge = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+                (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+            };
             for py in y0.max(0)..=y1.min(SIZE as i32 - 1) {
                 for px in x0.max(0)..=x1.min(SIZE as i32 - 1) {
                     let s = (px as f32 + 0.5, py as f32 + 0.5);
                     let (e0, e1, e2) = (edge(a, b, s), edge(b, c, s), edge(c, a, s));
-                    if (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0) {
+                    if (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                        || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+                    {
                         let i = (py as usize * SIZE + px as usize) * 4;
                         for ch in 0..4 {
-                            rgba[i + ch] = ((u16::from(rgba[i + ch]) + u16::from(colour[ch])) / 2) as u8;
+                            rgba[i + ch] =
+                                ((u16::from(rgba[i + ch]) + u16::from(colour[ch])) / 2) as u8;
                         }
                     }
                 }

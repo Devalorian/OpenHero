@@ -147,8 +147,16 @@ impl PlacedTile {
                 let dx = (f.height(x1, y) - f.height(x0, y)) / ((x1 - x0).max(1) as f32 * spacing);
                 let dy = (f.height(x, y1) - f.height(x, y0)) / ((y1 - y0).max(1) as f32 * spacing);
                 let scale = V3::from_array(self.scale);
-                let n_local = V3::new(-dx * scale.y / scale.x.max(1e-6), 1.0, -dy * scale.y / scale.z.max(1e-6));
-                let n = self.turn.rotate(n_local).normalized().unwrap_or(V3::new(0.0, 1.0, 0.0));
+                let n_local = V3::new(
+                    -dx * scale.y / scale.x.max(1e-6),
+                    1.0,
+                    -dy * scale.y / scale.z.max(1e-6),
+                );
+                let n = self
+                    .turn
+                    .rotate(n_local)
+                    .normalized()
+                    .unwrap_or(V3::new(0.0, 1.0, 0.0));
                 normals.push(n.to_array());
                 let t = self
                     .turn
@@ -377,7 +385,10 @@ pub(crate) fn texture_path(reference: &str) -> String {
 /// its material (`/resources/art/shaders/materials/<name>.mat`). A name with
 /// no material, or a material with no diffuse, is kept with `diffuse` empty,
 /// so the ids still line up.
-pub fn area_terrain_materials(install: &tor_vfs::Install, area_id: &str) -> Vec<TerrainLayerMaterial> {
+pub fn area_terrain_materials(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> Vec<TerrainLayerMaterial> {
     let Some(Ok(dat)) = install.read(&format!("/resources/world/areas/{area_id}/area.dat")) else {
         return vec![];
     };
@@ -454,24 +465,25 @@ pub fn area_tiles_from(
         }
     }
     let n = jobs.len();
-    let decode_job = |(room, inst, path): (&str, &area::Instance, &str)| -> Result<PlacedTile, String> {
-        let Some(blob) = inst.blob(hms::HEIGHT_BLOB) else {
-            return Err(format!("{room}: instance {} has no height blob", inst.id));
+    let decode_job =
+        |(room, inst, path): (&str, &area::Instance, &str)| -> Result<PlacedTile, String> {
+            let Some(blob) = inst.blob(hms::HEIGHT_BLOB) else {
+                return Err(format!("{room}: instance {} has no height blob", inst.id));
+            };
+            let tile = hms::read(blob).map_err(|e| format!("{room}: instance {}: {e}", inst.id))?;
+            Ok(PlacedTile {
+                room: room.to_string(),
+                instance: inst.id,
+                asset: path.to_string(),
+                position: inst
+                    .position()
+                    .unwrap_or([0.0; 3])
+                    .map(|x| x * GR2_TO_METRES),
+                turn: placement_turn(inst.rotation().unwrap_or([0.0; 3])),
+                scale: inst.scale().unwrap_or([1.0; 3]),
+                tile,
+            })
         };
-        let tile = hms::read(blob).map_err(|e| format!("{room}: instance {}: {e}", inst.id))?;
-        Ok(PlacedTile {
-            room: room.to_string(),
-            instance: inst.id,
-            asset: path.to_string(),
-            position: inst
-                .position()
-                .unwrap_or([0.0; 3])
-                .map(|x| x * GR2_TO_METRES),
-            turn: placement_turn(inst.rotation().unwrap_or([0.0; 3])),
-            scale: inst.scale().unwrap_or([1.0; 3]),
-            tile,
-        })
-    };
     let workers = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(4)

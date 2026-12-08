@@ -8,13 +8,13 @@ use std::sync::Arc;
 use ruffle_core::context::UpdateContext;
 use ruffle_core::external::ExternalInterfaceProvider;
 
+use crate::Value;
 use crate::ext;
 use crate::game::{self, GameData};
 use crate::options::{
     OpenHeroOptions, find_user_profile_path, option_description_data, serialize_profile_xml,
     user_profiles_dir,
 };
-use crate::Value;
 
 /// The game's side of the HUD's calls, shared with the external interface.
 pub(crate) struct Bridge {
@@ -111,7 +111,9 @@ impl Bridge {
         // text, with its arguments, the first few times it comes.
         if *count <= 3
             && let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
-            && name.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+            && name
+                .to_ascii_lowercase()
+                .contains(&want.to_ascii_lowercase())
         {
             eprintln!("flash call: {name} {args:?}");
         }
@@ -304,7 +306,8 @@ impl Bridge {
                     add_dir(settings.join("GUIProfiles"));
                 }
                 player.sort_by_key(|s| s.to_ascii_lowercase());
-                let mut out: Vec<Value> = Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
+                let mut out: Vec<Value> =
+                    Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
                 out.push(Value::Number(builtin.len() as f64));
                 for (display, file) in builtin {
                     out.push(Value::String(display));
@@ -320,11 +323,9 @@ impl Bridge {
             "openhero_profileExist" => {
                 let exists = match args.first() {
                     Some(Value::String(name)) => {
-                        self.game
-                            .default_profiles()
-                            .iter()
-                            .any(|(d, f)| f.eq_ignore_ascii_case(name) || d.eq_ignore_ascii_case(name))
-                            || find_user_profile_path(&self.game, name).is_some()
+                        self.game.default_profiles().iter().any(|(d, f)| {
+                            f.eq_ignore_ascii_case(name) || d.eq_ignore_ascii_case(name)
+                        }) || find_user_profile_path(&self.game, name).is_some()
                     }
                     _ => false,
                 };
@@ -335,13 +336,18 @@ impl Bridge {
                     (args.first(), args.get(1), args.get(2))
                 {
                     let s = match val {
-                        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+                        Value::Bool(b) => {
+                            if *b {
+                                "true".into()
+                            } else {
+                                "false".into()
+                            }
+                        }
                         Value::Number(n) => format!("{n}"),
                         Value::String(t) => t.clone(),
                         _ => String::new(),
                     };
-                    self.profile_edits
-                        .insert((bucket.clone(), opt.clone()), s);
+                    self.profile_edits.insert((bucket.clone(), opt.clone()), s);
                     self.pending_gui_options
                         .push((bucket.clone(), opt.clone(), val.clone()));
                 }
@@ -353,7 +359,8 @@ impl Bridge {
                 };
                 let dir = user_profiles_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let xml = serialize_profile_xml(&self.profile_edits, self.game.latest_profile_version());
+                let xml =
+                    serialize_profile_xml(&self.profile_edits, self.game.latest_profile_version());
                 match std::fs::write(dir.join(format!("{name}.xml")), xml) {
                     Ok(()) => {
                         self.pending_profile_saved = Some(name.clone());
@@ -437,11 +444,8 @@ pub(crate) fn group_thousands(n: f64) -> String {
 
 /// Decode standard Base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=` padding) into bytes.
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -455,7 +459,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -485,7 +489,9 @@ pub fn decode_hyperlink_payload(encoded: &str) -> String {
         }
         if bytes.len() >= 2 && bytes.len() % 2 == 0 {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|&u| u != 0)
                 .collect();

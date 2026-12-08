@@ -42,7 +42,12 @@ impl NodeAt {
     /// Who the conversation belongs to, from its name's last part:
     /// `cnv.….master_orgus_din` is "Master Orgus Din".
     pub fn who(&self) -> String {
-        words(self.conversation.rsplit('.').next().unwrap_or(&self.conversation))
+        words(
+            self.conversation
+                .rsplit('.')
+                .next()
+                .unwrap_or(&self.conversation),
+        )
     }
 }
 
@@ -85,7 +90,9 @@ impl Story {
         Story::from_conversations(conversations)
     }
 
-    pub fn from_conversations(conversations: impl IntoIterator<Item = (String, Conversation)>) -> Story {
+    pub fn from_conversations(
+        conversations: impl IntoIterator<Item = (String, Conversation)>,
+    ) -> Story {
         let mut story = Story::default();
         for (name, c) in conversations {
             for n in &c.nodes {
@@ -145,9 +152,13 @@ impl Story {
             m.name.contains(&tag)
                 && !m.name.contains(".companion.")
                 && !self.is_instant(m.id)
-                && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+                && m.steps
+                    .iter()
+                    .flat_map(|s| &s.tasks)
+                    .any(|t| t.text.is_some())
         };
-        let ours: Vec<&crate::quests::Mission> = missions.iter().filter(|m| story_mission(m)).collect();
+        let ours: Vec<&crate::quests::Mission> =
+            missions.iter().filter(|m| story_mission(m)).collect();
         let level = |id: u64| missions.get(id).and_then(|m| m.level).unwrap_or(i64::MAX);
         let mut left: HashSet<u64> = ours.iter().map(|m| m.id).collect();
         // The first is the one no conversation grants; when every one is
@@ -232,14 +243,30 @@ fn grants_from(c: &Conversation, from: i64) -> Vec<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The quest was taken, and stands at this step.
-    Granted { quest: u64, step: i64 },
+    Granted {
+        quest: u64,
+        step: i64,
+    },
     /// The node set the variable of a task on the quest's current step.
-    TaskDone { quest: u64, step: i64, key: u32 },
-    Advanced { quest: u64, from: i64, to: i64 },
-    Completed { quest: u64 },
+    TaskDone {
+        quest: u64,
+        step: i64,
+        key: u32,
+    },
+    Advanced {
+        quest: u64,
+        from: i64,
+        to: i64,
+    },
+    Completed {
+        quest: u64,
+    },
     /// The node set a quest variable that no task owns (a quest script
     /// reads it), or a task's on another step than the quest's.
-    Set { quest: u64, variable: String },
+    Set {
+        quest: u64,
+        variable: String,
+    },
 }
 
 /// Apply what `node` does as it plays: its grants, then its action, then
@@ -404,9 +431,13 @@ pub fn class_start(
     let story_mission = |q: u64| {
         missions.get(q).filter(|m| {
             m.name.contains(&class_tag)
-                && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+                && m.steps
+                    .iter()
+                    .flat_map(|s| &s.tasks)
+                    .any(|t| t.text.is_some())
         })
     };
+    #[allow(clippy::type_complexity)]
     let mut best: Option<((i64, bool, bool, i64), Vec<(u64, i64)>, i64)> = None;
     for n in c.root.iter().filter_map(|id| c.resolve(*id)) {
         if n.quests.is_empty() {
@@ -531,10 +562,12 @@ fn cast_fqn(fields: &[Field], actor: i64) -> Option<String> {
         return None;
     };
     cast.iter().find_map(|(k, v)| match (k, v) {
-        (Value::Int(id), Value::Object(slot)) if *id == actor => slot.iter().find_map(|f| match (&f.value, f.id) {
-            (Value::Str(s), cnv::CAST_FQN) => Some(s.clone()),
-            _ => None,
-        }),
+        (Value::Int(id), Value::Object(slot)) if *id == actor => {
+            slot.iter().find_map(|f| match (&f.value, f.id) {
+                (Value::Str(s), cnv::CAST_FQN) => Some(s.clone()),
+                _ => None,
+            })
+        }
         _ => None,
     })
 }
@@ -601,7 +634,10 @@ mod tests {
             nodes: vec![end, give],
             ..Default::default()
         };
-        let story = Story::from_conversations([("cnv.p.class.knight.master_orgus_din".to_string(), master)]);
+        let story = Story::from_conversations([(
+            "cnv.p.class.knight.master_orgus_din".to_string(),
+            master,
+        )]);
         (missions, story)
     }
 
@@ -644,15 +680,26 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                Event::TaskDone { quest: 1, step: 2, key: task_key(1, 2, 1) },
-                Event::Advanced { quest: 1, from: 2, to: 3 },
+                Event::TaskDone {
+                    quest: 1,
+                    step: 2,
+                    key: task_key(1, 2, 1)
+                },
+                Event::Advanced {
+                    quest: 1,
+                    from: 2,
+                    to: 3
+                },
             ]
         );
         // A script variable is reported, not acted on.
         act.action = Some((1, vec![(1 << 16) | 0x99, 1, 11]));
         assert_eq!(
             apply_node(&missions, &mut log, &act),
-            vec![Event::Set { quest: 1, variable: "go_somewhere".into() }]
+            vec![Event::Set {
+                quest: 1,
+                variable: "go_somewhere".into()
+            }]
         );
         assert_eq!(log.step(1), Some(3));
     }
@@ -668,7 +715,10 @@ mod tests {
         let events = apply_node(&missions, &mut log, &reward);
         assert_eq!(
             events,
-            vec![Event::Granted { quest: 4, step: 2 }, Event::Completed { quest: 4 }]
+            vec![
+                Event::Granted { quest: 4, step: 2 },
+                Event::Completed { quest: 4 }
+            ]
         );
         assert_eq!(log.progress(4), Some(Progress::Done));
     }

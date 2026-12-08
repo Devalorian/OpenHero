@@ -4,16 +4,17 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use flash_hud::Value;
 
-use super::{
-    bevy_char_sheet, commands as hud_commands, flytext_ui, inventory_ui, menubar_ui, Overlay,
-    SavedProfiles,
-};
 use super::panels_sync::{build_dialog, build_hotkeys, build_options, options_fingerprint};
-use super::render::{SharedHudGpuBridge, SOLID_ALPHA};
+use super::render::{SOLID_ALPHA, SharedHudGpuBridge};
+use super::{
+    Overlay, SavedProfiles, bevy_char_sheet, commands as hud_commands, flytext_ui, inventory_ui,
+    menubar_ui,
+};
 
 /// tells the viewer's own mouse handling to leave them alone. The HUD
 /// always gets the cursor's moves, so its buttons can light up and go dark.
 /// While the cursor is hidden for mouse look, the HUD is told it left.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pointer(
     mut commands: Commands,
     mut overlay: ResMut<Overlay>,
@@ -81,8 +82,7 @@ pub(super) fn pointer(
             let input::Source::Key(ref name) = binding.source else {
                 return false;
             };
-            keys.get_just_pressed()
-                .any(|k| format!("{k:?}") == *name)
+            keys.get_just_pressed().any(|k| format!("{k:?}") == *name)
         })
     };
     if free_keys {
@@ -182,7 +182,9 @@ pub(super) fn pointer(
         &mut inventory,
         &mut virtual_room,
     );
-    if o.synthetic_mouse_until.is_some_and(|t| std::time::Instant::now() < t) {
+    if o.synthetic_mouse_until
+        .is_some_and(|t| std::time::Instant::now() < t)
+    {
         return;
     }
     let Ok((window, cursor)) = windows.single() else {
@@ -289,11 +291,7 @@ pub(super) fn forward_keyboard(
     picker: Option<Res<viewer::chooser::Picker>>,
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
 ) {
-    if !overlay.shown
-        || game.creating
-        || game.menu.open
-        || picker.is_some()
-        || enemy_list.is_some()
+    if !overlay.shown || game.creating || game.menu.open || picker.is_some() || enemy_list.is_some()
     {
         events.clear();
         return;
@@ -304,21 +302,21 @@ pub(super) fn forward_keyboard(
         if pressed && ctrl {
             match ev.key_code {
                 KeyCode::KeyV => {
-                    overlay
-                        .thread
-                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Paste));
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Paste,
+                    ));
                     continue;
                 }
                 KeyCode::KeyC => {
-                    overlay
-                        .thread
-                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Copy));
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Copy,
+                    ));
                     continue;
                 }
                 KeyCode::KeyX => {
-                    overlay
-                        .thread
-                        .key(flash_hud::KeyInput::Control(flash_hud::TextControlCode::Cut));
+                    overlay.thread.key(flash_hud::KeyInput::Control(
+                        flash_hud::TextControlCode::Cut,
+                    ));
                     continue;
                 }
                 KeyCode::KeyA => {
@@ -364,9 +362,7 @@ pub(super) fn forward_keyboard(
                 }
                 _ => {}
             }
-            if !ctrl
-                && let Some(ref text) = ev.text
-            {
+            if !ctrl && let Some(ref text) = ev.text {
                 for ch in text.chars() {
                     if !ch.is_control() {
                         overlay.thread.key(flash_hud::KeyInput::Text(ch));

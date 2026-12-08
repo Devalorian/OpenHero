@@ -26,23 +26,49 @@ fn main() {
     println!("materials: {:?}", model.materials);
     println!("bounds: {:?} .. {:?}", model.bounds.min, model.bounds.max);
     for m in &model.meshes {
-        let mut pos: Vec<[i64; 3]> = m.vertices.iter().map(|v| v.position.map(|x| (x * 1e4) as i64)).collect();
+        let mut pos: Vec<[i64; 3]> = m
+            .vertices
+            .iter()
+            .map(|v| v.position.map(|x| (x * 1e4) as i64))
+            .collect();
         pos.sort();
         pos.dedup();
         let range = |k: usize| {
-            let lo = m.vertices.iter().map(|v| v.uv[k]).fold([f32::MAX; 2], |a, u| [a[0].min(u[0]), a[1].min(u[1])]);
-            let hi = m.vertices.iter().map(|v| v.uv[k]).fold([f32::MIN; 2], |a, u| [a[0].max(u[0]), a[1].max(u[1])]);
+            let lo = m
+                .vertices
+                .iter()
+                .map(|v| v.uv[k])
+                .fold([f32::MAX; 2], |a, u| [a[0].min(u[0]), a[1].min(u[1])]);
+            let hi = m
+                .vertices
+                .iter()
+                .map(|v| v.uv[k])
+                .fold([f32::MIN; 2], |a, u| [a[0].max(u[0]), a[1].max(u[1])]);
             format!("[{:.2},{:.2}]..[{:.2},{:.2}]", lo[0], lo[1], hi[0], hi[1])
         };
         println!(
             "mesh {:?}: size {}, {} verts, {} distinct positions, {} tris; uv0 {} uv1 {} uv2 {}",
-            m.name, m.vertex_size, m.vertices.len(), pos.len(), m.indices.len() / 3, range(0), range(1), range(2)
+            m.name,
+            m.vertex_size,
+            m.vertices.len(),
+            pos.len(),
+            m.indices.len() / 3,
+            range(0),
+            range(1),
+            range(2)
         );
         for p in &m.pieces {
-            println!("   piece {} faces, material {:?}", p.faces, p.material.and_then(|i| model.materials.get(i as usize)));
+            println!(
+                "   piece {} faces, material {:?}",
+                p.faces,
+                p.material.and_then(|i| model.materials.get(i as usize))
+            );
         }
         for v in m.vertices.iter().take(4) {
-            println!("   v pos {:?} uv {:?} n {:?} t {:?}", v.position, v.uv, v.normal, v.tangent);
+            println!(
+                "   v pos {:?} uv {:?} n {:?} t {:?}",
+                v.position, v.uv, v.normal, v.tangent
+            );
         }
     }
 }

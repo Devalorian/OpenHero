@@ -4,12 +4,11 @@ use bevy::prelude::*;
 use flash_hud::Value;
 use viewer_hud::TalkScene as _;
 
-use super::{inventory_ui, panel_data, Feed, Overlay, PLAYER_ID, SLOT_ABILITY};
 use super::maps::{
-    load_area_map_cache, render_area_worldmap, render_minimap, render_radar,
-    MINIMAP_RANGE_AT_ZOOM_1, SMALLMAP_SIZE, WORLDMAP_SIZE,
+    MINIMAP_RANGE_AT_ZOOM_1, SMALLMAP_SIZE, WORLDMAP_SIZE, load_area_map_cache,
+    render_area_worldmap, render_minimap, render_radar,
 };
-
+use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, panel_data};
 
 pub(super) fn all_disciplines() -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -272,6 +271,7 @@ pub(super) fn build_options(g: &crate::Game, bevy_char_sheet: bool) -> flash_hud
 }
 
 /// and Inventory capacity from live OpenHero state into `HudThread`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_panels(
     overlay: Option<ResMut<Overlay>>,
     feed: Res<Feed>,
@@ -382,7 +382,12 @@ pub(super) fn sync_panels(
             // variables, `JK Global Variables`), is the game's own bookkeeping,
             // not a mission the journal lists.
             if meta.is_some_and(|m| {
-                m.hidden || !m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+                m.hidden
+                    || !m
+                        .steps
+                        .iter()
+                        .flat_map(|s| &s.tasks)
+                        .any(|t| t.text.is_some())
             }) {
                 continue;
             }
@@ -488,11 +493,12 @@ pub(super) fn sync_panels(
             "setZoneName",
             vec![Value::String(zone_name), Value::Bool(false)],
         );
-        overlay.thread.invoke(
-            "setCurrentMapID",
-            vec![Value::String(area_id.clone())],
-        );
-        overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
+        overlay
+            .thread
+            .invoke("setCurrentMapID", vec![Value::String(area_id.clone())]);
+        overlay
+            .thread
+            .invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
         overlay.area_map = None;
         overlay.map_page = None;
         overlay.last_minimap = None;
@@ -551,13 +557,11 @@ pub(super) fn sync_panels(
         map_loaded = true;
     }
 
-    let player_feet = walk
-        .feet(&game.world)
-        .unwrap_or_else(|| {
-            game.world
-                .unit(viewer::PLAYER)
-                .map_or(Vec3::ZERO, |u| viewer::to_bevy(u.position))
-        });
+    let player_feet = walk.feet(&game.world).unwrap_or_else(|| {
+        game.world
+            .unit(viewer::PLAYER)
+            .map_or(Vec3::ZERO, |u| viewer::to_bevy(u.position))
+    });
     // The page the player is on: the game's own trigger boxes decide it
     // (`swtor_world::minimap`), so each floor shows its own map.
     let mut page_changed = false;

@@ -79,7 +79,10 @@ pub(crate) fn build_codex_from_names(
         if cat.is_empty() || cat == "test" || cat == "support" {
             continue;
         }
-        grouped.entry(cat.to_string()).or_default().push(fqn.as_str());
+        grouped
+            .entry(cat.to_string())
+            .or_default()
+            .push(fqn.as_str());
     }
 
     let mut categories = Vec::with_capacity(grouped.len());
@@ -242,9 +245,13 @@ pub(crate) fn collect_live_map_markers(
             continue;
         }
         markers.push(MapMarker {
-            id: 50_000 + u.id.0 as u32,
+            id: 50_000 + u.id.0,
             pos: crate::to_bevy(u.position),
-            icon_frame: if u.hostile { "QuestArea" } else { "DefaultMapLink" },
+            icon_frame: if u.hostile {
+                "QuestArea"
+            } else {
+                "DefaultMapLink"
+            },
             arrow_if_offscreen: false,
             note_type: 0,
         });

@@ -30,7 +30,12 @@ fn screens_object(install: &tor_vfs::Install) -> Option<fmt_swtor::gom::fields::
         return Some(fields);
     }
     for h in install.sweep_order() {
-        if install.read_hash_prefix(h, 4).and_then(Result::ok).as_deref() != Some(b"PBUK") {
+        if install
+            .read_hash_prefix(h, 4)
+            .and_then(Result::ok)
+            .as_deref()
+            != Some(b"PBUK")
+        {
             continue;
         }
         if let Some(Ok(bytes)) = install.read_hash(h)
@@ -44,7 +49,9 @@ fn screens_object(install: &tor_vfs::Install) -> Option<fmt_swtor::gom::fields::
 
 /// Every picture name the loading-screen table holds, without repeats.
 pub fn screen_names(install: &tor_vfs::Install) -> Vec<String> {
-    let Some(fields) = screens_object(install) else { return vec![] };
+    let Some(fields) = screens_object(install) else {
+        return vec![];
+    };
     fn walk(fields: &[Field], out: &mut Vec<String>) {
         for f in fields {
             visit(&f.value, f.id, out);
@@ -52,7 +59,9 @@ pub fn screen_names(install: &tor_vfs::Install) -> Vec<String> {
     }
     fn visit(value: &Value, id: u64, out: &mut Vec<String>) {
         match value {
-            Value::Str(s) if id == PICTURE_FIELD && !s.trim().is_empty() => out.push(s.trim().to_string()),
+            Value::Str(s) if id == PICTURE_FIELD && !s.trim().is_empty() => {
+                out.push(s.trim().to_string())
+            }
             Value::Object(inner) => walk(inner, out),
             Value::List(items) => items.iter().for_each(|v| visit(v, id, out)),
             Value::Map(entries) => entries.iter().for_each(|(_, v)| visit(v, id, out)),
@@ -85,11 +94,17 @@ pub fn screen_for(table: &[String], names: &[&str]) -> Option<String> {
         .iter()
         .filter(|name| !name.ends_with("_text"))
         .filter_map(|name| {
-            let need: Vec<String> = words(name).into_iter().filter(|w| w != "overlay" && w != "loadscreen").collect();
+            let need: Vec<String> = words(name)
+                .into_iter()
+                .filter(|w| w != "overlay" && w != "loadscreen")
+                .collect();
             if need.is_empty() || !need.iter().all(|w| have.contains(w)) {
                 return None;
             }
-            let specific = need.iter().filter(|w| !generic.contains(&w.as_str())).count();
+            let specific = need
+                .iter()
+                .filter(|w| !generic.contains(&w.as_str()))
+                .count();
             Some(((specific, need.len()), name))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
@@ -106,7 +121,11 @@ const TIPS_TABLE: u64 = 0xb81f_1cb6_01b1_4195;
 pub fn random_tip(install: &tor_vfs::Install) -> Option<String> {
     let bytes = install.read_hash(TIPS_TABLE)?.ok()?;
     let entries = fmt_swtor::stb::read(&bytes).ok()?;
-    let tips: Vec<&str> = entries.iter().map(|e| e.text.trim()).filter(|t| t.len() > 20).collect();
+    let tips: Vec<&str> = entries
+        .iter()
+        .map(|e| e.text.trim())
+        .filter(|t| t.len() > 20)
+        .collect();
     if tips.is_empty() {
         return None;
     }
@@ -119,7 +138,10 @@ pub fn random_tip(install: &tor_vfs::Install) -> Option<String> {
 
 /// A loading picture's path in the archives.
 pub fn picture_path(name: &str) -> String {
-    format!("/resources/gfx/loadingscreen/{}.dds", name.to_ascii_lowercase())
+    format!(
+        "/resources/gfx/loadingscreen/{}.dds",
+        name.to_ascii_lowercase()
+    )
 }
 
 #[cfg(test)]
@@ -127,19 +149,32 @@ mod tests {
     use super::*;
 
     fn table() -> Vec<String> {
-        ["tython_overlay", "tython_flashpoint_overlay", "republic_overlay", "korriban_overlay", "ziost_overlay_text"]
-            .map(String::from)
-            .to_vec()
+        [
+            "tython_overlay",
+            "tython_flashpoint_overlay",
+            "republic_overlay",
+            "korriban_overlay",
+            "ziost_overlay_text",
+        ]
+        .map(String::from)
+        .to_vec()
     }
 
     #[test]
     fn an_area_finds_its_planet() {
-        assert_eq!(screen_for(&table(), &["tython_blockout", "(Republic) Tython"]).as_deref(), Some("tython_overlay"));
+        assert_eq!(
+            screen_for(&table(), &["tython_blockout", "(Republic) Tython"]).as_deref(),
+            Some("tython_overlay")
+        );
         assert_eq!(
             screen_for(&table(), &["story_flashpoint_tython", "Assault on Tython"]).as_deref(),
             Some("tython_flashpoint_overlay")
         );
         assert_eq!(screen_for(&table(), &["spc_ps_jedi_knight"]), None);
-        assert_eq!(screen_for(&table(), &["ziost_main"]), None, "a nameplate is not a picture");
+        assert_eq!(
+            screen_for(&table(), &["ziost_main"]),
+            None,
+            "a nameplate is not a picture"
+        );
     }
 }

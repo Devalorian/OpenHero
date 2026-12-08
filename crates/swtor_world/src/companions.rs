@@ -62,8 +62,10 @@ pub fn class_of(record: &str) -> String {
 /// of it. A record that will not decode is absent rather than fatal.
 pub fn read(install: &Install, catalog: &PrototypeCatalog, language: &str) -> Roster {
     let names = catalog.names_starting_with("npc.companion.");
-    let mut stb_cache: std::collections::HashMap<String, Option<std::collections::HashMap<u64, String>>> =
-        std::collections::HashMap::new();
+    let mut stb_cache: std::collections::HashMap<
+        String,
+        Option<std::collections::HashMap<u64, String>>,
+    > = std::collections::HashMap::new();
     let mut companions: Vec<Companion> = names
         .into_iter()
         .map(|record| Companion {

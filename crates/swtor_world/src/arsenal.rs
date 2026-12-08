@@ -593,7 +593,7 @@ pub fn player_kit(
 /// own `abl.flurry.` basic attacks. The Jedi Knight's is Strike Optimize
 /// (Saber Strike on screen), and the Trooper's is Hammer Shot.
 pub fn basic_attack<'a>(
-    abilities: impl Iterator<Item = &'a Ability> + Clone,
+    mut abilities: impl Iterator<Item = &'a Ability> + Clone,
 ) -> Option<&'a Ability> {
     let free = |a: &&Ability| {
         loadout::strikes(a)
@@ -607,7 +607,7 @@ pub fn basic_attack<'a>(
         .clone()
         .filter(free)
         .find(|a| a.name.starts_with("abl.flurry."))
-        .or_else(|| abilities.filter(free).next())
+        .or_else(|| abilities.find(free))
 }
 
 /// Whether an ability helps only its user: a self-only guard (Saber Ward)
@@ -661,7 +661,7 @@ pub fn npc_level(record: &known::Npc, practice: &Practice) -> u8 {
     let level = record
         .max_level
         .or(record.min_level)
-        .map_or(i64::from(practice.level), |level| level);
+        .unwrap_or(i64::from(practice.level));
     level.clamp(1, i64::from(MAX_LEVEL)) as u8
 }
 

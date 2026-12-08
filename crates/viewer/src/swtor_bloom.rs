@@ -263,6 +263,7 @@ fn tier_descriptor(label: &'static str, width: u32, height: u32) -> TextureDescr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_pass(
     ctx: &mut RenderContext,
     pipeline_cache: &PipelineCache,
@@ -327,8 +328,12 @@ fn apply_swtor_bloom(
     else {
         return;
     };
-    if pipeline_cache.get_render_pipeline(view_pipelines.extract).is_none()
-        || pipeline_cache.get_render_pipeline(view_pipelines.blur).is_none()
+    if pipeline_cache
+        .get_render_pipeline(view_pipelines.extract)
+        .is_none()
+        || pipeline_cache
+            .get_render_pipeline(view_pipelines.blur)
+            .is_none()
     {
         return;
     }

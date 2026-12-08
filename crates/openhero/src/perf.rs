@@ -28,7 +28,11 @@ pub(crate) fn log_draw_stats(
     time: Res<Time<Real>>,
     mut last: Local<f32>,
     standard: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>, &ViewVisibility)>,
-    vegetation: Query<(&Mesh3d, &MeshMaterial3d<viewer::vegetation::VegetationMaterial>, &ViewVisibility)>,
+    vegetation: Query<(
+        &Mesh3d,
+        &MeshMaterial3d<viewer::vegetation::VegetationMaterial>,
+        &ViewVisibility,
+    )>,
     props: Query<&ViewVisibility, With<AreaProp>>,
 ) {
     let now = time.elapsed_secs();

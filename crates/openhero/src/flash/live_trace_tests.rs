@@ -41,7 +41,7 @@ fn trace_live_ui_flows_end_to_end() {
             .image(&icon_url)
             .unwrap_or_else(|| panic!("ability {fqn} icon {icon_url} failed to decode from .tor"));
         assert!(
-            img.rgba.chunks_exact(4).any(|p| p[3] > 0),
+            img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
             "ability {fqn} icon {icon_url} had all-zero alpha"
         );
         let cd_s = ab.cooldown_ms().unwrap_or(0) as f64 / 1000.0;
@@ -81,8 +81,7 @@ fn trace_live_ui_flows_end_to_end() {
         assert_eq!(q_icon, Some(Value::String(icon.clone())));
         eprintln!(
             "  [{ab_id}] {fqn} | icon={icon} ({}x{}) | authored_range={range_m:.1}m -> getsAbilityRangeMax={q_range:?} | cd={q_cd:?}s",
-            img.width,
-            img.height,
+            img.width, img.height,
         );
     }
 
@@ -96,7 +95,7 @@ fn trace_live_ui_flows_end_to_end() {
         let img = game
             .image(&icon_url)
             .unwrap_or_else(|| panic!("item {} icon {} failed to decode", item.name, icon_url));
-        assert!(img.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         let dragger = inventory_ui::PlayerInventory::dragger_args_for_item(item);
         assert_eq!(dragger.len(), 9);
         eprintln!(
@@ -166,7 +165,10 @@ fn trace_live_ui_flows_end_to_end() {
 
     // 5. Trace live GUIProfiles discovery and XML parsing.
     let profiles = game.default_profiles();
-    assert!(!profiles.is_empty(), "expected default GUI profiles in .tor");
+    assert!(
+        !profiles.is_empty(),
+        "expected default GUI profiles in .tor"
+    );
     let default_opts = game.profile("default");
     assert!(
         !default_opts.is_empty(),
@@ -183,7 +185,10 @@ fn trace_live_ui_flows_end_to_end() {
     let (ttf_bytes, _swf) =
         flash_hud::load_game_ttf_and_swf(&font_install, "SWTOREuro", false, false)
             .expect("extract SWTOREuro TTF from live swtor_fonts.gfx");
-    assert!(ttf_bytes.len() > 10_000, "expected valid SWTOREuro TTF bytes");
+    assert!(
+        ttf_bytes.len() > 10_000,
+        "expected valid SWTOREuro TTF bytes"
+    );
     eprintln!(
         "=== TRACE 6: LIVE FONT === SWTOREuro extracted {} bytes",
         ttf_bytes.len()

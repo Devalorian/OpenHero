@@ -1614,10 +1614,7 @@ mod import_tests {
         assert_eq!(import.movie, "bwaui_bars.swf");
         assert_eq!(
             import.symbols,
-            vec![
-                (21, "health".to_string()),
-                (28, "energyStyles".to_string())
-            ]
+            vec![(21, "health".to_string()), (28, "energyStyles".to_string())]
         );
     }
 

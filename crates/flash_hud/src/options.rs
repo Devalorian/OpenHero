@@ -1,7 +1,7 @@
 //! OpenHero options mirrored into SWTOR's Preferences window and GUI profile XML helpers.
 
-use crate::game::{self, GameData};
 use crate::Value;
+use crate::game::{self, GameData};
 
 /// Live OpenHero option values mirrored into SWTOR's `PreferencesWindow`
 /// `OpenHero` tab.
@@ -364,7 +364,17 @@ pub(crate) fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -
         "Pick a class to restart as a new character of it and play its intro, as the game does: on its starting world, beside the character its intro script brings. The log then names each mission step and the mission the story hands on to next.",
         "-",
         "-",
-        &["-", "Jedi Knight", "Jedi Consular", "Trooper", "Smuggler", "Sith Warrior", "Sith Inquisitor", "Bounty Hunter", "Imperial Agent"],
+        &[
+            "-",
+            "Jedi Knight",
+            "Jedi Consular",
+            "Trooper",
+            "Smuggler",
+            "Sith Warrior",
+            "Sith Inquisitor",
+            "Bounty Hunter",
+            "Imperial Agent",
+        ],
     );
     push_bool(
         &mut out,
@@ -529,10 +539,10 @@ pub(crate) fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -
 /// Reads `OPENHERO_PROFILE` if set, otherwise the active `GUI_Current_Profile`
 /// from SWTOR's `GUIProfiles` folder.
 pub(crate) fn initial_profile_xml(game: &GameData) -> Option<String> {
-    if let Ok(path) = std::env::var("OPENHERO_PROFILE") {
-        if let Ok(xml) = std::fs::read_to_string(&path) {
-            return Some(xml);
-        }
+    if let Ok(path) = std::env::var("OPENHERO_PROFILE")
+        && let Ok(xml) = std::fs::read_to_string(&path)
+    {
+        return Some(xml);
     }
     let root = game.install_root()?;
     let (profiles, current) = game::discover_profiles(&root);

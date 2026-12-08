@@ -230,7 +230,13 @@ impl EppRuntimeInstance {
         self.fired_steps.insert(step);
 
         // Execute rolls and shared counter increments on this step.
-        for r in self.script.rolls.clone().into_iter().filter(|r| r.step == step) {
+        for r in self
+            .script
+            .rolls
+            .clone()
+            .into_iter()
+            .filter(|r| r.step == step)
+        {
             let total: i64 = r.choices.iter().map(|(_, w)| (*w).max(1)).sum();
             if total > 0 {
                 let pick = (fmt_swtor::fxspec::lcg_next(&mut self.rng_seed) * total as f32) as i64;
@@ -244,8 +250,17 @@ impl EppRuntimeInstance {
                 }
             }
         }
-        for inc in self.script.increments.clone().into_iter().filter(|i| i.step == step) {
-            let entry = self.shared_counters.entry(inc.var_name.clone()).or_insert(0);
+        for inc in self
+            .script
+            .increments
+            .clone()
+            .into_iter()
+            .filter(|i| i.step == step)
+        {
+            let entry = self
+                .shared_counters
+                .entry(inc.var_name.clone())
+                .or_insert(0);
             *entry = (*entry + inc.increment).rem_euclid(inc.modulo.max(1));
             self.vars.insert(inc.var_name, entry.to_string());
         }
@@ -293,8 +308,14 @@ impl EppRuntimeInstance {
                 42 => self.ctx.is_mounted,
                 43 => !self.ctx.is_mounted,
                 // Combat result (17 = matches, 18 = does not match)
-                17 => c.int_values.iter().any(|&id| self.ctx.outcome.matches_result_id(id)),
-                18 => !c.int_values.iter().any(|&id| self.ctx.outcome.matches_result_id(id)),
+                17 => c
+                    .int_values
+                    .iter()
+                    .any(|&id| self.ctx.outcome.matches_result_id(id)),
+                18 => !c
+                    .int_values
+                    .iter()
+                    .any(|&id| self.ctx.outcome.matches_result_id(id)),
                 // Target is caster (23 = yes, 24 = no)
                 23 => self.ctx.target_is_caster,
                 24 => !self.ctx.target_is_caster,

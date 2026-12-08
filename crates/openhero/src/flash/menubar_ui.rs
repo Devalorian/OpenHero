@@ -80,27 +80,26 @@ pub fn save_menubar(cfg: &MenubarConfig) {
 }
 
 pub fn setup_dock(commands: &mut Commands) {
-    commands
-        .spawn((
-            MenubarDockRoot,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Px(0.0),
-                height: Val::Px(0.0),
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(10.0)),
-                row_gap: Val::Px(8.0),
-                border: UiRect::all(Val::Px(1.0)),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.04, 0.07, 0.11, 0.96)),
-            BorderColor::all(Color::srgba(0.75, 0.62, 0.25, 0.6)),
-            GlobalZIndex(20),
-            Visibility::Hidden,
-        ));
+    commands.spawn((
+        MenubarDockRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Px(0.0),
+            height: Val::Px(0.0),
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(Val::Px(10.0)),
+            row_gap: Val::Px(8.0),
+            border: UiRect::all(Val::Px(1.0)),
+            overflow: Overflow::clip(),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.04, 0.07, 0.11, 0.96)),
+        BorderColor::all(Color::srgba(0.75, 0.62, 0.25, 0.6)),
+        GlobalZIndex(20),
+        Visibility::Hidden,
+    ));
 
     commands.spawn((
         MenubarDragGhost,
@@ -183,7 +182,9 @@ pub fn rebuild_dock_ui(
             })
             .with_children(|hdr| {
                 hdr.spawn((
-                    Text::new("MENUBAR CUSTOMIZER  (drag items between icons, click icon to toggle)"),
+                    Text::new(
+                        "MENUBAR CUSTOMIZER  (drag items between icons, click icon to toggle)",
+                    ),
                     text_font(14.0),
                     TextColor(gold),
                 ));
@@ -199,7 +200,11 @@ pub fn rebuild_dock_ui(
                     BorderColor::all(Color::srgba(0.75, 0.62, 0.25, 0.6)),
                 ))
                 .with_children(|btn| {
-                    btn.spawn((Text::new("Reset Defaults"), text_font(12.0), TextColor(light)));
+                    btn.spawn((
+                        Text::new("Reset Defaults"),
+                        text_font(12.0),
+                        TextColor(light),
+                    ));
                 });
             });
 
@@ -579,7 +584,13 @@ pub fn update_dock(
     if changed {
         state.dirty = true;
         save_menubar(&state.config);
-        rebuild_dock_ui(&mut commands, dock_entity, &state.config, font_handle, cur_scale);
+        rebuild_dock_ui(
+            &mut commands,
+            dock_entity,
+            &state.config,
+            font_handle,
+            cur_scale,
+        );
     }
 }
 

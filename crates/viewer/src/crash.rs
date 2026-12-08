@@ -413,7 +413,11 @@ mod run_log {
         let _ = write!(file, "=== OpenHero run log ===\n{}\n", facts());
         let _ = file.flush();
         let shared = Arc::new(Mutex::new(file));
-        tee_fd(libc::STDOUT_FILENO, Arc::clone(&shared), "openhero-stdout-log");
+        tee_fd(
+            libc::STDOUT_FILENO,
+            Arc::clone(&shared),
+            "openhero-stdout-log",
+        );
         tee_fd(libc::STDERR_FILENO, shared, "openhero-stderr-log");
     }
 
@@ -773,11 +777,8 @@ mod signal_crash {
                     libc::close(fd);
                 }
                 if let Some(lpath) = LATEST_PATH.try_cstr() {
-                    let lfd = libc::open(
-                        lpath,
-                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                        0o644,
-                    );
+                    let lfd =
+                        libc::open(lpath, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
                     if lfd >= 0 {
                         if let Some(path_bytes) = CRASH_PATH.try_slice() {
                             write_all(lfd, path_bytes);
@@ -906,10 +907,8 @@ mod tests {
 
     #[test]
     fn write_crash_creates_report_and_updates_latest_pointer() {
-        let root = std::env::temp_dir().join(format!(
-            "openhero-crash-write-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("openhero-crash-write-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let run = root.join("0001-123");
         std::fs::create_dir_all(&run).unwrap();

@@ -2,8 +2,8 @@
 //!
 //! Every method name and return type was verified against `ui_hud.swf`.
 
-use crate::game::GameData;
 use crate::Value;
+use crate::game::GameData;
 
 fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
     match args.get(idx) {
@@ -38,13 +38,13 @@ pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {
             ));
         }
         "getsEffectTimeRemaining" => {
-            return Some(Value::Number(
-                id.and_then(|i| game.effect(i))
-                    .map_or(0.0, |e| {
-                        let now = std::time::Instant::now();
-                        e.timer.ends.saturating_duration_since(now).as_secs_f64()
-                    }),
-            ));
+            return Some(Value::Number(id.and_then(|i| game.effect(i)).map_or(
+                0.0,
+                |e| {
+                    let now = std::time::Instant::now();
+                    e.timer.ends.saturating_duration_since(now).as_secs_f64()
+                },
+            )));
         }
         _ => {}
     }

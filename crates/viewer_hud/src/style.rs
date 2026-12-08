@@ -220,7 +220,12 @@ pub(crate) fn bar(
 /// A picture across the whole of its parent, drawn before the text that
 /// follows it, nine-sliced when the table gives it insets. A panel with no
 /// art keeps the flat colour it had.
-pub(crate) fn backdrop(parent: &mut ChildSpawnerCommands, art: &uiart::Art, name: &str, tint: Color) {
+pub(crate) fn backdrop(
+    parent: &mut ChildSpawnerCommands,
+    art: &uiart::Art,
+    name: &str,
+    tint: Color,
+) {
     let Some(image) = art.get(name) else {
         return;
     };

@@ -24,7 +24,6 @@ pub(super) struct DeathBurst {
     pub(super) color: [f32; 4],
 }
 
-
 /// An active billboard particle driven by `.prt` size and colour curves.
 #[derive(Component)]
 pub struct FxBillboard {
@@ -429,8 +428,8 @@ impl FxParticleBatches {
         let hue_hash = hue_stops.map_or(0u64, |(h0, h1, h2, h3)| {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for f in [
-                h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w, h3.x,
-                h3.y, h3.z, h3.w,
+                h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w, h2.x, h2.y, h2.z, h2.w, h3.x, h3.y,
+                h3.z, h3.w,
             ] {
                 h ^= f.to_bits() as u64;
                 h = h.wrapping_mul(0x0100_0000_01b3);
@@ -577,7 +576,6 @@ pub struct FxTrail {
     pub(super) secondary_samples: Vec<(Vec3, Vec3, f32)>,
 }
 
-
 pub(super) fn spawn_death_burst_at(
     db: &DeathBurst,
     pos: Vec3,
@@ -711,7 +709,10 @@ pub(super) fn step_particle_batches(
     area_wind: Vec3,
     cam_pos: Option<Vec3>,
     cam_view_proj: Option<Mat4>,
-    places: &Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
+    places: &Query<
+        &GlobalTransform,
+        (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>),
+    >,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -843,17 +844,22 @@ pub(super) fn step_particle_batches(
                 );
             }
             let u_piv = if s.u_pivot_curve.keys.len() > 1 {
-                s.u_pivot_curve.sample_at(elapsed, p.lifespan).clamp(-1.0, 1.0)
+                s.u_pivot_curve
+                    .sample_at(elapsed, p.lifespan)
+                    .clamp(-1.0, 1.0)
             } else {
                 s.u_pivot
             };
             let v_piv = if s.v_pivot_curve.keys.len() > 1 {
-                s.v_pivot_curve.sample_at(elapsed, p.lifespan).clamp(-1.0, 1.0)
+                s.v_pivot_curve
+                    .sample_at(elapsed, p.lifespan)
+                    .clamp(-1.0, 1.0)
             } else {
                 s.v_pivot
             };
             if u_piv.abs() > 1e-4 || v_piv.abs() > 1e-4 {
-                let shift = p.rot * Vec3::new(-u_piv * 0.5 * p.scale.x, -v_piv * 0.5 * p.scale.y, 0.0);
+                let shift =
+                    p.rot * Vec3::new(-u_piv * 0.5 * p.scale.x, -v_piv * 0.5 * p.scale.y, 0.0);
                 p.pos += shift;
                 p.pivot_applied = shift;
             } else {
@@ -874,7 +880,9 @@ pub(super) fn step_particle_batches(
 
         if !batch.was_visible {
             batch.was_visible = true;
-            commands.entity(batch.entity).try_insert(Visibility::Visible);
+            commands
+                .entity(batch.entity)
+                .try_insert(Visibility::Visible);
         }
 
         // Back-to-front depth sort for alpha-blended sorted batches.
@@ -1014,4 +1022,3 @@ pub(super) fn step_particle_batches(
         }
     }
 }
-

@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 fn main() {
-    let id = std::env::args().nth(1).expect("usage: terrain_stats <area id>");
+    let id = std::env::args()
+        .nth(1)
+        .expect("usage: terrain_stats <area id>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let (_, tiles, problems) = swtor_world::terrain::area_tiles(&install, &id).expect("tiles");
@@ -33,7 +35,11 @@ fn main() {
             holed += 1;
         }
     }
-    println!("{} tiles ({} problems), {no_field} without a field", tiles.len(), problems.len());
+    println!(
+        "{} tiles ({} problems), {no_field} without a field",
+        tiles.len(),
+        problems.len()
+    );
     println!("flags: {flags:?}");
     println!("sizes (width, depth): {sizes:?}");
     println!("layer slots: {slots:?}");
@@ -46,14 +52,22 @@ fn main() {
         let Some(fa) = &a.tile.field else { continue };
         for b in &tiles {
             let Some(fb) = &b.tile.field else { continue };
-            let d = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
+            let d = [
+                b.position[0] - a.position[0],
+                b.position[1] - a.position[1],
+                b.position[2] - a.position[2],
+            ];
             let along_x = (d[0] - 126.0).abs() < 0.5 && d[2].abs() < 0.5;
             let along_z = (d[2] - 126.0).abs() < 0.5 && d[0].abs() < 0.5;
             if !(along_x || along_z) {
                 continue;
             }
             pairs += 1;
-            let count = if along_x { fa.depth.min(fb.depth) } else { fa.width.min(fb.width) };
+            let count = if along_x {
+                fa.depth.min(fb.depth)
+            } else {
+                fa.width.min(fb.width)
+            };
             for k in 0..count {
                 let (ha, hb) = if along_x {
                     (fa.height(fa.width - 1, k), fb.height(0, k))

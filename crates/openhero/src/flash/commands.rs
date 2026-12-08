@@ -3,13 +3,13 @@
 use bevy::prelude::*;
 use flash_hud::Value;
 
-use super::{flytext_ui, inventory_ui, Overlay, SavedProfiles, PLAYER_ID, SLOT_ABILITY};
+use super::{Overlay, PLAYER_ID, SLOT_ABILITY, SavedProfiles, flytext_ui, inventory_ui};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_hud_commands(
     commands: &mut Commands,
     o: &mut Overlay,
-    mut game: &mut crate::Game,
+    game: &mut crate::Game,
     profiles: Option<&SavedProfiles>,
     flytext: &mut flytext_ui::FlytextState,
     inventory: &mut inventory_ui::PlayerInventory,
@@ -36,11 +36,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdUseAbility" | "cmdAbilityActivate", Some(n)) => {
                 let want = n as u32;
-                if let Some(idx) = game
-                    .bar
-                    .iter()
-                    .position(|a| ((a.0 as u32).max(1)) == want)
-                {
+                if let Some(idx) = game.bar.iter().position(|a| ((a.0 as u32).max(1)) == want) {
                     game.hud_clicks.push(idx as u8);
                 }
             }
@@ -190,10 +186,8 @@ pub(super) fn drain_hud_commands(
                     {
                         inventory.destroy_bag_slot(src);
                     } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
-                        if let Some(idx) = game
-                            .bar
-                            .iter()
-                            .position(|a| ((a.0 as u32).max(1)) == src)
+                        if let Some(idx) =
+                            game.bar.iter().position(|a| ((a.0 as u32).max(1)) == src)
                             && dst_slot < game.bar.len()
                         {
                             game.bar[dst_slot] = game.bar[idx];
@@ -205,10 +199,8 @@ pub(super) fn drain_hud_commands(
                             && src_slot != dst_slot
                         {
                             game.bar.swap(src_slot, dst_slot);
-                        } else if let Some(idx) = game
-                            .bar
-                            .iter()
-                            .position(|a| ((a.0 as u32).max(1)) == src)
+                        } else if let Some(idx) =
+                            game.bar.iter().position(|a| ((a.0 as u32).max(1)) == src)
                             && dst_slot < game.bar.len()
                         {
                             game.bar[dst_slot] = game.bar[idx];
@@ -221,62 +213,55 @@ pub(super) fn drain_hud_commands(
                 o.drag_source = None;
                 o.thread.invoke("setDragger", vec![Value::Null]);
             }
-            ("cmdUseItem", Some(id)) => {
-                match inventory.use_item_by_id(id as u32) {
-                    inventory_ui::UseItemOutcome::ConsumedHeal {
-                        item_name,
-                        heal_percent,
-                    } => {
-                        if let Some(me) = game
-                            .world
-                            .units
-                            .iter_mut()
-                            .find(|u| u.id == viewer::PLAYER)
-                        {
-                            let gain = (me.max_hp * i64::from(heal_percent)) / 100;
-                            let healed = gain.min((me.max_hp - me.hp).max(0));
-                            me.hp = (me.hp + gain).min(me.max_hp);
-                            if healed > 0 {
-                                let pos = crate::to_bevy(me.position) + Vec3::Y * 1.9;
-                                flytext.queue.spawn(
-                                    format!("+{}", (healed / 100).max(1)),
-                                    flash_hud::flytext::FlytextKind::Heal,
-                                    [pos.x, pos.y, pos.z],
-                                );
-                            }
-                            o.thread.invoke(
-                                "addChatMessage",
-                                vec![
-                                    Value::Number(0.0),
-                                    Value::Number(f64::from(0x66FF88u32)),
-                                    Value::String(format!("Used {item_name}.")),
-                                ],
+            ("cmdUseItem", Some(id)) => match inventory.use_item_by_id(id as u32) {
+                inventory_ui::UseItemOutcome::ConsumedHeal {
+                    item_name,
+                    heal_percent,
+                } => {
+                    if let Some(me) = game.world.units.iter_mut().find(|u| u.id == viewer::PLAYER) {
+                        let gain = (me.max_hp * i64::from(heal_percent)) / 100;
+                        let healed = gain.min((me.max_hp - me.hp).max(0));
+                        me.hp = (me.hp + gain).min(me.max_hp);
+                        if healed > 0 {
+                            let pos = crate::to_bevy(me.position) + Vec3::Y * 1.9;
+                            flytext.queue.spawn(
+                                format!("+{}", (healed / 100).max(1)),
+                                flash_hud::flytext::FlytextKind::Heal,
+                                [pos.x, pos.y, pos.z],
                             );
                         }
-                    }
-                    inventory_ui::UseItemOutcome::Equipped { item_name, .. } => {
                         o.thread.invoke(
                             "addChatMessage",
                             vec![
                                 Value::Number(0.0),
-                                Value::Number(f64::from(0x66CCFFu32)),
-                                Value::String(format!("Equipped {item_name}.")),
+                                Value::Number(f64::from(0x66FF88u32)),
+                                Value::String(format!("Used {item_name}.")),
                             ],
                         );
                     }
-                    inventory_ui::UseItemOutcome::Unequipped { item_name, .. } => {
-                        o.thread.invoke(
-                            "addChatMessage",
-                            vec![
-                                Value::Number(0.0),
-                                Value::Number(f64::from(0x66CCFFu32)),
-                                Value::String(format!("Unequipped {item_name}.")),
-                            ],
-                        );
-                    }
-                    inventory_ui::UseItemOutcome::None => {}
                 }
-            }
+                inventory_ui::UseItemOutcome::Equipped { item_name, .. } => {
+                    o.thread.invoke(
+                        "addChatMessage",
+                        vec![
+                            Value::Number(0.0),
+                            Value::Number(f64::from(0x66CCFFu32)),
+                            Value::String(format!("Equipped {item_name}.")),
+                        ],
+                    );
+                }
+                inventory_ui::UseItemOutcome::Unequipped { item_name, .. } => {
+                    o.thread.invoke(
+                        "addChatMessage",
+                        vec![
+                            Value::Number(0.0),
+                            Value::Number(f64::from(0x66CCFFu32)),
+                            Value::String(format!("Unequipped {item_name}.")),
+                        ],
+                    );
+                }
+                inventory_ui::UseItemOutcome::None => {}
+            },
             ("cmdSocialHideHelmet", _) => {
                 let is_player = match args.first() {
                     Some(Value::Bool(b)) => *b,
@@ -402,7 +387,6 @@ pub(super) fn drain_hud_commands(
                             game.menu.hud_profile = idx;
                         }
                         let xml = profiles
-                            .as_deref()
                             .and_then(|p| p.0.iter().find(|item| item.name == val))
                             .and_then(|p| std::fs::read_to_string(&p.path).ok());
                         o.thread.set_profile(xml);
@@ -451,7 +435,7 @@ pub(super) fn drain_hud_commands(
                     "openhero_combat_style" => {
                         let action = val == "Action";
                         game.menu.action_style = action;
-                        crate::set_style(&mut game, action, true);
+                        crate::set_style(game, action, true);
                     }
                     "openhero_loadout" => {
                         if let Some(idx) = input::options::LOADOUTS
@@ -538,7 +522,7 @@ pub(super) fn drain_hud_commands(
                         let (kb, pad) = input::options::defaults(game.menu.action_style);
                         game.mapper.profiles[input::options::KEYBOARD] = kb;
                         game.mapper.profiles[input::options::PAD] = pad;
-                        crate::save_profiles(&mut game);
+                        crate::save_profiles(game);
                     }
                     "openhero_mouse_speed" => {
                         if let Ok(v) = val.parse::<f32>() {
@@ -554,8 +538,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "openhero_dead_zone" => {
                         if let Ok(v) = val.parse::<f32>() {
-                            game.mapper.profiles[input::options::PAD].dead_zone =
-                                v.clamp(0.0, 0.5);
+                            game.mapper.profiles[input::options::PAD].dead_zone = v.clamp(0.0, 0.5);
                         }
                     }
                     "openhero_invert_y" => {
@@ -738,7 +721,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "openhero_reset_quests" => {
                         game.world.quests = sim::quests::Log::default();
-                        crate::story::save_quests(&mut game);
+                        crate::story::save_quests(game);
                         o.clear_missions_cache();
                         let msg = "quests: reset all quest states".to_string();
                         println!("{msg}");
@@ -809,10 +792,8 @@ pub(super) fn drain_hud_commands(
                     }
                     "ship" => {
                         o.ship_open = !o.ship_open;
-                        o.thread.invoke(
-                            "onChangedShipSheetEnabled",
-                            vec![Value::Bool(o.ship_open)],
-                        );
+                        o.thread
+                            .invoke("onChangedShipSheetEnabled", vec![Value::Bool(o.ship_open)]);
                     }
                     "crew_skills" => {
                         o.crew_skills_open = !o.crew_skills_open;

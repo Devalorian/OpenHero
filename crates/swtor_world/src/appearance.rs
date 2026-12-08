@@ -64,7 +64,10 @@ pub fn placeable_rig_placed(
     let dynamic = catalog.fields_by_name(install, &dyn_name)?;
     let spec_path = first_text(&dynamic, &|s| s.to_ascii_lowercase().ends_with(".mag"))
         .ok_or_else(|| format!("{dyn_name}: names no character spec"))?;
-    let path = format!("/resources/{}", spec_path.replace('\\', "/").trim_start_matches('/'));
+    let path = format!(
+        "/resources/{}",
+        spec_path.replace('\\', "/").trim_start_matches('/')
+    );
     let bytes = install
         .read(&path)
         .ok_or_else(|| format!("{path}: not in the install"))?
@@ -88,36 +91,56 @@ pub fn placeable_rig_placed(
         .get("Material")
         .map(|m| {
             m.split_whitespace()
-                .map(|name| format!("resources/art/shaders/materials/{}.mat", name.to_ascii_lowercase()))
+                .map(|name| {
+                    format!(
+                        "resources/art/shaders/materials/{}.mat",
+                        name.to_ascii_lowercase()
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
     let material = materials.first().cloned();
-    PLACEABLE_GROUP_MATERIALS
-        .lock()
-        .ok()
-        .map(|mut held| held.get_or_insert_with(Default::default).insert(record.to_string(), materials.clone()));
-    let scale = find_vec3(&dynamic.fields, DYN_SCALE).map_or(1.0, |v| v[0]).max(0.01);
+    PLACEABLE_GROUP_MATERIALS.lock().ok().map(|mut held| {
+        held.get_or_insert_with(Default::default)
+            .insert(record.to_string(), materials.clone())
+    });
+    let scale = find_vec3(&dynamic.fields, DYN_SCALE)
+        .map_or(1.0, |v| v[0])
+        .max(0.01);
     // Its clips: the spec's own folder, whose networks are named after its
     // prefix when it keeps no `anim_library.mph` (the Bounty Hunter's
     // transport: `neuheavyutilityship/repdropship_action.mph`), else the
     // folder its prefix names.
-    if let (Some(folder), Some(prefix)) = (spec.anim_folder_path(), spec.anim_network_prefix.as_deref()) {
+    if let (Some(folder), Some(prefix)) =
+        (spec.anim_folder_path(), spec.anim_network_prefix.as_deref())
+    {
         crate::clips::set_network_prefix(&folder, prefix);
     }
-    let own = spec.anim_folder_path().filter(|f| crate::clips::library(install, f).is_some());
+    let own = spec
+        .anim_folder_path()
+        .filter(|f| crate::clips::library(install, f).is_some());
     let network = spec.anim_network_prefix.as_deref().and_then(|prefix| {
         let kind = spec.anim_folder_path()?;
         let parent = kind.trim_end_matches('/').rsplit_once('/')?.0.to_string();
         let folder = format!("{parent}/{}", prefix.trim().to_ascii_lowercase());
-        crate::clips::library(install, &folder).is_some().then_some(folder)
+        crate::clips::library(install, &folder)
+            .is_some()
+            .then_some(folder)
     });
     if let Some(folder) = own.or(network) {
         crate::clips::set_body_folder(&body_type, &folder);
     }
     let offset = find_vec3(&dynamic.fields, DYN_OFFSET).unwrap_or([0.0; 3]);
     let turn = find_vec3(&dynamic.fields, DYN_TURN).unwrap_or([0.0; 3]);
-    Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale, offset, turn))
+    Ok((
+        body_type,
+        format!("resources/{}", mesh.trim_start_matches('/')),
+        material,
+        scale,
+        offset,
+        turn,
+    ))
 }
 
 /// Each animated placeable's material per mesh group, by record, as its
@@ -301,7 +324,8 @@ pub fn weapon_meshes_for_record(
         .then(|| melee_item.and_then(|item| saber_blade_colour(install, catalog, item)))
         .flatten();
     let melee_off_item = item_ref(inner, EQUIP_MELEE_OFFHAND);
-    let melee_offhand = melee_off_item.and_then(|item| weapon_mesh_from_item(install, catalog, item));
+    let melee_offhand =
+        melee_off_item.and_then(|item| weapon_mesh_from_item(install, catalog, item));
     let blade_offhand = melee_offhand
         .as_deref()
         .is_some_and(|path| path.contains("saber"))
@@ -332,10 +356,16 @@ fn saber_blade_colour(
     item: u64,
 ) -> Option<[f32; 3]> {
     let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
-    if let Some(name) = fields.fields.iter().find_map(|field| match (field.id, &field.value) {
-        (fmt_swtor::gom::known::ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }) && let Some(rgb) = saber_colour_from_name(name)
+    if let Some(name) = fields
+        .fields
+        .iter()
+        .find_map(|field| match (field.id, &field.value) {
+            (fmt_swtor::gom::known::ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) => {
+                Some(s.as_str())
+            }
+            _ => None,
+        })
+        && let Some(rgb) = saber_colour_from_name(name)
     {
         return Some(rgb);
     }
@@ -624,10 +654,7 @@ fn cached_slot_index(install: &tor_vfs::Install, slot: &str) -> Option<std::sync
     parsed
 }
 
-fn cached_colour_table(
-    install: &tor_vfs::Install,
-    slot: &str,
-) -> Option<std::sync::Arc<Colours>> {
+fn cached_colour_table(install: &tor_vfs::Install, slot: &str) -> Option<std::sync::Arc<Colours>> {
     let folder = format!("resources/art/dynamic/{slot}");
     let path = format!("{folder}/index.xml");
     let key = install.content_key(tor_vfs::hash::game_path_hash(&path))?;
@@ -737,10 +764,9 @@ pub fn dye_palette(
     {
         return *cached;
     }
-    let parsed = install
-        .read(path)
-        .and_then(Result::ok)
-        .and_then(|bytes| fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes)));
+    let parsed = install.read(path).and_then(Result::ok).and_then(|bytes| {
+        fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes))
+    });
     if let Ok(mut guard) = xml_cache().write() {
         guard.dye_palettes.insert(key, parsed);
     }

@@ -142,7 +142,12 @@ fn noise(x: f32, z: f32) -> f32 {
 /// `(fx, fy)`, split along the same diagonal as `terrain::PlacedTile`'s mesh
 /// and the collision tiles.
 fn cell_height(f: &fmt_swtor::hms::Field, x: usize, y: usize, fx: f32, fy: f32) -> f32 {
-    let (h00, h10, h01, h11) = (f.height(x, y), f.height(x + 1, y), f.height(x, y + 1), f.height(x + 1, y + 1));
+    let (h00, h10, h01, h11) = (
+        f.height(x, y),
+        f.height(x + 1, y),
+        f.height(x, y + 1),
+        f.height(x + 1, y + 1),
+    );
     if fx + fy <= 1.0 {
         h00 + fx * (h10 - h00) + fy * (h01 - h00)
     } else {
@@ -169,7 +174,9 @@ pub fn scatter(
     cells_y: std::ops::Range<usize>,
     density: f32,
 ) -> Vec<Blade> {
-    let Some(f) = &tile.tile.field else { return vec![] };
+    let Some(f) = &tile.tile.field else {
+        return vec![];
+    };
     let Some((_, paint)) = f.detail.iter().find(|(id, _)| *id == kind.id) else {
         return vec![];
     };
@@ -181,7 +188,12 @@ pub fn scatter(
     let mut out = Vec::new();
     for y in cells_y.start..cells_y.end.min(f.depth - 1) {
         for x in cells_x.start..cells_x.end.min(f.width - 1) {
-            let corners = [paint[y * f.width + x], paint[y * f.width + x + 1], paint[(y + 1) * f.width + x], paint[(y + 1) * f.width + x + 1]];
+            let corners = [
+                paint[y * f.width + x],
+                paint[y * f.width + x + 1],
+                paint[(y + 1) * f.width + x],
+                paint[(y + 1) * f.width + x + 1],
+            ];
             if corners.iter().all(|&p| p == 0) {
                 continue;
             }
@@ -193,21 +205,30 @@ pub fn scatter(
             for _ in 0..candidates {
                 let (fx, fy) = (rng.unit(), rng.unit());
                 let keep = rng.unit();
-                let (cell, flip, yaw, shade_r) = (rng.next(), rng.unit() < 0.5, rng.unit(), rng.unit());
+                let (cell, flip, yaw, shade_r) =
+                    (rng.next(), rng.unit() < 0.5, rng.unit(), rng.unit());
                 let p = paint_at(paint, f.width, x, y, fx, fy);
                 if keep >= p {
                     continue;
                 }
-                let solid = if fx + fy <= 1.0 { f.is_solid(x, y) } else { f.is_solid(x + 1, y + 1) };
+                let solid = if fx + fy <= 1.0 {
+                    f.is_solid(x, y)
+                } else {
+                    f.is_solid(x + 1, y + 1)
+                };
                 if !solid {
                     continue;
                 }
                 let h = cell_height(f, x, y, fx, fy);
                 let foot = tile.place_point(x as f32 + fx, h, y as f32 + fy);
-                let n = noise(foot.x / GR2_TO_METRES * kind.noise_frequency, foot.z / GR2_TO_METRES * kind.noise_frequency);
+                let n = noise(
+                    foot.x / GR2_TO_METRES * kind.noise_frequency,
+                    foot.z / GR2_TO_METRES * kind.noise_frequency,
+                );
                 let base = kind.base_scale;
                 // Billboard noise weighs 1/15 (mesh scatter 1.5).
-                let scale = (base - (1.0 - p) * kind.scale_strength * base + kind.scale_variation * n / 15.0)
+                let scale = (base - (1.0 - p) * kind.scale_strength * base
+                    + kind.scale_variation * n / 15.0)
                     .max(0.0001);
                 out.push(Blade {
                     foot,
@@ -215,7 +236,8 @@ pub fn scatter(
                     cell: (cell % u64::from(frames.max(1))) as u32,
                     flip,
                     yaw: yaw * std::f32::consts::TAU,
-                    shade: (kind.brightness + kind.brightness_variation * (shade_r * 2.0 - 1.0)).clamp(0.2, 1.0),
+                    shade: (kind.brightness + kind.brightness_variation * (shade_r * 2.0 - 1.0))
+                        .clamp(0.2, 1.0),
                 });
             }
         }

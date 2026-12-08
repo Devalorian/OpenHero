@@ -118,8 +118,12 @@ fn main() {
                 .iter()
                 .map(|item| match item {
                     Value::Ref(id) | Value::Ref2(id) if CLASS_REFS.contains(id) => "C".to_string(),
-                    Value::Ref(id) | Value::Ref2(id) if *id == cnv::GENDER_REF_FEMALE => "F".to_string(),
-                    Value::Ref(id) | Value::Ref2(id) if *id == cnv::GENDER_REF_MALE => "M".to_string(),
+                    Value::Ref(id) | Value::Ref2(id) if *id == cnv::GENDER_REF_FEMALE => {
+                        "F".to_string()
+                    }
+                    Value::Ref(id) | Value::Ref2(id) if *id == cnv::GENDER_REF_MALE => {
+                        "M".to_string()
+                    }
                     Value::Ref(id) | Value::Ref2(id) if *id < 0x100 => format!("{id}"),
                     Value::Ref(_) | Value::Ref2(_) => "R".to_string(),
                     other => format!("{other:?}").chars().take(12).collect(),
@@ -128,8 +132,13 @@ fn main() {
             *shapes.entry(shape.join(" ")).or_default() += 1;
             let mut names = vec![];
             for item in items {
-                let is_class = matches!(item, Value::Ref(id) | Value::Ref2(id) if CLASS_REFS.contains(id));
-                let name = if is_class { "class ref".to_string() } else { item_name(item) };
+                let is_class =
+                    matches!(item, Value::Ref(id) | Value::Ref2(id) if CLASS_REFS.contains(id));
+                let name = if is_class {
+                    "class ref".to_string()
+                } else {
+                    item_name(item)
+                };
                 *all_items.entry(name.clone()).or_default() += 1;
                 if !is_class {
                     names.push(name);
@@ -155,13 +164,13 @@ fn main() {
     }
     println!("{conversations} conversations, {streams} nodes with a condition stream");
     let mut items: Vec<_> = all_items.into_iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1));
+    items.sort_by_key(|a| std::cmp::Reverse(a.1));
     println!("most common stream items:");
     for (name, n) in items.iter().take(40) {
         println!("  {n:>7}  {name}");
     }
     let mut shapes: Vec<_> = shapes.into_iter().collect();
-    shapes.sort_by(|a, b| b.1.cmp(&a.1));
+    shapes.sort_by_key(|a| std::cmp::Reverse(a.1));
     println!("{} stream shapes; the most common:", shapes.len());
     for (shape, n) in shapes.iter().take(45) {
         println!("  {n:>7}  {shape}");

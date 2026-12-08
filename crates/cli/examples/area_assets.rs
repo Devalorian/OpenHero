@@ -26,9 +26,16 @@ fn main() {
     }
     // The first room instance placing a matching asset.
     for room in &area.rooms {
-        let Some(Ok(bytes)) = install.read(&format!("{dir}/{room}.dat")) else { continue };
-        let Ok(instances) = read_room(&bytes) else { continue };
-        if let Some(inst) = instances.iter().find(|i| wanted.iter().any(|(a, _)| *a == i.asset)) {
+        let Some(Ok(bytes)) = install.read(&format!("{dir}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = read_room(&bytes) else {
+            continue;
+        };
+        if let Some(inst) = instances
+            .iter()
+            .find(|i| wanted.iter().any(|(a, _)| *a == i.asset))
+        {
             println!("first placed in {room}: instance {:x}", inst.id);
             for (p, v) in &inst.props {
                 match v {

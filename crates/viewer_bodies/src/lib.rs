@@ -574,10 +574,11 @@ pub fn outfit_assets_cached(
             dyes.get(&part.slot).copied()
         };
         let eye_dye = dyes.get("eyes").copied();
-        let part_hair = is_hair_slot.then(|| dyes.get("hair").map(|dye| dye.0)).flatten();
-        let part_skin = skin.filter(|_| {
-            SKIN_SLOTS.contains(&part.slot.as_str()) || part.slot == "hair"
-        });
+        let part_hair = is_hair_slot
+            .then(|| dyes.get("hair").map(|dye| dye.0))
+            .flatten();
+        let part_skin =
+            skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()) || part.slot == "hair");
         let mut pieces = Vec::with_capacity(shapes.len());
         for shape in shapes {
             // A model's groups do not all draw alike: a head's eyeballs are
@@ -1193,7 +1194,10 @@ impl AreaLook {
             }
         }
         for path in &self.weapon_materials {
-            if !jobs.iter().any(|(other, had)| other == path && had.is_none()) {
+            if !jobs
+                .iter()
+                .any(|(other, had)| other == path && had.is_none())
+            {
                 jobs.push((path.clone(), None));
             }
         }
@@ -1211,7 +1215,8 @@ pub fn prepare_look_skins(
     let Some(skin) = look.skin else {
         return vec![];
     };
-    let mut inner = swtor_world::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET * 4);
+    let mut inner =
+        swtor_world::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET * 4);
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = vec![];
     for part in &look.outfit.parts {
@@ -1250,7 +1255,10 @@ fn weapon_material_paths(
         .filter_map(|path| {
             let bytes = install.read(path)?.ok()?;
             let model = fmt_swtor::gr2::read(&bytes).ok()?;
-            model.materials.first().and_then(|name| fmt_swtor::mat::install_path(name))
+            model
+                .materials
+                .first()
+                .and_then(|name| fmt_swtor::mat::install_path(name))
         })
         .collect()
 }
@@ -1456,7 +1464,13 @@ pub fn dress_area_npc_cached(
     // read here, which is what a caller that did not prefetch gets.
     let late;
     let (outfit, skin, dyes, face, weapons) = match read {
-        Some(read) => (&read.outfit, read.skin, &read.dyes, &read.face, &read.weapons),
+        Some(read) => (
+            &read.outfit,
+            read.skin,
+            &read.dyes,
+            &read.face,
+            &read.weapons,
+        ),
         None => {
             let appearance =
                 match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
@@ -1483,7 +1497,13 @@ pub fn dress_area_npc_cached(
                 scale: 1.0,
                 placement: ([0.0; 3], [0.0; 3]),
             };
-            (&late.outfit, late.skin, &late.dyes, &late.face, &late.weapons)
+            (
+                &late.outfit,
+                late.skin,
+                &late.dyes,
+                &late.face,
+                &late.weapons,
+            )
         }
     };
     let read_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1605,9 +1625,13 @@ pub fn dress_area_npc_cached(
     if let Some((offset, [pitch, yaw, roll])) = read.map(|r| r.placement)
         && (offset != [0.0; 3] || [pitch, yaw, roll] != [0.0; 3])
     {
-        let placement = Transform::from_translation(Vec3::from(offset)).with_rotation(
-            Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), roll.to_radians()),
-        );
+        let placement =
+            Transform::from_translation(Vec3::from(offset)).with_rotation(Quat::from_euler(
+                EulerRot::YXZ,
+                yaw.to_radians(),
+                pitch.to_radians(),
+                roll.to_radians(),
+            ));
         commands.entity(root).queue(move |mut e: EntityWorldMut| {
             if let Some(mut body) = e.get_mut::<SkinnedBody>() {
                 body.placement = placement;
@@ -1787,7 +1811,8 @@ pub fn dress_cutscene_actor(
     record_fqn: &str,
     at: Vec3,
 ) -> Option<Entity> {
-    let appearance = viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
+    let appearance =
+        viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let skin = viewer::appearance::skin_colour(install, &appearance);
     let dyes = viewer::appearance::look_dyes(install, &appearance);
@@ -1874,12 +1899,16 @@ pub fn dress_unit(
         }
     } else if weapon_record == "cannon" {
         swtor_world::appearance::WeaponMeshes {
-            ranged: Some("/resources/art/dynamic/weapon/model/assaultcannon_high01_a01_v01.gr2".into()),
+            ranged: Some(
+                "/resources/art/dynamic/weapon/model/assaultcannon_high01_a01_v01.gr2".into(),
+            ),
             ..Default::default()
         }
     } else if weapon_record == "sniper" {
         swtor_world::appearance::WeaponMeshes {
-            ranged: Some("/resources/art/dynamic/weapon/model/rifle_sniperhigh01_a01_v01.gr2".into()),
+            ranged: Some(
+                "/resources/art/dynamic/weapon/model/rifle_sniperhigh01_a01_v01.gr2".into(),
+            ),
             ..Default::default()
         }
     } else {
@@ -2295,7 +2324,10 @@ pub fn body_type_set(
         // A clip made for longer bones keeps its turns and takes this
         // skeleton's bone lengths (`swtor_world::retarget`).
         let bones = viewer::model::match_bones(&skeleton, &clip);
-        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+        if !library
+            .as_deref()
+            .is_some_and(|l| l.contains("/placeable/"))
+        {
             swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
         }
         swap_placeable_rest(install, library.as_deref(), &mut clip, &skeleton, &bones);
@@ -2594,7 +2626,11 @@ impl ActiveGesture {
         let step = dt * self.speed;
         if self.looping {
             let len = self.stop.unwrap_or(self.clip.length).max(0.01);
-            let t = if self.backwards { self.time - step } else { self.time + step };
+            let t = if self.backwards {
+                self.time - step
+            } else {
+                self.time + step
+            };
             self.time = t.rem_euclid(len);
             return false;
         }
@@ -3396,7 +3432,9 @@ pub fn attach_drivers(
         // the dwarf) have no combat clips of their own.
         let humanoid = body.set.folder.ends_with("new");
         let creature = !humanoid
-            && swtor_world::clipset::is_creature(&bank.folder_clips(&area.install, &body.set.folder));
+            && swtor_world::clipset::is_creature(
+                &bank.folder_clips(&area.install, &body.set.folder),
+            );
         if !humanoid && !creature {
             continue;
         }
@@ -3501,12 +3539,14 @@ pub fn animate_skinned_bodies(
     let t_all = std::time::Instant::now();
     let dt_frame = time.delta_secs().clamp(0.0, 0.1);
     for (a, b) in saber_locks.tick(dt_frame) {
-        combat_sounds
-            .0
-            .push(driven::CombatSoundEvent::stop_loop(a, driven::LoopKind::SaberLock));
-        combat_sounds
-            .0
-            .push(driven::CombatSoundEvent::stop_loop(b, driven::LoopKind::SaberLock));
+        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+            a,
+            driven::LoopKind::SaberLock,
+        ));
+        combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+            b,
+            driven::LoopKind::SaberLock,
+        ));
     }
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
@@ -3821,7 +3861,11 @@ pub fn animate_skinned_bodies(
                                 who.0,
                                 by.0,
                                 attack.as_deref().unwrap_or("attack"),
-                                if hit.is_some() { " (it lands)" } else { " (defended)" }
+                                if hit.is_some() {
+                                    " (it lands)"
+                                } else {
+                                    " (defended)"
+                                }
                             ),
                             None => eprintln!(
                                 "defend: #{} takes #{}'s blow with a hit reaction",
@@ -3875,7 +3919,10 @@ pub fn animate_skinned_bodies(
                             let clip = d.ability_clip.as_deref().unwrap_or("no clip");
                             match d.strike {
                                 Some(at) => {
-                                    eprintln!("strike: #{} {clip} lands its blow {at:.2} s in", who.0)
+                                    eprintln!(
+                                        "strike: #{} {clip} lands its blow {at:.2} s in",
+                                        who.0
+                                    )
                                 }
                                 None => eprintln!(
                                     "strike: #{} {clip} lands no blow; reactions wait {:.2} s",
@@ -3995,9 +4042,7 @@ pub fn animate_skinned_bodies(
                     .unwrap_or("mv_run_forward")
                     .to_string();
                 let loaded = bank.clip(install, &body.set.folder, &body.set.skeleton, &clip_name);
-                let clip_len = loaded
-                    .as_ref()
-                    .map_or(0.8, |l| l.clip.length.max(0.1));
+                let clip_len = loaded.as_ref().map_or(0.8, |l| l.clip.length.max(0.1));
                 let cur_t = body.phase * clip_len;
                 let prev_t = match &d.prev_loco_time {
                     Some((prev_name, t)) if prev_name == &clip_name => *t,
@@ -4019,9 +4064,9 @@ pub fn animate_skinned_bodies(
                             if let Some((w_ev, gain)) =
                                 swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
                             {
-                                combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
-                                    w_ev, my_pos, gain,
-                                ));
+                                combat_sounds
+                                    .0
+                                    .push(driven::CombatSoundEvent::one_shot(w_ev, my_pos, gain));
                                 fired_fs = true;
                             }
                         }
@@ -4042,11 +4087,9 @@ pub fn animate_skinned_bodies(
                             } else {
                                 (swtor_world::combat_audio::FOOTSTEP_WALK, 0.06)
                             };
-                            combat_sounds.0.push(driven::CombatSoundEvent::one_shot(
-                                ev,
-                                my_pos,
-                                gain,
-                            ));
+                            combat_sounds
+                                .0
+                                .push(driven::CombatSoundEvent::one_shot(ev, my_pos, gain));
                             fired_fs = true;
                         }
                     }
@@ -4122,24 +4165,30 @@ pub fn animate_skinned_bodies(
                 let eased = viewer::tune::Animation::current().gesture_ease > 0.5;
                 let ease = |w: f32| {
                     let w = w.clamp(0.0, 1.0);
-                    if eased { viewer::blend::smoothstep(w) } else { w }
+                    if eased {
+                        viewer::blend::smoothstep(w)
+                    } else {
+                        w
+                    }
                 };
                 // A whole-pose clip blends over the base; an additive one
                 // (`cineaction.ad_…`) turns its bones on top of it.
-                let layer = |base: &mut Vec<viewer::model::LocalBone>, g: &ActiveGesture, w: f32| {
-                    let local = sample_clip(&g.clip, &g.bone_map, g.time);
-                    if viewer::blend::is_additive(&g.clip) {
-                        viewer::blend::add_local(base, &local, &g.bone_map, w);
-                    } else {
-                        viewer::blend::blend_local_masked(base, &local, w, None);
-                    }
-                };
+                let layer =
+                    |base: &mut Vec<viewer::model::LocalBone>, g: &ActiveGesture, w: f32| {
+                        let local = sample_clip(&g.clip, &g.bone_map, g.time);
+                        if viewer::blend::is_additive(&g.clip) {
+                            viewer::blend::add_local(base, &local, &g.bone_map, w);
+                        } else {
+                            viewer::blend::blend_local_masked(base, &local, w, None);
+                        }
+                    };
                 // Layer any cutscene standing/sitting posture over the base in local bone space.
                 if let Some(posture) = &body.cutscene_anim.posture {
                     layer(&mut base, posture, ease(posture.weight));
                 }
                 let additive = |g: &Option<ActiveGesture>| {
-                    g.as_ref().is_some_and(|g| viewer::blend::is_additive(&g.clip))
+                    g.as_ref()
+                        .is_some_and(|g| viewer::blend::is_additive(&g.clip))
                 };
                 // Crossfade directly from outgoing gesture into incoming gesture
                 // in local bone space so consecutive gestures never snap through idle
@@ -4173,11 +4222,21 @@ pub fn animate_skinned_bodies(
                     }
                     (Some(out), None) => {
                         let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
-                        viewer::blend::blend_local_masked(&mut base, &out_local, ease(out.weight), None);
+                        viewer::blend::blend_local_masked(
+                            &mut base,
+                            &out_local,
+                            ease(out.weight),
+                            None,
+                        );
                     }
                     (None, Some(inc)) => {
                         let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
-                        viewer::blend::blend_local_masked(&mut base, &inc_local, ease(inc.weight), None);
+                        viewer::blend::blend_local_masked(
+                            &mut base,
+                            &inc_local,
+                            ease(inc.weight),
+                            None,
+                        );
                     }
                     (None, None) => {}
                 }
@@ -4200,7 +4259,11 @@ pub fn animate_skinned_bodies(
                 static POSE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let pose_log = *POSE_LOG
                     .get_or_init(|| std::env::var("OPENHERO_POSE_LOG").is_ok_and(|v| v == "1"));
-                let before = if pose_log { body.cutscene_anim.last_pose.clone() } else { None };
+                let before = if pose_log {
+                    body.cutscene_anim.last_pose.clone()
+                } else {
+                    None
+                };
                 body.cutscene_anim.finish_pose(&mut base);
                 if let (Some(last), Some(now)) = (&before, &body.cutscene_anim.last_pose)
                     && last.len() == now.len()
@@ -4346,7 +4409,14 @@ pub fn animate_skinned_bodies(
                 stats.pose_us / n / 1000.0,
                 stats.write_us / n / 1000.0,
                 stats.cloth_us / n / 1000.0,
-                c(stats.bodies), c(stats.hidden), c(stats.far), c(stats.own), c(stats.shared), c(stats.reused), c(stats.joints), c(stats.cloth)
+                c(stats.bodies),
+                c(stats.hidden),
+                c(stats.far),
+                c(stats.own),
+                c(stats.shared),
+                c(stats.reused),
+                c(stats.joints),
+                c(stats.cloth)
             );
             *stats = AnimStats::default();
         }
@@ -4415,12 +4485,9 @@ pub fn prepare_clips() -> Option<(Result<PreparedClips, String>, Vec<String>)> {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     let fallback = env("OPENHERO_CLIP");
     let walk_spec = env("OPENHERO_WALK_CLIP");
-    let Some(idle_spec) = env("OPENHERO_IDLE_CLIP")
+    let idle_spec = env("OPENHERO_IDLE_CLIP")
         .or_else(|| fallback.clone())
-        .or_else(|| walk_spec.clone())
-    else {
-        return None;
-    };
+        .or_else(|| walk_spec.clone())?;
     let walk_spec = walk_spec.unwrap_or_else(|| idle_spec.clone());
     let started = std::time::Instant::now();
     let (idle_spec, walk_spec) = resolve_clips_logged(&mut log, &idle_spec, &walk_spec);
@@ -4483,7 +4550,14 @@ pub fn prepare_clips() -> Option<(Result<PreparedClips, String>, Vec<String>)> {
         }
     };
     Some((
-        Ok(PreparedClips { idle_spec, walk_spec, skeleton, idle, walk, resolved_ms }),
+        Ok(PreparedClips {
+            idle_spec,
+            walk_spec,
+            skeleton,
+            idle,
+            walk,
+            resolved_ms,
+        }),
         log,
     ))
 }
@@ -4501,7 +4575,14 @@ pub fn load_animations(
     let answer = prepared.and_then(|p| p.0.clone()).or_else(prepare_clips);
     let Some((answer, log)) = answer else { return };
     game.log.extend(log);
-    let PreparedClips { idle_spec, walk_spec, skeleton, idle, walk, resolved_ms } = match answer {
+    let PreparedClips {
+        idle_spec,
+        walk_spec,
+        skeleton,
+        idle,
+        walk,
+        resolved_ms,
+    } = match answer {
         Ok(p) => p,
         Err(e) => return game.log.push(e),
     };
@@ -4656,10 +4737,7 @@ pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (S
                         format!("/resources/anim/{query}"),
                     ]
                 };
-                if let Some(path) = candidates
-                    .into_iter()
-                    .find(|p| install.locate(p).is_some())
-                {
+                if let Some(path) = candidates.into_iter().find(|p| install.locate(p).is_some()) {
                     say(log, format!("clips: {value} -> {path}"));
                     resolved[i] = path;
                     unresolved[i] = false;
@@ -5242,7 +5320,10 @@ pub fn load_gesture_clip(
         // A placeable's clips are made for its own skeleton, and its root's
         // offset is the whole flight (the dropship starts 1.8 km out), which
         // fitting to bone lengths shrank to a few hundred metres.
-        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+        if !library
+            .as_deref()
+            .is_some_and(|l| l.contains("/placeable/"))
+        {
             swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
         }
         swap_placeable_rest(install, library.as_deref(), &mut clip, skeleton, &bone_map);
@@ -5571,7 +5652,13 @@ impl TestPlayers {
 pub fn saber_blades(
     time: Res<Time>,
     game: Res<Game>,
-    bodies: Query<(Entity, &SkinnedBody, Option<&Body>, &GlobalTransform, &driven::Driven)>,
+    bodies: Query<(
+        Entity,
+        &SkinnedBody,
+        Option<&Body>,
+        &GlobalTransform,
+        &driven::Driven,
+    )>,
     mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
     mut combat_sounds: ResMut<driven::CombatSoundQueue>,
     mut was_lit: Local<std::collections::HashMap<Entity, bool>>,
@@ -5619,9 +5706,10 @@ pub fn saber_blades(
                         pos,
                         0.70,
                     ));
-                    combat_sounds
-                        .0
-                        .push(driven::CombatSoundEvent::stop_loop(owner, driven::LoopKind::SaberHum));
+                    combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                        owner,
+                        driven::LoopKind::SaberHum,
+                    ));
                 }
             }
         }
@@ -5750,7 +5838,9 @@ pub fn holster_weapons(
         let want_stowed = !in_hand;
         if !body.weapon_homes.is_empty() && want_stowed != body.stowed {
             for (piece, hand, socket) in body.weapon_homes.clone() {
-                commands.entity(if want_stowed { socket } else { hand }).add_child(piece);
+                commands
+                    .entity(if want_stowed { socket } else { hand })
+                    .add_child(piece);
             }
             body.stowed = want_stowed;
         }
@@ -5761,7 +5851,11 @@ pub fn holster_weapons(
         for piece in &body.melee_pieces {
             if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
                 let lit = blade.step(in_hand, dt, &mut transform);
-                *visibility = if lit { Visibility::Inherited } else { Visibility::Hidden };
+                *visibility = if lit {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
             }
         }
     }
@@ -5797,7 +5891,11 @@ fn swap_placeable_rest(
         return;
     };
     let path = format!("/resources/art/dynamic/spec/{leaf}_skeleton.gr2");
-    let Some(Ok(bytes)) = install.read(&path) else { return };
-    let Ok(source) = fmt_swtor::gr2::read(&bytes) else { return };
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return;
+    };
+    let Ok(source) = fmt_swtor::gr2::read(&bytes) else {
+        return;
+    };
     swtor_world::retarget::swap_rest(clip, &source, skeleton, map);
 }

@@ -210,7 +210,12 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
         Stance::Normal => (
             None,
             match role {
-                Idle => &["cc_stand_idle", "mv_walk_stop_wait_idle", "dl_idle", "ex_idle"],
+                Idle => &[
+                    "cc_stand_idle",
+                    "mv_walk_stop_wait_idle",
+                    "dl_idle",
+                    "ex_idle",
+                ],
                 WalkForward => &["mv_walk_forward"],
                 WalkBack => &["mv_walk_back"],
                 RunForward => &["mv_run_forward"],
@@ -518,7 +523,8 @@ impl IncapKind {
             Some(IncapKind::Shock)
         } else if lower.contains("carbon") || lower.contains("freeze") {
             Some(IncapKind::Carbonize)
-        } else if lower.contains("lift") || lower.contains("cyclone") || lower.contains("whirlwind") {
+        } else if lower.contains("lift") || lower.contains("cyclone") || lower.contains("whirlwind")
+        {
             Some(IncapKind::Lift)
         } else if lower.contains("burn") {
             Some(IncapKind::Burn)
@@ -551,7 +557,11 @@ impl IncapKind {
 /// Returns the `(start, loop, end)` clip names in `humanoid/*` for `kind`.
 pub fn incap_clips(kind: IncapKind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        IncapKind::Stun => ("dg_incap_stun_start", "dg_incap_stun_loop", "dg_incap_stun_end"),
+        IncapKind::Stun => (
+            "dg_incap_stun_start",
+            "dg_incap_stun_loop",
+            "dg_incap_stun_end",
+        ),
         IncapKind::StunKneel => (
             "dg_incap_stun_kneel_enter",
             "dg_incap_stun_kneel_loop",
@@ -632,7 +642,7 @@ pub fn incap_clips(kind: IncapKind) -> (&'static str, &'static str, &'static str
 /// blends directly into the real `loop` clip and exits via `end`.
 pub fn saber_lock_clips(side_a: bool, variant: u8) -> (String, String, String) {
     let side = if side_a { "a" } else { "b" };
-    let v = if variant % 2 == 0 { 1 } else { 2 };
+    let v = if variant.is_multiple_of(2) { 1 } else { 2 };
     (
         String::new(),
         format!("cb_saber_lock_loop_{side}_right_{v}"),
@@ -668,15 +678,14 @@ pub fn dodge_clips(weapon: Weapon, left: bool) -> Vec<String> {
             "ev_dodge_right_1".to_string(),
         ],
         Weapon::Rifle | Weapon::Unarmed => {
-            let side = if left { "ev_dodge_normal_left" } else { "ev_dodge_normal_right" };
-            vec![
-                "ev_dodge_right_1".to_string(),
-                side.to_string(),
-            ]
+            let side = if left {
+                "ev_dodge_normal_left"
+            } else {
+                "ev_dodge_normal_right"
+            };
+            vec!["ev_dodge_right_1".to_string(), side.to_string()]
         }
-        Weapon::Saber | Weapon::DualSaber | Weapon::Staff => vec![
-            "ev_dodge_right_1".to_string(),
-        ],
+        Weapon::Saber | Weapon::DualSaber | Weapon::Staff => vec!["ev_dodge_right_1".to_string()],
     }
 }
 
@@ -734,7 +743,7 @@ pub fn defence_clips_with_quadrant(
                 .into_iter()
                 .find(|d| clip.contains(&format!("_{d}_")))
         })
-        .or_else(|| match quadrant {
+        .or(match quadrant {
             Some(ImpactQuadrant::Left) => Some("west"),
             Some(ImpactQuadrant::Right) => Some("east"),
             Some(ImpactQuadrant::Rear) => Some("south"),
@@ -860,7 +869,10 @@ mod tests {
         assert_eq!(normal.get(Role::Knockdown), Some("dg_knock_down"));
         assert_eq!(normal.get(Role::GetUpFromBack), Some("dg_getup_1"));
         assert_eq!(deaths(&clips), vec!["dg_death_1"]);
-        assert!(!is_creature(&names(&["cc_stand_idle_1", "cb_saber_attack_right_1"])));
+        assert!(!is_creature(&names(&[
+            "cc_stand_idle_1",
+            "cb_saber_attack_right_1"
+        ])));
     }
 
     #[test]
@@ -926,7 +938,11 @@ mod tests {
         );
         assert_eq!(
             incap_clips(IncapKind::Shock),
-            ("dg_incap_shock_start", "dg_incap_shock_loop", "dg_incap_shock_end")
+            (
+                "dg_incap_shock_start",
+                "dg_incap_shock_loop",
+                "dg_incap_shock_end"
+            )
         );
         assert_eq!(
             ImpactQuadrant::from_relative_yaw(0.0),

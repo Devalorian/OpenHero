@@ -11,7 +11,11 @@ fn main() {
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
     let t = std::time::Instant::now();
     let cnvs = catalog.records_starting_with(&install, "cnv.");
-    eprintln!("{} conversations read in {:.1} s", cnvs.len(), t.elapsed().as_secs_f64());
+    eprintln!(
+        "{} conversations read in {:.1} s",
+        cnvs.len(),
+        t.elapsed().as_secs_f64()
+    );
     let quests = catalog.records_starting_with(&install, "qst.");
     let qname: BTreeMap<u64, String> = quests.iter().map(|(id, n, _)| (*id, n.clone())).collect();
     #[derive(Default)]
@@ -24,7 +28,9 @@ fn main() {
     }
     let mut uses: BTreeMap<u64, Uses> = BTreeMap::new();
     for (_, name, fields) in &cnvs {
-        let Some(c) = fmt_swtor::cnv::read(fields) else { continue };
+        let Some(c) = fmt_swtor::cnv::read(fields) else {
+            continue;
+        };
         for n in &c.nodes {
             let at = format!("{name}#{}", n.id);
             for q in &n.grants {
@@ -35,14 +41,21 @@ fn main() {
             }
             if let Some((q, expr)) = &n.action {
                 let e: Vec<String> = expr.iter().map(|v| format!("{v:x}")).collect();
-                uses.entry(*q).or_default().actions.push(format!("{at} [{}]", e.join(" ")));
+                uses.entry(*q)
+                    .or_default()
+                    .actions
+                    .push(format!("{at} [{}]", e.join(" ")));
             }
             if let Some(q) = n.reward_quest {
                 uses.entry(q).or_default().rewards.push(at.clone());
             }
             if c.root.contains(&n.id) {
                 for qc in &n.quests {
-                    let s: Vec<String> = qc.steps.iter().map(|v| format!("{:x}", *v as u64)).collect();
+                    let s: Vec<String> = qc
+                        .steps
+                        .iter()
+                        .map(|v| format!("{:x}", *v as u64))
+                        .collect();
                     uses.entry(qc.quest).or_default().tests.push(format!(
                         "{at} flag {:?} steps [{}]",
                         qc.flag,

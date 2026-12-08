@@ -37,9 +37,7 @@ impl GpuFormat {
 
     #[inline]
     pub fn level_bytes(self, width: u32, height: u32) -> usize {
-        width.div_ceil(4).max(1) as usize
-            * height.div_ceil(4).max(1) as usize
-            * self.block_bytes()
+        width.div_ceil(4).max(1) as usize * height.div_ceil(4).max(1) as usize * self.block_bytes()
     }
 }
 

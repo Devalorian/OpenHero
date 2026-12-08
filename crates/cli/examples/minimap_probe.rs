@@ -7,7 +7,10 @@ use fmt_swtor::math::V3;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let id: u64 = args.first().and_then(|a| a.parse().ok()).expect("usage: minimap_probe <area id> [x,y,z ...]");
+    let id: u64 = args
+        .first()
+        .and_then(|a| a.parse().ok())
+        .expect("usage: minimap_probe <area id> [x,y,z ...]");
     let root = tor_vfs::Install::find().expect("no install; set OPENHERO_GAME_DIR");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
@@ -19,7 +22,12 @@ fn main() {
         let tex = install.read(&p.texture).map(|r| r.map(|b| b.len()));
         println!(
             "page {i}: {} x {:.1}..{:.1} z {:.1}..{:.1}  texture {} {:?}",
-            p.name, p.min_xz[0], p.max_xz[0], p.min_xz[1], p.max_xz[1], p.texture,
+            p.name,
+            p.min_xz[0],
+            p.max_xz[0],
+            p.min_xz[1],
+            p.max_xz[1],
+            p.texture,
             tex.map(|r| r.ok())
         );
     }
@@ -32,7 +40,10 @@ fn main() {
         let v: Vec<f32> = a.split(',').filter_map(|x| x.parse().ok()).collect();
         if let [x, y, z] = v[..] {
             let page = maps.page_at(V3::new(x, y, z), None);
-            println!("  ({x}, {y}, {z}) -> {:?}", page.map(|i| &maps.pages[i].name));
+            println!(
+                "  ({x}, {y}, {z}) -> {:?}",
+                page.map(|i| &maps.pages[i].name)
+            );
         }
     }
 }

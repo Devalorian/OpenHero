@@ -557,7 +557,7 @@ impl Curves {
                     .filter(|link| {
                         link.class == *owner
                             && link.source == source
-                            && target.map_or(true, |target| link.target == target)
+                            && target.is_none_or(|target| link.target == target)
                     })
                     .find_map(|link| {
                         let row = derived.row(link.rule, at)?;

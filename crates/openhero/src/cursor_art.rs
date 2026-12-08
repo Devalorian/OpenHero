@@ -60,7 +60,9 @@ pub(crate) fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     if let Some(root) = tor_vfs::Install::find() {
         let candidates = [
             root.join("swtor").join("retailclient").join("swtor.exe"),
-            root.join("swtor").join("retailclient").join("swtor_RC2.exe"),
+            root.join("swtor")
+                .join("retailclient")
+                .join("swtor_RC2.exe"),
         ];
         for path in candidates {
             if !path.is_file() {
@@ -120,19 +122,67 @@ pub(crate) fn cursor_id_for_hover(hover: Option<&HoverResult>) -> u16 {
             CursorState::OutOfRange => 203,
             CursorState::Restricted => 232,
         },
-        CursorAction::Talk => if in_range { 209 } else { 210 },
+        CursorAction::Talk => {
+            if in_range {
+                209
+            } else {
+                210
+            }
+        }
         CursorAction::Interact | CursorAction::Open => match h.state {
             CursorState::Valid => 204,
             CursorState::OutOfRange => 205,
             CursorState::Restricted => 221,
         },
-        CursorAction::Loot => if in_range { 206 } else { 207 },
-        CursorAction::Vendor => if in_range { 218 } else { 219 },
-        CursorAction::Taxi => if in_range { 211 } else { 212 },
-        CursorAction::Mail => if in_range { 223 } else { 224 },
-        CursorAction::Bank | CursorAction::GuildBank => if in_range { 214 } else { 215 },
-        CursorAction::Revive => if in_range { 216 } else { 217 },
-        CursorAction::ZoomIn => if in_range { 226 } else { 227 },
+        CursorAction::Loot => {
+            if in_range {
+                206
+            } else {
+                207
+            }
+        }
+        CursorAction::Vendor => {
+            if in_range {
+                218
+            } else {
+                219
+            }
+        }
+        CursorAction::Taxi => {
+            if in_range {
+                211
+            } else {
+                212
+            }
+        }
+        CursorAction::Mail => {
+            if in_range {
+                223
+            } else {
+                224
+            }
+        }
+        CursorAction::Bank | CursorAction::GuildBank => {
+            if in_range {
+                214
+            } else {
+                215
+            }
+        }
+        CursorAction::Revive => {
+            if in_range {
+                216
+            } else {
+                217
+            }
+        }
+        CursorAction::ZoomIn => {
+            if in_range {
+                226
+            } else {
+                227
+            }
+        }
         CursorAction::Drag => 213,
         CursorAction::Disassemble | CursorAction::ReverseEngineer => 225,
         CursorAction::Cast | CursorAction::SelfCast | CursorAction::Focus => 235,
@@ -344,7 +394,9 @@ fn decode_rt_cursor_dib(blob: &[u8]) -> Option<DecodedCursor> {
     // Cursor DIBs store XOR + AND mask heights combined (2 * height).
     let height = (bi_height.unsigned_abs() / 2).max(1);
     let top_down = bi_height < 0;
-    let pixel_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let src = dib.get(bi_size..bi_size + pixel_bytes)?;
 
     let mut rgba = vec![0u8; pixel_bytes];
@@ -355,9 +407,9 @@ fn decode_rt_cursor_dib(blob: &[u8]) -> Option<DecodedCursor> {
         let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..width as usize {
             let s = x * 4;
-            dst_row[s] = src_row[s + 2];     // R
+            dst_row[s] = src_row[s + 2]; // R
             dst_row[s + 1] = src_row[s + 1]; // G
-            dst_row[s + 2] = src_row[s];     // B
+            dst_row[s + 2] = src_row[s]; // B
             dst_row[s + 3] = src_row[s + 3]; // A
         }
     }

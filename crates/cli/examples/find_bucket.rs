@@ -9,8 +9,12 @@ fn main() {
     let install = tor_vfs::Install::open(&root).expect("open install");
     for n in 0..2000 {
         let path = format!("/resources/systemgenerated/buckets/{n}.bkt");
-        let Some(Ok(bytes)) = install.read(&path) else { continue };
-        let Ok(nodes) = fmt_swtor::gom::bucket::read(&bytes) else { continue };
+        let Some(Ok(bytes)) = install.read(&path) else {
+            continue;
+        };
+        let Ok(nodes) = fmt_swtor::gom::bucket::read(&bytes) else {
+            continue;
+        };
         if nodes.iter().any(|node| node.name == name) {
             println!("{name}: {path}");
         }

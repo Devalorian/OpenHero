@@ -27,7 +27,8 @@ pub(crate) fn read_input(
 ) {
     let g = &mut *game;
     // Keep the ability queue window synced to the options menu (`gameplay.txt`).
-    g.queue.set_window(u64::from(g.menu.gameplay.ability_queue_ms.min(1000)));
+    g.queue
+        .set_window(u64::from(g.menu.gameplay.ability_queue_ms.min(1000)));
     // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
     // over the HUD (which scrolls its own lists and the minimap's zoom).
     if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
@@ -438,13 +439,16 @@ pub(crate) fn restart_into_story(
     commands.remove_resource::<story::StoryTestRequest>();
     // The class's own fighting kit, kept for later runs too.
     let loadout = story::loadout_of_class(class);
-    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == loadout) {
+    if let Some(i) = input::options::LOADOUTS
+        .iter()
+        .position(|(key, _)| *key == loadout)
+    {
         game.menu.gameplay.loadout = i;
         game.menu.gameplay.discipline = 0;
         save_gameplay(&mut game);
     }
     let player = players.as_deref().and_then(TestPlayers::record);
-    story::start_in_process(&mut commands, &mut game, class, player.as_deref());
+    story::start_in_process(&mut commands, &mut game, class, player);
 }
 
 pub(crate) fn handle_open_picker(
@@ -756,6 +760,7 @@ pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
 /// The left button also turns the camera while it is held, so a click is a
 /// press and release with the mouse kept still: a drag turns the camera and
 /// picks nothing, as in SWTOR.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn click_target(
     mut game: ResMut<Game>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -782,7 +787,9 @@ pub(crate) fn click_target(
     let left_clicked = mouse.just_released(MouseButton::Left)
         && press_left.take().is_some_and(|travel| travel <= CLICK_SLOP);
     let right_clicked = mouse.just_released(MouseButton::Right)
-        && press_right.take().is_some_and(|travel| travel <= CLICK_SLOP);
+        && press_right
+            .take()
+            .is_some_and(|travel| travel <= CLICK_SLOP);
     if g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
@@ -885,9 +892,7 @@ pub(crate) fn click_target(
     }
 
     // Update contextual mouseover cursor hover state every frame.
-    let player_pos = walk
-        .feet(&g.world)
-        .map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+    let player_pos = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
     g.hover = best.map(|(_, _, pick)| match pick {
         Pick::Unit(id) => {
             let pos = g
@@ -1070,7 +1075,8 @@ pub(crate) struct QuestIndex {
     /// The install's missions being read on a worker thread, waited for the
     /// first time one is needed. The read is 2.2 s of the launch, and nothing
     /// needs it until a mission ticks or a conversation asks for its step.
-    pub(crate) pending: Option<std::sync::Mutex<std::sync::mpsc::Receiver<swtor_world::quests::Missions>>>,
+    pub(crate) pending:
+        Option<std::sync::Mutex<std::sync::mpsc::Receiver<swtor_world::quests::Missions>>>,
 }
 
 impl QuestIndex {
@@ -1329,7 +1335,14 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
             }
             Action::AutoRun => {
                 g.autorun = !g.autorun;
-                g.log.push(if g.autorun { "autorun on" } else { "autorun off" }.into());
+                g.log.push(
+                    if g.autorun {
+                        "autorun on"
+                    } else {
+                        "autorun off"
+                    }
+                    .into(),
+                );
             }
             Action::LockTarget => g.soft.toggle_lock(),
             Action::ClearTarget => {
@@ -1432,9 +1445,7 @@ pub(crate) fn steer(g: &mut Game, f: &Frame, dt: f32) {
         g.turn_rate = s.turn_rate;
         g.steered = true;
         static STEER_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *STEER_LOG
-            .get_or_init(|| std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1"))
-        {
+        if *STEER_LOG.get_or_init(|| std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1")) {
             let at = g.world.unit(PLAYER).map(|u| u.position);
             info!(
                 "steer: facing {:.2} camera {:.2} movement ({:.2}, {:.2}) turn {:.2} at {at:?}",
@@ -1476,9 +1487,7 @@ pub(crate) fn update_body_yaw(g: &mut Game, dt: f32) {
     // straight) tracks it exactly, so those stay as they were; only turning
     // into and out of a strafe or a diagonal eases.
     let on_facing = wrap(target - g.facing).abs() < 1e-3;
-    if !turns
-        || tuned.body_turn_rate <= 0.0
-        || (on_facing && wrap(target - g.body_yaw).abs() < 0.5)
+    if !turns || tuned.body_turn_rate <= 0.0 || (on_facing && wrap(target - g.body_yaw).abs() < 0.5)
     {
         g.body_yaw = target.rem_euclid(TAU);
         return;
@@ -1654,6 +1663,7 @@ pub(crate) fn autoplay(g: &mut Game, locked: bool) {
 }
 
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut game: ResMut<Game>,
     mut walk: ResMut<Walk>,
@@ -1743,7 +1753,8 @@ pub(crate) fn step(
             Intent::Use { aim: Aim::None, .. } => g.world.unit(PLAYER).and_then(|u| u.target),
             _ => None,
         });
-        if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t))) {
+        if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t)))
+        {
             let to = |p: [i32; 3]| p.map(|v| v as f32);
             g.facing = targeting::face_yaw(to(me.position), to(t.position));
         }
@@ -1815,9 +1826,7 @@ pub(crate) fn step(
     }
     // Advance any active timed placeable interaction channel.
     if let Some(ch) = g.interact_channel {
-        let pos = walk
-            .feet(&g.world)
-            .map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+        let pos = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
         if ch.broken_by_move(pos) || jumping {
             g.interact_channel = None;
             g.log.push("interaction cancelled".into());
@@ -1905,12 +1914,14 @@ pub(crate) fn step(
             }
             Event::Died { who } => {
                 fx_stops.0.push((who, None));
-                combat_sounds
-                    .0
-                    .push(driven::CombatSoundEvent::stop_loop(who, driven::LoopKind::SaberHum));
-                combat_sounds
-                    .0
-                    .push(driven::CombatSoundEvent::stop_loop(who, driven::LoopKind::SaberLock));
+                combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                    who,
+                    driven::LoopKind::SaberHum,
+                ));
+                combat_sounds.0.push(driven::CombatSoundEvent::stop_loop(
+                    who,
+                    driven::LoopKind::SaberLock,
+                ));
             }
             _ => {}
         }
@@ -1983,7 +1994,11 @@ pub(crate) fn step(
                 on_hit,
                 ground_pos,
             });
-            let unit = if on_hit { target.unwrap_or(caster) } else { caster };
+            let unit = if on_hit {
+                target.unwrap_or(caster)
+            } else {
+                caster
+            };
             if let Some(u) = g.world.unit(unit) {
                 g.sound_cues.push(viewer::SoundCue {
                     ability,
@@ -2096,7 +2111,11 @@ pub(crate) fn step(
             Event::StealthChanged { who, stealthed } => format!(
                 "#{} {}",
                 who.0,
-                if stealthed { "entered stealth" } else { "exited stealth" }
+                if stealthed {
+                    "entered stealth"
+                } else {
+                    "exited stealth"
+                }
             ),
             Event::CoverChanged { who, in_cover } => format!(
                 "#{} {}",

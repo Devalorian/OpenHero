@@ -152,9 +152,7 @@ impl Missions {
     }
 
     pub fn get(&self, id: u64) -> Option<&Mission> {
-        self.by_id
-            .get(&id)
-            .and_then(|&i| self.missions.get(i))
+        self.by_id.get(&id).and_then(|&i| self.missions.get(i))
     }
 
     /// Missions given directly, indexed by name only: for tests and tools
@@ -537,6 +535,7 @@ mod tests {
     use super::*;
     use fmt_swtor::qst::task_key;
 
+    #[allow(clippy::type_complexity)]
     fn mission(id: u64, name: &str, steps: &[(i64, &[(i64, i64, &[u64])])]) -> Mission {
         Mission {
             id,

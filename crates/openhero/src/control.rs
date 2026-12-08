@@ -21,9 +21,9 @@ use serde_json::{Value, json};
 use viewer::Stage;
 use viewer_hud::TalkScene as _;
 
-use crate::{AreaLoad, Game, Picking, QuestIndex, Walk, act, name_of, spawner};
 #[cfg(feature = "flash_hud")]
 use crate::flash;
+use crate::{AreaLoad, Game, Picking, QuestIndex, Walk, act, name_of, spawner};
 
 /// Resolve the control socket path from `--control-socket <path>` or
 /// `OPENHERO_CONTROL_SOCKET`.
@@ -57,10 +57,7 @@ impl Plugin for ControlPlugin {
     fn build(&self, app: &mut App) {
         match ControlBridge::bind(self.socket_path.clone()) {
             Ok(bridge) => {
-                info!(
-                    "control: listening on {}",
-                    bridge.socket_path.display()
-                );
+                info!("control: listening on {}", bridge.socket_path.display());
                 app.insert_resource(bridge).add_systems(
                     Update,
                     poll_control
@@ -210,10 +207,12 @@ fn handle_client(stream: UnixStream, tx: mpsc::Sender<PendingRequest>) {
         let response = match serde_json::from_str::<Value>(trimmed) {
             Ok(payload) => {
                 let (reply_tx, reply_rx) = mpsc::sync_channel::<Value>(1);
-                if tx.send(PendingRequest {
-                    payload,
-                    reply: reply_tx,
-                }).is_err()
+                if tx
+                    .send(PendingRequest {
+                        payload,
+                        reply: reply_tx,
+                    })
+                    .is_err()
                 {
                     json!({ "ok": false, "error": "client is shutting down" })
                 } else {
@@ -233,7 +232,10 @@ fn handle_client(stream: UnixStream, tx: mpsc::Sender<PendingRequest>) {
 fn parse_action(name: &str, slot: Option<u8>) -> Option<Action> {
     if let Some(s) = slot {
         if (1..=12).contains(&s) {
-            return Some(Action::Slot { bar: 0, slot: s - 1 });
+            return Some(Action::Slot {
+                bar: 0,
+                slot: s - 1,
+            });
         }
         return None;
     }
@@ -259,7 +261,10 @@ fn parse_action(name: &str, slot: Option<u8>) -> Option<Action> {
             let digits = s.trim_start_matches("slot").trim_start_matches('_');
             let n: u8 = digits.parse().ok()?;
             if (1..=12).contains(&n) {
-                Some(Action::Slot { bar: 0, slot: n - 1 })
+                Some(Action::Slot {
+                    bar: 0,
+                    slot: n - 1,
+                })
             } else {
                 None
             }
@@ -277,9 +282,10 @@ fn player_feet(game: &Game, walk: &Walk) -> Vec3 {
 }
 
 fn in_combat(game: &Game) -> bool {
-    game.world
-        .unit(viewer::PLAYER)
-        .is_some_and(|me| me.target.is_some_and(|t| game.world.unit(t).is_some_and(|u| u.hostile && u.alive())))
+    game.world.unit(viewer::PLAYER).is_some_and(|me| {
+        me.target
+            .is_some_and(|t| game.world.unit(t).is_some_and(|u| u.hostile && u.alive()))
+    })
 }
 
 fn build_state_json(
@@ -708,19 +714,11 @@ fn poll_control(
 
     // 2. Drain pending requests while no blocking task is active.
     while bridge.active.is_none() {
-        let next = bridge
-            .rx
-            .lock()
-            .ok()
-            .and_then(|rx| rx.try_recv().ok());
+        let next = bridge.rx.lock().ok().and_then(|rx| rx.try_recv().ok());
         let Some(req) = next else {
             break;
         };
-        let cmd = req
-            .payload
-            .get("cmd")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let cmd = req.payload.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
             "ping" => {
                 let _ = req.reply.send(json!({ "ok": true, "pong": true }));
@@ -997,18 +995,14 @@ fn poll_control(
                     let coords = if let Some(name) = req.payload.get("name").and_then(Value::as_str)
                     {
                         let found = o.thread.inspect_ui(Some(name.to_string()));
-                        let picked = found
-                            .iter()
-                            .find(|e| e.clickable)
-                            .or_else(|| found.first());
-                        match picked {
-                            Some(e) => Some((
+                        let picked = found.iter().find(|e| e.clickable).or_else(|| found.first());
+                        picked.map(|e| {
+                            (
                                 e.x + e.width * 0.5,
                                 e.y + e.height * 0.5,
                                 Some(e.path.clone()),
-                            )),
-                            None => None,
-                        }
+                            )
+                        })
                     } else if let (Some(x), Some(y)) = (
                         req.payload.get("x").and_then(Value::as_f64),
                         req.payload.get("y").and_then(Value::as_f64),
@@ -1057,11 +1051,14 @@ fn poll_control(
                     let coords = if let Some(name) = req.payload.get("name").and_then(Value::as_str)
                     {
                         let found = o.thread.inspect_ui(Some(name.to_string()));
-                        let picked = found
-                            .iter()
-                            .find(|e| e.clickable)
-                            .or_else(|| found.first());
-                        picked.map(|e| (e.x + e.width * 0.5, e.y + e.height * 0.5, Some(e.path.clone())))
+                        let picked = found.iter().find(|e| e.clickable).or_else(|| found.first());
+                        picked.map(|e| {
+                            (
+                                e.x + e.width * 0.5,
+                                e.y + e.height * 0.5,
+                                Some(e.path.clone()),
+                            )
+                        })
                     } else if let (Some(x), Some(y)) = (
                         req.payload.get("x").and_then(Value::as_f64),
                         req.payload.get("y").and_then(Value::as_f64),
@@ -1118,26 +1115,18 @@ fn poll_control(
                         }));
                         continue;
                     };
-                    let to_x = req
-                        .payload
-                        .get("to_x")
-                        .and_then(Value::as_f64)
-                        .or_else(|| {
-                            req.payload
-                                .get("dx")
-                                .and_then(Value::as_f64)
-                                .map(|dx| from_x + dx)
-                        });
-                    let to_y = req
-                        .payload
-                        .get("to_y")
-                        .and_then(Value::as_f64)
-                        .or_else(|| {
-                            req.payload
-                                .get("dy")
-                                .and_then(Value::as_f64)
-                                .map(|dy| from_y + dy)
-                        });
+                    let to_x = req.payload.get("to_x").and_then(Value::as_f64).or_else(|| {
+                        req.payload
+                            .get("dx")
+                            .and_then(Value::as_f64)
+                            .map(|dx| from_x + dx)
+                    });
+                    let to_y = req.payload.get("to_y").and_then(Value::as_f64).or_else(|| {
+                        req.payload
+                            .get("dy")
+                            .and_then(Value::as_f64)
+                            .map(|dy| from_y + dy)
+                    });
                     let (Some(to_x), Some(to_y)) = (to_x, to_y) else {
                         let _ = req.reply.send(json!({
                             "ok": false,
@@ -1248,7 +1237,9 @@ fn poll_control(
                         if open {
                             o.schedule_panel_sync();
                         }
-                        let _ = req.reply.send(json!({ "ok": true, "panel": panel, "open": open }));
+                        let _ = req
+                            .reply
+                            .send(json!({ "ok": true, "panel": panel, "open": open }));
                     } else {
                         let _ = req.reply.send(json!({
                             "ok": false,
@@ -1282,19 +1273,24 @@ fn poll_control(
                         g.menu.nav(viewer::options::Nav::Up, &mut g.mapper.profiles);
                     }
                     "down" => {
-                        g.menu.nav(viewer::options::Nav::Down, &mut g.mapper.profiles);
+                        g.menu
+                            .nav(viewer::options::Nav::Down, &mut g.mapper.profiles);
                     }
                     "left" => {
-                        g.menu.nav(viewer::options::Nav::Left, &mut g.mapper.profiles);
+                        g.menu
+                            .nav(viewer::options::Nav::Left, &mut g.mapper.profiles);
                     }
                     "right" => {
-                        g.menu.nav(viewer::options::Nav::Right, &mut g.mapper.profiles);
+                        g.menu
+                            .nav(viewer::options::Nav::Right, &mut g.mapper.profiles);
                     }
                     "enter" | "activate" | "select" => {
-                        g.menu.nav(viewer::options::Nav::Select, &mut g.mapper.profiles);
+                        g.menu
+                            .nav(viewer::options::Nav::Select, &mut g.mapper.profiles);
                     }
                     "back" => {
-                        g.menu.nav(viewer::options::Nav::Back, &mut g.mapper.profiles);
+                        g.menu
+                            .nav(viewer::options::Nav::Back, &mut g.mapper.profiles);
                     }
                     _ => ok = false,
                 }
@@ -1381,7 +1377,9 @@ fn poll_control(
                         t.selected = 0;
                     }
                 }
-                let _ = req.reply.send(json!({ "ok": true, "ended": t.walk.ended() }));
+                let _ = req
+                    .reply
+                    .send(json!({ "ok": true, "ended": t.walk.ended() }));
             }
             "talk_close" => {
                 game.talk = None;
@@ -1540,13 +1538,14 @@ fn poll_control(
                     .get("discipline")
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase());
-                let found = input::options::LOADOUTS
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (key, label))| {
-                        key.eq_ignore_ascii_case(&class_q)
-                            || label.to_ascii_lowercase().contains(&class_q)
-                    });
+                let found =
+                    input::options::LOADOUTS
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (key, label))| {
+                            key.eq_ignore_ascii_case(&class_q)
+                                || label.to_ascii_lowercase().contains(&class_q)
+                        });
                 if let Some((idx, (key, label))) = found {
                     game.menu.gameplay.loadout = idx;
                     let discs = input::options::disciplines_of(key);
@@ -1611,9 +1610,18 @@ mod tests {
     #[test]
     fn parses_named_and_slot_actions() {
         assert_eq!(parse_action("interact", None), Some(Action::Interact));
-        assert_eq!(parse_action("target_nearest", None), Some(Action::TargetNearest));
-        assert_eq!(parse_action("slot_3", None), Some(Action::Slot { bar: 0, slot: 2 }));
-        assert_eq!(parse_action("", Some(1)), Some(Action::Slot { bar: 0, slot: 0 }));
+        assert_eq!(
+            parse_action("target_nearest", None),
+            Some(Action::TargetNearest)
+        );
+        assert_eq!(
+            parse_action("slot_3", None),
+            Some(Action::Slot { bar: 0, slot: 2 })
+        );
+        assert_eq!(
+            parse_action("", Some(1)),
+            Some(Action::Slot { bar: 0, slot: 0 })
+        );
         assert_eq!(parse_action("", Some(13)), None);
         assert_eq!(parse_action("nonsense", None), None);
     }
@@ -1621,17 +1629,21 @@ mod tests {
     #[test]
     fn parses_wait_conditions() {
         assert_eq!(WaitCondition::parse("ready"), Some(WaitCondition::Ready));
-        assert_eq!(WaitCondition::parse("talk_wheel"), Some(WaitCondition::TalkWheel));
-        assert_eq!(WaitCondition::parse("out_of_combat"), Some(WaitCondition::OutOfCombat));
+        assert_eq!(
+            WaitCondition::parse("talk_wheel"),
+            Some(WaitCondition::TalkWheel)
+        );
+        assert_eq!(
+            WaitCondition::parse("out_of_combat"),
+            Some(WaitCondition::OutOfCombat)
+        );
         assert_eq!(WaitCondition::parse("nope"), None);
     }
 
     #[test]
     fn unix_socket_round_trip_handles_requests() {
-        let sock = std::env::temp_dir().join(format!(
-            "openhero-control-test-{}.sock",
-            std::process::id()
-        ));
+        let sock =
+            std::env::temp_dir().join(format!("openhero-control-test-{}.sock", std::process::id()));
         let bridge = ControlBridge::bind(sock.clone()).expect("bind socket");
         let client_sock = sock.clone();
         let client = std::thread::spawn(move || {

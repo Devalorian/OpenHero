@@ -11,7 +11,10 @@ use flash_hud::game::GameData;
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let out = std::path::PathBuf::from(args.next().ok_or("usage: flash_hud_dump <out folder> <movie>...")?);
+    let out = std::path::PathBuf::from(
+        args.next()
+            .ok_or("usage: flash_hud_dump <out folder> <movie>...")?,
+    );
     let names: Vec<String> = args.collect();
     if names.is_empty() {
         return Err("name at least one movie".into());

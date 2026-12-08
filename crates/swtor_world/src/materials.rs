@@ -109,9 +109,15 @@ const SRGB_STEPS: usize = 16384;
 fn to_srgb(linear: f32) -> u8 {
     static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
-        (0..=SRGB_STEPS).map(|i| to_srgb_exact(i as f32 / SRGB_STEPS as f32)).collect()
+        (0..=SRGB_STEPS)
+            .map(|i| to_srgb_exact(i as f32 / SRGB_STEPS as f32))
+            .collect()
     });
-    let v = if linear.is_nan() { 0.0 } else { linear.clamp(0.0, 1.0) };
+    let v = if linear.is_nan() {
+        0.0
+    } else {
+        linear.clamp(0.0, 1.0)
+    };
     table[(v * SRGB_STEPS as f32 + 0.5) as usize]
 }
 
@@ -292,14 +298,24 @@ pub fn painted_face(
     // Rows are independent: split them over the cores (a 1024 x 1024 face
     // took 80 ms on one).
     let row_bytes = width as usize * 4;
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
             scope.spawn(move || {
                 let first = part * rows_each;
                 for (r, row) in block.chunks_mut(row_bytes).enumerate() {
-                    paint_row(row, (first + r) as u32, width, height, complexion, scar, facepaint);
+                    paint_row(
+                        row,
+                        (first + r) as u32,
+                        width,
+                        height,
+                        complexion,
+                        scar,
+                        facepaint,
+                    );
                 }
             });
         }
@@ -379,7 +395,9 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
     // Rows are independent: split them over the cores, as `painted_face`
     // does (a 1024 x 1024 head took ~80 ms on one).
     let row_bytes = width as usize * 4;
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
@@ -1024,13 +1042,18 @@ impl Library {
         let opacity_path = (look.cut.is_some() || look.blended)
             .then(|| rotation.map(mat::full_path))
             .flatten();
-        let needs_emissive_mask =
-            all && material.emissive_map().is_none() && material.uses_emissive() && rotation.is_some();
+        let needs_emissive_mask = all
+            && material.emissive_map().is_none()
+            && material.uses_emissive()
+            && rotation.is_some();
         let needs_cpu_diffuse = max_side >= HEAD_MAX_SIDE
             || recolour.is_some()
             || opacity_path.is_some()
             || needs_emissive_mask
-            || matches!(shader, ShaderKind::Skin | ShaderKind::Hair | ShaderKind::Eye);
+            || matches!(
+                shader,
+                ShaderKind::Skin | ShaderKind::Hair | ShaderKind::Eye
+            );
         let diffuse_gpu = if self.prefer_gpu_textures && !needs_cpu_diffuse {
             material
                 .diffuse()
@@ -1201,10 +1224,10 @@ impl Library {
             .as_ref()
             .and_then(|w| w.mask.as_deref())
             .and_then(|name| self.raw(files, &mat::full_path(name), max_side));
-        let (wrinkle_intensity, wrinkle_mult1, wrinkle_mult2) = wrinkles.as_ref().map_or(
-            (0.0, [0.0; 4], [0.0; 4]),
-            |w| (w.intensity, w.mult1, w.mult2),
-        );
+        let (wrinkle_intensity, wrinkle_mult1, wrinkle_mult2) =
+            wrinkles.as_ref().map_or((0.0, [0.0; 4], [0.0; 4]), |w| {
+                (w.intensity, w.mult1, w.mult2)
+            });
         Some(Arc::new(Resolved {
             layers,
             path: path.to_string(),
@@ -1644,7 +1667,7 @@ impl Library {
 /// Whether a packed rotation map holds an opacity in its red channel: any
 /// texel's red above the noise floor. An all-zero red is no opacity at all.
 fn carries_opacity(rotation: &Decoded) -> bool {
-    rotation.rgba.chunks_exact(4).any(|p| p[0] > 8)
+    rotation.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 8)
 }
 
 /// The opacity a `look` draws with.
@@ -1847,7 +1870,11 @@ pub fn upscale_2x_deposterize(map: &Decoded) -> Decoded {
         }
         // Pick the closer of the two orthogonal neighbors (`f` or `h`) to blend
         // into `e` along the detected diagonal edge.
-        let px = if yuv_dist(e, f) <= yuv_dist(e, h) { f } else { h };
+        let px = if yuv_dist(e, f) <= yuv_dist(e, h) {
+            f
+        } else {
+            h
+        };
         let fg = yuv_dist(f, g);
         let hc = yuv_dist(h, c);
         let steep = if 2.0 * fg <= hc || 2.0 * hc <= fg {
@@ -1934,9 +1961,17 @@ mod tests {
 
     #[test]
     fn an_empty_rotation_red_keeps_the_diffuse_alpha() {
-        let map = |rgba: Vec<u8>| super::Decoded { width: 2, height: 1, rgba };
-        assert!(!super::carries_opacity(&map(vec![0, 120, 0, 110, 0, 90, 0, 100])));
-        assert!(super::carries_opacity(&map(vec![0, 120, 0, 110, 200, 90, 0, 100])));
+        let map = |rgba: Vec<u8>| super::Decoded {
+            width: 2,
+            height: 1,
+            rgba,
+        };
+        assert!(!super::carries_opacity(&map(vec![
+            0, 120, 0, 110, 0, 90, 0, 100
+        ])));
+        assert!(super::carries_opacity(&map(vec![
+            0, 120, 0, 110, 200, 90, 0, 100
+        ])));
     }
 
     #[test]

@@ -54,11 +54,16 @@ enum Command {
     DialogSkip(bool),
     Nameplates(Vec<crate::nameplates::NameplateEntry>),
     Resize(u32, u32),
-    Inspect(Option<String>, std::sync::mpsc::SyncSender<Vec<crate::UiElement>>),
+    Inspect(
+        Option<String>,
+        std::sync::mpsc::SyncSender<Vec<crate::UiElement>>,
+    ),
     ChangeRoot(&'static str),
     Call(String, String, Vec<Value>),
     Stop,
 }
+
+type Outbox = Arc<Mutex<Vec<(String, Vec<Value>)>>>;
 
 /// What the host keeps: a way to send, and the slot the newest frame lands in.
 pub struct HudThread {
@@ -72,7 +77,7 @@ pub struct HudThread {
     cursor_over: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
-    outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    outbox: Outbox,
     /// Unhandled `fscommand` calls (`_SF_GFx_OnFsCommand`), oldest first.
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
     /// Cached `NameplateMaximumDistance` read from SWTOR's configuration.
@@ -499,7 +504,7 @@ fn run(
     status: Arc<Mutex<Status>>,
     cursor_over: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
-    outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    outbox: Outbox,
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
 ) {
     let mut last_tick = Instant::now();
@@ -752,7 +757,9 @@ fn run(
                 {
                     pending_menubar = Some(cfg);
                 }
-                if dock_open || discrete_event || last_dock_poll.elapsed() >= Duration::from_millis(150)
+                if dock_open
+                    || discrete_event
+                    || last_dock_poll.elapsed() >= Duration::from_millis(150)
                 {
                     let dock = hud.prefs_dock_state();
                     dock_open = dock.open;
@@ -794,7 +801,7 @@ fn run(
                     let dock = hud.prefs_dock_state();
                     dock_open = dock.open;
                     if let Ok(mut d) = prefs_dock.lock() {
-                        *d = dock.clone();
+                        *d = dock;
                     }
                     number += 1;
                     if let Ok(mut slot) = latest_gpu.lock() {

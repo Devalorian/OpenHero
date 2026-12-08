@@ -15,7 +15,15 @@ pub fn step_fx(
     cameras: Query<(&GlobalTransform, Option<&Camera>), With<Camera3d>>,
     places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     driven: Query<&crate::driven::Driven>,
-    (mut particle_batches, mut trail_batches, mut lightning_batches, mut model_batches, accum_trails, area_wind, mut meshes): (
+    (
+        mut particle_batches,
+        mut trail_batches,
+        mut lightning_batches,
+        mut model_batches,
+        accum_trails,
+        area_wind,
+        mut meshes,
+    ): (
         ResMut<FxParticleBatches>,
         ResMut<crate::fx_batches::FxTrailBatches>,
         ResMut<crate::fx_batches::FxLightningBatches>,
@@ -31,10 +39,21 @@ pub fn step_fx(
     ),
     mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
     mut timed_meshes: Query<
-        (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility, Option<&FxProjectorLayer1Scroll>),
+        (
+            Entity,
+            &mut FxTimedMesh,
+            &mut Transform,
+            &mut Visibility,
+            Option<&FxProjectorLayer1Scroll>,
+        ),
         Without<FxBillboard>,
     >,
-    mut lights: Query<(Entity, &mut FxPointLight, Option<&mut PointLight>, Option<&mut SpotLight>)>,
+    mut lights: Query<(
+        Entity,
+        &mut FxPointLight,
+        Option<&mut PointLight>,
+        Option<&mut SpotLight>,
+    )>,
     mut beams: Query<(Entity, &mut FxBeam)>,
     mut cont_emitters: Query<(Entity, &mut FxContinuousEmitter)>,
     mut sub_spawners: Query<(Entity, &mut FxSubSpawner)>,
@@ -184,12 +203,16 @@ pub fn step_fx(
         let w = tf.scale.x;
         let h = tf.scale.y;
         let u_piv = if b.u_pivot_curve.keys.len() > 1 {
-            b.u_pivot_curve.sample_at(elapsed, b.lifespan).clamp(-1.0, 1.0)
+            b.u_pivot_curve
+                .sample_at(elapsed, b.lifespan)
+                .clamp(-1.0, 1.0)
         } else {
             b.u_pivot
         };
         let v_piv = if b.v_pivot_curve.keys.len() > 1 {
-            b.v_pivot_curve.sample_at(elapsed, b.lifespan).clamp(-1.0, 1.0)
+            b.v_pivot_curve
+                .sample_at(elapsed, b.lifespan)
+                .clamp(-1.0, 1.0)
         } else {
             b.v_pivot
         };
@@ -350,7 +373,9 @@ pub fn step_fx(
                 c[2] *= tm.tint[2];
                 c[3] *= tm.tint[3];
                 if let Some(fade_in_curve) = &tm.fade_in {
-                    c[3] *= fade_in_curve.sample_at(elapsed, tm.duration).clamp(0.0, 1.0);
+                    c[3] *= fade_in_curve
+                        .sample_at(elapsed, tm.duration)
+                        .clamp(0.0, 1.0);
                 }
                 if let Some(fade_curve) = &tm.fade_out {
                     c[3] *= fade_curve.sample_at(elapsed, tm.duration).clamp(0.0, 1.0);
@@ -592,7 +617,9 @@ pub fn step_fx(
             ce.interval
         };
         let infill = if ce.emitter.min_particles_per_meter > 0.01 && moved > 0.02 {
-            (moved * ce.emitter.min_particles_per_meter).floor().min(6.0) as u32
+            (moved * ce.emitter.min_particles_per_meter)
+                .floor()
+                .min(6.0) as u32
         } else {
             0
         };
@@ -619,15 +646,21 @@ pub fn step_fx(
             + infill)
             .clamp(1, 12);
         if ce.emitter.max_active_emissions > 0 {
-            let rem = ce.emitter.max_active_emissions.saturating_sub(ce.emitted_total);
+            let rem = ce
+                .emitter
+                .max_active_emissions
+                .saturating_sub(ce.emitted_total);
             burst = burst.min(rem);
         }
         let start_seq = ce.seq;
         ce.seq = ce.seq.wrapping_add(burst);
         ce.emitted_total = ce.emitted_total.saturating_add(burst);
         let e = &ce.emitter;
-        let ce_depth_bias = ((if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
-            + ((e.depth_bias - 1.0).max(0.0) * 0.005)
+        let ce_depth_bias = ((if e.soft_particle_depth > 0.0 {
+            0.02
+        } else {
+            0.0
+        }) + ((e.depth_bias - 1.0).max(0.0) * 0.005)
             + (e.draw_order.clamp(-10, 10) as f32) * 0.0002)
             .clamp(0.0, 0.05);
         let ce_cull = if e.back_face {
@@ -658,7 +691,10 @@ pub fn step_fx(
             let p_seed = idx.wrapping_mul(2654435761);
             let p_rot = e.initial_rot_2d_range.sample(fx_hash_f32(p_seed, 1));
             let p_drot = e.delta_rot_2d_range.sample(fx_hash_f32(p_seed, 2));
-            let p_life = e.lifespan_range.sample(fx_hash_f32(p_seed, 3)).clamp(0.05, 3.5);
+            let p_life = e
+                .lifespan_range
+                .sample(fx_hash_f32(p_seed, 3))
+                .clamp(0.05, 3.5);
             let p_speed = e.initial_speed_range.sample(fx_hash_f32(p_seed, 4));
             let p_traj = Vec3::new(
                 e.trajectory_range[0].sample(fx_hash_f32(p_seed, 5)),
@@ -757,7 +793,11 @@ pub fn step_fx(
                 );
                 continue;
             }
-            let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
+            let init_fade = if e.additive {
+                c0[3].clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let base_mat = StandardMaterial {
                 base_color: Color::srgba(
                     c0[0] * ce.tint[0] * e.bloom_boost * init_fade,
@@ -781,10 +821,8 @@ pub fn step_fx(
                 || e.reflect
                 || ce.gpu_mask_tex.is_some();
             let bb_mat = if needs_soft_ext {
-                let mask_scale = Vec2::new(
-                    1.0 / e.grid[0].max(1) as f32,
-                    1.0 / e.grid[1].max(1) as f32,
-                );
+                let mask_scale =
+                    Vec2::new(1.0 / e.grid[0].max(1) as f32, 1.0 / e.grid[1].max(1) as f32);
                 BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                     base: base_mat,
                     extension: {
@@ -802,7 +840,11 @@ pub fn step_fx(
                             ),
                         };
                         let mask_mode = if ce.gpu_mask_tex.is_some() {
-                            if e.alpha_test_ref.is_some() { 2u32 } else { 1u32 }
+                            if e.alpha_test_ref.is_some() {
+                                2u32
+                            } else {
+                                1u32
+                            }
                         } else {
                             0u32
                         };
@@ -824,7 +866,7 @@ pub fn step_fx(
                             reflect_strength: if e.reflect { 1.0 } else { 0.0 },
                             has_mask: mask_mode,
                             tex2_atlassed: u32::from(e.texture2_atlassed)
-                        | (u32::from(e.texture2_anim_blend) << 1),
+                                | (u32::from(e.texture2_anim_blend) << 1),
                             mask_uv_scale: mask_scale,
                             mask_uv_offset: uv_transform.translation,
                             hue0,
@@ -855,7 +897,9 @@ pub fn step_fx(
                     buoyancy_vel: 0.0,
                     buoyancy_curve: e.buoyancy_curve.clone(),
                     drag_curve: e.drag_curve.clone(),
-                    attractor_pos: origin + live_offset + live_rot * Vec3::from_array(e.attractor_position),
+                    attractor_pos: origin
+                        + live_offset
+                        + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
                     collide_with_attractor: e.collide_with_attractor,
                     chase_target: ce.chase_target,
@@ -963,9 +1007,7 @@ pub fn step_fx(
         let age = trail.age;
         let swinging = age < trail.min_duration
             || (age < trail.max_duration
-                && driven
-                    .get(trail.caster)
-                    .is_ok_and(|d| d.driver.swinging()));
+                && driven.get(trail.caster).is_ok_and(|d| d.driver.swinging()));
         trail.add_accum += dt;
         let sample_due = trail.add_rate <= 1e-4 || trail.add_accum >= trail.add_rate;
         if swinging
@@ -1113,4 +1155,3 @@ pub fn step_fx(
     lightning_batches.flush(&mut commands, &mut meshes);
     model_batches.flush(&mut commands);
 }
-

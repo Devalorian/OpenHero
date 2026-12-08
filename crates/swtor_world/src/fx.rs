@@ -58,22 +58,14 @@ fn parse_collision_response(raw: Option<&str>, collidable: bool) -> CollisionRes
         {
             return CollisionResponse::BounceDie;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE")
-            || s.eq_ignore_ascii_case("BOUNCE")
-            || s == "4"
+        if s.eq_ignore_ascii_case("COLLIDE_BOUNCE") || s.eq_ignore_ascii_case("BOUNCE") || s == "4"
         {
             return CollisionResponse::Bounce;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_STOP")
-            || s.eq_ignore_ascii_case("STOP")
-            || s == "3"
-        {
+        if s.eq_ignore_ascii_case("COLLIDE_STOP") || s.eq_ignore_ascii_case("STOP") || s == "3" {
             return CollisionResponse::Stop;
         }
-        if s.eq_ignore_ascii_case("COLLIDE_DIE")
-            || s.eq_ignore_ascii_case("DIE")
-            || s == "2"
-        {
+        if s.eq_ignore_ascii_case("COLLIDE_DIE") || s.eq_ignore_ascii_case("DIE") || s == "2" {
             return CollisionResponse::Die;
         }
         if s.eq_ignore_ascii_case("COLLIDE_IGNORE")
@@ -1002,8 +994,7 @@ impl ResolvedFx {
                     }
                 }
                 "@audiostartdelay" => {
-                    if let Some(d) = fxspec::parse_duration(val)
-                        .or_else(|| val.parse::<f32>().ok())
+                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
                         && d >= 0.0
                     {
                         for snd in &mut self.sounds {
@@ -1013,15 +1004,21 @@ impl ResolvedFx {
                 }
                 "@stop_delay" | "@fxstopdelay" | "@fxduration" | "@duration" | "@timeout"
                 | "@fxtimeout" => {
-                    if let Some(d) = fxspec::parse_duration(val)
-                        .or_else(|| val.parse::<f32>().ok())
+                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
                         && d > 0.0
                     {
                         self.master_timeout = d;
                     }
                 }
-                "@fxtintcolor" | "@tintcolor" | "@color" | "color" | "@fxcolor" | "weaponcolor"
-                | "@weaponcolor" | "@fxdiffusecolorfloor" | "@fxdiffusecolorwall" => {
+                "@fxtintcolor"
+                | "@tintcolor"
+                | "@color"
+                | "color"
+                | "@fxcolor"
+                | "weaponcolor"
+                | "@weaponcolor"
+                | "@fxdiffusecolorfloor"
+                | "@fxdiffusecolorwall" => {
                     let named_color = match val.to_ascii_lowercase().as_str() {
                         "red" => Some([1.0, 0.15, 0.12, 1.0]),
                         "orange" => Some([1.0, 0.5, 0.1, 1.0]),
@@ -1032,7 +1029,9 @@ impl ResolvedFx {
                         "white" => Some([0.95, 0.95, 1.0, 1.0]),
                         _ => None,
                     };
-                    if let Some(c) = fxspec::parse_color_curve(val).or_else(|| named_color.map(Curve::constant)) {
+                    if let Some(c) =
+                        fxspec::parse_color_curve(val).or_else(|| named_color.map(Curve::constant))
+                    {
                         for e in &mut self.emitters {
                             e.color = c.clone();
                         }
@@ -1102,16 +1101,14 @@ impl ResolvedFx {
                     }
                 }
                 "@fxfirerate" => {
-                    if let Some(d) = fxspec::parse_duration(val)
-                        .or_else(|| val.parse::<f32>().ok())
+                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
                         && d > 0.0
                     {
                         self.master_fire_rate = d;
                     }
                 }
                 "@trduration" | "@_trduration" => {
-                    if let Some(d) = fxspec::parse_duration(val)
-                        .or_else(|| val.parse::<f32>().ok())
+                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
                         && d > 0.01
                     {
                         for tr in &mut self.transformers {
@@ -1172,7 +1169,8 @@ impl ResolvedFx {
                     {
                         for e in &mut self.emitters {
                             e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
-                            e.lifespan_range = e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
+                            e.lifespan_range =
+                                e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
                         }
                     }
                 }
@@ -1186,9 +1184,8 @@ impl ResolvedFx {
                     }
                 }
                 "@fxscale" | "@scale" | "@fxscalecone" | "@fxscalesidewall" | "@fxscalemouth" => {
-                    let s = fxspec::parse_vec3(val).or_else(|| {
-                        val.parse::<f32>().ok().map(|x| [x, x, x])
-                    });
+                    let s = fxspec::parse_vec3(val)
+                        .or_else(|| val.parse::<f32>().ok().map(|x| [x, x, x]));
                     if let Some(s) = s {
                         for m in &mut self.models {
                             if m.use_group_scale {
@@ -1207,8 +1204,16 @@ impl ResolvedFx {
                                         1.0 + (s[2] - 1.0) * inf,
                                     ]
                                 };
-                                m.offset = [m.offset[0] * os[0], m.offset[1] * os[1], m.offset[2] * os[2]];
-                                m.local_offset = [m.local_offset[0] * os[0], m.local_offset[1] * os[1], m.local_offset[2] * os[2]];
+                                m.offset = [
+                                    m.offset[0] * os[0],
+                                    m.offset[1] * os[1],
+                                    m.offset[2] * os[2],
+                                ];
+                                m.local_offset = [
+                                    m.local_offset[0] * os[0],
+                                    m.local_offset[1] * os[1],
+                                    m.local_offset[2] * os[2],
+                                ];
                             }
                         }
                         for e in &mut self.emitters {
@@ -1228,8 +1233,16 @@ impl ResolvedFx {
                                         1.0 + (s[2] - 1.0) * inf,
                                     ]
                                 };
-                                e.offset = [e.offset[0] * os[0], e.offset[1] * os[1], e.offset[2] * os[2]];
-                                e.local_offset = [e.local_offset[0] * os[0], e.local_offset[1] * os[1], e.local_offset[2] * os[2]];
+                                e.offset = [
+                                    e.offset[0] * os[0],
+                                    e.offset[1] * os[1],
+                                    e.offset[2] * os[2],
+                                ];
+                                e.local_offset = [
+                                    e.local_offset[0] * os[0],
+                                    e.local_offset[1] * os[1],
+                                    e.local_offset[2] * os[2],
+                                ];
                             }
                         }
                         for p in &mut self.projectors {
@@ -1373,11 +1386,7 @@ impl ResolvedFx {
 
     /// Applies optional `epp` `casterBone` / `targetBone` overrides to nodes
     /// whose `.fxspec` left `_fxAttachBone` blank.
-    pub fn apply_bone_overrides(
-        &mut self,
-        caster_bone: Option<&str>,
-        target_bone: Option<&str>,
-    ) {
+    pub fn apply_bone_overrides(&mut self, caster_bone: Option<&str>, target_bone: Option<&str>) {
         let pick = |target: AttachTarget| match target {
             AttachTarget::Caster => caster_bone,
             AttachTarget::Target => target_bone,
@@ -1455,11 +1464,7 @@ where
         return None;
     }
     let path = fxspec::normalize_fx_path(
-        &format!(
-            "{}{}",
-            fx_name.trim_end_matches(".fxspec"),
-            ".fxspec"
-        ),
+        &format!("{}{}", fx_name.trim_end_matches(".fxspec"), ".fxspec"),
         "/resources/art/fx/fxspec",
     )?;
     let bytes = read_file(&path)?;
@@ -1601,8 +1606,16 @@ pub fn resolve_projectile_fallback(
         delta_rot_2d_range: Range::fixed(0.0),
         size: Curve {
             keys: vec![
-                Keyframe { t: 0.0, value: 1.0, interp: Interp::Linear },
-                Keyframe { t: 1.0, value: 0.2, interp: Interp::Linear },
+                Keyframe {
+                    t: 0.0,
+                    value: 1.0,
+                    interp: Interp::Linear,
+                },
+                Keyframe {
+                    t: 1.0,
+                    value: 0.2,
+                    interp: Interp::Linear,
+                },
             ],
             loop_mode: fxspec::CurveLoopMode::Once,
             cycle_duration: None,
@@ -1915,7 +1928,10 @@ pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Optio
         AttachTarget::Caster
     };
     resolve_with_default(fx_name, default_target, |path| {
-        install.read(path).and_then(Result::ok).map(|c| c.into_owned())
+        install
+            .read(path)
+            .and_then(Result::ok)
+            .map(|c| c.into_owned())
     })
 }
 
@@ -1939,7 +1955,11 @@ fn mul_scale3(a: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 fn rotate_deg_yxz(v: [f32; 3], deg: [f32; 3]) -> [f32; 3] {
-    let (rx, ry, rz) = (deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians());
+    let (rx, ry, rz) = (
+        deg[0].to_radians(),
+        deg[1].to_radians(),
+        deg[2].to_radians(),
+    );
     let (sx, cx) = rx.sin_cos();
     let (sy, cy) = ry.sin_cos();
     let (sz, cz) = rz.sin_cos();
@@ -2396,7 +2416,8 @@ where
     }
     let follow = prop(prt, ".DoChildEmitter").is_some_and(|s| s.eq_ignore_ascii_case("true"))
         || prop(prt, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
-    if follow && let Some(next_path) = prop(prt, ".EmitSpec")
+    if follow
+        && let Some(next_path) = prop(prt, ".EmitSpec")
         && let Some(next_prt) = read_prt(next_path, read_file)
     {
         return find_nested_fxspec(&next_prt, depth + 1, read_file);
@@ -2599,15 +2620,17 @@ where
         let when_to_stop = parse_trigger(&e.when_to_stop);
 
         let emitter_prt = if base_res.is_empty()
-            || base_res.to_ascii_lowercase().starts_with("fxtemplate_dummy")
+            || base_res
+                .to_ascii_lowercase()
+                .starts_with("fxtemplate_dummy")
         {
             None
         } else {
             read_prt(&e.resource, read_file)
         };
         let is_empty_dummy_prt = emitter_prt.as_ref().is_some_and(|p| {
-            let is_basic_emitter = prop(p, ".ParticleType")
-                .is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
+            let is_basic_emitter =
+                prop(p, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
             let has_emit = prop(p, ".EmitSpec").is_some_and(|s| !s.trim().is_empty());
             let has_fx = prop(p, ".EmitFXSpec").is_some_and(|s| !s.trim().is_empty());
             let has_tex = prop(p, ".TextureName").is_some_and(|s| !s.trim().is_empty());
@@ -2616,9 +2639,17 @@ where
             let has_trail = prop(p, ".DoTrail").is_some_and(|s| s.eq_ignore_ascii_case("true"));
             let has_wtex = prop(p, ".SpecifyTexturePerWeaponColor")
                 .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-            is_basic_emitter && !has_emit && !has_fx && !has_tex && !has_mesh && !has_trail && !has_wtex
+            is_basic_emitter
+                && !has_emit
+                && !has_fx
+                && !has_tex
+                && !has_mesh
+                && !has_trail
+                && !has_wtex
         });
-        let is_dummy = base_res.to_ascii_lowercase().starts_with("fxtemplate_dummy")
+        let is_dummy = base_res
+            .to_ascii_lowercase()
+            .starts_with("fxtemplate_dummy")
             || is_empty_dummy_prt
             || emitter_prt
                 .as_ref()
@@ -2634,15 +2665,14 @@ where
                 } else {
                     attach_target
                 };
-                let dummy_offset = if e.attach_to.eq_ignore_ascii_case("NOTHING")
-                    && start_loc_node.is_some()
-                {
-                    mul_scale3(e.start_loc_offset, FX_TO_METRES)
-                } else if attach_to_node.is_some() {
-                    mul_scale3(add3(e.attach_position, e.offset), FX_TO_METRES)
-                } else {
-                    raw_local_pos
-                };
+                let dummy_offset =
+                    if e.attach_to.eq_ignore_ascii_case("NOTHING") && start_loc_node.is_some() {
+                        mul_scale3(e.start_loc_offset, FX_TO_METRES)
+                    } else if attach_to_node.is_some() {
+                        mul_scale3(add3(e.attach_position, e.offset), FX_TO_METRES)
+                    } else {
+                        raw_local_pos
+                    };
                 out.dummies.push(ResolvedDummy {
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
@@ -2778,7 +2808,9 @@ where
                 }
                 let transformer =
                     find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
-                let arc = arcs_by_asset.get(e.name.as_str()).map(|a| resolve_arc_entry(a));
+                let arc = arcs_by_asset
+                    .get(e.name.as_str())
+                    .map(|a| resolve_arc_entry(a));
                 let burst_count = prop(&emitter_prt, ".NumberToEmit")
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().round().clamp(1.0, 10.0) as u32)
@@ -2962,11 +2994,10 @@ where
         let dest_blend = parse_d3d_blend(prop(particle, ".DestBlend"), 2);
         let additive = dest_blend == 2;
         let src_one = source_blend == 2;
-        let lie_flat = prop(particle, ".LieFlat")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let lie_flat = prop(particle, ".LieFlat").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let orientation = parse_orientation_axis(prop(particle, ".OrientationAxis"));
-        let align_to_trajectory = prop(particle, ".AlignToTrajectory")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let align_to_trajectory =
+            prop(particle, ".AlignToTrajectory").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let link_children = prop(&emitter_prt, ".LinkChildren")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"))
             || e.attach_relative;
@@ -3016,8 +3047,8 @@ where
                 ];
             }
         }
-        let animated_tint = prop(particle, ".AnimatedTintColor")
-            .and_then(fxspec::parse_color_curve);
+        let animated_tint =
+            prop(particle, ".AnimatedTintColor").and_then(fxspec::parse_color_curve);
 
         let particle_hues = [
             prop(particle, ".ParticleHue0")
@@ -3110,8 +3141,8 @@ where
             })
             .unwrap_or_else(|| Curve::constant(0.0));
         let drag = drag_curve.sample(0.0).clamp(0.0, 1.0);
-        let texture2_anim_blend = prop(particle, ".Texture2AnimBlend")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let texture2_anim_blend =
+            prop(particle, ".Texture2AnimBlend").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let number_to_plant = prop(&emitter_prt, ".NumberToPlant")
             .or_else(|| prop(particle, ".NumberToPlant"))
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -3238,10 +3269,10 @@ where
             .unwrap_or(0.0);
         let children_inherit_momentum = prop(&emitter_prt, ".ChildrenInheritMomentum")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-        let resize_each_update = prop(particle, ".ResizeEachUpdate")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
-        let scale_each_update = prop(particle, ".ScaleEachUpdate")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let resize_each_update =
+            prop(particle, ".ResizeEachUpdate").is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let scale_each_update =
+            prop(particle, ".ScaleEachUpdate").is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let distance_scale_adj = prop(particle, ".DistanceScaleAdjustment")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
@@ -3252,9 +3283,7 @@ where
         let distance_rate_adj = prop(&emitter_prt, ".DistanceRateAdjustment")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
-        let update_rate_mult = match prop(&emitter_prt, ".UpdateRate")
-            .map(str::trim)
-        {
+        let update_rate_mult = match prop(&emitter_prt, ".UpdateRate").map(str::trim) {
             Some(s) if s.parse::<f32>().is_ok() => {
                 let sec = s.parse::<f32>().unwrap_or(0.04).max(0.005);
                 sec / 0.04
@@ -3267,20 +3296,19 @@ where
             },
             None => 1.0,
         };
-        let use_lighting = prop(particle, ".UseLighting")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-        let ignore_fog = prop(particle, ".IgnoreFog")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-        let respect_fog = prop(particle, ".RespectFog")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let use_lighting =
+            prop(particle, ".UseLighting").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let ignore_fog =
+            prop(particle, ".IgnoreFog").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let respect_fog =
+            prop(particle, ".RespectFog").is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let fog_enabled = !ignore_fog && respect_fog;
-        let sort = prop(particle, ".Sort")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let sort = prop(particle, ".Sort").is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let blur_factor = prop(particle, ".BlurFactor")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.0);
-        let alpha_test_ref = prop(particle, ".AlphaTestReference")
-            .and_then(fxspec::parse_scalar_curve);
+        let alpha_test_ref =
+            prop(particle, ".AlphaTestReference").and_then(fxspec::parse_scalar_curve);
         let alpha_threshold_range = prop(particle, ".AlphaThresholdRange")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|&v| v > 1e-4)
@@ -3290,8 +3318,7 @@ where
         let wind_multiplier = prop(particle, ".WindMultiplier")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
-        let reflect = prop(particle, ".Reflect")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let reflect = prop(particle, ".Reflect").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let spray_angle = prop(&emitter_prt, ".SprayAngle")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(5.0, 180.0))
@@ -3310,7 +3337,10 @@ where
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(1)
             .max(1);
-        if rows == 1 && cols == 1 && let Some(tex) = texture.as_deref() {
+        if rows == 1
+            && cols == 1
+            && let Some(tex) = texture.as_deref()
+        {
             let file = tex.rsplit('/').next().unwrap_or(tex).to_ascii_lowercase();
             for token in file.split(['_', '-', '.']) {
                 if let Some((a, b)) = token.split_once('x')
@@ -3333,8 +3363,8 @@ where
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(0.0, 4.0))
             .unwrap_or(0.0);
-        let texture2_atlassed = prop(particle, ".Texture2Atlassed")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let texture2_atlassed =
+            prop(particle, ".Texture2Atlassed").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let mut weapon_color_texture_nums = Vec::new();
         for (color_name, key) in [
             ("red", ".TextureNum_Red"),
@@ -3375,14 +3405,13 @@ where
         let u_pivot_offset = u_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
         let v_pivot_offset = v_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
 
-        let lifespan_range = lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
+        let lifespan_range =
+            lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
         let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
 
-        let do_trail = prop(particle, ".DoTrail")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let do_trail = prop(particle, ".DoTrail").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let do_secondary_trail = do_trail
-            && prop(particle, ".DoSecondaryTrail")
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+            && prop(particle, ".DoSecondaryTrail").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let trail_texture = prop(particle, ".TrailTexture")
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
         let mut weapon_color_trail_textures = Vec::new();
@@ -3433,8 +3462,12 @@ where
             .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01);
         let fallback_trail = color.sample(0.25);
         // In `TrailNode`, TrailColor1/2 are the head colors and TrailColor3/4 are the tail colors.
-        let head_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
-        let tail_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
+        let head_src = trail_head_base
+            .or(trail_tail_base)
+            .unwrap_or(fallback_trail);
+        let tail_src = trail_tail_base
+            .or(trail_head_base)
+            .unwrap_or(fallback_trail);
         let trail_color = [
             head_src[0] * trail_tint[0],
             head_src[1] * trail_tint[1],
@@ -3449,10 +3482,20 @@ where
         ];
         let trail_vertex1 = prop(particle, ".TrailVertex1")
             .and_then(parse_vec3_ranges)
-            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+            .map(|r| {
+                mul_scale3(
+                    [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                    FX_TO_METRES,
+                )
+            });
         let trail_vertex2 = prop(particle, ".TrailVertex2")
             .and_then(parse_vec3_ranges)
-            .map(|r| mul_scale3([r[0].midpoint(), r[1].midpoint(), r[2].midpoint()], FX_TO_METRES));
+            .map(|r| {
+                mul_scale3(
+                    [r[0].midpoint(), r[1].midpoint(), r[2].midpoint()],
+                    FX_TO_METRES,
+                )
+            });
         let secondary_trail_vertex1 = if do_secondary_trail {
             prop(particle, ".SecondaryTrailVertex1")
                 .and_then(parse_vec3_ranges)
@@ -3491,8 +3534,8 @@ where
         } else {
             0.0
         };
-        let use_soft_particles = prop(particle, ".UseSoftParticles")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let use_soft_particles =
+            prop(particle, ".UseSoftParticles").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let soft_particle_depth = if use_soft_particles {
             prop(particle, ".SoftParticle_MaxDepth")
                 .and_then(|s| s.parse::<f32>().ok())
@@ -3510,8 +3553,8 @@ where
         let depth_bias = prop(particle, ".DepthBias")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0);
-        let back_face = prop(particle, ".BackFace")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let back_face =
+            prop(particle, ".BackFace").is_none_or(|s| !s.eq_ignore_ascii_case("false"));
         let min_camera_dist = prop(particle, ".MinDistanceFromCamera")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| *v > 0.0)
@@ -3542,8 +3585,7 @@ where
             .get(e.owner_name.as_str())
             .copied()
             .unwrap_or(xml.master_timeout);
-        let transformer =
-            find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
+        let transformer = find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
 
         let eff_scale = if e.uniform_particle_scale {
             let avg = (e.scale[0] + e.scale[1] + e.scale[2]) / 3.0;
@@ -3789,9 +3831,10 @@ where
                 primary.tint[3] * amb[3],
             ];
         }
-        let transformer =
-            find_transformer(&m.name, &m.attach_to, &anchors, &transformers_by_asset);
-        let arc = arcs_by_asset.get(m.name.as_str()).map(|a| resolve_arc_entry(a));
+        let transformer = find_transformer(&m.name, &m.attach_to, &anchors, &transformers_by_asset);
+        let arc = arcs_by_asset
+            .get(m.name.as_str())
+            .map(|a| resolve_arc_entry(a));
         out.models.push(ResolvedModel {
             name: m.name.clone(),
             owner_name: m.owner_name.clone(),
@@ -3813,12 +3856,16 @@ where
             stop_delay: m.stop_delay,
             start_tick: m.start_tick,
             stop_tick: m.stop_tick,
-            fade_in: if m.how_to_start.is_empty() || m.how_to_start.to_ascii_uppercase().contains("FADE") {
+            fade_in: if m.how_to_start.is_empty()
+                || m.how_to_start.to_ascii_uppercase().contains("FADE")
+            {
                 m.fade_in.max(0.0)
             } else {
                 0.0
             },
-            fade_out: if m.how_to_stop.is_empty() || m.how_to_stop.to_ascii_uppercase().contains("FADE") {
+            fade_out: if m.how_to_stop.is_empty()
+                || m.how_to_stop.to_ascii_uppercase().contains("FADE")
+            {
                 m.fade_out.max(0.0)
             } else {
                 0.0
@@ -3898,8 +3945,7 @@ where
             .unwrap_or(1.0)
             * fresnel_boost)
             .clamp(0.1, 8.0);
-        let transformer =
-            find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
+        let transformer = find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
             name: p.name.clone(),
             owner_name: p.owner_name.clone(),
@@ -4005,7 +4051,13 @@ where
                         "ADD" | "ADDITIVE" | "0" => 0,
                         "MULT" | "MULTIPLY" | "2" => 2,
                         "ALPHA" | "ALPHABLEND" | "BLEND" | "1" => 1,
-                        _ => if l1.additive { 0 } else { 1 },
+                        _ => {
+                            if l1.additive {
+                                0
+                            } else {
+                                1
+                            }
+                        }
                     },
                     u_scroll: l1.u_scroll_rate,
                     v_scroll: l1.v_scroll_rate,
@@ -4059,8 +4111,9 @@ where
             {
                 let mut sum = 0.0f32;
                 let mut count = 0u32;
-                for px in img.rgba.chunks_exact(4).step_by(4) {
-                    let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+                for px in img.rgba.as_chunks::<4>().0.iter().step_by(4) {
+                    let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
+                        / 255.0;
                     sum += lum;
                     count += 1;
                 }
@@ -4266,10 +4319,7 @@ where
                 let ln = zap.light_name.trim();
                 (!ln.is_empty() && !ln.eq_ignore_ascii_case("NONE")).then(|| ln.to_string())
             },
-            additional_light_range: zap
-                .additional_light_size
-                .into_iter()
-                .fold(0.0f32, f32::max)
+            additional_light_range: zap.additional_light_size.into_iter().fold(0.0f32, f32::max)
                 * FX_TO_METRES,
             eval_random_width_per_frame: zap.eval_random_width_per_frame,
             eval_uv_scroll_per_frame: zap.eval_uv_scroll_per_frame,
@@ -4356,9 +4406,21 @@ where
                 parse_follow_axis_mode(&f.move_mode[2]),
             ],
             max_drift_distance: [
-                if f.limit_drift[0] { f.max_drift_distance[0] * FX_TO_METRES } else { 0.0 },
-                if f.limit_drift[1] { f.max_drift_distance[1] * FX_TO_METRES } else { 0.0 },
-                if f.limit_drift[2] { f.max_drift_distance[2] * FX_TO_METRES } else { 0.0 },
+                if f.limit_drift[0] {
+                    f.max_drift_distance[0] * FX_TO_METRES
+                } else {
+                    0.0
+                },
+                if f.limit_drift[1] {
+                    f.max_drift_distance[1] * FX_TO_METRES
+                } else {
+                    0.0
+                },
+                if f.limit_drift[2] {
+                    f.max_drift_distance[2] * FX_TO_METRES
+                } else {
+                    0.0
+                },
             ],
             drift_min: f.drift_min,
             drift_max: f.drift_max,
@@ -4563,7 +4625,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved.groups.len(), 2);
-        assert_eq!(resolved.groups[1].when_to_start, FxTrigger::OnTargetComplete);
+        assert_eq!(
+            resolved.groups[1].when_to_start,
+            FxTrigger::OnTargetComplete
+        );
         assert_eq!(resolved.groups[1].start_fx_name, "d_Proj");
         assert_eq!(resolved.dummies.len(), 2);
         assert!((resolved.dummies[1].speed - 20.0).abs() < 1e-4);
@@ -4586,7 +4651,8 @@ mod tests {
 
     #[test]
     fn resolves_ranges_curves_gates_spotlights_and_rendering_flags() {
-        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+        let fxspec_xml =
+            br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
             <f name='_fxEmitterList'>
                 <e>
                     <f name='_fxName'>spark</f>
@@ -4713,8 +4779,8 @@ mod tests {
             let Ok(fields) = catalog.fields_by_name(&install, abl_name) else {
                 continue;
             };
-            let abl = crate::abilities::Ability::from_record(abl_name, &fields)
-                .with_effects(&source);
+            let abl =
+                crate::abilities::Ability::from_record(abl_name, &fields).with_effects(&source);
             let scripts = crate::actions::plays(&install, &catalog, &abl.scripts, &table, None);
             assert!(
                 !scripts.is_empty(),
@@ -4795,7 +4861,10 @@ mod tests {
                 "expected string {expect_str:?} in 0x{id:016x}, got first 5: {:?}",
                 &dec.strings[..dec.strings.len().min(5)]
             );
-            assert!(dec.code_offset.is_some(), "expected AOT code in 0x{id:016x}");
+            assert!(
+                dec.code_offset.is_some(),
+                "expected AOT code in 0x{id:016x}"
+            );
         }
     }
 }

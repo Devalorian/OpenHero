@@ -92,10 +92,18 @@ pub fn setup(
     }
     let mut kinds = Vec::new();
     for detail in swtor_world::detail::area_billboards(install, area_bytes) {
-        let Some(path) = detail.diffuse.as_deref() else { continue };
-        let Some(texture) = load_texture(path, images) else { continue };
-        let size = images.get(&texture).map(|i| i.size()).unwrap_or(UVec2::new(256, 256));
-        let aspect = (size.x as f32 / detail.cells.0 as f32) / (size.y as f32 / detail.cells.1 as f32).max(1.0);
+        let Some(path) = detail.diffuse.as_deref() else {
+            continue;
+        };
+        let Some(texture) = load_texture(path, images) else {
+            continue;
+        };
+        let size = images
+            .get(&texture)
+            .map(|i| i.size())
+            .unwrap_or(UVec2::new(256, 256));
+        let aspect = (size.x as f32 / detail.cells.0 as f32)
+            / (size.y as f32 / detail.cells.1 as f32).max(1.0);
         let material = materials.add(StandardMaterial {
             base_color_texture: Some(texture),
             alpha_mode: AlphaMode::Mask(0.4),
@@ -107,7 +115,11 @@ pub fn setup(
             reflectance: 0.05,
             ..default()
         });
-        kinds.push(Kind { detail, material, aspect });
+        kinds.push(Kind {
+            detail,
+            material,
+            aspect,
+        });
     }
     if kinds.is_empty() {
         return None;
@@ -115,13 +127,19 @@ pub fn setup(
     let mut centres = Vec::new();
     for (ti, tile) in tiles.iter().enumerate() {
         let Some(f) = &tile.tile.field else { continue };
-        if !f.detail.iter().any(|(id, _)| kinds.iter().any(|k| k.detail.id == *id)) {
+        if !f
+            .detail
+            .iter()
+            .any(|(id, _)| kinds.iter().any(|k| k.detail.id == *id))
+        {
             continue;
         }
         let cells = (f.width.saturating_sub(1), f.depth.saturating_sub(1));
         for cy in 0..cells.1.div_ceil(CHUNK_CELLS) {
             for cx in 0..cells.0.div_ceil(CHUNK_CELLS) {
-                let mid = |c: usize, n: usize| (c * CHUNK_CELLS) as f32 + (CHUNK_CELLS.min(n - c * CHUNK_CELLS)) as f32 * 0.5;
+                let mid = |c: usize, n: usize| {
+                    (c * CHUNK_CELLS) as f32 + (CHUNK_CELLS.min(n - c * CHUNK_CELLS)) as f32 * 0.5
+                };
                 let p = tile.place_point(mid(cx, cells.0), 0.0, mid(cy, cells.1));
                 centres.push(((ti, cx, cy), Vec2::new(p.x, p.z)));
             }
@@ -196,7 +214,11 @@ pub fn stream(
     let gone: Vec<ChunkKey> = field
         .loaded
         .keys()
-        .filter(|k| centres.get(k).is_none_or(|c| c.distance_squared(eye) > far_sq))
+        .filter(|k| {
+            centres
+                .get(k)
+                .is_none_or(|c| c.distance_squared(eye) > far_sq)
+        })
         .copied()
         .collect();
     for key in gone {
@@ -215,7 +237,11 @@ pub fn stream(
     let mut wanted: Vec<(f32, ChunkKey)> = field
         .centres
         .iter()
-        .filter(|(k, _)| !field.loaded.contains_key(k) && !field.pending.contains_key(k) && !field.empty.contains(k))
+        .filter(|(k, _)| {
+            !field.loaded.contains_key(k)
+                && !field.pending.contains_key(k)
+                && !field.empty.contains(k)
+        })
         .map(|(k, c)| (c.distance_squared(eye), *k))
         .filter(|(d, _)| *d <= near_sq)
         .collect();
@@ -281,7 +307,12 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
             uvs.extend([[u0, v_bottom], [u1, v_bottom], [u1, v_top], [u0, v_top]]);
             // Darker at the root, as grass is.
             let root = shade * 0.75;
-            colours.extend([[root, root, root, 1.0], [root, root, root, 1.0], [shade, shade, shade, 1.0], [shade, shade, shade, 1.0]]);
+            colours.extend([
+                [root, root, root, 1.0],
+                [root, root, root, 1.0],
+                [shade, shade, shade, 1.0],
+                [shade, shade, shade, 1.0],
+            ]);
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }

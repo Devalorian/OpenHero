@@ -50,7 +50,9 @@ fn main() {
                 ok &= role != "idle";
                 continue;
             };
-            let Some(Ok(bytes)) = install.read(&path) else { continue };
+            let Some(Ok(bytes)) = install.read(&path) else {
+                continue;
+            };
             let Ok(mut clip) = fmt_swtor::jba::read(&bytes) else {
                 parts.push(format!("{role}: unreadable"));
                 ok = false;
@@ -72,12 +74,29 @@ fn main() {
             parts.push(format!(
                 "{role}: {name} ({driven}/{} bones{})",
                 skeleton.skeleton.len(),
-                if fit.fits() { String::new() } else { format!(", retargeted x{:.2}", fit.length_ratio) }
+                if fit.fits() {
+                    String::new()
+                } else {
+                    format!(", retargeted x{:.2}", fit.length_ratio)
+                }
             ));
             ok &= driven > 0;
         }
-        if ok { good += 1 } else { bad += 1 }
-        println!("{body:28} {} {}  {}", if ok { "ok " } else { "BAD" }, if folder.is_empty() { "(lists only)" } else { folder.trim_start_matches("/resources/anim/") }, parts.join("; "));
+        if ok {
+            good += 1
+        } else {
+            bad += 1
+        }
+        println!(
+            "{body:28} {} {}  {}",
+            if ok { "ok " } else { "BAD" },
+            if folder.is_empty() {
+                "(lists only)"
+            } else {
+                folder.trim_start_matches("/resources/anim/")
+            },
+            parts.join("; ")
+        );
     }
     println!("{good} body types animate, {bad} do not");
 }

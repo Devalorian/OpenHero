@@ -9,8 +9,8 @@ use swtor_world::fx::{
 };
 use viewer::state::{Game, SharedInstall, Walk};
 
-use crate::{Body, SkinnedBody};
 use super::*;
+use crate::{Body, SkinnedBody};
 
 pub(super) enum FxEvent {
     FxStart,
@@ -50,10 +50,10 @@ pub(super) fn eval_start_if(expr: &str, inst: &FxInstance) -> bool {
         return false;
     }
     if let Some((lhs, rhs)) = s.split_once("!=") {
-        return lhs.trim().to_ascii_lowercase() != rhs.trim().to_ascii_lowercase();
+        return !lhs.trim().eq_ignore_ascii_case(rhs.trim());
     }
     if let Some((lhs, rhs)) = s.split_once("==") {
-        return lhs.trim().to_ascii_lowercase() == rhs.trim().to_ascii_lowercase();
+        return lhs.trim().eq_ignore_ascii_case(rhs.trim());
     }
     // Check if named node/target is present on this instance.
     if s.eq_ignore_ascii_case("HASTARGET") || s.eq_ignore_ascii_case("TARGET") {
@@ -280,7 +280,6 @@ impl FxInstance {
     }
 }
 
-
 pub(super) fn trigger_matches(
     trigger: FxTrigger,
     target_name: &str,
@@ -316,7 +315,10 @@ pub(super) fn trigger_matches(
                 src.eq_ignore_ascii_case(t)
             }
         }
-        (FxTrigger::OnTargetComplete, FxEvent::TargetComplete(src) | FxEvent::ProjectileNear(src))
+        (
+            FxTrigger::OnTargetComplete,
+            FxEvent::TargetComplete(src) | FxEvent::ProjectileNear(src),
+        )
         | (FxTrigger::OnCollide, FxEvent::TargetComplete(src))
         | (FxTrigger::OnLostTarget, FxEvent::LostTarget(src)) => {
             let t = target_name.trim();
@@ -389,6 +391,7 @@ pub(super) fn build_debris_picks(spec: &ResolvedFx, seed: u32) -> HashMap<(Strin
 
 /// Spawns queued ability visual effects as live [`FxInstance`] node graphs,
 /// and cancels active channeled FX when `FxStops` receives a break or death.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_fx(
     mut commands: Commands,
     mut cues: ResMut<FxCues>,
@@ -503,7 +506,9 @@ pub fn spawn_fx(
                     _ => true,
                 };
                 if allowed {
-                    shake.active.push(ActiveShake::new(mag, dur, 0.0, actor, seed));
+                    shake
+                        .active
+                        .push(ActiveShake::new(mag, dur, 0.0, actor, seed));
                 }
             }
             let start_delay = spec.instance_start_delay.max(0.0);
@@ -597,37 +602,28 @@ pub fn spawn_fx(
     }
 }
 
-
 pub(super) fn is_stop_or_timeout(t: FxTrigger) -> bool {
     matches!(t, FxTrigger::OnFxStop | FxTrigger::OnFxTimeout)
 }
 
 pub(super) fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<(u8, u16)>) -> bool {
-    spec.groups
-        .iter()
-        .enumerate()
-        .any(|(i, g)| is_stop_or_timeout(g.when_to_start) && !fired.contains(&(FIRED_GRP, i as u16)))
-        || spec.dummies.iter().enumerate().any(|(i, d)| {
-            is_stop_or_timeout(d.when_to_start) && !fired.contains(&(FIRED_DUM, i as u16))
-        })
-        || spec.models.iter().enumerate().any(|(i, m)| {
-            is_stop_or_timeout(m.when_to_start) && !fired.contains(&(FIRED_MOD, i as u16))
-        })
-        || spec.emitters.iter().enumerate().any(|(i, e)| {
-            is_stop_or_timeout(e.when_to_start) && !fired.contains(&(FIRED_EMT, i as u16))
-        })
-        || spec.projectors.iter().enumerate().any(|(i, p)| {
-            is_stop_or_timeout(p.when_to_start) && !fired.contains(&(FIRED_PRJ, i as u16))
-        })
-        || spec.lights.iter().enumerate().any(|(i, l)| {
-            is_stop_or_timeout(l.when_to_start) && !fired.contains(&(FIRED_LGT, i as u16))
-        })
-        || spec.lightning.iter().enumerate().any(|(i, ln)| {
-            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&(FIRED_ZAP, i as u16))
-        })
-        || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
-            is_stop_or_timeout(s.when_to_start) && !fired.contains(&(FIRED_SUB, i as u16))
-        })
+    spec.groups.iter().enumerate().any(|(i, g)| {
+        is_stop_or_timeout(g.when_to_start) && !fired.contains(&(FIRED_GRP, i as u16))
+    }) || spec.dummies.iter().enumerate().any(|(i, d)| {
+        is_stop_or_timeout(d.when_to_start) && !fired.contains(&(FIRED_DUM, i as u16))
+    }) || spec.models.iter().enumerate().any(|(i, m)| {
+        is_stop_or_timeout(m.when_to_start) && !fired.contains(&(FIRED_MOD, i as u16))
+    }) || spec.emitters.iter().enumerate().any(|(i, e)| {
+        is_stop_or_timeout(e.when_to_start) && !fired.contains(&(FIRED_EMT, i as u16))
+    }) || spec.projectors.iter().enumerate().any(|(i, p)| {
+        is_stop_or_timeout(p.when_to_start) && !fired.contains(&(FIRED_PRJ, i as u16))
+    }) || spec.lights.iter().enumerate().any(|(i, l)| {
+        is_stop_or_timeout(l.when_to_start) && !fired.contains(&(FIRED_LGT, i as u16))
+    }) || spec.lightning.iter().enumerate().any(|(i, ln)| {
+        is_stop_or_timeout(ln.when_to_start) && !fired.contains(&(FIRED_ZAP, i as u16))
+    }) || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
+        is_stop_or_timeout(s.when_to_start) && !fired.contains(&(FIRED_SUB, i as u16))
+    })
 }
 
 /// Steps all active [`FxInstance`] node graphs (events, dummies, movers,
@@ -692,12 +688,7 @@ pub fn step_fx_instances(
         budget.set_tier(lt.fx_relevance_tier.round().clamp(0.0, 4.0) as usize);
         budget.set_fx_limit(lt.fx_limit.round() as i32);
     }
-    budget.update(
-        active_fx_count,
-        dt,
-        cam_pos.unwrap_or(Vec3::ZERO),
-        cam_fov,
-    );
+    budget.update(active_fx_count, dt, cam_pos.unwrap_or(Vec3::ZERO), cam_fov);
     // Step the transaction-keyed projectile oracle against live body positions.
     oracle.step(dt, |eid| {
         bodies
@@ -712,13 +703,16 @@ pub fn step_fx_instances(
                 if inst.owner_caster == ev.caster && inst.ability == ev.ability {
                     match ev.kind {
                         crate::projectile_oracle::ProjectileTriggerKind::Collide => {
-                            inst.events.push(FxEvent::TargetComplete(ev.projectile_name.clone()));
+                            inst.events
+                                .push(FxEvent::TargetComplete(ev.projectile_name.clone()));
                         }
                         crate::projectile_oracle::ProjectileTriggerKind::Timeout => {
-                            inst.events.push(FxEvent::TimedOut(ev.projectile_name.clone()));
+                            inst.events
+                                .push(FxEvent::TimedOut(ev.projectile_name.clone()));
                         }
                         crate::projectile_oracle::ProjectileTriggerKind::Near => {
-                            inst.events.push(FxEvent::ProjectileNear(ev.projectile_name.clone()));
+                            inst.events
+                                .push(FxEvent::ProjectileNear(ev.projectile_name.clone()));
                         }
                     }
                 }
@@ -740,28 +734,28 @@ pub fn step_fx_instances(
         }
         // Fire mid-ability `epp` weapon draw/stow/toggle events at their scheduled delay.
         for &(wkind, delay) in &inst.spec.weapon_events {
-            if prev_age <= delay && inst.age > delay {
-                if let Some((caster_ent, _, _, _)) =
+            if prev_age <= delay
+                && inst.age > delay
+                && let Some((caster_ent, _, _, _)) =
                     bodies.iter().find(|(_, b, _, _)| b.0 == inst.caster)
-                {
-                    commands.queue(move |world: &mut World| {
-                        use fmt_swtor::gom::epp::{
-                            DRAW_WEAPON, POP_WEAPON_IN, POP_WEAPON_OUT, STOW_WEAPON,
-                            TURN_WEAPON_OFF, TURN_WEAPON_ON,
-                        };
-                        let draw = matches!(wkind, DRAW_WEAPON | TURN_WEAPON_ON | POP_WEAPON_OUT);
-                        let stow = matches!(wkind, STOW_WEAPON | TURN_WEAPON_OFF | POP_WEAPON_IN);
-                        if let Some(mut sb) = world.get_mut::<SkinnedBody>(caster_ent) {
-                            if draw {
-                                sb.weapon_drawn = true;
-                                sb.stowed = false;
-                            } else if stow {
-                                sb.weapon_drawn = false;
-                                sb.stowed = true;
-                            }
+            {
+                commands.queue(move |world: &mut World| {
+                    use fmt_swtor::gom::epp::{
+                        DRAW_WEAPON, POP_WEAPON_IN, POP_WEAPON_OUT, STOW_WEAPON, TURN_WEAPON_OFF,
+                        TURN_WEAPON_ON,
+                    };
+                    let draw = matches!(wkind, DRAW_WEAPON | TURN_WEAPON_ON | POP_WEAPON_OUT);
+                    let stow = matches!(wkind, STOW_WEAPON | TURN_WEAPON_OFF | POP_WEAPON_IN);
+                    if let Some(mut sb) = world.get_mut::<SkinnedBody>(caster_ent) {
+                        if draw {
+                            sb.weapon_drawn = true;
+                            sb.stowed = false;
+                        } else if stow {
+                            sb.weapon_drawn = false;
+                            sb.stowed = true;
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         // Fire mid-ability combat grunt / bark voice cues into `FxSoundQueue`.
@@ -832,7 +826,8 @@ pub fn step_fx_instances(
                         let to_cam = (cp - sp).normalize_or_zero();
                         let fwd = xf.forward().as_vec3().normalize_or_zero();
                         let cone_t = ((fwd.dot(to_cam) + 0.25) / 0.75).clamp(0.0, 1.0);
-                        gain *= snd.volume_outside_cones + (1.0 - snd.volume_outside_cones) * cone_t;
+                        gain *=
+                            snd.volume_outside_cones + (1.0 - snd.volume_outside_cones) * cone_t;
                     }
                 }
                 if gain > 0.01 {
@@ -1010,10 +1005,8 @@ pub fn step_fx_instances(
                 }
             }
             _ => {
-                if let Some(tick_period) = inst
-                    .channel
-                    .map(|(_, i)| i.clamp(0.25, 1.0))
-                    .or(ctrl_rate)
+                if let Some(tick_period) =
+                    inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
                 {
                     inst.tick_accum += dt;
                     if inst.tick_accum >= tick_period {
@@ -1310,7 +1303,7 @@ pub fn step_fx_instances(
 
         // Drain events and schedule matching actions (bounded passes to handle chained starts).
         for _pass in 0..8 {
-            let events: Vec<FxEvent> = inst.events.drain(..).collect();
+            let events: Vec<FxEvent> = std::mem::take(&mut inst.events);
             if events.is_empty() && inst.pending.iter().all(|p| p.fire_at > now) {
                 break;
             }
@@ -1739,8 +1732,7 @@ pub fn step_fx_instances(
                         if !g.name.is_empty() {
                             inst.events.push(FxEvent::Started(g.name.clone()));
                             if g.time_out > 0.0 {
-                                inst.group_timeouts
-                                    .push((g.name.clone(), now + g.time_out));
+                                inst.group_timeouts.push((g.name.clone(), now + g.time_out));
                             }
                         }
                     }
@@ -1819,13 +1811,7 @@ pub fn step_fx_instances(
                                 );
                             }
                         }
-                        spawn_dummy_node(
-                            &mut commands,
-                            &mut inst,
-                            d,
-                            &bodies,
-                            &places,
-                        );
+                        spawn_dummy_node(&mut commands, &mut inst, d, &bodies, &places);
                     }
                     ActionKind::StartModel(i) => {
                         let m = &spec.models[i];
@@ -1873,12 +1859,7 @@ pub fn step_fx_instances(
                             .map(|(_, _, _, xf)| xf.translation())
                             .or(inst.ground_pos)
                             .unwrap_or(Vec3::ZERO);
-                        let est_radius = e
-                            .scale
-                            .iter()
-                            .copied()
-                            .fold(1.5f32, f32::max)
-                            .max(1.5);
+                        let est_radius = e.scale.iter().copied().fold(1.5f32, f32::max).max(1.5);
                         if budget.passes(emitter_pos, est_radius) {
                             spawn_emitter_node(
                                 &mut commands,
@@ -1918,13 +1899,7 @@ pub fn step_fx_instances(
                             .unwrap_or(Vec3::ZERO);
                         let est_radius = sp.radius.iter().copied().fold(2.0f32, f32::max).max(2.0);
                         if budget.passes(sp_pos, est_radius) {
-                            spawn_sub_fx_spawner(
-                                &mut commands,
-                                &mut inst,
-                                sp,
-                                &bodies,
-                                &places,
-                            );
+                            spawn_sub_fx_spawner(&mut commands, &mut inst, sp, &bodies, &places);
                         }
                     }
                     ActionKind::StartProjector(i) => {
@@ -1978,13 +1953,7 @@ pub fn step_fx_instances(
                             .or(inst.ground_pos)
                             .unwrap_or(Vec3::ZERO);
                         if budget.passes(light_pos, l.range.max(3.0)) {
-                            spawn_light_node(
-                                &mut commands,
-                                &mut inst,
-                                l,
-                                &bodies,
-                                &places,
-                            );
+                            spawn_light_node(&mut commands, &mut inst, l, &bodies, &places);
                         }
                         if !l.name.is_empty() && l.duration > 0.0 {
                             inst.node_timeouts.push((l.name.clone(), now + l.duration));
@@ -2013,7 +1982,8 @@ pub fn step_fx_instances(
                             );
                         }
                         if !ln.name.is_empty() && ln.duration > 0.0 {
-                            inst.node_timeouts.push((ln.name.clone(), now + ln.duration));
+                            inst.node_timeouts
+                                .push((ln.name.clone(), now + ln.duration));
                         }
                     }
                     ActionKind::StartTransformer(i) => {
@@ -2037,7 +2007,8 @@ pub fn step_fx_instances(
                     }
                     ActionKind::StartArc(i) => {
                         let arc = spec.arcs[i].clone();
-                        if let Some(&entity) = inst.nodes.get(&arc.asset_name.to_ascii_lowercase()) {
+                        if let Some(&entity) = inst.nodes.get(&arc.asset_name.to_ascii_lowercase())
+                        {
                             let target_bone = if arc.target_loc_bone.is_empty() {
                                 "vfx_aim01"
                             } else {
@@ -2101,7 +2072,7 @@ pub fn step_fx_instances(
                                     &bodies,
                                     &places,
                                 )
-                                    .map(|(p, j, b, r)| (j.unwrap_or(b), Some((p, r))))
+                                .map(|(p, j, b, r)| (j.unwrap_or(b), Some((p, r))))
                             } else {
                                 inst.nodes
                                     .get(&parent_key)
@@ -2206,7 +2177,6 @@ pub fn step_fx_instances(
         }
     }
 }
-
 
 /// Starts an effect at a place in the world, on no unit: a cutscene's
 /// `Play VFX` on an actor the sim does not hold. Answers its entity, so the
@@ -2366,45 +2336,45 @@ fn spawn_fx_instance(
         initial_events.push(FxEvent::Started(sub_fx.master_name.clone()));
     }
     let group_names = build_group_names(&sub_fx);
-    commands.spawn(FxInstance {
-        spec: sub_fx,
-        owner_caster: caster,
-        caster,
-        target,
-        ability,
-        on_hit: false,
-        channel: None,
-        anchor_override: Some(anchor),
-        ground_pos: Some(anchor),
-        age: 0.0,
-        tick_accum: 0.0,
-        tick_count: 0,
-        oneshot_fired: false,
-        sounds_fired: false,
-        start_delay: 0.0,
-        started: true,
-        implicit_applied: true,
-        lost_target_fired: false,
-        stopping: false,
-        max_age: run_time,
-        target_bone_override: None,
-        nodes: HashMap::new(),
-        node_world: HashMap::new(),
-        node_materials: HashMap::new(),
-        fired: HashSet::new(),
-        group_names,
-        events: initial_events,
-        group_timeouts: Vec::new(),
-        node_timeouts: Vec::new(),
-        pending: Vec::new(),
-        movers: Vec::new(),
-        facing_dummies: Vec::new(),
-        transformers: Vec::new(),
-        arcs: Vec::new(),
-        faders: Vec::new(),
-        owned: Vec::new(),
-        debris_picks,
-    })
-    .id()
+    commands
+        .spawn(FxInstance {
+            spec: sub_fx,
+            owner_caster: caster,
+            caster,
+            target,
+            ability,
+            on_hit: false,
+            channel: None,
+            anchor_override: Some(anchor),
+            ground_pos: Some(anchor),
+            age: 0.0,
+            tick_accum: 0.0,
+            tick_count: 0,
+            oneshot_fired: false,
+            sounds_fired: false,
+            start_delay: 0.0,
+            started: true,
+            implicit_applied: true,
+            lost_target_fired: false,
+            stopping: false,
+            max_age: run_time,
+            target_bone_override: None,
+            nodes: HashMap::new(),
+            node_world: HashMap::new(),
+            node_materials: HashMap::new(),
+            fired: HashSet::new(),
+            group_names,
+            events: initial_events,
+            group_timeouts: Vec::new(),
+            node_timeouts: Vec::new(),
+            pending: Vec::new(),
+            movers: Vec::new(),
+            facing_dummies: Vec::new(),
+            transformers: Vec::new(),
+            arcs: Vec::new(),
+            faders: Vec::new(),
+            owned: Vec::new(),
+            debris_picks,
+        })
+        .id()
 }
-

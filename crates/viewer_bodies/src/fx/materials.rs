@@ -3,7 +3,9 @@ use std::hash::{Hash, Hasher};
 
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat,
+};
 use bevy::shader::ShaderRef;
 use fmt_swtor::fxspec::Curve;
 use viewer::state::SharedInstall;
@@ -12,6 +14,7 @@ use viewer::state::SharedInstall;
 #[derive(Resource, Default)]
 pub struct FxTextureCache {
     pub(super) by_key: HashMap<(String, u64), Option<Handle<Image>>>,
+    #[allow(clippy::type_complexity)]
     pub(super) models: HashMap<String, Option<Vec<(String, Handle<Mesh>)>>>,
     pub(super) quad: Option<Handle<Mesh>>,
 }
@@ -65,8 +68,8 @@ impl FxTextureCache {
             .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
             .map(|mut dds| {
                 if let Some(ramp) = hue_ramp {
-                    let has_alpha = dds.rgba.chunks_exact(4).any(|px| px[3] < 250);
-                    for px in dds.rgba.chunks_exact_mut(4) {
+                    let has_alpha = dds.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 250);
+                    for px in dds.rgba.as_chunks_mut::<4>().0 {
                         let lum = crate::fx_eval::eval_hue_luminance(
                             px[0] as f32 / 255.0,
                             px[1] as f32 / 255.0,
@@ -259,7 +262,6 @@ pub(super) fn flipbook_uv(
         Vec2::new(col as f32 * sx, row as f32 * sy),
     )
 }
-
 
 /// Packs HeroEngine's `bloomMaterialParams` (`GetBloomMaterialParams`) for all
 /// six `BloomMode` values (`0=NONE, 1=LOW, 2=MEDIUM, 3=HIGH, 4=GLOWONLY, 5=FULLBASE_MEDIUM`).
@@ -572,7 +574,6 @@ pub struct FxProjectorLayer1Scroll {
     pub v_tile: f32,
 }
 
-
 /// Advances active Fresnel character-decal shells (`UVSPACE` / character projectors).
 pub fn step_decal_shells(
     mut commands: Commands,
@@ -620,4 +621,3 @@ pub fn step_decal_shells(
         }
     }
 }
-

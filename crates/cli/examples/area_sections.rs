@@ -21,12 +21,23 @@ fn main() {
         println!("section {s}: {} bytes", bytes.len());
         if (4..=7).contains(&s) && !bytes.is_empty() {
             let texts = fmt_swtor::area::texts(bytes);
-            println!("  {} strings, first: {:?}", texts.len(), texts.iter().take(30).collect::<Vec<_>>());
+            println!(
+                "  {} strings, first: {:?}",
+                texts.len(),
+                texts.iter().take(30).collect::<Vec<_>>()
+            );
             // UTF-16 strings too.
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
             let wide = String::from_utf16_lossy(&units);
             let words: Vec<&str> = wide
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\\' || c == '/' || c == '.'))
+                .split(|c: char| {
+                    !(c.is_ascii_alphanumeric() || c == '_' || c == '\\' || c == '/' || c == '.')
+                })
                 .filter(|w| w.len() >= 6)
                 .take(30)
                 .collect();

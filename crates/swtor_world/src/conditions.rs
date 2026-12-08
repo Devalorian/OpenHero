@@ -103,9 +103,7 @@ fn evaluate_clause(
     let mut matched = true;
 
     if !clause.classes.is_empty() {
-        matched &= ctx
-            .class_id
-            .is_some_and(|id| clause.classes.contains(&id));
+        matched &= ctx.class_id.is_some_and(|id| clause.classes.contains(&id));
     }
     if !clause.advanced_classes.is_empty() {
         matched &= ctx

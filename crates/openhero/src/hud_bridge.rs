@@ -31,7 +31,8 @@ pub(crate) fn state(w: &World, u: &sim::Unit) -> State {
 }
 
 /// The player's interrupt, which the danger warning names.
-pub(crate) static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> = std::sync::Mutex::new(None);
+pub(crate) static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> =
+    std::sync::Mutex::new(None);
 
 /// Enemies about to land something on the player, and the answer to each.
 pub(crate) fn threats(w: &World) -> Vec<String> {
@@ -101,12 +102,18 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
     };
     let unit = |u: &sim::Unit, distance: Option<f64>| {
         let mut effects = Vec::new();
-        for b in w.buffs.running.iter().filter(|b| b.target == u.id.0 && b.ends > w.now) {
+        for b in w
+            .buffs
+            .running
+            .iter()
+            .filter(|b| b.target == u.id.0 && b.ends > w.now)
+        {
             if let Some(a) = w.abilities.get(b.ability as usize) {
-                let positive = !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
+                let positive =
+                    !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
                 let length = a.slow.map(|(_, ms)| ms).unwrap_or(10_000) as i64;
                 effects.push(flash::EffectSlot {
-                    id: (a.id.0 as u32).max(1) ^ ((u.id.0 as u32).wrapping_mul(2654435761)),
+                    id: (a.id.0 as u32).max(1) ^ (u.id.0.wrapping_mul(2654435761)),
                     name: name_of(a.id),
                     description: game_description(a.id),
                     icon: icon_of(a.id).unwrap_or_default(),
@@ -122,7 +129,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             && until > w.now
         {
             effects.push(flash::EffectSlot {
-                id: 0x7000_0001 ^ (u.id.0 as u32),
+                id: 0x7000_0001 ^ u.id.0,
                 name: "Defensive Guard".into(),
                 description: format!(
                     "Reduces incoming weapon damage by {}% and Force/Tech damage by {}%.",
@@ -138,7 +145,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
         }
         if u.stunned_until > w.now {
             effects.push(flash::EffectSlot {
-                id: 0x7000_0002 ^ (u.id.0 as u32),
+                id: 0x7000_0002 ^ u.id.0,
                 name: "Stunned".into(),
                 description: "Incapacitated and unable to act.".into(),
                 icon: "forcestasis".into(),
@@ -151,7 +158,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
         }
         if u.staggered_until > w.now {
             effects.push(flash::EffectSlot {
-                id: 0x7000_0003 ^ (u.id.0 as u32),
+                id: 0x7000_0003 ^ u.id.0,
                 name: "Staggered".into(),
                 description: "Off balance and unable to act briefly.".into(),
                 icon: "forcepush".into(),
@@ -481,12 +488,12 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             .map(|(idx, slot)| {
                 let in_range = match target_distance {
                     Some(dist) if slot.range_cm > 0 => {
-                        dist <= slot.range_cm as f64 / 100.0
-                            && dist >= f64::from(slot.ability.range_min)
+                        dist <= slot.range_cm as f64 / 100.0 && dist >= slot.ability.range_min
                     }
                     _ => true,
                 };
-                let is_queued = queued_ability.is_some_and(|qa| g.bar.get(idx).copied() == Some(qa));
+                let is_queued =
+                    queued_ability.is_some_and(|qa| g.bar.get(idx).copied() == Some(qa));
                 flash::Slot {
                     id: slot.id,
                     in_range,
@@ -518,7 +525,10 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
     }
 }
 
-pub(crate) fn unit_name(u: &sim::Unit, foes: &std::collections::HashMap<EntityId, String>) -> String {
+pub(crate) fn unit_name(
+    u: &sim::Unit,
+    foes: &std::collections::HashMap<EntityId, String>,
+) -> String {
     if u.id == PLAYER {
         crate::story::toon_name().unwrap_or_else(|| "You".into())
     } else if let Some(name) = foes.get(&u.id) {
@@ -573,7 +583,12 @@ pub(crate) fn cast_of(w: &World, u: &sim::Unit) -> Option<hud::Cast> {
     })
 }
 
-pub(crate) fn slot_model(g: &Game, id: AbilityId, action: Action, suggestion: Option<AbilityId>) -> hud::Slot {
+pub(crate) fn slot_model(
+    g: &Game,
+    id: AbilityId,
+    action: Action,
+    suggestion: Option<AbilityId>,
+) -> hud::Slot {
     let w = &g.world;
     let me = w.unit(PLAYER);
     let def = w.ability(id);

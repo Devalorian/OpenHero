@@ -10,8 +10,8 @@ pub mod gets_general;
 pub mod gets_item;
 pub mod gets_world;
 
-use crate::game::GameData;
 use crate::Value;
+use crate::game::GameData;
 
 /// Returns `true` if an `ExternalInterface.call` should be queued for the host.
 ///

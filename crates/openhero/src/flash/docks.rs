@@ -3,12 +3,15 @@
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::hud;
 use super::render::{GameUiFont, NameplateOverlayNode, OverlayNode, SharedHudGpuBridge};
-use super::{menubar_ui, Overlay};
+use super::{Overlay, menubar_ui};
+use crate::hud;
 
 /// While the SWTOR HUD draws, the viewer's own combat panels stay hidden.
-pub(super) fn hide_own_combat_panels(overlay: Res<Overlay>, mut parts: Query<(&hud::Part, &mut Visibility)>) {
+pub(super) fn hide_own_combat_panels(
+    overlay: Res<Overlay>,
+    mut parts: Query<(&hud::Part, &mut Visibility)>,
+) {
     if !overlay.shown {
         return;
     }
@@ -48,7 +51,7 @@ pub(super) fn menubar_dock(
         overlay.thread.set_menubar(state.config.clone());
     }
     let dock = if gpu_bridge.0.lock().is_ok_and(|g| g.active) {
-        overlay.frame_dock.clone()
+        overlay.frame_dock
     } else {
         overlay.thread.prefs_dock()
     };
@@ -59,22 +62,8 @@ pub(super) fn menubar_dock(
     };
     let active = overlay.shown && dock.open && dock.menubar_page_active;
     menubar_ui::update_dock(
-        commands,
-        &mut *state,
-        mouse,
-        windows,
-        dock_q,
-        ghost_q,
-        toggles,
-        hide_btns,
-        resets,
-        rows,
-        cols,
-        ui_scale.0,
-        font,
-        dock.rect,
-        active,
-        hud_size,
+        commands, &mut state, mouse, windows, dock_q, ghost_q, toggles, hide_btns, resets, rows,
+        cols, ui_scale.0, font, dock.rect, active, hud_size,
     );
     if state.dirty {
         state.dirty = false;
@@ -104,7 +93,7 @@ pub(super) fn issue_dock(
 ) {
     let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
     let dock = if using_shared_gpu {
-        overlay.frame_dock.clone()
+        overlay.frame_dock
     } else {
         overlay.thread.prefs_dock()
     };
@@ -115,15 +104,7 @@ pub(super) fn issue_dock(
     };
     let active = overlay.shown && dock.open && dock.testing_page_active;
     menubar_ui::update_issue_dock(
-        windows,
-        btn_q,
-        label_q,
-        pressed_q,
-        ui_scale.0,
-        font,
-        dock.rect,
-        active,
-        hud_size,
+        windows, btn_q, label_q, pressed_q, ui_scale.0, font, dock.rect, active, hud_size,
     );
 }
 
@@ -159,18 +140,15 @@ pub(super) fn step_aside(
             *v = want;
         }
     }
-    let np_want = if want == Visibility::Hidden
-        || !overlay.nameplates_shown
-        || overlay.last_dialog_active
-    {
-        Visibility::Hidden
-    } else {
-        Visibility::Visible
-    };
+    let np_want =
+        if want == Visibility::Hidden || !overlay.nameplates_shown || overlay.last_dialog_active {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
     for mut v in &mut np_node {
         if *v != np_want {
             *v = np_want;
         }
     }
 }
-

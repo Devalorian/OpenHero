@@ -404,7 +404,10 @@ fn piece_of(
     // unreferenced vertices per piece.
     let mut used = vec![false; mesh.vertices.len()];
     for triangle in indices.as_chunks::<3>().0 {
-        if triangle.iter().all(|&v| usize::from(v) < mesh.vertices.len()) {
+        if triangle
+            .iter()
+            .all(|&v| usize::from(v) < mesh.vertices.len())
+        {
             for &v in triangle {
                 used[usize::from(v)] = true;
             }

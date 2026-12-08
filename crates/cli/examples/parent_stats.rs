@@ -27,30 +27,53 @@ fn main() {
         }
     }
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut total, mut with_parent) = (BTreeMap::<String, usize>::new(), BTreeMap::<String, usize>::new());
+    let (mut total, mut with_parent) = (
+        BTreeMap::<String, usize>::new(),
+        BTreeMap::<String, usize>::new(),
+    );
     let mut shown = 0;
     for (room, insts) in &parsed.rooms {
         let Some(Ok(insts)) = insts else { continue };
         for i in insts {
             let path = assets.get(&i.asset).copied().unwrap_or("?");
             *total.entry(ext(path)).or_default() += 1;
-            let Some(p) = i.parent().filter(|&p| p != 0) else { continue };
+            let Some(p) = i.parent().filter(|&p| p != 0) else {
+                continue;
+            };
             *with_parent.entry(ext(path)).or_default() += 1;
             let k = match where_.get(&p) {
                 Some((r, pi)) => format!(
                     "{} parent .{}",
-                    if *r == room.as_str() { "same room" } else { "other room" },
+                    if *r == room.as_str() {
+                        "same room"
+                    } else {
+                        "other room"
+                    },
                     ext(assets.get(&pi.asset).copied().unwrap_or("?"))
                 ),
                 None => "parent missing".into(),
             };
             *kinds.entry(format!("{} -> {k}", ext(path))).or_default() += 1;
-            if filter.as_ref().is_some_and(|f| path.to_ascii_lowercase().contains(f.as_str())) && shown < 8 {
+            if filter
+                .as_ref()
+                .is_some_and(|f| path.to_ascii_lowercase().contains(f.as_str()))
+                && shown < 8
+            {
                 shown += 1;
                 let par = where_.get(&p).map(|(r, pi)| {
-                    format!("{r} {} pos {:?} rot {:?} scale {:?}", assets.get(&pi.asset).copied().unwrap_or("?"), pi.position(), pi.rotation(), pi.scale())
+                    format!(
+                        "{r} {} pos {:?} rot {:?} scale {:?}",
+                        assets.get(&pi.asset).copied().unwrap_or("?"),
+                        pi.position(),
+                        pi.rotation(),
+                        pi.scale()
+                    )
                 });
-                println!("{room} {path}\n   pos {:?} rot {:?}\n   parent {par:?}", i.position(), i.rotation());
+                println!(
+                    "{room} {path}\n   pos {:?} rot {:?}\n   parent {par:?}",
+                    i.position(),
+                    i.rotation()
+                );
             }
         }
     }

@@ -16,7 +16,6 @@ pub struct ProfileOption {
     pub value: OptionValue,
 }
 
-
 /// One saved SWTOR GUI profile XML found in the user's SWTOR settings folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedProfile {
@@ -45,7 +44,9 @@ pub fn find_swtor_settings_dir(install_root: &std::path::Path) -> Option<std::pa
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         candidates.push(std::path::PathBuf::from(local).join("SWTOR/swtor/settings"));
     }
-    candidates.into_iter().find(|p| p.join("GUIProfiles").is_dir())
+    candidates
+        .into_iter()
+        .find(|p| p.join("GUIProfiles").is_dir())
 }
 
 /// Finds SWTOR's `GUIProfiles` XMLs and the active `GUI_Current_Profile` from
@@ -145,9 +146,7 @@ pub fn parse_profile(xml: &str) -> Vec<ProfileOption> {
                 let value = match kind.as_str() {
                     "1" | "3" => OptionValue::Number(value.parse().unwrap_or(0.0)),
                     "2" => OptionValue::Bool(
-                        value != "0"
-                            && !value.eq_ignore_ascii_case("false")
-                            && !value.is_empty(),
+                        value != "0" && !value.eq_ignore_ascii_case("false") && !value.is_empty(),
                     ),
                     _ => OptionValue::Text(value),
                 };
@@ -262,8 +261,8 @@ pub fn parse_profile_versions_xml(xml: &str) -> Vec<ProfileVersionMigration> {
         let tag = element.split_whitespace().next().unwrap_or("");
         match depth {
             1 if !self_closing && (tag == "GUIProfileVersion" || tag == "Version") => {
-                current_version = xml_attr(element, "Version")
-                    .and_then(|v| v.trim().parse::<u32>().ok());
+                current_version =
+                    xml_attr(element, "Version").and_then(|v| v.trim().parse::<u32>().ok());
                 current_ops.clear();
             }
             2 if !self_closing && current_version.is_some() => {
@@ -374,7 +373,6 @@ pub fn migrate_profile_options(
     }
     version
 }
-
 
 /// Parse `/gfx/profiles/defaultProfiles.xml` `<Profile Filename="..." DisplayName="..."/>`
 /// entries into `(display_name, file_stem)` pairs.

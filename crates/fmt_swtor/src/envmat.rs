@@ -375,7 +375,9 @@ mod tests {
         assert_eq!(env.params2_f32(), Some([3.0, 4.5, 0.0, 1.0]));
         assert_eq!(
             env.blend_diffuse_dds().as_deref(),
-            Some("/resources/art/static/area/all_all/env/texture/all_env_underwater_barnacles_01_d.dds")
+            Some(
+                "/resources/art/static/area/all_all/env/texture/all_env_underwater_barnacles_01_d.dds"
+            )
         );
         let fake_dat = b"foo\0envmaterial_index|3|2|\0bar\0envmaterial_index|3|0|\0";
         assert_eq!(indices(fake_dat), vec![2, 0]);

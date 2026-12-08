@@ -178,7 +178,9 @@ impl Area {
                 let Some(suffix) = lower.strip_prefix("arrival_") else {
                     return false;
                 };
-                aliases.iter().any(|alias| suffix == *alias || suffix.starts_with(&format!("{alias}_")))
+                aliases
+                    .iter()
+                    .any(|alias| suffix == *alias || suffix.starts_with(&format!("{alias}_")))
             });
             if found.is_some() {
                 return found;

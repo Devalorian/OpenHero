@@ -55,7 +55,10 @@ pub fn play_ability_sounds(
         return;
     }
     let tune = viewer::tune::Music::current();
-    let ear = camera.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
+    let ear = camera
+        .single()
+        .map(|t| t.translation())
+        .unwrap_or(Vec3::ZERO);
     let mut count = playing.iter().count();
     for cue in cues {
         let Some((used, hit)) = sounds.by_ability.get(&cue.ability) else {

@@ -19,12 +19,12 @@ pub(super) fn translate_with(
         if digits > 0
             && let Ok(id) = tail[..digits].parse::<u32>()
         {
-            let (table, consumed_table) = if after.starts_with(':') {
-                let name_len = after[1..]
+            let (table, consumed_table) = if let Some(after_colon) = after.strip_prefix(':') {
+                let name_len = after_colon
                     .bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
                     .count();
-                let candidate = &after[1..1 + name_len];
+                let candidate = &after_colon[..name_len];
                 if candidate.is_empty() || candidate == "u" || candidate == "l" {
                     ("scaleform", 0)
                 } else {

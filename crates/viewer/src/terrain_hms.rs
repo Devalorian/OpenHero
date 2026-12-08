@@ -96,7 +96,9 @@ pub struct HmsTerrainMesh {
 }
 
 #[derive(Resource, Default)]
-struct UpgradedTerrain(std::collections::HashMap<AssetId<StandardMaterial>, Handle<HmsTerrainMaterial>>);
+struct UpgradedTerrain(
+    std::collections::HashMap<AssetId<StandardMaterial>, Handle<HmsTerrainMaterial>>,
+);
 
 impl crate::upgrades::ForgetMaterials for UpgradedTerrain {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
@@ -120,7 +122,10 @@ impl Plugin for HmsTerrainPlugin {
 
 fn upgrade_hms_terrain_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &HmsTerrainMesh), Added<HmsTerrainMesh>>,
+    query: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>, &HmsTerrainMesh),
+        Added<HmsTerrainMesh>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut terrains: ResMut<Assets<HmsTerrainMaterial>>,
     mut cache: ResMut<UpgradedTerrain>,

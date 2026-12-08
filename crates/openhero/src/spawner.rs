@@ -85,6 +85,7 @@ fn close(commands: &mut Commands, game: &mut Game) {
 /// The list's keys: typing filters it, the arrows and Page keys move, Enter
 /// places the chosen enemy and keeps the list open for another, and Esc
 /// clears the filter, then closes the list.
+#[allow(clippy::too_many_arguments)]
 pub fn keys(
     mut commands: Commands,
     picker: Option<ResMut<EnemyPicker>>,
@@ -115,14 +116,13 @@ pub fn keys(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         });
-        if *frames == 120 || (every > 0 && *frames > 120 && (*frames - 120) % every == 0) {
-            if let Some(record) = list
+        if (*frames == 120 || (every > 0 && *frames > 120 && (*frames - 120).is_multiple_of(every)))
+            && let Some(record) = list
                 .records
                 .iter()
                 .find(|r| words.iter().all(|w| r.to_lowercase().contains(w)))
-            {
-                commands.insert_resource(SpawnRequest(record.clone()));
-            }
+        {
+            commands.insert_resource(SpawnRequest(record.clone()));
         }
     }
     if open_request.is_some() {

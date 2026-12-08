@@ -15,8 +15,14 @@ fn main() {
     let tex = fmt_swtor::dds::read(&bytes).expect("decode");
     let mesh = &model.meshes[0];
     let piece = &mesh.pieces[piece_at];
-    println!("piece {piece_at}: {} faces from {}, material {:?}", piece.faces, piece.first_face, piece.material.and_then(|m| model.materials.get(m as usize)));
-    let tris = &mesh.indices[(piece.first_face as usize) * 3..((piece.first_face + piece.faces) as usize) * 3];
+    println!(
+        "piece {piece_at}: {} faces from {}, material {:?}",
+        piece.faces,
+        piece.first_face,
+        piece.material.and_then(|m| model.materials.get(m as usize))
+    );
+    let tris = &mesh.indices
+        [(piece.first_face as usize) * 3..((piece.first_face + piece.faces) as usize) * 3];
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
     let alpha = |u: f32, v: f32| {
         let (w, h) = (tex.width as f32, tex.height as f32);
@@ -37,7 +43,7 @@ fn main() {
     }
     // Also sample triangle centres, which sit inside the painted shape.
     let (mut c_hit, mut c_flip, mut c_n) = (0, 0, 0);
-    for t in tris.chunks_exact(3) {
+    for t in tris.as_chunks::<3>().0 {
         let uv = t.iter().fold([0.0f32; 2], |s, &i| {
             let u = mesh.vertices[i as usize].uv[0];
             [s[0] + u[0] / 3.0, s[1] + u[1] / 3.0]
@@ -48,5 +54,7 @@ fn main() {
     }
     println!("uv range {lo:?}..{hi:?}");
     println!("vertices on opaque texels: {hit}/{n} as stored, {hit_flip}/{n} v flipped");
-    println!("triangle centres on opaque texels: {c_hit}/{c_n} as stored, {c_flip}/{c_n} v flipped");
+    println!(
+        "triangle centres on opaque texels: {c_hit}/{c_n} as stored, {c_flip}/{c_n} v flipped"
+    );
 }

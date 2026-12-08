@@ -8,13 +8,19 @@ fn main() {
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
-    let (name, c) = catalog.find_conversation(&install, &a[0]).expect("conversation");
+    let (name, c) = catalog
+        .find_conversation(&install, &a[0])
+        .expect("conversation");
     let wanted: Vec<i64> = a[1..].iter().filter_map(|n| n.parse().ok()).collect();
     println!("{name}: stages {:?}", c.stages);
     if std::env::var_os("CNV_MARKS").is_some() {
         for stage in &c.stages {
             if let Some((name, st)) = catalog.stage(&install, stage) {
-                let marks: Vec<String> = st.marks.iter().map(|m| format!("{}({:?})", m.name, m.kind)).collect();
+                let marks: Vec<String> = st
+                    .marks
+                    .iter()
+                    .map(|m| format!("{}({:?})", m.name, m.kind))
+                    .collect();
                 println!("  stage {name}: {}", marks.join(" "));
             }
         }
@@ -25,7 +31,12 @@ fn main() {
     for g in &c.stage_groups {
         println!("  group {}: player {:?}", g.id, g.player);
         for (npc, m) in &g.npcs {
-            println!("    npc {} ({:?}) at {:?}", npc, catalog.name_by_id(&install, *npc), m);
+            println!(
+                "    npc {} ({:?}) at {:?}",
+                npc,
+                catalog.name_by_id(&install, *npc),
+                m
+            );
         }
     }
     for n in &c.nodes {
@@ -38,9 +49,19 @@ fn main() {
         if n.timelines.is_empty() {
             continue;
         }
-        println!("node {} -> {:?} speaker {:?} line {:?}", n.id, n.next, n.speaker, n.line.as_ref().map(|l| l.1));
+        println!(
+            "node {} -> {:?} speaker {:?} line {:?}",
+            n.id,
+            n.next,
+            n.speaker,
+            n.line.as_ref().map(|l| l.1)
+        );
         for (i, t) in n.timelines.iter().enumerate() {
-            let conds: Vec<String> = t.conditions.iter().map(|c| format!("{} {}", c.kind, c.arg)).collect();
+            let conds: Vec<String> = t
+                .conditions
+                .iter()
+                .map(|c| format!("{} {}", c.kind, c.arg))
+                .collect();
             println!("  track {i} [{}] {}", t.logic, conds.join(", "));
             for k in &t.keyframes {
                 for act in &k.actions {
@@ -49,7 +70,9 @@ fn main() {
                         fmt_swtor::cnv::ACTOR_LISTENER => "LISTENER".to_string(),
                         fmt_swtor::cnv::ACTOR_PLAYER => "PLAYER".to_string(),
                         0 => "-".to_string(),
-                        other => c.cast_fqn(other).map_or(other.to_string(), |s| s.rsplit('.').next().unwrap_or(s).to_string()),
+                        other => c.cast_fqn(other).map_or(other.to_string(), |s| {
+                            s.rsplit('.').next().unwrap_or(s).to_string()
+                        }),
                     };
                     println!(
                         "    {:6.2} {:28} {:50} {:22} {}{}",

@@ -181,7 +181,13 @@ impl Walk {
             motion,
             ..
         } = self;
-        collision.step_with_cast_state(body, motion, bevy_to_area(delta), dt, casting_or_channeling);
+        collision.step_with_cast_state(
+            body,
+            motion,
+            bevy_to_area(delta),
+            dt,
+            casting_or_channeling,
+        );
     }
 
     pub fn jump(&mut self) {
@@ -360,10 +366,8 @@ pub struct AreaMaterials {
     /// Prop materials whose textures are being decoded on a worker
     /// (`materials::decode_named_maps`), by name: the props wait, grey,
     /// instead of the frame decoding them.
-    pub decoding: std::collections::HashMap<
-        String,
-        bevy::tasks::Task<swtor_world::materials::Library>,
-    >,
+    pub decoding:
+        std::collections::HashMap<String, bevy::tasks::Task<swtor_world::materials::Library>>,
     /// Prop materials whose textures the library now holds.
     pub decoded: std::collections::HashSet<String>,
 }

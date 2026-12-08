@@ -326,12 +326,12 @@ fn styles_for(origin: usize) -> Vec<usize> {
     let order = |s: &Style| {
         let at = ORIGINS.iter().position(|x| x.key == s.origin).unwrap_or(0);
         // Its own first, then the others from the Empire's side round.
-        let from = if at == origin {
+
+        if at == origin {
             0
         } else {
             1 + (at + ORIGINS.len() - 4) % ORIGINS.len()
-        };
-        from
+        }
     };
     let mut list: Vec<usize> = (0..STYLES.len())
         .filter(|&i| {
@@ -394,7 +394,7 @@ fn data() -> &'static Data {
 }
 
 /// The creator string table's id for entry `n`.
-const CC_TABLE: u64 = 0x2f85a_0000_0000;
+const CC_TABLE: u64 = 0x0002_f85a_0000_0000;
 /// `dis` records: their short line's string id.
 const DIS_LINE: u64 = 0x4000_0044_b8f3_9070;
 /// `chrBackgroundTablePrototype`: its rows, and each row's name, picture
@@ -1810,6 +1810,7 @@ pub(crate) fn scene_tint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn film(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -2217,7 +2218,7 @@ pub(crate) fn script(
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
                 .observe(bevy::render::view::screenshot::save_to_disk(
-                    arg.to_string(),
+                    std::path::PathBuf::from(arg),
                 ));
             *until = now + 0.25;
         }
@@ -2366,6 +2367,7 @@ const PREVIEW_TARGET: play::EntityId = play::EntityId(u32::MAX / 2 + 7);
 /// How far in front of the character it stands, in metres.
 const PREVIEW_REACH: f32 = 5.0;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn preview(
     mut commands: Commands,
     screen: Option<Res<creator::CreatorScreen>>,

@@ -197,7 +197,11 @@ fn points<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Vec<(f32, T)> {
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 /// The value at `distance`, interpolated between the nearest points and held
@@ -211,7 +215,11 @@ fn plot<T: Copy>(points: &[(f32, T)], distance: f32, mix: impl Fn(T, T, f32) -> 
         let (d0, v0) = pair[0];
         let (d1, v1) = pair[1];
         if distance <= d1 {
-            let t = if d1 > d0 { (distance - d0) / (d1 - d0) } else { 1.0 };
+            let t = if d1 > d0 {
+                (distance - d0) / (d1 - d0)
+            } else {
+                1.0
+            };
             return Some(mix(v0, v1, t));
         }
     }
@@ -223,7 +231,11 @@ mod tests {
     use super::*;
 
     fn row(k: &str, v: &str) -> Value {
-        Value::List(vec![Value::Str(k.into()), Value::Str(v.into()), Value::Str(String::new())])
+        Value::List(vec![
+            Value::Str(k.into()),
+            Value::Str(v.into()),
+            Value::Str(String::new()),
+        ])
     }
 
     #[test]
@@ -236,7 +248,10 @@ mod tests {
                 row("PositionCameraCU", "0.025, -0.001, 0.1"),
                 row("PositionCameraOTS", "-0.087 ,0, -5.15"),
                 row("PlotPointsFOVCameraOTS", "2 = 14.8; 3 = 13.8; 4 = 15.2"),
-                row("PlotPointsTargetCameraTS", "1.7 = -0.05, 0.075, 0.075; 2 = -0.05, 0.065, 0.103"),
+                row(
+                    "PlotPointsTargetCameraTS",
+                    "1.7 = -0.05, 0.075, 0.075; 2 = -0.05, 0.065, 0.103",
+                ),
                 row("DebugMode", "FALSE"),
             ]),
         }];
@@ -252,6 +267,6 @@ mod tests {
         let ts = t.rule_for_preset("TWO_SHOT").unwrap();
         let at = ts.target_at(1.85).unwrap();
         assert!((at[1] - 0.07).abs() < 1e-4 && (at[2] - 0.089).abs() < 1e-4);
-        assert!(t.shots.get("DEBUGMODE").is_none());
+        assert!(!t.shots.contains_key("DEBUGMODE"));
     }
 }

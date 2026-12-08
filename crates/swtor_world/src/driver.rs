@@ -1039,34 +1039,38 @@ impl<K: Copy + Eq + std::hash::Hash, A: Copy> Pending<K, A> {
         // so this frame's time comes off them.
         let strikes = std::mem::take(&mut self.strikes);
         let lands = |by: &K| strikes.get(by).copied().flatten().unwrap_or(HIT_DELAY);
-        self.waiting.retain_mut(|(who, ask, wait, seen)| match *wait {
-            Wait::Strike(by) if *seen => {
-                *wait = Wait::Seconds(lands(&by));
-                true
-            }
-            Wait::Meet(by) if *seen => {
-                asked.push((*who, *ask, Some((lands(&by) - frame).max(0.0))));
-                false
-            }
-            _ => true,
-        });
         self.waiting
-            .extend(new.into_iter().map(|(who, ask, wait)| (who, ask, wait, false)));
-        self.waiting.retain_mut(|(who, ask, wait, seen)| match wait {
-            Wait::Strike(_) | Wait::Meet(_) => {
-                *seen = true;
-                true
-            }
-            Wait::Seconds(left) => {
-                *left -= frame;
-                if *left <= 0.0 {
-                    asked.push((*who, *ask, None));
-                    false
-                } else {
+            .retain_mut(|(who, ask, wait, seen)| match *wait {
+                Wait::Strike(by) if *seen => {
+                    *wait = Wait::Seconds(lands(&by));
                     true
                 }
-            }
-        });
+                Wait::Meet(by) if *seen => {
+                    asked.push((*who, *ask, Some((lands(&by) - frame).max(0.0))));
+                    false
+                }
+                _ => true,
+            });
+        self.waiting.extend(
+            new.into_iter()
+                .map(|(who, ask, wait)| (who, ask, wait, false)),
+        );
+        self.waiting
+            .retain_mut(|(who, ask, wait, seen)| match wait {
+                Wait::Strike(_) | Wait::Meet(_) => {
+                    *seen = true;
+                    true
+                }
+                Wait::Seconds(left) => {
+                    *left -= frame;
+                    if *left <= 0.0 {
+                        asked.push((*who, *ask, None));
+                        false
+                    } else {
+                        true
+                    }
+                }
+            });
         asked
     }
 }
@@ -1419,7 +1423,11 @@ mod tests {
         let mut pending: Pending<u32, &str> = Pending::default();
         // Frame 1: the hit arrives. The attacker, body 1, starts its swing
         // this frame, and the swing's blow lands 0.27 s in.
-        assert!(pending.due(vec![(2, "hurt", Wait::Strike(1))], 0.016).is_empty());
+        assert!(
+            pending
+                .due(vec![(2, "hurt", Wait::Strike(1))], 0.016)
+                .is_empty()
+        );
         pending.strike(1, Some(0.27));
         // Frames 2 on: the reaction counts down from the frame the swing
         // started, and is due once 0.27 s have passed.
@@ -1436,9 +1444,14 @@ mod tests {
     #[test]
     fn a_blow_with_no_swing_waits_the_plain_delay() {
         let mut pending: Pending<u32, &str> = Pending::default();
-        assert!(pending
-            .due(vec![(2, "hurt", Wait::Strike(9)), (3, "now", Wait::Seconds(0.0))], 0.016)
-            .contains(&(3, "now", None)));
+        assert!(
+            pending
+                .due(
+                    vec![(2, "hurt", Wait::Strike(9)), (3, "now", Wait::Seconds(0.0))],
+                    0.016
+                )
+                .contains(&(3, "now", None))
+        );
         let mut waited = 0.0;
         let mut due = Vec::new();
         while due.is_empty() && waited < 1.0 {
@@ -1464,7 +1477,11 @@ mod tests {
         let mut pending: Pending<u32, &str> = Pending::default();
         // Frame 1: the defended attack arrives, and the attacker starts a
         // swing whose blow lands 0.27 s in.
-        assert!(pending.due(vec![(2, "defend", Wait::Meet(1))], 0.016).is_empty());
+        assert!(
+            pending
+                .due(vec![(2, "defend", Wait::Meet(1))], 0.016)
+                .is_empty()
+        );
         pending.strike(1, Some(0.27));
         // Frame 2: the defence is due at once, with the time left.
         let due = pending.due(Vec::new(), 0.016);
@@ -1490,7 +1507,11 @@ mod tests {
         );
         assert!(d.defence_waiting());
         let early = run(&mut d, 0.1, Motion::default(), &s);
-        assert!(early.upper.is_none_or(|l| l.clip != "cb_saber_parry_high_right_1"));
+        assert!(
+            early
+                .upper
+                .is_none_or(|l| l.clip != "cb_saber_parry_high_right_1")
+        );
         let later = run(&mut d, 0.2, Motion::default(), &s);
         assert_eq!(later.upper.unwrap().clip, "cb_saber_parry_high_right_1");
         // A body in the middle of its own swing lets the defence go.
@@ -1499,7 +1520,14 @@ mod tests {
             &s,
             &lengths,
         );
-        d.request(Request::Defend { clip: parry, after: 0.0 }, &s, &lengths);
+        d.request(
+            Request::Defend {
+                clip: parry,
+                after: 0.0,
+            },
+            &s,
+            &lengths,
+        );
         let pose = run(&mut d, 0.1, Motion::default(), &s);
         assert_eq!(pose.upper.unwrap().clip, "cb_test_swing");
         assert!(!d.defence_waiting());
@@ -1512,9 +1540,18 @@ mod tests {
         d.request(Request::EnterCombat, &s, &lengths);
         run(&mut d, 2.0, Motion::default(), &s);
         d.request(Request::Hurt { crit: false }, &s, &lengths);
-        let hurt = run(&mut d, 0.05, Motion::default(), &s).upper.map(|l| l.clip);
+        let hurt = run(&mut d, 0.05, Motion::default(), &s)
+            .upper
+            .map(|l| l.clip);
         let parry = ActionClip::once("cb_saber_parry_high_right_1", 1.0);
-        d.request(Request::Defend { clip: parry, after: 0.0 }, &s, &lengths);
+        d.request(
+            Request::Defend {
+                clip: parry,
+                after: 0.0,
+            },
+            &s,
+            &lengths,
+        );
         let pose = run(&mut d, 0.05, Motion::default(), &s);
         if hurt.is_some() {
             assert_eq!(pose.upper.unwrap().clip, "cb_saber_parry_high_right_1");
@@ -1568,10 +1605,16 @@ mod tests {
         assert!(d.in_saber_lock());
         let p1 = run(&mut d, 0.2, Motion::default(), &s);
         assert!(p1.locked);
-        assert_eq!(p1.full.as_ref().unwrap().clip, "cb_saber_lock_start_a_right_1");
+        assert_eq!(
+            p1.full.as_ref().unwrap().clip,
+            "cb_saber_lock_start_a_right_1"
+        );
         d.request(Request::BreakSaberLock, &s, &lengths);
         assert!(!d.in_saber_lock());
         let p2 = run(&mut d, 0.1, Motion::default(), &s);
-        assert_eq!(p2.full.as_ref().unwrap().clip, "cb_saber_lock_end_a_right_1");
+        assert_eq!(
+            p2.full.as_ref().unwrap().clip,
+            "cb_saber_lock_end_a_right_1"
+        );
     }
 }

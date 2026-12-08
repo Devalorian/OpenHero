@@ -101,7 +101,7 @@ impl MaterialExtension for AnimatedUvExt {
             (Mesh::ATTRIBUTE_UV_1, 3, "AUV_UV1"),
             (ATTRIBUTE_UV_2, 4, "AUV_UV2"),
         ] {
-            if layout.0.contains(attribute.clone()) {
+            if layout.0.contains(attribute) {
                 attributes.push(attribute.at_shader_location(location));
                 defs.push(def);
             }

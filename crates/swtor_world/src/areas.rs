@@ -89,6 +89,7 @@ pub struct ParsedArea {
     pub area_id: String,
     pub area_bytes: Vec<u8>,
     pub area: Area,
+    #[allow(clippy::type_complexity)]
     pub rooms: Vec<(String, Option<Result<Vec<area::Instance>, String>>)>,
     /// Environment / lighting scheme name read from section 2 of each
     /// `{room}.dat`, in the same order as `rooms`.
@@ -566,7 +567,7 @@ pub fn taxi_points_from_notes(notes: &[fmt_swtor::mapnotes::MapNote]) -> Vec<Tax
             rotation: note.rotation.unwrap_or([0.0; 3]),
         });
     }
-    points.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    points.sort_by_key(|a| a.name.to_ascii_lowercase());
     points
 }
 

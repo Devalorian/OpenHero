@@ -316,7 +316,7 @@ pub fn read_slices(text: &str) -> Result<Vec<(&str, Slice)>, String> {
                     "line {line_number}: `{word}` is not a number of texels"
                 ));
             };
-            if !(value >= 0.0) || !value.is_finite() {
+            if value < 0.0 || !value.is_finite() {
                 return Err(format!(
                     "line {line_number}: `{word}` is not a number of texels"
                 ));

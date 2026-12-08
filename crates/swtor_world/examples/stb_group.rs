@@ -30,7 +30,13 @@ fn main() -> Result<(), String> {
     for group in groups.into_iter().take(40) {
         println!("== group {group:#x}");
         for e in entries.iter().filter(|e| e.id >> 32 == group) {
-            println!("{:#018x} {:?} {}: {}", e.id, e.flags, e.value, e.text.replace('\n', " / "));
+            println!(
+                "{:#018x} {:?} {}: {}",
+                e.id,
+                e.flags,
+                e.value,
+                e.text.replace('\n', " / ")
+            );
         }
     }
     Ok(())

@@ -12,32 +12,64 @@ fn main() {
     println!("{spec:#?}");
     for path in spec.skeleton_path().into_iter() {
         let found = install.read(&path).and_then(|b| b.ok());
-        println!("skeleton {path}: {}", found.as_ref().map_or("-".to_string(), |b| format!("{} bytes", b.len())));
+        println!(
+            "skeleton {path}: {}",
+            found
+                .as_ref()
+                .map_or("-".to_string(), |b| format!("{} bytes", b.len()))
+        );
         if let Some(b) = found
             && let Ok(model) = fmt_swtor::gr2::read(&b)
         {
             for (i, b) in model.skeleton.iter().enumerate().take(8) {
-                println!("  bone {i} {} parent {:?} local {:?}", b.name, b.parent, b.local);
+                println!(
+                    "  bone {i} {} parent {:?} local {:?}",
+                    b.name, b.parent, b.local
+                );
             }
         }
     }
     if let Some(mesh) = spec.parts.get("Mesh") {
-        let path = format!("/resources/{}", mesh.replace('\\', "/").trim_start_matches('/'));
+        let path = format!(
+            "/resources/{}",
+            mesh.replace('\\', "/").trim_start_matches('/')
+        );
         let found = install.read(&path).and_then(|b| b.ok());
-        println!("mesh {path}: {}", found.as_ref().map_or("-".to_string(), |b| format!("{} bytes", b.len())));
+        println!(
+            "mesh {path}: {}",
+            found
+                .as_ref()
+                .map_or("-".to_string(), |b| format!("{} bytes", b.len()))
+        );
         if let Some(b) = found
             && let Ok(model) = fmt_swtor::gr2::read(&b)
         {
-            println!("  {} meshes, materials {:?}", model.meshes.len(), model.materials);
+            println!(
+                "  {} meshes, materials {:?}",
+                model.meshes.len(),
+                model.materials
+            );
             for m in &model.meshes {
-                println!("    mesh {} verts {} bones {:?}", m.name, m.vertices.len(), m.bones.iter().take(8).collect::<Vec<_>>());
+                println!(
+                    "    mesh {} verts {} bones {:?}",
+                    m.name,
+                    m.vertices.len(),
+                    m.bones.iter().take(8).collect::<Vec<_>>()
+                );
                 let mut lo = [f32::MAX; 3];
                 let mut hi = [f32::MIN; 3];
                 let mut by_bone: std::collections::BTreeMap<String, usize> = Default::default();
                 for v in &m.vertices {
-                    for k in 0..3 { lo[k] = lo[k].min(v.position[k]); hi[k] = hi[k].max(v.position[k]); }
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v.position[k]);
+                        hi[k] = hi[k].max(v.position[k]);
+                    }
                     for (b, w) in v.bones.iter().zip(v.weights) {
-                        if w > 0.5 { *by_bone.entry(m.bones.get(*b as usize).cloned().unwrap_or_default()).or_default() += 1; }
+                        if w > 0.5 {
+                            *by_bone
+                                .entry(m.bones.get(*b as usize).cloned().unwrap_or_default())
+                                .or_default() += 1;
+                        }
                     }
                 }
                 println!("    bounds {lo:?} .. {hi:?}");
@@ -61,11 +93,28 @@ fn main() {
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 clip.name_bones(&refs);
             }
-            println!("  length {:.2} s, {} bones, names {:?}", clip.length, clip.bones.len(), clip.bones.iter().take(6).map(|b| b.name.clone()).collect::<Vec<_>>());
+            println!(
+                "  length {:.2} s, {} bones, names {:?}",
+                clip.length,
+                clip.bones.len(),
+                clip.bones
+                    .iter()
+                    .take(6)
+                    .map(|b| b.name.clone())
+                    .collect::<Vec<_>>()
+            );
             for t in [0.0, 2.0, 4.0, 7.0, 9.0, clip.length] {
                 let pose = clip.pose_at(t);
-                for (i, b) in clip.bones.iter().enumerate().filter(|(_, b)| b.name.as_deref() == Some("Root")) {
-                    println!("    t {t:.2} {:?}: rot {:?} pos {:?}", b.name, pose[i].0, pose[i].1);
+                for (i, b) in clip
+                    .bones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.name.as_deref() == Some("Root"))
+                {
+                    println!(
+                        "    t {t:.2} {:?}: rot {:?} pos {:?}",
+                        b.name, pose[i].0, pose[i].1
+                    );
                 }
             }
         }

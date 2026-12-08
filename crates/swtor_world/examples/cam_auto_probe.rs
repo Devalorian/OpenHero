@@ -14,10 +14,19 @@ fn show(v: &fmt_swtor::gom::fields::Value, depth: usize) -> String {
             .iter()
             .map(|f| format!("\n{pad}  {:016x} = {}", f.id, show(&f.value, depth + 1)))
             .collect(),
-        Value::List(items) => items.iter().map(|i| format!("\n{pad}  - {}", show(i, depth + 1))).collect(),
+        Value::List(items) => items
+            .iter()
+            .map(|i| format!("\n{pad}  - {}", show(i, depth + 1)))
+            .collect(),
         Value::Map(entries) => entries
             .iter()
-            .map(|(k, v)| format!("\n{pad}  [{}] => {}", show(k, depth + 1), show(v, depth + 1)))
+            .map(|(k, v)| {
+                format!(
+                    "\n{pad}  [{}] => {}",
+                    show(k, depth + 1),
+                    show(v, depth + 1)
+                )
+            })
             .collect(),
         other => format!("{other:?}"),
     }

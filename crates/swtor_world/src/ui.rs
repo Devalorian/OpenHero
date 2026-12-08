@@ -872,7 +872,10 @@ mod profile_tests {
         assert!(!player.enabled, "enabled 0 means the element is off");
         let bar = &elements[1];
         assert_eq!(bar.name, "QuickBar1");
-        assert!((bar.scale - 1.0).abs() < 1e-6, "a field left out keeps its default");
+        assert!(
+            (bar.scale - 1.0).abs() < 1e-6,
+            "a field left out keeps its default"
+        );
         assert!((bar.alpha - 100.0).abs() < 1e-6);
         assert!(bar.enabled);
     }
@@ -906,7 +909,10 @@ mod profile_tests {
         let text = "<GUIProfile Version=\"5\">\r\n\t<ChatPanel_1>\r\n\t\t<anchorAlignment Type=\"3\" Value=\"1.000000\" />\r\n\t\t<anchorOffsetX Type=\"3\" Value=\"340.000000\" />\r\n\t\t<anchorOffsetY Type=\"3\" Value=\"12.000000\" />\r\n\t\t<width Type=\"3\" Value=\"400.000000\" />\r\n\t\t<height Type=\"3\" Value=\"200.000000\" />\r\n\t</ChatPanel_1>\r\n\t<MissionTracker>\r\n\t\t<anchorAlignment Type=\"3\" Value=\"4.000000\" />\r\n\t\t<Height Type=\"3\" Value=\"500.000000\" />\r\n\t</MissionTracker>\r\n</GUIProfile>\r\n";
         let elements = read_profile(text).expect("the sample reads");
         let chat = &elements[0];
-        assert_eq!(chat.x, 340.0, "a chat panel spells its x offset the other way");
+        assert_eq!(
+            chat.x, 340.0,
+            "a chat panel spells its x offset the other way"
+        );
         assert_eq!(chat.y, 12.0);
         assert_eq!(chat.width, 400.0);
         assert_eq!(chat.height, 200.0);
@@ -925,19 +931,45 @@ mod profile_tests {
             element.y = y;
             element.place(screen)
         };
-        let close = |a: (f32, f32), b: (f32, f32)| {
-            (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
-        };
-        assert!(close(at(8, -245.0, -41.0), (715.0, 1039.0)), "the player's frame");
-        assert!(close(at(8, 245.0, -41.0), (1205.0, 1039.0)), "the target's frame");
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert!(
+            close(at(8, -245.0, -41.0), (715.0, 1039.0)),
+            "the player's frame"
+        );
+        assert!(
+            close(at(8, 245.0, -41.0), (1205.0, 1039.0)),
+            "the target's frame"
+        );
         assert!(close(at(4, -0.5, 0.0), (1919.5, 0.0)), "the minimap");
-        assert!(close(at(5, -0.6, -0.6), (1919.4, 1079.4)), "the utility bar");
-        assert!(close(at(1, 20.0, 269.5), (20.0, 269.5)), "the social notifications");
-        assert!(close(at(3, 0.0, -40.3), (0.0, 499.7)), "the third party frame");
-        assert!(close(at(6, 27.0, 0.0), (1947.0, 540.0)), "right edge, middle");
+        assert!(
+            close(at(5, -0.6, -0.6), (1919.4, 1079.4)),
+            "the utility bar"
+        );
+        assert!(
+            close(at(1, 20.0, 269.5), (20.0, 269.5)),
+            "the social notifications"
+        );
+        assert!(
+            close(at(3, 0.0, -40.3), (0.0, 499.7)),
+            "the third party frame"
+        );
+        assert!(
+            close(at(6, 27.0, 0.0), (1947.0, 540.0)),
+            "right edge, middle"
+        );
         assert!(close(at(7, 0.0, 44.0), (960.0, 44.0)), "the phase label");
-        assert!(close(at(2, 108.0, -200.0), (108.0, 880.0)), "the fourth action bar");
-        assert!(close(at(3, 0.0, 95.4), (0.0, 635.4)), "the second party frame");
-        assert!(close(at(6, -1.1, 27.0), (1918.9, 567.0)), "the achievement tracker");
+        assert!(
+            close(at(2, 108.0, -200.0), (108.0, 880.0)),
+            "the fourth action bar"
+        );
+        assert!(
+            close(at(3, 0.0, 95.4), (0.0, 635.4)),
+            "the second party frame"
+        );
+        assert!(
+            close(at(6, -1.1, 27.0), (1918.9, 567.0)),
+            "the achievement tracker"
+        );
     }
 }

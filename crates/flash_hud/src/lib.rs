@@ -64,7 +64,6 @@ use ruffle_render_wgpu::backend::{
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::TextureTarget;
 
-pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use bridge::{
     FORWARDED, decode_hyperlink_aux, decode_hyperlink_format, decode_hyperlink_payload,
 };
@@ -72,6 +71,7 @@ pub use front_end::{
     CHARACTER_CREATE_ROOT, CHARACTER_SELECT_ROOT, FrontEnd, HUD_ROOT, Typing, clear_answerer,
     multiply_tint, set_answer, set_answerer, set_front_end, use_root,
 };
+pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use options::OpenHeroOptions;
 pub use thread::{Frame, HudThread, Status};
 
@@ -458,12 +458,7 @@ impl FlashHud {
     }
 
     fn advance(&mut self) {
-        let pending_vars: Vec<_> = self
-            .bridge
-            .borrow_mut()
-            .pending_var_sets
-            .drain(..)
-            .collect();
+        let pending_vars: Vec<_> = std::mem::take(&mut self.bridge.borrow_mut().pending_var_sets);
         if !pending_vars.is_empty()
             && let Ok(mut player) = self.player.lock()
         {
@@ -531,12 +526,8 @@ impl FlashHud {
                     });
                 }
             }
-            let pending_opts: Vec<_> = self
-                .bridge
-                .borrow_mut()
-                .pending_gui_options
-                .drain(..)
-                .collect();
+            let pending_opts: Vec<_> =
+                std::mem::take(&mut self.bridge.borrow_mut().pending_gui_options);
             for (bucket, opt, val) in pending_opts {
                 self.call(
                     PROFILE_MANAGER,
@@ -780,10 +771,7 @@ impl FlashHud {
                 if out.len() >= 200 || depth > 14 || !d.visible() {
                     return;
                 }
-                let name = d
-                    .name()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
+                let name = d.name().map(|n| n.to_string()).unwrap_or_default();
                 let path = if prefix.is_empty() {
                     name.clone()
                 } else if name.is_empty() {
@@ -797,7 +785,10 @@ impl FlashHud {
                 let width = (b.x_max - b.x_min).to_pixels().max(0.0);
                 let height = (b.y_max - b.y_min).to_pixels().max(0.0);
 
-                let text = d.as_edit_text().map(|et| et.text().to_string()).filter(|t| !t.trim().is_empty());
+                let text = d
+                    .as_edit_text()
+                    .map(|et| et.text().to_string())
+                    .filter(|t| !t.trim().is_empty());
                 let clickable = d.as_movie_clip().is_some_and(|m| {
                     m.is_button_mode(ctx) || m.has_press_handler(ctx) || m.forced_button_mode()
                 }) || d.as_avm1_button().is_some();
@@ -892,7 +883,11 @@ impl FlashHud {
             let (value, serialized) = match option.value {
                 OptionValue::Bool(b) => (
                     Value::Bool(b),
-                    if b { "true".to_string() } else { "false".to_string() },
+                    if b {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    },
                 ),
                 OptionValue::Number(n) => (Value::Number(n), format!("{n}")),
                 OptionValue::Text(t) => (Value::String(t.clone()), t),
@@ -944,9 +939,7 @@ impl FlashHud {
     /// when the player is solo so they do not stack in the top-left corner.
     fn hide_empty_party_frames(&mut self) {
         if let Ok(mut player) = self.player.lock() {
-            player.mutate_with_update_context(
-                ruffle_core::external::hide_avm1_empty_party_frames,
-            );
+            player.mutate_with_update_context(ruffle_core::external::hide_avm1_empty_party_frames);
         }
         self.dispatch("onGroupCompositionChanged", vec![Value::List(Vec::new())]);
     }
@@ -1249,8 +1242,7 @@ impl FlashHud {
     }
 
     fn dispatch(&mut self, name: &str, args: Vec<Value>) {
-        static FLASH_CALLS_FILTER: std::sync::OnceLock<Option<String>> =
-            std::sync::OnceLock::new();
+        static FLASH_CALLS_FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         if let Some(want) = FLASH_CALLS_FILTER
             .get_or_init(|| {
                 std::env::var("OPENHERO_FLASH_CALLS")
@@ -1332,9 +1324,7 @@ impl FlashHud {
     /// Draw the HUD directly onto the shared GPU device and blit it into a
     /// straight-alpha `Rgba8UnormSrgb` texture ready for the host UI.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
-    pub fn render_to_gpu(
-        &mut self,
-    ) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
+    pub fn render_to_gpu(&mut self) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
         let blitter = self.gpu_blitter.as_mut()?;
         let mut player = self.player.lock().ok()?;
         if !player.needs_render() {
@@ -1379,7 +1369,10 @@ impl FlashHud {
 /// SWF as a Ruffle device font. SWTOR's interface movies hold empty 0-glyph
 /// font stubs and expect Scaleform's `FontLib` (`swtor_fonts.gfx`) to supply
 /// the outlines; Ruffle resolves those stubs through its device-font table.
-pub(crate) fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
+pub(crate) fn register_font_library(
+    player: &mut Player,
+    swf_bytes: &[u8],
+) -> Result<usize, String> {
     let buf = swf::decompress_swf(swf_bytes).map_err(|e| e.to_string())?;
     let parsed = swf::parse_swf(&buf).map_err(|e| e.to_string())?;
     let encoding = swf::SwfStr::encoding_for_version(parsed.header.version());

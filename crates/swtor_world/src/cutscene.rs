@@ -37,7 +37,11 @@ pub struct PlacedStage {
 /// (`as_stand_typing_loop`, `po_kneel_idle`, `mv_landed_idle`). Every other
 /// clip plays once and holds or eases back as its kind does.
 pub fn clip_loops(action: &str) -> bool {
-    let leaf = action.rsplit('.').next().unwrap_or(action).to_ascii_lowercase();
+    let leaf = action
+        .rsplit('.')
+        .next()
+        .unwrap_or(action)
+        .to_ascii_lowercase();
     leaf.contains("loop") || leaf.contains("idle")
 }
 
@@ -480,6 +484,7 @@ pub const DEFAULT_HEAD_HEIGHT: f32 = 1.73;
 /// `partner_head` are each head's height above its actor's feet. Returns
 /// `None` when the table has no rule for the preset, or when a rule's offset
 /// is longer than 10 m, which only a typo in the table gives.
+#[allow(clippy::too_many_arguments)]
 pub fn table_camera_shot(
     table: &crate::camera_table::CameraTable,
     preset: &str,
@@ -528,7 +533,11 @@ pub fn table_camera_shot(
     }
     .clamp(10.0, 75.0);
     let head = |pose: ActorPose, height: f32| {
-        [pose.position[0], pose.position[1] + height, pose.position[2]]
+        [
+            pose.position[0],
+            pose.position[1] + height,
+            pose.position[2],
+        ]
     };
     // An offset from `anchor`: across (`v[0]`), down (`v[1]`) and toward the
     // other actor (`v[2]`), along `forward` and `across`.
@@ -542,7 +551,12 @@ pub fn table_camera_shot(
     let speaker = head(subject, subject_head);
     let eye = if preset == "OVER_THE_SHOULDER" {
         // Placed from the listener's head, facing the speaker.
-        place(head(partner, partner_head), (-fx, -fz), (-sx, -sz), position)
+        place(
+            head(partner, partner_head),
+            (-fx, -fz),
+            (-sx, -sz),
+            position,
+        )
     } else {
         place(speaker, (fx, fz), (sx, sz), position)
     };
@@ -718,7 +732,10 @@ impl Default for Playback {
 impl Playback {
     /// The playback an action's parameters ask for.
     pub fn of(action: &fmt_swtor::cnv::TimelineAction) -> Self {
-        let speed = action.param_f32("speed").filter(|s| *s > 0.0).unwrap_or(1.0);
+        let speed = action
+            .param_f32("speed")
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0);
         Playback {
             start: action.param_f32("start").unwrap_or(0.0).max(0.0),
             end: action.param_f32("end").filter(|e| *e > 0.0),
@@ -838,16 +855,29 @@ pub enum CutsceneEvent {
     },
     /// A Wwise sound event to start (`Play SFX`, `Play SFX From Camera`,
     /// `Start Looping Sound`) or, with `stop`, to stop (`Stop Looping Sound`).
-    Sound { event: String, stop: bool },
+    Sound {
+        event: String,
+        stop: bool,
+    },
     /// An effect spec (`fxtest/fxtest_jfoote_agentship_takeoff_effects`) to
     /// start on an actor (`Play VFX`, `Play Targeted VFX`) or, with `stop`,
     /// to stop there (`Stop Character VFX`).
-    Effect { target: ActorTarget, fx: String, stop: bool },
+    Effect {
+        target: ActorTarget,
+        fx: String,
+        stop: bool,
+    },
     /// An effect script (`epp.cine.blasters.blaster_rifle_straight_shot`)
     /// run on an actor (`Play Appearance`): its effects, sounds and shakes.
-    Appearance { target: ActorTarget, script: String },
+    Appearance {
+        target: ActorTarget,
+        script: String,
+    },
     /// An actor drawn at a scale (`Scale Actor`; 0 makes it vanish).
-    ScaleActor { target: ActorTarget, scale: f32 },
+    ScaleActor {
+        target: ActorTarget,
+        scale: f32,
+    },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -1171,7 +1201,8 @@ impl Director {
                 // arrival puts three padawans and Derrin Weller on four.
                 let mut primary_placed = false;
                 for (npc, nm) in &group.npcs {
-                    let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) else {
+                    let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark))
+                    else {
                         continue;
                     };
                     if self.active_stage.is_none() {
@@ -1179,7 +1210,9 @@ impl Director {
                     }
                     let target = match self.group_target(*npc) {
                         Some(target) => target,
-                        None if !primary_placed && self.group_npcs.is_empty() => ActorTarget::PrimaryNpc,
+                        None if !primary_placed && self.group_npcs.is_empty() => {
+                            ActorTarget::PrimaryNpc
+                        }
                         None => continue,
                     };
                     if target == ActorTarget::PrimaryNpc {
@@ -1208,8 +1241,17 @@ impl Director {
                 .keyframes
                 .iter()
                 .flat_map(|k| &k.actions)
-                .filter(|a| matches!(a.kind.as_str(), "Set Camera" | "Set Mark" | "Move Camera To Mark"))
-                .find_map(|a| a.arg.split_once(':').map(|(stage, _)| stage.trim().to_string()))
+                .filter(|a| {
+                    matches!(
+                        a.kind.as_str(),
+                        "Set Camera" | "Set Mark" | "Move Camera To Mark"
+                    )
+                })
+                .find_map(|a| {
+                    a.arg
+                        .split_once(':')
+                        .map(|(stage, _)| stage.trim().to_string())
+                })
                 .filter(|stage| self.stage(stage).is_some());
         } else {
             self.node_duration = 0.0;
@@ -1528,7 +1570,14 @@ impl Director {
                     .or_else(|| action.param_f32("time"));
                 let (move_dur, move_ease, rot_dur, rot_ease, fov_dur, fov_ease) =
                     if let Some(d) = explicit {
-                        (d, Easing::EaseInOut, d, Easing::EaseInOut, d, Easing::EaseInOut)
+                        (
+                            d,
+                            Easing::EaseInOut,
+                            d,
+                            Easing::EaseInOut,
+                            d,
+                            Easing::EaseInOut,
+                        )
                     } else {
                         let is_set = action.kind == "Set Camera";
                         let move_on = if is_set {
@@ -1647,9 +1696,8 @@ impl Director {
                         self.npc_pose = pose;
                         self.mark_overridden = true;
                     }
-                    ActorTarget::CastNpc(_)
-                    | ActorTarget::Party(_)
-                    | ActorTarget::Companion(_) => {}
+                    ActorTarget::CastNpc(_) | ActorTarget::Party(_) | ActorTarget::Companion(_) => {
+                    }
                 }
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
@@ -1731,10 +1779,12 @@ impl Director {
                     })
                 }
             }
-            "Play SFX" | "Play SFX From Camera" | "Start Looping Sound" => Some(CutsceneEvent::Sound {
-                event: action.arg.trim().to_string(),
-                stop: false,
-            }),
+            "Play SFX" | "Play SFX From Camera" | "Start Looping Sound" => {
+                Some(CutsceneEvent::Sound {
+                    event: action.arg.trim().to_string(),
+                    stop: false,
+                })
+            }
             "Stop Looping Sound" => Some(CutsceneEvent::Sound {
                 event: action.arg.trim().to_string(),
                 stop: true,
@@ -1762,10 +1812,17 @@ impl Director {
                 target: self.resolve_target(action.actor),
                 weapon: Weapon::None,
             }),
-            "Scale Actor" => action.arg.trim().parse::<f32>().ok().map(|scale| CutsceneEvent::ScaleActor {
-                target: self.resolve_target(action.actor),
-                scale: scale.max(0.0),
-            }),
+            "Scale Actor" => {
+                action
+                    .arg
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .map(|scale| CutsceneEvent::ScaleActor {
+                        target: self.resolve_target(action.actor),
+                        scale: scale.max(0.0),
+                    })
+            }
             "Start Custom Camera Shake" => Some(CutsceneEvent::CameraShake {
                 preset: "custom".into(),
                 intensity: action.param_f32("magnitude").unwrap_or(0.3).max(0.0),
@@ -1782,11 +1839,13 @@ impl Director {
                 self.fade.start(to_black, seconds);
                 Some(CutsceneEvent::Fade { to_black, seconds })
             }
-            "Play VFX" | "Play Targeted VFX" | "Stop Character VFX" => Some(CutsceneEvent::Effect {
-                target: self.resolve_target(action.actor),
-                fx: action.arg.trim().to_string(),
-                stop: action.kind == "Stop Character VFX",
-            }),
+            "Play VFX" | "Play Targeted VFX" | "Stop Character VFX" => {
+                Some(CutsceneEvent::Effect {
+                    target: self.resolve_target(action.actor),
+                    fx: action.arg.trim().to_string(),
+                    stop: action.kind == "Stop Character VFX",
+                })
+            }
             "Play Camera Shake" => {
                 let preset = action.arg.trim().to_string();
                 let intensity = action.param_f32("intensity").unwrap_or(0.15).max(0.0);
@@ -2475,7 +2534,9 @@ mod tests {
         // clip plays once from its start at its own speed.
         assert_eq!(Playback::of(&action("blendTime=0.00;")).blend, None);
         assert_eq!(Playback::of(&action("")), Playback::default());
-        let snap = Playback::of(&action("overridePositionX=0.015;overridePositionZ=0.02;overrideRotationY=-2;"));
+        let snap = Playback::of(&action(
+            "overridePositionX=0.015;overridePositionZ=0.02;overrideRotationY=-2;",
+        ));
         assert_eq!(snap.offset, [0.015, 0.02]);
         assert_eq!(snap.rotation, -2.0);
     }
@@ -2655,7 +2716,11 @@ mod tests {
         dir.advance(1.0);
         let mid = dir.shot.unwrap();
         assert!((mid.eye[0] - 2.5).abs() < 1e-2, "got {}", mid.eye[0]);
-        assert!((mid.fov_degrees - 26.0).abs() < 1e-2, "got {}", mid.fov_degrees);
+        assert!(
+            (mid.fov_degrees - 26.0).abs() < 1e-2,
+            "got {}",
+            mid.fov_degrees
+        );
     }
 
     #[test]
@@ -2678,7 +2743,8 @@ mod tests {
                         },
                         TimelineAction {
                             kind: "Hide Actor".into(),
-                            arg: "_conversation._standing.movement.enters.mv_walk_normal_enter_2".into(),
+                            arg: "_conversation._standing.movement.enters.mv_walk_normal_enter_2"
+                                .into(),
                             actor: ACTOR_SPEAKER,
                             params: String::new(),
                             flag: Some(true),
@@ -2737,7 +2803,11 @@ mod tests {
                 hidden: true,
             }
         )));
-        assert!((dir.fade.alpha - 0.5).abs() < 1e-4, "got {}", dir.fade.alpha);
+        assert!(
+            (dir.fade.alpha - 0.5).abs() < 1e-4,
+            "got {}",
+            dir.fade.alpha
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             CutsceneEvent::CameraShake { preset, .. } if preset == "shake_light_50"

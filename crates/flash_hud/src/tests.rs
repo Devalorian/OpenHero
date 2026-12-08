@@ -1,7 +1,6 @@
+use super::*;
 use crate::backends::parse_set_var_and_cache;
 use crate::bridge::{group_thousands, key_code_name};
-use super::*;
-
 
 #[test]
 fn counts_are_grouped_by_thousands() {
@@ -219,10 +218,12 @@ fn dump_dialog_tree() {
     let mut p = hud.player.lock().unwrap();
     p.mutate_with_update_context(|ctx| {
         fn walk<'gc>(d: DisplayObject<'gc>, depth: usize, inside: bool) {
-            let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-            let interesting = inside
-                || name == "ConversationSubtitles"
-                || name == "ConversationResponse";
+            let name = d
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into());
+            let interesting =
+                inside || name == "ConversationSubtitles" || name == "ConversationResponse";
             if interesting {
                 let b = d.world_bounds(BoundsMode::Engine);
                 let txt = d
@@ -322,7 +323,10 @@ fn trace_compiled_flash_hud_vertical_pipeline() {
     hud.invoke("setPlayerId", vec![Value::Number(1.0)]);
     hud.invoke("setPlayerName", vec![Value::String("HERO".into())]);
     hud.invoke("setPlayerLevel", vec![Value::Number(1.0)]);
-    hud.invoke("setPlayerClass", vec![Value::String("Jedi Consular".into())]);
+    hud.invoke(
+        "setPlayerClass",
+        vec![Value::String("Jedi Consular".into())],
+    );
     hud.invoke(
         "setPlayerMoney",
         vec![Value::String("10,000".into()), Value::Number(10_000.0)],

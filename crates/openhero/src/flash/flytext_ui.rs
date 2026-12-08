@@ -120,11 +120,7 @@ pub(crate) fn setup_flytext(mut commands: Commands, ui_font: Res<GameUiFont>) {
 
 /// Format a centi-HP amount (hundredths of a hit point) as a whole-number display value.
 fn display_amount(centi: i64) -> i64 {
-    if centi <= 0 {
-        0
-    } else {
-        (centi / 100).max(1)
-    }
+    if centi <= 0 { 0 } else { (centi / 100).max(1) }
 }
 
 /// Convert a batch of `sim::Event` combat outcomes into `FlytextQueue` entries.
@@ -240,9 +236,7 @@ pub(crate) fn ingest_combat_events(
                 }
             }
             Event::CoverChanged { who, in_cover } => {
-                if in_cover
-                    && let Some(pos) = unit_pos(who)
-                {
+                if in_cover && let Some(pos) = unit_pos(who) {
                     queue.spawn("In Cover", FlytextKind::Status, pos);
                 }
             }
@@ -333,7 +327,9 @@ pub(crate) fn update_flytext(
                 critical,
                 shielded,
             } = *ev
-                && oracle.as_ref().is_some_and(|o| o.has_active_for(by, on, ability))
+                && oracle
+                    .as_ref()
+                    .is_some_and(|o| o.has_active_for(by, on, ability))
             {
                 let pts = display_amount(amount);
                 if pts > 0

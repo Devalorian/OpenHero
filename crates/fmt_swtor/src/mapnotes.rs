@@ -37,7 +37,10 @@ fn parse_vec3(s: &str) -> Option<[f32; 3]> {
 pub fn read(bytes: &[u8]) -> Result<Vec<MapNote>, MatError> {
     let root = read_xml_bytes(bytes)?;
     if !root.name.eq_ignore_ascii_case("v") {
-        return Err(MatError(format!("`<{}>` is not a mapNotes `<v>`", root.name)));
+        return Err(MatError(format!(
+            "`<{}>` is not a mapNotes `<v>`",
+            root.name
+        )));
     }
     let is_map_notes = root
         .children

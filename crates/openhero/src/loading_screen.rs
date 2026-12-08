@@ -32,22 +32,67 @@ struct Cut {
 const CUTS: &[Cut] = &[
     // The halves overlap at the middle: the strip's inner end thins out,
     // and laid edge to edge they left a gap the game's frame does not have.
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 227.0, 820.0, 51.0], flip: (false, false) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [780.0, 227.0, 820.0, 51.0], flip: (true, false) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 922.0, 820.0, 51.0], flip: (false, true) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [780.0, 922.0, 820.0, 51.0], flip: (true, true) },
+    Cut {
+        atlas: "bwa_uitexture_58",
+        from: [0.0, 973.0, 800.0, 51.0],
+        to: [0.0, 227.0, 820.0, 51.0],
+        flip: (false, false),
+    },
+    Cut {
+        atlas: "bwa_uitexture_58",
+        from: [0.0, 973.0, 800.0, 51.0],
+        to: [780.0, 227.0, 820.0, 51.0],
+        flip: (true, false),
+    },
+    Cut {
+        atlas: "bwa_uitexture_58",
+        from: [0.0, 973.0, 800.0, 51.0],
+        to: [0.0, 922.0, 820.0, 51.0],
+        flip: (false, true),
+    },
+    Cut {
+        atlas: "bwa_uitexture_58",
+        from: [0.0, 973.0, 800.0, 51.0],
+        to: [780.0, 922.0, 820.0, 51.0],
+        flip: (true, true),
+    },
     // Header.
-    Cut { atlas: "bwa_uitexture_42", from: [0.0, 390.0, 587.0, 190.0], to: [501.0, 21.0, 586.0, 190.0], flip: (false, false) },
+    Cut {
+        atlas: "bwa_uitexture_42",
+        from: [0.0, 390.0, 587.0, 190.0],
+        to: [501.0, 21.0, 586.0, 190.0],
+        flip: (false, false),
+    },
 ];
 
 /// The spinner's ring, turned while the screen is up.
-const SPINNER: Cut = Cut { atlas: "bwa_uitexture_40", from: [945.0, 179.0, 77.0, 77.0], to: [1473.0, 1088.0, 77.0, 77.0], flip: (false, false) };
+const SPINNER: Cut = Cut {
+    atlas: "bwa_uitexture_40",
+    from: [945.0, 179.0, 77.0, 77.0],
+    to: [1473.0, 1088.0, 77.0, 77.0],
+    flip: (false, false),
+};
 /// The spinner's still layers: its glow behind the ring and the emblem in
 /// its middle (the movie's three spinner cuts, only the ring turning).
-const SPINNER_GLOW: Cut = Cut { atlas: "bwa_uitexture_23", from: [868.0, 927.0, 97.0, 97.0], to: [1463.0, 1078.0, 97.0, 97.0], flip: (false, false) };
-const SPINNER_EMBLEM: Cut = Cut { atlas: "bwa_uitexture_3", from: [43.0, 177.0, 41.0, 41.0], to: [1491.0, 1106.0, 41.0, 41.0], flip: (false, false) };
+const SPINNER_GLOW: Cut = Cut {
+    atlas: "bwa_uitexture_23",
+    from: [868.0, 927.0, 97.0, 97.0],
+    to: [1463.0, 1078.0, 97.0, 97.0],
+    flip: (false, false),
+};
+const SPINNER_EMBLEM: Cut = Cut {
+    atlas: "bwa_uitexture_3",
+    from: [43.0, 177.0, 41.0, 41.0],
+    to: [1491.0, 1106.0, 41.0, 41.0],
+    flip: (false, false),
+};
 /// The bar's fill, stretched to the bar's progress.
-const BAR_FILL: Cut = Cut { atlas: "bwa_uitexture_63", from: [733.0, 454.0, 262.0, 10.0], to: [453.0, 1167.0, 703.0, 8.0], flip: (false, false) };
+const BAR_FILL: Cut = Cut {
+    atlas: "bwa_uitexture_63",
+    from: [733.0, 454.0, 262.0, 10.0],
+    to: [453.0, 1167.0, 703.0, 8.0],
+    flip: (false, false),
+};
 
 /// The spinner's ring.
 #[derive(Component)]
@@ -68,11 +113,19 @@ fn place(to: [f32; 4]) -> Node {
     }
 }
 
-fn picture(install: &tor_vfs::Install, path: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
+fn picture(
+    install: &tor_vfs::Install,
+    path: &str,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
     let bytes = install.read(path)?.ok()?;
     let d = fmt_swtor::dds::read(&bytes).ok()?;
     let image = Image::new(
-        bevy::render::render_resource::Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 },
+        bevy::render::render_resource::Extent3d {
+            width: d.width,
+            height: d.height,
+            depth_or_array_layers: 1,
+        },
         bevy::render::render_resource::TextureDimension::D2,
         d.rgba,
         bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
@@ -93,19 +146,23 @@ pub fn dress(
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window>,
 ) {
-    let Some((screen, children)) = screens.iter().next() else { return };
+    let Some((screen, children)) = screens.iter().next() else {
+        return;
+    };
     commands.entity(screen).insert(Dressed);
-    let Some(install) = crate::open_or_shared_install(&mut commands, shared_install.as_deref()) else {
+    let Some(install) = crate::open_or_shared_install(&mut commands, shared_install.as_deref())
+    else {
         return;
     };
     // The area's picture, matched by its own name and its title.
-    let title = children.iter().find_map(|c| titles.get(c).ok()).map(|t| t.0.clone()).unwrap_or_default();
+    let title = children
+        .iter()
+        .find_map(|c| titles.get(c).ok())
+        .map(|t| t.0.clone())
+        .unwrap_or_default();
     let screen_name = match choice.as_deref() {
         Some(crate::AreaChoice { id, .. }) => install
-            .read(&format!(
-                "{}/area.dat",
-                swtor_world::areas::area_folder(&id)
-            ))
+            .read(&format!("{}/area.dat", swtor_world::areas::area_folder(id)))
             .and_then(Result::ok)
             .and_then(|dat| fmt_swtor::area::internal_name(&dat))
             .and_then(|own| {
@@ -114,20 +171,38 @@ pub fn dress(
             }),
         _ => None,
     };
-    let backdrop = screen_name
-        .as_deref()
-        .and_then(|n| picture(&install, &swtor_world::loading::picture_path(n), &mut images));
-    let nameplate = screen_name
-        .as_deref()
-        .and_then(|n| picture(&install, &swtor_world::loading::picture_path(&format!("{n}_text")), &mut images));
+    let backdrop = screen_name.as_deref().and_then(|n| {
+        picture(
+            &install,
+            &swtor_world::loading::picture_path(n),
+            &mut images,
+        )
+    });
+    let nameplate = screen_name.as_deref().and_then(|n| {
+        picture(
+            &install,
+            &swtor_world::loading::picture_path(&format!("{n}_text")),
+            &mut images,
+        )
+    });
     if let Some(n) = &screen_name {
-        info!("loading screen: {n} (picture {}, nameplate {})", backdrop.is_some(), nameplate.is_some());
+        info!(
+            "loading screen: {n} (picture {}, nameplate {})",
+            backdrop.is_some(),
+            nameplate.is_some()
+        );
     }
     let mut atlases: std::collections::HashMap<&str, Option<Handle<Image>>> = Default::default();
     let mut atlas_for = |name: &'static str, images: &mut Assets<Image>| {
         atlases
             .entry(name)
-            .or_insert_with(|| picture(&install, &format!("/resources/gfx/gfx_production/{name}.dds"), images))
+            .or_insert_with(|| {
+                picture(
+                    &install,
+                    &format!("/resources/gfx/gfx_production/{name}.dds"),
+                    images,
+                )
+            })
             .clone()
     };
     // The old text moves onto the stage, under the picture.
@@ -145,11 +220,15 @@ pub fn dress(
             ..default()
         })
         .id();
-    commands.entity(screen).insert(BackgroundColor(Color::BLACK)).add_child(stage);
+    commands
+        .entity(screen)
+        .insert(BackgroundColor(Color::BLACK))
+        .add_child(stage);
     // A tip for the panel (`swtor_world::loading::tips`), else the name.
     let tip = swtor_world::loading::random_tip(&install).unwrap_or_else(|| {
         let name = title.trim_start_matches("Loading ").trim_end_matches("...");
-        if name.is_empty() || name.starts_with("area ") || name.chars().all(|c| c.is_ascii_digit()) {
+        if name.is_empty() || name.starts_with("area ") || name.chars().all(|c| c.is_ascii_digit())
+        {
             "Loading...".to_string()
         } else {
             name.to_string()
@@ -165,7 +244,11 @@ pub fn dress(
         .clamp(9.0, 22.0);
     let mut pieces = Vec::new();
     if let Some(image) = backdrop {
-        pieces.push(commands.spawn((place([0.0, 254.0, 1600.0, 692.0]), ImageNode::new(image))).id());
+        pieces.push(
+            commands
+                .spawn((place([0.0, 254.0, 1600.0, 692.0]), ImageNode::new(image)))
+                .id(),
+        );
     }
     let cut_node = |cut: &Cut, atlas: Handle<Image>| {
         let [x, y, w, h] = cut.from;
@@ -179,7 +262,9 @@ pub fn dress(
         node
     };
     for cut in CUTS {
-        let Some(atlas) = atlas_for(cut.atlas, &mut images) else { continue };
+        let Some(atlas) = atlas_for(cut.atlas, &mut images) else {
+            continue;
+        };
         pieces.push(commands.spawn((place(cut.to), cut_node(cut, atlas))).id());
     }
     // The tip panel: dark, with a thin teal edge, as the game draws it.
@@ -196,7 +281,10 @@ pub fn dress(
                 BorderColor::all(Color::srgba(0.16, 0.45, 0.55, 0.8)),
                 children![(
                     Text::new(tip),
-                    TextFont { font_size: bevy::text::FontSize::Px(tip_px), ..default() },
+                    TextFont {
+                        font_size: bevy::text::FontSize::Px(tip_px),
+                        ..default()
+                    },
                     TextColor(Color::srgb(0.88, 0.88, 0.86)),
                 )],
             ))
@@ -219,20 +307,52 @@ pub fn dress(
     if let Some(atlas) = atlas_for(BAR_FILL.atlas, &mut images) {
         let mut node = place(BAR_FILL.to);
         node.width = Val::Percent(0.0);
-        pieces.push(commands.spawn((node, cut_node(&BAR_FILL, atlas), Progress(std::time::Instant::now()))).id());
+        pieces.push(
+            commands
+                .spawn((
+                    node,
+                    cut_node(&BAR_FILL, atlas),
+                    Progress(std::time::Instant::now()),
+                ))
+                .id(),
+        );
     }
     if let Some(atlas) = atlas_for(SPINNER_GLOW.atlas, &mut images) {
-        pieces.push(commands.spawn((place(SPINNER_GLOW.to), cut_node(&SPINNER_GLOW, atlas))).id());
+        pieces.push(
+            commands
+                .spawn((place(SPINNER_GLOW.to), cut_node(&SPINNER_GLOW, atlas)))
+                .id(),
+        );
     }
     if let Some(atlas) = atlas_for(SPINNER.atlas, &mut images) {
-        pieces.push(commands.spawn((place(SPINNER.to), cut_node(&SPINNER, atlas), UiTransform::IDENTITY, Spin)).id());
+        pieces.push(
+            commands
+                .spawn((
+                    place(SPINNER.to),
+                    cut_node(&SPINNER, atlas),
+                    UiTransform::IDENTITY,
+                    Spin,
+                ))
+                .id(),
+        );
     }
     if let Some(atlas) = atlas_for(SPINNER_EMBLEM.atlas, &mut images) {
-        pieces.push(commands.spawn((place(SPINNER_EMBLEM.to), cut_node(&SPINNER_EMBLEM, atlas))).id());
+        pieces.push(
+            commands
+                .spawn((place(SPINNER_EMBLEM.to), cut_node(&SPINNER_EMBLEM, atlas)))
+                .id(),
+        );
     }
     if let Some(image) = nameplate {
         // Over the picture's top left, at the nameplate's own size.
-        pieces.push(commands.spawn((place([40.0, 280.0, 364.0 * 1.4, 32.0 * 1.4]), ImageNode::new(image))).id());
+        pieces.push(
+            commands
+                .spawn((
+                    place([40.0, 280.0, 364.0 * 1.4, 32.0 * 1.4]),
+                    ImageNode::new(image),
+                ))
+                .id(),
+        );
     }
     commands.entity(stage).add_children(&pieces);
 }
@@ -251,6 +371,6 @@ pub fn animate(
         node.width = Val::Percent(BAR_FILL.to[2] / STAGE.0 * 100.0 * share);
     }
     for mut spin in &mut spinners {
-        spin.rotation = spin.rotation * Rot2::radians(time.delta_secs() * 2.5);
+        spin.rotation *= Rot2::radians(time.delta_secs() * 2.5);
     }
 }

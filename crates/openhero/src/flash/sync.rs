@@ -5,9 +5,9 @@ use bevy::window::PrimaryWindow;
 use flash_hud::{HudThread, Value};
 
 use super::{
-    Clock, EffectSlot, Feed, LayoutRequest, Overlay, SavedProfiles, ScaleRequest, Slot, Unit,
-    CAST_STOPPED, MAIN_BAR, PLAYER_ID, SLOT_ABILITY, SLOT_EFFECT, TARGET_BASE,
-    TIMER_ABILITY_COOLDOWN,
+    CAST_STOPPED, Clock, EffectSlot, Feed, LayoutRequest, MAIN_BAR, Overlay, PLAYER_ID,
+    SLOT_ABILITY, SLOT_EFFECT, SavedProfiles, ScaleRequest, Slot, TARGET_BASE,
+    TIMER_ABILITY_COOLDOWN, Unit,
 };
 
 /// Send the HUD what changed since the last frame.
@@ -249,9 +249,6 @@ pub(super) fn send(
     overlay.sent = feed.clone();
 }
 
-/// Sync Mission Tracker / Log, World Map / Minimap, Character Sheet tooltips,
-
-/// 72-slot wipes and icon re-lookups whenever `in_range` flips).
 fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
     let n = Value::Number;
     let full_reset = old.is_empty() || bar.len() < old.len();
@@ -272,18 +269,18 @@ fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
             vec![
                 n(i as f64 + 1.0),
                 n(SLOT_ABILITY),
-                n(f64::from(slot.id)), // abilityID
+                n(f64::from(slot.id)),                    // abilityID
                 n(if slot.in_range { 0.0 } else { 1.0 }), // rangeEnum: 0 in range, 1 out of range
-                Value::Bool(false),    // isInUse
-                n(f64::from(slot.id)), // timerID: the ability's own
-                n(0.0),                // timerChargeID
-                n(0.0),                // quantity
-                n(0.0),                // maxQuantity
-                n(0.0),                // containerID
-                n(1.0),                // rank
-                Value::Bool(slot.is_queued), // isQueued
-                Value::Bool(false),    // isAutoCastOn
-                n(PLAYER_ID),          // abilityOwner
+                Value::Bool(false),                       // isInUse
+                n(f64::from(slot.id)),                    // timerID: the ability's own
+                n(0.0),                                   // timerChargeID
+                n(0.0),                                   // quantity
+                n(0.0),                                   // maxQuantity
+                n(0.0),                                   // containerID
+                n(1.0),                                   // rank
+                Value::Bool(slot.is_queued),              // isQueued
+                Value::Bool(false),                       // isAutoCastOn
+                n(PLAYER_ID),                             // abilityOwner
             ],
         );
     }

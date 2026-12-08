@@ -1,8 +1,8 @@
 //! Binary-verified World Map, Minimap, Codex, and Currency queries
 //! (`ui_hud.swf` sprites 20508, 21128, 21203, 21365).
 
-use crate::game::GameData;
 use crate::Value;
+use crate::game::GameData;
 
 /// Handle World Map bounds, Currency, and Codex ExternalInterface queries.
 pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {

@@ -1861,7 +1861,10 @@ mod tests {
         assert!(node.allows("jedi_knight", true));
         assert!(!node.allows("jedi_knight", false));
         assert!(!node.allows("trooper", true));
-        assert_eq!(parse_gender(Some(&Value::List(vec![Value::Ref(GENDER_REF_MALE)]))), Some(false));
+        assert_eq!(
+            parse_gender(Some(&Value::List(vec![Value::Ref(GENDER_REF_MALE)]))),
+            Some(false)
+        );
         assert_eq!(
             parse_gender(Some(&Value::List(vec![
                 Value::Ref(GENDER_REF_MALE),

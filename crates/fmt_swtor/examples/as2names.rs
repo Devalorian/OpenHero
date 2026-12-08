@@ -59,7 +59,11 @@ fn main() {
                 _ => {}
             }
             for n in names {
-                if filter.as_ref().is_none_or(|f| n.to_ascii_lowercase().contains(f)) && seen.insert(n.clone()) {
+                if filter
+                    .as_ref()
+                    .is_none_or(|f| n.to_ascii_lowercase().contains(f))
+                    && seen.insert(n.clone())
+                {
                     println!("{n}");
                 }
             }

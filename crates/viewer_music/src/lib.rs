@@ -26,7 +26,10 @@ impl Plugin for MusicPlugin {
         app.init_resource::<MusicPlayer>()
             .configure_sets(Update, MusicSet.in_set(viewer::Stage::Audio))
             .init_resource::<sfx::AbilitySounds>()
-            .add_systems(Update, (step_music, sfx::play_ability_sounds).in_set(MusicSet));
+            .add_systems(
+                Update,
+                (step_music, sfx::play_ability_sounds).in_set(MusicSet),
+            );
     }
 }
 
@@ -222,16 +225,15 @@ pub fn step_music(
                 game.log.push(msg);
             } else {
                 let install = std::sync::Arc::clone(&area.install);
-                music.pending_decode = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(
-                    async move {
+                music.pending_decode =
+                    Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
                         let ogg = swtor_world::music::read_track_ogg(&install, source);
                         PendingMusicResult::Cutscene {
                             cue,
                             source_id: source.source_id,
                             ogg,
                         }
-                    },
-                ));
+                    }));
             }
         } else {
             game.log
@@ -308,8 +310,8 @@ pub fn step_music(
             let install = std::sync::Arc::clone(&area.install);
             let zone_tracks = music.zone_tracks.clone();
             let start_idx = music.zone_index;
-            music.pending_decode = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(
-                async move {
+            music.pending_decode =
+                Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
                     let count = zone_tracks.len();
                     let mut result = None;
                     for step in 0..count {
@@ -321,8 +323,7 @@ pub fn step_music(
                         }
                     }
                     PendingMusicResult::Zone { result }
-                },
-            ));
+                }));
         }
     }
 }

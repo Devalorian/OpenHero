@@ -74,7 +74,11 @@ pub struct Loadout {
 /// The stat values an item carries when worn (`itmEquipModStats`), one pair
 /// per stat id.
 pub fn item_stats(fields: &Fields) -> Vec<(i64, f32)> {
-    let Some(field) = fields.fields.iter().find(|field| field.id == known::ITEM_STATS) else {
+    let Some(field) = fields
+        .fields
+        .iter()
+        .find(|field| field.id == known::ITEM_STATS)
+    else {
         return Vec::new();
     };
     let Value::Map(entries) = &field.value else {
@@ -113,11 +117,7 @@ fn loadout_lines(text: &str) -> (Vec<(String, String)>, Vec<String>) {
 /// A set of worn items, read from lines of `slot item.object.name`. What
 /// could not be read is returned rather than skipped; a line with no item
 /// after the slot, or an item the install does not hold, is a problem.
-pub fn read_loadout(
-    source: &dyn PrototypeSource,
-    text: &str,
-    level: u8,
-) -> (Loadout, Vec<String>) {
+pub fn read_loadout(source: &dyn PrototypeSource, text: &str, level: u8) -> (Loadout, Vec<String>) {
     let (wanted, mut problems) = loadout_lines(text);
     let mut loadout = Loadout {
         ratings: swtor_prep::stats::Ratings {
@@ -240,7 +240,9 @@ impl Tables {
         let mapping = read(known::DERIVED_MAPPING, &mut problems);
         let modifiers = read(known::DERIVED_MODIFIERS, &mut problems);
         let derived = match (mapping, modifiers) {
-            (Some(mapping), Some(modifiers)) => known::DerivedStats::from_fields(&mapping, &modifiers),
+            (Some(mapping), Some(modifiers)) => {
+                known::DerivedStats::from_fields(&mapping, &modifiers)
+            }
             _ => known::DerivedStats::default(),
         };
         let names = match source.fields_by_name(known::STAT_DATA) {
@@ -949,7 +951,8 @@ mod tests {
                 item_fields(&[(5, 50.0), (156, 40.0), (128, 30.0)]),
             ),
         ]));
-        let text = "head itm.head\nchest itm.chest   # a comment\nboots itm.boots\n# nothing after this\n";
+        let text =
+            "head itm.head\nchest itm.chest   # a comment\nboots itm.boots\n# nothing after this\n";
         let (loadout, problems) = read_loadout(&items, text, 80);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("itm.boots"));
@@ -1078,7 +1081,10 @@ mod tests {
             (known::SHIELD_TABLE.to_string(), shield_fields(0.15)),
             (known::RATING_TABLE.to_string(), rating_fields()),
             (known::DERIVED_MAPPING.to_string(), derived_mapping_fields()),
-            (known::DERIVED_MODIFIERS.to_string(), derived_modifier_fields()),
+            (
+                known::DERIVED_MODIFIERS.to_string(),
+                derived_modifier_fields(),
+            ),
             (known::STAT_DATA.to_string(), stat_name_fields()),
         ]))
     }
@@ -1153,13 +1159,24 @@ mod tests {
         assert_eq!(step.damage, 2.3);
         assert_eq!(step.healing, 3.4);
         assert_eq!(tables.rating.at(3).map(|s| s.stat), Some(3.0));
-        assert_eq!(tables.rating.at(9).map(|s| s.stat), Some(3.0), "past the end takes the last step");
+        assert_eq!(
+            tables.rating.at(9).map(|s| s.stat),
+            Some(3.0),
+            "past the end takes the last step"
+        );
         assert_eq!(tables.rating.at(0), None);
         // A rating feeds two stats for the one class the fixture names.
         let class = 0xe000_0000_0000_0001;
-        let links: Vec<i64> = tables.derived.targets(class, 414).map(|l| l.target).collect();
+        let links: Vec<i64> = tables
+            .derived
+            .targets(class, 414)
+            .map(|l| l.target)
+            .collect();
         assert_eq!(links, vec![25, 116]);
-        assert_eq!(tables.derived.targets(0xe000_0000_0000_0002, 414).count(), 0);
+        assert_eq!(
+            tables.derived.targets(0xe000_0000_0000_0002, 414).count(),
+            0
+        );
         // A plain factor multiplies.
         assert_eq!(tables.derived.value(1, 80, 100.0), Some(20.0));
         assert_eq!(

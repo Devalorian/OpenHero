@@ -10,14 +10,21 @@ fn main() {
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
     let mut seen: HashMap<String, HashMap<String, usize>> = HashMap::new();
     for (_, _, fields) in catalog.records_starting_with(&install, "cnv.") {
-        let Some(c) = fmt_swtor::cnv::read(&fields) else { continue };
+        let Some(c) = fmt_swtor::cnv::read(&fields) else {
+            continue;
+        };
         for n in &c.nodes {
             for t in &n.timelines {
                 for k in &t.keyframes {
                     for a in &k.actions {
-                        if wanted.iter().any(|w| *w == a.kind) {
-                            let key = format!("arg={:?} params={:?} flag={:?}", a.arg, a.params, a.flag);
-                            *seen.entry(a.kind.clone()).or_default().entry(key).or_default() += 1;
+                        if wanted.contains(&a.kind) {
+                            let key =
+                                format!("arg={:?} params={:?} flag={:?}", a.arg, a.params, a.flag);
+                            *seen
+                                .entry(a.kind.clone())
+                                .or_default()
+                                .entry(key)
+                                .or_default() += 1;
                         }
                     }
                 }

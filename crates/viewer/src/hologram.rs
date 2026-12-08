@@ -209,7 +209,11 @@ impl Plugin for HologramPlugin {
             .add_plugins(MaterialPlugin::<HologramMaterial>::default())
             .add_systems(
                 PostUpdate,
-                (apply_hologram_mode, restore_hologram_mode, sync_hologram_settings),
+                (
+                    apply_hologram_mode,
+                    restore_hologram_mode,
+                    sync_hologram_settings,
+                ),
             )
             .add_systems(PostUpdate, crate::upgrades::prune::<HologramCache>);
     }

@@ -40,8 +40,8 @@ pub fn blade_radius_at(t: f32) -> f32 {
         let u = t / CAP;
         (1.0 - (1.0 - u) * (1.0 - u)).max(0.0).sqrt()
     } else if t > 1.0 - CAP {
-        let u = (t - (1.0 - CAP)) / CAP;
-        (1.0 - u * u).max(0.0).sqrt()
+        let u = (1.0 - t) / CAP;
+        (1.0 - (1.0 - u) * (1.0 - u)).max(0.0).sqrt()
     } else {
         1.0
     };

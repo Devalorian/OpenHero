@@ -46,7 +46,11 @@ const ABL_DESCRIPTION_TOKEN_SUB_EFFECT: u64 = 0x4000_000b_a38c_a338;
 
 fn parse_description_tokens(fields: &Fields) -> Vec<DescriptionToken> {
     use fmt_swtor::gom::fields::Value;
-    let Some(field) = fields.fields.iter().find(|f| f.id == ABL_DESCRIPTION_TOKENS) else {
+    let Some(field) = fields
+        .fields
+        .iter()
+        .find(|f| f.id == ABL_DESCRIPTION_TOKENS)
+    else {
         return Vec::new();
     };
     let Value::List(items) = &field.value else {
@@ -292,7 +296,7 @@ impl Ability {
             id: play::rotation::ability(name),
             name: name.to_string(),
             numbers: known::Ability::from_fields(fields),
-            name_ref: fmt_swtor::cnv::string_ref(&fields.fields).map(|(table, id)| (table, id)),
+            name_ref: fmt_swtor::cnv::string_ref(&fields.fields),
             damage: effects.damage,
             heal: effects.heal,
             meta: known::effect_meta(&fields.fields),
@@ -594,6 +598,88 @@ pub fn find(
             many.join(", ")
         )),
     }
+}
+
+/// The English names of abilities from the install's string tables, by
+/// their [`Ability::name_ref`]. Each table is read once. A name is the id's
+/// variant 0 (variant 1 is the description, 257 a refusal message).
+pub fn english_names(
+    install: &tor_vfs::Install,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_names(install, "en-us", refs)
+}
+
+/// Localized names of abilities from the install's string tables in `lang`
+/// (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their [`Ability::name_ref`].
+pub fn localized_names(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_variant(install, lang, refs, 0, true)
+}
+
+/// The English tooltip descriptions of abilities from the install's string
+/// tables, by their [`Ability::name_ref`]. A description is variant 1 of the
+/// ability's string id in `str.abl`.
+pub fn english_descriptions(
+    install: &tor_vfs::Install,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_descriptions(install, "en-us", refs)
+}
+
+/// Localized tooltip descriptions of abilities from the install's string
+/// tables in `lang` (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their
+/// [`Ability::name_ref`]. A description is variant 1 of the ability's string
+/// id in `str.abl`.
+pub fn localized_descriptions(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_variant(install, lang, refs, 1, false)
+}
+
+fn localized_variant(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+    variant: u64,
+    fallback_first: bool,
+) -> std::collections::HashMap<play::AbilityId, String> {
+    use fmt_swtor::stb;
+    let mut out = std::collections::HashMap::new();
+    let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
+    tables.sort();
+    tables.dedup();
+    for table in tables {
+        // `str.abl` is the file `/resources/<lang>/str/abl.stb`.
+        let short = table.strip_prefix("str.").unwrap_or(table);
+        let Some(Ok(bytes)) = install.read(&stb::path(lang, short)) else {
+            continue;
+        };
+        let Ok(entries) = stb::read(&bytes) else {
+            continue;
+        };
+        for (id, (t, string)) in refs.iter().filter(|(_, (t, _))| t == table) {
+            let _ = t;
+            let base_id = string & !0xffff_ffff;
+            let want_id = base_id | variant;
+            let found = stb::lookup(&entries, base_id);
+            let picked = found
+                .iter()
+                .find(|e| e.id == want_id)
+                .or_else(|| fallback_first.then(|| found.first()).flatten())
+                .map(|e| e.text.to_string())
+                .filter(|n| !n.is_empty());
+            if let Some(text) = picked {
+                out.insert(*id, text);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -924,86 +1010,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The English names of abilities from the install's string tables, by
-/// their [`Ability::name_ref`]. Each table is read once. A name is the id's
-/// variant 0 (variant 1 is the description, 257 a refusal message).
-pub fn english_names(
-    install: &tor_vfs::Install,
-    refs: &[(play::AbilityId, (String, u64))],
-) -> std::collections::HashMap<play::AbilityId, String> {
-    localized_names(install, "en-us", refs)
-}
-
-/// Localized names of abilities from the install's string tables in `lang`
-/// (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their [`Ability::name_ref`].
-pub fn localized_names(
-    install: &tor_vfs::Install,
-    lang: &str,
-    refs: &[(play::AbilityId, (String, u64))],
-) -> std::collections::HashMap<play::AbilityId, String> {
-    localized_variant(install, lang, refs, 0, true)
-}
-
-/// The English tooltip descriptions of abilities from the install's string
-/// tables, by their [`Ability::name_ref`]. A description is variant 1 of the
-/// ability's string id in `str.abl`.
-pub fn english_descriptions(
-    install: &tor_vfs::Install,
-    refs: &[(play::AbilityId, (String, u64))],
-) -> std::collections::HashMap<play::AbilityId, String> {
-    localized_descriptions(install, "en-us", refs)
-}
-
-/// Localized tooltip descriptions of abilities from the install's string
-/// tables in `lang` (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their
-/// [`Ability::name_ref`]. A description is variant 1 of the ability's string
-/// id in `str.abl`.
-pub fn localized_descriptions(
-    install: &tor_vfs::Install,
-    lang: &str,
-    refs: &[(play::AbilityId, (String, u64))],
-) -> std::collections::HashMap<play::AbilityId, String> {
-    localized_variant(install, lang, refs, 1, false)
-}
-
-fn localized_variant(
-    install: &tor_vfs::Install,
-    lang: &str,
-    refs: &[(play::AbilityId, (String, u64))],
-    variant: u64,
-    fallback_first: bool,
-) -> std::collections::HashMap<play::AbilityId, String> {
-    use fmt_swtor::stb;
-    let mut out = std::collections::HashMap::new();
-    let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
-    tables.sort();
-    tables.dedup();
-    for table in tables {
-        // `str.abl` is the file `/resources/<lang>/str/abl.stb`.
-        let short = table.strip_prefix("str.").unwrap_or(table);
-        let Some(Ok(bytes)) = install.read(&stb::path(lang, short)) else {
-            continue;
-        };
-        let Ok(entries) = stb::read(&bytes) else {
-            continue;
-        };
-        for (id, (t, string)) in refs.iter().filter(|(_, (t, _))| t == table) {
-            let _ = t;
-            let base_id = string & !0xffff_ffff;
-            let want_id = base_id | variant;
-            let found = stb::lookup(&entries, base_id);
-            let picked = found
-                .iter()
-                .find(|e| e.id == want_id)
-                .or_else(|| fallback_first.then(|| found.first()).flatten())
-                .map(|e| e.text.to_string())
-                .filter(|n| !n.is_empty());
-            if let Some(text) = picked {
-                out.insert(*id, text);
-            }
-        }
-    }
-    out
 }

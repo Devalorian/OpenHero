@@ -786,7 +786,10 @@ pub fn read(fields: &[Field]) -> Script {
                 && !k.trim().is_empty()
             {
                 let inc = map_get(c, COMMAND_INTS, 6).and_then(key).unwrap_or(1);
-                let modulo = map_get(c, COMMAND_INTS, 7).and_then(key).unwrap_or(2).max(1);
+                let modulo = map_get(c, COMMAND_INTS, 7)
+                    .and_then(key)
+                    .unwrap_or(2)
+                    .max(1);
                 script_vars.push((k.trim().to_string(), (inc % modulo).to_string()));
             }
         }
@@ -962,12 +965,8 @@ pub fn read(fields: &[Field]) -> Script {
                     }
                 }
                 Some(
-                    wkind @ (DRAW_WEAPON
-                    | STOW_WEAPON
-                    | TURN_WEAPON_OFF
-                    | TURN_WEAPON_ON
-                    | POP_WEAPON_OUT
-                    | POP_WEAPON_IN),
+                    wkind @ (DRAW_WEAPON | STOW_WEAPON | TURN_WEAPON_OFF | TURN_WEAPON_ON
+                    | POP_WEAPON_OUT | POP_WEAPON_IN),
                 ) => {
                     script.weapon_events.push(WeaponEvent {
                         kind: wkind,
@@ -977,10 +976,8 @@ pub fn read(fields: &[Field]) -> Script {
                     });
                 }
                 Some(PLAY_GRUNT) => {
-                    let always_play_sound = matches!(
-                        map_get(c, COMMAND_BOOLS, 82),
-                        Some(Value::Bool(true))
-                    );
+                    let always_play_sound =
+                        matches!(map_get(c, COMMAND_BOOLS, 82), Some(Value::Bool(true)));
                     script.voice_cues.push(VoiceCue {
                         is_bark: false,
                         grunt_event: map_get(c, COMMAND_INTS, KEY_GRUNT_EVENT).and_then(key),
@@ -1050,7 +1047,10 @@ pub fn read(fields: &[Field]) -> Script {
                         script.increments.push(IncrementVarCmd {
                             var_name,
                             increment: map_get(c, COMMAND_INTS, 6).and_then(key).unwrap_or(1),
-                            modulo: map_get(c, COMMAND_INTS, 7).and_then(key).unwrap_or(2).max(1),
+                            modulo: map_get(c, COMMAND_INTS, 7)
+                                .and_then(key)
+                                .unwrap_or(2)
+                                .max(1),
                             step: number,
                             trigger: None,
                         });
@@ -1072,12 +1072,11 @@ pub fn read(fields: &[Field]) -> Script {
                     });
                 }
                 Some(PLAY_AOE_WARNING_FX) => {
-                    let fx_name = text(KEY_FX)
-                        .unwrap_or_else(|| "aoe_warning_default".to_string());
+                    let fx_name = text(KEY_FX).unwrap_or_else(|| "aoe_warning_default".to_string());
                     let mut dyn_pairs = Vec::new();
                     if let Some(Value::List(items)) = map_get(c, COMMAND_STRING_LISTS, 31) {
-                        for pair in items.chunks_exact(2) {
-                            if let (Value::Str(k), Value::Str(v)) = (&pair[0], &pair[1]) {
+                        for [k_val, v_val] in items.as_chunks::<2>().0 {
+                            if let (Value::Str(k), Value::Str(v)) = (k_val, v_val) {
                                 dyn_pairs.push((k.trim().to_string(), v.trim().to_string()));
                             }
                         }
@@ -1194,13 +1193,12 @@ pub fn read(fields: &[Field]) -> Script {
     script
 }
 
+type FxParamsResult = (Vec<(String, String)>, Vec<(String, ImplicitVar)>);
+
 /// An effect command's static parameters (`KEY_FX_PARAMS = 31`) and implicit
 /// runtime variable bindings (`KEY_FX_DYN_BIND = 64`, paired with
 /// `effAppImplicitVar_*` IDs).
-fn fx_params(
-    c: &[Field],
-    script_vars: &[(String, String)],
-) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>) {
+fn fx_params(c: &[Field], script_vars: &[(String, String)]) -> FxParamsResult {
     let mut out = Vec::new();
     let mut bind_names: Vec<&str> = Vec::new();
     let mut bind_ints: Vec<i64> = Vec::new();
@@ -1253,7 +1251,7 @@ fn fx_params(
         }
     }
     let mut bindings = Vec::new();
-    for (name, val) in bind_names.into_iter().zip(bind_ints.into_iter()) {
+    for (name, val) in bind_names.into_iter().zip(bind_ints) {
         if let Some(var) = ImplicitVar::from_enum_id(val) {
             bindings.push((name.to_string(), var));
         }
@@ -1449,7 +1447,10 @@ mod tests {
             f(COMMAND_KIND, Value::Enum(STOP_FX)),
             f(
                 COMMAND_STRINGS,
-                Value::Map(vec![(Value::Enum(KEY_FX_HANDLE), Value::Str("Shock1".into()))]),
+                Value::Map(vec![(
+                    Value::Enum(KEY_FX_HANDLE),
+                    Value::Str("Shock1".into()),
+                )]),
             ),
         ]);
         let shake_cmd = Value::Object(vec![
@@ -1468,7 +1469,10 @@ mod tests {
             Value::List(vec![step(vec![fx_cmd, snd_cmd, stop_cmd, shake_cmd])]),
         )]);
         assert_eq!(s.effects.len(), 2);
-        assert_eq!(s.effects[0].fx_caster_role, Some(ActorRole::CasterPrimaryMelee));
+        assert_eq!(
+            s.effects[0].fx_caster_role,
+            Some(ActorRole::CasterPrimaryMelee)
+        );
         assert_eq!(s.effects[0].fx_target_role, Some(ActorRole::GroundTarget));
         assert_eq!(s.effects[0].handle.as_deref(), Some("Shock1"));
         assert_eq!(

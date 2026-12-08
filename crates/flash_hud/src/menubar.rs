@@ -122,47 +122,208 @@ const fn custom(
 /// Every known menubar entry (SWTOR built-ins plus custom OpenHero items).
 pub const ALL_MENU_ITEMS: &[MenuItemDef] = &[
     // Character
-    builtin("character_sheet", "Character Sheet", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_CHARACTERSHEET"),
-    builtin("inventory", "Inventory", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_INVENTORY"),
-    builtin("abilities", "Abilities", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_ABILITIES"),
-    builtin("disciplines", "Disciplines", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_DISCIPLINES"),
-    builtin("legacy", "Legacy", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_LEGACY"),
-    builtin("rewards", "Rewards", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_REWARDS"),
+    builtin(
+        "character_sheet",
+        "Character Sheet",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_CHARACTERSHEET",
+    ),
+    builtin(
+        "inventory",
+        "Inventory",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_INVENTORY",
+    ),
+    builtin(
+        "abilities",
+        "Abilities",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_ABILITIES",
+    ),
+    builtin(
+        "disciplines",
+        "Disciplines",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_DISCIPLINES",
+    ),
+    builtin(
+        "legacy",
+        "Legacy",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_LEGACY",
+    ),
+    builtin(
+        "rewards",
+        "Rewards",
+        MenubarCategory::Character,
+        "CONST_PULLDOWN_ENTRY_REWARDS",
+    ),
     // Content
-    builtin("activities", "Activities", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_ACTIVITIES"),
-    builtin("chapters", "Chapters", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_CHAPTERS"),
-    builtin("mission_log", "Mission Log", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_MISSIONLOG"),
-    builtin("alliance", "Alliance", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_ALLIANCE"),
-    builtin("strongholds", "Strongholds", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_STRONGHOLDS"),
-    builtin("crew_skills", "Crew Skills", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_CREWSKILLS"),
+    builtin(
+        "activities",
+        "Activities",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_ACTIVITIES",
+    ),
+    builtin(
+        "chapters",
+        "Chapters",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_CHAPTERS",
+    ),
+    builtin(
+        "mission_log",
+        "Mission Log",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_MISSIONLOG",
+    ),
+    builtin(
+        "alliance",
+        "Alliance",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_ALLIANCE",
+    ),
+    builtin(
+        "strongholds",
+        "Strongholds",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_STRONGHOLDS",
+    ),
+    builtin(
+        "crew_skills",
+        "Crew Skills",
+        MenubarCategory::Content,
+        "CONST_PULLDOWN_ENTRY_CREWSKILLS",
+    ),
     // Exploration
-    builtin("galaxy_map", "Galaxy Map", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_GALAXYMAP"),
-    builtin("ship", "Ship", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_SHIP"),
-    builtin("hangar", "Hangar", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_HANGAR"),
-    builtin("world_map", "World Map", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_WORLDMAP"),
-    builtin("codex", "Codex", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_CODEX"),
+    builtin(
+        "galaxy_map",
+        "Galaxy Map",
+        MenubarCategory::Exploration,
+        "CONST_PULLDOWN_ENTRY_GALAXYMAP",
+    ),
+    builtin(
+        "ship",
+        "Ship",
+        MenubarCategory::Exploration,
+        "CONST_PULLDOWN_ENTRY_SHIP",
+    ),
+    builtin(
+        "hangar",
+        "Hangar",
+        MenubarCategory::Exploration,
+        "CONST_PULLDOWN_ENTRY_HANGAR",
+    ),
+    builtin(
+        "world_map",
+        "World Map",
+        MenubarCategory::Exploration,
+        "CONST_PULLDOWN_ENTRY_WORLDMAP",
+    ),
+    builtin(
+        "codex",
+        "Codex",
+        MenubarCategory::Exploration,
+        "CONST_PULLDOWN_ENTRY_CODEX",
+    ),
     // Social
-    builtin("social", "Social", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_SOCIAL"),
-    builtin("friends", "Friends", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_FRIENDS"),
-    builtin("guild", "Guild", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_GUILD"),
-    builtin("emotes", "Emotes", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_EMOTES"),
+    builtin(
+        "social",
+        "Social",
+        MenubarCategory::Social,
+        "CONST_PULLDOWN_ENTRY_SOCIAL",
+    ),
+    builtin(
+        "friends",
+        "Friends",
+        MenubarCategory::Social,
+        "CONST_PULLDOWN_ENTRY_FRIENDS",
+    ),
+    builtin(
+        "guild",
+        "Guild",
+        MenubarCategory::Social,
+        "CONST_PULLDOWN_ENTRY_GUILD",
+    ),
+    builtin(
+        "emotes",
+        "Emotes",
+        MenubarCategory::Social,
+        "CONST_PULLDOWN_ENTRY_EMOTES",
+    ),
     // Options
-    builtin("preferences", "Preferences", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_PREFERENCES"),
-    builtin("customer_service", "Customer Service", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_CUSTOMERSERVICE"),
-    builtin("tutorials", "Tutorials", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_TUTORIALS"),
-    builtin("interface_editor", "Interface Editor", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_INTERFACE_EDITOR"),
-    builtin("logout", "Log Out", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_LOGOUT"),
+    builtin(
+        "preferences",
+        "Preferences",
+        MenubarCategory::Options,
+        "CONST_PULLDOWN_ENTRY_PREFERENCES",
+    ),
+    builtin(
+        "customer_service",
+        "Customer Service",
+        MenubarCategory::Options,
+        "CONST_PULLDOWN_ENTRY_CUSTOMERSERVICE",
+    ),
+    builtin(
+        "tutorials",
+        "Tutorials",
+        MenubarCategory::Options,
+        "CONST_PULLDOWN_ENTRY_TUTORIALS",
+    ),
+    builtin(
+        "interface_editor",
+        "Interface Editor",
+        MenubarCategory::Options,
+        "CONST_PULLDOWN_ENTRY_INTERFACE_EDITOR",
+    ),
+    builtin(
+        "logout",
+        "Log Out",
+        MenubarCategory::Options,
+        "CONST_PULLDOWN_ENTRY_LOGOUT",
+    ),
     // Cartel
-    builtin("cartel_market", "Cartel Market", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_CARTELMARKET"),
-    builtin("collections", "Collections", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_COLLECTIONS"),
-    builtin("pack_explorer", "Pack Explorer", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_PACKEXPLORER"),
+    builtin(
+        "cartel_market",
+        "Cartel Market",
+        MenubarCategory::Cartel,
+        "CONST_PULLDOWN_ENTRY_CARTELMARKET",
+    ),
+    builtin(
+        "collections",
+        "Collections",
+        MenubarCategory::Cartel,
+        "CONST_PULLDOWN_ENTRY_COLLECTIONS",
+    ),
+    builtin(
+        "pack_explorer",
+        "Pack Explorer",
+        MenubarCategory::Cartel,
+        "CONST_PULLDOWN_ENTRY_PACKEXPLORER",
+    ),
     // Custom OpenHero items
-    custom("openhero_creator", "Character Creator", MenubarCategory::Character),
+    custom(
+        "openhero_creator",
+        "Character Creator",
+        MenubarCategory::Character,
+    ),
     custom("openhero_spawner", "Spawn an Enemy", MenubarCategory::Debug),
-    custom("openhero_remove_enemies", "Remove All Enemies", MenubarCategory::Debug),
+    custom(
+        "openhero_remove_enemies",
+        "Remove All Enemies",
+        MenubarCategory::Debug,
+    ),
     custom("openhero_map_picker", "Map Picker", MenubarCategory::Debug),
-    custom("openhero_test_area", "Bounty Hunter Ship", MenubarCategory::Debug),
-    custom("openhero_reset_quests", "Reset All Quests", MenubarCategory::Debug),
+    custom(
+        "openhero_test_area",
+        "Bounty Hunter Ship",
+        MenubarCategory::Debug,
+    ),
+    custom(
+        "openhero_reset_quests",
+        "Reset All Quests",
+        MenubarCategory::Debug,
+    ),
 ];
 
 pub fn find_item(id: &str) -> Option<&'static MenuItemDef> {
@@ -194,7 +355,12 @@ impl MenubarConfig {
     pub fn unplaced_items(&self) -> Vec<&'static MenuItemDef> {
         ALL_MENU_ITEMS
             .iter()
-            .filter(|def| !self.items.iter().any(|list| list.iter().any(|id| id == def.id)))
+            .filter(|def| {
+                !self
+                    .items
+                    .iter()
+                    .any(|list| list.iter().any(|id| id == def.id))
+            })
             .collect()
     }
 
@@ -295,7 +461,15 @@ mod tests {
         let parsed = MenubarConfig::from_text(&cfg.to_text());
         assert_eq!(cfg, parsed);
         assert!(!parsed.enabled[MenubarCategory::Cartel as usize]);
-        assert_eq!(parsed.items[MenubarCategory::Character as usize][0], "collections");
-        assert!(parsed.unplaced_items().iter().any(|d| d.id == "pack_explorer"));
+        assert_eq!(
+            parsed.items[MenubarCategory::Character as usize][0],
+            "collections"
+        );
+        assert!(
+            parsed
+                .unplaced_items()
+                .iter()
+                .any(|d| d.id == "pack_explorer")
+        );
     }
 }

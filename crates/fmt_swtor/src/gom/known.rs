@@ -1189,7 +1189,9 @@ impl DerivedStats {
                 let (Value::Int(source) | Value::Enum(source)) = source else {
                     continue;
                 };
-                let Value::Map(by_class) = by_class else { continue };
+                let Value::Map(by_class) = by_class else {
+                    continue;
+                };
                 for (class, targets) in by_class {
                     let (Value::Ref(class) | Value::Ref2(class)) = class else {
                         continue;
@@ -1198,17 +1200,20 @@ impl DerivedStats {
                         continue;
                     };
                     for target in targets {
-                        let Value::Object(inner) = target else { continue };
+                        let Value::Object(inner) = target else {
+                            continue;
+                        };
                         let get = |id: u64| {
-                            inner.iter().find(|field| field.id == id).map(|field| match &field.value {
-                                Value::Int(x) | Value::Enum(x) => Some(*x),
-                                _ => None,
+                            inner.iter().find(|field| field.id == id).map(|field| {
+                                match &field.value {
+                                    Value::Int(x) | Value::Enum(x) => Some(*x),
+                                    _ => None,
+                                }
                             })
                         };
-                        let (Some(Some(target)), Some(Some(rule))) = (
-                            get(DERIVED_MAP_TARGET),
-                            get(DERIVED_MAP_RULE),
-                        ) else {
+                        let (Some(Some(target)), Some(Some(rule))) =
+                            (get(DERIVED_MAP_TARGET), get(DERIVED_MAP_RULE))
+                        else {
                             continue;
                         };
                         links.push(DerivedLink {
@@ -1241,9 +1246,11 @@ impl DerivedStats {
                     };
                     let Value::Object(inner) = row else { continue };
                     let number = |id: u64| {
-                        inner.iter().find(|field| field.id == id).and_then(|field| match field.value {
-                            Value::Float(x) => Some(x),
-                            _ => None,
+                        inner.iter().find(|field| field.id == id).and_then(|field| {
+                            match field.value {
+                                Value::Float(x) => Some(x),
+                                _ => None,
+                            }
                         })
                     };
                     rows.push((
@@ -1273,7 +1280,11 @@ impl DerivedStats {
 
     /// A rule's row for a level: its own row, or the last one below it.
     pub fn row(&self, rule: i64, level: i64) -> Option<DerivedRow> {
-        let rows = self.rules.iter().find(|(id, _)| *id == rule).map(|(_, r)| r)?;
+        let rows = self
+            .rules
+            .iter()
+            .find(|(id, _)| *id == rule)
+            .map(|(_, r)| r)?;
         rows.iter()
             .rev()
             .find(|(at, _)| *at <= level)
@@ -1424,7 +1435,11 @@ mod table_tests {
         assert_eq!(t.tiers.len(), 2);
         assert_eq!(t.tier(2).unwrap().melee_absorb, 0.18);
         assert_eq!(t.tier(2).unwrap().range_absorb, 0.18);
-        assert_eq!(t.first().unwrap().melee_absorb, 0.15, "the lowest tier first");
+        assert_eq!(
+            t.first().unwrap().melee_absorb,
+            0.15,
+            "the lowest tier first"
+        );
         assert_eq!(t.first().unwrap().melee_chance, 0.05);
         assert_eq!(t.first().unwrap().tech_chance, 0.05);
         assert_eq!(t.first().unwrap().force_chance, 0.05);
@@ -2104,8 +2119,12 @@ impl PatrolPathRecord {
                                     }
                                 }
                                 (PTH_POINT_WAIT_ENABLED, Value::Bool(b)) => pt.wait_enabled = *b,
-                                (PTH_POINT_WAIT_RADIUS, Value::Float(r)) => pt.wait_radius = Some(*r),
-                                (PTH_POINT_WAIT_TIMEOUT, Value::Float(t)) => pt.wait_timeout = Some(*t),
+                                (PTH_POINT_WAIT_RADIUS, Value::Float(r)) => {
+                                    pt.wait_radius = Some(*r)
+                                }
+                                (PTH_POINT_WAIT_TIMEOUT, Value::Float(t)) => {
+                                    pt.wait_timeout = Some(*t)
+                                }
                                 (PTH_POINT_HYDRA, pv) => pt.hydra_id = ref_id(pv),
                                 _ => {}
                             }
@@ -2557,9 +2576,7 @@ impl ClassRecord {
                 (CHR_ADV_CLASS_DATA_PUBLIC_NAME, Value::Str(s)) => {
                     out.public_name = Some(s.clone())
                 }
-                (CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID, v) => {
-                    out.default_story_class_id = ref_id(v)
-                }
+                (CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID, v) => out.default_story_class_id = ref_id(v),
                 (CHR_CLASS_DATA_POOL_PKG_ID, v) => out.pool_package_id = ref_id(v),
                 (CHR_CLASS_DATA_MOVEMENT_PACKAGE, Value::Str(s)) => {
                     out.movement_package = Some(s.clone())
@@ -2983,13 +3000,19 @@ mod combat_movement_tests {
             fields: vec![
                 fl(NPC_AGGRESSIVE, Value::Bool(true)),
                 fl(NPC_SCALE_ADJUSTMENT, Value::Float(1.3)),
-                fl(NPC_IDLE_ANIMATION_CLASS, Value::Str("Droid - Assassin".into())),
+                fl(
+                    NPC_IDLE_ANIMATION_CLASS,
+                    Value::Str("Droid - Assassin".into()),
+                ),
             ],
         };
         let npc = Npc::from_fields(&npc_fields);
         assert_eq!(npc.aggressive, Some(true));
         assert_eq!(npc.scale_adjustment, Some(1.3));
-        assert_eq!(npc.idle_animation_class.as_deref(), Some("Droid - Assassin"));
+        assert_eq!(
+            npc.idle_animation_class.as_deref(),
+            Some("Droid - Assassin")
+        );
 
         let enc_fields = Fields {
             header_ids: vec![],
@@ -3016,12 +3039,24 @@ mod combat_movement_tests {
             header_ids: vec![],
             class: 0,
             fields: vec![
-                fl(NPP_SOUND_PACKAGE, Value::Str("human_republic_low_female_01".into())),
-                fl(NPP_ARMOR_SOUNDSET_OVERRIDE, Value::Str("armor_metal".into())),
-                fl(NPP_MOVEMENT_SOUNDSET_OVERRIDE, Value::Str("droid_probe".into())),
+                fl(
+                    NPP_SOUND_PACKAGE,
+                    Value::Str("human_republic_low_female_01".into()),
+                ),
+                fl(
+                    NPP_ARMOR_SOUNDSET_OVERRIDE,
+                    Value::Str("armor_metal".into()),
+                ),
+                fl(
+                    NPP_MOVEMENT_SOUNDSET_OVERRIDE,
+                    Value::Str("droid_probe".into()),
+                ),
             ],
         });
-        assert_eq!(npp.sound_package.as_deref(), Some("human_republic_low_female_01"));
+        assert_eq!(
+            npp.sound_package.as_deref(),
+            Some("human_republic_low_female_01")
+        );
         assert_eq!(npp.armor_soundset.as_deref(), Some("armor_metal"));
         assert_eq!(npp.movement_soundset.as_deref(), Some("droid_probe"));
 
@@ -3030,7 +3065,10 @@ mod combat_movement_tests {
             class: 0,
             fields: vec![
                 fl(SPN_ENTRY_ANIMATION, Value::Ref(0x1234)),
-                fl(SPN_IDLE_ANIMATION_INDICES, Value::List(vec![Value::Int(2), Value::Int(5)])),
+                fl(
+                    SPN_IDLE_ANIMATION_INDICES,
+                    Value::List(vec![Value::Int(2), Value::Int(5)]),
+                ),
             ],
         });
         assert_eq!(spn.entry_animation, Some(0x1234));
@@ -3070,12 +3108,18 @@ mod combat_movement_tests {
             class: 0,
             fields: vec![
                 fl(IPP_COLOR_SCHEME, Value::Int(1378927)),
-                fl(IPP_VO_SOUND_TYPE_OVERRIDE, Value::Str("helmet.standard03".into())),
+                fl(
+                    IPP_VO_SOUND_TYPE_OVERRIDE,
+                    Value::Str("helmet.standard03".into()),
+                ),
                 fl(IPP_FX_DEFAULT_COLOR, Value::Str("PURPLE".into())),
             ],
         });
         assert_eq!(ipp.color_scheme, Some(1378927));
-        assert_eq!(ipp.vo_sound_type_override.as_deref(), Some("helmet.standard03"));
+        assert_eq!(
+            ipp.vo_sound_type_override.as_deref(),
+            Some("helmet.standard03")
+        );
         assert_eq!(ipp.fx_default_color.as_deref(), Some("PURPLE"));
 
         let cnd = ConditionRecord::from_fields(&Fields {
@@ -3105,7 +3149,10 @@ mod combat_movement_tests {
             class: 0,
             fields: vec![
                 fl(CMD_EMOTE_COMMAND, Value::Str("emt.farewell".into())),
-                fl(CMD_EMOTE_APPEARANCE, Value::Str("epp.emote.farewell".into())),
+                fl(
+                    CMD_EMOTE_APPEARANCE,
+                    Value::Str("epp.emote.farewell".into()),
+                ),
                 fl(CMD_EMOTE_LOOP, Value::Bool(true)),
             ],
         });
@@ -3232,7 +3279,10 @@ mod combat_movement_tests {
             class: 0,
             fields: vec![
                 fl(TAL_ICON, Value::Str("abl_sw_ma_relentless".into())),
-                fl(TAL_RANK_LIST, Value::List(vec![Value::Int(1), Value::Int(2)])),
+                fl(
+                    TAL_RANK_LIST,
+                    Value::List(vec![Value::Int(1), Value::Int(2)]),
+                ),
             ],
         });
         assert_eq!(tal.icon.as_deref(), Some("abl_sw_ma_relentless"));

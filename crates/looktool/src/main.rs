@@ -271,8 +271,7 @@ impl Tool {
                 };
                 for entry in &index.entries {
                     for body in ["bmn", "bfn"] {
-                        let fill =
-                            |path: String| fmt_swtor::appearance::for_body_type(&path, body);
+                        let fill = |path: String| fmt_swtor::appearance::for_body_type(&path, body);
                         let Some(mesh) = index.mesh(entry.model) else {
                             continue;
                         };
@@ -283,8 +282,7 @@ impl Tool {
                             .into_iter()
                             .map(|(at, path)| (at, fill(path)))
                             .collect();
-                        let key =
-                            looktool::thumbcache::key(&mesh, material.as_deref(), &overrides);
+                        let key = looktool::thumbcache::key(&mesh, material.as_deref(), &overrides);
                         if looktool::thumbcache::has(&key) || !seen.insert(key.clone()) {
                             continue;
                         }
@@ -422,9 +420,7 @@ impl Tool {
             let mut found = Vec::new();
             for number in 0..looktool::npcs::BUCKETS {
                 found.extend(looktool::npcs::bucket(&install, number));
-                if (number + 1) % 32 == 0
-                    && tx.send(WalkMsg::Progress(number + 1)).is_err()
-                {
+                if (number + 1) % 32 == 0 && tx.send(WalkMsg::Progress(number + 1)).is_err() {
                     return;
                 }
             }
@@ -977,7 +973,9 @@ impl Tool {
             return;
         };
         let slot_name = record::slot_name(picker.slot);
-        let index = indexes.get(&slot_name).and_then(|index| index.as_ref().map(Arc::clone));
+        let index = indexes
+            .get(&slot_name)
+            .and_then(|index| index.as_ref().map(Arc::clone));
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -1097,9 +1095,11 @@ impl Tool {
                 let mut waiting = false;
                 if let Some(index) = &index {
                     let count = picker.filtered_entries.len();
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show_rows(ui, 46.0, count, |ui, row_range| {
+                    egui::ScrollArea::vertical().max_height(260.0).show_rows(
+                        ui,
+                        46.0,
+                        count,
+                        |ui, row_range| {
                             for &entry_idx in &picker.filtered_entries[row_range] {
                                 let entry = &index.entries[entry_idx];
                                 ui.horizontal(|ui| {
@@ -1133,12 +1133,11 @@ impl Tool {
                                     }
                                 });
                             }
-                        });
+                        },
+                    );
                     waiting = budget == 0 && count > 0;
                 } else {
-                    ui.label(
-                        "This slot has no model list in the install: type the id it takes.",
-                    );
+                    ui.label("This slot has no model list in the install: type the id it takes.");
                 }
                 if waiting {
                     ui.ctx().request_repaint();

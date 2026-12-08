@@ -485,7 +485,9 @@ pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> 
     if !path.starts_with('/') || file.is_empty() {
         return None;
     }
-    library(install, folder)?.bones_for(file).map(<[String]>::to_vec)
+    library(install, folder)?
+        .bones_for(file)
+        .map(<[String]>::to_vec)
 }
 
 /// Every folder's library as read, `None` where it has none.
@@ -535,7 +537,9 @@ pub fn set_network_prefix(folder: &str, prefix: &str) {
         return;
     }
     let changed = NETWORK_PREFIXES.lock().ok().is_some_and(|mut held| {
-        held.get_or_insert_with(Default::default).insert(folder.clone(), prefix.clone()).as_deref()
+        held.get_or_insert_with(Default::default)
+            .insert(folder.clone(), prefix.clone())
+            .as_deref()
             != Some(prefix.as_str())
     });
     if changed {
@@ -553,17 +557,27 @@ fn prefix_networks(install: &Install, folder: &str) -> Option<fmt_swtor::mph::Ne
         .lock()
         .ok()
         .and_then(|held| held.as_ref().and_then(|m| m.get(folder).cloned()));
-    let leaf = folder.rsplit('/').next().unwrap_or(folder).to_ascii_lowercase();
+    let leaf = folder
+        .rsplit('/')
+        .next()
+        .unwrap_or(folder)
+        .to_ascii_lowercase();
     let mut merged: Option<fmt_swtor::mph::Network> = None;
     for prefix in recorded.into_iter().chain([leaf]) {
         for suffix in ["", "_action", "_overlay"] {
             let Some(Ok(bytes)) = install.read(&format!("{folder}/{prefix}{suffix}.mph")) else {
                 continue;
             };
-            let Ok(network) = fmt_swtor::mph::read(&bytes) else { continue };
+            let Ok(network) = fmt_swtor::mph::read(&bytes) else {
+                continue;
+            };
             let all = merged.get_or_insert_with(Default::default);
             for clip in network.clips {
-                if !all.clips.iter().any(|c| c.name.eq_ignore_ascii_case(&clip.name)) {
+                if !all
+                    .clips
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&clip.name))
+                {
                     all.clips.push(clip);
                 }
             }
@@ -723,7 +737,9 @@ pub fn action_controls(install: &Install, folder: &str, action: &str) -> Vec<(St
             let tag = &tag[..tag.find("/>").unwrap_or(tag.len())];
             let name = attr(tag, "name")?;
             let value = attr(tag, "value")?.trim().parse().ok()?;
-            let speed = attr(tag, "speed").and_then(|s| s.trim().parse().ok()).unwrap_or(1000.0);
+            let speed = attr(tag, "speed")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1000.0);
             Some((name, value, speed))
         })
         .collect()
@@ -739,8 +755,10 @@ static BODY_FOLDER_OVERRIDES: std::sync::Mutex<Option<std::collections::HashMap<
 /// Makes `body_type` play the clips of `folder` (an install path).
 pub fn set_body_folder(body_type: &str, folder: &str) {
     if let Ok(mut held) = BODY_FOLDER_OVERRIDES.lock() {
-        held.get_or_insert_with(Default::default)
-            .insert(body_type.trim().to_ascii_lowercase(), folder.trim_end_matches('/').to_string());
+        held.get_or_insert_with(Default::default).insert(
+            body_type.trim().to_ascii_lowercase(),
+            folder.trim_end_matches('/').to_string(),
+        );
     }
 }
 
@@ -782,11 +800,17 @@ pub fn library_matches<'a>(names: &'a [String], wanted: &str) -> Vec<&'a str> {
 pub fn library_clip(install: &Install, folder: &str, wanted: &str) -> Option<String> {
     let network = library(install, folder)?;
     let names: Vec<String> = network.clips.iter().map(|c| c.name.clone()).collect();
-    library_matches(&names, wanted).into_iter().find_map(|name| {
-        let file = if name.ends_with(".jba") { name.to_string() } else { format!("{name}.jba") };
-        let path = format!("{}/{file}", folder.trim_end_matches('/'));
-        install.locate(&path).is_some().then_some(path)
-    })
+    library_matches(&names, wanted)
+        .into_iter()
+        .find_map(|name| {
+            let file = if name.ends_with(".jba") {
+                name.to_string()
+            } else {
+                format!("{name}.jba")
+            };
+            let path = format!("{}/{file}", folder.trim_end_matches('/'));
+            install.locate(&path).is_some().then_some(path)
+        })
 }
 
 /// The bare names of every clip a folder's library names.
@@ -1161,10 +1185,15 @@ mod tests {
 
     #[test]
     fn a_library_name_is_matched_whole_then_by_ending_then_anywhere() {
-        let names: Vec<String> = ["dl_death_idle", "astro_dl_idle", "dl_idle_long", "ex_idle_1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let names: Vec<String> = [
+            "dl_death_idle",
+            "astro_dl_idle",
+            "dl_idle_long",
+            "ex_idle_1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(
             library_matches(&names, "dl_idle"),
             vec!["astro_dl_idle", "dl_idle_long"]
@@ -1175,7 +1204,10 @@ mod tests {
 
     #[test]
     fn the_body_table_lists_the_folders_with_other_names() {
-        let lines: Vec<&str> = BODY_FOLDERS.lines().filter(|l| !l.starts_with('#')).collect();
+        let lines: Vec<&str> = BODY_FOLDERS
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
         assert!(lines.contains(&"battledroid droid/battle"), "{lines:?}");
         assert!(lines.contains(&"lizard creature/veractyl"));
     }

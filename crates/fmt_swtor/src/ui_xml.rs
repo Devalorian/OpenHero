@@ -65,7 +65,8 @@ mod tests {
         assert_eq!(ctrl.class.as_deref(), Some("myPanel"));
         assert_eq!(ctrl.inherit_from.as_deref(), Some("_panel"));
 
-        let prof = read_gui_profile(br#"<GUIProfile name="Default"><window /></GUIProfile>"#).unwrap();
+        let prof =
+            read_gui_profile(br#"<GUIProfile name="Default"><window /></GUIProfile>"#).unwrap();
         assert_eq!(prof.name.as_deref(), Some("Default"));
     }
 }

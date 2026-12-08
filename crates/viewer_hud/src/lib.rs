@@ -17,7 +17,6 @@
 //! This crate also scales the UI to the window and turns mouse clicks on
 //! the conversation choices into a picked reply.
 
-
 use bevy::prelude::*;
 use bevy::ui::UiScale;
 use bevy::window::PrimaryWindow;

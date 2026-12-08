@@ -4,7 +4,9 @@
 //! cargo run --release -p cli --example cat_hash -- <hash|path>
 
 fn main() {
-    let what = std::env::args().nth(1).expect("usage: cat_hash <hash|path>");
+    let what = std::env::args()
+        .nth(1)
+        .expect("usage: cat_hash <hash|path>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let bytes = match u64::from_str_radix(&what, 16) {
@@ -16,7 +18,12 @@ fn main() {
         return;
     };
     let text = if bytes.starts_with(&[0xff, 0xfe]) {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(&bytes).into_owned()

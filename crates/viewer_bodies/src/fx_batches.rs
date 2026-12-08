@@ -54,11 +54,7 @@ impl PooledStripBatch {
         self.indices.extend(indices.iter().map(|&idx| base + idx));
     }
 
-    fn flush(
-        &mut self,
-        commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-    ) {
+    fn flush(&mut self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
         if self.indices.is_empty() {
             if self.was_visible {
                 commands.entity(self.entity).try_insert(Visibility::Hidden);
@@ -292,11 +288,7 @@ impl FxModelBatches {
         let needed = self.pending.len();
         while self.pool.len() < needed {
             let ent = commands
-                .spawn((
-                    Transform::IDENTITY,
-                    Visibility::Hidden,
-                    NotShadowCaster,
-                ))
+                .spawn((Transform::IDENTITY, Visibility::Hidden, NotShadowCaster))
                 .id();
             self.pool.push(ent);
         }

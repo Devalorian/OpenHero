@@ -253,7 +253,8 @@ impl ActionTable {
     /// The event id for `right_weapon_hit` from this table's `<events>`,
     /// falling back to [`RIGHT_WEAPON_HIT`] when the table omits it.
     pub fn right_weapon_hit_id(&self) -> u32 {
-        self.event_id("right_weapon_hit").unwrap_or(RIGHT_WEAPON_HIT)
+        self.event_id("right_weapon_hit")
+            .unwrap_or(RIGHT_WEAPON_HIT)
     }
 
     /// The event id for `right_weapon_fire` from this table's `<events>`,

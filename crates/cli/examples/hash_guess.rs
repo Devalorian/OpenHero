@@ -5,7 +5,10 @@
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let want: Vec<u64> = a[0].split(',').filter_map(|h| u64::from_str_radix(h, 16).ok()).collect();
+    let want: Vec<u64> = a[0]
+        .split(',')
+        .filter_map(|h| u64::from_str_radix(h, 16).ok())
+        .collect();
     for p in &a[1..] {
         let h = tor_vfs::hash::file_hash(&tor_vfs::hash::game_path(p));
         if want.contains(&h) {

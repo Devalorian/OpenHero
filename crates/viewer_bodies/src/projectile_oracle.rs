@@ -131,9 +131,9 @@ impl ProjectileOracle {
 
     /// Returns true if a tracked projectile is currently in flight for `(caster, target, ability)`.
     pub fn has_active_for(&self, caster: EntityId, target: EntityId, ability: AbilityId) -> bool {
-        self.active.values().any(|p| {
-            p.caster == caster && p.ability == ability && p.target == Some(target)
-        })
+        self.active
+            .values()
+            .any(|p| p.caster == caster && p.ability == ability && p.target == Some(target))
     }
 
     /// Advances every tracked projectile by `dt` seconds, updating destination
@@ -159,7 +159,10 @@ impl ProjectileOracle {
             let dist = delta.length();
             let step_dist = proj.speed_m * dt;
 
-            if !proj.near_fired && proj.near_distance_m > 0.0 && dist <= proj.near_distance_m + step_dist {
+            if !proj.near_fired
+                && proj.near_distance_m > 0.0
+                && dist <= proj.near_distance_m + step_dist
+            {
                 proj.near_fired = true;
                 self.pending_events.push(ProjectileTriggerEvent {
                     tx_id,

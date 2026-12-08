@@ -73,10 +73,7 @@ impl Profile {
                 && rest.len() >= vlen
                 && (rest.len() == vlen || rest.as_bytes()[vlen] == b'|')
             {
-                (
-                    &rest[..vlen],
-                    rest[vlen..].strip_prefix('|').unwrap_or(""),
-                )
+                (&rest[..vlen], rest[vlen..].strip_prefix('|').unwrap_or(""))
             } else if let Some((v, tail)) = rest.split_once('|') {
                 (v, tail)
             } else {
@@ -685,7 +682,7 @@ impl Lamp {
                 .filter(|v| v.is_finite() && *v > 0.0 && *v <= std::f32::consts::FRAC_PI_2),
             shadow_angle: f32_prop(instance, LAMP_SHADOW_ANGLE)
                 .filter(|v| v.is_finite())
-                .map(|v| v.clamp(0.785_398_2, 1.570_796_4)),
+                .map(|v| v.clamp(std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_2)),
             shadow_dead_zone: f32_prop(instance, LAMP_SHADOW_DEAD_ZONE)
                 .filter(|v| v.is_finite())
                 .map(|v| v.max(0.01))
@@ -1860,7 +1857,10 @@ mod tests {
             mapped[at].map(|slot| profiles[slot].name.as_str())
         };
         assert_eq!(by_room("station_center"), Some("quarter_corp"));
-        assert_eq!(by_room("station_northeast_quadrant"), Some("quarter_market"));
+        assert_eq!(
+            by_room("station_northeast_quadrant"),
+            Some("quarter_market")
+        );
         assert_eq!(
             by_room("station_northwest_quadrant"),
             Some("quarter_crafting")
@@ -1872,12 +1872,25 @@ mod tests {
 
     #[test]
     fn indoor_two_stop_fog_blends_toward_near_colour() {
-        let blob = "~0|2|10|is_outdoor|5|false|17|static_fog_colors|29|#0.2,0.2,0.2,1|#1.0,0.6,0.2,1|";
+        let blob =
+            "~0|2|10|is_outdoor|5|false|17|static_fog_colors|29|#0.2,0.2,0.2,1|#1.0,0.6,0.2,1|";
         let profile = Profile::read("quarter_crafting", blob).unwrap();
         let lighting = Lighting::of(&profile);
-        assert!((lighting.fog_colour[0] - 0.4).abs() < 1e-5, "{:?}", lighting.fog_colour);
-        assert!((lighting.fog_colour[1] - 0.3).abs() < 1e-5, "{:?}", lighting.fog_colour);
-        assert!((lighting.fog_colour[2] - 0.2).abs() < 1e-5, "{:?}", lighting.fog_colour);
+        assert!(
+            (lighting.fog_colour[0] - 0.4).abs() < 1e-5,
+            "{:?}",
+            lighting.fog_colour
+        );
+        assert!(
+            (lighting.fog_colour[1] - 0.3).abs() < 1e-5,
+            "{:?}",
+            lighting.fog_colour
+        );
+        assert!(
+            (lighting.fog_colour[2] - 0.2).abs() < 1e-5,
+            "{:?}",
+            lighting.fog_colour
+        );
     }
 
     #[test]
@@ -1915,7 +1928,9 @@ mod tests {
             Some("quarter_corp")
         );
         assert!(
-            !zones.iter().any(|z| z.room.eq_ignore_ascii_case("cine_dantooine")),
+            !zones
+                .iter()
+                .any(|z| z.room.eq_ignore_ascii_case("cine_dantooine")),
             "cutscene soundstage profile must not become an area-wide fallback zone"
         );
         let arrival = of_area_from(&parsed, None, None)?;

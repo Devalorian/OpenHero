@@ -72,7 +72,11 @@ pub(crate) struct StoryIndex {
 }
 
 impl StoryIndex {
-    fn start(&mut self, install: Arc<tor_vfs::Install>, catalog: Arc<swtor_world::catalog::PrototypeCatalog>) {
+    fn start(
+        &mut self,
+        install: Arc<tor_vfs::Install>,
+        catalog: Arc<swtor_world::catalog::PrototypeCatalog>,
+    ) {
         if self.story.is_some() || self.pending.is_some() {
             return;
         }
@@ -134,7 +138,8 @@ pub(crate) fn spawn_read(
     catalog: Arc<swtor_world::catalog::PrototypeCatalog>,
     class: String,
 ) -> bevy::tasks::Task<Result<FoundStart, String>> {
-    bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { read_start(&install, &catalog, &class) })
+    bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move { read_start(&install, &catalog, &class) })
 }
 
 /// Reads where the class's story starts: its missions, its intro, the area
@@ -147,7 +152,8 @@ pub(crate) fn read_start(
 ) -> Result<FoundStart, String> {
     let started = std::time::Instant::now();
     let missions = swtor_world::quests::Missions::load(install, catalog, "en-us");
-    let mut start = story::class_start(install, catalog, &missions, class).map_err(|why| format!("story {class}: {why}"))?;
+    let mut start = story::class_start(install, catalog, &missions, class)
+        .map_err(|why| format!("story {class}: {why}"))?;
     let Some(area) = start.area.map(|a| a.to_string()) else {
         return Err(format!("story {class}: its first mission names no area"));
     };
@@ -214,6 +220,7 @@ pub(crate) fn read_start(
 /// Sets the game up for the story [`read_start`] found: the quest log of a
 /// new character at the intro's step, the run's record. Answers the area and
 /// the spot to load.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_start(
     commands: &mut Commands,
     game: &mut Game,
@@ -224,7 +231,13 @@ pub(crate) fn apply_start(
     class: &str,
     found: FoundStart,
 ) -> (String, swtor_world::areas::TaxiPoint) {
-    let FoundStart { missions, start, area, spawn, millis } = found;
+    let FoundStart {
+        missions,
+        start,
+        area,
+        spawn,
+        millis,
+    } = found;
     if index.missions.is_none() {
         index.missions = Some(missions);
     }
@@ -278,7 +291,9 @@ pub(crate) struct StoryShots {
 
 impl StoryShots {
     pub(crate) fn from_env() -> Option<StoryShots> {
-        let dir = std::env::var("OPENHERO_STORY_SHOTS").ok().filter(|d| !d.trim().is_empty())?;
+        let dir = std::env::var("OPENHERO_STORY_SHOTS")
+            .ok()
+            .filter(|d| !d.trim().is_empty())?;
         let mut times: Vec<f32> = std::env::var("OPENHERO_STORY_SHOT_TIMES")
             .ok()
             .map(|t| t.split(',').filter_map(|v| v.trim().parse().ok()).collect())
@@ -286,8 +301,16 @@ impl StoryShots {
         times.sort_by(f32::total_cmp);
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        let close_at = std::env::var("OPENHERO_STORY_CLOSE_AT").ok().and_then(|v| v.trim().parse().ok());
-        Some(StoryShots { dir, times, opened: None, next: 0, close_at })
+        let close_at = std::env::var("OPENHERO_STORY_CLOSE_AT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        Some(StoryShots {
+            dir,
+            times,
+            opened: None,
+            next: 0,
+            close_at,
+        })
     }
 }
 
@@ -310,7 +333,9 @@ pub(crate) fn story_shots(
         shots.close_at = None;
     }
     while shots.next < shots.times.len() && t >= shots.times[shots.next] {
-        let path = shots.dir.join(format!("intro_{:05.1}s.png", shots.times[shots.next]));
+        let path = shots
+            .dir
+            .join(format!("intro_{:05.1}s.png", shots.times[shots.next]));
         info!("story shot: {}", path.display());
         commands
             .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
@@ -353,7 +378,8 @@ pub(crate) fn play_intro(
     };
     let Some(npc) = game.npcs.iter().find(|n| n.record == spawner).cloned() else {
         if run.since.elapsed().as_secs_f32() > INTRO_WAIT_SECONDS {
-            game.log.push(format!("story intro: {spawner} never came into the area"));
+            game.log
+                .push(format!("story intro: {spawner} never came into the area"));
             commands.remove_resource::<StoryRun>();
         }
         return;
@@ -362,12 +388,17 @@ pub(crate) fn play_intro(
     let dressed = crate::cast::dressed(&bodies);
     match cast_wait.as_ref() {
         None => {
-            let (Some(install), Some(catalog), Some(mut pending)) =
-                (shared_install.as_deref(), shared_catalog.as_deref(), pending)
-            else {
+            let (Some(install), Some(catalog), Some(mut pending)) = (
+                shared_install.as_deref(),
+                shared_catalog.as_deref(),
+                pending,
+            ) else {
                 return;
             };
-            let names = match catalog.0.find_conversation(&install.0, &run.start.conversation) {
+            let names = match catalog
+                .0
+                .find_conversation(&install.0, &run.start.conversation)
+            {
                 Ok((_, c)) => {
                     let cast = crate::cast::missing_cast(&game, &c, &dressed);
                     crate::cast::queue(&mut pending, walk.as_deref(), &cast)
@@ -441,7 +472,14 @@ pub(crate) fn follow_conversations(
     let Some(talk) = game.talk.as_mut() else {
         // Closed since last frame: the NPC's "speak to" task.
         if let Some(Some(npc)) = talking_to.take() {
-            crate::tick_missions(&mut game, &npc, true, &mut index, install.as_ref(), catalog.as_ref());
+            crate::tick_missions(
+                &mut game,
+                &npc,
+                true,
+                &mut index,
+                install.as_ref(),
+                catalog.as_ref(),
+            );
             save_quests(&mut game);
         }
         return;
@@ -449,9 +487,14 @@ pub(crate) fn follow_conversations(
     // The spawner record, which "speak to" tasks name.
     let npc = talk.npc.clone();
     *talking_to = Some(npc.and_then(|name| {
-        game.npcs.iter().find(|n| n.name == name).map(|n| n.record.clone())
+        game.npcs
+            .iter()
+            .find(|n| n.name == name)
+            .map(|n| n.record.clone())
     }));
-    let Some(talk) = game.talk.as_mut() else { return };
+    let Some(talk) = game.talk.as_mut() else {
+        return;
+    };
     let entered = std::mem::take(&mut talk.walk.entered);
     for id in &entered {
         let n = talk.walk.conversation.node(*id);
@@ -476,12 +519,18 @@ pub(crate) fn follow_conversations(
     {
         index.start(install.clone(), catalog.clone());
     }
-    let Some(missions) = index.missions() else { return };
+    let Some(missions) = index.missions() else {
+        return;
+    };
     let mut lines = vec![];
     let mut done = vec![];
     for node in &nodes {
         for event in story::apply_node(missions, &mut game.world.quests, node) {
-            let title = |q: u64| missions.get(q).map_or_else(|| format!("{q:016x}"), |m| m.label().to_string());
+            let title = |q: u64| {
+                missions
+                    .get(q)
+                    .map_or_else(|| format!("{q:016x}"), |m| m.label().to_string())
+            };
             lines.push(match event {
                 Event::Granted { quest, step } => format!(
                     "New mission: {}: {}",
@@ -611,7 +660,12 @@ pub(crate) fn save_quests(game: &mut Game) {
 /// Starts the class's story in this run, with `player`'s look when given:
 /// the current area goes, and the story's start is read and loaded behind
 /// the loading screen, as a run started with `OPENHERO_STORY` does.
-pub(crate) fn start_in_process(commands: &mut Commands, game: &mut Game, class: &'static str, player: Option<&str>) {
+pub(crate) fn start_in_process(
+    commands: &mut Commands,
+    game: &mut Game,
+    class: &'static str,
+    player: Option<&str>,
+) {
     viewer::run_env::set(STORY_ENV, class);
     viewer::run_env::set("OPENHERO_CLASS", class);
     if let Some(record) = player {

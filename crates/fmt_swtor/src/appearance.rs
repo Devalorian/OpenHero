@@ -60,7 +60,9 @@ pub fn slot_types_from_schema(schema_bytes: &[u8]) -> Option<Vec<String>> {
         let Ok(values) = crate::gom::schema::enum_values(record) else {
             continue;
         };
-        if values.iter().any(|v| v.eq_ignore_ascii_case("appSlotChest"))
+        if values
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case("appSlotChest"))
             && values.iter().any(|v| v.eq_ignore_ascii_case("appSlotBoot"))
         {
             return Some(values.into_iter().map(slot_name).collect());

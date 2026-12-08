@@ -121,9 +121,9 @@ impl Box3 {
     /// inside the box (`0.0` when `point` is inside).
     pub fn distance_sq(&self, point: [f32; 3]) -> f32 {
         let mut sum = 0.0;
-        for i in 0..3 {
-            let clamped = point[i].clamp(self.min[i], self.max[i]);
-            let d = point[i] - clamped;
+        for (i, &p) in point.iter().enumerate() {
+            let clamped = p.clamp(self.min[i], self.max[i]);
+            let d = p - clamped;
             sum += d * d;
         }
         sum
@@ -256,8 +256,7 @@ impl PropBudget {
         }
         if self.max_visible > 0 && structures.len() + props.len() > self.max_visible {
             if structures.len() >= self.max_visible {
-                structures
-                    .select_nth_unstable_by(self.max_visible - 1, |a, b| a.1.total_cmp(&b.1));
+                structures.select_nth_unstable_by(self.max_visible - 1, |a, b| a.1.total_cmp(&b.1));
                 for &(idx, _) in &structures[self.max_visible..] {
                     keep[idx] = false;
                 }
@@ -292,7 +291,9 @@ impl PropBudget {
         if supports.len() != boxes.len() {
             return;
         }
-        let mut stack: Vec<u32> = (0..boxes.len() as u32).filter(|&i| keep[i as usize]).collect();
+        let mut stack: Vec<u32> = (0..boxes.len() as u32)
+            .filter(|&i| keep[i as usize])
+            .collect();
         while let Some(i) = stack.pop() {
             for &s in &supports[i as usize] {
                 if !keep[s as usize] {
@@ -320,8 +321,14 @@ pub fn supports(boxes: &[Box3]) -> Vec<Vec<u32>> {
     let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> =
         std::collections::HashMap::new();
     for (i, b) in boxes.iter().enumerate() {
-        let d = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
-        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= 12.0 * 12.0 || !d.iter().all(|v| v.is_finite()) {
+        let d = [
+            b.max[0] - b.min[0],
+            b.max[1] - b.min[1],
+            b.max[2] - b.min[2],
+        ];
+        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] >= 12.0 * 12.0
+            || !d.iter().all(|v| v.is_finite())
+        {
             continue;
         }
         for x in cell(b.min[0])..=cell(b.max[0]) {
@@ -934,7 +941,10 @@ mod tests {
         let held = supports(&boxes);
         assert_eq!(held[0], vec![1]);
         assert!(held[1].is_empty() && held[2].is_empty());
-        let budget = PropBudget { draw_distance: 0.0, max_visible: 2 };
+        let budget = PropBudget {
+            draw_distance: 0.0,
+            max_visible: 2,
+        };
         let mut keep = Vec::new();
         budget.select([0.0, 1.7, 0.0], &boxes, &mut keep);
         assert_eq!(keep, vec![true, false, true, false]);
@@ -1278,7 +1288,7 @@ mod tests {
     #[test]
     fn prop_budget_scales_draw_distance_for_small_clutter_and_large_landmarks() {
         let boxes = [
-            boxed([0.0, 0.0, -60.0], [0.2; 3]),   // small clutter (diag ~0.69 m): 40 m limit
+            boxed([0.0, 0.0, -60.0], [0.2; 3]), // small clutter (diag ~0.69 m): 40 m limit
             boxed([0.0, 0.0, -250.0], [20.0; 3]), // large landmark (diag ~69 m): 400 m limit
         ];
         let mut keep = Vec::new();

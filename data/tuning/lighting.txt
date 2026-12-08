@@ -111,3 +111,9 @@ outdoor_environment 1.7
 # Post-tonemapping colour saturation across the 3D scene. 1.0 keeps full
 # linear PBR saturation and lower values soften colours toward retail SWTOR.
 saturation 0.90
+
+# Combat FX relevance quality tier (0 unlimited through 4 very high).
+fx_relevance_tier 4.0
+
+# Target active combat FX cap for the PD feedback budget controller (5 to 50).
+fx_limit 25.0

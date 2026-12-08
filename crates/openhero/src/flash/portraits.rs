@@ -90,14 +90,12 @@ pub fn update_portraits(
                       overlay: Option<Res<Overlay>>| {
                     commands.entity(trigger.entity).try_despawn();
                     let Some(overlay) = overlay else { return };
-                    let Some(mut rgba) = unpack_readback_rgba(
-                        &trigger.event().data,
-                        PORTRAIT_SIZE,
-                        PORTRAIT_SIZE,
-                    ) else {
+                    let Some(mut rgba) =
+                        unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
+                    else {
                         return;
                     };
-                    if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
+                    if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                         return;
                     }
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
@@ -123,14 +121,12 @@ pub fn update_portraits(
                       overlay: Option<Res<Overlay>>| {
                     commands.entity(trigger.entity).try_despawn();
                     let Some(overlay) = overlay else { return };
-                    let Some(mut rgba) = unpack_readback_rgba(
-                        &trigger.event().data,
-                        PORTRAIT_SIZE,
-                        PORTRAIT_SIZE,
-                    ) else {
+                    let Some(mut rgba) =
+                        unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
+                    else {
                         return;
                     };
-                    if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
+                    if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                         return;
                     }
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
@@ -147,7 +143,9 @@ pub fn update_portraits(
         }
     }
 
-    let bevy_cs_active = overlay.as_deref().is_some_and(|o| o.bevy_char_sheet_enabled);
+    let bevy_cs_active = overlay
+        .as_deref()
+        .is_some_and(|o| o.bevy_char_sheet_enabled);
     if !bevy_cs_active
         && let Some(vr) = virtual_room
         && vr.active
@@ -173,7 +171,7 @@ pub fn update_portraits(
                 let Some(rgba) = unpack_readback_rgba(&trigger.event().data, vr_w, vr_h) else {
                     return;
                 };
-                if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
+                if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                     return;
                 }
                 overlay.thread.set_dynamic_image(

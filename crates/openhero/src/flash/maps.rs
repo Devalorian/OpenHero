@@ -222,8 +222,8 @@ pub(super) fn render_area_worldmap(
                 for sy in y * ky..(y + 1) * ky {
                     for sx in x * kx..(x + 1) * kx {
                         let i = ((sy * sw + sx) * 4) as usize;
-                        for c in 0..4 {
-                            acc[c] += u32::from(img.rgba[i + c]);
+                        for (c, slot) in acc.iter_mut().enumerate() {
+                            *slot += u32::from(img.rgba[i + c]);
                         }
                     }
                 }
@@ -262,7 +262,7 @@ pub(super) fn render_area_worldmap(
         let (cx, cy) = to_px(p.x, p.z);
         draw_map_dot(&mut rgba, OUT, OUT, cx, cy, dot_r, [242, 204, 89, 255]);
     }
-    for (id, _) in &game.foe_names {
+    for id in game.foe_names.keys() {
         if let Some(u) = game.world.unit(*id)
             && u.alive()
         {
@@ -317,8 +317,14 @@ pub(super) fn render_minimap(
             let colour = match colour {
                 Some(c) if c[3] > 8 => {
                     let a = u32::from(c[3]);
-                    let mix = |m: u8, g: u8| ((u32::from(m) * a + u32::from(g) * (255 - a)) / 255) as u8;
-                    [mix(c[0], OFF_MAP[0]), mix(c[1], OFF_MAP[1]), mix(c[2], OFF_MAP[2]), 240]
+                    let mix =
+                        |m: u8, g: u8| ((u32::from(m) * a + u32::from(g) * (255 - a)) / 255) as u8;
+                    [
+                        mix(c[0], OFF_MAP[0]),
+                        mix(c[1], OFF_MAP[1]),
+                        mix(c[2], OFF_MAP[2]),
+                        240,
+                    ]
                 }
                 _ => OFF_MAP,
             };
@@ -334,7 +340,7 @@ pub(super) fn render_minimap(
         let p = viewer::to_bevy(npc.position);
         dot(p.x, p.z, [242, 204, 89, 255]);
     }
-    for (id, _) in &game.foe_names {
+    for id in game.foe_names.keys() {
         if let Some(u) = game.world.unit(*id)
             && u.alive()
         {
@@ -395,7 +401,7 @@ pub(super) fn render_radar(
         let p = viewer::to_bevy(npc.position);
         dot(p.x, p.z, dot_r, [242, 204, 89, 255]);
     }
-    for (id, _) in &game.foe_names {
+    for id in game.foe_names.keys() {
         if let Some(u) = game.world.unit(*id)
             && u.alive()
         {
@@ -407,7 +413,12 @@ pub(super) fn render_radar(
             dot(p.x, p.z, dot_r, [235, 72, 72, 255]);
         }
     }
-    dot(player_feet.x, player_feet.z, dot_r + 1, [110, 225, 255, 255]);
+    dot(
+        player_feet.x,
+        player_feet.z,
+        dot_r + 1,
+        [110, 225, 255, 255],
+    );
     flash_hud::game::Image {
         width: size,
         height: size,

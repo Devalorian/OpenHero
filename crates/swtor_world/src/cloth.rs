@@ -162,8 +162,7 @@ pub fn mat4_metres_to_pose_gr2(m: &Mat4) -> PoseTransform {
 /// Converts a rigid `PoseTransform` in `.gr2` units to a row-vector `gr2::Mat4` in metres.
 #[inline]
 pub fn pose_gr2_to_mat4_metres(p: PoseTransform) -> Mat4 {
-    GlamMat4::from_rotation_translation(p.rot.normalize(), p.pos * GR2_TO_METRES)
-        .to_cols_array_2d()
+    GlamMat4::from_rotation_translation(p.rot.normalize(), p.pos * GR2_TO_METRES).to_cols_array_2d()
 }
 
 /// Binds a parsed `.clo` asset to `skeleton` using lowercase 32-bit FNV-1a bone
@@ -172,7 +171,9 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<BoundCloth, Stri
     let base_bone_count = skeleton.skeleton.len();
     let mut base_by_hash: HashMap<u32, usize> = HashMap::with_capacity(base_bone_count);
     for (i, bone) in skeleton.skeleton.iter().enumerate() {
-        base_by_hash.entry(clo::fnv1a_lower(&bone.name)).or_insert(i);
+        base_by_hash
+            .entry(clo::fnv1a_lower(&bone.name))
+            .or_insert(i);
     }
 
     // First register all cloth bone names by lowercase FNV-1a hash.
@@ -204,9 +205,8 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<BoundCloth, Stri
     for (i, cb) in file.cloth_bones.iter().enumerate() {
         let name = file.bone_name(cb.bone_name_idx).to_string();
         let parent_name = file.bone_name(cb.parent_name_idx);
-        let parent_idx = resolve_bone(cb.parent_name_idx).ok_or_else(|| {
-            format!("{name}: skeleton has no parent bone {parent_name}")
-        })?;
+        let parent_idx = resolve_bone(cb.parent_name_idx)
+            .ok_or_else(|| format!("{name}: skeleton has no parent bone {parent_name}"))?;
         let bone_to_parent = PoseTransform {
             rot: Quat::from_array(cb.bone_to_parent_rot).normalize(),
             pos: Vec3::from_array(cb.bone_to_parent_trans),
@@ -261,9 +261,7 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<BoundCloth, Stri
     let edges = file
         .edges
         .iter()
-        .filter(|e| {
-            (e.node1 as usize) < particles.len() && (e.node2 as usize) < particles.len()
-        })
+        .filter(|e| (e.node1 as usize) < particles.len() && (e.node2 as usize) < particles.len())
         .map(|e| {
             let max_length = if e.max_length > 0.0 {
                 e.max_length
@@ -288,9 +286,8 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<BoundCloth, Stri
     let mut colliders = Vec::with_capacity(file.colliders.len().min(physics::cloth::MAX_COLLIDERS));
     for c in file.colliders.iter().take(physics::cloth::MAX_COLLIDERS) {
         let b1_name = file.bone_name(c.bone1_name_idx);
-        let bone1_idx = resolve_bone(c.bone1_name_idx).ok_or_else(|| {
-            format!("collider bone {b1_name} not found in skeleton")
-        })?;
+        let bone1_idx = resolve_bone(c.bone1_name_idx)
+            .ok_or_else(|| format!("collider bone {b1_name} not found in skeleton"))?;
         let bone2_idx = resolve_bone(c.bone2_name_idx);
         let collider_type = match c.collider_type {
             clo::ColliderType::Plane => ColliderType::Plane,
@@ -456,13 +453,12 @@ mod tests {
         let joints = inst.joint_matrices_metres(&rest);
         // inverse_bind * joint_matrix should be identity at rest!
         let skin_mat = gr2::mul(&bound.attached_bones[0].inverse_bind_metres, &joints[0]);
-        for r in 0..4 {
-            for c in 0..4 {
+        for (r, row) in skin_mat.iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
                 let expected = if r == c { 1.0 } else { 0.0 };
                 assert!(
-                    (skin_mat[r][c] - expected).abs() < 1e-4,
-                    "skin_mat[{r}][{c}] = {} (expected {expected})",
-                    skin_mat[r][c]
+                    (val - expected).abs() < 1e-4,
+                    "skin_mat[{r}][{c}] = {val} (expected {expected})"
                 );
             }
         }

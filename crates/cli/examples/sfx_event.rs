@@ -9,6 +9,9 @@ fn main() {
         let refs = banks.event(&name);
         let first = refs.iter().flatten().next().copied();
         let bytes = first.map(|s| banks.ogg(&install, s).map(|b| b.len()));
-        println!("{name}: {} layers, first sound {first:?}: {bytes:?}", refs.len());
+        println!(
+            "{name}: {} layers, first sound {first:?}: {bytes:?}",
+            refs.len()
+        );
     }
 }

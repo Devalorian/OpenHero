@@ -5,8 +5,8 @@ use play::EntityId;
 use swtor_world::fx::{AttachTarget, FxTrigger, ResolvedLightning};
 use viewer::state::SharedInstall;
 
-use crate::{Body, SkinnedBody};
 use super::*;
+use crate::{Body, SkinnedBody};
 
 pub(super) type LightningStripData = (
     Vec<[f32; 3]>,
@@ -84,7 +84,11 @@ pub(super) fn step_lightning_node(
 
     // Build orthonormal bolt frame: Z = (end - start) / L, up = (0, 1, 0) (fallback when dir.y > 0.999).
     let z_axis = span / len;
-    let world_up = if z_axis.y.abs() > 0.999 { Vec3::X } else { Vec3::Y };
+    let world_up = if z_axis.y.abs() > 0.999 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
     let x_axis = world_up.cross(z_axis).normalize_or_zero();
     let y_axis = z_axis.cross(x_axis).normalize_or_zero();
 
@@ -119,7 +123,11 @@ pub(super) fn step_lightning_node(
     }
 
     // Advance existing control points and prepend when first CP moves past spacing_t.
-    let travel_t_rate = if len > 1e-4 { travel_dist_per_sec / len } else { 0.0 };
+    let travel_t_rate = if len > 1e-4 {
+        travel_dist_per_sec / len
+    } else {
+        0.0
+    };
     let rot_rad = if eval_rotate_per_frame {
         rotate_deg_per_sec.to_radians() * dt
     } else {
@@ -147,7 +155,11 @@ pub(super) fn step_lightning_node(
         }
     }
 
-    let env_len = if envelope_length > 1e-4 { envelope_length } else { len };
+    let env_len = if envelope_length > 1e-4 {
+        envelope_length
+    } else {
+        len
+    };
     let env_scale = if len < env_len {
         envelope_min_radius.max((len / env_len) * envelope_max_radius)
     } else {
@@ -199,7 +211,11 @@ pub(super) fn step_lightning_node(
     let mut pts = Vec::with_capacity(ctrl_pts.len() * 4);
     pts.push(ctrl_pts[0]);
     for seg in 0..(ctrl_pts.len() - 1) {
-        let p0 = if seg == 0 { ctrl_pts[0] } else { ctrl_pts[seg - 1] };
+        let p0 = if seg == 0 {
+            ctrl_pts[0]
+        } else {
+            ctrl_pts[seg - 1]
+        };
         let p1 = ctrl_pts[seg];
         let p2 = ctrl_pts[seg + 1];
         let p3 = if seg + 2 < ctrl_pts.len() {
@@ -240,13 +256,25 @@ pub(super) fn step_lightning_node(
     let mut indices = Vec::with_capacity(segs * 6);
 
     for (i, &p) in pts.iter().enumerate() {
-        let u = if segs > 0 { i as f32 / segs as f32 } else { 0.0 };
-        let next_pt = if i + 1 < pts.len() { pts[i + 1] } else { p + z_axis };
+        let u = if segs > 0 {
+            i as f32 / segs as f32
+        } else {
+            0.0
+        };
+        let next_pt = if i + 1 < pts.len() {
+            pts[i + 1]
+        } else {
+            p + z_axis
+        };
         let to_cam = cam_pos
             .map(|c| (c - p).normalize_or_zero())
             .unwrap_or(Vec3::Y);
         let axis = to_cam.cross(next_pt - p).normalize_or_zero();
-        let axis = if axis.length_squared() > 1e-4 { axis } else { x_axis };
+        let axis = if axis.length_squared() > 1e-4 {
+            axis
+        } else {
+            x_axis
+        };
         let shape_mult = width_shape.map(|c| c.sample(u).abs()).unwrap_or(1.0);
         let half_w = (0.5 * w_scale * shape_mult * rand_w).max(0.005);
         let vc = length_color
@@ -408,12 +436,7 @@ pub(super) fn spawn_lightning_node(
         let hdr = zap.bloom_boost;
         let fade = c[3].clamp(0.0, 1.0);
         materials.add(StandardMaterial {
-            base_color: Color::srgba(
-                c[0] * hdr * fade,
-                c[1] * hdr * fade,
-                c[2] * hdr * fade,
-                1.0,
-            ),
+            base_color: Color::srgba(c[0] * hdr * fade, c[1] * hdr * fade, c[2] * hdr * fade, 1.0),
             base_color_texture: tex,
             emissive: LinearRgba::BLACK,
             unlit: true,
@@ -640,7 +663,6 @@ pub(super) fn spawn_lightning_node(
     }
 }
 
-
 /// Synchronizes combat stealth translucency (`StealthActor`) with `sim::World`
 /// and draws a cyan hologram scan beam while a timed placeable interaction
 /// channel (`Game::interact_channel`) is active.
@@ -669,9 +691,13 @@ pub fn sync_stealth_and_interact_vfx(
     for (ent, body, _, _, has_stealth) in &bodies {
         let want_stealth = game.world.unit(body.0).is_some_and(|u| u.stealthed);
         if want_stealth && has_stealth.is_none() {
-            commands.entity(ent).try_insert(viewer::force_ghost::StealthActor);
+            commands
+                .entity(ent)
+                .try_insert(viewer::force_ghost::StealthActor);
         } else if !want_stealth && has_stealth.is_some() {
-            commands.entity(ent).remove::<viewer::force_ghost::StealthActor>();
+            commands
+                .entity(ent)
+                .remove::<viewer::force_ghost::StealthActor>();
         }
     }
 
@@ -681,7 +707,9 @@ pub fn sync_stealth_and_interact_vfx(
     let Some(item) = game.interactables.iter().find(|i| i.id == ch.target_id) else {
         return;
     };
-    let Some((_, _, skinned, root_xf, _)) = bodies.iter().find(|(_, b, _, _, _)| b.0 == viewer::PLAYER) else {
+    let Some((_, _, skinned, root_xf, _)) =
+        bodies.iter().find(|(_, b, _, _, _)| b.0 == viewer::PLAYER)
+    else {
         return;
     };
     let from = skinned

@@ -84,7 +84,12 @@ impl FlytextQueue {
         Self::default()
     }
 
-    pub fn spawn(&mut self, text: impl Into<String>, kind: FlytextKind, world_pos: [f32; 3]) -> u64 {
+    pub fn spawn(
+        &mut self,
+        text: impl Into<String>,
+        kind: FlytextKind,
+        world_pos: [f32; 3],
+    ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         // Deterministic alternating horizontal spread so simultaneous hits do not overlap.

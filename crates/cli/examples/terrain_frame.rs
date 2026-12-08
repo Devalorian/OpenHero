@@ -11,7 +11,12 @@ use swtor_world::spawners::{SpawnerKind, area_spawners};
 
 /// Terrain height (metres) under world (x, z), bilinear in the cell, with
 /// each tile's local origin shifted by `shift(w, d)` grid units.
-fn height_at(tiles: &[swtor_world::terrain::PlacedTile], x: f32, z: f32, centred: bool) -> Option<f32> {
+fn height_at(
+    tiles: &[swtor_world::terrain::PlacedTile],
+    x: f32,
+    z: f32,
+    centred: bool,
+) -> Option<f32> {
     let mut best: Option<f32> = None;
     for t in tiles {
         let Some(f) = &t.tile.field else { continue };
@@ -29,7 +34,10 @@ fn height_at(tiles: &[swtor_world::terrain::PlacedTile], x: f32, z: f32, centred
         if gx < 0.0 || gz < 0.0 || gx > (f.width - 1) as f32 || gz > (f.depth - 1) as f32 {
             continue;
         }
-        let (x0, z0) = ((gx.floor() as usize).min(f.width - 2), (gz.floor() as usize).min(f.depth - 2));
+        let (x0, z0) = (
+            (gx.floor() as usize).min(f.width - 2),
+            (gz.floor() as usize).min(f.depth - 2),
+        );
         let (fx, fz) = (gx - x0 as f32, gz - z0 as f32);
         let h = f.height(x0, z0) * (1.0 - fx) * (1.0 - fz)
             + f.height(x0 + 1, z0) * fx * (1.0 - fz)
@@ -44,7 +52,9 @@ fn height_at(tiles: &[swtor_world::terrain::PlacedTile], x: f32, z: f32, centred
 }
 
 fn main() {
-    let id = std::env::args().nth(1).expect("usage: terrain_frame <area id>");
+    let id = std::env::args()
+        .nth(1)
+        .expect("usage: terrain_frame <area id>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let (area, tiles, _) = swtor_world::terrain::area_tiles(&install, &id).expect("tiles");
@@ -53,7 +63,9 @@ fn main() {
         let (mut n, mut near, mut close) = (0, 0, 0);
         for s in spawners.iter().filter(|s| s.kind == SpawnerKind::Creature) {
             let [x, y, z] = s.position;
-            let Some(ty) = height_at(&tiles, x, z, centred) else { continue };
+            let Some(ty) = height_at(&tiles, x, z, centred) else {
+                continue;
+            };
             n += 1;
             let d = (y - ty).abs();
             if d < 0.5 {
@@ -63,16 +75,21 @@ fn main() {
                 near += 1;
             }
         }
-        let arrival = area
-            .arrival()
-            .and_then(|p| p.points.first())
-            .and_then(|p| {
-                let (x, y, z) = (p.position[0] * 10.0, p.position[1] * 10.0, p.position[2] * 10.0);
-                height_at(&tiles, x, z, centred).map(|ty| y - ty)
-            });
+        let arrival = area.arrival().and_then(|p| p.points.first()).and_then(|p| {
+            let (x, y, z) = (
+                p.position[0] * 10.0,
+                p.position[1] * 10.0,
+                p.position[2] * 10.0,
+            );
+            height_at(&tiles, x, z, centred).map(|ty| y - ty)
+        });
         println!(
             "{}: {n} creature spawners over terrain; within 0.5 m: {close}, within 2 m: {near}; arrival is {:?} m above the terrain",
-            if centred { "centred frame" } else { "corner frame " },
+            if centred {
+                "centred frame"
+            } else {
+                "corner frame "
+            },
             arrival
         );
     }

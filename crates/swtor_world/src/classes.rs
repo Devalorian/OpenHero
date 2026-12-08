@@ -82,7 +82,8 @@ fn load_string_tables(install: &Install, lang: &str) -> HashMap<u64, String> {
         };
         for entry in entries {
             if !entry.text.trim().is_empty() {
-                map.entry(entry.id).or_insert_with(|| entry.text.to_string());
+                map.entry(entry.id)
+                    .or_insert_with(|| entry.text.to_string());
                 // Also index by base id (low 32 bits cleared) if not already set.
                 let base = entry.id & !0xffff_ffff;
                 if base != entry.id {
@@ -157,10 +158,8 @@ impl ClassRoster {
             .collect();
         base_classes.sort_by(|a, b| a.key.cmp(&b.key));
 
-        let story_key_by_id: HashMap<u64, String> = base_classes
-            .iter()
-            .map(|c| (c.id, c.key.clone()))
-            .collect();
+        let story_key_by_id: HashMap<u64, String> =
+            base_classes.iter().map(|c| (c.id, c.key.clone())).collect();
 
         let mut advanced_classes: Vec<AdvancedClass> = adv_ids
             .iter()

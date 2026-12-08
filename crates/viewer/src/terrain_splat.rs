@@ -95,8 +95,13 @@ pub fn layer_array(side: u32, layers: &[Vec<u8>], srgb: bool) -> Image {
             for y in 0..half {
                 for x in 0..half {
                     for c in 0..4 {
-                        let px = |xx: usize, yy: usize| u32::from(level[((yy.min(s - 1)) * s + xx.min(s - 1)) * 4 + c]);
-                        let sum = px(2 * x, 2 * y) + px(2 * x + 1, 2 * y) + px(2 * x, 2 * y + 1) + px(2 * x + 1, 2 * y + 1);
+                        let px = |xx: usize, yy: usize| {
+                            u32::from(level[((yy.min(s - 1)) * s + xx.min(s - 1)) * 4 + c])
+                        };
+                        let sum = px(2 * x, 2 * y)
+                            + px(2 * x + 1, 2 * y)
+                            + px(2 * x, 2 * y + 1)
+                            + px(2 * x + 1, 2 * y + 1);
                         next[(y * half + x) * 4 + c] = (sum / 4) as u8;
                     }
                 }

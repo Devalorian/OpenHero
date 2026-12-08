@@ -48,14 +48,20 @@ pub fn show(install: &Install, class: &str, lang: &str, steps: bool) {
     let chain = story.chain(&missions, class);
     println!("\n{} missions in the {class} story:", chain.len());
     for (i, link) in chain.iter().enumerate() {
-        let Some(m) = missions.get(link.quest) else { continue };
+        let Some(m) = missions.get(link.quest) else {
+            continue;
+        };
         println!(
             "{:3}. {}  (level {}, {}){}",
             i + 1,
             m.label(),
             m.level.map_or("-".into(), |l| l.to_string()),
             planet(&m.name),
-            if link.gap { "  [no conversation hands on to it: next by level]" } else { "" }
+            if link.gap {
+                "  [no conversation hands on to it: next by level]"
+            } else {
+                ""
+            }
         );
         println!("     {}", m.name);
         match link.given_by.first() {

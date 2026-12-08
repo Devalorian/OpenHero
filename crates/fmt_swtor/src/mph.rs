@@ -140,11 +140,7 @@ impl Network {
     /// Whether this network's `NetworkDef` (chunk 0) defines `state` (case-insensitive).
     pub fn has_state(&self, state: &str) -> bool {
         let wanted = state.trim();
-        !wanted.is_empty()
-            && self
-                .states
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(wanted))
+        !wanted.is_empty() && self.states.iter().any(|s| s.eq_ignore_ascii_case(wanted))
     }
 
     /// The bones a clip's tracks drive, by its name with or without `.jba`.
@@ -152,12 +148,12 @@ impl Network {
         // The network holds the name without the clip's extension, and a
         // caller may pass it either way.
         let trimmed = clip.trim();
-        let wanted = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba")
-        {
-            &trimmed[..trimmed.len() - 4]
-        } else {
-            trimmed
-        };
+        let wanted =
+            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba") {
+                &trimmed[..trimmed.len() - 4]
+            } else {
+                trimmed
+            };
         self.clips
             .iter()
             .find(|clip| clip.name.eq_ignore_ascii_case(wanted))
@@ -167,12 +163,12 @@ impl Network {
     /// The events a clip fires, by its name with or without `.jba`.
     pub fn events_for(&self, clip: &str) -> Option<&[ClipEvent]> {
         let trimmed = clip.trim();
-        let wanted = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba")
-        {
-            &trimmed[..trimmed.len() - 4]
-        } else {
-            trimmed
-        };
+        let wanted =
+            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".jba") {
+                &trimmed[..trimmed.len() - 4]
+            } else {
+                trimmed
+            };
         self.clips
             .iter()
             .find(|clip| clip.name.eq_ignore_ascii_case(wanted))
@@ -316,11 +312,7 @@ pub fn read(file: &[u8]) -> Result<Network, Error> {
     }
     for (kind, _, data) in &chunks {
         if *kind == NETWORK_DEF {
-            parse_network_def_strings(
-                data,
-                &mut network.states,
-                &mut network.control_parameters,
-            );
+            parse_network_def_strings(data, &mut network.states, &mut network.control_parameters);
         }
     }
     Ok(network)
@@ -343,15 +335,16 @@ fn parse_network_def_strings(
             cur.push(b);
             continue;
         }
-        if cur.len() >= 4 && cur.contains(&b'|') {
-            if let Ok(s) = std::str::from_utf8(&cur) {
-                if let Some(param) = s.strip_prefix("ControlParameters|") {
-                    if is_morpheme_ident(param) && seen_params.insert(param.to_string()) {
-                        control_parameters.push(param.to_string());
-                    }
-                } else if is_morpheme_path(s) && seen_states.insert(s.to_string()) {
-                    states.push(s.to_string());
+        if cur.len() >= 4
+            && cur.contains(&b'|')
+            && let Ok(s) = std::str::from_utf8(&cur)
+        {
+            if let Some(param) = s.strip_prefix("ControlParameters|") {
+                if is_morpheme_ident(param) && seen_params.insert(param.to_string()) {
+                    control_parameters.push(param.to_string());
                 }
+            } else if is_morpheme_path(s) && seen_states.insert(s.to_string()) {
+                states.push(s.to_string());
             }
         }
         cur.clear();
@@ -368,9 +361,7 @@ fn is_morpheme_path(s: &str) -> bool {
     let mut parts = s.split('|');
     let first = parts.next().unwrap_or("");
     let second = parts.next().unwrap_or("");
-    !first.is_empty()
-        && !second.is_empty()
-        && s.split('|').all(is_morpheme_ident)
+    !first.is_empty() && !second.is_empty() && s.split('|').all(is_morpheme_ident)
 }
 
 /// One rig's bones.
@@ -767,7 +758,7 @@ mod tests {
         // The record at 0x70 plays two tracks: chunk 9, and an id of 0 for
         // none. Its list is appended after the names, counted from the
         // record's own field at 0x70 + 24, as real networks write it.
-        while clips.len() % 4 != 0 {
+        while !clips.len().is_multiple_of(4) {
             clips.push(0);
         }
         let list = clips.len();
@@ -781,7 +772,12 @@ mod tests {
         let mut file = Vec::new();
         file.extend(MAGIC);
         file.extend(VERSION.to_le_bytes());
-        chunk(&mut file, RIGS, 1, &rig_chunk(&["Bip01", "Root", "RightHip"]));
+        chunk(
+            &mut file,
+            RIGS,
+            1,
+            &rig_chunk(&["Bip01", "Root", "RightHip"]),
+        );
         chunk(&mut file, MAPS, 2, &map_chunk(3));
         chunk(&mut file, CLIPS, 3, &clips);
         // The swing's events, as `bfnnew`'s first right-hand swing has them.
@@ -795,10 +791,16 @@ mod tests {
         let events = read_back.events_for("cb_saber_attack_right_1.jba").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].id, 12);
-        assert_eq!(read_back.event_start("cb_saber_attack_right_1", 12), Some(0.268));
+        assert_eq!(
+            read_back.event_start("cb_saber_attack_right_1", 12),
+            Some(0.268)
+        );
         assert_eq!(read_back.event_start("cb_saber_attack_right_1", 99), None);
         // A clip with no tracks has no events, and still reads.
-        assert_eq!(read(&network()).unwrap().events_for("mv_walk_forward"), Some(&[][..]));
+        assert_eq!(
+            read(&network()).unwrap().events_for("mv_walk_forward"),
+            Some(&[][..])
+        );
     }
 
     #[test]

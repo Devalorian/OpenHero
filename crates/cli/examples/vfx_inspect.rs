@@ -1,18 +1,16 @@
 //! Inspects the exact epp -> fxspec -> prt/gr2/mat resolution for key player
 //! abilities so we can see every single dropped, mis-attached, or mis-scaled FX.
 
-use std::path::PathBuf;
 use fmt_swtor::gom::epp;
+use std::path::PathBuf;
 use swtor_world::catalog::PrototypeCatalog;
 use tor_vfs::Install;
 
 fn main() {
-    let game_dir = PathBuf::from(
-        std::env::var("OPENHERO_GAME_DIR").unwrap_or_else(|_| {
-            "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic"
-                .to_string()
-        }),
-    );
+    let game_dir = PathBuf::from(std::env::var("OPENHERO_GAME_DIR").unwrap_or_else(|_| {
+        "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic"
+            .to_string()
+    }));
     let install = Install::open(&game_dir).expect("open install");
     let catalog = PrototypeCatalog::with_abilities(&install);
 

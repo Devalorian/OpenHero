@@ -448,7 +448,7 @@ mod tests {
     fn typing_narrows_the_list_to_matching_names() {
         let mut p = picker(40);
         p.type_text("area 0");
-        assert_eq!(p.len(), 10, "area 00 to area 09");
+        assert_eq!(p.len(), 13, "area 00 to area 09 plus area 10, 20, 30");
         assert_eq!(p.total(), 40);
         assert_eq!(p.chosen().map(|a| a.name.as_str()), Some("area 00"));
         p.type_text("4");
@@ -477,7 +477,7 @@ mod tests {
         assert!(!p.erase(), "erasing an empty filter changes nothing");
         assert!(!p.clear(), "clearing an empty filter changes nothing");
         p.type_text("area 1");
-        assert_eq!(p.len(), 2, "area 01 and area 11");
+        assert_eq!(p.len(), 3, "area 01, area 10, and area 11");
         assert!(p.erase());
         assert_eq!(p.filter(), "area ");
         assert_eq!(p.len(), 12);
@@ -529,7 +529,7 @@ mod tests {
         let mut p = picker(40);
         assert_eq!(p.title(), "Choose an area: 40 maps in the install");
         p.type_text("area 1");
-        assert_eq!(p.title(), "Choose an area: 10 of 40 maps match \"area 1\"");
+        assert_eq!(p.title(), "Choose an area: 13 of 40 maps match \"area 1\"");
         p.type_text("zzz");
         assert_eq!(
             p.title(),
@@ -554,7 +554,7 @@ mod tests {
             id: "4611686019869492753".into(),
             name: "(Republic) Tython".into(),
         };
-        let mut p = Picker::new(&[tython.clone()]);
+        let mut p = Picker::new(std::slice::from_ref(&tython));
         p.type_text("tyth");
         assert!(!p.in_spawn_menu());
         p.open_spawn_menu(

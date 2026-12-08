@@ -451,6 +451,7 @@ fn delete(toon: &Toon) {
 
 /// Adds the look the character creator just saved (`saved`) as a new
 /// character of `class`, with its own copy of the look. Answers its id.
+#[allow(dead_code)]
 pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
     let dir = roster_dir()?;
     let class = if CLASSES.iter().any(|i| i.key == class) {
@@ -1351,7 +1352,7 @@ pub(crate) fn script(
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
                 .observe(bevy::render::view::screenshot::save_to_disk(
-                    arg.to_string(),
+                    std::path::PathBuf::from(arg),
                 ));
             *until = now + 0.5;
         }
@@ -1417,7 +1418,7 @@ pub(crate) fn script(
                     logical_key: flash_hud::LogicalKey::Named(logical),
                     key_location: flash_hud::KeyLocation::Standard,
                 };
-                overlay.thread.key(flash_hud::KeyInput::Down(key.clone()));
+                overlay.thread.key(flash_hud::KeyInput::Down(key));
                 overlay.thread.key(flash_hud::KeyInput::Up(key));
             }
             *until = now + 0.5;
@@ -1435,6 +1436,7 @@ pub(crate) fn script(
 pub(crate) struct KeyLight;
 
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame(
     mut commands: Commands,
     mut bodies: Query<

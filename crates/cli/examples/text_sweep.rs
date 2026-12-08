@@ -15,20 +15,26 @@ fn main() {
     let mut by_word = vec![0usize; words.len()];
     for h in install.sweep_order() {
         seen += 1;
-        let Some(Ok(head)) = install.read_hash_prefix(h, 4) else { continue };
+        let Some(Ok(head)) = install.read_hash_prefix(h, 4) else {
+            continue;
+        };
         let utf16 = head.starts_with(&[0xff, 0xfe]);
         let xml = head.starts_with(b"<") || head.starts_with(&[0xef, 0xbb, 0xbf]);
         if !(utf16 || xml) {
             continue;
         }
-        let Some(Ok(bytes)) = install.read_hash(h) else { continue };
+        let Some(Ok(bytes)) = install.read_hash(h) else {
+            continue;
+        };
         if bytes.len() > 4 << 20 {
             continue;
         }
         texty += 1;
         let text = if utf16 {
             let units: Vec<u16> = bytes[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16_lossy(&units)
@@ -40,9 +46,19 @@ fn main() {
             if let Some(at) = lower.find(w.as_str()) {
                 by_word[wi] += 1;
                 if hits < max_hits {
-                    let from = lower[..at].char_indices().rev().nth(80).map_or(0, |(i, _)| i);
-                    let to = lower[at..].char_indices().nth(120).map_or(lower.len(), |(i, _)| at + i);
-                    let snippet: String = text[from..to].chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                    let from = lower[..at]
+                        .char_indices()
+                        .rev()
+                        .nth(80)
+                        .map_or(0, |(i, _)| i);
+                    let to = lower[at..]
+                        .char_indices()
+                        .nth(120)
+                        .map_or(lower.len(), |(i, _)| at + i);
+                    let snippet: String = text[from..to]
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
                     println!(
                         "{h:016x} {:>8} {:?} [{w}] ...{snippet}...",
                         bytes.len(),
@@ -54,5 +70,8 @@ fn main() {
             }
         }
     }
-    println!("{seen} files, {texty} text files; hits by word: {:?}", words.iter().zip(&by_word).collect::<Vec<_>>());
+    println!(
+        "{seen} files, {texty} text files; hits by word: {:?}",
+        words.iter().zip(&by_word).collect::<Vec<_>>()
+    );
 }

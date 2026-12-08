@@ -7,7 +7,10 @@ fn main() {
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
-    let source = swtor_world::catalog::InstallSource { catalog: &catalog, install: &install };
+    let source = swtor_world::catalog::InstallSource {
+        catalog: &catalog,
+        install: &install,
+    };
     use swtor_world::catalog::PrototypeSource;
     if let Ok(id) = a[0].parse::<u64>() {
         match source.fields_and_name_by_id(id) {

@@ -11,8 +11,10 @@ use swtor_world::fx::ResolvedFx;
 pub struct FxAreaWind(pub Vec3);
 
 /// Resolved `.fxspec` effects per `(ability, on_hit)`, registered when kits load.
-pub(super) static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>> =
-    std::sync::Mutex::new(None);
+#[allow(clippy::type_complexity)]
+pub(super) static ABILITY_FX: std::sync::Mutex<
+    Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>,
+> = std::sync::Mutex::new(None);
 
 /// Channel `(duration_secs, interval_secs)` per ability, registered when kits load.
 pub(super) static ABILITY_CHANNEL: std::sync::Mutex<Option<HashMap<AbilityId, (f32, f32)>>> =
@@ -284,4 +286,3 @@ pub struct FxCue {
     pub on_hit: bool,
     pub ground_pos: Option<Vec3>,
 }
-

@@ -216,7 +216,11 @@ fn turn(w: &mut World, idx: usize) {
             .filter(|u| u.alive() && u.hostile != hostile && leashed(u.position))
             .map(|u| (dist2(u.position, position), u.stealthed, u.id))
             .filter(|&(d, stealthed, _)| {
-                let lim = if stealthed { stealth_aggro_sq } else { aggro_sq };
+                let lim = if stealthed {
+                    stealth_aggro_sq
+                } else {
+                    aggro_sq
+                };
                 d <= lim
             })
             .min_by_key(|&(d, _, id)| (d, id))

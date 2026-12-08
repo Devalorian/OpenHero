@@ -1087,6 +1087,9 @@ mod tests {
         let spawner_turn = swtor_world::spawners::placement_turn([0.0, 0.0, 0.0]);
         let npc_rot = super::npc_spawn_rotation(spawner_turn);
         let facing = npc_rot * bevy::math::Vec3::Z;
-        assert!((facing - bevy::math::Vec3::NEG_Z).length() < 1e-5, "{facing}");
+        assert!(
+            (facing - bevy::math::Vec3::NEG_Z).length() < 1e-5,
+            "{facing}"
+        );
     }
 }

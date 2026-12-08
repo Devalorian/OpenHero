@@ -274,8 +274,7 @@ pub fn handle_default(name: &str) -> Option<Value> {
         | "getsWarzoneTimerRemaining"
         | "getsWorldDEPlanetary"
         | "getsWorldMapPageName"
-        | "getsXPEventTooltipString"
-            => Some(Value::Bool(false)),
+        | "getsXPEventTooltipString" => Some(Value::Bool(false)),
         "GetsMaxCharacters"
         | "getsAbilityRechargeDuration"
         | "getsAbilityRechargeTimeRemaining"
@@ -322,8 +321,7 @@ pub fn handle_default(name: &str) -> Option<Value> {
         | "getsWorldDEMeta"
         | "getsWorldDEMetaByQuestId"
         | "getsWorldDEMetas"
-        | "getsWorldDEPlanetaryByQuestId"
-            => Some(Value::Number(0.0)),
+        | "getsWorldDEPlanetaryByQuestId" => Some(Value::Number(0.0)),
         "GetCurrentCompanionOutfitCanUseColorMatch"
         | "GetCurrentPlayerOutfitCanUseColorMatch"
         | "getsActiveEraDetails"
@@ -369,8 +367,7 @@ pub fn handle_default(name: &str) -> Option<Value> {
         | "getsSliderBlockTooltip"
         | "getsSpaceCombatVehiclePortrait"
         | "getsTitle"
-        | "getsWorldMapPageNameWithInstance"
-            => Some(Value::String(String::new())),
+        | "getsWorldMapPageNameWithInstance" => Some(Value::String(String::new())),
         "getsAbilityTabNames"
         | "getsAchievementByID"
         | "getsAchievementLocalPlayerLegacy"
@@ -481,8 +478,7 @@ pub fn handle_default(name: &str) -> Option<Value> {
         | "getsVanityHideHelmetPaidPermission"
         | "getsVanityLegacyNamePaidPermission"
         | "getsVanitySelectTitlePaidPermission"
-        | "getsWelcomeWindowData"
-            => Some(Value::List(Vec::new())),
+        | "getsWelcomeWindowData" => Some(Value::List(Vec::new())),
         _ => None,
     }
 }

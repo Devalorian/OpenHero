@@ -401,7 +401,7 @@ mod tests {
                     f(TASK_NUMBER, Value::Int(1)),
                     f(TASK_ID, Value::Ref(0xabcd_0000 + number as u64)),
                     f(TASK_STATE, Value::Int(state)),
-                    f(TASK_TEXT, Value::Int(0x179d2_0000_03eb)),
+                    f(TASK_TEXT, Value::Int(0x0001_79d2_0000_03eb)),
                     f(TASK_COUNT, Value::Int(3)),
                     f(
                         TASK_OBJECTS,
@@ -422,7 +422,7 @@ mod tests {
             class: 0,
             fields: vec![
                 f(NAME, Value::Str("qst.test".into())),
-                f(TITLE, Value::Int(0x179d2_0000_0000)),
+                f(TITLE, Value::Int(0x0001_79d2_0000_0000)),
                 f(LEVEL, Value::Int(32)),
                 f(MIN_LEVEL, Value::Int(30)),
                 f(CLASS_QUEST, Value::Bool(true)),
@@ -455,13 +455,16 @@ mod tests {
     fn reads_the_quest_s_own_fields_and_a_task_s_line_and_targets() {
         let q = read(&quest()).unwrap();
         assert_eq!(q.name.as_deref(), Some("qst.test"));
-        assert_eq!(q.title, Some(0x179d2_0000_0000));
+        assert_eq!(q.title, Some(0x0001_79d2_0000_0000));
         assert_eq!((q.level, q.min_level), (Some(32), Some(30)));
         assert!(q.class_quest && q.repeatable);
         assert_eq!(q.credits, Some(1500));
         assert_eq!(q.icon.as_deref(), Some("cdx.test"));
         let (_, _, t) = q.tasks().next().unwrap();
-        assert_eq!((t.number, t.text, t.count), (1, Some(0x179d2_0000_03eb), 3));
+        assert_eq!(
+            (t.number, t.text, t.count),
+            (1, Some(0x0001_79d2_0000_03eb), 3)
+        );
         assert_eq!(t.objects, [0xaa]);
         assert_eq!(t.interacts, [0xbb]);
         assert_eq!(task_key(1, 2, 3), 1 << 20 | 2 << 10 | 3);

@@ -207,7 +207,9 @@ impl StreamingMovie {
         let mut child = std::process::Command::new(ffmpeg::program("ffmpeg"))
             .args(["-v", "error", "-i"])
             .arg(input)
-            .args(["-map", "0:v:0", "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .args([
+                "-map", "0:v:0", "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

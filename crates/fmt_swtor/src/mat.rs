@@ -393,7 +393,9 @@ impl Material {
             None => AlphaMode::None,
             Some(mode) if mode.eq_ignore_ascii_case("none") || mode.is_empty() => AlphaMode::None,
             Some(mode) if mode.eq_ignore_ascii_case("test") => AlphaMode::Test,
-            Some(mode) if mode.eq_ignore_ascii_case("blend") || mode.eq_ignore_ascii_case("full") => {
+            Some(mode)
+                if mode.eq_ignore_ascii_case("blend") || mode.eq_ignore_ascii_case("full") =>
+            {
                 AlphaMode::Blend
             }
             Some(mode) => AlphaMode::Other(mode.to_string()),
@@ -524,7 +526,9 @@ impl Material {
     /// `ReflectionBlurIntensity` scalar controlling how soft environment
     /// reflections appear on glossy and metallic props.
     pub fn reflection_blur_intensity(&self) -> f32 {
-        self.float("ReflectionBlurIntensity").unwrap_or(0.0).max(0.0)
+        self.float("ReflectionBlurIntensity")
+            .unwrap_or(0.0)
+            .max(0.0)
     }
 
     /// `ReflectionContrast` scalar controlling reflection intensity contrast.
@@ -534,7 +538,9 @@ impl Material {
 
     /// `ReflectionSpecInfluence` scalar weighting specular reflection strength.
     pub fn reflection_spec_influence(&self) -> f32 {
-        self.float("ReflectionSpecInfluence").unwrap_or(1.0).max(0.0)
+        self.float("ReflectionSpecInfluence")
+            .unwrap_or(1.0)
+            .max(0.0)
     }
 
     /// Whether the material blends additively (`AlphaMode = Add`), used for
@@ -618,12 +624,8 @@ impl Material {
             .vector::<4>("BloomMaterialParams", 0.0)
             .map(|p| p[0].max(0.5))
             .unwrap_or(1.1);
-        let rotation_speed = self
-            .float("animTexRotationSpeed0")
-            .unwrap_or(0.0);
-        let rotation_pivot = self
-            .uv_pair("animTexRotationPivot0")
-            .unwrap_or([0.5, 0.5]);
+        let rotation_speed = self.float("animTexRotationSpeed0").unwrap_or(0.0);
+        let rotation_pivot = self.uv_pair("animTexRotationPivot0").unwrap_or([0.5, 0.5]);
         Some(AnimUv {
             tint,
             scroll,
@@ -1272,7 +1274,10 @@ mod tests {
 
     #[test]
     fn a_full_alpha_mode_blends() {
-        let mat = Material::read("<Material><Derived>Uber</Derived><AlphaMode>Full</AlphaMode></Material>").unwrap();
+        let mat = Material::read(
+            "<Material><Derived>Uber</Derived><AlphaMode>Full</AlphaMode></Material>",
+        )
+        .unwrap();
         assert_eq!(mat.alpha_mode, AlphaMode::Blend);
     }
 

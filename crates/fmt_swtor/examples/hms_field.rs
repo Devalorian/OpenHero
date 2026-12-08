@@ -52,7 +52,14 @@ fn field(raw: &[u8]) -> Option<Field> {
             o += 2;
         }
     }
-    Some(Field { w, d, flag, holes, h, end: o })
+    Some(Field {
+        w,
+        d,
+        flag,
+        holes,
+        h,
+        end: o,
+    })
 }
 
 fn main() {
@@ -89,7 +96,13 @@ fn main() {
         let weights_ok = n > 0
             && n <= 16
             && wstart + gw * gd * n <= raw.len()
-            && (0..gw * gd).step_by(53).all(|r| raw[wstart + r * n..wstart + (r + 1) * n].iter().map(|b| u32::from(*b)).sum::<u32>() == 255);
+            && (0..gw * gd).step_by(53).all(|r| {
+                raw[wstart + r * n..wstart + (r + 1) * n]
+                    .iter()
+                    .map(|b| u32::from(*b))
+                    .sum::<u32>()
+                    == 255
+            });
         if weights_ok {
             table_ok += 1;
         }
@@ -113,7 +126,12 @@ fn main() {
         for y in 1..fd.d - 1 {
             for x in 1..fd.w - 1 {
                 let c = fd.h[y * fd.w + x];
-                let near = [fd.h[y * fd.w + x - 1], fd.h[y * fd.w + x + 1], fd.h[(y - 1) * fd.w + x], fd.h[(y + 1) * fd.w + x]];
+                let near = [
+                    fd.h[y * fd.w + x - 1],
+                    fd.h[y * fd.w + x + 1],
+                    fd.h[(y - 1) * fd.w + x],
+                    fd.h[(y + 1) * fd.w + x],
+                ];
                 if near.iter().all(|v| (c - v).abs() * 10.0 > 3.0) {
                     spikes += 1;
                 }
@@ -126,7 +144,8 @@ fn main() {
             let mut k = inner_at;
             for y in 1..fd.d - 1 {
                 for x in 1..fd.w - 1 {
-                    alt[y * fd.w + x] = f32::from(u16::from_le_bytes([raw[k], raw[k + 1]])) * 0.001_953_154_8;
+                    alt[y * fd.w + x] =
+                        f32::from(u16::from_le_bytes([raw[k], raw[k + 1]])) * 0.001_953_154_8;
                     k += 2;
                 }
             }
@@ -135,7 +154,12 @@ fn main() {
         for y in 1..fd.d - 1 {
             for x in 1..fd.w - 1 {
                 let c = alt[y * fd.w + x];
-                let near = [alt[y * fd.w + x - 1], alt[y * fd.w + x + 1], alt[(y - 1) * fd.w + x], alt[(y + 1) * fd.w + x]];
+                let near = [
+                    alt[y * fd.w + x - 1],
+                    alt[y * fd.w + x + 1],
+                    alt[(y - 1) * fd.w + x],
+                    alt[(y + 1) * fd.w + x],
+                ];
                 if near.iter().all(|v| (c - v).abs() * 10.0 > 3.0) {
                     alt_spikes += 1;
                 }
@@ -147,10 +171,12 @@ fn main() {
             let seam = |h: &Vec<f32>| -> f32 {
                 let mut s = 0.0;
                 for x in 1..fd.w - 1 {
-                    s += (h[fd.w + x] - h[x]).abs() + (h[(fd.d - 2) * fd.w + x] - h[(fd.d - 1) * fd.w + x]).abs();
+                    s += (h[fd.w + x] - h[x]).abs()
+                        + (h[(fd.d - 2) * fd.w + x] - h[(fd.d - 1) * fd.w + x]).abs();
                 }
                 for y in 1..fd.d - 1 {
-                    s += (h[y * fd.w + 1] - h[y * fd.w]).abs() + (h[y * fd.w + fd.w - 2] - h[y * fd.w + fd.w - 1]).abs();
+                    s += (h[y * fd.w + 1] - h[y * fd.w]).abs()
+                        + (h[y * fd.w + fd.w - 2] - h[y * fd.w + fd.w - 1]).abs();
                 }
                 s * 10.0 / (4.0 * (fd.w as f32 - 2.0))
             };
@@ -166,15 +192,27 @@ fn main() {
                 'find: for y in 3..fd.d - 3 {
                     for x in 3..fd.w - 3 {
                         let c = fd.h[y * fd.w + x];
-                        let near = [fd.h[y * fd.w + x - 1], fd.h[y * fd.w + x + 1], fd.h[(y - 1) * fd.w + x], fd.h[(y + 1) * fd.w + x]];
+                        let near = [
+                            fd.h[y * fd.w + x - 1],
+                            fd.h[y * fd.w + x + 1],
+                            fd.h[(y - 1) * fd.w + x],
+                            fd.h[(y + 1) * fd.w + x],
+                        ];
                         if near.iter().all(|v| (c - v).abs() * 10.0 > 3.0) {
                             println!("    spike at x {x} y {y}; 7x7 heights in metres:");
                             for yy in y - 3..=y + 3 {
-                                let row: Vec<String> = (x - 3..=x + 3).map(|xx| format!("{:7.2}", fd.h[yy * fd.w + xx] * 10.0)).collect();
+                                let row: Vec<String> = (x - 3..=x + 3)
+                                    .map(|xx| format!("{:7.2}", fd.h[yy * fd.w + xx] * 10.0))
+                                    .collect();
                                 println!("      {}", row.join(" "));
                             }
-                            let raw_at = fd.end - (fd.w - 2) * (fd.d - 2) * 2 + ((x - 1) * (fd.d - 2) + (y - 1)) * 2;
-                            println!("      raw u16 at the spike: {:02x} {:02x}", raw[raw_at], raw[raw_at + 1]);
+                            let raw_at = fd.end - (fd.w - 2) * (fd.d - 2) * 2
+                                + ((x - 1) * (fd.d - 2) + (y - 1)) * 2;
+                            println!(
+                                "      raw u16 at the spike: {:02x} {:02x}",
+                                raw[raw_at],
+                                raw[raw_at + 1]
+                            );
                             break 'find;
                         }
                     }
@@ -187,9 +225,17 @@ fn main() {
         if t < count {
             println!(
                 "tile {t}: flag {:#04x} {}x{} holes {} heights end {} | layers {n} ids {ids:?} weights {} | mesh samples {n_s}: same {same}, swapped {swapped} | field spikes {spikes}",
-                fd.flag, fd.w, fd.d, fd.holes, fd.end, if weights_ok { "ok" } else { "BAD" }
+                fd.flag,
+                fd.w,
+                fd.d,
+                fd.holes,
+                fd.end,
+                if weights_ok { "ok" } else { "BAD" }
             );
         }
     }
-    println!("{} tiles: layer table + weights found right after the heights in {table_ok}; no spikes and table ok in {all_ok}", blobs.len());
+    println!(
+        "{} tiles: layer table + weights found right after the heights in {table_ok}; no spikes and table ok in {all_ok}",
+        blobs.len()
+    );
 }

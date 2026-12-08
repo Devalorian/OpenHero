@@ -33,8 +33,14 @@ fn main() -> Result<(), String> {
     hud.invoke("setPlayerId", vec![n(PLAYER)]);
     hud.invoke("onChangedPlayerEnergyStyle", vec![n(2.0)]);
     hud.invoke("setCharacterResourceStyle", vec![n(PLAYER), n(2.0)]);
-    hud.invoke("setCharacterName", vec![n(PLAYER), Value::String("You".into())]);
-    hud.invoke("setCharacterClass", vec![n(PLAYER), Value::String(class.clone())]);
+    hud.invoke(
+        "setCharacterName",
+        vec![n(PLAYER), Value::String("You".into())],
+    );
+    hud.invoke(
+        "setCharacterClass",
+        vec![n(PLAYER), Value::String(class.clone())],
+    );
     hud.invoke("setCharacterIsNPC", vec![n(PLAYER), Value::Bool(false)]);
     hud.invoke("setCharacterLevel", vec![n(PLAYER), n(level)]);
     hud.invoke("setCharacterMaxHealth", vec![n(PLAYER), n(850.0)]);
@@ -77,7 +83,10 @@ fn main() -> Result<(), String> {
     // Press slot 1 and start its 15 s cooldown and a 1.5 s global cooldown,
     // as the viewer does when the ability fires.
     let now = std::time::Instant::now();
-    hud.invoke("onPlayerQuickslotInputEvent", vec![n(1.0), n(1.0), Value::Bool(true)]);
+    hud.invoke(
+        "onPlayerQuickslotInputEvent",
+        vec![n(1.0), n(1.0), Value::Bool(true)],
+    );
     hud.game().set_timer(
         7,
         Some(flash_hud::game::Timer {
@@ -92,18 +101,29 @@ fn main() -> Result<(), String> {
     hud.invoke("setGlobalCooldownTime", vec![n(1.5)]);
     // The game tells the HUD's timers that a cooldown started (type 2 is
     // an ability cooldown), with its time left and whole length.
-    hud.invoke_function("updatePlayerAbilityTimers", vec![n(7.0), n(2.0), n(15.0), n(15.0)]);
+    hud.invoke_function(
+        "updatePlayerAbilityTimers",
+        vec![n(7.0), n(2.0), n(15.0), n(15.0)],
+    );
     for _ in 0..30 {
         hud.tick(step);
     }
-    hud.invoke("onPlayerQuickslotInputEvent", vec![n(1.0), n(1.0), Value::Bool(false)]);
+    hud.invoke(
+        "onPlayerQuickslotInputEvent",
+        vec![n(1.0), n(1.0), Value::Bool(false)],
+    );
     for _ in 0..30 {
         hud.tick(step);
     }
     println!("stage after {seconds} s: {:?}", hud.stage());
     println!("sent class {class:?} and level {level}");
     let path = format!("{DATA}.{PLAYER}");
-    for getter in ["__get__name", "__get__className", "__get__level", "__get__maxHealth"] {
+    for getter in [
+        "__get__name",
+        "__get__className",
+        "__get__level",
+        "__get__maxHealth",
+    ] {
         println!("{getter}: {:?}", hud.call(&path, getter, vec![]));
     }
     // Whether slot 1's timer has a listener, and what the HUD's timer
@@ -121,7 +141,12 @@ fn main() -> Result<(), String> {
         )
     );
     for (name, count) in hud.calls() {
-        if name.contains("ooldown") || name.contains("GCD") || name.starts_with("cmd") && !name.starts_with("cmdGui") && !name.starts_with("cmdLocal") {
+        if name.contains("ooldown")
+            || name.contains("GCD")
+            || name.starts_with("cmd")
+                && !name.starts_with("cmdGui")
+                && !name.starts_with("cmdLocal")
+        {
             println!("call {name}: {count}");
         }
     }

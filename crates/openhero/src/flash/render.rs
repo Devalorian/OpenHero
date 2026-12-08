@@ -12,8 +12,7 @@ use bevy::window::PrimaryWindow;
 use flash_hud::HudThread;
 
 use super::maps::{MINIMAP_SIZE, MINIMAP_ZOOM_DEFAULT, SMALLMAP_SIZE, WORLDMAP_SIZE};
-use super::{bevy_char_sheet, menubar_ui, Feed, Overlay, SavedProfiles};
-
+use super::{Feed, Overlay, SavedProfiles, bevy_char_sheet, menubar_ui};
 
 #[derive(Component)]
 pub(super) struct OverlayNode;
@@ -49,8 +48,7 @@ pub(super) struct SharedHudGpuState {
 pub(super) struct SharedHudGpuBridge(pub(super) Arc<Mutex<SharedHudGpuState>>);
 
 pub(super) fn flash_hud_disabled() -> bool {
-    std::env::var("OPENHERO_FLASH_HUD")
-        .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    std::env::var("OPENHERO_FLASH_HUD").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
 pub(super) fn force_cpu_readback() -> bool {
@@ -158,7 +156,10 @@ pub(super) fn load_game_ui_font(
 
 /// Apply the game's UI font to every newly spawned Bevy `TextFont` that uses
 /// the default font source.
-pub(super) fn apply_game_ui_font(ui_font: Res<GameUiFont>, mut query: Query<&mut TextFont, Added<TextFont>>) {
+pub(super) fn apply_game_ui_font(
+    ui_font: Res<GameUiFont>,
+    mut query: Query<&mut TextFont, Added<TextFont>>,
+) {
     let Some(handle) = &ui_font.0 else {
         return;
     };
@@ -202,9 +203,7 @@ pub(super) fn start(
     prime(&thread, &game);
     let image = images.add(blank(size.0, size.1));
     let nameplates_image = images.add(blank(size.0, size.1));
-    if using_shared_gpu
-        && let Ok(mut guard) = gpu_bridge.0.lock()
-    {
+    if using_shared_gpu && let Ok(mut guard) = gpu_bridge.0.lock() {
         guard.active = true;
         guard.image_id = Some(image.id());
         guard.nameplates_image_id = Some(nameplates_image.id());
@@ -253,12 +252,6 @@ pub(super) fn start(
 /// there reaches the world.
 pub(super) const SOLID_ALPHA: u8 = 16;
 
-/// Passes the mouse to the SWTOR HUD and takes back what the HUD sent.
-///
-/// The cursor counts as over the HUD where the HUD's last drawn frame is
-/// not see-through. While it is, or while a button that went down there is
-
-
 pub(super) fn blank(width: u32, height: u32) -> Image {
     Image::new(
         Extent3d {
@@ -304,8 +297,6 @@ pub(super) fn resize(
     }
 }
 
-
-
 /// Copy the newest drawn frame into the overlay image.
 pub(super) fn show(
     mut overlay: ResMut<Overlay>,
@@ -331,7 +322,7 @@ pub(super) fn show(
     if using_shared_gpu {
         if let Some(frame) = overlay.thread.take_gpu_frame() {
             let (w, h) = (frame.width, frame.height);
-            overlay.frame_dock = frame.dock.clone();
+            overlay.frame_dock = frame.dock;
             overlay.frame_size = (w, h);
             let handle = overlay.image.clone();
             let fits = images
@@ -510,7 +501,13 @@ pub(crate) fn change_root(world: &mut World, root: &'static str) {
         flash_hud::use_root(root);
         return;
     };
-    let Overlay { thread, image, nameplates_image, size, .. } = old;
+    let Overlay {
+        thread,
+        image,
+        nameplates_image,
+        size,
+        ..
+    } = old;
     thread.change_root(root);
     if let Some(game) = world.get_resource::<crate::Game>() {
         prime(&thread, game);

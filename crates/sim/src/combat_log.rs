@@ -99,10 +99,7 @@ pub fn format_event(
             ability_name(ability)
         ),
         Event::Stunned {
-            who,
-            by,
-            ability,
-            ..
+            who, by, ability, ..
         } => format!(
             "[{ts}] [{}] [{}] [{}] [ApplyEffect: Stun] ()",
             unit_name(by),
@@ -133,10 +130,7 @@ pub fn format_event(
             unit_name(by),
             ability_name(ability)
         ),
-        Event::Died { who } => format!(
-            "[{ts}] [] [{}] [] [Event: Death] ()",
-            unit_name(who)
-        ),
+        Event::Died { who } => format!("[{ts}] [] [{}] [] [Event: Death] ()", unit_name(who)),
         Event::Taunted { who, by, ability } => format!(
             "[{ts}] [{}] [{}] [{}] [ApplyEffect: Taunt] ()",
             unit_name(by),
@@ -147,13 +141,21 @@ pub fn format_event(
             "[{ts}] [{}] [{}] [Stealth] [{}] ()",
             unit_name(who),
             unit_name(who),
-            if stealthed { "ApplyEffect: Stealth" } else { "RemoveEffect: Stealth" }
+            if stealthed {
+                "ApplyEffect: Stealth"
+            } else {
+                "RemoveEffect: Stealth"
+            }
         ),
         Event::CoverChanged { who, in_cover } => format!(
             "[{ts}] [{}] [{}] [Cover] [{}] ()",
             unit_name(who),
             unit_name(who),
-            if in_cover { "ApplyEffect: Cover" } else { "RemoveEffect: Cover" }
+            if in_cover {
+                "ApplyEffect: Cover"
+            } else {
+                "RemoveEffect: Cover"
+            }
         ),
         Event::Refused { .. } | Event::Whiffed { .. } | Event::Staggered { .. } => return None,
     };
@@ -177,7 +179,13 @@ mod tests {
         let line = format_event(
             3_661_250,
             &ev,
-            |e| if e.0 == 1 { "Player".into() } else { "Flesh Raider".into() },
+            |e| {
+                if e.0 == 1 {
+                    "Player".into()
+                } else {
+                    "Flesh Raider".into()
+                }
+            },
             |_| "Force Leap".into(),
         )
         .expect("formatted line");

@@ -534,9 +534,10 @@ fn is_alien_head(name: &str) -> bool {
             .iter()
             .any(|word| rest.strip_prefix(word).is_some_and(|r| r.starts_with('_')))
     });
-    let is_bt_prefixed = BODY_TYPES
-        .iter()
-        .any(|bt| rest.strip_prefix(bt.code).is_some_and(|r| r.starts_with('_')));
+    let is_bt_prefixed = BODY_TYPES.iter().any(|bt| {
+        rest.strip_prefix(bt.code)
+            .is_some_and(|r| r.starts_with('_'))
+    });
     !is_playable && !is_bt_prefixed
 }
 
@@ -757,9 +758,9 @@ impl Catalog {
                             return false;
                         }
                         asset.materials.retain(|&mat_id| {
-                            index
-                                .material(asset.id, Some(mat_id))
-                                .is_some_and(|mat| locate_for_asset(install, &mat, &asset.body_types))
+                            index.material(asset.id, Some(mat_id)).is_some_and(|mat| {
+                                locate_for_asset(install, &mat, &asset.body_types)
+                            })
                         });
                         !asset.materials.is_empty()
                     });
@@ -939,6 +940,7 @@ pub struct Creator {
     pub pending_species: Option<usize>,
     /// Cached per-part options for `(body_idx, species_idx)` so UI redraws do
     /// not re-filter and re-sort every part on every frame.
+    #[allow(clippy::type_complexity)]
     options_cache: Option<((usize, usize), [(Vec<usize>, bool); PARTS.len()])>,
 }
 
@@ -1178,8 +1180,7 @@ impl Creator {
                     (self.body as isize + by).rem_euclid(BODY_TYPES.len() as isize) as usize;
             }
             Row::Species => {
-                let next =
-                    (self.species as isize + by).rem_euclid(SPECIES.len() as isize) as usize;
+                let next = (self.species as isize + by).rem_euclid(SPECIES.len() as isize) as usize;
                 if next == self.species {
                     return Outcome::Stay;
                 }
@@ -1834,7 +1835,11 @@ mod tests {
         assert!(c.has_face_changes());
         assert_eq!(c.nav(Move::Right), Outcome::Stay);
         assert_eq!(c.species_now().label, "Chiss");
-        assert!(c.note.contains("reset your face customizations"), "{}", c.note);
+        assert!(
+            c.note.contains("reset your face customizations"),
+            "{}",
+            c.note
+        );
 
         // Cancelling keeps the current race and customizations.
         assert_eq!(c.nav(Move::Back), Outcome::Stay);

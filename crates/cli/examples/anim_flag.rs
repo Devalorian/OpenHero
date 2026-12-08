@@ -14,7 +14,11 @@ fn kind(arg: &str) -> &'static str {
         "loop-named"
     } else if a.contains("idle") {
         "idle-named"
-    } else if a.contains(".movement.") || a.contains("mv_walk") || a.ends_with("enter") || a.ends_with("exit") {
+    } else if a.contains(".movement.")
+        || a.contains("mv_walk")
+        || a.ends_with("enter")
+        || a.ends_with("exit")
+    {
         "movement"
     } else if a.contains("sit_") || a.contains("kneel") || a.contains("_talk_") {
         "pose-hold"
@@ -30,7 +34,9 @@ fn main() {
     let mut counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut samples: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
     for (_, _, fields) in catalog.records_starting_with(&install, "cnv.") {
-        let Some(c) = fmt_swtor::cnv::read(&fields) else { continue };
+        let Some(c) = fmt_swtor::cnv::read(&fields) else {
+            continue;
+        };
         for n in &c.nodes {
             for t in &n.timelines {
                 for k in &t.keyframes {

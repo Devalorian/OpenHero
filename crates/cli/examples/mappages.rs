@@ -58,12 +58,16 @@ fn main() {
                     continue;
                 };
                 let m = |v: Option<[f32; 3]>| {
-                    v.map_or("-".into(), |v| format!("({:7.2},{:7.2},{:7.2})", v[0], v[1], v[2]))
+                    v.map_or("-".into(), |v| {
+                        format!("({:7.2},{:7.2},{:7.2})", v[0], v[1], v[2])
+                    })
                 };
                 println!(
                     "    TRIGGER {page:<34} asset {} pos {} scale {} rot {}",
                     area.asset(inst.asset).unwrap_or("?"),
-                    m(inst.position().map(|p| [p[0] * 10.0, p[1] * 10.0, p[2] * 10.0])),
+                    m(inst
+                        .position()
+                        .map(|p| [p[0] * 10.0, p[1] * 10.0, p[2] * 10.0])),
                     m(inst.scale()),
                     m(inst.rotation()),
                 );

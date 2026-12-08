@@ -361,6 +361,7 @@ fn ui(install: &Install, options: UiOptions) {
 /// picture in tag 1009, so both are read without a name dictionary. The
 /// movies are what place the art, so this is the step between a picture's
 /// hash and a widget on screen.
+#[allow(clippy::too_many_arguments)]
 fn gfx(
     install: &Install,
     which: Option<&str>,
@@ -650,10 +651,7 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
         // the cuts with the ids it places them by.
         let mut libraries: Vec<(&str, Vec<(u16, &str)>)> = Vec::new();
         for import in &movie.imports {
-            let clips = import
-                .symbols
-                .iter()
-                .map(|(id, name)| (*id, name.as_str()));
+            let clips = import.symbols.iter().map(|(id, name)| (*id, name.as_str()));
             match libraries
                 .iter_mut()
                 .find(|(library, _)| *library == import.movie.as_str())
@@ -833,6 +831,7 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     let mut missing = 0;
     // The names that did not settle, with the pictures their size leaves open,
     // so the next attempt starts from the candidates rather than from nothing.
+    #[allow(clippy::type_complexity)]
     let mut open: Vec<(&str, (u16, u16, u64), Vec<u64>)> = Vec::new();
     for (file, (width, height, asker)) in &asked {
         if let Some(hash) = by_path(file) {
@@ -864,7 +863,10 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
                 "{file:<28} {width:>5}x{height:<5}  no picture of that size and no path in the archive, asked for by {asker:016x}"
             );
         } else {
-            let listed: Vec<String> = candidates.iter().map(|hash| format!("{hash:016x}")).collect();
+            let listed: Vec<String> = candidates
+                .iter()
+                .map(|hash| format!("{hash:016x}"))
+                .collect();
             println!(
                 "{file:<28} {width:>5}x{height:<5}  {} pictures of that size, asked for by {asker:016x}: {}",
                 candidates.len(),
@@ -1609,7 +1611,10 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 tiers.join(", ")
             );
         }
-        None => println!("shields ({}): not read", fmt_swtor::gom::known::SHIELD_TABLE),
+        None => println!(
+            "shields ({}): not read",
+            fmt_swtor::gom::known::SHIELD_TABLE
+        ),
     }
     // The install's rating curves: what a rating buys in a stat, in bonus
     // damage and in bonus healing.
@@ -1625,7 +1630,10 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
             last.damage,
             last.healing
         ),
-        _ => println!("ratings ({}): not read", fmt_swtor::gom::known::RATING_TABLE),
+        _ => println!(
+            "ratings ({}): not read",
+            fmt_swtor::gom::known::RATING_TABLE
+        ),
     }
     // The client's own rating-to-stat rules, which is how a rating becomes a
     // percentage.
@@ -1636,9 +1644,7 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 .names
                 .short(id)
                 .map(str::to_string)
-                .or_else(|| {
-                    fmt_swtor::gom::known::DerivedStats::stat_name(id).map(str::to_string)
-                })
+                .or_else(|| fmt_swtor::gom::known::DerivedStats::stat_name(id).map(str::to_string))
                 .unwrap_or_else(|| format!("stat {id}"))
         };
         let sources: std::collections::BTreeSet<i64> =
@@ -2391,12 +2397,10 @@ fn main() {
                 spec,
                 args.iter().any(|a| a == "--list"),
                 flag("--list"),
-                                flag("--tick"),
+                flag("--tick"),
                 args.iter().any(|a| a == "--check"),
                 lang,
-                flag("--limit")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(200),
+                flag("--limit").and_then(|v| v.parse().ok()).unwrap_or(200),
                 args.iter().any(|a| a == "--walk"),
                 args.windows(2)
                     .filter(|w| w[0] == "--kill")
@@ -2665,10 +2669,10 @@ fn main() {
                 None
             } else {
                 args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
-                u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| {
-                    eprintln!("{a}: a picture is named by its 16 hex digits");
-                    std::process::exit(2)
-                })
+                    u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| {
+                        eprintln!("{a}: a picture is named by its 16 hex digits");
+                        std::process::exit(2)
+                    })
                 })
             };
             ui(
@@ -3649,6 +3653,7 @@ fn conversations(i: &tor_vfs::Install) -> Vec<(String, fmt_swtor::cnv::Conversat
 /// missions whose name or title holds it; `--tick <record>` the tasks a
 /// kill or an interaction with that record advances; `--check` every
 /// mission read and counted. No window, and no game running.
+#[allow(clippy::too_many_arguments)]
 fn missions(
     i: &tor_vfs::Install,
     spec: Option<&str>,
@@ -3708,7 +3713,11 @@ fn missions(
         let label = |mission| all.by_index(mission).map_or("?", |m| m.label());
         let mut log = sim::quests::Log::default();
         all.take(&mut log, index);
-        println!("took {} ({})", label(index), all.by_index(index).unwrap().name);
+        println!(
+            "took {} ({})",
+            label(index),
+            all.by_index(index).unwrap().name
+        );
         if let Some(step) = at
             && log.set_step(all.by_index(index).unwrap().id, step)
         {

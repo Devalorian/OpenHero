@@ -385,8 +385,7 @@ pub fn read_track_ogg(install: &tor_vfs::Install, source: TrackSource) -> Result
     if let Some(media) = media
         && let Some(wem) = media.bank.sound(&media.bytes, source.source_id)
     {
-        return wwise::to_ogg(wem)
-            .map_err(|e| format!("music_media:{}: {e}", source.source_id));
+        return wwise::to_ogg(wem).map_err(|e| format!("music_media:{}: {e}", source.source_id));
     }
     Err(format!(
         "music source {} is not in streamed archives or music_media.bnk",

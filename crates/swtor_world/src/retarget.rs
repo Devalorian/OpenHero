@@ -139,10 +139,18 @@ pub fn measure(clip: &Jba, skeleton: &Model, map: &[Option<usize>]) -> Fit {
             rest_sum += rest.length();
         }
     }
-    let weighted = if rest_sum > EMPTY { clip_sum / rest_sum } else { 1.0 };
+    let weighted = if rest_sum > EMPTY {
+        clip_sum / rest_sum
+    } else {
+        1.0
+    };
     let leg = leg_ratio(clip, skeleton, map);
     let has_leg = leg.is_some();
-    let length_ratio = if off == 0 { 1.0 } else { leg.unwrap_or(weighted) };
+    let length_ratio = if off == 0 {
+        1.0
+    } else {
+        leg.unwrap_or(weighted)
+    };
     Fit {
         driven,
         off,
@@ -232,7 +240,9 @@ pub fn swap_rest(clip: &mut Jba, source: &Model, target: &Model, map: &[Option<u
         if src.same_turn(tgt, 0.001) {
             continue;
         }
-        let Some(keys) = clip.bones.get_mut(c) else { continue };
+        let Some(keys) = clip.bones.get_mut(c) else {
+            continue;
+        };
         let swap = src.inverse() * tgt;
         for q in &mut keys.rotations {
             let own = SkeletonSpace::rotation(*q) * swap;
@@ -311,7 +321,11 @@ mod tests {
     }
 
     fn name(i: usize) -> String {
-        if i == 0 { HIP.to_string() } else { format!("b{i}") }
+        if i == 0 {
+            HIP.to_string()
+        } else {
+            format!("b{i}")
+        }
     }
 
     fn skeleton(offsets: &[V3]) -> Model {
@@ -322,15 +336,15 @@ mod tests {
             materials: vec![],
             attachments: vec![],
             skeleton: offsets
-            .iter()
-            .enumerate()
-            .map(|(i, o)| Bone {
-                name: name(i),
-                parent: i.checked_sub(1).map(|p| p as u32),
-                local: at(o.x, o.y, o.z),
-                inverse_bind: at(0.0, 0.0, 0.0),
-            })
-            .collect(),
+                .iter()
+                .enumerate()
+                .map(|(i, o)| Bone {
+                    name: name(i),
+                    parent: i.checked_sub(1).map(|p| p as u32),
+                    local: at(o.x, o.y, o.z),
+                    inverse_bind: at(0.0, 0.0, 0.0),
+                })
+                .collect(),
         }
     }
 
@@ -342,7 +356,11 @@ mod tests {
             .enumerate()
             .map(|(i, o)| {
                 let p = clip_point(*o * stretch);
-                let lift = if i == 0 { clip_point(V3::new(0.0, bob, 0.0)) } else { V3::new(0.0, 0.0, 0.0) };
+                let lift = if i == 0 {
+                    clip_point(V3::new(0.0, bob, 0.0))
+                } else {
+                    V3::new(0.0, 0.0, 0.0)
+                };
                 BoneKeys {
                     name: Some(name(i)),
                     decoding: Decoding::default(),
@@ -415,12 +433,20 @@ mod tests {
         assert!((fit.length_ratio - 2.5).abs() < 1e-3, "{fit:?}");
         let pose = c.skeleton_pose_at(0.0);
         for (i, o) in offsets.iter().enumerate() {
-            assert!((pose[i].1 - *o).length() < 1e-5, "bone {i}: {:?}", pose[i].1);
+            assert!(
+                (pose[i].1 - *o).length() < 1e-5,
+                "bone {i}: {:?}",
+                pose[i].1
+            );
         }
         // The first bone's 5 cm bob shrinks to 2 cm, and the root motion
         // by the same share.
         let later = c.skeleton_pose_at(1.0);
-        assert!((later[0].1.y - (0.05 + 0.02)).abs() < 1e-5, "{:?}", later[0].1);
+        assert!(
+            (later[0].1.y - (0.05 + 0.02)).abs() < 1e-5,
+            "{:?}",
+            later[0].1
+        );
         assert!((c.root_motion.translations[1].x - 40.0).abs() < 1e-3);
     }
 }

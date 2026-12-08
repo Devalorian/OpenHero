@@ -87,10 +87,7 @@ pub fn catalog(install: &Install, listed: &[Area]) -> Vec<Area> {
 
 /// Discovers every area referenced by `world.*` GOM objects (`mapDataContainerAreaID`)
 /// whose `area.dat` is present in the install, sorted by name.
-pub fn discover_from_gom(
-    install: &Install,
-    gom: &crate::catalog::PrototypeCatalog,
-) -> Vec<Area> {
+pub fn discover_from_gom(install: &Install, gom: &crate::catalog::PrototypeCatalog) -> Vec<Area> {
     let ids: Vec<String> = gom
         .records_starting_with(install, "world.")
         .into_iter()
@@ -169,7 +166,11 @@ mod tests {
         let gom = crate::catalog::PrototypeCatalog::new(&install);
         let areas = discover_from_gom(&install, &gom);
         eprintln!("discovered {} areas from world.* GOM objects", areas.len());
-        assert!(areas.len() > 200, "expected >200 areas, got {}", areas.len());
+        assert!(
+            areas.len() > 200,
+            "expected >200 areas, got {}",
+            areas.len()
+        );
     }
 
     #[test]

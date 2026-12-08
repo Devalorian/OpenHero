@@ -764,7 +764,11 @@ fn a_guard_adds_defence_and_cuts_damage_until_it_ends() {
     });
     w.abilities.push(ward);
     let events = use_(&mut w, "t.ward");
-    assert!(events.iter().any(|e| matches!(e, Event::Guarded { who, .. } if *who == ME)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Guarded { who, .. } if *who == ME))
+    );
     // The foe's strike lands for 75% while the guard lasts.
     let hit = |w: &mut World| {
         let before = w.unit(ME).unwrap().hp;
@@ -970,7 +974,13 @@ fn a_rest_heals_out_of_combat_only() {
     // The foe is fighting the player, so the rest waits.
     w.unit_mut(FOE).unwrap().target = Some(ME);
     let events = use_(&mut w, "t.rest");
-    assert!(matches!(events[0], Event::Refused { why: Refusal::Busy, .. }));
+    assert!(matches!(
+        events[0],
+        Event::Refused {
+            why: Refusal::Busy,
+            ..
+        }
+    ));
     w.unit_mut(FOE).unwrap().target = None;
     use_(&mut w, "t.rest");
     assert_eq!(w.unit(ME).unwrap().hp, 57_000);
@@ -998,7 +1008,13 @@ fn min_range_refuses_too_close_and_allows_inside_band() {
     // 5 m away: closer than 10 m min_range -> Refusal::TooClose.
     w.unit_mut(FOE).unwrap().position = [0, 500, 0];
     let ev = use_(&mut w, "t.leap");
-    assert!(matches!(ev[0], Event::Refused { why: Refusal::TooClose, .. }));
+    assert!(matches!(
+        ev[0],
+        Event::Refused {
+            why: Refusal::TooClose,
+            ..
+        }
+    ));
     // 15 m away: inside 10..30 m -> succeeds.
     w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
     let ev = use_(&mut w, "t.leap");
@@ -1014,7 +1030,13 @@ fn cover_blocks_leap_and_pull() {
     w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
     w.toggle_cover(FOE);
     let ev = use_(&mut w, "t.leap");
-    assert!(matches!(ev[0], Event::Refused { why: Refusal::TargetInCover, .. }));
+    assert!(matches!(
+        ev[0],
+        Event::Refused {
+            why: Refusal::TargetInCover,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1041,7 +1063,10 @@ fn aoe_sphere_and_ground_circle_hit_multiple_targets() {
             _ => None,
         })
         .collect();
-    assert!(hits.contains(&FOE) && hits.contains(&foe2), "both foes hit: {hits:?}");
+    assert!(
+        hits.contains(&FOE) && hits.contains(&foe2),
+        "both foes hit: {hits:?}"
+    );
 
     // Ground-targeted AoE via Aim::Ground.
     let mut mortar = AbilityDef::instant(ability("t.mortar"), 2_000, 3_000);
@@ -1067,7 +1092,10 @@ fn aoe_sphere_and_ground_circle_hit_multiple_targets() {
             _ => None,
         })
         .collect();
-    assert!(g_hits.contains(&FOE) && g_hits.contains(&foe2), "ground AoE hit both: {g_hits:?}");
+    assert!(
+        g_hits.contains(&FOE) && g_hits.contains(&foe2),
+        "ground AoE hit both: {g_hits:?}"
+    );
 }
 
 #[test]
@@ -1112,7 +1140,10 @@ fn cast_pushback_delays_cast_up_to_two_times() {
         )]);
     }
     let pushed_end = w.unit(ME).unwrap().caster.activating.unwrap().ends;
-    assert_eq!(pushed_end, orig_end + CAST_PUSHBACK_MS * u64::from(MAX_CAST_PUSHBACKS));
+    assert_eq!(
+        pushed_end,
+        orig_end + CAST_PUSHBACK_MS * u64::from(MAX_CAST_PUSHBACKS)
+    );
 }
 
 #[test]
@@ -1129,13 +1160,7 @@ fn periodic_dot_ticks_and_taunt_forces_threat_target() {
     w.unit_mut(FOE).unwrap().stats.defence = 0;
     w.unit_mut(FOE).unwrap().stats.armour = 0;
     w.unit_mut(FOE).unwrap().stats.shield = 0;
-    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor(
-        [0, 300, 0],
-        vec![],
-        500,
-        1_200,
-        None,
-    ));
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None));
     let start_hp = w.unit(FOE).unwrap().hp;
     use_(&mut w, "t.pdot");
     run(&mut w, 300);
@@ -1151,7 +1176,10 @@ fn periodic_dot_ticks_and_taunt_forces_threat_target() {
     taunt.on_gcd = false;
     w.abilities.push(taunt);
     let ev = use_(&mut w, "t.taunt");
-    assert!(ev.iter().any(|e| matches!(e, Event::Taunted { who, by, .. } if *who == FOE && *by == ME)));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Taunted { who, by, .. } if *who == FOE && *by == ME))
+    );
     assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
 }
 

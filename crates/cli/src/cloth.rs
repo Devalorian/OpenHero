@@ -140,10 +140,10 @@ pub fn show(install: &Install, ask: &Ask) {
         let skin_err = {
             let m = gr2::mul(&bone.inverse_bind_metres, jm);
             let mut err = 0.0f32;
-            for r in 0..4 {
-                for c in 0..4 {
+            for (r, row) in m.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
                     let target = if r == c { 1.0 } else { 0.0 };
-                    err = err.max((m[r][c] - target).abs());
+                    err = err.max((val - target).abs());
                 }
             }
             err

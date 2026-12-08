@@ -50,6 +50,4 @@ use particles::{
 };
 use projectors_lights::{spawn_light_node, spawn_projector_node};
 use registry::{CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx};
-use spawn_nodes::{
-    spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner,
-};
+use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner};

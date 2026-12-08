@@ -438,7 +438,11 @@ pub(crate) fn save_hud_scale(scale: f32) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let val = if scale <= 0.0 { 1.0 } else { scale.clamp(0.5, 1.5) };
+    let val = if scale <= 0.0 {
+        1.0
+    } else {
+        scale.clamp(0.5, 1.5)
+    };
     let _ = std::fs::write(path, format!("{val:.4}\n"));
 }
 

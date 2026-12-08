@@ -272,11 +272,8 @@ impl BlasterBatchSystem {
         oracle: Option<&mut ProjectileOracle>,
     ) {
         self.ensure_default_configs();
-        let speed_m = speed_override.unwrap_or_else(|| {
-            self.configs
-                .get(&config_id)
-                .map_or(40.0, |c| c.speed_m)
-        });
+        let speed_m = speed_override
+            .unwrap_or_else(|| self.configs.get(&config_id).map_or(40.0, |c| c.speed_m));
         let tx_id = if wait_secs <= 0.0 {
             if let (Some((caster, target, ability, near_m)), Some(orc)) = (oracle_meta, oracle) {
                 Some(orc.register(
@@ -446,7 +443,9 @@ impl BlasterBatchSystem {
                 continue;
             };
             if !batch.was_visible {
-                commands.entity(batch.entity).try_insert(Visibility::Visible);
+                commands
+                    .entity(batch.entity)
+                    .try_insert(Visibility::Visible);
                 batch.was_visible = true;
             }
             // Each bolt is 2 orthogonal crossed quads (8 vertices, 12 indices)

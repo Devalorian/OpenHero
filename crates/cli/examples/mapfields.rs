@@ -15,11 +15,16 @@ fn short(v: &Value) -> String {
 }
 
 fn main() {
-    let id: u64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).expect("usage: mapfields <area id>");
+    let id: u64 = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .expect("usage: mapfields <area id>");
     let root = tor_vfs::Install::find().expect("no install; set OPENHERO_GAME_DIR");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
-    for (name, _, fields) in catalog.records_starting_with(&install, &format!("world.areas.{id}.mapdata")) {
+    for (name, _, fields) in
+        catalog.records_starting_with(&install, &format!("world.areas.{id}.mapdata"))
+    {
         println!("== {name}");
         for f in &fields.fields {
             match &f.value {
@@ -27,7 +32,10 @@ fn main() {
                     println!("  {:#018x} list of {}", f.id, items.len());
                     for (i, item) in items.iter().enumerate() {
                         if let Value::Object(sub) = item {
-                            let line: Vec<String> = sub.iter().map(|s| format!("{:#x}={}", s.id, short(&s.value))).collect();
+                            let line: Vec<String> = sub
+                                .iter()
+                                .map(|s| format!("{:#x}={}", s.id, short(&s.value)))
+                                .collect();
                             println!("    [{i}] {}", line.join("  "));
                         }
                     }

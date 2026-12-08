@@ -7,10 +7,13 @@
 use fmt_swtor::area::{Prop, read_area, read_room};
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// A gzip member's payload (header flags 0 only, as seen).
@@ -56,8 +59,12 @@ fn main() {
     let mut shown = 0;
     let mut total = 0;
     for room in &area.rooms {
-        let Some(Ok(bytes)) = install.read(&format!("{dir}/{room}.dat")) else { continue };
-        let Ok(instances) = read_room(&bytes) else { continue };
+        let Some(Ok(bytes)) = install.read(&format!("{dir}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = read_room(&bytes) else {
+            continue;
+        };
         for inst in instances.iter().filter(|i| water.contains(&i.asset)) {
             total += 1;
             if shown >= max {
@@ -73,12 +80,18 @@ fn main() {
                             continue;
                         };
                         let words: Vec<String> = raw
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .take(12)
                             .map(|c| {
-                                let u = u32::from_le_bytes(c.try_into().unwrap());
-                                let f = f32::from_le_bytes(c.try_into().unwrap());
-                                if u < 0x10000 { format!("{u}") } else { format!("{f:.3}") }
+                                let u = u32::from_le_bytes(*c);
+                                let f = f32::from_le_bytes(*c);
+                                if u < 0x10000 {
+                                    format!("{u}")
+                                } else {
+                                    format!("{f:.3}")
+                                }
                             })
                             .collect();
                         println!("  {p:08x} gzip -> {} bytes: {}", raw.len(), words.join(" "));

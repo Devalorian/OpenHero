@@ -7,8 +7,8 @@ use ruffle_core::backend::log::LogBackend;
 use ruffle_core::backend::ui::FontDefinition;
 use ruffle_core::external::FsCommandProvider;
 
-use crate::bridge::Bridge;
 use crate::Value;
+use crate::bridge::Bridge;
 
 /// Parses `fscommand("setVarAndCache", "<varPath>;;<type>;;<value>")`.
 pub(crate) fn parse_set_var_and_cache(args: &str) -> Option<(String, Value)> {

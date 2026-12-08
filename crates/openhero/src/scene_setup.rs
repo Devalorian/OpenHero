@@ -139,14 +139,16 @@ pub(crate) fn sync_cinematic_dof(
     }
     for cam in &cameras {
         if dof.enabled {
-            commands.entity(cam).insert(bevy::post_process::dof::DepthOfField {
-                mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
-                focal_distance: dof.focal_distance.max(0.1),
-                aperture_f_stops: dof.aperture_f_stops.max(0.5),
-                sensor_height: dof.sensor_height.max(0.001),
-                max_circle_of_confusion_diameter: dof.max_circle_of_confusion_diameter.max(1.0),
-                ..default()
-            });
+            commands
+                .entity(cam)
+                .insert(bevy::post_process::dof::DepthOfField {
+                    mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
+                    focal_distance: dof.focal_distance.max(0.1),
+                    aperture_f_stops: dof.aperture_f_stops.max(0.5),
+                    sensor_height: dof.sensor_height.max(0.001),
+                    max_circle_of_confusion_diameter: dof.max_circle_of_confusion_diameter.max(1.0),
+                    ..default()
+                });
         } else {
             commands
                 .entity(cam)
@@ -183,7 +185,11 @@ impl Default for CinematicLightData {
 /// and camera ambient light while cinematic lighting is enabled.
 pub(crate) fn sync_cinematic_light_data(
     cine: Res<CinematicLightData>,
-    mut key_lights: Query<(&viewer_lighting::RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
+    mut key_lights: Query<(
+        &viewer_lighting::RoomLightSlot,
+        &mut DirectionalLight,
+        &mut Transform,
+    )>,
     mut ambients: Query<&mut AmbientLight, With<MainCamera>>,
 ) {
     if !cine.enabled {
@@ -765,13 +771,16 @@ pub(crate) fn light_focus(
             .and_then(|t| t.director.as_ref())
             .and_then(|d| d.shot)
             .is_some();
-    let player_pos = cutscene.player_pose.map(|pose| Vec3::from(pose.position)).or_else(|| {
-        game.world
-            .units
-            .iter()
-            .find(|u| u.id == PLAYER)
-            .map(|player| viewer::to_bevy(player.position))
-    });
+    let player_pos = cutscene
+        .player_pose
+        .map(|pose| Vec3::from(pose.position))
+        .or_else(|| {
+            game.world
+                .units
+                .iter()
+                .find(|u| u.id == PLAYER)
+                .map(|player| viewer::to_bevy(player.position))
+        });
     focus.0 = player_pos.map(|pos| (pos, in_cutscene));
 }
 

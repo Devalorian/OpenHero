@@ -9,6 +9,9 @@ fn main() {
     let model = fmt_swtor::gr2::read(&bytes).expect("gr2");
     let n: usize = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(6);
     for (i, b) in model.skeleton.iter().enumerate().take(n) {
-        println!("{i} {} parent {:?} offset {:?}", b.name, b.parent, b.local[3]);
+        println!(
+            "{i} {} parent {:?} offset {:?}",
+            b.name, b.parent, b.local[3]
+        );
     }
 }

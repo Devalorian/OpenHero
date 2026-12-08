@@ -6,12 +6,17 @@ fn main() {
     let install = tor_vfs::Install::open(&root).expect("install");
     let mut seen = std::collections::BTreeSet::new();
     for (body, _) in swtor_world::clips::body_table() {
-        let Some(folder) = swtor_world::clips::body_folder(&install, &body) else { continue };
+        let Some(folder) = swtor_world::clips::body_folder(&install, &body) else {
+            continue;
+        };
         if folder.contains("/humanoid/") || !seen.insert(folder.clone()) {
             continue;
         }
         for name in swtor_world::clips::library_clip_names(&install, &folder) {
-            println!("{body}\t{}\t{name}", folder.trim_start_matches("/resources/anim/"));
+            println!(
+                "{body}\t{}\t{name}",
+                folder.trim_start_matches("/resources/anim/")
+            );
         }
     }
 }

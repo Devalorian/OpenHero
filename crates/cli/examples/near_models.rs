@@ -15,10 +15,18 @@ fn main() {
     let mut hits: Vec<(f32, &swtor_world::areas::Placed)> = placed
         .iter()
         .filter(|p| p.path.to_ascii_lowercase().contains(&filter))
-        .map(|p| (((p.position[0] - x).powi(2) + (p.position[2] - z).powi(2)).sqrt(), p))
+        .map(|p| {
+            (
+                ((p.position[0] - x).powi(2) + (p.position[2] - z).powi(2)).sqrt(),
+                p,
+            )
+        })
         .collect();
     hits.sort_by(|l, r| l.0.total_cmp(&r.0));
     for (d, p) in hits.into_iter().take(count) {
-        println!("{d:6.1} m  ({:.1}, {:.1}, {:.1})  {}", p.position[0], p.position[1], p.position[2], p.path);
+        println!(
+            "{d:6.1} m  ({:.1}, {:.1}, {:.1})  {}",
+            p.position[0], p.position[1], p.position[2], p.path
+        );
     }
 }

@@ -28,17 +28,16 @@ const COLOUR_BUCKET: &str = "/resources/systemgenerated/buckets/699.bkt";
 const COLOUR_NAMES: u64 = 0x4000_000c_060d_4ffe;
 const COLOUR_VALUES: u64 = 0x4000_000c_075d_0177;
 
-
 mod images;
 mod profiles;
 mod strings;
 
+use images::decode_texture_rgba;
+pub(crate) use images::normalize_image_key;
 pub use images::{
     DEFAULT_IMAGE_SIZE, ParsedImageAddress, builtin_rtt_default_size, decode_pvr, decode_tga,
     parse_image_address, resize, resolve_image_address,
 };
-pub(crate) use images::normalize_image_key;
-use images::decode_texture_rgba;
 pub use profiles::{
     MigrationKind, OptionValue, ProfileMigrationOp, ProfileOption, ProfileVersionMigration,
     SavedProfile, discover_profiles, find_swtor_settings_dir, migrate_profile_options,
@@ -95,7 +94,9 @@ pub struct GameData {
 /// Disk cache path for a converted `.swf`, keyed by converter version (`v1`),
 /// movie stem, raw `.gfx` byte length, and 64-bit FNV-1a hash of the raw `.gfx`.
 fn swf_cache_path(stem: &str, raw_gfx: &[u8]) -> Option<std::path::PathBuf> {
-    if std::env::var("OPENHERO_NO_SWF_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+    if std::env::var("OPENHERO_NO_SWF_CACHE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
         return None;
     }
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -478,10 +479,7 @@ impl GameData {
     }
 
     pub fn missions(&self) -> Vec<crate::panels::MissionEntry> {
-        self.missions
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.missions.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn mission(&self, id: u32) -> Option<crate::panels::MissionEntry> {
@@ -500,10 +498,7 @@ impl GameData {
     }
 
     pub fn map_info(&self) -> crate::panels::MapInfo {
-        self.map_info
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.map_info.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn set_char_sheet(&self, info: crate::panels::CharacterSheetInfo) {

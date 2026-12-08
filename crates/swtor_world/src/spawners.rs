@@ -267,7 +267,9 @@ pub fn world_placement(
         if parent_id == 0 || !seen.insert(parent_id) {
             break;
         }
-        let Some(parent) = objects.get(&parent_id) else { break };
+        let Some(parent) = objects.get(&parent_id) else {
+            break;
+        };
         let parent_turn = placement_turn(parent.rotation().unwrap_or([0.0; 3]));
         let ps = parent.scale().unwrap_or([1.0; 3]);
         let moved = parent_turn.rotate(V3::new(at.x * ps[0], at.y * ps[1], at.z * ps[2]));
@@ -333,7 +335,13 @@ mod tests {
 
     #[test]
     fn turn_degrees_inverts_placement_turn() {
-        for r in [[0.0, 0.0, 0.0], [0.0, 90.0, 0.0], [17.8, 88.1, -0.6], [3.3, -81.6, 7.5], [-40.0, 170.0, 25.0]] {
+        for r in [
+            [0.0, 0.0, 0.0],
+            [0.0, 90.0, 0.0],
+            [17.8, 88.1, -0.6],
+            [3.3, -81.6, 7.5],
+            [-40.0, 170.0, 25.0],
+        ] {
             let back = turn_degrees(placement_turn(r));
             let (a, b) = (placement_turn(r), placement_turn(back));
             let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs();
@@ -358,12 +366,16 @@ mod tests {
         let child = Instance {
             id: 2,
             asset: 0,
-            props: vec![(POSITION, Prop::Vec3([0.0, 0.0, 2.0])), (PARENT, Prop::Long(1))],
+            props: vec![
+                (POSITION, Prop::Vec3([0.0, 0.0, 2.0])),
+                (PARENT, Prop::Long(1)),
+            ],
         };
         let objects = std::collections::HashMap::from([(1u64, &parent), (2u64, &child)]);
         let (at, turn, scale) = world_placement(&objects, &child);
         // 2 units along the parent's z, halved, turned 90 degrees about y.
-        let want = V3::from_array([10.0, 0.0, 0.0]) + placement_turn([0.0, 90.0, 0.0]).rotate(V3::new(0.0, 0.0, 1.0));
+        let want = V3::from_array([10.0, 0.0, 0.0])
+            + placement_turn([0.0, 90.0, 0.0]).rotate(V3::new(0.0, 0.0, 1.0));
         assert!((at - want).length() < 1e-5, "{at:?}");
         assert_eq!(scale, [0.5; 3]);
         assert!((turn_degrees(turn)[1] - 90.0).abs() < 1e-3);

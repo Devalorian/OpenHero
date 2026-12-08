@@ -12,9 +12,7 @@ fn main() {
     for name in std::env::args().skip(1) {
         // A name, or a record id (some `epp.` records are found by id only).
         let found = match name.parse::<u64>() {
-            Ok(id) => catalog
-                .fields_and_name_by_id(&install, id)
-                .map(|(n, f)| (n, f)),
+            Ok(id) => catalog.fields_and_name_by_id(&install, id),
             Err(_) => catalog
                 .fields_by_name(&install, &name)
                 .map(|f| (name.clone(), f)),

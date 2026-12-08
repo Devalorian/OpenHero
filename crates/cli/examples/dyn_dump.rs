@@ -13,15 +13,24 @@ fn show(v: &Value, depth: usize) -> String {
     let pad = "  ".repeat(depth);
     match v {
         Value::Object(fields) => {
-            let inner: Vec<String> = fields.iter().map(|f| format!("{pad}  {:#x} = {}", f.id, show(&f.value, depth + 1))).collect();
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{pad}  {:#x} = {}", f.id, show(&f.value, depth + 1)))
+                .collect();
             format!("{{\n{}\n{pad}}}", inner.join("\n"))
         }
         Value::List(items) => {
-            let inner: Vec<String> = items.iter().map(|i| format!("{pad}  - {}", show(i, depth + 1))).collect();
+            let inner: Vec<String> = items
+                .iter()
+                .map(|i| format!("{pad}  - {}", show(i, depth + 1)))
+                .collect();
             format!("[\n{}\n{pad}]", inner.join("\n"))
         }
         Value::Map(items) => {
-            let inner: Vec<String> = items.iter().map(|(k, v)| format!("{pad}  {} => {}", show(k, depth + 1), show(v, depth + 1))).collect();
+            let inner: Vec<String> = items
+                .iter()
+                .map(|(k, v)| format!("{pad}  {} => {}", show(k, depth + 1), show(v, depth + 1)))
+                .collect();
             format!("map[\n{}\n{pad}]", inner.join("\n"))
         }
         other => format!("{other:?}"),
@@ -41,25 +50,41 @@ fn main() {
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
-    let source = InstallSource { catalog: &catalog, install: &install };
+    let source = InstallSource {
+        catalog: &catalog,
+        install: &install,
+    };
     let spawners = swtor_world::spawners::area_spawners(&install, id).expect("spawners");
     for s in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
-        let Ok(records) = spawned_records_from(&source, s) else { continue };
-        let Some((rec_name, rec)) = records.first() else { continue };
-        let Ok(visuals) = swtor_world::placeables::placeable_visuals(&source, rec) else { continue };
-        if !visuals.iter().any(|v| v.path.to_ascii_lowercase().contains(&filter)) {
+        let Ok(records) = spawned_records_from(&source, s) else {
+            continue;
+        };
+        let Some((rec_name, rec)) = records.first() else {
+            continue;
+        };
+        let Ok(visuals) = swtor_world::placeables::placeable_visuals(&source, rec) else {
+            continue;
+        };
+        if !visuals
+            .iter()
+            .any(|v| v.path.to_ascii_lowercase().contains(&filter))
+        {
             continue;
         }
         println!("spawner {} at {:?}", s.name, s.position);
         dump(rec_name, rec);
-        let model = rec.fields.iter().find(|f| f.id == PLC_MODEL).and_then(|f| match &f.value {
-            Value::Str(t) => Some(t.clone()),
-            _ => None,
-        });
-        if let Some(m) = model.filter(|m| m.starts_with("dyn.")) {
-            if let Ok(d) = source.fields_by_name(&m) {
-                dump(&m, &d);
-            }
+        let model = rec
+            .fields
+            .iter()
+            .find(|f| f.id == PLC_MODEL)
+            .and_then(|f| match &f.value {
+                Value::Str(t) => Some(t.clone()),
+                _ => None,
+            });
+        if let Some(m) = model.filter(|m| m.starts_with("dyn."))
+            && let Ok(d) = source.fields_by_name(&m)
+        {
+            dump(&m, &d);
         }
     }
 }

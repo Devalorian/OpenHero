@@ -2,13 +2,12 @@ use bevy::prelude::*;
 use play::EntityId;
 use swtor_world::fx::{AttachTarget, EmitterShape, ResolvedEmitter};
 
-use crate::SkinnedBody;
 use super::*;
+use crate::SkinnedBody;
 
 pub(super) fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
     crate::fx_eval::rot_deg_yxz(deg)
 }
-
 
 /// Maps an RGB weapon crystal colour to the nearest SWTOR `.Texture_<Color>` bucket.
 pub(super) fn classify_weapon_color(rgb: [f32; 3]) -> &'static str {
@@ -37,10 +36,10 @@ pub(super) fn classify_weapon_color(rgb: [f32; 3]) -> &'static str {
 }
 
 /// Selects the emitter's texture for `.SpecifyTexturePerWeaponColor`.
-pub(super) fn resolve_emitter_texture_and_tint<'a>(
-    e: &'a ResolvedEmitter,
+pub(super) fn resolve_emitter_texture_and_tint(
+    e: &ResolvedEmitter,
     blade_rgb: Option<[f32; 3]>,
-) -> (Option<&'a str>, [f32; 3]) {
+) -> (Option<&str>, [f32; 3]) {
     let bucket = blade_rgb.map(classify_weapon_color);
     let tex_path = if !e.weapon_color_textures.is_empty() {
         bucket
@@ -178,7 +177,6 @@ pub(super) fn shape_offset_and_vel(
     )
 }
 
-
 pub(super) fn try_add_child(commands: &mut Commands, parent: Entity, child: Entity) {
     commands.queue(move |world: &mut World| {
         if world.get_entity(parent).is_ok() && world.get_entity(child).is_ok() {
@@ -186,7 +184,6 @@ pub(super) fn try_add_child(commands: &mut Commands, parent: Entity, child: Enti
         }
     });
 }
-
 
 pub(super) fn resolve_node_world(
     inst: &FxInstance,
@@ -232,9 +229,10 @@ pub(super) fn facing_toward_target(
     if dir.length_squared() < 1e-4 {
         return fallback;
     }
-    Transform::from_translation(from).looking_to(-dir, Vec3::Y).rotation
+    Transform::from_translation(from)
+        .looking_to(-dir, Vec3::Y)
+        .rotation
 }
-
 
 pub(super) fn random_in_radius(center: Vec3, radius: [f32; 3], seq: u32) -> Vec3 {
     let h1 = ((seq.wrapping_mul(2654435761)) as f32) / u32::MAX as f32;
@@ -249,4 +247,3 @@ pub(super) fn random_in_radius(center: Vec3, radius: [f32; 3], seq: u32) -> Vec3
         center.z + angle.sin() * dist * rz,
     )
 }
-

@@ -11,7 +11,9 @@ use swtor_world::placeables::{area_models_with_placeables, blocks_walking};
 use swtor_world::spawners::GR2_TO_METRES;
 
 fn main() {
-    let id = std::env::args().nth(1).expect("usage: spawn_probe <area id>");
+    let id = std::env::args()
+        .nth(1)
+        .expect("usage: spawn_probe <area id>");
     let root = tor_vfs::Install::find().expect("no install; set OPENHERO_GAME_DIR");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let (area, placed, _) = area_models_with_placeables(&install, &id).expect("area");
@@ -19,7 +21,11 @@ fn main() {
     let mut collision = Collision::from_placed(&walked);
     let tiles = match swtor_world::terrain::area_tiles(&install, &id) {
         Ok((_, tiles, problems)) => {
-            println!("terrain: {} tiles, {} problems", tiles.len(), problems.len());
+            println!(
+                "terrain: {} tiles, {} problems",
+                tiles.len(),
+                problems.len()
+            );
             tiles
         }
         Err(e) => {
@@ -35,11 +41,14 @@ fn main() {
     );
     println!("paths:");
     for p in &area.paths {
-        let first = p.points.first().map(|pt| V3::from_array(pt.position) * GR2_TO_METRES);
+        let first = p
+            .points
+            .first()
+            .map(|pt| V3::from_array(pt.position) * GR2_TO_METRES);
         let ground = first.and_then(|f| {
             tiles.iter().find_map(|t| {
                 let mesh = t.to_mesh_lod(0);
-                mesh.indices.chunks_exact(3).find_map(|tri| {
+                mesh.indices.as_chunks::<3>().0.iter().find_map(|tri| {
                     let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
                     let d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
                     if d.abs() < 1e-9 {
@@ -79,7 +88,7 @@ fn main() {
             );
             // The drawn surface's height exactly under the point.
             let mesh = t.to_mesh_lod(0);
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
                 let d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
                 if d.abs() < 1e-9 {

@@ -11,12 +11,16 @@ fn main() {
     let hashes: Vec<u64> = install.iter().map(|(h, _)| *h).collect();
     let mut seen = 0;
     for h in hashes {
-        let Some(Ok(head)) = install.read_hash_prefix(h, 4) else { continue };
+        let Some(Ok(head)) = install.read_hash_prefix(h, 4) else {
+            continue;
+        };
         if head.get(..4) != Some(fmt_swtor::mph::MAGIC.as_slice()) {
             continue;
         }
         seen += 1;
-        let Some(Ok(bytes)) = install.read_hash(h) else { continue };
+        let Some(Ok(bytes)) = install.read_hash(h) else {
+            continue;
+        };
         if !bytes.windows(want.len()).any(|w| w == want.as_bytes()) {
             continue;
         }
@@ -28,7 +32,11 @@ fn main() {
                 if std::env::var_os("ALL").is_some() {
                     let all: Vec<&str> = n.clips.iter().map(|c| c.name.as_str()).collect();
                     println!("  all: {all:?}");
-                    for c in n.clips.iter().filter(|c| c.name.contains("cinematic") || c.name == "mv_landed_idle") {
+                    for c in n
+                        .clips
+                        .iter()
+                        .filter(|c| c.name.contains("cinematic") || c.name == "mv_landed_idle")
+                    {
                         println!("  {} bones {:?}", c.name, n.bones_for(&c.name));
                     }
                 }

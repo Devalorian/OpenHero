@@ -22,7 +22,14 @@ fn main() {
         let skeleton = format!("/resources/art/dynamic/spec/{last}_skeleton.gr2");
         let has_skeleton = matches!(install.read(&skeleton), Some(Ok(_)));
         println!("== {base}");
-        println!("   skeleton {skeleton}: {}", if has_skeleton { "in the install" } else { "missing" });
+        println!(
+            "   skeleton {skeleton}: {}",
+            if has_skeleton {
+                "in the install"
+            } else {
+                "missing"
+            }
+        );
         let library = format!("{base}/anim_library.mph");
         let Some(Ok(bytes)) = install.read(&library) else {
             println!("   no anim_library.mph");
@@ -41,8 +48,15 @@ fn main() {
         let present: Vec<&String> = names
             .iter()
             .filter(|n| {
-                let file = if n.ends_with(".jba") { (*n).clone() } else { format!("{n}.jba") };
-                matches!(install.read_prefix(&format!("{base}/{file}"), 4), Some(Ok(_)))
+                let file = if n.ends_with(".jba") {
+                    (*n).clone()
+                } else {
+                    format!("{n}.jba")
+                };
+                matches!(
+                    install.read_prefix(&format!("{base}/{file}"), 4),
+                    Some(Ok(_))
+                )
             })
             .collect();
         println!(
@@ -53,7 +67,11 @@ fn main() {
         );
         for rig in network.rigs.values().take(1) {
             let bones: Vec<&str> = rig.bones.iter().take(12).map(|b| b.name.as_str()).collect();
-            println!("   first rig: {} bones, starting {}", rig.bones.len(), bones.join(" "));
+            println!(
+                "   first rig: {} bones, starting {}",
+                rig.bones.len(),
+                bones.join(" ")
+            );
         }
         let shown: Vec<&str> = present.iter().map(|s| s.as_str()).collect();
         println!("   {}", shown.join(" "));

@@ -91,7 +91,9 @@ pub(crate) fn spawn_conversation_cast(
     bodies: Query<&viewer_bodies::SkinnedBody>,
     mut asked: Local<std::collections::HashSet<String>>,
 ) {
-    let Some(talk) = game.talk.as_ref() else { return };
+    let Some(talk) = game.talk.as_ref() else {
+        return;
+    };
     if asked.contains(&talk.name) {
         return;
     }
@@ -99,10 +101,11 @@ pub(crate) fn spawn_conversation_cast(
     asked.insert(talk.name.clone());
     // NPCs the scene needs are dressed by the conversation player itself
     // (`viewer_talk`, at once, as it opens); placeables are left to this.
-    let cast: Vec<(String, String)> = missing_cast(&game, &talk.walk.conversation, &dressed(&bodies))
-        .into_iter()
-        .filter(|(_, fqn)| fqn.starts_with("plc."))
-        .collect();
+    let cast: Vec<(String, String)> =
+        missing_cast(&game, &talk.walk.conversation, &dressed(&bodies))
+            .into_iter()
+            .filter(|(_, fqn)| fqn.starts_with("plc."))
+            .collect();
     let queued = queue(&mut pending, walk.as_deref(), &cast);
     if !queued.is_empty() {
         let line = format!("cutscene cast: {}", queued.join(", "));
@@ -114,13 +117,26 @@ pub(crate) fn spawn_conversation_cast(
 /// `OPENHERO_CAST_DEBUG=<spawner name>`: once a second, where that body
 /// stands, whether it shows, and where its first joints and pieces are.
 pub(crate) fn debug_cast(
-    bodies: Query<(&viewer_bodies::SkinnedBody, &Transform, &Visibility, &InheritedVisibility)>,
+    bodies: Query<(
+        &viewer_bodies::SkinnedBody,
+        &Transform,
+        &Visibility,
+        &InheritedVisibility,
+    )>,
     joints: Query<&GlobalTransform>,
-    pieces: Query<(&ViewVisibility, Option<&Mesh3d>, Option<&bevy::camera::primitives::Aabb>, &GlobalTransform, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    pieces: Query<(
+        &ViewVisibility,
+        Option<&Mesh3d>,
+        Option<&bevy::camera::primitives::Aabb>,
+        &GlobalTransform,
+        Option<&MeshMaterial3d<StandardMaterial>>,
+    )>,
     time: Res<Time>,
     mut last: Local<f32>,
 ) {
-    let Ok(want) = std::env::var("OPENHERO_CAST_DEBUG") else { return };
+    let Ok(want) = std::env::var("OPENHERO_CAST_DEBUG") else {
+        return;
+    };
     if time.elapsed_secs() - *last < 1.0 {
         return;
     }
@@ -134,7 +150,14 @@ pub(crate) fn debug_cast(
             .iter()
             .take(6)
             .filter_map(|j| joints.get(*j).ok())
-            .map(|g| format!("{:.1},{:.1},{:.1}", g.translation().x, g.translation().y, g.translation().z))
+            .map(|g| {
+                format!(
+                    "{:.1},{:.1},{:.1}",
+                    g.translation().x,
+                    g.translation().y,
+                    g.translation().z
+                )
+            })
             .collect();
         let shown = body
             .pieces
@@ -156,7 +179,10 @@ pub(crate) fn debug_cast(
         }
         if let Some(root) = body.joints.get(3).and_then(|j| joints.get(*j).ok()) {
             let t = root.compute_transform();
-            info!("cast debug {want} joint 3: scale {:?} rotation {:?}", t.scale, t.rotation);
+            info!(
+                "cast debug {want} joint 3: scale {:?} rotation {:?}",
+                t.scale, t.rotation
+            );
             if let Some(inv) = body.inverse_bind.get(3) {
                 let m = root.to_matrix() * *inv;
                 info!(
@@ -169,7 +195,12 @@ pub(crate) fn debug_cast(
         }
         let g = |a: &Option<viewer_bodies::ActiveGesture>| {
             a.as_ref()
-                .map(|a| format!("{:.2}s@{:.2} w{:.2} holds {}", a.clip.length, a.time, a.weight, a.holds))
+                .map(|a| {
+                    format!(
+                        "{:.2}s@{:.2} w{:.2} holds {}",
+                        a.clip.length, a.time, a.weight, a.holds
+                    )
+                })
                 .unwrap_or_else(|| "-".into())
         };
         info!(
@@ -234,7 +265,10 @@ pub(crate) fn debug_heights(
             g(&body.cutscene_anim.posture),
             g(&body.cutscene_anim.gesture),
             g(&body.cutscene_anim.outgoing),
-            body.cutscene_anim.snapshot.as_ref().map_or("-".into(), |(_, w)| format!("{w:.2}")),
+            body.cutscene_anim
+                .snapshot
+                .as_ref()
+                .map_or("-".into(), |(_, w)| format!("{w:.2}")),
         );
     }
 }

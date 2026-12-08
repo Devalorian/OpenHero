@@ -10,7 +10,10 @@ fn main() {
     let install = tor_vfs::Install::open(&root).expect("open install");
     let parsed = swtor_world::areas::ParsedArea::read(&install, id).expect("area");
     let (_, placed, _) = swtor_world::areas::area_models_from(&install, &parsed).expect("models");
-    for p in placed.iter().filter(|p| p.room.to_ascii_lowercase().contains(&filter)) {
+    for p in placed
+        .iter()
+        .filter(|p| p.room.to_ascii_lowercase().contains(&filter))
+    {
         println!(
             "{} ({:.0}, {:.0}, {:.0}) scale {:?} {} {:?}",
             p.room, p.position[0], p.position[1], p.position[2], p.scale, p.path, p.model.materials

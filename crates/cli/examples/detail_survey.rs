@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 fn main() {
-    let id = std::env::args().nth(1).expect("usage: detail_survey <area id>");
+    let id = std::env::args()
+        .nth(1)
+        .expect("usage: detail_survey <area id>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
     let parsed = swtor_world::areas::ParsedArea::read(&install, &id).expect("area");

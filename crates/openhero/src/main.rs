@@ -96,9 +96,9 @@ mod cast;
 mod control;
 mod creator;
 mod cursor_art;
-mod portrait;
 #[allow(dead_code)]
 mod epp_runtime;
+mod portrait;
 mod spawner;
 mod story;
 use swtor_prep::combat::Refused;
@@ -440,7 +440,7 @@ fn main() {
             .after(sync)
             .in_set(Stage::World),
     )
-    .add_systems(Last, log_hitches.run_if(|| viewer_bodies::hitch_log()))
+    .add_systems(Last, log_hitches.run_if(viewer_bodies::hitch_log))
     .add_systems(First, stage_mark_start.run_if(fps_log_enabled))
     .add_systems(
         Update,
@@ -563,9 +563,21 @@ fn main() {
         .init_resource::<charselect::CharSelect>()
         .add_systems(
             Update,
-            (charselect::feed, charselect::act, charselect::shot, charselect::script).chain().in_set(Stage::Hud),
+            (
+                charselect::feed,
+                charselect::act,
+                charselect::shot,
+                charselect::script,
+            )
+                .chain()
+                .in_set(Stage::Hud),
         )
-        .add_systems(Update, (ccs::open, ccs::typing, ccs::act, ccs::script).chain().in_set(Stage::Hud))
+        .add_systems(
+            Update,
+            (ccs::open, ccs::typing, ccs::act, ccs::script)
+                .chain()
+                .in_set(Stage::Hud),
+        )
         .add_systems(Update, ccs::film.before(sync))
         .add_systems(Update, ccs::preview.before(sync))
         .add_systems(Update, ccs::crawl)
@@ -574,7 +586,10 @@ fn main() {
         .add_systems(Update, charselect::theme.before(MusicSet))
         .add_systems(Update, charselect::autosave)
         .add_systems(Update, charselect::logout_after)
-        .add_systems(Update, charselect::back_to_select.run_if(resource_exists::<charselect::BackToSelect>))
+        .add_systems(
+            Update,
+            charselect::back_to_select.run_if(resource_exists::<charselect::BackToSelect>),
+        )
         .add_systems(Update, charselect::frame.after(sync).in_set(Stage::World));
     #[cfg(unix)]
     if let Some(socket_path) = control::socket_path_from_env() {

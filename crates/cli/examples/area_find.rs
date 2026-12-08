@@ -12,7 +12,9 @@ fn main() {
     let parsed = swtor_world::areas::ParsedArea::read(&install, id).expect("area");
     let assets = parsed.area.asset_map();
     for (room, instances) in &parsed.rooms {
-        let Some(Ok(instances)) = instances else { continue };
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
         let objects: std::collections::HashMap<u64, &fmt_swtor::area::Instance> =
             instances.iter().map(|i| (i.id, i)).collect();
         for inst in instances.iter() {

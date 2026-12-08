@@ -142,8 +142,8 @@ pub fn sync_swtor_ramp(
     let rim = (lighting.rim * 0.65).clamp(0.0, 2.0);
     let sky_refl = (lighting.skyspec_intensity * 0.45).clamp(0.0, 2.0);
     let intensity = lighting.intensity.clamp(0.5, 2.0);
-    let fog_enabled = (lighting.fog_max > 0.005 || lighting.fog_min > 0.005)
-        && lighting.fog_ramp > 0.01;
+    let fog_enabled =
+        (lighting.fog_max > 0.005 || lighting.fog_min > 0.005) && lighting.fog_ramp > 0.01;
     let fog = viewer::uber::SwtorFogParams {
         enabled: fog_enabled,
         is_two_color: lighting.is_two_color_fog,
@@ -577,7 +577,11 @@ pub const DEFAULT_LAMP_ACTIVE_REACH: f32 = 60.0;
 pub fn lamp_active_reach() -> f32 {
     static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| {
-        match std::env::var("OPENHERO_LAMP_REACH").ok().as_deref().map(str::trim) {
+        match std::env::var("OPENHERO_LAMP_REACH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             None | Some("") => DEFAULT_LAMP_ACTIVE_REACH,
             Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
             Some(v) => v
@@ -619,7 +623,12 @@ pub fn shadow_near_lamps(
         (With<RoomLamp>, Without<FxAreaLamp>),
     >,
     mut fx_lamps: Query<
-        (&GlobalTransform, &mut PointLight, &mut Visibility, &mut FxAreaLamp),
+        (
+            &GlobalTransform,
+            &mut PointLight,
+            &mut Visibility,
+            &mut FxAreaLamp,
+        ),
         (With<FxAreaLamp>, Without<RoomLamp>),
     >,
     mut candidates: Local<Vec<(f32, f32, f32, bool, Entity)>>,
@@ -685,14 +694,14 @@ pub fn shadow_near_lamps(
         // adjoining rooms and hallways visible through open doorways are lit
         // before you step into them, while unrelated rooms stay culled.
         let mut reachable_rooms: std::collections::HashSet<&str> = Default::default();
-        if let (Some(al), Some(active)) = (area_lighting.as_deref(), active_room_lower.as_deref()) {
-            if let Some(hop1) = al.portals.get(active) {
-                for r1 in hop1 {
-                    reachable_rooms.insert(r1.as_str());
-                    if let Some(hop2) = al.portals.get(r1) {
-                        for r2 in hop2 {
-                            reachable_rooms.insert(r2.as_str());
-                        }
+        if let (Some(al), Some(active)) = (area_lighting.as_deref(), active_room_lower.as_deref())
+            && let Some(hop1) = al.portals.get(active)
+        {
+            for r1 in hop1 {
+                reachable_rooms.insert(r1.as_str());
+                if let Some(hop2) = al.portals.get(r1) {
+                    for r2 in hop2 {
+                        reachable_rooms.insert(r2.as_str());
                     }
                 }
             }
@@ -773,9 +782,7 @@ pub fn shadow_near_lamps(
                 .map(|&(active_score, d, _, was_caster, entity)| {
                     let view_bonus = (d - active_score).clamp(0.0, VIEW_FORWARD_BONUS_M)
                         * (SHADOW_VIEW_BONUS_M / VIEW_FORWARD_BONUS_M);
-                    let score = d
-                        - view_bonus
-                        - if was_caster { SHADOW_HYSTERESIS_M } else { 0.0 };
+                    let score = d - view_bonus - if was_caster { SHADOW_HYSTERESIS_M } else { 0.0 };
                     (score, entity)
                 })
                 .collect();
@@ -790,15 +797,15 @@ pub fn shadow_near_lamps(
                 lamp.fade = target;
             }
             let wanted_shadow = target > 0.01 && lamp.casts_shadows && casters.contains(&entity);
-            if let Some(mut light) = spot {
-                if light.shadow_maps_enabled != wanted_shadow {
-                    light.shadow_maps_enabled = wanted_shadow;
-                }
+            if let Some(mut light) = spot
+                && light.shadow_maps_enabled != wanted_shadow
+            {
+                light.shadow_maps_enabled = wanted_shadow;
             }
-            if let Some(mut light) = point {
-                if light.shadow_maps_enabled != wanted_shadow {
-                    light.shadow_maps_enabled = wanted_shadow;
-                }
+            if let Some(mut light) = point
+                && light.shadow_maps_enabled != wanted_shadow
+            {
+                light.shadow_maps_enabled = wanted_shadow;
             }
         }
     }
@@ -857,13 +864,12 @@ pub fn shadow_near_lamps(
     let has_portals = area_lighting
         .as_deref()
         .is_some_and(|al| !al.portals.is_empty());
-    let connected_rooms = active_room_lower
-        .and_then(|r| area_lighting.as_deref()?.portals.get(r));
+    let connected_rooms = active_room_lower.and_then(|r| area_lighting.as_deref()?.portals.get(r));
     for (tf, mut light, mut visibility, mut fx) in &mut fx_lamps {
         let d = tf.translation().distance(eye);
         let same_room = active_room_lower.is_none_or(|room| fx.room == room);
-        let portal_adjacent = !same_room
-            && connected_rooms.is_some_and(|set| set.contains(&fx.room));
+        let portal_adjacent =
+            !same_room && connected_rooms.is_some_and(|set| set.contains(&fx.room));
         let in_scope = same_room || portal_adjacent || (!has_portals && d <= 12.0);
         let target = if in_scope && d <= light.range + 35.0 {
             1.0
@@ -1189,9 +1195,8 @@ pub fn update_room_lighting(
     // and per-tier layer weights). Two-color sky-elevation fog is synced into
     // `SwtorRampTexture` by `sync_swtor_ramp`.
     if let Some(mut bloom) = bloom {
-        let target_bloom =
-            (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
-                .clamp(0.0, tune.bloom_max);
+        let target_bloom = (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
+            .clamp(0.0, tune.bloom_max);
         if (bloom.intensity - target_bloom).abs() > 0.001 {
             bloom.intensity += (target_bloom - bloom.intensity) * alpha;
         }
@@ -1412,7 +1417,10 @@ mod tests {
     #[test]
     fn a_lamp_cone_stays_narrow_enough_for_its_shadow_map() {
         assert_eq!(lamp_cone(1.3, 1.57), (1.3, LAMP_OUTER_ANGLE_MAX));
-        assert_eq!(lamp_cone(1.5, 1.57), (LAMP_OUTER_ANGLE_MAX, LAMP_OUTER_ANGLE_MAX));
+        assert_eq!(
+            lamp_cone(1.5, 1.57),
+            (LAMP_OUTER_ANGLE_MAX, LAMP_OUTER_ANGLE_MAX)
+        );
         assert_eq!(lamp_cone(0.72, 1.15), (0.72, 1.15));
     }
 

@@ -64,12 +64,19 @@ impl std::error::Error for Error {}
 /// The bytes inside hex text of a gzip member.
 pub fn hex_gzip(text: &str) -> Result<Vec<u8>, Error> {
     let t = text.as_bytes();
-    if t.len() % 2 != 0 {
+    if !t.len().is_multiple_of(2) {
         return Err(Error::NotHex);
     }
-    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8).ok_or(Error::NotHex);
+    let nibble = |c: u8| {
+        (c as char)
+            .to_digit(16)
+            .map(|d| d as u8)
+            .ok_or(Error::NotHex)
+    };
     let bytes = t
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| Ok(nibble(p[0])? << 4 | nibble(p[1])?))
         .collect::<Result<Vec<u8>, Error>>()?;
     gunzip(&bytes)
@@ -116,7 +123,10 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], Error> {
-        let s = self.b.get(self.o..self.o + n).ok_or(Error::Short { at: self.o + n })?;
+        let s = self
+            .b
+            .get(self.o..self.o + n)
+            .ok_or(Error::Short { at: self.o + n })?;
         self.o += n;
         Ok(s)
     }
@@ -153,7 +163,10 @@ pub fn read_surface(raw: &[u8]) -> Result<Surface, Error> {
     for _ in 0..m {
         let i = r.u16()?;
         if usize::from(i) >= n {
-            return Err(Error::Index { index: i, points: n });
+            return Err(Error::Index {
+                index: i,
+                points: n,
+            });
         }
         indices.push(i);
     }
@@ -178,7 +191,11 @@ pub fn read_mask(raw: &[u8]) -> Result<Mask, Error> {
     let width = r.u32()? as usize;
     let depth = r.u32()? as usize;
     let values = r.take(width.saturating_mul(depth))?.to_vec();
-    Ok(Mask { width, depth, values })
+    Ok(Mask {
+        width,
+        depth,
+        values,
+    })
 }
 
 #[cfg(test)]
@@ -202,7 +219,13 @@ mod tests {
         assert_eq!(s.indices, vec![0, 2, 1]);
         let last = raw.len() - 2;
         raw[last] = 7;
-        assert_eq!(read_surface(&raw), Err(Error::Index { index: 7, points: 3 }));
+        assert_eq!(
+            read_surface(&raw),
+            Err(Error::Index {
+                index: 7,
+                points: 3
+            })
+        );
     }
 
     #[test]
@@ -212,7 +235,10 @@ mod tests {
         raw.extend_from_slice(&1u32.to_le_bytes());
         raw.extend_from_slice(&[9, 254]);
         let m = read_mask(&raw).unwrap();
-        assert_eq!((m.width, m.depth, m.values.as_slice()), (2, 1, &[9u8, 254][..]));
+        assert_eq!(
+            (m.width, m.depth, m.values.as_slice()),
+            (2, 1, &[9u8, 254][..])
+        );
     }
 
     #[test]

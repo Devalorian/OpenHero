@@ -14,11 +14,13 @@ use tor_vfs::Install;
 
 fn decode_text(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(&[0xff, 0xfe])
-        || (bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes[1] == 0)
+        || (bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0)
     {
         let body = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
         let units: Vec<u16> = body
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16(&units).ok()
@@ -101,7 +103,10 @@ impl DistinctTracker {
             .map(|(k, c)| format!("{k:?}({c})"))
             .collect();
         let suffix = if self.capped || self.values.len() > max_show {
-            format!(" ... (+{} more)", self.values.len().saturating_sub(max_show))
+            format!(
+                " ... (+{} more)",
+                self.values.len().saturating_sub(max_show)
+            )
         } else {
             String::new()
         };
@@ -142,16 +147,41 @@ fn load_emu_names() -> HashMap<u64, String> {
 fn run_schema_census(install: &Install, id_to_name: &HashMap<u64, String>, out_dir: &Path) {
     let mut out = String::new();
     let Some(Ok(bytes)) = install.read("/resources/systemgenerated/client.gom") else {
-        let _ = writeln!(out, "ERROR: could not read /resources/systemgenerated/client.gom");
+        let _ = writeln!(
+            out,
+            "ERROR: could not read /resources/systemgenerated/client.gom"
+        );
         let _ = std::fs::write(out_dir.join("gom_schema_vfx.txt"), out);
         return;
     };
     let recs = schema::read(&bytes).expect("parse client.gom");
 
     let keywords = [
-        "epp", "fx", "appear", "action", "command", "trigger", "proj", "particle",
-        "anim", "play", "caster", "target", "bone", "camera", "shake", "sound", "audio",
-        "weapon", "saber", "overlay", "channel", "abort", "beam", "lightning", "decal",
+        "epp",
+        "fx",
+        "appear",
+        "action",
+        "command",
+        "trigger",
+        "proj",
+        "particle",
+        "anim",
+        "play",
+        "caster",
+        "target",
+        "bone",
+        "camera",
+        "shake",
+        "sound",
+        "audio",
+        "weapon",
+        "saber",
+        "overlay",
+        "channel",
+        "abort",
+        "beam",
+        "lightning",
+        "decal",
     ];
     let matches_kw = |vals: &[&str]| {
         vals.iter().any(|v| {
@@ -168,10 +198,7 @@ fn run_schema_census(install: &Install, id_to_name: &HashMap<u64, String>, out_d
         let Ok(vals) = schema::enum_values(r) else {
             continue;
         };
-        let rname = id_to_name
-            .get(&r.id)
-            .map(String::as_str)
-            .unwrap_or("");
+        let rname = id_to_name.get(&r.id).map(String::as_str).unwrap_or("");
         let name_match = {
             let low = rname.to_ascii_lowercase();
             keywords.iter().any(|kw| low.contains(kw))
@@ -218,7 +245,10 @@ fn run_epp_census(install: &Install, id_to_name: &HashMap<u64, String>, out_dir:
         }
         epp_count += 1;
         for f in fields {
-            top_fields.entry(f.id).or_default().add(&short_val(&f.value));
+            top_fields
+                .entry(f.id)
+                .or_default()
+                .add(&short_val(&f.value));
             if f.id == epp::TRIGGERS
                 && let Value::Map(entries) = &f.value
             {
@@ -327,10 +357,8 @@ fn run_epp_census(install: &Install, id_to_name: &HashMap<u64, String>, out_dir:
             _ => {}
         }
     }
-    let objects =
-        pack::objects(&install.read_hash(pinf.expect("PINF")).unwrap().unwrap()).unwrap();
-    let buckets =
-        pack::buckets(&install.read_hash(pbck.expect("PBCK")).unwrap().unwrap()).unwrap();
+    let objects = pack::objects(&install.read_hash(pinf.expect("PINF")).unwrap().unwrap()).unwrap();
+    let buckets = pack::buckets(&install.read_hash(pbck.expect("PBCK")).unwrap().unwrap()).unwrap();
 
     for name in &buckets {
         if let Some(Ok(bytes)) = install.read(&pack::bucket_path(name)) {
@@ -477,10 +505,7 @@ fn run_fxspec_prt_census(game_dir: &Path, out_dir: &Path) {
             let p = ent.path();
             if p.extension().and_then(|s| s.to_str()) == Some("tor") {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name.contains("art_fx")
-                    || name.contains("anim")
-                    || name.contains("gamedata")
-                {
+                if name.contains("art_fx") || name.contains("anim") || name.contains("gamedata") {
                     tor_files.push(p);
                 }
             }
@@ -564,8 +589,9 @@ fn run_fxspec_prt_census(game_dir: &Path, out_dir: &Path) {
                                             if let Some(k) = c.attribute("name") {
                                                 let v = c.text.trim();
                                                 if v.starts_with('@') {
-                                                    *fx_at_params.entry(v.to_string()).or_default() +=
-                                                        1;
+                                                    *fx_at_params
+                                                        .entry(v.to_string())
+                                                        .or_default() += 1;
                                                 }
                                                 map.entry(k.to_string()).or_default().add(v);
                                             }
@@ -625,10 +651,7 @@ fn run_fxspec_prt_census(game_dir: &Path, out_dir: &Path) {
                         if ch.name == "actions" {
                             for act in &ch.children {
                                 for (ak, av) in &act.attributes {
-                                    aam_tags
-                                        .entry(format!("action@{ak}"))
-                                        .or_default()
-                                        .add(av);
+                                    aam_tags.entry(format!("action@{ak}")).or_default().add(av);
                                 }
                                 for ac in &act.children {
                                     aam_tags
@@ -667,7 +690,13 @@ fn run_fxspec_prt_census(game_dir: &Path, out_dir: &Path) {
 
     let _ = writeln!(out, "\n=== _FXSPEC TOP-LEVEL SCALARS ===");
     for (k, tr) in &fx_top_scalars {
-        let _ = writeln!(out, "  {:40} count={:6} {}", k, tr.count, tr.format_samples(6));
+        let _ = writeln!(
+            out,
+            "  {:40} count={:6} {}",
+            k,
+            tr.count,
+            tr.format_samples(6)
+        );
     }
 
     let _ = writeln!(out, "\n=== _FXSPEC LISTS & EVERY CHILD FIELD ===");
@@ -698,7 +727,11 @@ fn run_fxspec_prt_census(game_dir: &Path, out_dir: &Path) {
         let _ = writeln!(out, "  {:40} {c}", k);
     }
 
-    let _ = writeln!(out, "\n=== .PRT ALL PROPERTIES ({} distinct keys) ===", prt_props.len());
+    let _ = writeln!(
+        out,
+        "\n=== .PRT ALL PROPERTIES ({} distinct keys) ===",
+        prt_props.len()
+    );
     for (k, tr) in &prt_props {
         let _ = writeln!(
             out,
@@ -756,12 +789,10 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&out_dir).expect("create out_dir");
 
-    let game_dir = PathBuf::from(
-        std::env::var("OPENHERO_GAME_DIR").unwrap_or_else(|_| {
-            "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic"
-                .to_string()
-        }),
-    );
+    let game_dir = PathBuf::from(std::env::var("OPENHERO_GAME_DIR").unwrap_or_else(|_| {
+        "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic"
+            .to_string()
+    }));
 
     let id_to_name = load_emu_names();
     eprintln!("loaded {} emu field names", id_to_name.len());

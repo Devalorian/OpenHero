@@ -25,6 +25,7 @@ impl PoseTransform {
 
     /// Composes `self` (parent) with `child` (local): `parent * child`.
     #[inline]
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, child: Self) -> Self {
         Self {
             rot: (self.rot * child.rot).normalize(),
@@ -575,7 +576,8 @@ impl ClothSim {
         self.accum -= steps as f32 * fixed_dt;
 
         let mut sub_prev_world = self.prev_world;
-        self.scratch_pose.resize(anim_pose.len(), PoseTransform::IDENTITY);
+        self.scratch_pose
+            .resize(anim_pose.len(), PoseTransform::IDENTITY);
 
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
@@ -1204,7 +1206,7 @@ mod tests {
         assert!((sim.pos[0] - pose[0].pos).length() < 1e-6);
         let len = (sim.pos[1] - sim.pos[0]).length();
         assert!(
-            len >= 0.0149 && len <= 0.0251,
+            (0.0149..=0.0251).contains(&len),
             "edge length {len} outside [0.015, 0.025]"
         );
     }
@@ -1285,9 +1287,18 @@ mod tests {
             }],
         };
         let pose = vec![
-            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(-0.02, 0.0, 0.005) },
-            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(0.02, 0.0, 0.005) },
-            PoseTransform { rot: Quat::IDENTITY, pos: Vec3::new(0.0, 0.02, 0.005) },
+            PoseTransform {
+                rot: Quat::IDENTITY,
+                pos: Vec3::new(-0.02, 0.0, 0.005),
+            },
+            PoseTransform {
+                rot: Quat::IDENTITY,
+                pos: Vec3::new(0.02, 0.0, 0.005),
+            },
+            PoseTransform {
+                rot: Quat::IDENTITY,
+                pos: Vec3::new(0.0, 0.02, 0.005),
+            },
             PoseTransform::IDENTITY,
         ];
         let mut sim = ClothSim::new(def);

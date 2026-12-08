@@ -3,8 +3,8 @@ use bevy::prelude::*;
 use swtor_world::fx::{AttachTarget, ResolvedLight, ResolvedProjector};
 use viewer::state::{SharedInstall, Walk};
 
-use crate::SkinnedBody;
 use super::*;
+use crate::SkinnedBody;
 
 /// Builds an 8x8 subdivided ground projector mesh draped onto the live area
 /// collision/terrain surface so AoE telegraphs conform to hills, ramps, and stairs.
@@ -37,10 +37,8 @@ pub(super) fn build_terrain_projector_mesh(
             let mut world_p = tf.transform_point(Vec3::new(lx, ly, 0.0));
             let area_p = viewer::bevy_to_area(world_p);
             if let Some(area_y) = walk.collision.floor_y_near(area_p, 2.5) {
-                let bevy_y = viewer::area_to_bevy(swtor_prep::math::V3::new(
-                    area_p.x, area_y, area_p.z,
-                ))
-                .y;
+                let bevy_y =
+                    viewer::area_to_bevy(swtor_prep::math::V3::new(area_p.x, area_y, area_p.z)).y;
                 if (bevy_y - base_pos.y).abs() <= 2.5 {
                     world_p.y = bevy_y + 0.04;
                 }
@@ -160,13 +158,9 @@ pub(super) fn spawn_projector_node(
                     Vec4::new(1.0, 1.0, 1.0, 1.0),
                 ),
             };
-            if let Some(tex) = cache.texture_projector(
-                p.texture.as_deref(),
-                None,
-                p_scrolling,
-                install,
-                images,
-            ) {
+            if let Some(tex) =
+                cache.texture_projector(p.texture.as_deref(), None, p_scrolling, install, images)
+            {
                 let shell_mat = decal_materials.add(ProjectorDecalMaterial {
                     base: StandardMaterial {
                         base_color: Color::srgba(
@@ -301,13 +295,9 @@ pub(super) fn spawn_projector_node(
         return;
     }
     let p_scrolling = p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
-    let Some(tex) = cache.texture_projector(
-        p.texture.as_deref(),
-        None,
-        p_scrolling,
-        install,
-        images,
-    ) else {
+    let Some(tex) =
+        cache.texture_projector(p.texture.as_deref(), None, p_scrolling, install, images)
+    else {
         return;
     };
     let (pos, body_rot, offset) = if let Some(parent_name) = p.attach_to_node.as_deref()
@@ -345,8 +335,14 @@ pub(super) fn spawn_projector_node(
         c0 = [c0[0] * rgb[0], c0[1] * rgb[1], c0[2] * rgb[2], c0[3]];
     }
     let proj_normal = (body_rot * rot_deg_yxz(p.rotation) * Vec3::Y).normalize_or_zero();
-    let angle_deg = proj_normal.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
-    let angle_falloff = if p.falloff_angle_stop > p.falloff_angle_start + 0.5 && angle_deg > p.falloff_angle_start {
+    let angle_deg = proj_normal
+        .dot(Vec3::Y)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    let angle_falloff = if p.falloff_angle_stop > p.falloff_angle_start + 0.5
+        && angle_deg > p.falloff_angle_start
+    {
         (1.0 - (angle_deg - p.falloff_angle_start) / (p.falloff_angle_stop - p.falloff_angle_start))
             .clamp(0.0, 1.0)
     } else {
@@ -365,8 +361,8 @@ pub(super) fn spawn_projector_node(
             Vec4::new(1.0, 1.0, 1.0, 1.0),
         ),
     };
-    let is_attached_volume = p.attach_to_node.is_some()
-        && p.projection_shape.to_ascii_uppercase().contains("CUBE");
+    let is_attached_volume =
+        p.attach_to_node.is_some() && p.projection_shape.to_ascii_uppercase().contains("CUBE");
     let base_pos = if is_attached_volume {
         pos + offset
     } else {
@@ -640,9 +636,7 @@ pub(super) fn spawn_projector_node(
             && l1.animated_scale.is_none()
             && l1.animated_rotation.is_none()
             && l1.animated_full_rotation_deg.is_none();
-        if static_l1
-            && let Some(mut primary_mat) = decal_materials.get_mut(&mat)
-        {
+        if static_l1 && let Some(mut primary_mat) = decal_materials.get_mut(&mat) {
             primary_mat.extension.has_layer1 = 1;
             primary_mat.extension.layer1_blend_mode = l1.blend_mode;
             primary_mat.extension.layer1_use_hue_ramp = l1_use_hue;
@@ -731,7 +725,10 @@ pub(super) fn spawn_projector_node(
                         .animated_position
                         .clone()
                         .or_else(|| p.animated_position.clone()),
-                    animated_scale: l1.animated_scale.clone().or_else(|| p.animated_scale.clone()),
+                    animated_scale: l1
+                        .animated_scale
+                        .clone()
+                        .or_else(|| p.animated_scale.clone()),
                     animated_rotation: l1
                         .animated_rotation
                         .clone()
@@ -832,7 +829,11 @@ pub(super) fn spawn_light_node(
         )
         .map(|(to, _, _, _)| (to - pos).normalize_or_zero())
         .filter(|dir| dir.length_squared() > 1e-4)
-        .map(|dir| Transform::from_translation(pos).looking_to(dir, Vec3::Y).rotation)
+        .map(|dir| {
+            Transform::from_translation(pos)
+                .looking_to(dir, Vec3::Y)
+                .rotation
+        })
         .unwrap_or_else(|| {
             Transform::from_translation(pos)
                 .looking_to(Vec3::NEG_Y, Vec3::Z)
@@ -882,4 +883,3 @@ pub(super) fn spawn_light_node(
         inst.events.push(FxEvent::Started(l.name.clone()));
     }
 }
-

@@ -385,7 +385,11 @@ fn main() {
         }
     }
     let protos: Vec<_> = objects.iter().filter(|o| o.is_prototype()).collect();
-    for o in protos.iter().take(if limit == usize::MAX { usize::MAX } else { limit * 10 }) {
+    for o in protos.iter().take(if limit == usize::MAX {
+        usize::MAX
+    } else {
+        limit * 10
+    }) {
         if let Some(Ok(bytes)) = i.read(&pack::prototype_path(o.id))
             && let Ok(node) = prototype::read(&bytes)
         {
@@ -466,7 +470,11 @@ fn main() {
     kinds.sort_by(|a, b| b.1.cmp(a.1));
     for (k, n) in kinds {
         let e = per_kind.get(k).copied().unwrap_or_default();
-        let _ = writeln!(r, "  {k:<8} {n:>7} objects; {:>5} fields; {:>4} mentioned; {:>5} named only; {:>5} unknown", e[0], e[1], e[2], e[3]);
+        let _ = writeln!(
+            r,
+            "  {k:<8} {n:>7} objects; {:>5} fields; {:>4} mentioned; {:>5} named only; {:>5} unknown",
+            e[0], e[1], e[2], e[3]
+        );
     }
 
     let section = |title: &str, want: (bool, bool), r: &mut String| {
@@ -497,8 +505,14 @@ fn main() {
     let mut ks: Vec<_> = c.by_kind.iter().filter(|(_, n)| **n >= 40).collect();
     ks.sort_by(|a, b| b.1.cmp(a.1));
     for (k, n) in ks {
-        let _ = writeln!(by_kind, "\n== {k} ({n} objects): fields OpenHero does not mention, most used first");
-        for (id, s) in all.iter().filter(|(id, s)| !mentioned.contains(id) && s.kinds.contains_key(k.as_str())) {
+        let _ = writeln!(
+            by_kind,
+            "\n== {k} ({n} objects): fields OpenHero does not mention, most used first"
+        );
+        for (id, s) in all
+            .iter()
+            .filter(|(id, s)| !mentioned.contains(id) && s.kinds.contains_key(k.as_str()))
+        {
             let _ = writeln!(
                 by_kind,
                 "  {id:016x} {:<44} {:>7} {:<8} {}",

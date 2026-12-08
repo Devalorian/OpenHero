@@ -87,7 +87,9 @@ fn address(value: Option<&str>) -> Address {
 
 fn filter(value: Option<&str>) -> Filter {
     match value.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("Point") || value.eq_ignore_ascii_case("Nearest") => {
+        Some(value)
+            if value.eq_ignore_ascii_case("Point") || value.eq_ignore_ascii_case("Nearest") =>
+        {
             Filter::Nearest
         }
         _ => Filter::Linear,
@@ -97,7 +99,9 @@ fn filter(value: Option<&str>) -> Filter {
 fn mip_filter(value: Option<&str>) -> Mip {
     match value.map(str::trim) {
         Some(value) if value.eq_ignore_ascii_case("None") => Mip::None,
-        Some(value) if value.eq_ignore_ascii_case("Point") || value.eq_ignore_ascii_case("Nearest") => {
+        Some(value)
+            if value.eq_ignore_ascii_case("Point") || value.eq_ignore_ascii_case("Nearest") =>
+        {
             Mip::Nearest
         }
         _ => Mip::Linear,

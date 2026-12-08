@@ -976,17 +976,22 @@ impl Menu {
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PropDetail => {
                 let n = PROP_DETAIL.len();
                 let cur = self.gameplay.prop_detail.min(n - 1);
-                self.gameplay.prop_detail = if sign > 0.0 { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.gameplay.prop_detail = if sign > 0.0 {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                };
                 self.dirty = true;
-                self.note = format!(
-                    "Prop detail: {}.",
-                    self.gameplay.prop_detail_name()
-                );
+                self.note = format!("Prop detail: {}.", self.gameplay.prop_detail_name());
                 return Outcome::PropDetailChanged;
             }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::FxQuality => {
                 let cur = self.gameplay.fx_quality.min(4);
-                self.gameplay.fx_quality = if sign > 0.0 { (cur + 1) % 5 } else { (cur + 4) % 5 };
+                self.gameplay.fx_quality = if sign > 0.0 {
+                    (cur + 1) % 5
+                } else {
+                    (cur + 4) % 5
+                };
                 self.dirty = true;
                 self.note = format!("Combat FX quality: {}.", self.gameplay.fx_quality_name());
                 return Outcome::Stay;
@@ -1021,7 +1026,11 @@ impl Menu {
                 self.dirty = true;
                 self.note = format!(
                     "Auto-face target: {}.",
-                    if self.gameplay.auto_face_target { "On" } else { "Off" }
+                    if self.gameplay.auto_face_target {
+                        "On"
+                    } else {
+                        "Off"
+                    }
                 );
                 return Outcome::Stay;
             }
@@ -1030,7 +1039,11 @@ impl Menu {
                 self.dirty = true;
                 self.note = format!(
                     "Auto-target closest enemy: {}.",
-                    if self.gameplay.auto_target_closest { "On" } else { "Off" }
+                    if self.gameplay.auto_target_closest {
+                        "On"
+                    } else {
+                        "Off"
+                    }
                 );
                 return Outcome::Stay;
             }
@@ -1458,6 +1471,7 @@ mod tests {
             prop_detail: 0,
             god_mode: true,
             autoplay: true,
+            ..Gameplay::default()
         };
         assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(saved.loadout_key(), "trooper");

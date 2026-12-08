@@ -460,9 +460,14 @@ impl HeightTile {
                 for x in 0..f.width.min(side) {
                     // A point is ground when any cell it is a corner of is
                     // drawn; a cell is named by its low corner.
-                    let solid = [(x, y), (x.wrapping_sub(1), y), (x, y.wrapping_sub(1)), (x.wrapping_sub(1), y.wrapping_sub(1))]
-                        .iter()
-                        .any(|&(cx, cy)| cx + 1 < f.width && cy + 1 < f.depth && f.is_solid(cx, cy));
+                    let solid = [
+                        (x, y),
+                        (x.wrapping_sub(1), y),
+                        (x, y.wrapping_sub(1)),
+                        (x.wrapping_sub(1), y.wrapping_sub(1)),
+                    ]
+                    .iter()
+                    .any(|&(cx, cy)| cx + 1 < f.width && cy + 1 < f.depth && f.is_solid(cx, cy));
                     if solid {
                         heights[y * side + x] = f.height(x, y);
                     }
@@ -927,7 +932,11 @@ impl Collision {
                 // downhill slip and project velocity along the slope.
                 motion.slipping = true;
                 motion.grounded = false;
-                let slide_in = V3::new(motion.velocity_xz[0], -body.gravity * dt, motion.velocity_xz[1]);
+                let slide_in = V3::new(
+                    motion.velocity_xz[0],
+                    -body.gravity * dt,
+                    motion.velocity_xz[1],
+                );
                 let (out_vel, out_delta) = project_slope_slip(slide_in, normal, dt);
                 motion.velocity_xz = [out_vel.x, out_vel.z];
                 motion.velocity_y = out_vel.y;
@@ -991,8 +1000,10 @@ impl Collision {
             //   vx += (desired_vx - vx) * alpha; vz += (desired_vz - vz) * alpha
             //   snap |v| < AIR_VEL_SNAP to 0.0
             let alpha = dt.min(1.0);
-            let mut vx = motion.velocity_xz[0] + (desired_vel_xz[0] - motion.velocity_xz[0]) * alpha;
-            let mut vz = motion.velocity_xz[1] + (desired_vel_xz[1] - motion.velocity_xz[1]) * alpha;
+            let mut vx =
+                motion.velocity_xz[0] + (desired_vel_xz[0] - motion.velocity_xz[0]) * alpha;
+            let mut vz =
+                motion.velocity_xz[1] + (desired_vel_xz[1] - motion.velocity_xz[1]) * alpha;
             if vx.abs() < AIR_VEL_SNAP {
                 vx = 0.0;
             }
@@ -1033,8 +1044,8 @@ impl Collision {
         {
             let dx = motion.feet.x - leash.center_xz[0];
             let dz = motion.feet.z - leash.center_xz[1];
-            let move_sq = (motion.feet.x - prev_feet.x).powi(2)
-                + (motion.feet.z - prev_feet.z).powi(2);
+            let move_sq =
+                (motion.feet.x - prev_feet.x).powi(2) + (motion.feet.z - prev_feet.z).powi(2);
             if dx * dx + dz * dz > leash.max_radius * leash.max_radius
                 && move_sq > UNSTUCK_EPSILON_SQ
             {
@@ -1075,8 +1086,16 @@ impl Collision {
     fn steep_surface_under(&self, feet: V3, body: &Body) -> Option<(f32, V3)> {
         let mut best: Option<(f32, V3)> = None;
         let query = Aabb3::from_min_max(
-            V3::new(feet.x - body.radius, feet.y - GROUND_SNAP_PROBE, feet.z - body.radius),
-            V3::new(feet.x + body.radius, feet.y + body.step + LIP, feet.z + body.radius),
+            V3::new(
+                feet.x - body.radius,
+                feet.y - GROUND_SNAP_PROBE,
+                feet.z - body.radius,
+            ),
+            V3::new(
+                feet.x + body.radius,
+                feet.y + body.step + LIP,
+                feet.z + body.radius,
+            ),
         );
         self.visit_solids_in_aabb(&query, |solid| {
             let ny = solid.normal.y;
@@ -1391,7 +1410,11 @@ impl Collision {
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {
         let mut best: Option<f32> = None;
         let query = Aabb3::from_min_max(
-            V3::new(feet.x - body.radius, f32::NEG_INFINITY, feet.z - body.radius),
+            V3::new(
+                feet.x - body.radius,
+                f32::NEG_INFINITY,
+                feet.z - body.radius,
+            ),
             V3::new(
                 feet.x + body.radius,
                 feet.y + body.step + LIP,
@@ -1956,7 +1979,10 @@ mod tests {
         // 4 m under the floor (as story_flashpoint_tython's arrival is under
         // its terrain): up onto it.
         let up = world.spawn_feet(&body, V3::new(1.0, -4.0, 1.0));
-        assert!((up.y - 0.0).abs() < 1e-4 && up.x == 1.0 && up.z == 1.0, "{up:?}");
+        assert!(
+            (up.y - 0.0).abs() < 1e-4 && up.x == 1.0 && up.z == 1.0,
+            "{up:?}"
+        );
         // Already standing, or a little above the floor: unchanged.
         for y in [0.0, 0.2, 2.5] {
             let at = V3::new(1.0, y, 1.0);
@@ -2132,7 +2158,12 @@ mod tests {
         ]);
         let body = Body::default();
         let path = world
-            .find_path(&body, V3::new(-2.0, 0.0, -4.0), V3::new(-2.0, 0.0, 4.0), 1000)
+            .find_path(
+                &body,
+                V3::new(-2.0, 0.0, -4.0),
+                V3::new(-2.0, 0.0, 4.0),
+                1000,
+            )
             .expect("path around wall");
         assert!(
             path.iter().any(|p| p.x > 3.0),
@@ -2180,9 +2211,17 @@ mod tests {
         ]);
         let body = Body::default();
         let path = world
-            .find_path(&body, V3::new(0.0, 0.0, -4.0), V3::new(0.0, 3.0, 10.0), 1000)
+            .find_path(
+                &body,
+                V3::new(0.0, 0.0, -4.0),
+                V3::new(0.0, 3.0, 10.0),
+                1000,
+            )
             .expect("path up ramp");
-        assert!(path.last().unwrap().y >= 2.5, "should reach upper deck: {path:?}");
+        assert!(
+            path.last().unwrap().y >= 2.5,
+            "should reach upper deck: {path:?}"
+        );
     }
 
     #[test]
@@ -2270,7 +2309,10 @@ mod tests {
             ..Motion::default()
         };
         walk(&world, &mut m, V3::new(0.0, 0.0, -0.1), 60);
-        assert!(m.feet.z < -4.0, "upper-floor wall does not block ground deck: {m:?}");
+        assert!(
+            m.feet.z < -4.0,
+            "upper-floor wall does not block ground deck: {m:?}"
+        );
     }
 
     #[test]
@@ -2278,7 +2320,10 @@ mod tests {
         // 45-degree slope facing +X and +Y.
         let n = V3::new(1.0, 1.0, 0.0).normalized().unwrap();
         let down = slope_slip_vector(n).expect("downhill vector");
-        assert!(down.x > 0.7 && down.y < -0.7 && down.z.abs() < 1e-5, "{down:?}");
+        assert!(
+            down.x > 0.7 && down.y < -0.7 && down.z.abs() < 1e-5,
+            "{down:?}"
+        );
         // Attempting to move uphill (-X, +Y) produces zero slip velocity.
         let (up_vel, _) = project_slope_slip(V3::new(-3.0, 3.0, 0.0), n, 0.05);
         assert!(up_vel.length() < 1e-5, "must not climb slope: {up_vel:?}");
@@ -2302,13 +2347,21 @@ mod tests {
         // Step 0.1 s with zero desired input: air control steers vx by alpha=0.1 -> 5.4 m/s.
         world.step(&body, &mut m, V3::ZERO, 0.1);
         assert!((m.velocity_y - (-2.5)).abs() < 1e-4, "vy={}", m.velocity_y);
-        assert!((m.velocity_xz[0] - 5.4).abs() < 1e-4, "vx={}", m.velocity_xz[0]);
+        assert!(
+            (m.velocity_xz[0] - 5.4).abs() < 1e-4,
+            "vx={}",
+            m.velocity_xz[0]
+        );
         assert!(!m.falling, "below -6 m/s and 2.5 m drop");
         // After 5 seconds of freefall, velocity clamps at -70 m/s terminal.
         for _ in 0..50 {
             world.step(&body, &mut m, V3::ZERO, 0.1);
         }
-        assert!((m.velocity_y - (-TERMINAL)).abs() < 1e-4, "vy={}", m.velocity_y);
+        assert!(
+            (m.velocity_y - (-TERMINAL)).abs() < 1e-4,
+            "vy={}",
+            m.velocity_y
+        );
         assert!(m.falling && m.fall_distance >= FALL_DISTANCE_THRESHOLD);
     }
 
@@ -2327,7 +2380,11 @@ mod tests {
             ..Motion::default()
         };
         world.step(&body, &mut m, V3::new(0.5, 0.0, 0.0), 0.05);
-        assert!((m.feet.x - 9.9).abs() < 1e-4, "leashed back to prev x: {}", m.feet.x);
+        assert!(
+            (m.feet.x - 9.9).abs() < 1e-4,
+            "leashed back to prev x: {}",
+            m.feet.x
+        );
     }
 
     #[test]
@@ -2365,10 +2422,26 @@ mod tests {
             model,
         };
         let mut world = Collision::from_placed(&[placed]);
-        let blocked = world.camera(V3::new(0.0, 1.7, 0.0), V3::new(0.0, 0.0, -1.0), 6.0, CAMERA_COLLISION_RADIUS);
-        assert!(blocked.eye.z < 2.2, "solid banner pulls camera in: {blocked:?}");
+        let blocked = world.camera(
+            V3::new(0.0, 1.7, 0.0),
+            V3::new(0.0, 0.0, -1.0),
+            6.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(
+            blocked.eye.z < 2.2,
+            "solid banner pulls camera in: {blocked:?}"
+        );
         world.set_instance_camera_collision(0, false);
-        let clear = world.camera(V3::new(0.0, 1.7, 0.0), V3::new(0.0, 0.0, -1.0), 6.0, CAMERA_COLLISION_RADIUS);
-        assert!((clear.eye.z - 6.0).abs() < 0.05, "ignored banner lets boom extend: {clear:?}");
+        let clear = world.camera(
+            V3::new(0.0, 1.7, 0.0),
+            V3::new(0.0, 0.0, -1.0),
+            6.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(
+            (clear.eye.z - 6.0).abs() < 0.05,
+            "ignored banner lets boom extend: {clear:?}"
+        );
     }
 }

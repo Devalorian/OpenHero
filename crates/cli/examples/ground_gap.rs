@@ -18,7 +18,10 @@ fn terrain_at(tiles: &[PlacedTile], x: f32, z: f32) -> Vec<f32> {
         if gx < 0.0 || gz < 0.0 || gx > (f.width - 1) as f32 || gz > (f.depth - 1) as f32 {
             continue;
         }
-        let (x0, z0) = ((gx.floor() as usize).min(f.width - 2), (gz.floor() as usize).min(f.depth - 2));
+        let (x0, z0) = (
+            (gx.floor() as usize).min(f.width - 2),
+            (gz.floor() as usize).min(f.depth - 2),
+        );
         if !f.is_solid(x0, z0) {
             continue;
         }
@@ -53,7 +56,9 @@ fn main() {
     for (room, insts) in &parsed.rooms {
         let Some(Ok(insts)) = insts else { continue };
         for i in insts {
-            let Some(path) = assets.get(&i.asset) else { continue };
+            let Some(path) = assets.get(&i.asset) else {
+                continue;
+            };
             let lower = path.to_ascii_lowercase();
             if !lower.ends_with(".gr2") || !lower.contains(&filter) {
                 continue;
@@ -64,14 +69,35 @@ fn main() {
             if hs.is_empty() {
                 continue;
             }
-            if hs.len() > 1 && (hs.iter().cloned().fold(f32::MIN, f32::max) - hs.iter().cloned().fold(f32::MAX, f32::min)) > 0.5 {
+            if hs.len() > 1
+                && (hs.iter().cloned().fold(f32::MIN, f32::max)
+                    - hs.iter().cloned().fold(f32::MAX, f32::min))
+                    > 0.5
+            {
                 multi += 1;
             }
             // The nearest terrain surface to the model's origin.
-            let gap = hs.iter().map(|h| p.y - h).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap();
-            let bucket = if gap.abs() < 0.5 { 0 } else { (gap / 2.0).round() as i32 * 2 };
+            let gap = hs
+                .iter()
+                .map(|h| p.y - h)
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            let bucket = if gap.abs() < 0.5 {
+                0
+            } else {
+                (gap / 2.0).round() as i32 * 2
+            };
             *hist.entry(bucket.clamp(-20, 20)).or_default() += 1;
-            worst.push((gap, format!("{room} {path} at ({:.1}, {:.1}, {:.1}) parent {:?}", p.x, p.y, p.z, i.parent())));
+            worst.push((
+                gap,
+                format!(
+                    "{room} {path} at ({:.1}, {:.1}, {:.1}) parent {:?}",
+                    p.x,
+                    p.y,
+                    p.z,
+                    i.parent()
+                ),
+            ));
         }
     }
     println!("gap (m, origin above nearest terrain) -> count: {hist:?}");

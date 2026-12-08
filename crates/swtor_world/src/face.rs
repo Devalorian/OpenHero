@@ -261,7 +261,15 @@ pub fn spoken_line_for(
     class: &str,
     female: bool,
 ) -> Result<SpokenLine, String> {
-    spoken_line_for_lang(install, "en-us", conversation, node, body_type, class, female)
+    spoken_line_for_lang(
+        install,
+        "en-us",
+        conversation,
+        node,
+        body_type,
+        class,
+        female,
+    )
 }
 
 /// Reads the FaceFX actor and animation for one spoken conversation line

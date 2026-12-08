@@ -10,7 +10,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -43,14 +47,20 @@ fn png(path: &str, w: usize, h: usize, rgb: &[u8]) {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (tw, th) = a[0].split_once('x').map(|(w, h)| (w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap())).unwrap();
+    let (tw, th) = a[0]
+        .split_once('x')
+        .map(|(w, h)| (w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap()))
+        .unwrap();
     let cols: usize = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(6);
     let cell: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(260);
     let skip: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
     let limit: usize = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(48);
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
-    let mut pics: Vec<_> = swtor_world::ui::textures(&install).into_iter().filter(|t| t.width == tw && t.height == th).collect();
+    let mut pics: Vec<_> = swtor_world::ui::textures(&install)
+        .into_iter()
+        .filter(|t| t.width == tw && t.height == th)
+        .collect();
     pics.sort_by_key(|t| t.hash);
     let pics: Vec<_> = pics.into_iter().skip(skip).take(limit).collect();
     let ch = cell * th as usize / tw as usize;
@@ -59,8 +69,12 @@ fn main() {
     let mut sheet = vec![0u8; w * h * 3];
     for (i, t) in pics.iter().enumerate() {
         println!("{:3} {:016x}", skip + i, t.hash);
-        let Some(Ok(bytes)) = install.read_hash(t.hash) else { continue };
-        let Ok(d) = fmt_swtor::dds::read(&bytes) else { continue };
+        let Some(Ok(bytes)) = install.read_hash(t.hash) else {
+            continue;
+        };
+        let Ok(d) = fmt_swtor::dds::read(&bytes) else {
+            continue;
+        };
         let (ox, oy) = ((i % cols) * cell, (i / cols) * (ch + 4));
         for y in 0..ch {
             for x in 0..cell {

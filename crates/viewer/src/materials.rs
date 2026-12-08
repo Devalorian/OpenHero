@@ -113,7 +113,13 @@ pub fn decode_named_maps(install: &Install, name: &str) -> swtor_world::material
     library.set_prefer_gpu_textures(true);
     let (name, _) = swtor_world::areas::split_tint(name);
     if let Some(path) = fmt_swtor::mat::install_path(name) {
-        library.capped_maps_dyed(install, &path, PROP_MAX_SIDE, swtor_world::materials::Maps::All, None);
+        library.capped_maps_dyed(
+            install,
+            &path,
+            PROP_MAX_SIDE,
+            swtor_world::materials::Maps::All,
+            None,
+        );
     }
     library
 }
@@ -626,7 +632,7 @@ impl Library {
                 );
                 if let Some(d) = &resolved.diffuse {
                     let n = (d.rgba.len() / 4).max(1);
-                    let solid = d.rgba.chunks_exact(4).filter(|p| p[3] >= 128).count();
+                    let solid = d.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128).count();
                     eprintln!("  diffuse {}x{}, {:.0}% of texels at or above alpha 0.5", d.width, d.height, 100.0 * solid as f64 / n as f64);
                 }
             }
@@ -771,7 +777,11 @@ impl Library {
         } else {
             RenderAssetUsages::RENDER_WORLD
         };
-        let made = add_image(build_image_with_usages(decoded, linear, usages), images, sampler);
+        let made = add_image(
+            build_image_with_usages(decoded, linear, usages),
+            images,
+            sampler,
+        );
         if std::env::var_os("OPENHERO_LOOK_TIMING").is_some() {
             eprintln!(
                 "image built here: {}x{} linear {linear}, {:.0} ms",
@@ -950,7 +960,8 @@ pub fn prepare_skin(
         match face {
             Some(face) => {
                 let mut layer = |p: &Option<String>| {
-                    p.as_deref().and_then(|p| inner.texture(install, p, max_side))
+                    p.as_deref()
+                        .and_then(|p| inner.texture(install, p, max_side))
                 };
                 let complexion = layer(&face.complexion);
                 let scar = layer(&face.scar);
@@ -1029,12 +1040,21 @@ fn into_image(
 /// share of an NPC's texture work, so the main thread only adds them.
 pub fn prebuild_images(maps: &[(Arc<Decoded>, bool)]) -> Vec<((usize, bool), Image)> {
     maps.iter()
-        .map(|(map, linear)| ((Arc::as_ptr(map) as usize, *linear), build_image(map, *linear)))
+        .map(|(map, linear)| {
+            (
+                (Arc::as_ptr(map) as usize, *linear),
+                build_image(map, *linear),
+            )
+        })
         .collect()
 }
 
 /// `image` with its sampler, added to the image assets.
-fn add_image(mut image: Image, images: &mut Assets<Image>, sampler: Option<SamplerSpec>) -> Handle<Image> {
+fn add_image(
+    mut image: Image,
+    images: &mut Assets<Image>,
+    sampler: Option<SamplerSpec>,
+) -> Handle<Image> {
     image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
     images.add(image)
 }

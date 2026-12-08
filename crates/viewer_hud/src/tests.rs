@@ -1,6 +1,5 @@
-use crate::style::{WHEEL_SIZE, wheel_rgba};
 use super::*;
-
+use crate::style::{WHEEL_SIZE, wheel_rgba};
 
 #[test]
 fn seconds_show_one_decimal() {

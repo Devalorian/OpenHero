@@ -111,9 +111,11 @@ pub struct SoundBanks {
     /// that bank's sound ids to where their bytes are, read when first
     /// needed.
     media_entries: HashMap<u32, (usize, tor_vfs::myp::Entry)>,
+    #[allow(clippy::type_complexity)]
     media_index: std::sync::Mutex<HashMap<u32, HashMap<u32, (usize, usize)>>>,
     /// Bounded cache of recently decompressed media `.bnk` files so repeated
     /// sound lookups do not re-inflate the same multi-MB bank from `.tor`.
+    #[allow(clippy::type_complexity)]
     media_bytes: std::sync::Mutex<(
         std::collections::VecDeque<u32>,
         HashMap<u32, std::sync::Arc<[u8]>>,
@@ -145,6 +147,7 @@ impl SoundBanks {
                 .map(|n| n.get().min(8))
                 .unwrap_or(4);
             let chunk_size = entries.len().div_ceil(workers).max(1);
+            #[allow(clippy::type_complexity)]
             let parts: Vec<(HashMap<u32, Vec<u32>>, HashMap<u32, Node>)> =
                 std::thread::scope(|s| {
                     let mut handles = Vec::new();
@@ -170,10 +173,7 @@ impl SoundBanks {
                             (local.events, local.nodes)
                         }));
                     }
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect()
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
                 });
             for (events, nodes) in parts {
                 for (id, list) in events {
@@ -368,7 +368,7 @@ impl SoundBanks {
             return Ok(None);
         };
         let mut index = self.media_index.lock().map_err(|e| e.to_string())?;
-        if !index.contains_key(&s.media_bank) {
+        if let std::collections::hash_map::Entry::Vacant(e) = index.entry(s.media_bank) {
             let bank = wwise::read_bank(&data).map_err(|e| e.to_string())?;
             // The reader's offsets already count from the start of the file.
             let map: HashMap<u32, (usize, usize)> = bank
@@ -376,7 +376,7 @@ impl SoundBanks {
                 .iter()
                 .map(|e| (e.id, (e.offset, e.len)))
                 .collect();
-            index.insert(s.media_bank, map);
+            e.insert(map);
         }
         let Some(&(at, len)) = index.get(&s.media_bank).and_then(|m| m.get(&s.source)) else {
             return Ok(None);

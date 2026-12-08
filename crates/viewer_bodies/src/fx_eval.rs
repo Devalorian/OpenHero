@@ -194,6 +194,7 @@ pub fn step_particle_motion(
 /// - `AlignToTrajectory`: projects `pos` and `pos + vel` through `cam_view_proj`
 ///   into NDC space to compute the exact 2D screen-space velocity angle, clamping
 ///   the base 2D rotation to `[-PI/2, PI/2]`.
+///
 /// Evaluates billboard world rotation for HeroEngine's 5 `OrientationAxis` modes:
 /// - `OrientationAxis::None` (`1`): full camera-facing billboard
 /// - `OrientationAxis::X` (`2`): locked around X axis
@@ -648,8 +649,16 @@ pub fn eval_emitter_shape(
         EmitterShape::Capsule => {
             let half_h = (radius[1] * 0.5).max(0.0);
             let rx = radius[0];
-            let rz_pos = if capsule_pos_z > 1e-5 { capsule_pos_z } else { radius[2].max(rx) };
-            let rz_neg = if capsule_neg_z > 1e-5 { capsule_neg_z } else { radius[2].max(rx) };
+            let rz_pos = if capsule_pos_z > 1e-5 {
+                capsule_pos_z
+            } else {
+                radius[2].max(rx)
+            };
+            let rz_neg = if capsule_neg_z > 1e-5 {
+                capsule_neg_z
+            } else {
+                radius[2].max(rx)
+            };
             let dome = capsule_dome.clamp(0.0, 2.0);
             let cap_h = rx.max(rz_pos).max(rz_neg) * dome;
             let cyl_weight = if half_h + cap_h > 1e-5 {
@@ -776,9 +785,13 @@ pub fn eval_mover_step(
     let delta = dest - current_pos;
     let dist = delta.length();
     let has_axis_speed = move_speed[0] > 1e-3 || move_speed[1] > 1e-3 || move_speed[2] > 1e-3;
-    let all_velocity_follow = move_modes.iter().all(|&m| m == FollowAxisMode::VelocityFollow);
+    let all_velocity_follow = move_modes
+        .iter()
+        .all(|&m| m == FollowAxisMode::VelocityFollow);
     if !has_axis_speed && all_velocity_follow {
-        let vel_mult = if let Some(vc) = velocity_curves[0].or(velocity_curves[1]).or(velocity_curves[2])
+        let vel_mult = if let Some(vc) = velocity_curves[0]
+            .or(velocity_curves[1])
+            .or(velocity_curves[2])
             && let Some(rad) = velocity_curve_radii.into_iter().find(|&r| r > 0.05)
             && dist < rad
         {
@@ -794,9 +807,7 @@ pub fn eval_mover_step(
                 arrived: true,
             };
         }
-    } else if dist <= tolerance.max(0.15)
-        && move_modes.iter().any(|&m| m == FollowAxisMode::VelocityFollow)
-    {
+    } else if dist <= tolerance.max(0.15) && move_modes.contains(&FollowAxisMode::VelocityFollow) {
         return MoverStepResult {
             pos: dest,
             rot: current_rot,
@@ -905,7 +916,11 @@ pub fn rot_rad_yxz(rad: [f32; 3]) -> Quat {
 /// Evaluates an Euler degree triplet `(pitch_x, yaw_y, roll_z)` in intrinsic Y-X-Z order.
 #[inline]
 pub fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
-    rot_rad_yxz([deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians()])
+    rot_rad_yxz([
+        deg[0].to_radians(),
+        deg[1].to_radians(),
+        deg[2].to_radians(),
+    ])
 }
 
 /// Result of a single 3D transformer fader step.
@@ -1215,7 +1230,10 @@ pub fn eval_light_params(
 /// priority list of humanoid and weapon skeleton joint names.
 pub fn resolve_bone_candidates(bone: &str) -> Vec<&str> {
     fn push_unique<'a>(out: &mut Vec<&'a str>, name: &'a str) {
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
             out.push(name);
         }
     }
@@ -1296,7 +1314,10 @@ pub fn resolve_bone_candidates(bone: &str) -> Vec<&str> {
             push_unique(&mut out, "vfx_hip_right");
         } else if lower == "lefthip" {
             push_unique(&mut out, "vfx_hip_left");
-        } else if lower == "fx_core" || lower == "chest" || lower == "chest1" || lower == "vfx_chest"
+        } else if lower == "fx_core"
+            || lower == "chest"
+            || lower == "chest1"
+            || lower == "vfx_chest"
         {
             push_unique(&mut out, "vfx_chest");
             push_unique(&mut out, "Chest");
@@ -1368,7 +1389,10 @@ mod tests {
         let sc_near = eval_distance_scale_adjustment(5.0, 3.0, 10.0, 0.0, 50.0);
         assert!((sc_near - 0.5).abs() < 1e-5, "sc_near={sc_near}");
         // Beyond MaxDistanceFromCamera: 0.0
-        assert_eq!(eval_distance_scale_adjustment(60.0, 3.0, 10.0, 0.0, 50.0), 0.0);
+        assert_eq!(
+            eval_distance_scale_adjustment(60.0, 3.0, 10.0, 0.0, 50.0),
+            0.0
+        );
 
         // Quadratic DistanceRateAdjustment: u=0.5 => factor = lerp(1, 5, 0.25) = 2.0 => interval /= 2.0
         let interval = eval_distance_rate_adjustment(0.2, 30.0, 5.0, 10.0, 50.0);

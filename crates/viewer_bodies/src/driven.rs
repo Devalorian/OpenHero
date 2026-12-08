@@ -111,8 +111,10 @@ impl ClipBank {
         if let Some(library) = swtor_world::clips::body_folder(install, folder) {
             for name in swtor_world::clips::library_clip_names(install, &library) {
                 if clips.insert(name.clone()) {
-                    self.paths
-                        .insert((folder.to_string(), name.clone()), format!("{library}/{name}.jba"));
+                    self.paths.insert(
+                        (folder.to_string(), name.clone()),
+                        format!("{library}/{name}.jba"),
+                    );
                 }
             }
         }
@@ -235,7 +237,13 @@ impl CombatSoundEvent {
         }
     }
 
-    pub fn start_loop(owner: EntityId, kind: LoopKind, event: &'static str, at: Vec3, gain: f32) -> Self {
+    pub fn start_loop(
+        owner: EntityId,
+        kind: LoopKind,
+        event: &'static str,
+        at: Vec3,
+        gain: f32,
+    ) -> Self {
         Self {
             event,
             at,
@@ -583,19 +591,37 @@ pub fn weapon_from_model(path: &str, slot: &str) -> Weapon {
 /// lightsaber (`vibrosword`, `vibroknife`, `electrostaff`). A lightsaber
 /// hangs from the belt.
 pub fn holstered_on_back(path: &str, slot: &str) -> bool {
-    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
     slot != "ranged"
         && !file.contains("saber")
-        && ["vibro", "sword", "knife", "electro", "techblade", "blade", "axe", "club", "baton"]
-            .iter()
-            .any(|w| file.contains(w))
+        && [
+            "vibro",
+            "sword",
+            "knife",
+            "electro",
+            "techblade",
+            "blade",
+            "axe",
+            "club",
+            "baton",
+        ]
+        .iter()
+        .any(|w| file.contains(w))
 }
 
 /// The back socket a holstered melee weapon that is not a lightsaber goes
 /// on: the right shoulder for the main hand, high on the left for the
 /// off hand.
 pub fn back_socket(off_hand: bool) -> &'static str {
-    if off_hand { "socket_weapon_back_left_upper" } else { "socket_weapon_back_right" }
+    if off_hand {
+        "socket_weapon_back_left_upper"
+    } else {
+        "socket_weapon_back_right"
+    }
 }
 
 /// The skeleton bone a weapon is stowed on out of combat. The humanoid
@@ -632,10 +658,7 @@ pub fn variant_family(name: &str) -> Option<&str> {
     }
     // Ranged and unarmed dodge families (`ev_pistol_dodge_1`, `ev_bfg_dodge_right_1`, `ev_dodge_right_1`).
     if let Some(ev_rest) = stem.strip_prefix("ev_") {
-        let plain_ev = matches!(
-            ev_rest,
-            "dodge_right" | "pistol_dodge" | "bfg_dodge_right"
-        );
+        let plain_ev = matches!(ev_rest, "dodge_right" | "pistol_dodge" | "bfg_dodge_right");
         return plain_ev.then_some(&name[..stem.len() + 1]);
     }
     let rest = stem.strip_prefix("cb_")?;
@@ -1381,8 +1404,7 @@ impl Driven {
                     return;
                 };
                 let t = play.time.min(loaded.clip.length.max(0.0));
-                let sampled =
-                    viewer::model::sample_local(skeleton, &loaded.clip, &loaded.bones, t);
+                let sampled = viewer::model::sample_local(skeleton, &loaded.clip, &loaded.bones, t);
                 viewer::blend::blend_local_masked(local, &sampled, play.weight, mask);
             };
             if let Some(turn) = &pose.turn {
@@ -1474,9 +1496,11 @@ pub fn asks_from_events_at(events: &[sim::Event], now_ms: u64, asks: &mut Asks) 
                 asks.0.push((by, Ask::Fight, NOW));
                 asks.0.push((on, Ask::Fight, NOW));
                 if ability_knockdown(ability) {
-                    asks.0.push((on, Ask::KnockDown { on_back: true }, Wait::Strike(by)));
+                    asks.0
+                        .push((on, Ask::KnockDown { on_back: true }, Wait::Strike(by)));
                 } else if shielded {
-                    asks.0.push((on, Ask::Block { by, crit: critical }, Wait::Meet(by)));
+                    asks.0
+                        .push((on, Ask::Block { by, crit: critical }, Wait::Meet(by)));
                 } else {
                     asks.0.push((
                         on,
@@ -1492,12 +1516,14 @@ pub fn asks_from_events_at(events: &[sim::Event], now_ms: u64, asks: &mut Asks) 
             Event::Blocked { by, on, .. } => {
                 asks.0.push((by, Ask::Fight, NOW));
                 asks.0.push((on, Ask::Fight, NOW));
-                asks.0.push((on, Ask::Block { by, crit: false }, Wait::Meet(by)));
+                asks.0
+                    .push((on, Ask::Block { by, crit: false }, Wait::Meet(by)));
             }
             Event::Defended { by, on, .. } => {
                 asks.0.push((by, Ask::Fight, NOW));
                 asks.0.push((on, Ask::Fight, NOW));
-                asks.0.push((on, Ask::Defend { by, hit: None }, Wait::Meet(by)));
+                asks.0
+                    .push((on, Ask::Defend { by, hit: None }, Wait::Meet(by)));
             }
             Event::Stunned {
                 who,

@@ -233,7 +233,8 @@ impl PrototypeCatalog {
             .unwrap_or(4)
             .min(8);
 
-        let parse_bucket = |hash: u64| -> (Vec<(u64, BucketRecord)>, Vec<(String, BucketRecord)>) {
+        type BucketEntries = (Vec<(u64, BucketRecord)>, Vec<(String, BucketRecord)>);
+        let parse_bucket = |hash: u64| -> BucketEntries {
             let mut ids = Vec::new();
             let mut names = Vec::new();
             let Some(Ok(bytes)) = install.read_hash(hash) else {
@@ -287,7 +288,8 @@ impl PrototypeCatalog {
                         | "dis"
                         | "world"
                         | "cdx"
-                ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
+                ) || (abilities
+                    && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
                     || (node.kind() == "itm" && node.name.contains(".ilvl_0160.artifact."))
                     || !node.name.contains('.');
                 if wanted {
@@ -303,52 +305,53 @@ impl PrototypeCatalog {
             Some((node.name.to_string(), hash))
         };
 
-        let (proto_pairs, bucket_parts) = if workers <= 1
-            || (proto_hashes.len() + bucket_hashes.len() < 32)
-        {
-            let protos: Vec<(String, u64)> =
-                proto_hashes.iter().filter_map(|&h| parse_proto(h)).collect();
-            let buckets: Vec<_> = bucket_hashes.iter().map(|&h| parse_bucket(h)).collect();
-            (protos, buckets)
-        } else {
-            let next_p = std::sync::atomic::AtomicUsize::new(0);
-            let next_b = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local_p = Vec::new();
-                        loop {
-                            let i = next_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= proto_hashes.len() {
-                                break;
+        let (proto_pairs, bucket_parts) =
+            if workers <= 1 || (proto_hashes.len() + bucket_hashes.len() < 32) {
+                let protos: Vec<(String, u64)> = proto_hashes
+                    .iter()
+                    .filter_map(|&h| parse_proto(h))
+                    .collect();
+                let buckets: Vec<_> = bucket_hashes.iter().map(|&h| parse_bucket(h)).collect();
+                (protos, buckets)
+            } else {
+                let next_p = std::sync::atomic::AtomicUsize::new(0);
+                let next_b = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local_p = Vec::new();
+                            loop {
+                                let i = next_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= proto_hashes.len() {
+                                    break;
+                                }
+                                if let Some(pair) = parse_proto(proto_hashes[i]) {
+                                    local_p.push(pair);
+                                }
                             }
-                            if let Some(pair) = parse_proto(proto_hashes[i]) {
-                                local_p.push(pair);
+                            let mut local_b = Vec::new();
+                            loop {
+                                let i = next_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= bucket_hashes.len() {
+                                    break;
+                                }
+                                local_b.push(parse_bucket(bucket_hashes[i]));
                             }
-                        }
-                        let mut local_b = Vec::new();
-                        loop {
-                            let i = next_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= bucket_hashes.len() {
-                                break;
-                            }
-                            local_b.push(parse_bucket(bucket_hashes[i]));
-                        }
-                        (local_p, local_b)
-                    }));
-                }
-                let mut all_p = Vec::with_capacity(proto_hashes.len());
-                let mut all_b = Vec::with_capacity(bucket_hashes.len());
-                for h in handles {
-                    if let Ok((lp, lb)) = h.join() {
-                        all_p.extend(lp);
-                        all_b.extend(lb);
+                            (local_p, local_b)
+                        }));
                     }
-                }
-                (all_p, all_b)
-            })
-        };
+                    let mut all_p = Vec::with_capacity(proto_hashes.len());
+                    let mut all_b = Vec::with_capacity(bucket_hashes.len());
+                    for h in handles {
+                        if let Ok((lp, lb)) = h.join() {
+                            all_p.extend(lp);
+                            all_b.extend(lb);
+                        }
+                    }
+                    (all_p, all_b)
+                })
+            };
 
         let mut by_name = HashMap::with_capacity(proto_pairs.len());
         for (name, hash) in proto_pairs {
@@ -574,12 +577,17 @@ impl PrototypeCatalog {
         let mut by_bucket: HashMap<u64, Vec<(u64, BucketRecord)>> = HashMap::new();
         for id in ids {
             if let Some(record) = self.objects_by_id.get(&id) {
-                by_bucket.entry(record.bucket).or_default().push((id, *record));
+                by_bucket
+                    .entry(record.bucket)
+                    .or_default()
+                    .push((id, *record));
             }
         }
         let mut out = HashMap::new();
         for records in by_bucket.into_values() {
-            let Some((_, first)) = records.first() else { continue };
+            let Some((_, first)) = records.first() else {
+                continue;
+            };
             let Ok(bytes) = first.bucket_bytes(install, &self.bucket_cache) else {
                 continue;
             };
@@ -758,9 +766,9 @@ impl PrototypeCatalog {
             let Some(record) = self.objects_by_id.get(id) else {
                 continue;
             };
-            let bytes = buckets.entry(record.bucket).or_insert_with(|| {
-                record.bucket_bytes(install, &self.bucket_cache).ok()
-            });
+            let bytes = buckets
+                .entry(record.bucket)
+                .or_insert_with(|| record.bucket_bytes(install, &self.bucket_cache).ok());
             let Some(bytes) = bytes.as_ref() else {
                 continue;
             };
@@ -887,7 +895,10 @@ pub fn spawned_records_from(
     if spawner.encounter.is_none()
         && (spawner.fqn.starts_with("npc.") || spawner.fqn.starts_with("plc."))
     {
-        return Ok(vec![(spawner.fqn.clone(), source.fields_by_name(&spawner.fqn)?)]);
+        return Ok(vec![(
+            spawner.fqn.clone(),
+            source.fields_by_name(&spawner.fqn)?,
+        )]);
     }
     let spawner_fields = spawner_fields_from(source, spawner)?;
     let rows = field(&spawner_fields, SPAWNER_ROWS)
