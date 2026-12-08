@@ -1019,3 +1019,19 @@ mod tests {
         assert_eq!(credits_text(1_234_567), "1,234,567");
     }
 }
+
+/// The passenger leans and pitches with the speeder: once the body is
+/// placed for the frame, it takes the speeder's whole turn. Both turn about
+/// the speeder's origin, where the passenger's feet are.
+pub(crate) fn lean(
+    ride: Option<Res<TaxiRide>>,
+    mut bodies: Query<(&viewer_bodies::Body, &mut Transform)>,
+) {
+    let Some(ride) = ride else { return };
+    if ride.speeder.is_none() || ride.done {
+        return;
+    }
+    if let Some((_, mut t)) = bodies.iter_mut().find(|(b, _)| b.0 == sim::demo::PLAYER) {
+        t.rotation = ride.turn;
+    }
+}

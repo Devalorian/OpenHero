@@ -590,6 +590,7 @@ fn main() {
         .add_systems(Update, (taxi::track, taxi::open, taxi::choose).chain().after(flash::FlashSet))
         .add_systems(FixedUpdate, taxi::fly.after(step))
         .add_systems(Update, taxi::speeder.before(sync))
+        .add_systems(Update, taxi::lean.after(sync))
         .add_systems(Update, charselect::hold_still.before(sync))
         .add_systems(Update, charselect::theme.before(MusicSet))
         .add_systems(Update, charselect::autosave)
