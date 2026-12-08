@@ -8,11 +8,14 @@
 //! A portrait camera sees only [`PORTRAIT_LAYER`], which every body's pieces
 //! are given beside layer 0, so the main camera keeps drawing them. Its far
 //! plane is short, so a character standing behind the one a portrait is for
-//! cannot show through. Its lights are on that same layer, so the scene is lit
-//! exactly as it was.
+//! cannot show through. Its lights are on that same layer, and stand where
+//! they do from whichever of these cameras is drawing, so a face is lit from
+//! in front however its owner is turned.
 //!
 //! Nothing here reads the game's files: the face is the geometry the viewer
 //! already draws, seen from in front of the head.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -151,6 +154,29 @@ impl VirtualRoomState {
 #[derive(Component)]
 struct VirtualRoomCamera;
 
+/// One of the portraits' lights, by the direction it shines from as the
+/// drawing camera sees it: right, up, and back towards the camera.
+#[derive(Component)]
+struct PortraitLight(Vec3);
+
+/// A portrait that came back empty: drawn before the shaders its pieces need
+/// were ready, which a first run with a cold shader cache does. Answered by
+/// drawing it again, a few times at most.
+static PLAYER_EMPTY: AtomicBool = AtomicBool::new(false);
+static TARGET_EMPTY: AtomicBool = AtomicBool::new(false);
+/// How many times a portrait is drawn again after coming back empty.
+const RETRIES: u8 = 4;
+
+/// The HUD found the player's portrait empty: draw it again.
+pub fn player_came_back_empty() {
+    PLAYER_EMPTY.store(true, Ordering::Relaxed);
+}
+
+/// The HUD found the target's portrait empty: draw it again.
+pub fn target_came_back_empty() {
+    TARGET_EMPTY.store(true, Ordering::Relaxed);
+}
+
 /// Which character a portrait camera draws.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum Portrait {
@@ -168,6 +194,8 @@ struct SnapshotState {
     player_frames_left: u8,
     target_entity: Option<Entity>,
     target_frames_left: u8,
+    player_retries: u8,
+    target_retries: u8,
 }
 
 impl Plugin for PortraitPlugin {
@@ -184,7 +212,9 @@ impl Plugin for PortraitPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (aim, aim_virtual_room).after(bevy::transform::TransformSystems::Propagate),
+                (aim, aim_virtual_room, light_portraits)
+                    .chain()
+                    .after(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
@@ -296,24 +326,23 @@ fn start(
     ));
     // The scene's own lights are on layer 0 and do not reach these cameras, so
     // without their own lights the faces would come out black.
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 12_000.0,
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        Transform::from_xyz(0.8, 1.4, 2.0).looking_at(Vec3::ZERO, Vec3::Y),
-        RenderLayers::layer(PORTRAIT_LAYER),
-    ));
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 3_000.0,
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        Transform::from_xyz(-1.6, 0.6, -1.0).looking_at(Vec3::ZERO, Vec3::Y),
-        RenderLayers::layer(PORTRAIT_LAYER),
-    ));
+    // The key from the camera's side, up and to the right; a weaker one
+    // from behind on the left for the edge.
+    for (illuminance, from) in [
+        (12_000.0, Vec3::new(0.8, 1.4, 2.0)),
+        (3_000.0, Vec3::new(-1.6, 0.6, -1.0)),
+    ] {
+        commands.spawn((
+            DirectionalLight {
+                illuminance,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y),
+            RenderLayers::layer(PORTRAIT_LAYER),
+            PortraitLight(from),
+        ));
+    }
 }
 
 /// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
@@ -425,10 +454,19 @@ fn aim(
             Portrait::Player => (&mut snap.player_entity, &mut snap.player_frames_left),
             Portrait::Target => (&mut snap.target_entity, &mut snap.target_frames_left),
         };
+        let (empty, retries) = match kind {
+            Portrait::Player => (&PLAYER_EMPTY, &mut snap.player_retries),
+            Portrait::Target => (&TARGET_EMPTY, &mut snap.target_retries),
+        };
         if *tracked != Some(entity) {
             *tracked = Some(entity);
             // Render several frames after spawn so skinning, textures, and RenderLayers settle.
             *frames_left = 12;
+            *retries = 0;
+            empty.store(false, Ordering::Relaxed);
+        } else if empty.swap(false, Ordering::Relaxed) && *retries < RETRIES {
+            *retries += 1;
+            *frames_left = 30;
         }
         if *frames_left == 0 {
             camera.is_active = false;
@@ -542,6 +580,38 @@ fn aim_virtual_room(
     }
     camera.is_active = true;
     vr.capture_gen = vr.capture_gen.wrapping_add(1);
+}
+
+/// Turns the portraits' lights to stand where they do from the camera that
+/// is drawing this frame. The cameras seldom draw together (each portrait
+/// draws a few frames when its character changes); when they do, the
+/// player's face comes first, then the target's, then the dressing room.
+fn light_portraits(
+    views: Query<
+        (&Transform, &Camera, Option<&Portrait>),
+        Or<(With<Portrait>, With<VirtualRoomCamera>)>,
+    >,
+    mut lights: Query<(&PortraitLight, &mut Transform, &mut GlobalTransform), Without<Camera>>,
+) {
+    let rank = |portrait: Option<&Portrait>| match portrait {
+        Some(Portrait::Player) => 0,
+        Some(Portrait::Target) => 1,
+        None => 2,
+    };
+    let Some((view, _, _)) = views
+        .iter()
+        .filter(|(_, camera, _)| camera.is_active)
+        .min_by_key(|(_, _, portrait)| rank(*portrait))
+    else {
+        return;
+    };
+    for (light, mut transform, mut global) in &mut lights {
+        let from = view.rotation * light.0.normalize_or(Vec3::Z);
+        *transform = Transform::IDENTITY.looking_to(-from, Vec3::Y);
+        // Turned after the frame's transforms were worked out, so the light
+        // is set whole here for this frame's drawing.
+        *global = GlobalTransform::from(*transform);
+    }
 }
 
 /// The HUD's discs draw whatever the portraits have drawn so far.
