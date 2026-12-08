@@ -423,7 +423,8 @@ impl Library {
             let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
             let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
             let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
-            let use_skin = is_skin || (!skin_by_shader && skin.is_some() && !is_hair && !is_eye);
+            let use_skin = resolved.takes_skin
+                && (is_skin || (!skin_by_shader && skin.is_some() && !is_hair && !is_eye));
             let mut pair = UpscalePair {
                 base_1x: None,
                 base_2x: None,
@@ -951,7 +952,8 @@ pub fn prepare_skin(
     let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
     let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
     let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
-    let use_skin = is_skin || (!dress.skin_by_shader && !is_hair && !is_eye);
+    let use_skin =
+        resolved.takes_skin && (is_skin || (!dress.skin_by_shader && !is_hair && !is_eye));
     if !use_skin {
         return None;
     }

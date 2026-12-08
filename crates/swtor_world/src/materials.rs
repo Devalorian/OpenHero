@@ -707,6 +707,11 @@ pub struct Resolved {
     pub cap: u32,
     /// Character shader family from `<Derived>` (`HairC`, `SkinB`, `Eye`, or other).
     pub shader: ShaderKind,
+    /// Whether the character's skin colour paints it: a skin material does
+    /// where its palette mask covers. An NPC's own head
+    /// (`head_nautolan_[bt]_non_a01_v02`) has the blank default mask: the
+    /// game draws its colour map as painted.
+    pub takes_skin: bool,
     /// `SkinB` and `HairC` parameters from the `.mat` file.
     pub character: CharacterParams,
     /// Its colour map, with the game's opacity already taken from the
@@ -1228,8 +1233,13 @@ impl Library {
             wrinkles.as_ref().map_or((0.0, [0.0; 4], [0.0; 4]), |w| {
                 (w.intensity, w.mult1, w.mult2)
             });
+        let takes_skin = material.texture("PaletteMaskMap").is_none_or(|mask| {
+            let mask = mask.to_ascii_lowercase().replace('\\', "/");
+            !(mask.contains("defaultassets/") && mask.contains("black"))
+        });
         Some(Arc::new(Resolved {
             layers,
+            takes_skin,
             path: path.to_string(),
             cap: max_side,
             shader,

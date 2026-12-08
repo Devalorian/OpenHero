@@ -161,11 +161,17 @@ impl Mesh {
             return Vec::new();
         }
         let mut material: Vec<Option<u32>> = vec![None; faces];
-        for piece in &self.pieces {
+        // A model whose file binds no materials still draws its pieces as
+        // its groups, in order: an NPC's head (`head_nautolan_bfa_non_a01`)
+        // keeps its eyeballs in its second piece, which its index gives the
+        // eye material.
+        let unbound = self.pieces.len() > 1 && self.pieces.iter().all(|p| p.material.is_none());
+        for (at, piece) in self.pieces.iter().enumerate() {
             let start = (piece.first_face as usize).min(faces);
             let end = start.saturating_add(piece.faces as usize).min(faces);
+            let group = if unbound { Some(at as u32) } else { piece.material };
             for slot in &mut material[start..end] {
-                *slot = piece.material;
+                *slot = group;
             }
         }
         let mut out: Vec<Submesh> = Vec::new();
