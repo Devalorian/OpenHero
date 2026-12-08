@@ -38,6 +38,10 @@ pub struct Game {
     pub sprinting: bool,
     /// Whether the walk toggle is on. The player runs unless it is.
     pub walking: bool,
+    /// The draw/put-away key was pressed (SWTOR's Z), for the player's body.
+    pub holster: bool,
+    /// The sit key was pressed (SWTOR's X): sit down, or stand up.
+    pub sit: bool,
     /// Whether autorun is toggled on (NumLock; cancelled by pressing W or S).
     pub autorun: bool,
     /// Persistent focus target (set/cleared via `Action::FocusTarget`).

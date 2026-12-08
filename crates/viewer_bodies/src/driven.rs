@@ -279,6 +279,8 @@ pub enum Ask {
     Die,
     /// The body is in a fight.
     Fight,
+    /// The player draws their weapon, or puts it away (SWTOR's Z).
+    Holster,
     /// The body's cast or channel broke off.
     Stop,
     /// A blow from `by` is coming. The body parries, deflects, or dodges in
@@ -971,6 +973,7 @@ impl Driven {
             // through `defend_with_quadrant` or `block` instead.
             Ask::Defend { .. } | Ask::Block { .. } => return,
             Ask::Fight => Request::EnterCombat,
+            Ask::Holster => Request::ToggleWeapon,
             Ask::Stop => Request::StopAction,
             Ask::Hurt { crit } => Request::Hurt { crit },
             Ask::Die => Request::Die {

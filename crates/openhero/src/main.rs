@@ -131,6 +131,7 @@ mod hud_bridge;
 mod loading_screen;
 mod perf;
 mod scene_setup;
+mod sit;
 #[cfg(feature = "flash_hud")]
 mod taxi;
 
@@ -542,6 +543,7 @@ fn main() {
             .before(sync),
     )
     .add_systems(Startup, cursor_art::setup)
+    .add_systems(Update, sit::sit.after(read_input).before(sync))
     .add_systems(
         Update,
         handle_open_picker

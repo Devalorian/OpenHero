@@ -248,6 +248,8 @@ fn parse_action(name: &str, slot: Option<u8>) -> Option<Action> {
         "block" => Some(Action::Block),
         "sprint" => Some(Action::Sprint),
         "walk" => Some(Action::Walk),
+        "holster" => Some(Action::Holster),
+        "sit" => Some(Action::Sit),
         "target_nearest" => Some(Action::TargetNearest),
         "target_next" => Some(Action::TargetNext),
         "target_previous" => Some(Action::TargetPrevious),

@@ -1420,6 +1420,8 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            Action::Holster => g.holster = true,
+            Action::Sit => g.sit = true,
             Action::Walk => {
                 g.walking = !g.walking;
                 g.log
@@ -1943,6 +1945,11 @@ pub(crate) fn step(
     }
     let now = g.world.now;
     driven::asks_from_events_at(&g.world.events, now, &mut asks);
+    if std::mem::take(&mut g.holster) {
+        info!("holster: the player draws or puts away their weapon");
+        asks.0
+            .push((PLAYER, driven::Ask::Holster, driven::Wait::Seconds(0.0)));
+    }
     for e in &g.world.events {
         match *e {
             Event::CastBroken { by, ability } => {

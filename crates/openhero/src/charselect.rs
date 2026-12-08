@@ -1434,6 +1434,15 @@ pub(crate) fn script(
         }
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
+        // `keypress:KeyZ`: a key pressed and let go in the game, through
+        // the player's key bindings (Bevy's key names).
+        "keypress" => {
+            if let Some(g) = game.as_mut() {
+                g.mapper.press(input::Source::Key(arg.to_string()));
+                g.mapper.release(input::Source::Key(arg.to_string()));
+            }
+            *until = now + 0.5;
+        }
         // `interact`: the Interact action, as its key does.
         "interact" => {
             if let Some(g) = game.as_mut() {
