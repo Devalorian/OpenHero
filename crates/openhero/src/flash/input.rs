@@ -26,17 +26,11 @@ pub(super) fn pointer(
     profiles: Option<Res<SavedProfiles>>,
     picker: Option<Res<viewer::chooser::Picker>>,
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
-    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
     mut flytext: ResMut<flytext_ui::FlytextState>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
     mut virtual_room: Option<ResMut<crate::portrait::VirtualRoomState>>,
 ) {
-    let main_menu_blocking = main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs);
-    if main_menu_blocking {
-        game.hud_pointer = false;
-        return;
-    }
     let opts_hash = options_fingerprint(&game, overlay.bevy_char_sheet_enabled);
     if overlay.last_options_hash != Some(opts_hash) {
         overlay.last_options_hash = Some(opts_hash);
@@ -294,14 +288,12 @@ pub(super) fn forward_keyboard(
     mut events: MessageReader<bevy::input::keyboard::KeyboardInput>,
     picker: Option<Res<viewer::chooser::Picker>>,
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
-    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
 ) {
     if !overlay.shown
         || game.creating
         || game.menu.open
         || picker.is_some()
         || enemy_list.is_some()
-        || main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs)
     {
         events.clear();
         return;

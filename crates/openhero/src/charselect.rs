@@ -826,11 +826,33 @@ pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
 /// ship: `OPENHERO_AREA` is the ship, `OPENHERO_PLAYER` their look and
 /// `OPENHERO_CLASS` their class, and the HUD starts the character select
 /// movie instead of the in-game HUD.
+fn should_show_front_end() -> bool {
+    let direct_envs = [
+        "OPENHERO_STORY",
+        "OPENHERO_AREA",
+        "OPENHERO_CNV",
+        "OPENHERO_CREATE",
+        "OPENHERO_DEMO",
+        "OPENHERO_CONSOLE",
+        "OPENHERO_SCRIPT",
+        "OPENHERO_SHOT_KEYS",
+        "OPENHERO_CONTROL_SOCKET",
+    ];
+    if direct_envs
+        .iter()
+        .any(|k| viewer::run_env::var(k).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+    {
+        return false;
+    }
+    let direct_args = ["--area", "--cnv", "--create", "--demo", "--script"];
+    !std::env::args().any(|a| direct_args.iter().any(|f| a == *f))
+}
+
 pub(crate) fn prepare() {
     let off = std::env::var("OPENHERO_CHARSELECT")
         .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"));
     let hud_off = std::env::var("OPENHERO_FLASH_HUD").is_ok_and(|v| v.trim() == "0");
-    if off || hud_off || !crate::main_menu::MainMenuState::should_show_at_start() {
+    if off || hud_off || !should_show_front_end() {
         return;
     }
     // Character select needs the game's files; without them the run keeps

@@ -272,7 +272,6 @@ pub(crate) fn update_flytext(
     game: Res<crate::Game>,
     overlay: Option<Res<Overlay>>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
-    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut slots: Query<(
@@ -287,7 +286,6 @@ pub(crate) fn update_flytext(
 ) {
     let suppressed = !state.enabled
         || creating.is_some()
-        || main_menu.is_some_and(|m| m.open)
         || game.talk.is_some()
         || overlay.as_ref().is_some_and(|o| o.last_dialog_active)
         || game.menu.open;

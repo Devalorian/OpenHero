@@ -323,9 +323,56 @@ fn swtor_primary_dir_light_index(n_dir: u32) -> u32 {
     return best_idx;
 }
 
+/// Applies SWTOR's exact two-color sky-elevation distance fog (`Uber#firstPass`).
+/// Returns `vec4(fogged_srgb, fog_amt)` so callers can attenuate post-fog emissive
+/// by `clamp(1.4 - fog_amt, 0.0, 1.0)`.
+fn swtor_apply_fog(
+    lit_srgb: vec3<f32>,
+    world_pos: vec3<f32>,
+    ramp_tex: texture_2d<f32>,
+) -> vec4<f32> {
+    let t6 = textureLoad(ramp_tex, vec2<i32>(6, 3), 0);
+    if t6.y < 0.5 {
+        return vec4<f32>(lit_srgb, 0.0);
+    }
+    let t2 = textureLoad(ramp_tex, vec2<i32>(2, 3), 0);
+    let t3 = textureLoad(ramp_tex, vec2<i32>(3, 3), 0);
+    let t4 = textureLoad(ramp_tex, vec2<i32>(4, 3), 0);
+    let t5 = textureLoad(ramp_tex, vec2<i32>(5, 3), 0);
+
+    let cam_pos = view_bindings::view.world_position;
+    let delta = world_pos - cam_pos;
+    let dist = length(delta);
+
+    let fog_start = max(t5.x * 512.0, 1.0);
+    let fog_ramp = max(t5.y * 1024.0, 1.0);
+    let fog_min = t3.w;
+    let fog_max = t4.w;
+    let fog_span = max(fog_max - fog_min, 0.0);
+
+    var fog_amt = clamp(dist / fog_start, 0.0, 1.0) * fog_min
+        + clamp((dist - fog_start) / fog_ramp, 0.0, 1.0) * fog_span;
+
+    let is_two_color = t2.w > 0.5;
+    let colors_start = t5.z * 512.0;
+    let colors_end = max(t5.w * 1024.0, colors_start + 1.0);
+    let color_t = clamp((dist - colors_start) / (colors_end - colors_start), 0.0, 1.0);
+    var fog_col = select(t2.rgb, mix(t2.rgb, t3.rgb, color_t), is_two_color);
+
+    if is_two_color {
+        let sky_boost = t6.x * 2.0;
+        let sky_t = clamp(((world_pos.y - cam_pos.y) * 1.75) / max(dist, 0.001), 0.0, 1.0);
+        fog_col = mix(fog_col, t4.rgb, sky_t);
+        fog_amt = clamp(fog_amt * (1.0 + sky_t * sky_boost), 0.0, 1.0);
+    }
+
+    let clamped_amt = clamp(fog_amt, 0.0, 1.0);
+    return vec4<f32>(mix(lit_srgb, fog_col, clamped_amt), clamped_amt);
+}
+
 /// Evaluates the full SWTOR `Uber` lighting model (primary directional light +
-/// clustered local lights + black-floor lift + HDR emissive) and returns linear
-/// RGB ready for Bevy post-processing.
+/// clustered local lights + two-color sky-elevation fog + black-floor lift +
+/// post-fog HDR emissive) and returns linear RGB ready for post-processing.
 fn apply_swtor_uber_lighting(
     in: PbrInput,
     ramp_tex: texture_2d<f32>,
@@ -385,9 +432,10 @@ fn apply_swtor_uber_lighting(
         spec_power_scale, apply_contrast_gamma, ramp_tex, ramp_samp,
     );
 
-    // SWTOR `oC0.xyz = saturate(r0 + minReturnColor)` — clamp non-emissive
-    // lighting to `[0.0, 1.0]` so sunlit surfaces never blow out HDR bloom.
-    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
-    let final_linear = swtor_srgb_to_linear(final_srgb) + in.material.emissive.rgb;
+    // SWTOR two-color sky-elevation distance fog + `minReturnColor` floor.
+    let fogged = swtor_apply_fog(lit_srgb, in.world_position.xyz, ramp_tex);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    let emissive_atten = clamp(1.4 - fogged.w, 0.0, 1.0);
+    let final_linear = swtor_srgb_to_linear(final_srgb) + in.material.emissive.rgb * emissive_atten;
     return vec4<f32>(final_linear, in.material.base_color.a);
 }

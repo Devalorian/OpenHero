@@ -160,6 +160,7 @@ pub const ALL_MENU_ITEMS: &[MenuItemDef] = &[
     custom("openhero_creator", "Character Creator", MenubarCategory::Character),
     custom("openhero_spawner", "Spawn an Enemy", MenubarCategory::Debug),
     custom("openhero_remove_enemies", "Remove All Enemies", MenubarCategory::Debug),
+    custom("openhero_map_picker", "Map Picker", MenubarCategory::Debug),
     custom("openhero_test_area", "Bounty Hunter Ship", MenubarCategory::Debug),
     custom("openhero_reset_quests", "Reset All Quests", MenubarCategory::Debug),
 ];

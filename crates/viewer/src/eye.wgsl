@@ -33,6 +33,8 @@
     swtor_sample_ramp,
     swtor_read_room_params,
     swtor_read_diffuse_tint,
+    swtor_primary_dir_light_index,
+    swtor_apply_fog,
 }
 #endif
 
@@ -131,11 +133,12 @@ fn fragment(
     var shadow_vis: f32 = 1.0;
     var key_col = vec3<f32>(1.0);
     if n_dir > 0u {
-        let key = &view_bindings::lights.directional_lights[0u];
+        let key_idx = swtor_primary_dir_light_index(n_dir);
+        let key = &view_bindings::lights.directional_lights[key_idx];
         L = normalize((*key).direction_to_light);
         if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-            shadow_vis = shadows::fetch_directional_shadow(0u, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
+            shadow_vis = shadows::fetch_directional_shadow(key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
         }
         key_col = select(
             clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
@@ -169,7 +172,8 @@ fn fragment(
         * clamp(mix(ndotl, dot(smooth_N, L_cornea), 0.5) * 6.0, 0.0, 1.0);
 
     let lit_srgb = diffuse_srgb * diff_light + spec_light * (iris_spec + vec3<f32>(cornea_glint));
-    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    let fogged = swtor_apply_fog(lit_srgb, pbr_input.world_position.xyz, ramp_texture);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
 
     out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb), pbr_input.material.base_color.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);

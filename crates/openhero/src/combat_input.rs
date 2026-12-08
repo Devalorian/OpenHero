@@ -6,10 +6,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_input(
     mut game: ResMut<Game>,
-    (picker, main_menu): (
-        Option<Res<viewer::chooser::Picker>>,
-        Option<Res<main_menu::MainMenuState>>,
-    ),
+    picker: Option<Res<viewer::chooser::Picker>>,
     mut commands: Commands,
     mut players: Option<ResMut<TestPlayers>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
@@ -29,9 +26,6 @@ pub(crate) fn read_input(
     time: Res<Time>,
 ) {
     let g = &mut *game;
-    if main_menu.as_deref().is_some_and(|m| m.open && !m.in_prefs) {
-        return;
-    }
     // Keep the ability queue window synced to the options menu (`gameplay.txt`).
     g.queue.set_window(u64::from(g.menu.gameplay.ability_queue_ms.min(1000)));
     // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
@@ -458,7 +452,7 @@ pub(crate) fn handle_open_picker(
     shared_install: Option<Res<viewer::SharedInstall>>,
     mut game: ResMut<Game>,
 ) {
-    commands.remove_resource::<main_menu::OpenPickerRequest>();
+    commands.remove_resource::<area_stream::OpenPickerRequest>();
     open_picker(&mut commands, shared_install.as_deref(), &mut game);
 }
 
@@ -565,6 +559,7 @@ pub(crate) fn switch_test_player(
 pub(crate) fn picker(
     mut commands: Commands,
     picker: Option<ResMut<viewer::chooser::Picker>>,
+    area_play: Option<Res<AreaPlay>>,
     shared_install: Option<Res<viewer::SharedInstall>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
@@ -618,7 +613,12 @@ pub(crate) fn picker(
         picker.last();
     }
     if keys.just_pressed(KeyCode::Escape) && !picker.clear() && !picker.close_spawn_menu() {
-        exit.write(AppExit::Success);
+        if area_play.is_some() {
+            commands.remove_resource::<viewer::chooser::Picker>();
+            commands.remove_resource::<Picking>();
+        } else {
+            exit.write(AppExit::Success);
+        }
     }
     if scripted || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
         if picker.in_spawn_menu() {
@@ -630,15 +630,18 @@ pub(crate) fn picker(
                     None => format!("Opening {}", area.label()),
                 };
                 game.log.push(line);
-                begin_load(
-                    &mut commands,
-                    &drawn,
-                    AreaChoice {
-                        id: area.id,
-                        spawn: taxi,
-                    },
-                    Some(&area.name),
-                );
+                let choice = AreaChoice {
+                    id: area.id,
+                    spawn: taxi,
+                };
+                if area_play.is_some() {
+                    let name = area.name;
+                    commands.queue(move |world: &mut bevy::ecs::world::World| {
+                        crate::area_switch::switch_area(world, choice, Some(name));
+                    });
+                } else {
+                    begin_load(&mut commands, &drawn, choice, Some(&area.name));
+                }
             }
         } else if let Some(area) = picker.chosen().cloned() {
             if !scripted {
@@ -660,7 +663,14 @@ pub(crate) fn picker(
                 spawn: None,
             };
             game.log.push(format!("Opening {}", area.label()));
-            begin_load(&mut commands, &drawn, choice, Some(&area.name));
+            if area_play.is_some() {
+                let name = area.name;
+                commands.queue(move |world: &mut bevy::ecs::world::World| {
+                    crate::area_switch::switch_area(world, choice, Some(name));
+                });
+            } else {
+                begin_load(&mut commands, &drawn, choice, Some(&area.name));
+            }
         }
     }
 }
@@ -748,7 +758,6 @@ pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
 /// picks nothing, as in SWTOR.
 pub(crate) fn click_target(
     mut game: ResMut<Game>,
-    main_menu: Option<Res<main_menu::MainMenuState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     mut press_left: Local<Option<f32>>,
@@ -780,7 +789,6 @@ pub(crate) fn click_target(
         || g.flash_prefs_open
         || g.talk.is_some()
         || g.creating
-        || main_menu.as_deref().is_some_and(|m| m.open)
     {
         g.hover = None;
         return;

@@ -6,8 +6,8 @@
 //! [`room_light`]. While the program runs, [`update_room_lighting`] finds the
 //! room the camera is in and eases the ambient fill, the directional lights,
 //! bloom, fog, the cubemap and the colour grading toward that room's values.
-//! The placed lamps nearest the camera get shadows, the character rim light
-//! turns with the camera, and the sky scene follows it.
+//! The placed lamps nearest the camera get shadows, and the sky scene follows
+//! the camera.
 //!
 //! The program tells this crate where to judge the room from by writing
 //! [`LightFocus`] each frame, so this crate does not need the program's game
@@ -15,8 +15,6 @@
 //! while the program runs.
 
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode};
-use bevy::pbr::DistanceFog;
-use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use viewer::MainCamera;
 use viewer::tune::{Lighting, Tunable, Tuned};
@@ -93,8 +91,13 @@ pub fn sync_swtor_ramp(
     };
     let in_studio = studio.as_deref().is_some_and(|s| s.active);
     let active_zone = transition.as_deref().and_then(|t| t.active_zone);
+    let area_changed = area_lighting.as_ref().is_some_and(|al| al.is_changed());
+    if !in_studio && area_lighting.is_none() {
+        *last_state = None;
+        return;
+    }
     let state = (in_studio, active_zone);
-    if *last_state == Some(state) {
+    if !area_changed && *last_state == Some(state) {
         return;
     }
 
@@ -111,6 +114,7 @@ pub fn sync_swtor_ramp(
             1.0,
             0.45,
             0.25,
+            viewer::uber::SwtorFogParams::default(),
         );
         *last_state = Some(state);
         return;
@@ -138,6 +142,22 @@ pub fn sync_swtor_ramp(
     let rim = (lighting.rim * 0.65).clamp(0.0, 2.0);
     let sky_refl = (lighting.skyspec_intensity * 0.45).clamp(0.0, 2.0);
     let intensity = lighting.intensity.clamp(0.5, 2.0);
+    let fog_enabled = (lighting.fog_max > 0.005 || lighting.fog_min > 0.005)
+        && lighting.fog_ramp > 0.01;
+    let fog = viewer::uber::SwtorFogParams {
+        enabled: fog_enabled,
+        is_two_color: lighting.is_two_color_fog,
+        near: lighting.fog_colour_near,
+        far: lighting.fog_colour_far,
+        sky: lighting.fog_colour_sky,
+        sky_boost: lighting.fog_sky_boost.clamp(0.0, 2.0),
+        start_m: (lighting.fog_start * 10.0).clamp(1.0, 512.0),
+        ramp_m: (lighting.fog_ramp * 10.0).clamp(1.0, 1024.0),
+        min: lighting.fog_min.clamp(0.0, 1.0),
+        max: lighting.fog_max.clamp(0.0, 1.0),
+        colors_start_m: (lighting.fog_colors_start * 10.0).clamp(0.0, 512.0),
+        colors_end_m: (lighting.fog_colors_end * 10.0).clamp(1.0, 1024.0),
+    };
     viewer::uber::update_swtor_ramp(
         &mut images,
         &ramp_tex,
@@ -150,6 +170,7 @@ pub fn sync_swtor_ramp(
         intensity,
         rim,
         sky_refl,
+        fog,
     );
     *last_state = Some(state);
 }
@@ -624,7 +645,11 @@ pub fn shadow_near_lamps(
         .and_then(|idx| area_lighting.as_deref()?.zones.get(idx))
         .map(|z| z.zone.room.as_str());
     let lamp_count = lights.iter().len();
-    let initial_pass = last_state.is_none_or(|(_, _, _, n)| n != lamp_count);
+    let area_changed = area_lighting.as_ref().is_some_and(|al| al.is_changed());
+    if area_lighting.is_none() {
+        *last_state = None;
+    }
+    let initial_pass = area_changed || last_state.is_none_or(|(_, _, _, n)| n != lamp_count);
     let needs_reselect = initial_pass
         || last_state.is_none_or(|(prev_pos, prev_fwd, prev_zone, _)| {
             prev_zone != active_zone
@@ -888,8 +913,7 @@ pub fn update_room_lighting(
         (
             Entity,
             &mut AmbientLight,
-            Option<&mut Bloom>,
-            Option<&mut DistanceFog>,
+            Option<&mut viewer::swtor_bloom::SwtorBloomParams>,
             Option<&mut viewer::colorcube::ColorCube>,
             Option<&mut viewer::colorcube::ColorCubeParams>,
         ),
@@ -910,8 +934,7 @@ pub fn update_room_lighting(
             transition.active_zone = None;
         }
         clear_color.0 = Color::srgb(0.03, 0.04, 0.07);
-        if let Ok((cam_entity, mut ambient, _bloom, fog, _cube, cube_params)) = camera.single_mut()
-        {
+        if let Ok((cam_entity, mut ambient, bloom, _cube, cube_params)) = camera.single_mut() {
             ambient.color = Color::srgb(0.84, 0.87, 0.94);
             ambient.brightness = 140.0;
             if entered_studio {
@@ -920,8 +943,8 @@ pub fn update_room_lighting(
                     .remove::<bevy::light::GeneratedEnvironmentMapLight>()
                     .remove::<bevy::light::EnvironmentMapLight>();
             }
-            if let Some(mut fog) = fog {
-                fog.color = Color::srgba(0.03, 0.04, 0.07, 0.0);
+            if let Some(mut bloom) = bloom {
+                bloom.intensity = 0.0;
             }
             if let Some(mut params) = cube_params {
                 params.blend = 0.0;
@@ -950,36 +973,25 @@ pub fn update_room_lighting(
         }
         let turn = Quat::from_rotation_y(-studio.facing + std::f32::consts::PI);
         let key_dir = turn * Vec3::new(0.45, 0.55, 0.70);
-        let fill_dir = turn * Vec3::new(-0.70, 0.25, 0.65);
-        let rim_dir = turn * Vec3::new(-0.35, 0.45, -0.82);
         for (slot, mut light, mut transform) in &mut dir_lights {
-            match slot.0 {
-                0 => {
-                    light.color = Color::srgb(1.0, 0.96, 0.92);
-                    light.illuminance = 2200.0;
-                    *transform = light_transform(key_dir);
-                }
-                1 => {
-                    light.color = Color::srgb(0.85, 0.91, 1.0);
-                    light.illuminance = 750.0;
-                    *transform = light_transform(fill_dir);
-                }
-                2 => {
-                    light.color = Color::srgb(0.92, 0.96, 1.0);
-                    light.illuminance = 950.0;
-                    *transform = light_transform(rim_dir);
-                }
-                _ => {
-                    light.illuminance = 0.0;
-                }
+            if slot.0 == 0 {
+                light.color = Color::srgb(1.0, 0.96, 0.92);
+                light.illuminance = 2200.0;
+                *transform = light_transform(key_dir);
+            } else {
+                light.illuminance = 0.0;
             }
         }
         return;
     }
     *was_studio = false;
     let (Some(mut area_lighting), Some(mut transition)) = (area_lighting, transition) else {
+        *last_env = None;
         return;
     };
+    if area_lighting.is_added() || transition.is_added() {
+        *last_env = None;
+    }
     if area_lighting.zones.is_empty() {
         return;
     }
@@ -1008,7 +1020,7 @@ pub fn update_room_lighting(
     };
     let dt = time.delta_secs().min(0.1);
     let target = &area_lighting.zones[target_idx];
-    let Ok((cam_entity, mut ambient, bloom, fog, cube, cube_params)) = camera.single_mut() else {
+    let Ok((cam_entity, mut ambient, bloom, cube, cube_params)) = camera.single_mut() else {
         return;
     };
 
@@ -1173,70 +1185,25 @@ pub fn update_room_lighting(
         }
     }
 
-    // Smoothly blend bloom and fog, applying room bloom layer weights and cutoff.
+    // Smoothly blend SWTOR 3-tier bloom parameters (`bloom_intensity`, cutoff,
+    // and per-tier layer weights). Two-color sky-elevation fog is synced into
+    // `SwtorRampTexture` by `sync_swtor_ramp`.
     if let Some(mut bloom) = bloom {
-        let layers = target.zone.lighting.bloom_layers;
-        let layer_weight = ((layers[0] + layers[1] + layers[2]) / 2.1).clamp(0.5, 1.5);
         let target_bloom =
-            (tune.bloom * target.zone.lighting.bloom_intensity * layer_weight * bloom_light())
+            (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
                 .clamp(0.0, tune.bloom_max);
         if (bloom.intensity - target_bloom).abs() > 0.001 {
             bloom.intensity += (target_bloom - bloom.intensity) * alpha;
         }
         let target_thresh = target.zone.lighting.bloom_cutoff.clamp(0.25, 2.0);
-        if (bloom.prefilter.threshold - target_thresh).abs() > 0.01 {
-            bloom.prefilter.threshold += (target_thresh - bloom.prefilter.threshold) * alpha;
+        if (bloom.cutoff - target_thresh).abs() > 0.01 {
+            bloom.cutoff += (target_thresh - bloom.cutoff) * alpha;
         }
-    }
-    if let Some(mut fog) = fog {
-        let c = target.zone.lighting.fog_colour;
-        let f_cur = fog.color.to_srgba();
-        let max_alpha = if outdoor_sun { 0.30 } else { 0.45 };
-        let tgt_a = target
-            .zone
-            .lighting
-            .fog_max
-            .max(target.zone.lighting.fog_min)
-            .clamp(0.0, max_alpha);
-        if (f_cur.red - c[0]).abs()
-            + (f_cur.green - c[1]).abs()
-            + (f_cur.blue - c[2]).abs()
-            + (f_cur.alpha - tgt_a).abs()
-            > 0.002
-        {
-            fog.color = Color::srgba(
-                f_cur.red + (c[0] - f_cur.red) * alpha,
-                f_cur.green + (c[1] - f_cur.green) * alpha,
-                f_cur.blue + (c[2] - f_cur.blue) * alpha,
-                f_cur.alpha + (tgt_a - f_cur.alpha) * alpha,
-            );
-        }
-        // Keep fog start/end distances synchronized with the active room zone
-        // (10 m game units) so indoor fog distances never carry over outdoors.
-        // Outdoor planets keep foreground cliffs crisp and fade distant peaks
-        // gently into sky haze.
-        let min_start = if outdoor_sun {
-            160.0
-        } else {
-            15.0
-        };
-        let min_ramp = if outdoor_sun {
-            500.0
-        } else {
-            60.0
-        };
-        let tgt_start = (target.zone.lighting.fog_start * 10.0).max(min_start);
-        let tgt_end = tgt_start + (target.zone.lighting.fog_ramp * 10.0).max(min_ramp);
-        let same_falloff = matches!(
-            fog.falloff,
-            bevy::pbr::FogFalloff::Linear { start, end }
-                if (start - tgt_start).abs() < 0.05 && (end - tgt_end).abs() < 0.05
-        );
-        if !same_falloff {
-            fog.falloff = bevy::pbr::FogFalloff::Linear {
-                start: tgt_start,
-                end: tgt_end,
-            };
+        for i in 0..3 {
+            let tgt_layer = target.zone.lighting.bloom_layers[i].clamp(0.0, 2.0);
+            if (bloom.layers[i] - tgt_layer).abs() > 0.005 {
+                bloom.layers[i] += (tgt_layer - bloom.layers[i]) * alpha;
+            }
         }
     }
 
@@ -1378,7 +1345,9 @@ pub fn room_light(
     let toward = viewer::dir_to_bevy(lighting.toward());
     if lighting.three_point() {
         // A polar past the horizon puts the light below the room, which the
-        // game uses to say there is none; hold it just above instead.
+        // game uses to say there is none; hold it just above instead. Front,
+        // side, and back colours are baked into `SwtorRampTexture`, so only
+        // the single primary directional light is needed.
         let key = if toward.y < 0.08 {
             Vec3::new(toward.x, 0.08, toward.z).normalize_or(Vec3::Y)
         } else {
@@ -1390,23 +1359,6 @@ pub fn room_light(
             toward: key,
             shadows: lighting.shadows,
         });
-        lights.push(OneLight {
-            colour: colour(lighting.side),
-            illuminance: tune.fill_light * lighting.intensity * luma(lighting.side),
-            toward: Vec3::new(-key.x, 0.35, -key.z).normalize_or(Vec3::Y),
-            shadows: false,
-        });
-        if luma(lighting.back) > 0.02 {
-            lights.push(OneLight {
-                colour: colour(lighting.back),
-                illuminance: tune.rim_light
-                    * lighting.intensity
-                    * lighting.rim
-                    * luma(lighting.back),
-                toward: Vec3::new(-key.x, 0.1, -key.z).normalize_or(Vec3::NEG_Z),
-                shadows: false,
-            });
-        }
     } else if has_outdoor_sun(lighting) {
         // Outdoor planets (such as Tython) use `static_light_model = textured`
         // with a daytime light ramp (`tyt_exterior_lightramp`) and a real sun

@@ -28,6 +28,7 @@ pub mod skin;
 pub mod skydome;
 pub mod stages;
 pub mod state;
+pub mod swtor_bloom;
 pub mod talk;
 pub mod terrain;
 pub mod terrain_hms;

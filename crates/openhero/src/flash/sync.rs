@@ -433,16 +433,13 @@ pub(super) fn sync_nameplates(
     overlay: Res<Overlay>,
     game: Res<crate::Game>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
-    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if !overlay.shown {
         return;
     }
-    let suppressed = creating.is_some()
-        || main_menu.is_some_and(|m| m.open)
-        || overlay.last_dialog_active;
+    let suppressed = creating.is_some() || overlay.last_dialog_active;
     if suppressed {
         overlay.thread.set_nameplates(Vec::new());
         return;

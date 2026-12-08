@@ -339,6 +339,16 @@ pub(crate) fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -
         &mut out,
         &mut count,
         "Testing",
+        "openhero_map_picker",
+        "Map Picker",
+        "Close preferences and open the area and taxi spawn picker.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
         "openhero_test_area",
         "Bounty Hunter Ship (Restart)",
         "Restart in the Bounty Hunter ship interior test area.",

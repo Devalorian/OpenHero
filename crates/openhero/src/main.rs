@@ -78,8 +78,7 @@ use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
-use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
-use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -130,7 +129,6 @@ mod grass;
 mod harness;
 mod hud_bridge;
 mod loading_screen;
-mod main_menu;
 mod perf;
 mod scene_setup;
 
@@ -266,6 +264,7 @@ fn main() {
     .insert_resource(display_cfg)
     .add_plugins(viewer::crash::DeviceLostPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
+    .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
     .add_plugins(viewer::uber::UberPlugin)
     .add_plugins(viewer::eye::EyePlugin)
@@ -538,13 +537,11 @@ fn main() {
             .in_set(Stage::World)
             .before(sync),
     )
-    .init_resource::<main_menu::MainMenuState>()
-    .add_systems(Startup, (main_menu::setup, cursor_art::setup))
-    .add_systems(Update, main_menu::update.in_set(Stage::Hud))
+    .add_systems(Startup, cursor_art::setup)
     .add_systems(
         Update,
         handle_open_picker
-            .run_if(resource_exists::<main_menu::OpenPickerRequest>)
+            .run_if(resource_exists::<area_stream::OpenPickerRequest>)
             .in_set(Stage::Input),
     )
     .add_systems(

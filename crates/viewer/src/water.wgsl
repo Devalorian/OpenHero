@@ -29,6 +29,8 @@
     swtor_sample_ramp,
     swtor_read_room_params,
     swtor_read_diffuse_tint,
+    swtor_primary_dir_light_index,
+    swtor_apply_fog,
 }
 #endif
 
@@ -97,8 +99,10 @@ fn fragment(
     let room_params = swtor_read_room_params(ramp_texture);
     var L = normalize(vec3<f32>(0.3, 0.8, 0.5));
     var key_col = vec3<f32>(1.0);
-    if view_bindings::lights.n_directional_lights > 0u {
-        let key = &view_bindings::lights.directional_lights[0u];
+    let n_dir = view_bindings::lights.n_directional_lights;
+    if n_dir > 0u {
+        let key_idx = swtor_primary_dir_light_index(n_dir);
+        let key = &view_bindings::lights.directional_lights[key_idx];
         L = normalize((*key).direction_to_light);
         key_col = select(
             clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
@@ -126,7 +130,8 @@ fn fragment(
     let lit_srgb = mix(water_body * ramp_col, refl_col, fresnel * 0.72) + key_col * spec;
     let alpha = clamp(max(fresnel, 0.55 + depth_t * 0.35) + spec * 0.35, 0.35, 0.96);
 
-    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    let fogged = swtor_apply_fog(lit_srgb, pbr_input.world_position.xyz, ramp_texture);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
     out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb), alpha);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;

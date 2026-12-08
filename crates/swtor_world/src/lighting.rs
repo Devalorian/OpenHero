@@ -128,13 +128,24 @@ impl Profile {
         let raw = self.text(key)?.rsplit('|').next()?;
         parse_colour(raw)
     }
+
+    /// One setting as an RGBA colour `#r,g,b,a` (defaulting alpha to `1.0`).
+    pub fn colour4(&self, key: &str) -> Option<[f32; 4]> {
+        let raw = self.text(key)?.split('|').next()?;
+        parse_colour4(raw)
+    }
 }
 
 fn parse_colour(raw: &str) -> Option<[f32; 3]> {
+    let [r, g, b, _] = parse_colour4(raw)?;
+    Some([r, g, b])
+}
+
+fn parse_colour4(raw: &str) -> Option<[f32; 4]> {
     let body = raw.trim().strip_prefix('#')?;
     let mut parts = body.split(',');
     let mut channel = || parts.next()?.trim().parse::<f32>().ok();
-    Some([channel()?, channel()?, channel()?])
+    Some([channel()?, channel()?, channel()?, channel().unwrap_or(1.0)])
 }
 
 /// Every room profile an `area.dat` holds, in file order.
@@ -278,6 +289,13 @@ pub struct Lighting {
     pub fog_min: f32,
     pub fog_max: f32,
     pub fog_colour: [f32; 3],
+    pub fog_colour_near: [f32; 3],
+    pub fog_colour_far: [f32; 3],
+    pub fog_colour_sky: [f32; 3],
+    pub fog_sky_boost: f32,
+    pub fog_colors_start: f32,
+    pub fog_colors_end: f32,
+    pub is_two_color_fog: bool,
     /// Bloom intensities and threshold cutoffs from the room profile.
     pub bloom_intensity: f32,
     pub emissive_bloom: f32,
@@ -377,6 +395,30 @@ impl Lighting {
                     (None, None) => [1.0; 3],
                 }
             },
+            fog_colour_near: profile
+                .colour("static_fog_colors")
+                .or_else(|| profile.colour("static_fog_color_sky"))
+                .unwrap_or([0.55, 0.78, 0.95]),
+            fog_colour_far: profile
+                .last_colour("static_fog_colors")
+                .or_else(|| profile.colour("static_fog_colors"))
+                .or_else(|| profile.colour("static_fog_color_sky"))
+                .unwrap_or([0.55, 0.78, 0.95]),
+            fog_colour_sky: profile
+                .colour4("static_fog_color_sky")
+                .map(|c| [c[0], c[1], c[2]])
+                .or_else(|| profile.last_colour("static_fog_colors"))
+                .unwrap_or([0.65, 0.85, 0.98]),
+            fog_sky_boost: profile
+                .colour4("static_fog_color_sky")
+                .map(|c| c[3])
+                .unwrap_or(0.5),
+            fog_colors_start: profile.number("static_fog_colors_start").unwrap_or(5.0),
+            fog_colors_end: profile.number("static_fog_colors_end").unwrap_or(20.0),
+            is_two_color_fog: profile
+                .text("static_fog_colors")
+                .is_some_and(|s| s.contains('|'))
+                || profile.flag("is_outdoor").unwrap_or(false),
             bloom_intensity: profile.number("bloom_intensity").unwrap_or(1.0),
             emissive_bloom: profile.number("emissive_bloom_intensity").unwrap_or(1.0),
             specular_bloom: profile.number("specular_bloom_intensity").unwrap_or(1.0),
@@ -952,21 +994,13 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
         return Ok(backdrop_zones);
     }
     // Outdoor planets (such as Tython) store their planet-wide daylight
-    // profile (`is_outdoor = true`, named `Area`) without a matching room name.
-    // Restrict the area-wide fallback to an unmatched `Area` profile so
-    // cutscene soundstage profiles (such as `cine_dantooine` in Republic Fleet)
-    // never wrap an indoor space station in outdoor daylight.
-    let matched_slots: std::collections::HashSet<usize> =
-        mapped.iter().filter_map(|&slot| slot).collect();
+    // profile (`is_outdoor = true`, named `Area`). Always add an area-wide
+    // outdoor fallback zone spanning the map's non-backdrop rooms so gaps
+    // between outdoor room bounds never pull outdoor players into a nearby
+    // indoor room's profile.
     if let Some(outdoor_profile) = profiles
         .iter()
-        .enumerate()
-        .find(|(idx, p)| {
-            p.name.eq_ignore_ascii_case("Area")
-                && !matched_slots.contains(idx)
-                && p.flag("is_outdoor").unwrap_or(false)
-        })
-        .map(|(_, p)| p)
+        .find(|p| p.name.eq_ignore_ascii_case("Area") && p.flag("is_outdoor").unwrap_or(false))
     {
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
@@ -1349,12 +1383,59 @@ fn props_box(instances: &[area::Instance]) -> Option<([f32; 3], [f32; 3])> {
     if positions.is_empty() {
         return None;
     }
-    let mut min = [0.0; 3];
-    let mut max = [0.0; 3];
+    if positions.len() < 4 {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+        return Some((min, max));
+    }
+    // Reject stray far-away outlier props (e.g. a few misplaced instances
+    // hundreds of metres away from a cave) using a per-axis Tukey fence around
+    // the interquartile range, while preserving 100% of compact rooms without
+    // trimming their walls or doorways.
+    let mut fence_lo = [0.0f32; 3];
+    let mut fence_hi = [0.0f32; 3];
     let mut values: Vec<f32> = Vec::with_capacity(positions.len());
     for axis in 0..3 {
         values.clear();
         values.extend(positions.iter().map(|p| p[axis]));
+        let last = values.len() - 1;
+        let q1_idx = (last as f32 * 0.25).round() as usize;
+        let q3_idx = (last as f32 * 0.75).round() as usize;
+        let (_, &mut q1, right) = values.select_nth_unstable_by(q1_idx, f32::total_cmp);
+        let q3 = if q3_idx == q1_idx {
+            q1
+        } else {
+            *right
+                .select_nth_unstable_by(q3_idx - q1_idx - 1, f32::total_cmp)
+                .1
+        };
+        // Minimum 1.0 game unit (= 10 m) span prevents flat floors/ceilings
+        // from collapsing the vertical fence to zero.
+        let margin = (q3 - q1).max(1.0) * 1.5;
+        fence_lo[axis] = q1 - margin;
+        fence_hi[axis] = q3 + margin;
+    }
+    let inliers: Vec<[f32; 3]> = positions
+        .iter()
+        .copied()
+        .filter(|p| (0..3).all(|a| p[a] >= fence_lo[a] && p[a] <= fence_hi[a]))
+        .collect();
+    let pts = if inliers.is_empty() {
+        &positions
+    } else {
+        &inliers
+    };
+    let mut min = [0.0f32; 3];
+    let mut max = [0.0f32; 3];
+    for axis in 0..3 {
+        values.clear();
+        values.extend(pts.iter().map(|p| p[axis]));
         let last = values.len() - 1;
         let low = (last as f32 * 0.05).round() as usize;
         let high = (last as f32 * 0.95).round() as usize;
@@ -1930,5 +2011,33 @@ mod tests {
                 .copy_from_slice(&offset.to_le_bytes());
         }
         file
+    }
+
+    #[test]
+    fn tython_outdoor_spawns_resolve_to_outdoor_area_profile() -> Result<(), String> {
+        let Some(root) = Install::find() else {
+            return Ok(());
+        };
+        let install = Install::open(&root).map_err(|error| error.to_string())?;
+        let Ok(parsed) = crate::areas::ParsedArea::read(&install, "4611686019869492753") else {
+            return Ok(());
+        };
+        let zones = room_zones_from(&parsed)?;
+        let arrival = of_area_from(&parsed, None, None)?;
+        assert_eq!(arrival.profile, "Area");
+        assert!(arrival.outdoor);
+        for (name, pt) in [
+            ("gnarls_spawn", [-597.0, -69.0, -1261.0]),
+            ("temple_taxi", [-135.0, -80.0, -451.0]),
+        ] {
+            let idx = zone_at(&zones, pt).ok_or_else(|| format!("no zone at {name}"))?;
+            assert_eq!(
+                zones[idx].lighting.profile, "Area",
+                "expected outdoor Area profile at {name}, got {} ({})",
+                zones[idx].room, zones[idx].lighting.profile
+            );
+            assert!(zones[idx].lighting.outdoor);
+        }
+        Ok(())
     }
 }

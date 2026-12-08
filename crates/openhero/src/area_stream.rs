@@ -961,6 +961,10 @@ pub(crate) fn load_area_play(
 #[derive(Resource)]
 pub(crate) struct Picking;
 
+/// Requests opening the area/map picker (`viewer::chooser::Picker`).
+#[derive(Resource)]
+pub(crate) struct OpenPickerRequest;
+
 /// The area list, when the run named no area: the program opens on a picker
 /// over a plain background, so any map the install holds can be tried without
 /// knowing its folder id. The list is `data/areas.txt`, each id checked
@@ -1185,9 +1189,7 @@ pub(crate) fn choose_start(
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
-            if !main_menu::MainMenuState::should_show_at_start() {
-                open_picker(&mut commands, shared_install.as_deref(), &mut game);
-            }
+            open_picker(&mut commands, shared_install.as_deref(), &mut game);
             commands.insert_resource(Picking);
         }
     }

@@ -129,6 +129,11 @@ pub fn identity_cube() -> Image {
     cube_image(2, rgba)
 }
 
+/// Render-schedule set containing the 3D colour-grading LUT pass so other
+/// post-process passes (such as SWTOR bloom) can order cleanly before it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColorCubePass;
+
 /// Registers the post-tonemapping 3D LUT pass on the Bevy render app.
 pub struct ColorCubePlugin;
 
@@ -164,6 +169,7 @@ impl Plugin for ColorCubePlugin {
             .add_systems(
                 Core3d,
                 apply_colorcube
+                    .in_set(ColorCubePass)
                     .after(Core3dSystems::PostProcess)
                     .before(ui_pass),
             );

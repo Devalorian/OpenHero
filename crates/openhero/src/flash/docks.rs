@@ -136,7 +136,6 @@ pub(super) fn step_aside(
     creating: Option<Res<crate::creator::CreatorScreen>>,
     picker: Option<Res<viewer::chooser::Picker>>,
     picking: Option<Res<crate::Picking>>,
-    main_menu: Option<Res<crate::main_menu::MainMenuState>>,
     loading: Query<(), With<crate::LoadingScreen>>,
     mut node: Query<&mut Visibility, (With<OverlayNode>, Without<NameplateOverlayNode>)>,
     mut np_node: Query<&mut Visibility, (With<NameplateOverlayNode>, Without<OverlayNode>)>,
@@ -149,7 +148,6 @@ pub(super) fn step_aside(
         && ((creating.is_some() && !crate::creator::swtor_screen())
             || picker.is_some()
             || picking.is_some()
-            || main_menu.is_some_and(|m| m.open && !m.in_prefs)
             || !loading.is_empty())
     {
         Visibility::Hidden

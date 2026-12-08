@@ -48,6 +48,24 @@ pub struct SwtorRampTexture {
     pub handle: Handle<Image>,
 }
 
+/// Packed two-color sky-elevation distance fog parameters stored in row 3 of
+/// [`SwtorRampTexture`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwtorFogParams {
+    pub enabled: bool,
+    pub is_two_color: bool,
+    pub near: [f32; 3],
+    pub far: [f32; 3],
+    pub sky: [f32; 3],
+    pub sky_boost: f32,
+    pub start_m: f32,
+    pub ramp_m: f32,
+    pub min: f32,
+    pub max: f32,
+    pub colors_start_m: f32,
+    pub colors_end_m: f32,
+}
+
 /// Builds the 64x4 RGBA8 pixel buffer for [`SwtorRampTexture`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_ramp_pixels(
@@ -60,6 +78,7 @@ pub fn build_ramp_pixels(
     diffuse_mult: f32,
     rim_strength: f32,
     sky_refl_strength: f32,
+    fog: SwtorFogParams,
     is_custom: bool,
 ) -> Vec<u8> {
     let mut pixels = vec![0u8; RAMP_WIDTH * RAMP_HEIGHT * 4];
@@ -138,6 +157,37 @@ pub fn build_ramp_pixels(
     pixels[p1 + 2] = to_u8(diffuse_tint[2]);
     pixels[p1 + 3] = 255;
 
+    // Texels (2..=6, 3): SWTOR two-color sky-elevation fog parameters.
+    let p2 = (3 * RAMP_WIDTH + 2) * 4;
+    pixels[p2] = to_u8(fog.near[0]);
+    pixels[p2 + 1] = to_u8(fog.near[1]);
+    pixels[p2 + 2] = to_u8(fog.near[2]);
+    pixels[p2 + 3] = if fog.is_two_color { 255 } else { 0 };
+
+    let p3 = (3 * RAMP_WIDTH + 3) * 4;
+    pixels[p3] = to_u8(fog.far[0]);
+    pixels[p3 + 1] = to_u8(fog.far[1]);
+    pixels[p3 + 2] = to_u8(fog.far[2]);
+    pixels[p3 + 3] = to_u8(fog.min);
+
+    let p4 = (3 * RAMP_WIDTH + 4) * 4;
+    pixels[p4] = to_u8(fog.sky[0]);
+    pixels[p4 + 1] = to_u8(fog.sky[1]);
+    pixels[p4 + 2] = to_u8(fog.sky[2]);
+    pixels[p4 + 3] = to_u8(fog.max);
+
+    let p5 = (3 * RAMP_WIDTH + 5) * 4;
+    pixels[p5] = to_u8(fog.start_m / 512.0);
+    pixels[p5 + 1] = to_u8(fog.ramp_m / 1024.0);
+    pixels[p5 + 2] = to_u8(fog.colors_start_m / 512.0);
+    pixels[p5 + 3] = to_u8(fog.colors_end_m / 1024.0);
+
+    let p6 = (3 * RAMP_WIDTH + 6) * 4;
+    pixels[p6] = to_u8(fog.sky_boost * 0.5);
+    pixels[p6 + 1] = if fog.enabled { 255 } else { 0 };
+    pixels[p6 + 2] = 0;
+    pixels[p6 + 3] = 255;
+
     pixels
 }
 
@@ -153,6 +203,7 @@ pub fn default_ramp_image() -> Image {
         1.0,
         0.55,
         0.30,
+        SwtorFogParams::default(),
         false,
     );
     let mut image = Image::new(
@@ -191,6 +242,7 @@ pub fn update_swtor_ramp(
     diffuse_mult: f32,
     rim_strength: f32,
     sky_refl_strength: f32,
+    fog: SwtorFogParams,
 ) {
     if let Some(mut image) = images.get_mut(&ramp.handle) {
         image.data = Some(build_ramp_pixels(
@@ -203,6 +255,7 @@ pub fn update_swtor_ramp(
             diffuse_mult,
             rim_strength,
             sky_refl_strength,
+            fog,
             true,
         ));
     }

@@ -786,10 +786,7 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn hud(
     game: Res<Game>,
-    (picker, main_menu): (
-        Option<Res<viewer::chooser::Picker>>,
-        Option<Res<main_menu::MainMenuState>>,
-    ),
+    picker: Option<Res<viewer::chooser::Picker>>,
     mut text: Query<(&hud::Part, &mut Text)>,
     mut node: Query<(&hud::Part, &mut Node)>,
     mut background: Query<(&hud::Part, &mut BackgroundColor)>,
@@ -806,7 +803,6 @@ pub(crate) fn hud(
     #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
 ) {
     let g = &*game;
-    let main_menu_open = main_menu.as_deref().is_some_and(|m| m.open);
     #[cfg(feature = "flash_hud")]
     if let Some(mut feed) = feed {
         let next = flash_feed(g);
@@ -815,7 +811,7 @@ pub(crate) fn hud(
         }
     }
     let mut model = build_hud(g, picker.as_deref());
-    model.hide_combat = main_menu_open || g.flash_hud;
+    model.hide_combat = g.flash_hud;
     #[cfg(feature = "flash_hud")]
     {
         model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
@@ -841,7 +837,6 @@ pub(crate) fn hud(
     );
     if let Ok(mut v) = reticle.single_mut() {
         let target_vis = if g.rig.mode == Mode::Action
-            && !main_menu_open
             && !g.menu.open
             && !g.flash_prefs_open
             && !g.creating
@@ -860,7 +855,6 @@ pub(crate) fn hud(
 pub(crate) fn cursor(
     mut commands: Commands,
     game: Res<Game>,
-    main_menu: Option<Res<main_menu::MainMenuState>>,
     mut windows: Query<(Entity, &mut CursorOptions), With<PrimaryWindow>>,
     mut cursors: Option<ResMut<crate::cursor_art::SwtorCursors>>,
 ) {
@@ -871,7 +865,6 @@ pub(crate) fn cursor(
         || game.menu.open
         || game.flash_prefs_open
         || game.creating
-        || main_menu.as_deref().is_some_and(|m| m.open)
         || game.talk.is_some();
     if let Some(cur) = cursors.as_deref_mut() {
         crate::cursor_art::sync_native_cursor(
@@ -889,7 +882,6 @@ pub(crate) fn cursor(
         && !game.menu.open
         && !game.flash_prefs_open
         && !game.creating
-        && !main_menu.as_deref().is_some_and(|m| m.open)
         && game.talk.is_none();
     let (mode, visible) = if grab {
         (CursorGrabMode::Locked, false)

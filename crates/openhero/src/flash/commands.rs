@@ -505,6 +505,15 @@ pub(super) fn drain_hud_commands(
                     "openhero_remove_enemies" => {
                         commands.insert_resource(crate::spawner::RemoveRequest);
                     }
+                    "openhero_map_picker" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::area_stream::OpenPickerRequest);
+                    }
                     "openhero_test_area" => {
                         o.prefs_open = false;
                         game.flash_prefs_open = false;
@@ -720,6 +729,9 @@ pub(super) fn drain_hud_commands(
                     }
                     "openhero_remove_enemies" => {
                         commands.insert_resource(crate::spawner::RemoveRequest);
+                    }
+                    "openhero_map_picker" => {
+                        commands.insert_resource(crate::area_stream::OpenPickerRequest);
                     }
                     "openhero_test_area" => {
                         commands.insert_resource(crate::TestAreaRequest);

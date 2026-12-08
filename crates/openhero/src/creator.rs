@@ -223,8 +223,6 @@ pub(crate) fn update(
     mut stores: Stores,
     bodies: Query<(Entity, &Body)>,
     studio_entities: Query<Entity, With<CreatorStudio>>,
-    pending_new_game: Option<Res<crate::main_menu::PendingNewGameStory>>,
-    main_menu: Option<ResMut<crate::main_menu::MainMenuState>>,
     controls: Controls,
     time: Res<Time>,
 ) {
@@ -294,19 +292,6 @@ pub(crate) fn update(
         Outcome::Save => {
             save(&mut commands, g, screen, players.as_deref_mut());
             close(&mut commands, g, &studio_entities);
-            if let Some(pending) = pending_new_game.as_deref() {
-                let class = pending.0;
-                // A new character: it joins character select's list with its
-                // own copy of the look, and its story is saved as its own.
-                #[cfg(feature = "flash_hud")]
-                if let Some(look) = viewer_bodies::character_file()
-                    && let Some(id) = crate::charselect::register_created(&look, class)
-                {
-                    crate::story::set_toon(id);
-                }
-                commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
-                commands.insert_resource(crate::story::StoryTestRequest(class));
-            }
         }
         Outcome::Cancel => {
             if let Some(preview) = screen.body.take() {
@@ -319,12 +304,6 @@ pub(crate) fn update(
             }
             g.log.push("character creator: cancelled".into());
             close(&mut commands, g, &studio_entities);
-            if pending_new_game.is_some() {
-                commands.remove_resource::<crate::main_menu::PendingNewGameStory>();
-                if let Some(mut menu) = main_menu {
-                    menu.open = true;
-                }
-            }
         }
         _ => {}
     }

@@ -162,8 +162,6 @@ pub(crate) struct CinematicLightData {
     pub key_direction: Vec3,
     pub key_color: [f32; 3],
     pub key_intensity: f32,
-    pub rim_color: [f32; 3],
-    pub rim_intensity: f32,
     pub ambient_color: [f32; 3],
     pub ambient_brightness: f32,
 }
@@ -175,8 +173,6 @@ impl Default for CinematicLightData {
             key_direction: Vec3::new(-0.4, -0.7, -0.5).normalize(),
             key_color: [1.0, 0.96, 0.9],
             key_intensity: 1.0,
-            rim_color: [0.45, 0.65, 1.0],
-            rim_intensity: 0.5,
             ambient_color: [0.35, 0.4, 0.5],
             ambient_brightness: 250.0,
         }
@@ -253,8 +249,7 @@ pub(crate) fn setup(
     // rooms below turn it dark again.
     clear_color.0 = Color::srgb(0.52, 0.62, 0.72);
     if let Some(area_light) = &lighting
-        && (!area_light.lighting.outdoor
-            || (!area_light.lighting.three_point() && area_light.lighting.polar > 90.0))
+        && !viewer_lighting::has_outdoor_sun(&area_light.lighting)
     {
         // Indoor rooms and space-facing interiors sit in dark space rather
         // than a bright daytime sky.
@@ -296,45 +291,20 @@ pub(crate) fn setup(
         * bloom_light();
     let camera = camera.entity();
     commands.entity(camera).insert(ambient);
-    if bloom_scale > 0.01 {
-        commands.entity(camera).insert(Bloom {
+    // SWTOR 3-tier `BloomComposite` replaces Bevy's legacy HDR `Bloom`, and
+    // two-color sky-elevation fog runs directly inside SWTOR's world/character
+    // shaders via `SwtorRampTexture` rather than Bevy's linear `DistanceFog`.
+    commands
+        .entity(camera)
+        .insert(viewer::swtor_bloom::SwtorBloomParams {
             intensity: (tune.bloom * bloom_scale).clamp(0.0, tune.bloom_max),
-            low_frequency_boost: 0.65,
-            low_frequency_boost_curvature: 0.9,
-            high_pass_frequency: 1.0,
-            prefilter: BloomPrefilter {
-                threshold: 1.05,
-                threshold_softness: 0.35,
-            },
-            composite_mode: BloomCompositeMode::Additive,
-            ..default()
+            cutoff: lighting
+                .as_ref()
+                .map_or(0.75, |l| l.lighting.bloom_cutoff.clamp(0.25, 2.0)),
+            layers: lighting
+                .as_ref()
+                .map_or([0.4, 0.7, 1.0], |l| l.lighting.bloom_layers),
         });
-    }
-    if let Some(area_light) = &lighting
-        && area_light.lighting.fog_max > 0.01
-        && area_light.lighting.fog_ramp > 0.0
-    {
-        let c = area_light.lighting.fog_colour;
-        // [verify] the fog's unit. The ship's interiors give a start of 9 and a
-        // ramp of 12 at a 52% maximum; read as 10-metre game units that is a
-        // haze from 90 m, which never shows inside a room, and read as metres
-        // it is a white wash over a 15 m room that the game's own footage does
-        // not show. Until the unit and the colour are settled with a reference
-        // frame, the game units stay, so an interior is left unfogged rather
-        // than greyed out.
-        let start = (area_light.lighting.fog_start * 10.0).max(0.0);
-        let end = start + (area_light.lighting.fog_ramp * 10.0).max(1.0);
-        commands.entity(camera).insert(DistanceFog {
-            color: Color::srgba(
-                c[0],
-                c[1],
-                c[2],
-                area_light.lighting.fog_max.clamp(0.0, 1.0),
-            ),
-            falloff: FogFalloff::Linear { start, end },
-            ..default()
-        });
-    }
     // The room's own cubemap, filtered on the GPU into its diffuse and
     // specular light by Bevy's probe pass.
     if let Some((environment, mean)) = lighting.as_ref().and_then(|lighting| {
@@ -371,14 +341,8 @@ pub(crate) fn setup(
             },
             viewer::colorcube::ColorCubeParams::new(0.0, lut_strength),
         ));
-        let active_zone = area_light.zones.iter().position(|z| {
-            z.zone
-                .lighting
-                .profile
-                .eq_ignore_ascii_case(&area_light.lighting.profile)
-        });
         commands.insert_resource(RoomTransition {
-            active_zone,
+            active_zone: None,
             active_sky: area_light
                 .lighting
                 .skyscene_room
@@ -396,9 +360,7 @@ pub(crate) fn setup(
                     DirectionalLight {
                         color: light.colour,
                         illuminance: light.illuminance,
-                        // Cast soft shadows from the primary upper light so the
-                        // player and companions ground cleanly on the deck.
-                        shadow_maps_enabled: light.shadows || slot == 0,
+                        shadow_maps_enabled: light.shadows && light.illuminance > 5.0,
                         shadow_depth_bias: 0.01,
                         shadow_normal_bias: 0.25,
                         ..default()
