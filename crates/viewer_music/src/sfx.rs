@@ -7,9 +7,66 @@
 //! sound is quieter the farther it is from the camera, and silent beyond
 //! `effects_reach` in `data/tuning/music.txt`.
 
+use bevy::audio::{ChannelCount, Decodable, Sample, SampleRate, Source};
 use bevy::prelude::*;
 use viewer::tune::Tunable;
 use viewer::{Game, MainCamera};
+
+/// An [`AudioSource`] wrapper that scales every decoded PCM sample by `gain`
+/// starting from sample 0.
+///
+/// Bevy 0.19's `bevy_audio` appends a decoder to a live `rodio::Player` before
+/// calling `sink.set_volume(...)`, which lets the initial 20–45 ms transient of
+/// short one-shot sounds (such as footsteps) play at full `1.0` volume. Scaling
+/// samples inside the decoder eliminates that full-volume transient completely.
+#[derive(Asset, TypePath, Clone)]
+pub struct ScaledAudio {
+    pub source: AudioSource,
+    pub gain: f32,
+}
+
+/// Sample-scaling wrapper around [`AudioSource`]'s Ogg/Vorbis decoder.
+pub struct ScaledDecoder {
+    inner: <AudioSource as Decodable>::Decoder,
+    gain: f32,
+}
+
+impl Iterator for ScaledDecoder {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|s| s * self.gain)
+    }
+}
+
+impl Source for ScaledDecoder {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        self.inner.total_duration()
+    }
+}
+
+impl Decodable for ScaledAudio {
+    type Decoder = ScaledDecoder;
+
+    fn decoder(&self) -> Self::Decoder {
+        ScaledDecoder {
+            inner: self.source.decoder(),
+            gain: self.gain,
+        }
+    }
+}
 
 /// One sound an ability plays: one of these variants, picked at random.
 pub type Choices = Vec<Handle<AudioSource>>;

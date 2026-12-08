@@ -4061,9 +4061,23 @@ pub fn animate_skinned_bodies(
                     });
                     if has_fs {
                         for ev_id in loaded.events_between(prev_t, cur_t, true) {
-                            if let Some((w_ev, gain)) =
-                                swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
-                            {
+                            let sound = match ev_id {
+                                fmt_swtor::aam::FS_LEFT_TOE_RUN
+                                | fmt_swtor::aam::FS_RIGHT_TOE_RUN => {
+                                    Some((swtor_world::combat_audio::FOOTSTEP_RUN, 0.25))
+                                }
+                                fmt_swtor::aam::FS_LEFT_TOE_WALK
+                                | fmt_swtor::aam::FS_RIGHT_TOE_WALK => Some(if motion.running {
+                                    (swtor_world::combat_audio::FOOTSTEP_RUN, 0.25)
+                                } else {
+                                    (swtor_world::combat_audio::FOOTSTEP_WALK, 0.16)
+                                }),
+                                fmt_swtor::aam::ARMOR_MOVEMENT_FOLEY => {
+                                    Some((swtor_world::combat_audio::ARMOR_FOLEY, 0.14))
+                                }
+                                _ => None,
+                            };
+                            if let Some((w_ev, gain)) = sound {
                                 combat_sounds
                                     .0
                                     .push(driven::CombatSoundEvent::one_shot(w_ev, my_pos, gain));
@@ -4083,9 +4097,9 @@ pub fn animate_skinned_bodies(
                         };
                         if crossed(0.25) || crossed(0.75) {
                             let (ev, gain) = if motion.running {
-                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.10)
+                                (swtor_world::combat_audio::FOOTSTEP_RUN, 0.25)
                             } else {
-                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.06)
+                                (swtor_world::combat_audio::FOOTSTEP_WALK, 0.16)
                             };
                             combat_sounds
                                 .0

@@ -1388,13 +1388,8 @@ fn load_bitmap<'gc>(
             .filter(|&(w, h)| w > 0 && h > 0 && w <= 4096 && h <= 4096)
             .unwrap_or(default_size);
         let pixels = vec![crate::bitmap::bitmap_data::Color::rgba(0, 0, 0, 0); (w * h) as usize];
-        let bitmap_data = BitmapData::new_with_pixels(
-            activation.context.gc_context,
-            w,
-            h,
-            true,
-            pixels,
-        );
+        let bitmap_data =
+            BitmapData::new_with_pixels(activation.context.gc_context, w, h, true, pixels);
         activation
             .context
             .external_interface

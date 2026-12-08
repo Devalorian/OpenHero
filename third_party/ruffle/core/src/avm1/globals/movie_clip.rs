@@ -791,13 +791,19 @@ fn attach_movie<'gc>(
         return Ok(Value::Undefined);
     }
 
-    let mc_lib = activation.context.library.library_for_movie(movie_clip.movie());
+    let mc_lib = activation
+        .context
+        .library
+        .library_for_movie(movie_clip.movie());
     let new_clip = if let Some(l) = mc_lib
         && l.character_by_export_name(&export_name).is_some()
     {
         l.instantiate_by_export_name(&export_name, activation.gc())
     } else if let Some(root_clip) = activation.context.stage.root_clip()
-        && let Some(root_lib) = activation.context.library.library_for_movie(root_clip.movie())
+        && let Some(root_lib) = activation
+            .context
+            .library
+            .library_for_movie(root_clip.movie())
         && root_lib.character_by_export_name(&export_name).is_some()
     {
         root_lib.instantiate_by_export_name(&export_name, activation.gc())

@@ -2167,10 +2167,13 @@ pub(crate) fn play_combat_sounds(
     mut commands: Commands,
     mut queue: ResMut<viewer_bodies::driven::CombatSoundQueue>,
     sounds: Option<Res<viewer_music::sfx::AbilitySounds>>,
+    audio_sources: Res<Assets<AudioSource>>,
+    mut scaled_audio: ResMut<Assets<viewer_music::sfx::ScaledAudio>>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
     loops: Query<(Entity, &CombatLoopSound)>,
     mut rng: Local<u64>,
+    mut bags: Local<std::collections::HashMap<String, Vec<usize>>>,
     mut last_pick: Local<std::collections::HashMap<String, usize>>,
 ) {
     if queue.0.is_empty() {
@@ -2233,14 +2236,25 @@ pub(crate) fn play_combat_sounds(
         let dist = ev.at.distance(ear);
         let fade = (1.0 - dist / reach).clamp(0.0, 1.0);
         let vol = (tune.effects_volume * ev.gain * loco_scale * fade * fade).clamp(0.0, 1.5);
-        if vol <= 0.01 {
+        if vol <= 0.0002 {
             continue;
         }
-        *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let mut pick = ((*rng >> 32) as usize) % choices.len();
-        if choices.len() > 1 && last_pick.get(&key).copied() == Some(pick) {
-            pick = (pick + 1) % choices.len();
+        // Per-event shuffle bag so every unique variant plays before any
+        // repeats, and refilling a bag never immediately repeats the last pick.
+        let bag = bags.entry(key.clone()).or_default();
+        if bag.is_empty() {
+            bag.extend(0..choices.len());
+            for i in (1..bag.len()).rev() {
+                *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let j = ((*rng >> 32) as usize) % (i + 1);
+                bag.swap(i, j);
+            }
+            if bag.len() > 1 && last_pick.get(&key).copied() == bag.last().copied() {
+                let last_idx = bag.len() - 1;
+                bag.swap(0, last_idx);
+            }
         }
+        let pick = bag.pop().unwrap_or(0) % choices.len();
         last_pick.insert(key, pick);
         let handle = choices[pick].clone();
         // Match SWTOR's authored +-80 cents pitch variation and subtle gain
@@ -2268,6 +2282,16 @@ pub(crate) fn play_combat_sounds(
                 CombatLoopSound { owner, kind },
                 AudioPlayer(handle),
                 PlaybackSettings::LOOP.with_volume(bevy::audio::Volume::Linear(jitter_vol)),
+            ));
+        } else if let Some(src) = audio_sources.get(&handle) {
+            let scaled = scaled_audio.add(viewer_music::sfx::ScaledAudio {
+                source: src.clone(),
+                gain: jitter_vol,
+            });
+            commands.spawn((
+                viewer_music::sfx::AbilitySound,
+                AudioPlayer(scaled),
+                PlaybackSettings::DESPAWN.with_speed(speed),
             ));
         } else {
             commands.spawn((

@@ -7,11 +7,18 @@ fn main() {
     let banks = swtor_world::sfx::SoundBanks::load(&root).expect("banks");
     for name in std::env::args().skip(1) {
         let refs = banks.event(&name);
-        let first = refs.iter().flatten().next().copied();
-        let bytes = first.map(|s| banks.ogg(&install, s).map(|b| b.len()));
+        let counts: Vec<usize> = refs.iter().map(Vec::len).collect();
+        let mut sizes = Vec::new();
+        for s in refs.iter().flatten() {
+            match banks.ogg(&install, *s) {
+                Ok(b) => sizes.push(format!("{}:{}B", s.source, b.len())),
+                Err(e) => sizes.push(format!("{}:ERR({e})", s.source)),
+            }
+        }
         println!(
-            "{name}: {} layers, first sound {first:?}: {bytes:?}",
-            refs.len()
+            "{name}: {} layers (variants: {counts:?}): {}",
+            refs.len(),
+            sizes.join(", ")
         );
     }
 }

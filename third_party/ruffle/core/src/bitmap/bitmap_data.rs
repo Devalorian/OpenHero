@@ -799,8 +799,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.height = height;
         self.pixels = pixels;
         if same_size && self.bitmap_handle.is_some() {
-            self.dirty_state =
-                DirtyState::CpuModified(PixelRegion::for_whole_size(width, height));
+            self.dirty_state = DirtyState::CpuModified(PixelRegion::for_whole_size(width, height));
         } else {
             self.bitmap_handle = None;
             self.dirty_state = DirtyState::Clean;

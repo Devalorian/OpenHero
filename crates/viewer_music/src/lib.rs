@@ -8,7 +8,7 @@
 
 pub mod sfx;
 
-use bevy::audio::{AudioSink, AudioSinkPlayback};
+use bevy::audio::{AddAudioSource, AudioSink, AudioSinkPlayback};
 use bevy::prelude::*;
 use viewer::tune::Tunable;
 use viewer::{AreaMaterials, Game};
@@ -24,6 +24,7 @@ pub struct MusicPlugin;
 impl Plugin for MusicPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
+            .add_audio_source::<sfx::ScaledAudio>()
             .configure_sets(Update, MusicSet.in_set(viewer::Stage::Audio))
             .init_resource::<sfx::AbilitySounds>()
             .add_systems(

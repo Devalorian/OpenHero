@@ -97,6 +97,9 @@ enum Node {
     Sound(SoundRef),
     /// Plays one child, picked at random.
     OneOf(Vec<u32>),
+    /// Switch container: follows its default/first branch directly so child
+    /// random containers keep all of their variants.
+    Switch(Option<u32>),
     /// Plays every child.
     All(Vec<u32>),
 }
@@ -268,7 +271,7 @@ impl SoundBanks {
                     }
                     match o.kind {
                         5 => Node::OneOf(children),
-                        6 => Node::OneOf(children.into_iter().take(1).collect()),
+                        6 => Node::Switch(children.into_iter().next()),
                         _ => Node::All(children),
                     }
                 }
@@ -298,13 +301,22 @@ impl SoundBanks {
         match self.nodes.get(&id) {
             Some(Node::Sound(s)) => out.push(vec![*s]),
             Some(Node::OneOf(children)) => {
-                // Each child that is itself one sound is a choice; a child
-                // that plays more is flattened to its first sound.
+                // Each child that is a single sound or a nested random
+                // container contributes all of its choices; a multi-layer
+                // child is flattened to its first sound.
                 let mut choices = vec![];
                 for c in children {
                     let mut inner = vec![];
                     self.walk(*c, depth + 1, &mut inner);
-                    if let Some(first) = inner.into_iter().flatten().next() {
+                    if inner.len() == 1 {
+                        for s in inner.into_iter().flatten() {
+                            if !choices.contains(&s) {
+                                choices.push(s);
+                            }
+                        }
+                    } else if let Some(first) = inner.into_iter().flatten().next()
+                        && !choices.contains(&first)
+                    {
                         choices.push(first);
                     }
                 }
@@ -312,6 +324,10 @@ impl SoundBanks {
                     out.push(choices);
                 }
             }
+            Some(Node::Switch(Some(branch))) => {
+                self.walk(*branch, depth + 1, out);
+            }
+            Some(Node::Switch(None)) => {}
             Some(Node::All(children)) => {
                 for c in children {
                     self.walk(*c, depth + 1, out);

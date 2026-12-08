@@ -526,7 +526,10 @@ pub trait TDisplayObjectContainer<'gc>:
         for child in self.iter_render_list() {
             let depth = child.depth();
             if sliced && child.clip_depth() == 0 {
-                let shape = matches!(child, DisplayObject::Graphic(_) | DisplayObject::MorphShape(_));
+                let shape = matches!(
+                    child,
+                    DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
+                );
                 if shape != (pass == Scale9Pass::Shapes) {
                     continue;
                 }

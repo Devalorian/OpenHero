@@ -1438,10 +1438,7 @@ fn contains_text(d: DisplayObject<'_>) -> bool {
 // Upstream's text-only pass; the OpenHero patch's `render_scale9_pass`
 // keeps every child clip, text included, out of the slices instead.
 #[allow(dead_code)]
-fn render_non_text_self<'gc>(
-    this: DisplayObject<'gc>,
-    context: &mut RenderContext<'_, 'gc>,
-) {
+fn render_non_text_self<'gc>(this: DisplayObject<'gc>, context: &mut RenderContext<'_, 'gc>) {
     if let Some(mc) = this.as_movie_clip()
         && let Some(drawing) = mc.drawing()
     {

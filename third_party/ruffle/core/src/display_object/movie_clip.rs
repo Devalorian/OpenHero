@@ -2372,11 +2372,7 @@ impl<'gc> MovieClip<'gc> {
         self.0.drawing.get().map(|d| d.borrow())
     }
 
-    fn has_any_avm1_handler(
-        self,
-        context: &mut UpdateContext<'gc>,
-        handlers: &[&str],
-    ) -> bool {
+    fn has_any_avm1_handler(self, context: &mut UpdateContext<'gc>, handlers: &[&str]) -> bool {
         if self.avm1_parent().is_none() {
             return false;
         }
