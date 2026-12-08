@@ -474,6 +474,10 @@ pub(crate) fn back_to_select(
 /// screen, and the HUD becomes character select's movie.
 pub(crate) fn to_select(world: &mut World, id: Option<u32>) {
     crate::story::clear_toon();
+    if let Ok(mut o) = ORIGIN.lock() {
+        *o = None;
+    }
+    flash_hud::set_answer("getsOriginClassName", Value::Undefined);
     world.remove_resource::<crate::story::StoryRun>();
     world.remove_resource::<crate::story::StoryStart>();
     if let Some(mut game) = world.get_resource_mut::<Game>() {
@@ -573,6 +577,13 @@ pub(crate) fn play(world: &mut World, toon: &Toon) {
         game.menu.gameplay.discipline = discipline;
     }
     world.insert_resource(crate::LoadoutRequest);
+    // Their origin is their class, whatever combat style they fight with:
+    // the HUD's class line and the Character Sheet say so.
+    let origin = toon.info().label;
+    if let Ok(mut o) = ORIGIN.lock() {
+        *o = Some(origin);
+    }
+    flash_hud::set_answer("getsOriginClassName", Value::String(origin.to_string()));
     crate::flash::change_root(world, flash_hud::HUD_ROOT);
     eprintln!("character select: playing {} ({})", toon.name, toon.class);
     match (&toon.area, toon.at.as_deref().and_then(crate::area_stream::saved_spot)) {
@@ -595,6 +606,16 @@ pub(crate) fn play_id(commands: &mut Commands, id: u32) {
             play(world, &toon);
         }
     });
+}
+
+/// The origin story (`Jedi Knight`) of the character being played, apart
+/// from the combat style their kit is (a Jedi Knight may fight as a
+/// Sorcerer, as in SWTOR).
+static ORIGIN: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// The played character's origin, for what names their class.
+pub(crate) fn origin_label() -> Option<&'static str> {
+    ORIGIN.lock().ok().and_then(|o| *o)
 }
 
 /// Character select is no longer up: its systems stop, and its room is
