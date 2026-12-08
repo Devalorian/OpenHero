@@ -1269,6 +1269,7 @@ pub(crate) fn script(
     mut exit: MessageWriter<AppExit>,
     mut state: Local<(usize, f32, bool)>,
     mut drag: Local<Option<(f64, f64, f64, f64, u32)>>,
+    mut game: Option<ResMut<Game>>,
 ) {
     let Ok(text) = std::env::var("OPENHERO_CHARSELECT_SCRIPT") else {
         return;
@@ -1441,6 +1442,25 @@ pub(crate) fn script(
                     }
                 }
                 _ => crate::taxi::use_pad_here(),
+            }
+            *until = now + 0.5;
+        }
+        // `cam:<degrees>:<metres>[:<pitch>]`: the camera turned that far
+        // round from behind the player, that far out, to look them over.
+        "cam" => {
+            let mut parts = arg.split(':').map(|p| p.trim().parse::<f32>().ok());
+            if let Some(game) = game.as_deref_mut() {
+                if let Some(Some(around)) = parts.next() {
+                    game.rig.yaw =
+                        (game.facing + around.to_radians()).rem_euclid(std::f32::consts::TAU);
+                }
+                if let Some(Some(out)) = parts.next() {
+                    game.zoom_target = out;
+                    game.rig.distance = out;
+                }
+                if let Some(Some(pitch)) = parts.next() {
+                    game.rig.pitch = pitch;
+                }
             }
             *until = now + 0.5;
         }
