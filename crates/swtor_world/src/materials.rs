@@ -2526,7 +2526,11 @@ mod tests {
         assert!(material.skin_palette.is_some());
         assert_eq!(library.skin_kept, 0);
         let painted = material.skin_painted(diffuse, [63, 106, 109]);
-        assert!(painted.rgba[0] < painted.rgba[1], "{:?}", &painted.rgba[..4]);
+        assert!(
+            painted.rgba[0] < painted.rgba[1],
+            "{:?}",
+            &painted.rgba[..4]
+        );
     }
 
     #[test]
@@ -2629,7 +2633,10 @@ mod tests {
             let p = &tinted.rgba[at..at + 3];
             0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2])
         };
-        assert!(light(4) < light(0) * 0.3, "the dark texel stays well below the light one");
+        assert!(
+            light(4) < light(0) * 0.3,
+            "the dark texel stays well below the light one"
+        );
         assert_eq!(tinted.rgba[3], 255);
         assert_eq!((tinted.width, tinted.height), (2, 1));
         // A map in one tone becomes the chosen colour itself.

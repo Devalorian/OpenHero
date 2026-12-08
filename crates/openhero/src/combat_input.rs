@@ -723,7 +723,8 @@ pub(crate) fn close_menu(g: &mut Game) {
 /// Whether an NPC is a taxi pad's droid: a creature spawner named for its
 /// pad (`taxi_<area>_<place>_pad`).
 pub(crate) fn is_taxi_droid(n: &Npc) -> bool {
-    n.name.to_ascii_lowercase().starts_with("taxi") || n.record.to_ascii_lowercase().contains(".taxi")
+    n.name.to_ascii_lowercase().starts_with("taxi")
+        || n.record.to_ascii_lowercase().contains(".taxi")
 }
 
 /// A taxi droid within interaction reach: the one the player clicked, or

@@ -169,7 +169,11 @@ impl Mesh {
         for (at, piece) in self.pieces.iter().enumerate() {
             let start = (piece.first_face as usize).min(faces);
             let end = start.saturating_add(piece.faces as usize).min(faces);
-            let group = if unbound { Some(at as u32) } else { piece.material };
+            let group = if unbound {
+                Some(at as u32)
+            } else {
+                piece.material
+            };
             for slot in &mut material[start..end] {
                 *slot = group;
             }

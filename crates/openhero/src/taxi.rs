@@ -630,7 +630,12 @@ pub(crate) fn choose(
     };
     let cost = fare(&taxis.terminals, &legs);
     if cost > taxis.credits {
-        refuse(&mut commands, &mut game, overlay.as_deref(), "Insufficient Credits");
+        refuse(
+            &mut commands,
+            &mut game,
+            overlay.as_deref(),
+            "Insufficient Credits",
+        );
         return;
     }
     taxis.credits -= cost;

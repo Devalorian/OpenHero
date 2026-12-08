@@ -30,7 +30,8 @@ pub(crate) fn show_taxi_map(overlay: &mut super::Overlay, near: Vec3) -> Option<
     let cached = overlay.area_map.as_ref()?;
     let pages = &cached.maps.pages;
     let around = |p: &swtor_world::minimap::Page| {
-        (p.min_xz[0]..=p.max_xz[0]).contains(&near.x) && (p.min_xz[1]..=p.max_xz[1]).contains(&near.z)
+        (p.min_xz[0]..=p.max_xz[0]).contains(&near.x)
+            && (p.min_xz[1]..=p.max_xz[1]).contains(&near.z)
     };
     let at = pages
         .iter()
@@ -44,8 +45,15 @@ pub(crate) fn show_taxi_map(overlay: &mut super::Overlay, near: Vec3) -> Option<
         height: WORLDMAP_SIZE,
         rgba: page_pixels(&view, WORLDMAP_SIZE),
     };
-    let bounds = [view.min_xz[0], view.min_xz[1], view.max_xz[0], view.max_xz[1]];
-    overlay.thread.set_dynamic_image("img://rtt_worldmap", image);
+    let bounds = [
+        view.min_xz[0],
+        view.min_xz[1],
+        view.max_xz[0],
+        view.max_xz[1],
+    ];
+    overlay
+        .thread
+        .set_dynamic_image("img://rtt_worldmap", image);
     Some(bounds)
 }
 

@@ -742,19 +742,32 @@ fn own_body_materials(install: &tor_vfs::Install, outfit: &mut Outfit) {
         while let Some(at) = rest.find(wearer.as_str()) {
             let before = rest[..at].chars().last();
             let after = rest[at + wearer.len()..].chars().next();
-            let word = before.is_none_or(|c| c == '_') && after.is_some_and(|c| c == '_' || c == '.');
+            let word =
+                before.is_none_or(|c| c == '_') && after.is_some_and(|c| c == '_' || c == '.');
             swapped.push_str(&rest[..at]);
             swapped.push_str(if word { made_for } else { &wearer });
             rest = &rest[at + wearer.len()..];
         }
         swapped.push_str(rest);
-        let full = if folder.is_empty() { swapped } else { format!("{folder}/{swapped}") };
+        let full = if folder.is_empty() {
+            swapped
+        } else {
+            format!("{folder}/{swapped}")
+        };
         install.locate(&full).is_some().then_some(full)
     };
     for part in &mut outfit.parts {
-        let file = part.mesh.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        let file = part
+            .mesh
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let stem = file.split('.').next().unwrap_or("");
-        let Some(made_for) = stem.split('_').find_map(|w| CODES.iter().copied().find(|c| *c == w)) else {
+        let Some(made_for) = stem
+            .split('_')
+            .find_map(|w| CODES.iter().copied().find(|c| *c == w))
+        else {
             continue;
         };
         if made_for == wearer {
