@@ -526,10 +526,7 @@ pub trait TDisplayObjectContainer<'gc>:
         for child in self.iter_render_list() {
             let depth = child.depth();
             if sliced && child.clip_depth() == 0 {
-                let shape = matches!(
-                    child,
-                    DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
-                );
+                let shape = is_drawing(child) || is_graphic_symbol(child);
                 if shape != (pass == Scale9Pass::Shapes) {
                     continue;
                 }
@@ -570,6 +567,25 @@ pub trait TDisplayObjectContainer<'gc>:
             context.commands.pop_mask();
         }
     }
+}
+
+/// A shape or morph shape: what a 9-slice grid cuts.
+fn is_drawing(child: DisplayObject<'_>) -> bool {
+    matches!(
+        child,
+        DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
+    )
+}
+
+/// A clip holding only shapes (or clips that do): Scaleform cuts these
+/// with the grid as it does the shapes beside them, named or not (SWTOR's
+/// dialog windows draw their frame bitmap in one, `mc_bg`). Clips with
+/// text or anything else scale whole (OpenHero patch).
+fn is_graphic_symbol(child: DisplayObject<'_>) -> bool {
+    child.as_movie_clip().is_some_and(|clip| {
+        let mut parts = clip.iter_render_list().peekable();
+        parts.peek().is_some() && parts.all(|p| is_drawing(p) || is_graphic_symbol(p))
+    })
 }
 
 /// Which children a clip drawn through its 9-slice grid renders in the
