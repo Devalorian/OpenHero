@@ -254,7 +254,7 @@ pub(crate) struct Overlay {
     pub(super) layout_editor_open: bool,
     pub(super) ship_open: bool,
     pub(super) crew_skills_open: bool,
-    pub(super) inventory_init_sent: bool,
+    pub(crate) inventory_init_sent: bool,
     /// Cached real SWTOR area map texture + world-space bounds for the active area.
     pub(super) area_map: Option<AreaMapCache>,
     /// Background loader channel for the active area's SWTOR map `.dds`.
