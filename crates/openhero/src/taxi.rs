@@ -78,7 +78,10 @@ pub(crate) struct Taxis {
     /// The character has no taxi record yet: the terminal they first
     /// arrive at is theirs, as a new character's starting outpost is.
     fresh: bool,
+    /// The character's credits, kept with them.
     credits: i64,
+    /// The HUD shows this character's credits.
+    money_shown: bool,
 }
 
 impl Default for Taxis {
@@ -90,6 +93,7 @@ impl Default for Taxis {
             toon: None,
             fresh: false,
             credits: START_CREDITS,
+            money_shown: false,
         }
     }
 }
@@ -105,6 +109,11 @@ impl Taxis {
             .iter()
             .position(|t| t.id == id)
             .map_or(0.0, |i| (i + 1) as f64)
+    }
+
+    /// The area and character a window or ride belongs to.
+    fn held(&self) -> (String, Option<u32>) {
+        (self.area.clone(), self.toon)
     }
 
     fn known(&self, t: &Terminal) -> bool {
@@ -135,6 +144,17 @@ fn discovered_path(toon: Option<u32>) -> Option<std::path::PathBuf> {
         Some(id) => dir.join("characters").join(format!("{id}.taxis")),
         None => dir.join("taxis.txt"),
     })
+}
+
+/// Where a character's credits are kept, beside their taxi terminals.
+fn credits_path(toon: Option<u32>) -> Option<std::path::PathBuf> {
+    discovered_path(toon).map(|p| p.with_extension("credits"))
+}
+
+fn save_credits(taxis: &Taxis) {
+    if let Some(path) = credits_path(taxis.toon) {
+        let _ = std::fs::write(path, format!("{}\n", taxis.credits));
+    }
 }
 
 fn save_discovered(taxis: &Taxis) {
@@ -168,6 +188,11 @@ pub(crate) fn track(
     let toon = crate::story::current_toon();
     if taxis.toon != toon || (taxis.discovered.is_empty() && taxis.toon.is_none()) {
         taxis.toon = toon;
+        taxis.credits = credits_path(toon)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(START_CREDITS);
+        taxis.money_shown = false;
         let saved = discovered_path(toon).and_then(|p| std::fs::read_to_string(p).ok());
         taxis.fresh = toon.is_some() && saved.is_none();
         taxis.discovered = saved
@@ -235,6 +260,8 @@ pub(crate) fn track(
 #[derive(Resource)]
 pub(crate) struct TaxiWindow {
     origin: u64,
+    /// The area and character it was opened in.
+    held: (String, Option<u32>),
 }
 
 /// Opens the taxi window when the player uses a pad: the area's terminals
@@ -350,10 +377,19 @@ pub(crate) fn open(
         "setOriginTerminalData",
         vec![Value::Number(origin_ui), Value::String(origin.name.clone())],
     );
-    thread.invoke("setPlayerMoney", vec![Value::Number(taxis.credits as f64)]);
+    thread.invoke(
+        "setPlayerMoney",
+        vec![
+            Value::String(credits_text(taxis.credits)),
+            Value::Number(taxis.credits as f64),
+        ],
+    );
     thread.invoke("onChangedGuiTaxiEnabled", vec![Value::Bool(true)]);
     info!("taxis: window open at {}", origin.name);
-    commands.insert_resource(TaxiWindow { origin: origin.id });
+    commands.insert_resource(TaxiWindow {
+        origin: origin.id,
+        held: taxis.held(),
+    });
 }
 
 /// The flight under way: the curve the speeder follows (metres) with each
@@ -388,6 +424,8 @@ pub(crate) struct TaxiRide {
     shift: Vec3,
     speeder: Option<Entity>,
     done: bool,
+    /// The area and character the ride is in.
+    held: (String, Option<u32>),
 }
 
 /// The taxi when a terminal's own is not in the game's tables: the air
@@ -596,6 +634,21 @@ pub(crate) fn choose(
         .lock()
         .map(|mut c| std::mem::take(&mut *c))
         .unwrap_or(false);
+    // The HUD's credits are this character's, once the HUD has drawn its
+    // own starting amount.
+    if !taxis.money_shown
+        && let Some(o) = overlay.as_deref()
+        && o.inventory_init_sent
+    {
+        o.thread.invoke(
+            "setPlayerMoney",
+            vec![
+                Value::String(credits_text(taxis.credits)),
+                Value::Number(taxis.credits as f64),
+            ],
+        );
+        taxis.money_shown = true;
+    }
     let Some(window) = window else { return };
     let shut = |commands: &mut Commands, overlay: &mut Option<ResMut<Overlay>>| {
         if let Some(o) = overlay.as_deref_mut() {
@@ -609,7 +662,10 @@ pub(crate) fn choose(
         shut(&mut commands, &mut overlay);
         return;
     }
-    let Some(picked) = picked else { return };
+    // The terminal the player stands at goes nowhere.
+    let Some(picked) = picked.filter(|p| f64::from(*p) != taxis.ui_id(window.origin)) else {
+        return;
+    };
     let Some(to) = taxis
         .terminals
         .get(picked.saturating_sub(1) as usize)
@@ -639,6 +695,7 @@ pub(crate) fn choose(
         return;
     }
     taxis.credits -= cost;
+    save_credits(&taxis);
     if let Some(o) = overlay.as_deref() {
         o.thread.invoke(
             "setPlayerMoney",
@@ -717,6 +774,7 @@ pub(crate) fn choose(
     let along = distances(&line);
     let start = line.first().copied().unwrap_or(landing);
     commands.insert_resource(TaxiRide {
+        held: taxis.held(),
         line,
         along,
         travelled: 0.0,
@@ -1165,4 +1223,45 @@ pub(crate) fn notice(
         GlobalZIndex(5),
         NoticeText,
     ));
+}
+
+/// A window or ride the player left behind, by logging out or changing
+/// area, goes: the window shuts, the speeder goes, and the passenger stands
+/// with the camera back where it was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn leave(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    area: Option<Res<viewer::AreaPlay>>,
+    window: Option<Res<TaxiWindow>>,
+    ride: Option<Res<TaxiRide>>,
+    mut overlay: Option<ResMut<Overlay>>,
+    mut bodies: Query<(&viewer_bodies::Body, &mut viewer_bodies::SkinnedBody)>,
+) {
+    if window.is_none() && ride.is_none() {
+        return;
+    }
+    let now = (
+        area.map(|a| a.id.clone()).unwrap_or_default(),
+        crate::story::current_toon(),
+    );
+    if window.is_some_and(|w| w.held != now) {
+        if let Some(o) = overlay.as_deref_mut() {
+            o.thread
+                .invoke("onChangedGuiTaxiEnabled", vec![Value::Bool(false)]);
+        }
+        commands.remove_resource::<TaxiWindow>();
+        info!("taxis: window left behind, closed");
+    }
+    if let Some(ride) = ride.filter(|r| r.held != now) {
+        if let Some(e) = ride.speeder {
+            commands.entity(e).try_despawn();
+        }
+        if let Some((_, mut body)) = bodies.iter_mut().find(|(b, _)| b.0 == sim::demo::PLAYER) {
+            body.cutscene_anim.clear_posture();
+        }
+        game.zoom_target = ride.zoom_before;
+        commands.remove_resource::<TaxiRide>();
+        info!("taxis: ride left behind, speeder gone");
+    }
 }
