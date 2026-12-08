@@ -454,7 +454,7 @@ impl Library {
                         Some(colour) => {
                             let timing = std::env::var_os("OPENHERO_LOOK_TIMING").is_some();
                             let t0 = std::time::Instant::now();
-                            let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                            let mut tinted = resolved.skin_painted(diffuse, colour);
                             let t_tint = t0.elapsed();
                             // A face's complexion, scar and makeup are painted
                             // over its skin: eyebrows, blush, eyeshadow, lips and
@@ -958,7 +958,7 @@ pub fn prepare_skin(
         return None;
     }
     let base = resolved.diffuse.as_ref().map(|diffuse| {
-        let tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+        let tinted = resolved.skin_painted(diffuse, colour);
         match face {
             Some(face) => {
                 let mut layer = |p: &Option<String>| {

@@ -215,6 +215,53 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
     out
 }
 
+/// A skin material's palette map and mask, with the palettes its `.mat`
+/// carries: what the game paints a character's skin colour through.
+#[derive(Debug, Clone)]
+pub struct SkinPalette {
+    pub map: Arc<Decoded>,
+    pub mask: Arc<Decoded>,
+    pub palettes: [SurfacePalette; 2],
+}
+
+impl SkinPalette {
+    /// `diffuse` with its skin painted `colour` the way the game paints a
+    /// garment dye or skin: the palette map's own hue, saturation, lightness
+    /// and occlusion, moved by palette numbers worked out so the map's
+    /// average comes out `colour`, laid over the diffuse where the mask says.
+    /// What the mask leaves out (teeth, gums, the inside of the mouth)
+    /// keeps the colours it was painted in. The game's skin colours keep
+    /// only a representative colour in the install, not their numbers, and
+    /// that colour is what the numbers are worked out from.
+    pub fn painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
+        let palettes = Library::dyed_palettes(
+            &self.palettes,
+            &self.map,
+            &self.mask,
+            Dye::colours(colour, colour),
+        );
+        palette::recolour(
+            diffuse,
+            &Recolour {
+                palettes,
+                palette_map: Some(&self.map),
+                mask: &self.mask,
+            },
+        )
+    }
+}
+
+impl Resolved {
+    /// Its colour map in a character's skin colour: through its palette when
+    /// it has one, else tinted ([`tinted_skin`]).
+    pub fn skin_painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
+        match &self.skin_palette {
+            Some(skin) => skin.painted(diffuse, colour),
+            None => tinted_skin(diffuse, colour),
+        }
+    }
+}
+
 /// A colour map painted in `colour`: the skin a record's colour slot names,
 /// over the neutral map the art ships. Each texel keeps its own lightness
 /// against the map's average (shading, creases, lips stay where they were)
@@ -729,6 +776,9 @@ pub struct Resolved {
     /// (`head_nautolan_[bt]_non_a01_v02`) has the blank default mask: the
     /// game draws its colour map as painted.
     pub takes_skin: bool,
+    /// A `SkinB` material's palette map and mask, which the character's
+    /// skin colour paints through ([`Resolved::skin_painted`]).
+    pub skin_palette: Option<SkinPalette>,
     /// `SkinB` and `HairC` parameters from the `.mat` file.
     pub character: CharacterParams,
     /// Its colour map, with the game's opacity already taken from the
@@ -1037,13 +1087,11 @@ impl Library {
         // as GPU-compressed BC1/BC3 mip chains with zero CPU decompression.
         let recolour = all
             .then(|| material.surface_maps().recolour)
-            .flatten()
-            .filter(|settings| {
-                if settings.skin {
-                    self.skin_kept += 1;
-                }
-                !settings.skin
-            });
+            .flatten();
+        // A skin's palette is painted when the character's colour is known,
+        // not here.
+        let skin_recolour = recolour.clone().filter(|settings| settings.skin);
+        let recolour = recolour.filter(|settings| !settings.skin);
         let shader = if material.is(&["HairC"]) {
             ShaderKind::Hair
         } else if material.is(&["SkinB"]) {
@@ -1254,9 +1302,20 @@ impl Library {
             let mask = mask.to_ascii_lowercase().replace('\\', "/");
             !(mask.contains("defaultassets/") && mask.contains("black"))
         });
+        let skin_palette = match (skin_recolour, material.diffuse()) {
+            (Some(settings), Some(name)) => {
+                let skin = self.skin_palette(files, &settings, &mat::full_path(name), max_side);
+                if skin.is_none() {
+                    self.skin_kept += 1;
+                }
+                skin
+            }
+            _ => None,
+        };
         Some(Arc::new(Resolved {
             layers,
             takes_skin,
+            skin_palette,
             path: path.to_string(),
             cap: max_side,
             shader,
@@ -1474,6 +1533,37 @@ impl Library {
         made
     }
 
+    /// A skin material's palette map and mask, found beside its diffuse as a
+    /// garment's are. `None` when the install lacks either.
+    fn skin_palette(
+        &mut self,
+        files: &dyn Files,
+        settings: &SurfaceRecolour,
+        diffuse_path: &str,
+        max_side: u32,
+    ) -> Option<SkinPalette> {
+        let mut found = [None, None];
+        for (slot, name) in found
+            .iter_mut()
+            .zip([&settings.palette_map, &settings.mask_map])
+        {
+            let path = recolour_candidates(diffuse_path, name)
+                .into_iter()
+                .find(|path| files.exists(path))?;
+            *slot = self.raw(files, &path, max_side);
+        }
+        let [Some(map), Some(mask)] = found else {
+            return None;
+        };
+        // A mask that leaves everything out paints nothing.
+        palette::mean_texels(&map, &mask)[0].as_ref()?;
+        Some(SkinPalette {
+            map,
+            mask,
+            palettes: settings.palettes,
+        })
+    }
+
     /// A material's palettes with a dye's in place of the numbers its art
     /// holds. A garment dye from the install brings the game's own numbers,
     /// which are used as they are. A dye known only by its colours has its
@@ -1662,7 +1752,7 @@ impl Library {
         if self.skin_kept > 0 {
             let plural = if self.skin_kept == 1 { "" } else { "s" };
             out.push_str(&format!(
-                "; {} skin material{plural} kept their painted skin, because a character's own colour is not read",
+                "; {} skin material{plural} without a palette map and mask, tinted instead",
                 self.skin_kept
             ));
         }
@@ -2411,8 +2501,8 @@ mod tests {
     #[test]
     fn skin_keeps_the_colour_it_was_painted_with() {
         // A `SkinB` head's palette numbers come from the character's own
-        // skin colour, so the neutral numbers in the file would paint every
-        // face one flat tone. The skin is left as painted instead.
+        // skin colour, so the file's neutral numbers are not painted when it
+        // is read; the skin is painted once the colour is known.
         let head = mat(
             "None",
             &[
@@ -2425,23 +2515,18 @@ mod tests {
         let files = Map::new()
             .file("resources/art/a.mat", head)
             .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
-            .file("resources/art/x_pal.dds", dds(1, 1, [0, 255, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 140, 120, 170]))
             .file("resources/art/x_pm.dds", dds(1, 1, [255, 0, 0, 255]));
         let mut library = Library::default();
         let material = library.named(&files, r"\art\a").unwrap();
         assert!(!material.recolour, "the palette was not applied");
         let diffuse = material.diffuse.as_ref().unwrap();
         assert_eq!(&diffuse.rgba[..4], &[255, 0, 0, 255]);
-        // Only the diffuse was read: the palette maps were never asked for.
-        assert_eq!(library.textures_read, 1);
-        assert_eq!(library.skin_kept, 1);
-        assert!(
-            library
-                .report()
-                .contains("1 skin material kept their painted skin"),
-            "{}",
-            library.report()
-        );
+        // Its palette map and mask are kept for when the colour is known.
+        assert!(material.skin_palette.is_some());
+        assert_eq!(library.skin_kept, 0);
+        let painted = material.skin_painted(diffuse, [63, 106, 109]);
+        assert!(painted.rgba[0] < painted.rgba[1], "{:?}", &painted.rgba[..4]);
     }
 
     #[test]
