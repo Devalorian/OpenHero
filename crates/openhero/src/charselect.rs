@@ -1434,6 +1434,13 @@ pub(crate) fn script(
         }
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
+        // `interact`: the Interact action, as its key does.
+        "interact" => {
+            if let Some(g) = game.as_mut() {
+                g.interact = true;
+            }
+            *until = now + 0.5;
+        }
         "taxi" => {
             match arg.split_once(':') {
                 Some(("pick", n)) => {
