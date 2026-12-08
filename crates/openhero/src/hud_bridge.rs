@@ -520,7 +520,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
 
 pub(crate) fn unit_name(u: &sim::Unit, foes: &std::collections::HashMap<EntityId, String>) -> String {
     if u.id == PLAYER {
-        "You".into()
+        crate::story::toon_name().unwrap_or_else(|| "You".into())
     } else if let Some(name) = foes.get(&u.id) {
         name.clone()
     } else if u.hostile {

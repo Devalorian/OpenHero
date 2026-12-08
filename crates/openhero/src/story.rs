@@ -570,6 +570,21 @@ pub(crate) fn clear_toon() {
     if let Ok(mut t) = TOON.lock() {
         *t = None;
     }
+    set_toon_name(None);
+}
+
+/// The name of the saved character being played, as the HUD shows it.
+static TOON_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_toon_name(name: Option<String>) {
+    if let Ok(mut n) = TOON_NAME.lock() {
+        *n = name;
+    }
+}
+
+/// The played character's name, when a saved character plays.
+pub(crate) fn toon_name() -> Option<String> {
+    TOON_NAME.lock().ok().and_then(|n| n.clone())
 }
 
 /// Where the quest log is kept: the character's own `characters/<id>.quests`
@@ -593,68 +608,40 @@ pub(crate) fn save_quests(game: &mut Game) {
     }
 }
 
-/// Starts a second viewer in the class's story and reports whether it did:
-/// the caller exits then, as the Bounty Hunter ship button does.
-pub(crate) fn restart_into(game: &mut Game, class: &str, player: Option<&str>) -> bool {
-    restart_into_with_creator(game, class, player, false)
-}
-
-/// Starts a second viewer in the class's story, optionally opening Character
-/// Creation first (`OPENHERO_CREATE=1`) before the class intro plays.
-pub(crate) fn restart_into_with_creator(
-    game: &mut Game,
-    class: &str,
-    player: Option<&str>,
-    open_creator: bool,
-) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            game.menu.note = format!("Could not find the viewer: {error}");
-            return false;
+/// Starts the class's story in this run, with `player`'s look when given:
+/// the current area goes, and the story's start is read and loaded behind
+/// the loading screen, as a run started with `OPENHERO_STORY` does.
+pub(crate) fn start_in_process(commands: &mut Commands, game: &mut Game, class: &'static str, player: Option<&str>) {
+    // SAFETY: the area's start-up reads these from the environment; Rust's
+    // own environment calls are serialised and nothing outside Rust reads
+    // them while the area changes.
+    unsafe {
+        std::env::set_var(STORY_ENV, class);
+        std::env::set_var("OPENHERO_CLASS", class);
+        if let Some(record) = player {
+            std::env::set_var("OPENHERO_PLAYER", record);
         }
-    };
-    let mut command = std::process::Command::new(exe);
-    command.env(STORY_ENV, class);
-    command.env("OPENHERO_CLASS", class);
-    if open_creator {
-        command.env("OPENHERO_CREATE", "1");
-    } else {
-        command.env_remove("OPENHERO_CREATE");
-    }
-    if let Some(record) = player {
-        command.env("OPENHERO_PLAYER", record);
-    }
-    // The saved character it is, so its quests and place are its own.
-    match current_toon() {
-        Some(id) => command.env("OPENHERO_TOON", id.to_string()),
-        None => command.env_remove("OPENHERO_TOON"),
-    };
-    // The story picks its own area and spot, and starts clean.
-    for key in [
-        "OPENHERO_AREA",
-        "OPENHERO_TAXI",
-        "OPENHERO_SPAWN_AT",
-        "OPENHERO_SPAWN_TURN",
-        "OPENHERO_CNV",
-        "OPENHERO_TALK_TO",
-        "OPENHERO_QUEST_STEP",
-        "OPENHERO_DEMO",
-        "OPENHERO_DEMO_SHIP",
-        "OPENHERO_SHOT",
-        "OPENHERO_SHOT_FRAME",
-        "OPENHERO_APPEARANCE",
-    ] {
-        command.env_remove(key);
-    }
-    match command.spawn() {
-        Ok(_) => {
-            game.menu.note = format!("Starting the {} story...", story::words(class));
-            true
-        }
-        Err(error) => {
-            game.menu.note = format!("Could not start the viewer: {error}");
-            false
+        // The story picks its own area and spot, and starts clean.
+        for key in [
+            "OPENHERO_AREA",
+            "OPENHERO_TAXI",
+            "OPENHERO_SPAWN_AT",
+            "OPENHERO_SPAWN_TURN",
+            "OPENHERO_CNV",
+            "OPENHERO_TALK_TO",
+            "OPENHERO_QUEST_STEP",
+            "OPENHERO_DEMO",
+            "OPENHERO_DEMO_SHIP",
+            "OPENHERO_SHOT",
+            "OPENHERO_SHOT_FRAME",
+            "OPENHERO_APPEARANCE",
+            "OPENHERO_CREATE",
+        ] {
+            std::env::remove_var(key);
         }
     }
+    game.menu.note = format!("Starting the {} story...", story::words(class));
+    commands.queue(move |world: &mut World| {
+        crate::area_switch::switch_to_story(world, class.to_string());
+    });
 }

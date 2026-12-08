@@ -432,14 +432,13 @@ pub(crate) fn swap_player_model(
     );
 }
 
-/// The Preferences story button: a second viewer starts in the class's
-/// story with the chosen body, and this one exits.
+/// The Preferences story button: the class's story starts in this run with
+/// the chosen body.
 pub(crate) fn restart_into_story(
     mut commands: Commands,
     mut game: ResMut<Game>,
     request: Res<story::StoryTestRequest>,
     players: Option<Res<TestPlayers>>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     let class = request.0;
     commands.remove_resource::<story::StoryTestRequest>();
@@ -451,9 +450,7 @@ pub(crate) fn restart_into_story(
         save_gameplay(&mut game);
     }
     let player = players.as_deref().and_then(TestPlayers::record);
-    if story::restart_into(&mut game, class, player) {
-        exit.write(AppExit::Success);
-    }
+    story::start_in_process(&mut commands, &mut game, class, player.as_deref());
 }
 
 pub(crate) fn handle_open_picker(
@@ -465,16 +462,14 @@ pub(crate) fn handle_open_picker(
     open_picker(&mut commands, shared_install.as_deref(), &mut game);
 }
 
+/// The test area (the bounty hunter's ship), loaded in this run.
 pub(crate) fn restart_test_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
     players: Option<Res<TestPlayers>>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     commands.remove_resource::<TestAreaRequest>();
-    if spawn_bounty_hunter(&mut game, players.as_deref()) {
-        exit.write(AppExit::Success);
-    }
+    switch_to_bounty_hunter(&mut commands, &mut game, players.as_deref());
 }
 
 /// Shows the options screen's chosen body at the player's feet and hides
@@ -701,52 +696,6 @@ pub(crate) fn switch_to_bounty_hunter(
         crate::area_switch::switch_area(world, choice, Some("the bounty hunter's ship".into()));
     });
     true
-}
-
-#[allow(dead_code)]
-pub(crate) fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            g.menu.note = format!("Could not find the viewer: {error}");
-            return false;
-        }
-    };
-    let mut command = std::process::Command::new(exe);
-    command.env("OPENHERO_AREA", BOUNTY_HUNTER_SHIP);
-    command.env("OPENHERO_CLASS", "bounty_hunter");
-    if let Some(record) = players.and_then(TestPlayers::record) {
-        command.env("OPENHERO_PLAYER", record);
-    }
-    // The ship is a test scene, so it opens clean: no conversation, no demo
-    // preset, no screenshot run carried in from the viewer that started it.
-    for key in [
-        "OPENHERO_CNV",
-        "OPENHERO_DEMO",
-        "OPENHERO_DEMO_SHIP",
-        "OPENHERO_SHOT",
-        "OPENHERO_SHOT_FRAME",
-        "OPENHERO_SHOT_ACTION",
-        "OPENHERO_SHOT_WALK",
-        "OPENHERO_SHOT_RUN",
-        "OPENHERO_SHOT_BACK",
-        "OPENHERO_SHOT_STRAFE",
-        "OPENHERO_SHOT_DIAGONAL",
-        "OPENHERO_AIM",
-        "OPENHERO_APPEARANCE",
-    ] {
-        command.env_remove(key);
-    }
-    match command.spawn() {
-        Ok(_) => {
-            g.menu.note = "Starting the bounty hunter ship...".into();
-            true
-        }
-        Err(error) => {
-            g.menu.note = format!("Could not start the viewer: {error}");
-            false
-        }
-    }
 }
 
 pub(crate) fn close_menu(g: &mut Game) {

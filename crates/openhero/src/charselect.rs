@@ -478,6 +478,9 @@ pub(crate) fn to_select(world: &mut World, id: Option<u32>) {
         *o = None;
     }
     flash_hud::set_answer("getsOriginClassName", Value::Undefined);
+    for call in ["getsPlayerName", "getsPlayerNameWithTitle"] {
+        flash_hud::set_answer(call, Value::Undefined);
+    }
     world.remove_resource::<crate::story::StoryRun>();
     world.remove_resource::<crate::story::StoryStart>();
     if let Some(mut game) = world.get_resource_mut::<Game>() {
@@ -584,6 +587,11 @@ pub(crate) fn play(world: &mut World, toon: &Toon) {
         *o = Some(origin);
     }
     flash_hud::set_answer("getsOriginClassName", Value::String(origin.to_string()));
+    // Their name on the unit frame and wherever the HUD asks for it.
+    crate::story::set_toon_name(Some(toon.name.clone()));
+    for call in ["getsPlayerName", "getsPlayerNameWithTitle"] {
+        flash_hud::set_answer(call, Value::String(toon.name.clone()));
+    }
     crate::flash::change_root(world, flash_hud::HUD_ROOT);
     eprintln!("character select: playing {} ({})", toon.name, toon.class);
     match (&toon.area, toon.at.as_deref().and_then(crate::area_stream::saved_spot)) {
@@ -1182,7 +1190,8 @@ pub(crate) fn script(
         }
         // `send:<name>[,<text or number>...]`: as if the movie on screen
         // sent that command (`ccsRequestCancel`, `cssDoLoginSelectedCharacter,Ada`),
-        // or `send:logout` for the menubar's Log Out.
+        // or `send:logout` for the menubar's Log Out, `send:testarea` for
+        // the test area and `send:story,<class>` for the story button.
         "send" => {
             let mut parts = arg.split(',').map(str::trim);
             let name = parts.next().unwrap_or_default().to_string();
@@ -1194,6 +1203,11 @@ pub(crate) fn script(
                 .collect();
             if name == "logout" {
                 commands.insert_resource(BackToSelect);
+            } else if name == "testarea" {
+                commands.insert_resource(crate::TestAreaRequest);
+            } else if name == "story" {
+                let class = class_info(&crate::charselect::text(args.first()).unwrap_or_default()).key;
+                commands.insert_resource(crate::story::StoryTestRequest(class));
             } else if !take_command(&name, &args) && !crate::ccs::take_command(&name, &args) {
                 eprintln!("character select script: nothing takes {name}");
             }

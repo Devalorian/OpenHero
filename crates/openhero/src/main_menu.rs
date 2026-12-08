@@ -339,10 +339,11 @@ pub(crate) fn update(
                         if area_materials.is_some() {
                             commands.insert_resource(PendingNewGameStory(class));
                             commands.insert_resource(crate::creator::CreatorRequest);
-                        } else if crate::story::restart_into_with_creator(
-                            &mut game, class, None, true,
-                        ) {
-                            exit.write(AppExit::Success);
+                        } else {
+                            // No area yet: the story starts in this run and
+                            // the creator opens once its area is in.
+                            crate::story::start_in_process(&mut commands, &mut game, class, None);
+                            commands.insert_resource(crate::creator::CreatorRequest);
                         }
                     }
                     MenuAction::MapPicker => {
