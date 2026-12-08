@@ -42,6 +42,9 @@ pub struct Game {
     pub holster: bool,
     /// The sit key was pressed (SWTOR's X): sit down, or stand up.
     pub sit: bool,
+    /// Escape was pressed with the SWTOR HUD up: it closes a window, clears
+    /// the target or opens the game options, in that order.
+    pub escape: bool,
     /// Whether autorun is toggled on (NumLock; cancelled by pressing W or S).
     pub autorun: bool,
     /// Persistent focus target (set/cleared via `Action::FocusTarget`).

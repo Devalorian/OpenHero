@@ -281,6 +281,60 @@ pub(super) fn pointer(
     }
 }
 
+/// SWTOR's Escape, in its order: it closes the open windows first, then
+/// clears the target, and only with nothing open or targeted opens the game
+/// options (Quit Game, Logout, Preferences, ...). The world map's overlay
+/// stays up, as in SWTOR.
+pub(super) fn escape(
+    mut overlay: ResMut<Overlay>,
+    mut game: ResMut<crate::Game>,
+    taxi: Option<Res<crate::taxi::TaxiWindow>>,
+) {
+    if !std::mem::take(&mut game.escape) {
+        return;
+    }
+    let o = &mut *overlay;
+    let g = &mut *game;
+    let mut closed = false;
+    let mut shut = |open: &mut bool, invoke: &str| {
+        if std::mem::take(open) {
+            o.thread.invoke(invoke, vec![Value::Bool(false)]);
+            closed = true;
+        }
+    };
+    shut(&mut o.game_options_open, "onChangedGameOptionsEnabled");
+    shut(&mut g.flash_prefs_open, "onChangedPreferencesWindowEnabled");
+    shut(&mut o.char_sheet_open, "onChangedCharacterSheetEnabled");
+    shut(&mut o.inventory_open, "onChangedGuiInventoryEnabled");
+    shut(&mut o.abilities_open, "onChangedAbilityPageEnabled");
+    shut(&mut o.mission_log_open, "onChangedMissionLogEnabled");
+    shut(&mut o.ship_open, "onChangedShipSheetEnabled");
+    shut(&mut o.crew_skills_open, "onChangedGuiCrewSkillsEnabled");
+    shut(&mut o.layout_editor_open, "asInvokeOnToggleEditMode");
+    o.prefs_open = g.flash_prefs_open;
+    if taxi.is_some() {
+        crate::taxi::close();
+        closed = true;
+    }
+    if closed {
+        return;
+    }
+    let targeted = g.soft.current.is_some()
+        || g.world
+            .unit(sim::demo::PLAYER)
+            .is_some_and(|u| u.target.is_some());
+    if targeted {
+        g.soft.current = None;
+        g.soft.locked = false;
+        g.picked_npc = None;
+        g.queued.push(play::Intent::SetTarget(None));
+        return;
+    }
+    o.game_options_open = true;
+    o.thread
+        .invoke("onChangedGameOptionsEnabled", vec![Value::Bool(true)]);
+}
+
 /// Forward keyboard, character (`CharEvent`), and clipboard (`Ctrl+V`/`C`/`X`/`A`)
 /// input to the Scaleform HUD movie (`SF_GFx_GUIControl` key/char slots).
 pub(super) fn forward_keyboard(

@@ -579,6 +579,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         walking: false,
         holster: false,
         sit: false,
+        escape: false,
         autorun: false,
         focus_target: None,
         camera_height: play::camera::HeightSmoother::default(),

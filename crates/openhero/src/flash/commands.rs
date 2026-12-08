@@ -704,6 +704,27 @@ pub(super) fn drain_hud_commands(
             // The taxi window: a terminal clicked, and the window closed.
             ("cmdTakeTaxiRoute", Some(n)) if n >= 1.0 => crate::taxi::pick(n as u32),
             ("hideTaxiMap", _) => crate::taxi::close(),
+            // A window of the movie's own opened (1) or closed (2): the game
+            // options (5) and the preferences (2), so Escape knows them.
+            ("cmdWindowStatusCallback", _) => {
+                let number = |i: usize| match args.get(i) {
+                    Some(Value::Number(n)) => *n as i64,
+                    _ => 0,
+                };
+                let open = number(1) == 1;
+                match number(0) {
+                    5 => o.game_options_open = open,
+                    2 => {
+                        o.prefs_open = open;
+                        game.flash_prefs_open = open;
+                    }
+                    _ => {}
+                }
+            }
+            // The game options' Quit Game.
+            ("cmdQuitGame", _) => {
+                commands.write_message(AppExit::Success);
+            }
             // The Escape menu's Log Out.
             ("cmdLogout", _) => {
                 commands.insert_resource(crate::charselect::BackToSelect);

@@ -249,6 +249,8 @@ pub(crate) struct Overlay {
     pub(super) char_sheet_open: bool,
     pub(super) inventory_open: bool,
     pub(super) mission_log_open: bool,
+    /// SWTOR's game options (the Escape menu: Quit Game, Logout, ...).
+    pub(super) game_options_open: bool,
     pub(super) abilities_open: bool,
     pub(super) map_open: bool,
     pub(super) layout_editor_open: bool,
@@ -331,6 +333,14 @@ impl Plugin for FlashHudPlugin {
                     render::start.after(render::load_game_ui_font),
                     portraits::setup_portraits,
                 ),
+            )
+            // Escape acts in the frame it is pressed, before the movie can
+            // report closing a window of its own on the same key.
+            .add_systems(
+                Update,
+                input::escape
+                    .after(crate::read_input)
+                    .run_if(resource_exists::<Overlay>),
             )
             .add_systems(
                 PreUpdate,

@@ -1435,11 +1435,21 @@ pub(crate) fn script(
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
         // `keypress:KeyZ`: a key pressed and let go in the game, through
-        // the player's key bindings (Bevy's key names).
+        // the player's key bindings (Bevy's key names). Escape reaches the
+        // HUD's movie too, as a real one does.
         "keypress" => {
             if let Some(g) = game.as_mut() {
                 g.mapper.press(input::Source::Key(arg.to_string()));
                 g.mapper.release(input::Source::Key(arg.to_string()));
+            }
+            if arg == "Escape" {
+                let key = flash_hud::KeyDescriptor {
+                    physical_key: flash_hud::PhysicalKey::Escape,
+                    logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Escape),
+                    key_location: flash_hud::KeyLocation::Standard,
+                };
+                overlay.thread.key(flash_hud::KeyInput::Down(key));
+                overlay.thread.key(flash_hud::KeyInput::Up(key));
             }
             *until = now + 0.5;
         }

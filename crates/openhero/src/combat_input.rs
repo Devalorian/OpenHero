@@ -75,6 +75,11 @@ pub(crate) fn read_input(
     if g.flash_prefs_open || charselect::active() {
         g.mapper.release_all();
         let released = g.mapper.finish(0.0);
+        // Escape closes the preferences window, as SWTOR's does.
+        let escape = keys.just_pressed(KeyCode::Escape) || released.pressed.contains(&Action::Menu);
+        if escape && g.flash_prefs_open && !charselect::active() {
+            g.flash_prefs_open = false;
+        }
         act(
             g,
             &Frame {
@@ -1320,7 +1325,7 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
             Action::Interact => g.interact = true,
             Action::Menu => {
                 if g.flash_hud {
-                    g.flash_prefs_open = !g.flash_prefs_open;
+                    g.escape = true;
                 } else {
                     g.menu.toggle();
                 }
