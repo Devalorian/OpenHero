@@ -4177,7 +4177,12 @@ pub fn animate_skinned_bodies(
                 locked.0 = d.pose.as_ref().is_some_and(|p| p.locked);
             }
         }
-        let driving = driven.is_some() && install.is_some() && !in_cutscene;
+        // A held posture (a seat, a taxi) is the whole pose: the movement
+        // driver's stance would stand the body back up over it.
+        let driving = driven.is_some()
+            && install.is_some()
+            && !in_cutscene
+            && body.cutscene_anim.posture.is_none();
         stats.driver_us += t_body.elapsed().as_secs_f64() * 1e6;
         let t_pose = std::time::Instant::now();
         let length: f32 = GAITS

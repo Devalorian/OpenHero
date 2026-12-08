@@ -340,21 +340,38 @@ pub(crate) struct TaxiRide {
     started: bool,
     /// How far out the player had the camera before the ride.
     zoom_before: f32,
+    /// Seconds of getting in left, and, once landed, of getting out.
+    board: f32,
+    alight: Option<f32>,
     speeder: Option<Entity>,
     done: bool,
 }
 
 /// The taxi speeder SWTOR parks by its pads and flies its routes with.
 const SPEEDER: &str = "/resources/art/static/vehicle/neutral/speeder/veh_neu_taxi_air_speeder.gr2";
-/// The clip a passenger sits in.
-const SEATED: [&str; 2] = [
-    "as_mount_landspeeder_sit_idle_1",
+/// The clips a taxi rider plays, as the game's vehicle appearance table
+/// names them for the taxi air speeder: getting in, riding, getting out.
+const BOARD: &str = "as_mount_landspeeder_enter_1";
+const RIDE: [&str; 3] = [
     "as_mount_landspeeder_ride_idle_1",
+    "as_mount_landspeeder_ride_idle_2",
+    "as_mount_landspeeder_ride_idle_3",
 ];
-/// Where the passenger sits in the speeder (its own space, metres): the
-/// seat on its right, beside the controls, back against the seat's back.
-/// The seated clip's root is the passenger's feet.
-const SEAT: Vec3 = Vec3::new(-0.65, 0.35, -0.75);
+const ALIGHT: &str = "as_mount_landspeeder_exit";
+/// How long getting in takes, seconds: the table's figure, which is the
+/// clip's own length. The speeder waits on the pad meanwhile.
+const BOARD_SECONDS: f32 = 2.3;
+/// The rider's origin in the speeder model drawn here, metres. The game's
+/// own taxi (`mag_taxi_airspeeder_v01`) is this model moved to put its
+/// origin here, and the rider clips carry the rider from it into the
+/// left-hand seat, so the rider's feet are put on it.
+const ORIGIN: Vec3 = Vec3::new(0.0, 0.35, -0.55);
+/// Where the getting-in clip starts the rider, from that origin: standing
+/// by the speeder's left side (its left is +X, its nose +Z).
+const BOARD_FROM: Vec3 = Vec3::new(1.93, 0.0, 0.82);
+/// How far along the route the parked speeder looks to point its nose,
+/// metres: the path's first point can sit right by the pad, any way round.
+const AIM_AHEAD: f32 = 15.0;
 /// How far ahead and behind the speeder looks along its curve for its
 /// heading, metres, so one short bend does not jerk it round.
 const LOOK: f32 = 4.0;
@@ -582,6 +599,22 @@ pub(crate) fn choose(
     // The game's paths are marked smooth: the speeder flies a curve through
     // their points, not the corners between them. (Their points' own turns
     // are not used: they hold no bank, and many are left at zero.)
+    // The speeder parks beside the player, pointing where it flies first,
+    // so they stand just where getting in starts.
+    let mut yaw = 0.0;
+    if let Some(&feet) = line.first() {
+        let ahead = line
+            .iter()
+            .find(|p| Vec2::new(p.x - feet.x, p.z - feet.z).length() > AIM_AHEAD)
+            .or(line.last())
+            .copied()
+            .unwrap_or(feet);
+        let first = ahead - feet;
+        if first.x.abs() + first.z.abs() > 1e-3 {
+            yaw = first.x.atan2(first.z);
+        }
+        line[0] -= Quat::from_rotation_y(yaw) * BOARD_FROM;
+    }
     let line = smooth(&line);
     let along = distances(&line);
     let start = line.first().copied().unwrap_or(landing);
@@ -592,12 +625,14 @@ pub(crate) fn choose(
         landing,
         to: to.name.clone(),
         at: start,
-        yaw: 0.0,
+        yaw,
         pitch: 0.0,
         bank: 0.0,
         turn: Quat::IDENTITY,
         started: false,
         zoom_before: game.zoom_target,
+        board: BOARD_SECONDS,
+        alight: None,
         speeder: None,
         done: false,
     });
@@ -628,17 +663,23 @@ pub(crate) fn fly(
     let (Some(mut ride), Some(mut walk)) = (ride, walk) else {
         return;
     };
+    game.movement = (0.0, 0.0);
     if ride.done {
         return;
     }
-    game.movement = (0.0, 0.0);
     let dt = time.delta_secs();
     let total = ride.along.last().copied().unwrap_or(0.0);
     // It eases off the pad and slows onto the next one.
     let off = (ride.travelled / (SPEED * SPEED_UP)).sqrt();
     let on = (total - ride.travelled) / SLOW_DOWN;
     let speed = SPEED * off.min(on).clamp(0.15, 1.0);
-    ride.travelled += speed * dt;
+    // It waits on the pad while the passenger gets in.
+    let boarding = ride.board > 0.0;
+    if boarding {
+        ride.board -= dt;
+    } else {
+        ride.travelled += speed * dt;
+    }
     let done = ride.travelled >= total;
     let s = ride.travelled.min(total);
     let here = if done {
@@ -651,15 +692,11 @@ pub(crate) fn fly(
     let ahead =
         point_at(&ride.line, &ride.along, s + LOOK) - point_at(&ride.line, &ride.along, s - LOOK);
     let flat = Vec2::new(ahead.x, ahead.z);
-    if flat.length() > 0.2 {
+    if flat.length() > 0.2 && !boarding {
         let want = flat.x.atan2(flat.y);
         let pitch = (ahead.y / ahead.length())
             .asin()
             .clamp(-MOST_PITCH, MOST_PITCH);
-        if !ride.started {
-            ride.yaw = want;
-            ride.pitch = pitch;
-        }
         // Turning eases in, and it leans into the turn as hard as it turns.
         let k = 1.0 - (-4.0 * dt).exp();
         let before = ride.yaw;
@@ -689,8 +726,8 @@ pub(crate) fn fly(
         * Quat::from_rotation_x(-ride.pitch)
         * Quat::from_rotation_z(-ride.bank);
     ride.at = here;
-    // The passenger sits in the speeder; at the end they stand on the pad.
-    let feet = if done { here } else { here + ride.turn * SEAT };
+    // The rider's feet are on the speeder's origin; their clips seat them.
+    let feet = here;
     walk.motion = viewer::collision::Motion {
         feet: viewer::bevy_to_area(feet),
         ..Default::default()
@@ -736,6 +773,7 @@ pub(crate) fn speeder(
     mut gestures: ResMut<viewer_bodies::GestureCache>,
     mut bodies: Query<(&viewer_bodies::Body, &mut viewer_bodies::SkinnedBody)>,
     mut places: Query<&mut Transform>,
+    time: Res<Time>,
     (mut meshes, mut materials, mut images): (
         ResMut<Assets<Mesh>>,
         ResMut<Assets<StandardMaterial>>,
@@ -747,20 +785,70 @@ pub(crate) fn speeder(
         .iter_mut()
         .find(|(b, _)| b.0 == sim::demo::PLAYER)
         .map(|(_, s)| s);
+    let mut player = player;
+    let install = area.as_deref().map(|a| a.install.clone());
+    let mut load = |body: &viewer_bodies::SkinnedBody, name: &str| {
+        let install = install.as_ref()?;
+        let mut local = None;
+        let names = builder
+            .as_deref_mut()
+            .map(|b| &mut b.clip_names)
+            .unwrap_or(&mut local);
+        viewer_bodies::load_gesture_clip(
+            &mut gestures,
+            install,
+            names,
+            &body.set.folder,
+            &body.set.skeleton,
+            name,
+        )
+    };
     if ride.done {
-        if let Some(e) = ride.speeder.take() {
-            commands.entity(e).despawn();
+        match ride.alight {
+            // Landed: the passenger gets out, then the speeder goes.
+            None => {
+                let mut left = 0.0;
+                if let Some(body) = player.as_deref_mut() {
+                    let alight = load(body, ALIGHT);
+                    info!(
+                        "taxis: getting out with {ALIGHT}: {}",
+                        if alight.is_some() {
+                            "loaded"
+                        } else {
+                            "missing"
+                        }
+                    );
+                    // The riding posture stays under the clip until it
+                    // ends: without one, the movement driver would stand
+                    // the passenger up over it.
+                    if let Some((clip, map)) = alight {
+                        left = clip.length;
+                        body.cutscene_anim
+                            .play(viewer_bodies::ActiveGesture::new(clip, map, 0.0, false));
+                    }
+                }
+                ride.alight = Some(left);
+            }
+            Some(left) if left > 0.0 => ride.alight = Some(left - time.delta_secs()),
+            Some(_) => {
+                if let Some(body) = player.as_deref_mut() {
+                    body.cutscene_anim.clear_posture();
+                }
+                if let Some(e) = ride.speeder.take() {
+                    commands.entity(e).despawn();
+                }
+                commands.remove_resource::<TaxiRide>();
+                info!("taxis: passenger off, speeder gone");
+            }
         }
-        if let Some(mut body) = player {
-            body.cutscene_anim.clear_posture();
-        }
-        commands.remove_resource::<TaxiRide>();
         return;
     }
     let turn = ride.turn;
+    // The model is drawn so its rider origin is where the ride is.
+    let model_at = ride.at - turn * ORIGIN;
     if let Some(e) = ride.speeder {
         if let Ok(mut t) = places.get_mut(e) {
-            t.translation = ride.at;
+            t.translation = model_at;
             t.rotation = turn;
         }
         return;
@@ -774,7 +862,7 @@ pub(crate) fn speeder(
     let root = commands
         .spawn((
             // The model's meshes come in metres already.
-            Transform::from_translation(ride.at).with_rotation(turn),
+            Transform::from_translation(model_at).with_rotation(turn),
             Visibility::default(),
         ))
         .id();
@@ -813,26 +901,30 @@ pub(crate) fn speeder(
             "not found"
         }
     );
-    // The passenger sits.
-    if let Some(mut body) = player {
+    // The passenger gets in, then rides.
+    if let Some(body) = player.as_deref_mut() {
         let folder = body.set.folder.clone();
-        let skeleton = body.set.skeleton.clone();
-        let mut local = None;
-        let names = builder
-            .as_deref_mut()
-            .map(|b| &mut b.clip_names)
-            .unwrap_or(&mut local);
-        let seated = SEATED.iter().find_map(|c| {
-            viewer_bodies::load_gesture_clip(&mut gestures, &install, names, &folder, &skeleton, c)
-                .map(|hit| (*c, hit))
-        });
-        match seated {
+        match RIDE.iter().find_map(|c| load(body, c).map(|hit| (*c, hit))) {
             Some((name, (clip, map))) => {
-                info!("taxis: passenger sits with {folder}/{name}");
+                info!("taxis: passenger rides with {folder}/{name}");
                 body.cutscene_anim
                     .set_posture(clip, map, true, &Default::default());
             }
-            None => warn!("taxis: no seated clip for {folder}"),
+            None => warn!("taxis: no riding clip for {folder}"),
+        }
+        let boarding = load(body, BOARD);
+        info!(
+            "taxis: getting in with {folder}/{BOARD}: {}",
+            if boarding.is_some() {
+                "loaded"
+            } else {
+                "missing"
+            }
+        );
+        if let Some((clip, map)) = boarding {
+            let mut getting_in = viewer_bodies::ActiveGesture::new(clip, map, 0.0, false);
+            getting_in.weight = 1.0;
+            body.cutscene_anim.play(getting_in);
         }
     }
 }
