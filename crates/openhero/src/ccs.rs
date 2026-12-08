@@ -706,15 +706,17 @@ fn pcs_sliders(id: u64) -> Option<Sliders> {
 }
 
 /// Offers the heads only NPCs of a species wear (`head_<species>_<body>_non_*`
-/// in the head index, every variant of each) beside SWTOR's own, on the
-/// body each is made for. The female Nautolan's is
-/// `head_nautolan_bfa_non_a01`, worn by some sixty NPCs in its two variants.
+/// in the head index, every variant of each) beside SWTOR's own. The
+/// female Nautolan's is `head_nautolan_bfa_non_a01` (Thea's, and some sixty
+/// other NPCs'), made for body type 3 only: a body of the same sex that has
+/// no NPC head of its own is offered the others', so every body type can
+/// wear it.
 fn add_npc_heads(install: &tor_vfs::Install, sliders: &mut Sliders, species: &str) {
     let Ok(index) = swtor_world::appearance::head_index(install) else {
         return;
     };
     let bodies: Vec<String> = sliders.bodies.iter().map(|b| b.code.clone()).collect();
-    for body in bodies {
+    let heads_for = |body: &str| -> Vec<&fmt_swtor::appearance::IndexEntry> {
         let stem = format!("head_{species}_{body}_non_");
         let mut heads: Vec<&fmt_swtor::appearance::IndexEntry> = index
             .entries
@@ -728,10 +730,23 @@ fn add_npc_heads(install: &tor_vfs::Install, sliders: &mut Sliders, species: &st
             })
             .collect();
         heads.sort_by(|a, b| a.mesh.cmp(&b.mesh));
+        heads
+    };
+    // The sex a body code is for: `bfa` is female, `bmn` male.
+    let sex = |body: &str| body.chars().nth(1);
+    for body in &bodies {
+        let mut heads = heads_for(body);
+        if heads.is_empty() {
+            heads = bodies
+                .iter()
+                .filter(|other| *other != body && sex(other) == sex(body))
+                .flat_map(|other| heads_for(other))
+                .collect();
+        }
         for head in heads {
             for (material, _) in &head.materials {
                 sliders.add_head(
-                    &body,
+                    body,
                     fmt_swtor::appearance::Slot {
                         slot: "head".into(),
                         model: head.model,
