@@ -320,17 +320,26 @@ pub(crate) fn open(
     commands.insert_resource(TaxiWindow { origin: origin.id });
 }
 
-/// The flight under way: the line the speeder follows (metres), how far
-/// along it is, where the player steps off, and the speeder.
+/// The flight under way: the curve the speeder follows (metres) with each
+/// point's distance along it, how far along it is, where the player steps
+/// off, and the speeder.
 #[derive(Resource)]
 pub(crate) struct TaxiRide {
     line: Vec<Vec3>,
+    along: Vec<f32>,
     travelled: f32,
     landing: Vec3,
     to: String,
-    /// Where the speeder is and which way it points (yaw, radians).
+    /// Where the speeder is, its heading (yaw about up, radians, 0 with its
+    /// nose down +Z), nose up and bank, and the turn they make.
     at: Vec3,
     yaw: f32,
+    pitch: f32,
+    bank: f32,
+    turn: Quat,
+    started: bool,
+    /// How far out the player had the camera before the ride.
+    zoom_before: f32,
     speeder: Option<Entity>,
     done: bool,
 }
@@ -342,10 +351,118 @@ const SEATED: [&str; 2] = [
     "as_mount_landspeeder_sit_idle_1",
     "as_mount_landspeeder_ride_idle_1",
 ];
-/// Where the passenger's feet are in the speeder (its own space, metres).
-const SEAT: Vec3 = Vec3::new(0.0, 0.55, 0.6);
-/// The speeder model's nose points down its -Z.
-const NOSE_TURN: f32 = std::f32::consts::PI;
+/// Where the passenger sits in the speeder (its own space, metres): the
+/// seat on its right, beside the controls, back against the seat's back.
+/// The seated clip's root is the passenger's feet.
+const SEAT: Vec3 = Vec3::new(-0.65, 0.35, -0.75);
+/// How far ahead and behind the speeder looks along its curve for its
+/// heading, metres, so one short bend does not jerk it round.
+const LOOK: f32 = 4.0;
+/// The most it noses up or down, and banks into a turn, radians.
+const MOST_PITCH: f32 = 0.35;
+const MOST_BANK: f32 = 0.45;
+/// How much it banks per radian a second of turning.
+const BANK_PER_TURN: f32 = 0.5;
+/// How long it takes to reach full speed, seconds, and how far out from the
+/// pad it starts slowing, metres.
+const SPEED_UP: f32 = 2.0;
+const SLOW_DOWN: f32 = 30.0;
+/// How far back the camera rides, metres: the speeder runs five metres
+/// behind its seat.
+const CHASE: f32 = 12.0;
+
+/// A smooth curve through `raw` (centripetal Catmull-Rom, which does not
+/// loop or overshoot where short and long steps meet), a point every two
+/// metres or so. Points closer than half a metre to the one before count
+/// once.
+fn smooth(raw: &[Vec3]) -> Vec<Vec3> {
+    let mut pts: Vec<Vec3> = Vec::new();
+    for &p in raw {
+        if pts.last().is_none_or(|l| l.distance(p) > 0.5) {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 3 {
+        return pts;
+    }
+    let n = pts.len();
+    // The ends carry on the way they were going.
+    let at = |i: isize| -> Vec3 {
+        if i < 0 {
+            2.0 * pts[0] - pts[1]
+        } else if i as usize >= n {
+            2.0 * pts[n - 1] - pts[n - 2]
+        } else {
+            pts[i as usize]
+        }
+    };
+    let mut out = vec![pts[0]];
+    for i in 0..n - 1 {
+        let i = i as isize;
+        let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+        let steps = ((p1.distance(p2) / 2.0).ceil() as usize).clamp(1, 128);
+        for k in 1..=steps {
+            out.push(centripetal(p0, p1, p2, p3, k as f32 / steps as f32));
+        }
+    }
+    out
+}
+
+/// The point `f` of the way from `p1` to `p2` on the centripetal
+/// Catmull-Rom curve through all four.
+fn centripetal(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, f: f32) -> Vec3 {
+    let gap = |a: Vec3, b: Vec3| a.distance(b).max(1e-3).sqrt();
+    let t0 = 0.0;
+    let t1 = t0 + gap(p0, p1);
+    let t2 = t1 + gap(p1, p2);
+    let t3 = t2 + gap(p2, p3);
+    let u = t1 + (t2 - t1) * f;
+    let mix = |a: Vec3, b: Vec3, ta: f32, tb: f32| {
+        a * ((tb - u) / (tb - ta)) + b * ((u - ta) / (tb - ta))
+    };
+    let a1 = mix(p0, p1, t0, t1);
+    let a2 = mix(p1, p2, t1, t2);
+    let a3 = mix(p2, p3, t2, t3);
+    let b1 = mix(a1, a2, t0, t2);
+    let b2 = mix(a2, a3, t1, t3);
+    mix(b1, b2, t1, t2)
+}
+
+/// Each point's distance along `line`.
+fn distances(line: &[Vec3]) -> Vec<f32> {
+    let mut d = 0.0;
+    let mut out = Vec::with_capacity(line.len());
+    for (i, p) in line.iter().enumerate() {
+        if i > 0 {
+            d += p.distance(line[i - 1]);
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The point `s` metres along `line`, held at its ends.
+fn point_at(line: &[Vec3], along: &[f32], s: f32) -> Vec3 {
+    let Some(&last) = line.last() else {
+        return Vec3::ZERO;
+    };
+    let i = along.partition_point(|&d| d <= s);
+    if i == 0 {
+        return line[0];
+    }
+    if i >= line.len() {
+        return last;
+    }
+    let (a, b) = (along[i - 1], along[i]);
+    let f = if b > a { (s - a) / (b - a) } else { 0.0 };
+    line[i - 1].lerp(line[i], f)
+}
+
+/// An angle brought into -π..π, the short way round.
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
 
 /// An area path by name, in metres, the right way round.
 fn path_points(paths: &[fmt_swtor::area::Path], name: &str, reversed: bool) -> Option<Vec<Vec3>> {
@@ -462,14 +579,25 @@ pub(crate) fn choose(
         line.len(),
         to.name
     );
+    // The game's paths are marked smooth: the speeder flies a curve through
+    // their points, not the corners between them. (Their points' own turns
+    // are not used: they hold no bank, and many are left at zero.)
+    let line = smooth(&line);
+    let along = distances(&line);
     let start = line.first().copied().unwrap_or(landing);
     commands.insert_resource(TaxiRide {
         line,
+        along,
         travelled: 0.0,
         landing,
         to: to.name.clone(),
         at: start,
-        yaw: game.facing,
+        yaw: 0.0,
+        pitch: 0.0,
+        bank: 0.0,
+        turn: Quat::IDENTITY,
+        started: false,
+        zoom_before: game.zoom_target,
         speeder: None,
         done: false,
     });
@@ -504,50 +632,81 @@ pub(crate) fn fly(
         return;
     }
     game.movement = (0.0, 0.0);
-    ride.travelled += SPEED * time.delta_secs();
-    let mut left = ride.travelled;
-    let mut at = None;
-    let mut heading = None;
-    for w in ride.line.windows(2) {
-        let seg = w[1] - w[0];
-        let len = seg.length();
-        if len < 1e-3 {
-            continue;
-        }
-        if left <= len {
-            at = Some(w[0] + seg * (left / len));
-            heading = Some(seg);
-            break;
-        }
-        left -= len;
-    }
-    let (here, done) = match at {
-        Some(p) => (p, false),
-        None => (ride.landing, true),
+    let dt = time.delta_secs();
+    let total = ride.along.last().copied().unwrap_or(0.0);
+    // It eases off the pad and slows onto the next one.
+    let off = (ride.travelled / (SPEED * SPEED_UP)).sqrt();
+    let on = (total - ride.travelled) / SLOW_DOWN;
+    let speed = SPEED * off.min(on).clamp(0.15, 1.0);
+    ride.travelled += speed * dt;
+    let done = ride.travelled >= total;
+    let s = ride.travelled.min(total);
+    let here = if done {
+        ride.landing
+    } else {
+        point_at(&ride.line, &ride.along, s)
     };
-    if let Some(h) = heading.filter(|h| h.x.abs() + h.z.abs() > 1e-3) {
-        // Turning eases in, so a corner of the path does not snap the
-        // speeder round.
-        let want = h.x.atan2(h.z);
-        let mut d = (want - ride.yaw).rem_euclid(std::f32::consts::TAU);
-        if d > std::f32::consts::PI {
-            d -= std::f32::consts::TAU;
+    // Its heading is the curve's, a little ahead and behind; its nose is
+    // the model's +Z (the windscreen's end).
+    let ahead =
+        point_at(&ride.line, &ride.along, s + LOOK) - point_at(&ride.line, &ride.along, s - LOOK);
+    let flat = Vec2::new(ahead.x, ahead.z);
+    if flat.length() > 0.2 {
+        let want = flat.x.atan2(flat.y);
+        let pitch = (ahead.y / ahead.length())
+            .asin()
+            .clamp(-MOST_PITCH, MOST_PITCH);
+        if !ride.started {
+            ride.yaw = want;
+            ride.pitch = pitch;
         }
-        ride.yaw += d * (time.delta_secs() * 4.0).min(1.0);
+        // Turning eases in, and it leans into the turn as hard as it turns.
+        let k = 1.0 - (-4.0 * dt).exp();
+        let before = ride.yaw;
+        ride.yaw += wrap(want - ride.yaw) * k;
+        let rate = if dt > 0.0 {
+            wrap(ride.yaw - before) / dt
+        } else {
+            0.0
+        };
+        let bank = (-rate * BANK_PER_TURN).clamp(-MOST_BANK, MOST_BANK);
+        ride.bank += (bank - ride.bank) * (1.0 - (-3.0 * dt).exp());
+        ride.pitch += (pitch - ride.pitch) * k;
     }
+    if !ride.started {
+        // The camera pulls back to see the whole speeder.
+        game.zoom_target = game.zoom_target.max(CHASE);
+    }
+    ride.started = true;
+    if done {
+        ride.pitch = 0.0;
+        ride.bank = 0.0;
+        game.zoom_target = ride.zoom_before;
+    }
+    // Nose up is a turn of -pitch about its side; a bank to its left (the
+    // way it turns when its heading grows) is a turn of -bank about its nose.
+    ride.turn = Quat::from_rotation_y(ride.yaw)
+        * Quat::from_rotation_x(-ride.pitch)
+        * Quat::from_rotation_z(-ride.bank);
     ride.at = here;
     // The passenger sits in the speeder; at the end they stand on the pad.
-    let feet = if done {
-        here
-    } else {
-        here + Quat::from_rotation_y(ride.yaw) * SEAT
-    };
+    let feet = if done { here } else { here + ride.turn * SEAT };
     walk.motion = viewer::collision::Motion {
         feet: viewer::bevy_to_area(feet),
         ..Default::default()
     };
-    // The sim's yaw is from its forward axis, which is Bevy's -Z.
-    game.facing = (ride.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
+    // The sim's facing is a bearing in its own ground plane (x, -z): the
+    // way the nose points.
+    let nose = Vec3::new(ride.yaw.sin(), 0.0, ride.yaw.cos());
+    game.facing = nose.x.atan2(-nose.z).rem_euclid(std::f32::consts::TAU);
+    game.body_yaw = game.facing;
+    // The camera swings round behind the speeder unless the player is
+    // holding it.
+    if !game.orbit {
+        let k = 1.0 - (-2.5 * dt).exp();
+        game.rig.yaw =
+            (game.rig.yaw + wrap(game.facing - game.rig.yaw) * k).rem_euclid(std::f32::consts::TAU);
+    }
     if let Some(me) = game
         .world
         .units
@@ -598,7 +757,7 @@ pub(crate) fn speeder(
         commands.remove_resource::<TaxiRide>();
         return;
     }
-    let turn = Quat::from_rotation_y(ride.yaw + NOSE_TURN);
+    let turn = ride.turn;
     if let Some(e) = ride.speeder {
         if let Ok(mut t) = places.get_mut(e) {
             t.translation = ride.at;
@@ -632,11 +791,10 @@ pub(crate) fn speeder(
             .meshes
             .retain(|m| !m.name.to_ascii_lowercase().contains("collision"));
         for (name, mesh) in viewer::model::meshes(&model) {
-            let material = fmt_swtor::mat::install_path(&name)
-                .and_then(|path| {
-                    area.library
-                        .at(&install, &path, &mut materials, &mut images)
-                })
+            // As the area's props are drawn, so its glass keeps its glow.
+            let material = area
+                .library
+                .named(&install, &name, &mut materials, &mut images)
                 .unwrap_or_else(|| materials.add(StandardMaterial::default()));
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
@@ -664,11 +822,17 @@ pub(crate) fn speeder(
             .as_deref_mut()
             .map(|b| &mut b.clip_names)
             .unwrap_or(&mut local);
-        if let Some((clip, map)) = SEATED.iter().find_map(|c| {
+        let seated = SEATED.iter().find_map(|c| {
             viewer_bodies::load_gesture_clip(&mut gestures, &install, names, &folder, &skeleton, c)
-        }) {
-            body.cutscene_anim
-                .set_posture(clip, map, true, &Default::default());
+                .map(|hit| (*c, hit))
+        });
+        match seated {
+            Some((name, (clip, map))) => {
+                info!("taxis: passenger sits with {folder}/{name}");
+                body.cutscene_anim
+                    .set_posture(clip, map, true, &Default::default());
+            }
+            None => warn!("taxis: no seated clip for {folder}"),
         }
     }
 }
@@ -676,6 +840,34 @@ pub(crate) fn speeder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_curve_passes_its_points_without_overshooting() {
+        // A short step then a long one, where a plain Catmull-Rom swings
+        // wide; this one bows out a few metres round a corner at most.
+        let raw = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 60.0),
+            Vec3::new(61.0, 0.0, 60.0),
+        ];
+        let line = smooth(&raw);
+        for p in &raw {
+            assert!(line.iter().any(|q| q.distance(*p) < 1e-3), "misses {p}");
+        }
+        for q in &line {
+            assert!(
+                q.x > -8.0 && q.x < 68.0 && q.z > -8.0 && q.z < 68.0,
+                "overshoots at {q}"
+            );
+        }
+        let along = distances(&line);
+        assert_eq!(point_at(&line, &along, -5.0), line[0]);
+        assert_eq!(point_at(&line, &along, 1e6), *line.last().unwrap());
+        let mid = point_at(&line, &along, along[3] * 0.5 + along[4] * 0.5);
+        assert!(mid.distance(line[3].lerp(line[4], 0.5)) < 1e-3);
+        assert!((wrap(1.5 * std::f32::consts::PI) + 0.5 * std::f32::consts::PI).abs() < 1e-4);
+    }
 
     #[test]
     fn credits_are_written_with_thousands() {
