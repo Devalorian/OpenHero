@@ -118,7 +118,7 @@ pub fn arrival_position(area: &Area) -> Option<[i32; 3]> {
 /// The `npc.` record a creature spawner's own rows name, or why none is.
 /// An encounter path is followed through its slot first, by
 /// [`spawner_fields_from`], so this never matches a name by hand.
-fn posted_record(source: &dyn PrototypeSource, spawner: &Spawner) -> Result<String, String> {
+pub fn posted_record(source: &dyn PrototypeSource, spawner: &Spawner) -> Result<String, String> {
     let fields = spawner_fields_from(source, spawner)?;
     let list =
         field(&fields, SPAWNER_ROWS).ok_or_else(|| "its spawner record has no rows".to_string())?;
@@ -589,6 +589,7 @@ mod tests {
             fqn: fqn.into(),
             kind,
             encounter: None,
+            encounter_instance: None,
             position,
             rotation: Quat::IDENTITY,
         }
@@ -873,5 +874,184 @@ mod tests {
             notes.iter().any(|note| note.contains("no arrival point")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn live_area_enemies_resolve_factions_encounters_and_brain_swtor() {
+        let Some(install) = tor_vfs::Install::find().and_then(|p| tor_vfs::Install::open(&p).ok())
+        else {
+            return;
+        };
+        let catalog = crate::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = crate::catalog::InstallSource {
+            catalog: &catalog,
+            install: &install,
+        };
+        let faction_fields = catalog
+            .fields_by_name(&install, known::CHR_FACTION_PACKAGES_PROTOTYPE)
+            .unwrap();
+        let factions = known::FactionTable::from_fields(&faction_fields);
+        assert!(
+            factions.packages.len() >= 60,
+            "expected ~69 faction packages, got {}",
+            factions.packages.len()
+        );
+
+        let (tables, _) = crate::combat::Tables::read(&source);
+        let keys = crate::combat::Keys::default();
+        let practice = crate::arsenal::Practice::default();
+
+        let classify = |area_id: &str| {
+            let spawners = crate::spawners::area_spawners(&install, area_id).unwrap();
+            let mut friendly = 0usize;
+            let mut hostile = Vec::new();
+            let mut groups: std::collections::BTreeMap<u64, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for s in spawners
+                .into_iter()
+                .filter(|s| s.kind == SpawnerKind::Creature)
+            {
+                let Ok(rec) = posted_record(&source, &s) else {
+                    continue;
+                };
+                let Ok(fields) = catalog.fields_by_name(&install, &rec) else {
+                    continue;
+                };
+                let npc = known::Npc::from_fields(&fields);
+                let is_hostile = npc
+                    .faction
+                    .is_some_and(|fid| factions.is_hostile_to(fid, false));
+                if is_hostile {
+                    let idx = hostile.len();
+                    if let Some(enc_inst) = s.encounter_instance {
+                        groups.entry(enc_inst).or_default().push(idx);
+                    }
+                    hostile.push((s, rec, npc, fields));
+                } else {
+                    friendly += 1;
+                }
+            }
+            (friendly, hostile, groups)
+        };
+
+        // 1. Jedi Knight's Republic ship: zero hostile enemies for a Republic player.
+        let (ship_friendly, ship_hostile, _) = classify("4611686051284476033");
+        eprintln!("Defender ship: {ship_friendly} friendly, {} hostile", ship_hostile.len());
+        assert!(ship_friendly > 0);
+        assert_eq!(
+            ship_hostile.len(),
+            0,
+            "Republic ship crew must not be marked hostile to a Republic player"
+        );
+
+        // 2. The Esseles: both friendly Republic crew and hostile Imperial encounter packs.
+        let (ess_friendly, ess_hostile, ess_groups) = classify("4611686033507370314");
+        let multi_packs: Vec<(&u64, &Vec<usize>)> =
+            ess_groups.iter().filter(|(_, v)| v.len() >= 2).collect();
+        eprintln!(
+            "The Esseles: {ess_friendly} friendly, {} hostile, {} encounter groups ({} multi-member packs)",
+            ess_hostile.len(),
+            ess_groups.len(),
+            multi_packs.len()
+        );
+        assert!(ess_friendly > 0, "Esseles should have friendly Republic NPCs");
+        assert!(ess_hostile.len() > 20, "Esseles should have hostile Imperial enemies");
+        assert!(
+            !multi_packs.is_empty(),
+            "Esseles should have multi-member encounter_instance aggro groups"
+        );
+
+        // Build a live sim::World around one real multi-member Esseles encounter pack
+        // and verify Brain::swtor proximity pull, group pull, pull delay, and ability hit.
+        let (_, member_indices) = *multi_packs
+            .iter()
+            .find(|(_, members)| {
+                members.iter().all(|&i| {
+                    let (_, _, npc, _) = &ess_hostile[i];
+                    npc.aggressive != Some(false)
+                        && npc
+                            .aggro_package
+                            .as_deref()
+                            .and_then(known::aggro_radius_metres)
+                            .unwrap_or(known::STANDARD_AGGRO_RADIUS_METRES)
+                            > 0.0
+                })
+            })
+            .expect("Esseles should have an aggressive multi-member encounter pack");
+
+        let mut world = sim::World::default();
+        let lead_pos = sim_position(ess_hostile[member_indices[0]].0.position);
+        let player_id = EntityId(1);
+        let player_pos = [lead_pos[0] + 200, lead_pos[1], lead_pos[2]];
+        world.units.push(sim::Unit::new(player_id, 500_000, player_pos, false));
+
+        let mut enemy_ids = Vec::new();
+        for (slot, &i) in member_indices.iter().enumerate() {
+            let (spawner, rec, npc, fields) = &ess_hostile[i];
+            let fight = crate::arsenal::npc_fight(&source, &tables, &keys, fields, &practice);
+            assert!(!fight.kit.bar.is_empty(), "{rec} should have playable abilities");
+            for (def, _) in &fight.kit.abilities {
+                if !world.abilities.iter().any(|a| a.id == def.id) {
+                    world.abilities.push(def.clone());
+                }
+            }
+            let id = EntityId(FIRST_ENEMY + slot as u32);
+            let pos = sim_position(spawner.position);
+            let mut unit = sim::Unit::new(id, fight.max_hp, pos, true);
+            unit.speed = 12;
+            let aggro_m = npc
+                .aggro_package
+                .as_deref()
+                .and_then(known::aggro_radius_metres)
+                .unwrap_or(known::STANDARD_AGGRO_RADIUS_METRES);
+            let mut brain = sim::ai::Brain::swtor(
+                pos,
+                fight.kit.bar.clone(),
+                crate::arsenal::reach(&fight.kit),
+                (aggro_m * 100.0).round() as i32,
+                Some(1),
+            );
+            brain.chances = fight.kit.chances.clone();
+            brain.thresholds = fight.kit.thresholds.clone();
+            unit.brain = Some(brain);
+            world.units.push(unit);
+            enemy_ids.push((id, rec.clone(), fight.level, fight.max_hp, fight.kit.bar.len()));
+        }
+        eprintln!("Esseles live pack trace: {enemy_ids:?}");
+        world.step(&[]);
+        for (id, rec, ..) in &enemy_ids {
+            assert_eq!(
+                world.unit(*id).unwrap().target,
+                Some(player_id),
+                "pack member {rec} should pull with its encounter group"
+            );
+        }
+        let hp_before = world.unit(player_id).unwrap().hp;
+        for _ in 0..200 {
+            world.step(&[]);
+            if world.unit(player_id).unwrap().hp < hp_before {
+                break;
+            }
+        }
+        eprintln!(
+            "Esseles live pack after {} ms: player hp {} -> {}",
+            world.now,
+            hp_before,
+            world.unit(player_id).unwrap().hp
+        );
+        assert!(
+            world.unit(player_id).unwrap().hp < hp_before,
+            "Esseles encounter pack should damage the player after pull delay"
+        );
+
+        // 3. Tython: verify both friendly Jedi NPCs and hostile Flesh Raider enemies.
+        let (tython_friendly, tython_hostile, tython_groups) = classify("4611686019869492753");
+        eprintln!(
+            "Tython: {tython_friendly} friendly, {} hostile, {} encounter groups",
+            tython_hostile.len(),
+            tython_groups.len()
+        );
+        assert!(tython_friendly > 0);
+        assert!(tython_hostile.len() > 20);
     }
 }

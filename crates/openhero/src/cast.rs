@@ -74,6 +74,7 @@ pub(crate) fn queue(
             fqn: fqn.clone(),
             kind: viewer::model::SpawnerKind::Creature,
             encounter: None,
+            encounter_instance: None,
             position: [feet.x, feet.y - WAIT_BELOW, feet.z],
             rotation: fmt_swtor::math::Quat::IDENTITY,
         });

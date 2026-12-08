@@ -134,6 +134,46 @@ pub(crate) struct Armory {
     /// The catalog with the ability names indexed, which the generic NPC
     /// attacks are looked up by.
     pub(crate) catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    /// Authoritative NPC faction attitude table from `chrFactionPackagesPrototype`.
+    pub(crate) factions: fmt_swtor::gom::known::FactionTable,
+    /// Cached combat specs for live area enemies, keyed by `(npc_fqn, empire_player)`.
+    /// `None` means the record is friendly/non-hostile or has no playable combat kit.
+    pub(crate) area_enemies: std::sync::Mutex<
+        std::collections::HashMap<(String, bool), Option<std::sync::Arc<AreaEnemySpec>>>,
+    >,
+    /// Cached encounter pull delays in milliseconds, keyed by `enc.*` FQN.
+    pub(crate) encounter_delays:
+        std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
+}
+
+/// Cached combat specification for one live area enemy `npc.*` record.
+pub(crate) struct AreaEnemySpec {
+    pub(crate) fight: swtor_world::arsenal::NpcFight,
+    pub(crate) aggro_cm: i32,
+    pub(crate) reach_cm: i32,
+}
+
+/// Placed area NPC entities awaiting hostility check and `Brain::swtor` wiring.
+#[derive(Resource, Default)]
+pub(crate) struct PendingAreaEnemies {
+    pub(crate) queue: Vec<(Entity, viewer::model::Spawner)>,
+    pub(crate) encounter_groups: std::collections::HashMap<u64, u32>,
+    pub(crate) next_group: u32,
+    pub(crate) armed_count: usize,
+    pub(crate) logged_summary: bool,
+}
+
+impl PendingAreaEnemies {
+    pub(crate) fn group_for(&mut self, encounter_instance: Option<u64>) -> Option<u32> {
+        let inst = encounter_instance?;
+        if let Some(&group) = self.encounter_groups.get(&inst) {
+            return Some(group);
+        }
+        self.next_group = self.next_group.saturating_add(1).max(1);
+        let group = self.next_group;
+        self.encounter_groups.insert(inst, group);
+        Some(group)
+    }
 }
 
 impl Armory {
@@ -922,6 +962,18 @@ pub(crate) fn prepare_arm(
     let enemies = spawner::EnemyList {
         records: spawner::enemy_records(&catalog),
     };
+    // Faction attitude table from `chrFactionPackagesPrototype`, used to tell
+    // hostile area enemies apart from friendly NPCs.
+    let factions = match catalog.fields_by_name(
+        &install,
+        fmt_swtor::gom::known::CHR_FACTION_PACKAGES_PROTOTYPE,
+    ) {
+        Ok(fields) => fmt_swtor::gom::known::FactionTable::from_fields(&fields),
+        Err(error) => {
+            log.push(format!("factions: {error}"));
+            fmt_swtor::gom::known::FactionTable::default()
+        }
+    };
     let armory = Armory {
         player: std::sync::Mutex::new(std::collections::HashMap::new()),
         foes,
@@ -930,6 +982,9 @@ pub(crate) fn prepare_arm(
         keys,
         actions: action_table,
         catalog,
+        factions,
+        area_enemies: std::sync::Mutex::new(std::collections::HashMap::new()),
+        encounter_delays: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
@@ -2604,6 +2659,246 @@ pub(crate) fn spawn_enemy(
         max_hp / 100,
         kit.bar.len()
     ));
+}
+
+/// Computes an enemy's proximity aggro radius in centimetres from its GOM
+/// `npcAggressive` and `npcAggroPackage` fields. Returns `0` for non-aggressive
+/// or `no_aggro` enemies so they only engage when attacked or pulled by an
+/// encounter group peer.
+pub(crate) fn area_enemy_aggro_cm(npc: &fmt_swtor::gom::known::Npc) -> i32 {
+    if npc.aggressive == Some(false) {
+        return 0;
+    }
+    let metres = match npc.aggro_package.as_deref() {
+        Some(pkg) => match fmt_swtor::gom::known::aggro_radius_metres(pkg) {
+            Some(m) => m,
+            None => return 0,
+        },
+        None => fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES,
+    };
+    (metres * 100.0).round() as i32
+}
+
+/// Wires placed live area enemies to `sim::ai::Brain::swtor` once `Armory` and
+/// `Walk` are ready. Friendly NPCs are left untouched as normal `AreaNpc`
+/// entities; hostile NPCs receive a `sim::Unit`, `Brain::swtor`, `FoeWalk`,
+/// combat abilities/clips/FX/sounds, and `Body(EntityId)` on their spawned root.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arm_area_enemies(
+    mut commands: Commands,
+    mut pending: Option<ResMut<PendingAreaEnemies>>,
+    mut game: ResMut<Game>,
+    armory: Option<Res<Armory>>,
+    area: Option<Res<AreaMaterials>>,
+    mut walk: Option<ResMut<Walk>>,
+    banks: Option<Res<viewer_music::sfx::SfxBanks>>,
+    mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let Some(pending) = pending.as_deref_mut() else {
+        return;
+    };
+    if pending.queue.is_empty() {
+        return;
+    }
+    if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+        pending.queue.clear();
+        return;
+    }
+    let (Some(armory), Some(area), Some(walk)) = (armory, area, walk.as_deref_mut()) else {
+        return;
+    };
+    let install = &area.install;
+    let source = swtor_world::catalog::InstallSource {
+        catalog: &armory.catalog,
+        install,
+    };
+    let loadout = game.menu.gameplay.loadout;
+    let empire_player = swtor_world::arsenal::class_kit(
+        input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0,
+    )
+    .is_empire();
+
+    const MAX_PER_FRAME: usize = 16;
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+    let started = std::time::Instant::now();
+    let mut processed = 0usize;
+
+    while let Some((entity, spawner)) = pending.queue.pop() {
+        processed += 1;
+        if let Ok(record) = swtor_world::encounter::posted_record(&source, &spawner) {
+            let cache_key = (record.clone(), empire_player);
+            let cached = armory
+                .area_enemies
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&cache_key).cloned());
+            let spec = match cached {
+                Some(entry) => entry,
+                None => {
+                    let built = build_area_enemy_spec(
+                        install,
+                        &source,
+                        &armory,
+                        &record,
+                        empire_player,
+                        banks.as_deref(),
+                        &mut audio,
+                        &mut sounds,
+                    );
+                    if let Ok(mut map) = armory.area_enemies.lock() {
+                        map.insert(cache_key, built.clone());
+                    }
+                    built
+                }
+            };
+            if let Some(spec) = spec {
+                let g = &mut *game;
+                add_kit(&mut g.world, &spec.fight.kit);
+                let id = spawner::free_id(&g.world);
+                let at = Vec3::from(spawner.position);
+                let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
+                let mut unit = sim::Unit::new(id, spec.fight.max_hp, sim_at, true);
+                if let Some(row) = armory.tables.shield.first() {
+                    unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
+                    unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
+                }
+                unit.speed = 12;
+                let aggro_group = pending.group_for(spawner.encounter_instance);
+                let mut brain = sim::ai::Brain::swtor(
+                    sim_at,
+                    spec.fight.kit.bar.clone(),
+                    spec.reach_cm,
+                    spec.aggro_cm,
+                    aggro_group,
+                );
+                brain.chances = spec.fight.kit.chances.clone();
+                brain.thresholds = spec.fight.kit.thresholds.clone();
+                if let Some(enc) = &spawner.encounter
+                    && let Some(delay_ms) = cached_encounter_pull_delay(&armory, install, &enc.fqn)
+                {
+                    brain.pull_delay_ms = delay_ms;
+                }
+                unit.brain = Some(brain);
+                g.world.units.push(unit);
+                walk.foes.insert(
+                    id,
+                    FoeWalk {
+                        motion: viewer::collision::Motion {
+                            feet: bevy_to_area(at),
+                            ..Default::default()
+                        },
+                        moving: false,
+                    },
+                );
+                g.foe_records.insert(id, record.clone());
+                g.foe_names.insert(id, foe_label(&record));
+                g.foe_levels.insert(id, spec.fight.level);
+                let colour = Color::srgb(0.25, 0.45, 0.85);
+                let paint = materials.add(StandardMaterial {
+                    base_color: colour,
+                    ..default()
+                });
+                commands
+                    .entity(entity)
+                    .try_insert((Body(id), viewer_bodies::Tint(paint, colour)));
+                pending.armed_count += 1;
+            }
+        }
+        if processed >= MAX_PER_FRAME || started.elapsed() >= BUDGET {
+            break;
+        }
+    }
+    if pending.queue.is_empty() && pending.armed_count > 0 && !pending.logged_summary {
+        pending.logged_summary = true;
+        let line = format!(
+            "area enemies: {} live hostile NPC(s) wired to Brain::swtor ({} encounter group(s))",
+            pending.armed_count,
+            pending.encounter_groups.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_area_enemy_spec(
+    install: &tor_vfs::Install,
+    source: &swtor_world::catalog::InstallSource,
+    armory: &Armory,
+    record: &str,
+    empire_player: bool,
+    banks: Option<&viewer_music::sfx::SfxBanks>,
+    audio: &mut Assets<AudioSource>,
+    sounds: &mut viewer_music::sfx::AbilitySounds,
+) -> Option<std::sync::Arc<AreaEnemySpec>> {
+    let fields = armory.catalog.fields_by_name(install, record).ok()?;
+    let npc = fmt_swtor::gom::known::Npc::from_fields(&fields);
+    let faction_id = npc.faction?;
+    if !armory.factions.is_hostile_to(faction_id, empire_player) {
+        return None;
+    }
+    let fight = swtor_world::arsenal::npc_fight(
+        source,
+        &armory.tables,
+        &armory.keys,
+        &fields,
+        &armory.practice,
+    );
+    if fight.kit.bar.is_empty() {
+        return None;
+    }
+    let english = swtor_world::abilities::english_names(install, &fight.kit.name_refs);
+    for (def, name) in &fight.kit.abilities {
+        let label = english
+            .get(&def.id)
+            .cloned()
+            .unwrap_or_else(|| swtor_world::arsenal::display_name(name));
+        remember_name(def.id, label);
+    }
+    let weapons =
+        viewer::appearance::weapon_meshes_for_record(install, &armory.catalog, &fields, "bmf");
+    let weapon = match (&weapons.melee, &weapons.ranged) {
+        (Some(_), _) => "Saber",
+        (None, Some(path)) if path.contains("rifle") => "Rifle",
+        (None, Some(_)) => "Pistol",
+        (None, None) => "Saber",
+    };
+    if let Some(table) = &armory.actions {
+        register_kit_clips(install, &armory.catalog, source, table, &fight.kit, weapon);
+    }
+    if let Some(banks) = banks {
+        load_kit_sounds(install, source, &banks.0, audio, sounds, &fight.kit);
+    }
+    let aggro_cm = area_enemy_aggro_cm(&npc);
+    let reach_cm = swtor_world::arsenal::reach(&fight.kit);
+    Some(std::sync::Arc::new(AreaEnemySpec {
+        fight,
+        aggro_cm,
+        reach_cm,
+    }))
+}
+
+fn cached_encounter_pull_delay(
+    armory: &Armory,
+    install: &tor_vfs::Install,
+    encounter_fqn: &str,
+) -> Option<u64> {
+    if let Ok(cache) = armory.encounter_delays.lock()
+        && let Some(cached) = cache.get(encounter_fqn)
+    {
+        return *cached;
+    }
+    let delay = armory
+        .catalog
+        .fields_by_name(install, encounter_fqn)
+        .ok()
+        .and_then(|fields| fmt_swtor::gom::known::Encounter::from_fields(&fields).pull_delay_ms());
+    if let Ok(mut cache) = armory.encounter_delays.lock() {
+        cache.insert(encounter_fqn.to_string(), delay);
+    }
+    delay
 }
 
 /// An ability's sounds, as the sound banks name them: those played when it

@@ -181,6 +181,7 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         crate::scene_setup::CharacterUpscalePairs,
         crate::area_stream::PropChunks,
         crate::area_stream::PendingAreaNpcs,
+        crate::armory::PendingAreaEnemies,
         crate::area_stream::PendingAreaBuild,
         crate::area_stream::RevealArea,
         crate::area_stream::AreaChoice,

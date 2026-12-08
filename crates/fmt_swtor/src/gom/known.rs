@@ -1532,6 +1532,11 @@ pub const NPC_LOOT_PACKAGES: u64 = 0x4000_0042_956d_8c70;
 pub const CHR_SPECIES_SCALE_PROTOTYPE: &str = "chrSpeciesScalePrototype";
 pub const CHR_SPECIES_SCALE_LOOKUP: u64 = 0x4000_000b_c1a9_60b8;
 pub const CHR_SPECIES_NAME_LOOKUP: u64 = 0x4000_000b_c1a9_60b9;
+pub const CHR_FACTION_PACKAGES_PROTOTYPE: &str = "chrFactionPackagesPrototype";
+pub const CHR_FACTION_SPEC_TO_PACKAGE_MAP: u64 = 0x4000_0009_6d06_6cd8;
+pub const CHR_FACTION_REPUBLIC_ATTITUDE: u64 = 0x4000_0008_d92e_86be;
+pub const CHR_FACTION_EMPIRE_ATTITUDE: u64 = 0x4000_0008_d92e_86bf;
+pub const CBT_FACTION_STRING: u64 = 0x4000_000a_f2f8_7997;
 pub const CHR_SPEC_MELEE_DISTANCE: u64 = 0x4000_000a_1082_3b5c;
 pub const CHR_ABILITY_PACKAGE: u64 = 0x4000_000a_1d72_ea3a;
 pub const ABL_PACKAGE_ABILITIES_LIST: u64 = 0x4000_0009_f478_7f5b;
@@ -2647,7 +2652,7 @@ pub struct Npc {
     /// Maximum level when dynamic level scaling is active (`npcLevelScalingMaxLevel`).
     pub scaling_max_level: Option<i64>,
     pub toughness: Option<i64>,
-    pub faction: Option<u64>,
+    pub faction: Option<i64>,
     pub class_package: Option<u64>,
     pub ability_package: Option<u64>,
     pub movement_package: Option<String>,
@@ -2682,7 +2687,7 @@ impl Npc {
                 (NPC_LEVEL_SCALING_MIN, v) => npc.scaling_min_level = int_value(v),
                 (NPC_LEVEL_SCALING_MAX, v) => npc.scaling_max_level = int_value(v),
                 (NPC_TOUGHNESS, v) => npc.toughness = int_value(v),
-                (NPC_FACTION, v) => npc.faction = ref_id(v),
+                (NPC_FACTION, v) => npc.faction = int_value(v),
                 (NPC_CLASS_PACKAGE, v) => npc.class_package = ref_id(v),
                 (CHR_ABILITY_PACKAGE, v) => npc.ability_package = ref_id(v),
                 (NPC_MOVEMENT_PACKAGE, Value::Str(s)) => npc.movement_package = Some(s.clone()),
@@ -2769,6 +2774,103 @@ impl SpeciesTable {
         self.entries
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A faction package's attitude toward Republic or Empire player characters,
+/// read from `chrFactionPackagesPrototype` (`chrFactionPackageRepublicPCsAttitude`
+/// and `chrFactionPackageEmpirePCsAttitude`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactionAttitude {
+    /// Hostile to player characters (`Enum(2)`).
+    Hostile,
+    /// Friendly or non-hostile to player characters (`Enum(3)`).
+    Friendly,
+    /// Any other enum value.
+    Other(i64),
+}
+
+impl FactionAttitude {
+    fn from_enum(value: i64) -> Self {
+        match value {
+            2 => Self::Hostile,
+            3 => Self::Friendly,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// One faction package entry from `chrFactionPackagesPrototype`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactionPackage {
+    pub id: i64,
+    pub name: String,
+    pub republic_attitude: Option<FactionAttitude>,
+    pub empire_attitude: Option<FactionAttitude>,
+}
+
+/// Faction attitude lookup table read from `chrFactionPackagesPrototype`
+/// (`chrFactionSpecToPackageMap`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FactionTable {
+    pub packages: std::collections::HashMap<i64, FactionPackage>,
+}
+
+impl FactionTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut packages = std::collections::HashMap::new();
+        for field in &f.fields {
+            if field.id != CHR_FACTION_SPEC_TO_PACKAGE_MAP {
+                continue;
+            }
+            let Value::Map(entries) = &field.value else {
+                continue;
+            };
+            for (k, v) in entries {
+                let (Some(id), Value::Object(obj)) = (int_value(k), v) else {
+                    continue;
+                };
+                let mut name = String::new();
+                let mut republic_attitude = None;
+                let mut empire_attitude = None;
+                for sub in obj {
+                    match (sub.id, &sub.value) {
+                        (CBT_FACTION_STRING, Value::Str(s)) => name = s.clone(),
+                        (CHR_FACTION_REPUBLIC_ATTITUDE, v) => {
+                            republic_attitude = int_value(v).map(FactionAttitude::from_enum);
+                        }
+                        (CHR_FACTION_EMPIRE_ATTITUDE, v) => {
+                            empire_attitude = int_value(v).map(FactionAttitude::from_enum);
+                        }
+                        _ => {}
+                    }
+                }
+                packages.insert(
+                    id,
+                    FactionPackage {
+                        id,
+                        name,
+                        republic_attitude,
+                        empire_attitude,
+                    },
+                );
+            }
+        }
+        Self { packages }
+    }
+
+    /// Returns whether an NPC with `faction_id` is hostile to a player of the
+    /// given alignment (`empire_player == false` for Republic, `true` for Empire).
+    pub fn is_hostile_to(&self, faction_id: i64, empire_player: bool) -> bool {
+        let Some(pkg) = self.packages.get(&faction_id) else {
+            return false;
+        };
+        let attitude = if empire_player {
+            pkg.empire_attitude
+        } else {
+            pkg.republic_attitude
+        };
+        attitude == Some(FactionAttitude::Hostile)
     }
 }
 
@@ -3311,5 +3413,59 @@ mod combat_movement_tests {
         });
         assert_eq!(cos.appearance_id, Some(222));
         assert!(cos.default_active);
+    }
+
+    #[test]
+    fn reads_faction_table_and_negative_npc_faction_ids() {
+        let rep_id: i64 = 1_086_966_210_362_573_345;
+        let imp_id: i64 = -1_855_280_666_668_608_219;
+        let hostile_all: i64 = 134_927_758_664_102_568;
+        let table = FactionTable::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![fl(
+                CHR_FACTION_SPEC_TO_PACKAGE_MAP,
+                Value::Map(vec![
+                    (
+                        Value::Int(rep_id),
+                        Value::Object(vec![
+                            fl(CBT_FACTION_STRING, Value::Str("republic".into())),
+                            fl(CHR_FACTION_REPUBLIC_ATTITUDE, Value::Enum(3)),
+                            fl(CHR_FACTION_EMPIRE_ATTITUDE, Value::Enum(2)),
+                        ]),
+                    ),
+                    (
+                        Value::Int(imp_id),
+                        Value::Object(vec![
+                            fl(CBT_FACTION_STRING, Value::Str("empire".into())),
+                            fl(CHR_FACTION_REPUBLIC_ATTITUDE, Value::Enum(2)),
+                            fl(CHR_FACTION_EMPIRE_ATTITUDE, Value::Enum(3)),
+                        ]),
+                    ),
+                    (
+                        Value::Int(hostile_all),
+                        Value::Object(vec![
+                            fl(CBT_FACTION_STRING, Value::Str("hostile2_noinsta".into())),
+                            fl(CHR_FACTION_REPUBLIC_ATTITUDE, Value::Enum(2)),
+                            fl(CHR_FACTION_EMPIRE_ATTITUDE, Value::Enum(2)),
+                        ]),
+                    ),
+                ]),
+            )],
+        });
+        assert!(!table.is_hostile_to(rep_id, false));
+        assert!(table.is_hostile_to(rep_id, true));
+        assert!(table.is_hostile_to(imp_id, false));
+        assert!(!table.is_hostile_to(imp_id, true));
+        assert!(table.is_hostile_to(hostile_all, false));
+        assert!(table.is_hostile_to(hostile_all, true));
+        assert!(!table.is_hostile_to(999, false));
+
+        let npc = Npc::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![fl(NPC_FACTION, Value::Int(imp_id))],
+        });
+        assert_eq!(npc.faction, Some(imp_id));
     }
 }

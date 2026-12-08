@@ -2614,13 +2614,15 @@ pub(crate) fn show_area(
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     let mut mesh_cache = viewer_bodies::OutfitMeshCache::default();
                     let mut empty_spawners = 0;
+                    let mut pending_area_enemies: Vec<(Entity, viewer::model::Spawner)> =
+                        Vec::new();
                     for spawner in &immediate_spawners {
                         // A humanoid whose head resolves wears its whole
                         // look, skinned to its own body type and playing its
                         // idle. Anything that cannot be dressed falls back to
                         // the stand-in below.
-                        if looks
-                            && viewer_bodies::dress_area_npc_cached(
+                        if looks {
+                            match viewer_bodies::dress_area_npc_cached(
                                 &mut commands,
                                 &mut game,
                                 &install,
@@ -2636,11 +2638,20 @@ pub(crate) fn show_area(
                                 &mut meshes,
                                 &mut materials,
                                 &mut images,
-                            )
-                        {
-                            dressed += 1;
-                            heads += 1;
-                            continue;
+                            ) {
+                                viewer_bodies::DressAreaOutcome::Spawned(entity) => {
+                                    dressed += 1;
+                                    heads += 1;
+                                    pending_area_enemies.push((entity, (*spawner).clone()));
+                                    continue;
+                                }
+                                viewer_bodies::DressAreaOutcome::Deduplicated => {
+                                    dressed += 1;
+                                    heads += 1;
+                                    continue;
+                                }
+                                viewer_bodies::DressAreaOutcome::Failed => {}
+                            }
                         }
                         // A marker spawner that spawns nothing has no body
                         // in the game, so it gets no stand-in either.
@@ -2707,7 +2718,7 @@ pub(crate) fn show_area(
                             }
                             _ => animation.clone(),
                         };
-                        spawn_area_npc(
+                        let entity = spawn_area_npc(
                             &mut commands,
                             &mut meshes,
                             &mut materials,
@@ -2715,7 +2726,12 @@ pub(crate) fn show_area(
                             spawner,
                             head,
                         );
+                        pending_area_enemies.push((entity, (*spawner).clone()));
                     }
+                    commands.insert_resource(crate::armory::PendingAreaEnemies {
+                        queue: pending_area_enemies,
+                        ..Default::default()
+                    });
                     marks.mark("npc looks");
                     game.log.push(format!(
                         "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
@@ -3420,6 +3436,7 @@ pub(crate) fn stream_area_npcs(
     walk: Option<Res<Walk>>,
     camera: Query<&Transform, With<MainCamera>>,
     mut pending: Option<ResMut<PendingAreaNpcs>>,
+    mut pending_enemies: Option<ResMut<crate::armory::PendingAreaEnemies>>,
     mut speaker_aliases: Option<ResMut<SpeakerAliases>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -3566,8 +3583,8 @@ pub(crate) fn stream_area_npcs(
         if *looks_enabled && !sync_materials() && !read.contains_key(&spawner.name) {
             continue;
         }
-        let dressed = *looks_enabled
-            && viewer_bodies::dress_area_npc_cached(
+        let outcome = if *looks_enabled {
+            viewer_bodies::dress_area_npc_cached(
                 &mut commands,
                 &mut game,
                 install,
@@ -3583,16 +3600,37 @@ pub(crate) fn stream_area_npcs(
                 &mut meshes,
                 &mut materials,
                 &mut images,
-            );
-        if !dressed && !catalog.spawns_nothing(install, spawner) {
-            spawn_area_npc(
-                &mut commands,
-                &mut meshes,
-                &mut materials,
-                None,
-                spawner,
-                None,
-            );
+            )
+        } else {
+            viewer_bodies::DressAreaOutcome::Failed
+        };
+        let spawned_entity = match outcome {
+            viewer_bodies::DressAreaOutcome::Spawned(entity) => Some(entity),
+            viewer_bodies::DressAreaOutcome::Deduplicated => None,
+            viewer_bodies::DressAreaOutcome::Failed => {
+                if !catalog.spawns_nothing(install, spawner) {
+                    Some(spawn_area_npc(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        None,
+                        spawner,
+                        None,
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(entity) = spawned_entity {
+            if let Some(enemies) = pending_enemies.as_deref_mut() {
+                enemies.queue.push((entity, spawner.clone()));
+            } else {
+                commands.insert_resource(crate::armory::PendingAreaEnemies {
+                    queue: vec![(entity, spawner.clone())],
+                    ..Default::default()
+                });
+            }
         }
         to_remove.push(idx);
         if started.elapsed() >= BUDGET {
@@ -3625,7 +3663,7 @@ pub(crate) fn spawn_area_npc(
     animation: Option<std::sync::Arc<AnimationSet>>,
     spawner: &viewer::model::Spawner,
     head: Option<HeadAssets>,
-) {
+) -> Entity {
     let gold = materials.add(StandardMaterial {
         base_color: Color::srgb(0.72, 0.58, 0.3),
         metallic: 0.35,
@@ -3642,7 +3680,7 @@ pub(crate) fn spawn_area_npc(
             ))
             .id();
         attach_animated_body(commands, meshes, set, root, gold, head);
-        return;
+        return root;
     }
     let dark = materials.add(StandardMaterial {
         base_color: Color::srgb(0.12, 0.1, 0.08),
@@ -3705,7 +3743,8 @@ pub(crate) fn spawn_area_npc(
                     Transform::from_xyz(x * 2.1, 1.0, 0.0),
                 ));
             }
-        });
+        })
+        .id()
 }
 
 /// A visible placeable anchor: placeables have no stand-in body, so a

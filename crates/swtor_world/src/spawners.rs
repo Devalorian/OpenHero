@@ -35,6 +35,9 @@ pub struct Spawner {
     pub fqn: String,
     pub kind: SpawnerKind,
     pub encounter: Option<EncounterSlot>,
+    /// Parent encounter instance id in the room file when `encounter` is set,
+    /// distinguishing multiple placed instances of the same `enc.*` prototype.
+    pub encounter_instance: Option<u64>,
     pub position: [f32; 3],
     pub rotation: Quat,
 }
@@ -109,12 +112,14 @@ fn spawners_in_room_with_assets(
             .and_then(|id| objects.get(&id))
             .and_then(|parent| assets.get(&parent.asset).copied());
         let (name, fqn, encounter) = spawner_identity(path, parent_path);
+        let encounter_instance = encounter.as_ref().and_then(|_| inst.parent());
         out.push(Spawner {
             name,
             path: path.to_string(),
             fqn,
             kind,
             encounter,
+            encounter_instance,
             position: (at * GR2_TO_METRES).to_array(),
             rotation: turn,
         });

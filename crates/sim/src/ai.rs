@@ -211,6 +211,9 @@ fn turn(w: &mut World, idx: usize) {
         .and_then(|b| b.highest_threat_target(current_target, is_valid_foe))
         .or_else(|| current_target.filter(|t| is_valid_foe(*t)));
     let target = keep.or_else(|| {
+        if aggro <= 0 {
+            return None;
+        }
         w.units
             .iter()
             .filter(|u| u.alive() && u.hostile != hostile && leashed(u.position))

@@ -183,6 +183,14 @@ pub enum Resource {
 }
 
 impl ClassKit {
+    /// Whether this class belongs to the Sith Empire (otherwise Galactic Republic).
+    pub fn is_empire(self) -> bool {
+        matches!(
+            self.class,
+            "sith_warrior" | "sith_inquisitor" | "bounty_hunter" | "agent"
+        )
+    }
+
     /// The class's shared package. Its marked abilities are the ones both
     /// advanced classes get.
     pub fn base(self) -> String {

@@ -125,6 +125,7 @@ mod tests {
                 fqn: "enc.one".into(),
                 slot: "0".into(),
             }),
+            encounter_instance: None,
             position: [1.0, 2.0, 3.0],
             rotation: Quat::from_axis_degrees(V3::Y, 90.0),
         }

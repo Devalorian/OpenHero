@@ -1869,12 +1869,16 @@ pub(crate) fn step(
                     feet: bevy_to_area(to_bevy(u.position)),
                     ..Default::default()
                 };
+                fw.moving = false;
+            } else if delta.length_squared() < 1e-6 && fw.motion.grounded {
+                // Stationary grounded enemy: skip redundant capsule collision sweep.
+                fw.moving = false;
             } else {
                 collision.step(body, &mut fw.motion, bevy_to_area(delta), time.delta_secs());
+                fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 0.02;
+                let feet = area_to_bevy(fw.motion.feet);
+                u.position = viewer::from_bevy(feet).map(|x| x.round() as i32);
             }
-            fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 0.02;
-            let feet = area_to_bevy(fw.motion.feet);
-            u.position = viewer::from_bevy(feet).map(|x| x.round() as i32);
         }
     }
     let now = g.world.now;
@@ -2217,6 +2221,7 @@ pub(crate) fn sync(
             &mut Visibility,
             Option<&AnimatedBody>,
             Option<&SkinnedBody>,
+            Option<&viewer_bodies::AreaNpc>,
         ),
         Without<MainCamera>,
     >,
@@ -2268,7 +2273,7 @@ pub(crate) fn sync(
     // to re-enable `viewer::camera_view_smoothed`).
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && !filming;
-    for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
+    for (body, tint, mut t, mut vis, animated, skinned, area_npc) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
@@ -2276,7 +2281,7 @@ pub(crate) fn sync(
         // feet, where its joint blocks already carry the height. During a
         // cutscene the player stands on the stage's PC mark; otherwise the
         // area's collision places the feet.
-        let lift = if animated.is_some() || skinned.is_some() {
+        let lift = if animated.is_some() || skinned.is_some() || area_npc.is_some() {
             0.0
         } else {
             0.9

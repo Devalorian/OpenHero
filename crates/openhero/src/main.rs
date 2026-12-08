@@ -436,6 +436,7 @@ fn main() {
             animate_water,
             move_on_paths,
             stream_area_npcs,
+            armory::arm_area_enemies,
         )
             .after(sync)
             .in_set(Stage::World),

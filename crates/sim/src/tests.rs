@@ -852,6 +852,35 @@ fn encounter_group_aggro_pulls_peers_and_waits_for_pull_delay() {
 }
 
 #[test]
+fn zero_aggro_enemy_stays_passive_until_attacked() {
+    let mut w = world();
+    w.unit_mut(FOE).unwrap().position = [0, 0, 0];
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor(
+        [0, 0, 0],
+        vec![ability("t.builder")],
+        400,
+        0,
+        None,
+    ));
+    run(&mut w, 1_000);
+    assert_eq!(
+        w.unit(FOE).unwrap().target,
+        None,
+        "zero-aggro enemy must not proximity-pull even at distance 0"
+    );
+    // Attacking it adds threat and causes it to fight back.
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Target(FOE),
+        },
+    )]);
+    w.step(&[]);
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
+}
+
+#[test]
 fn a_stun_holds_the_target_and_breaks_its_cast() {
     let mut w = world();
     let mut stun = AbilityDef::instant(ability("t.stun"), 100, 400);

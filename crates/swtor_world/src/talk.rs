@@ -1028,6 +1028,7 @@ mod tests {
             fqn: "spn.location.ship.generic.c2n2".into(),
             kind: SpawnerKind::Creature,
             encounter: None,
+            encounter_instance: None,
             position: [0.0; 3],
             rotation: Quat::IDENTITY,
         };
@@ -1047,6 +1048,7 @@ mod tests {
                 fqn: encounter.into(),
                 slot: slot.into(),
             }),
+            encounter_instance: None,
             position: [0.0; 3],
             rotation: Quat::IDENTITY,
         }
@@ -1135,6 +1137,7 @@ mod tests {
             fqn: "spn.ship.dynamic".into(),
             kind: SpawnerKind::Placeable,
             encounter: None,
+            encounter_instance: None,
             position: [0.0; 3],
             rotation: Quat::IDENTITY,
         };

@@ -1399,6 +1399,18 @@ pub fn decode_look_materials(
     })
 }
 
+/// Result of attempting to dress a placed area NPC spawner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DressAreaOutcome {
+    /// A new dressed root entity was spawned.
+    Spawned(Entity),
+    /// Another spawner with the same look already stands within 1.5 m, so no
+    /// duplicate body was spawned.
+    Deduplicated,
+    /// The spawner's look could not be dressed.
+    Failed,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn dress_area_npc(
     commands: &mut Commands,
@@ -1415,7 +1427,7 @@ pub fn dress_area_npc(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> bool {
+) -> DressAreaOutcome {
     let mut mesh_cache = OutfitMeshCache::default();
     dress_area_npc_cached(
         commands,
@@ -1455,7 +1467,7 @@ pub fn dress_area_npc_cached(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> bool {
+) -> DressAreaOutcome {
     // `OPENHERO_LOOK_TIMING=1` names what one look costs, split into reading
     // its record, building its meshes and materials, and spawning it.
     let timing = std::env::var("OPENHERO_LOOK_TIMING").is_ok();
@@ -1477,7 +1489,7 @@ pub fn dress_area_npc_cached(
                     Ok(appearance) => appearance,
                     Err(e) => {
                         game.log.push(format!("look {}: {e}", spawner.name));
-                        return false;
+                        return DressAreaOutcome::Failed;
                     }
                 };
             let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
@@ -1526,7 +1538,7 @@ pub fn dress_area_npc_cached(
             "look {}: the same as {kept}, drawn once",
             spawner.name
         ));
-        return true;
+        return DressAreaOutcome::Deduplicated;
     }
     if std::env::var("OPENHERO_LOOK_TRACE").is_ok() {
         println!(
@@ -1542,7 +1554,7 @@ pub fn dress_area_npc_cached(
         );
     }
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
-        return false;
+        return DressAreaOutcome::Failed;
     };
     let built_at = std::time::Instant::now();
     let mut assets = outfit_assets_cached(
@@ -1573,7 +1585,7 @@ pub fn dress_area_npc_cached(
     if assets.parts.is_empty() {
         game.log
             .push(format!("look {}: no part could be drawn", spawner.name));
-        return false;
+        return DressAreaOutcome::Failed;
     }
     placed.push((look, at, spawner.name.clone()));
     let root = commands
@@ -1654,7 +1666,7 @@ pub fn dress_area_npc_cached(
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
-    true
+    DressAreaOutcome::Spawned(root)
 }
 
 /// The skeleton and clips for a body type, read once a run. A body type

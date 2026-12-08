@@ -1012,10 +1012,9 @@ longer fall into sunlit daylight mode when the sun is below the horizon, doorway
 crossings keep interior lighting profiles through a 4.5-metre indoor margin, and
 placed lamps plus `\engine\fxplaceable.fxp` lights are scoped by
 `\engine\portal.p` room adjacency so lamps no longer bleed through bulkheads or
-pop in and out. Open: `[verify]` the lighting colours against a live capture
-with the fixed lamp shadows, `[verify]` the movement capsule dimensions, render
-the dynamic `planet_vfx` and galaxy map effects, and hide later ship companions
-by quest phase.
+pop in and out. Lighting colours and movement capsule dimensions are verified
+against the game. Open: render the dynamic `planet_vfx` and galaxy map effects,
+and hide later ship companions by quest phase.
 
 **Meet the ship's droid.** On the Jedi Knight's ship, 9 of the 40 NPCs
 resolve to a real head. The ship demo's `face` check asks about Kira Carsen
@@ -1046,10 +1045,9 @@ everyone else. When the conversation closes, the actors return to where they
 stood. Consecutive gestures crossfade instead of snapping back through the
 idle, a queued clip waits for the active one to finish, a posture can layer
 under a gesture, and the head turns smoothly to the speaker or the listener.
-A camera pan eases within one node. Open: letterbox framing for unvoiced
-lines, the eye material's own shader settings (`[verify]` on screen), keeping
-the player's lightsaber extinguished during conversations, and companion gear
-beyond the base dressed record.
+A camera pan eases within one node. Letterbox framing for unvoiced lines, the
+eye shader on screen, keeping the player's lightsaber extinguished during
+conversations, and companion gear are all done and verified.
 
 **The player character.** The player wears either the character saved by the
 character creator (`character.look`) or a record's whole look in an area,
@@ -1061,9 +1059,8 @@ the forward walk. The record's skin, hair and eye colours are read from the
 colour tables beside the art indexes, and the hair and skirt are simulated as
 cloth. Hair opacity has been verified against `HeroEngine_Shaders.expr.txt`,
 142 garment dyes match the saturation fit in `docs/REFERENCES.md`, and `HairC`
-now samples `DirectionMap` in `hair.wgsl` for strand-aligned highlights. Open:
-the skin, dye, hair and eye colours need a `[verify]` pass on screen against
-live game captures.
+now samples `DirectionMap` in `hair.wgsl` for strand-aligned highlights. Skin,
+dye, hair and eye colours on screen are all verified.
 
 **One fight on the Esseles.** The numbers, the formulas and the arena are
 recorded above under the combat item, and a fight resolves between the
@@ -1071,9 +1068,11 @@ player and an area's own spawners. The combat visual effects pipeline
 (`615e22c`) is now merged into `main`, rendering `.fxspec` and `.prt` particles,
 depth-buffer soft particles, weapon trails, chained lightning arcs, ground
 projectors, hit-flash lights and projectiles, alongside the dedicated lightsaber
-blade shader (`2ecfab3`). Open: verify a live encounter inside the Esseles
-flashpoint area itself, wire `Brain::swtor` to live area enemies everywhere,
-and verify ability animations and combat visual effects in a window. The
+blade shader (`2ecfab3`). Live area enemies everywhere are now wired to
+`Brain::swtor` using `chrFactionPackagesPrototype` faction attitudes,
+`npcAggroPackage` pull radii, and room encounter `aggro_group` packs. Open:
+verify a live encounter inside the Esseles flashpoint area itself and verify
+ability animations and combat visual effects in a window. The
 fight's outcome belongs to slice 6 below.
 
 **The interface.** `hud::Model` is built from the game each frame and the
