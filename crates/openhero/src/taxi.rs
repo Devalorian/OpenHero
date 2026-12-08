@@ -338,37 +338,50 @@ pub(crate) struct TaxiRide {
     bank: f32,
     turn: Quat,
     started: bool,
+    /// How far back the camera rides for this taxi, once its model is in.
+    chase: f32,
     /// How far out the player had the camera before the ride.
     zoom_before: f32,
-    /// Seconds of getting in left, and, once landed, of getting out.
+    /// Seconds of getting in left (unknown until the clip is loaded), and,
+    /// once landed, of getting out.
     board: f32,
     alight: Option<f32>,
+    /// The taxi: its model and its rider's clips.
+    vehicle: swtor_world::taxi::Vehicle,
+    /// How far the taxi is parked off its route's start.
+    shift: Vec3,
     speeder: Option<Entity>,
     done: bool,
 }
 
-/// The taxi speeder SWTOR parks by its pads and flies its routes with.
-const SPEEDER: &str = "/resources/art/static/vehicle/neutral/speeder/veh_neu_taxi_air_speeder.gr2";
-/// The clips a taxi rider plays, as the game's vehicle appearance table
-/// names them for the taxi air speeder: getting in, riding, getting out.
-const BOARD: &str = "as_mount_landspeeder_enter_1";
-const RIDE: [&str; 3] = [
-    "as_mount_landspeeder_ride_idle_1",
-    "as_mount_landspeeder_ride_idle_2",
-    "as_mount_landspeeder_ride_idle_3",
-];
-const ALIGHT: &str = "as_mount_landspeeder_exit";
-/// How long getting in takes, seconds: the table's figure, which is the
-/// clip's own length. The speeder waits on the pad meanwhile.
-const BOARD_SECONDS: f32 = 2.3;
-/// The rider's origin in the speeder model drawn here, metres. The game's
-/// own taxi (`mag_taxi_airspeeder_v01`) is this model moved to put its
-/// origin here, and the rider clips carry the rider from it into the
-/// left-hand seat, so the rider's feet are put on it.
-const ORIGIN: Vec3 = Vec3::new(0.0, 0.35, -0.55);
-/// Where the getting-in clip starts the rider, from that origin: standing
-/// by the speeder's left side (its left is +X, its nose +Z).
-const BOARD_FROM: Vec3 = Vec3::new(1.93, 0.0, 0.82);
+/// The taxi when a terminal's own is not in the game's tables: the air
+/// speeder that leaves the Jedi Retreat's pad.
+fn fallback_vehicle() -> swtor_world::taxi::Vehicle {
+    swtor_world::taxi::Vehicle {
+        name: "veh.taxi.speeder_air".into(),
+        model: "/resources/art/dynamic/mag/model/mag_taxi_airspeeder_v01.gr2".into(),
+        enter: Some("as_mount_landspeeder_enter_1".into()),
+        ride: Some("as_mount_landspeeder_ride_idle".into()),
+        exit: Some("as_mount_landspeeder_exit".into()),
+    }
+}
+
+/// A clip name as the tables give it and as a body's folder may number it
+/// (`as_mount_bike_ride_idle` is `as_mount_bike_ride_idle_1` on disk).
+fn numbered(name: &str) -> Vec<String> {
+    // The numbered files first: the bare name is matched loosely, and a
+    // bike's `…_ride_idle` could find its `…_ride_idle_1_left`.
+    let mut out = Vec::new();
+    if !name.ends_with(|c: char| c.is_ascii_digit()) {
+        out.extend((1..=3).map(|n| format!("{name}_{n}")));
+    }
+    out.push(name.to_string());
+    out
+}
+
+/// How far the parked taxi eases back onto its route, metres: it parks
+/// beside the player, where its getting-in clip has them stand.
+const PARK_EASE: f32 = 10.0;
 /// How far along the route the parked speeder looks to point its nose,
 /// metres: the path's first point can sit right by the pad, any way round.
 const AIM_AHEAD: f32 = 15.0;
@@ -384,9 +397,10 @@ const BANK_PER_TURN: f32 = 0.5;
 /// pad it starts slowing, metres.
 const SPEED_UP: f32 = 2.0;
 const SLOW_DOWN: f32 = 30.0;
-/// How far back the camera rides, metres: the speeder runs five metres
-/// behind its seat.
-const CHASE: f32 = 12.0;
+/// How far back the camera rides: half again the taxi's length, and never
+/// nearer than this, metres.
+const CHASE_PER_LENGTH: f32 = 1.5;
+const CHASE_LEAST: f32 = 6.0;
 
 /// A smooth curve through `raw` (centripetal Catmull-Rom, which does not
 /// loop or overshoot where short and long steps meet), a point every two
@@ -599,8 +613,7 @@ pub(crate) fn choose(
     // The game's paths are marked smooth: the speeder flies a curve through
     // their points, not the corners between them. (Their points' own turns
     // are not used: they hold no bank, and many are left at zero.)
-    // The speeder parks beside the player, pointing where it flies first,
-    // so they stand just where getting in starts.
+    // The taxi points where it flies first.
     let mut yaw = 0.0;
     if let Some(&feet) = line.first() {
         let ahead = line
@@ -613,8 +626,13 @@ pub(crate) fn choose(
         if first.x.abs() + first.z.abs() > 1e-3 {
             yaw = first.x.atan2(first.z);
         }
-        line[0] -= Quat::from_rotation_y(yaw) * BOARD_FROM;
     }
+    // The taxi is the one that leaves from here.
+    let vehicle = taxis
+        .by_id(window.origin)
+        .and_then(|t| t.vehicle.clone())
+        .unwrap_or_else(fallback_vehicle);
+    info!("taxis: the taxi is {} ({})", vehicle.name, vehicle.model);
     let line = smooth(&line);
     let along = distances(&line);
     let start = line.first().copied().unwrap_or(landing);
@@ -630,9 +648,12 @@ pub(crate) fn choose(
         bank: 0.0,
         turn: Quat::IDENTITY,
         started: false,
+        chase: 0.0,
         zoom_before: game.zoom_target,
-        board: BOARD_SECONDS,
+        board: f32::INFINITY,
         alight: None,
+        vehicle,
+        shift: Vec3::ZERO,
         speeder: None,
         done: false,
     });
@@ -685,7 +706,7 @@ pub(crate) fn fly(
     let here = if done {
         ride.landing
     } else {
-        point_at(&ride.line, &ride.along, s)
+        point_at(&ride.line, &ride.along, s) + ride.shift * (1.0 - s / PARK_EASE).clamp(0.0, 1.0)
     };
     // Its heading is the curve's, a little ahead and behind; its nose is
     // the model's +Z (the windscreen's end).
@@ -710,11 +731,11 @@ pub(crate) fn fly(
         ride.bank += (bank - ride.bank) * (1.0 - (-3.0 * dt).exp());
         ride.pitch += (pitch - ride.pitch) * k;
     }
-    if !ride.started {
-        // The camera pulls back to see the whole speeder.
-        game.zoom_target = game.zoom_target.max(CHASE);
+    if !ride.started && ride.chase > 0.0 {
+        // The camera pulls back to see the whole taxi.
+        game.zoom_target = game.zoom_target.max(ride.chase);
+        ride.started = true;
     }
-    ride.started = true;
     if done {
         ride.pitch = 0.0;
         ride.bank = 0.0;
@@ -808,10 +829,11 @@ pub(crate) fn speeder(
             // Landed: the passenger gets out, then the speeder goes.
             None => {
                 let mut left = 0.0;
-                if let Some(body) = player.as_deref_mut() {
-                    let alight = load(body, ALIGHT);
+                let exit = ride.vehicle.exit.clone();
+                if let (Some(body), Some(exit)) = (player.as_deref_mut(), exit) {
+                    let alight = load(body, &exit);
                     info!(
-                        "taxis: getting out with {ALIGHT}: {}",
+                        "taxis: getting out with {exit}: {}",
                         if alight.is_some() {
                             "loaded"
                         } else {
@@ -844,8 +866,8 @@ pub(crate) fn speeder(
         return;
     }
     let turn = ride.turn;
-    // The model is drawn so its rider origin is where the ride is.
-    let model_at = ride.at - turn * ORIGIN;
+    // The rider's feet are on the model's origin; their clips seat them.
+    let model_at = ride.at;
     if let Some(e) = ride.speeder {
         if let Ok(mut t) = places.get_mut(e) {
             t.translation = model_at;
@@ -855,6 +877,7 @@ pub(crate) fn speeder(
     }
     let Some(mut area) = area else {
         warn!("taxis: no area materials for the speeder");
+        ride.board = 0.0;
         return;
     };
     let area = &mut *area;
@@ -867,23 +890,31 @@ pub(crate) fn speeder(
         ))
         .id();
     let model = install
-        .read(SPEEDER)
+        .read(&ride.vehicle.model)
         .and_then(Result::ok)
         .and_then(|bytes| fmt_swtor::gr2::read(&bytes).ok());
     if model.is_none() {
-        warn!("taxis: {SPEEDER} did not read");
+        warn!("taxis: {} did not read", ride.vehicle.model);
     }
-    if let Some(mut model) = model {
-        // Its collision hull is a mesh of its own, not drawn.
-        model
-            .meshes
-            .retain(|m| !m.name.to_ascii_lowercase().contains("collision"));
-        for (name, mesh) in viewer::model::meshes(&model) {
-            // As the area's props are drawn, so its glass keeps its glow.
+    if let Some(model) = model {
+        let length =
+            (model.bounds.max[2] - model.bounds.min[2]) * swtor_world::spawners::GR2_TO_METRES;
+        ride.chase = (length * CHASE_PER_LENGTH).max(CHASE_LEAST);
+        // The finest level of detail, each piece in its own material (as
+        // the area's props are drawn, so the glass keeps its glow).
+        for part in viewer::model::submeshes(&model)
+            .into_iter()
+            .filter(|p| p.lod.is_none_or(|(level, _)| level == 0))
+        {
+            let name = part.material.unwrap_or(part.name);
+            let mesh = part.mesh;
             let material = area
                 .library
                 .named(&install, &name, &mut materials, &mut images)
-                .unwrap_or_else(|| materials.add(StandardMaterial::default()));
+                .unwrap_or_else(|| {
+                    warn!("taxis: no material {name}");
+                    materials.add(StandardMaterial::default())
+                });
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(material),
@@ -901,10 +932,20 @@ pub(crate) fn speeder(
             "not found"
         }
     );
-    // The passenger gets in, then rides.
+    // The passenger gets in, if the taxi has a clip for it, then rides.
+    let mut board = 0.0;
     if let Some(body) = player.as_deref_mut() {
         let folder = body.set.folder.clone();
-        match RIDE.iter().find_map(|c| load(body, c).map(|hit| (*c, hit))) {
+        let ride_clip = ride
+            .vehicle
+            .ride
+            .as_deref()
+            .map(numbered)
+            .unwrap_or_default();
+        match ride_clip
+            .iter()
+            .find_map(|c| load(body, c).map(|hit| (c.clone(), hit)))
+        {
             Some((name, (clip, map))) => {
                 info!("taxis: passenger rides with {folder}/{name}");
                 body.cutscene_anim
@@ -912,21 +953,31 @@ pub(crate) fn speeder(
             }
             None => warn!("taxis: no riding clip for {folder}"),
         }
-        let boarding = load(body, BOARD);
-        info!(
-            "taxis: getting in with {folder}/{BOARD}: {}",
-            if boarding.is_some() {
-                "loaded"
-            } else {
-                "missing"
+        let enter = ride.vehicle.enter.clone();
+        if let Some((clip, map)) = enter.as_deref().and_then(|e| load(body, e)) {
+            info!(
+                "taxis: getting in with {folder}/{}",
+                enter.unwrap_or_default()
+            );
+            // The taxi parks so the player stands where the clip starts
+            // them: its root's first place, in centimetres, across (x, to
+            // the taxi's left) and along (y, to its nose) from its origin.
+            if let Some(root) = clip
+                .bones
+                .iter()
+                .position(|b| b.name.as_deref() == Some("Root"))
+            {
+                let t = clip.pose_at(0.0)[root].1;
+                let from = Vec3::new(t.x, 0.0, t.y) / 100.0;
+                ride.shift = -(Quat::from_rotation_y(ride.yaw) * from);
             }
-        );
-        if let Some((clip, map)) = boarding {
+            board = clip.length;
             let mut getting_in = viewer_bodies::ActiveGesture::new(clip, map, 0.0, false);
             getting_in.weight = 1.0;
             body.cutscene_anim.play(getting_in);
         }
     }
+    ride.board = board;
 }
 
 #[cfg(test)]

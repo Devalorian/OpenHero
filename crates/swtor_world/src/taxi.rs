@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::known::TaxiRecord;
 
 use crate::catalog::{PrototypeCatalog, as_id, field};
@@ -15,6 +16,34 @@ use crate::catalog::{PrototypeCatalog, as_id, field};
 /// A map note template's terminal (`mpn.….taxi.jeditemple` names
 /// `tax.tython.poi_jedi_temple`).
 const MPN_TAXI: u64 = 0x4000_0030_6768_8080;
+
+/// A terminal's vehicle: a key of `spnVehicleProtoData`.
+const TAX_VEHICLE: u64 = 0x4000_001c_c29b_7480;
+/// A vehicle's name (`veh.taxi.speeder_bike`) and its appearance: a key of
+/// `vehAppearanceProtoData`.
+const VEH_NAME: u64 = 0x4000_000b_7f53_df1e;
+const VEH_APPEARANCE: u64 = 0x4000_0007_ca75_b6c0;
+/// An appearance's model (a `.mag` spec or a `.gr2`) and the clips its
+/// rider plays getting on, riding and getting off.
+const APP_MODEL: u64 = 0x4000_000a_246c_3181;
+const APP_ENTER: u64 = 0x4000_000a_2bc8_a758;
+const APP_RIDE: u64 = 0x4000_000a_2bc8_a759;
+const APP_EXIT: u64 = 0x4000_000a_2bc8_a75b;
+
+/// What a terminal's taxi is: its model and its rider's clips, as the
+/// game's vehicle tables give them. On Tython the Jedi Retreat's is the
+/// air speeder and the rest are speeder bikes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vehicle {
+    /// `veh.taxi.speeder_bike`.
+    pub name: String,
+    /// The model's install path (`/resources/art/dynamic/mag/model/….gr2`).
+    pub model: String,
+    /// Clip names, without the `_1` a body's folder may add.
+    pub enter: Option<String>,
+    pub ride: Option<String>,
+    pub exit: Option<String>,
+}
 
 /// One taxi terminal: where its pad's map note is, what it is called, and
 /// where it flies.
@@ -31,6 +60,8 @@ pub struct Terminal {
     pub routes: Vec<Route>,
     /// The area path a taxi lands along here (`pth.….taxi.arrival_*`).
     pub arrival: Option<String>,
+    /// The taxi that leaves from here.
+    pub vehicle: Option<Vehicle>,
 }
 
 /// One flight from a terminal.
@@ -70,6 +101,11 @@ pub fn terminals(
         .and_then(|bytes| fmt_swtor::stb::read(bytes).ok())
         .unwrap_or_default();
     let mut out: Vec<Terminal> = Vec::new();
+    let vehicles = catalog.fields_by_name(install, "spnVehicleProtoData").ok();
+    let looks = catalog
+        .fields_by_name(install, "vehAppearanceProtoData")
+        .ok();
+    let mut known: HashMap<i64, Option<Vehicle>> = HashMap::new();
     for note in &notes {
         let (Some(at), Some(template)) = (note.position, note.template_fqn.as_deref()) else {
             continue;
@@ -86,10 +122,10 @@ pub fn terminals(
         if out.iter().any(|t| t.id == id) {
             continue;
         }
-        let Ok((record, tax)) = catalog.fields_and_name_by_id(install, id) else {
+        let Ok((record, tax_fields)) = catalog.fields_and_name_by_id(install, id) else {
             continue;
         };
-        let tax = TaxiRecord::from_fields(&tax);
+        let tax = TaxiRecord::from_fields(&tax_fields);
         let name = tax
             .name_id
             .and_then(|n| u64::try_from(n).ok())
@@ -100,11 +136,19 @@ pub fn terminals(
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| words(&record));
+        let vehicle = match field(&tax_fields, TAX_VEHICLE) {
+            Some(Value::Int(key)) => known
+                .entry(*key)
+                .or_insert_with(|| vehicle(install, vehicles.as_ref()?, looks.as_ref()?, *key))
+                .clone(),
+            _ => None,
+        };
         out.push(Terminal {
             id,
             record,
             name,
             at,
+            vehicle,
             arrival: tax.arrival_point.clone(),
             routes: tax
                 .routes
@@ -121,6 +165,78 @@ pub fn terminals(
         });
     }
     out
+}
+
+/// The entry under `key` in a table record: its maps are keyed by signed
+/// ids.
+fn table_entry(table: &Fields, key: i64) -> Option<&[fmt_swtor::gom::fields::Field]> {
+    table.fields.iter().find_map(|f| match &f.value {
+        Value::Map(entries) => entries.iter().find_map(|(k, v)| match (k, v) {
+            (Value::Int(k), Value::Object(fields)) if *k == key => Some(fields.as_slice()),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
+fn text_of(fields: &[fmt_swtor::gom::fields::Field], id: u64) -> Option<String> {
+    fields
+        .iter()
+        .find(|f| f.id == id)
+        .and_then(|f| match &f.value {
+            Value::Str(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        })
+}
+
+/// A vehicle by its `spnVehicleProtoData` key, through its appearance to
+/// its model and rider clips.
+fn vehicle(
+    install: &tor_vfs::Install,
+    vehicles: &Fields,
+    looks: &Fields,
+    key: i64,
+) -> Option<Vehicle> {
+    let veh = table_entry(vehicles, key)?;
+    let name = text_of(veh, VEH_NAME).unwrap_or_default();
+    let look = veh
+        .iter()
+        .find(|f| f.id == VEH_APPEARANCE)
+        .and_then(|f| match f.value {
+            Value::Int(k) => Some(k),
+            _ => None,
+        })?;
+    let look = table_entry(looks, look)?;
+    let model = model_path(install, &text_of(look, APP_MODEL)?)?;
+    Some(Vehicle {
+        name,
+        model,
+        enter: text_of(look, APP_ENTER),
+        ride: text_of(look, APP_RIDE),
+        exit: text_of(look, APP_EXIT),
+    })
+}
+
+/// An appearance's model as an install path: a `.gr2` as it is, and a
+/// `.mag` spec by the mesh it names (`Mesh=art\dynamic\mag\model\….gr2`).
+fn model_path(install: &tor_vfs::Install, named: &str) -> Option<String> {
+    let path = |p: &str| {
+        let p = p.trim().replace('\\', "/").to_ascii_lowercase();
+        let p = p.trim_start_matches('/');
+        if p.starts_with("resources/") {
+            format!("/{p}")
+        } else {
+            format!("/resources/{p}")
+        }
+    };
+    let file = path(named);
+    if file.ends_with(".gr2") {
+        return Some(file);
+    }
+    let spec = install.read(&file)?.ok()?;
+    String::from_utf8_lossy(&spec)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Mesh=").map(path))
 }
 
 /// The `mpn.*` record a map note's template file names:
@@ -215,6 +331,7 @@ mod tests {
             name: String::new(),
             at: [0.0; 3],
             arrival: None,
+            vehicle: None,
             routes: routes
                 .iter()
                 .map(|&(to, cost)| Route {
