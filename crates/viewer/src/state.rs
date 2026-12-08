@@ -42,6 +42,9 @@ pub struct Game {
     pub holster: bool,
     /// The sit key was pressed (SWTOR's X): sit down, or stand up.
     pub sit: bool,
+    /// The player left the conversation part way (Escape), rather than
+    /// playing it to its end: it does not count as spoken to.
+    pub talk_left: bool,
     /// Escape was pressed with the SWTOR HUD up: it closes a window, clears
     /// the target or opens the game options, in that order.
     pub escape: bool,

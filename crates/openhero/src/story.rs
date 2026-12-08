@@ -428,21 +428,21 @@ pub(crate) fn play_intro(
         }
     }
     let from = game.log.len();
-    viewer_talk::open_npc_conversation_with(
+    let intro = Intro {
+        npc: npc.name.clone(),
+        conversation: run.start.conversation.clone(),
+        node: run.start.node,
+    };
+    open_intro(
         &mut game,
-        &npc.name,
-        Some(&run.start.conversation),
+        &intro,
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
-    // From the intro's own start node.
-    if let Some(talk) = game.talk.as_mut()
-        && talk.walk.at != Some(run.start.node)
-        && talk.walk.conversation.resolve(run.start.node).is_some()
+    if game.talk.is_some()
+        && let Ok(mut held) = INTRO.lock()
     {
-        let (class, female) = (talk.class.clone(), talk.female);
-        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), run.start.node);
-        talk.walk.skip_silent_routing(&class, female);
+        *held = Some(intro);
     }
     for line in &game.log[from..] {
         info!("story intro: {line}");
@@ -455,6 +455,64 @@ pub(crate) fn play_intro(
         None => info!("story intro: {} did not open", run.start.conversation),
     }
     commands.remove_resource::<StoryRun>();
+}
+
+/// A class story's intro: its NPC, its conversation and the node it starts
+/// from. Kept from when it opens until it is played to its end, so leaving
+/// it part way (Escape) and talking to the NPC again starts it over.
+#[derive(Clone)]
+struct Intro {
+    npc: String,
+    conversation: String,
+    node: i64,
+}
+
+static INTRO: Mutex<Option<Intro>> = Mutex::new(None);
+
+/// Opens `intro`'s conversation with its NPC from the intro's own start
+/// node.
+fn open_intro(
+    game: &mut Game,
+    intro: &Intro,
+    install: Option<&tor_vfs::Install>,
+    catalog: Option<&viewer::talk::PrototypeCatalog>,
+) {
+    viewer_talk::open_npc_conversation_with(
+        game,
+        &intro.npc,
+        Some(&intro.conversation),
+        install,
+        catalog,
+    );
+    if let Some(talk) = game.talk.as_mut()
+        && talk.walk.at != Some(intro.node)
+        && talk.walk.conversation.resolve(intro.node).is_some()
+    {
+        let (class, female) = (talk.class.clone(), talk.female);
+        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), intro.node);
+        talk.walk.skip_silent_routing(&class, female);
+    }
+}
+
+/// Starts the story intro over when the player talks to its NPC after
+/// leaving it part way. Whether it did.
+pub(crate) fn reopen_intro(
+    game: &mut Game,
+    npc: &str,
+    install: Option<&tor_vfs::Install>,
+    catalog: Option<&viewer::talk::PrototypeCatalog>,
+) -> bool {
+    let Some(intro) = INTRO
+        .lock()
+        .ok()
+        .and_then(|i| i.clone())
+        .filter(|i| i.npc == npc)
+    else {
+        return false;
+    };
+    open_intro(game, &intro, install, catalog);
+    info!("story intro: {} again, from the start", intro.conversation);
+    game.talk.is_some()
 }
 
 /// Applies what each conversation node does to the quest log as it plays,
@@ -470,7 +528,24 @@ pub(crate) fn follow_conversations(
     let install = shared_install.as_deref().map(|s| s.0.clone());
     let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
     let Some(talk) = game.talk.as_mut() else {
-        // Closed since last frame: the NPC's "speak to" task.
+        // Left part way: not spoken to, and a story intro starts over the
+        // next time.
+        if std::mem::take(&mut game.talk_left) {
+            *talking_to = None;
+            return;
+        }
+        // Played to its end: the NPC's "speak to" task, and the intro is
+        // over.
+        if let Some(Some(record)) = talking_to.as_ref()
+            && let Ok(mut intro) = INTRO.lock()
+            && intro.as_ref().is_some_and(|i| {
+                game.npcs
+                    .iter()
+                    .any(|n| n.name == i.npc && &n.record == record)
+            })
+        {
+            *intro = None;
+        }
         if let Some(Some(npc)) = talking_to.take() {
             crate::tick_missions(
                 &mut game,

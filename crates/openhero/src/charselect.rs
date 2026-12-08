@@ -1439,8 +1439,14 @@ pub(crate) fn script(
         // HUD's movie too, as a real one does.
         "keypress" => {
             if let Some(g) = game.as_mut() {
-                g.mapper.press(input::Source::Key(arg.to_string()));
-                g.mapper.release(input::Source::Key(arg.to_string()));
+                // In a conversation Escape leaves it, as `read_input` does.
+                if arg == "Escape" && g.talk.is_some() {
+                    g.talk = None;
+                    g.talk_left = true;
+                } else {
+                    g.mapper.press(input::Source::Key(arg.to_string()));
+                    g.mapper.release(input::Source::Key(arg.to_string()));
+                }
             }
             if arg == "Escape" {
                 let key = flash_hud::KeyDescriptor {

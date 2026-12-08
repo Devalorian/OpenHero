@@ -98,6 +98,7 @@ pub(crate) fn read_input(
         let closed = talk_input(t, &keys, &pads);
         if closed || keys.just_pressed(KeyCode::Escape) {
             g.talk = None;
+            g.talk_left = true;
         }
         return;
     }
@@ -1292,6 +1293,16 @@ pub(crate) fn interact(
     let Some(npc) = near_npc(&game).cloned() else {
         return;
     };
+    // A story intro the player left part way starts over from its
+    // beginning, as SWTOR's do.
+    if story::reopen_intro(
+        &mut game,
+        &npc.name,
+        shared_install.as_deref().map(|s| &*s.0),
+        shared_catalog.as_deref().map(|c| &*c.0),
+    ) {
+        return;
+    }
     // The conversation starts from the mission's step before the talk counts:
     // a "speak to" task ticks when it closes (`story::follow_conversations`),
     // or now when there is nothing to say.
