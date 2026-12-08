@@ -840,12 +840,19 @@ pub(crate) fn click_target(
         || g.creating
     {
         g.hover = None;
+        set_hovered(None);
         return;
     }
     let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    // A test script's pointer (`mouse:x,y`), as a fraction of the window.
+    let scripted = SCRIPT_POINTER
+        .lock()
+        .ok()
+        .and_then(|p| *p)
+        .map(|f| f * Vec2::new(window.width(), window.height()));
+    let Some(cursor) = scripted.or_else(|| window.cursor_position()) else {
         return;
     };
     let Ok(ray) = camera.viewport_to_world(at, cursor) else {
@@ -935,6 +942,7 @@ pub(crate) fn click_target(
 
     // Update contextual mouseover cursor hover state every frame.
     let player_pos = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+    set_hovered(best.map(|(_, _, pick)| pick));
     g.hover = best.map(|(_, _, pick)| match pick {
         Pick::Unit(id) => {
             let pos = g
@@ -1109,8 +1117,27 @@ pub(crate) fn click_target(
     }
 }
 
+/// Where a test script puts the pointer for hovering, as a fraction of the
+/// window (`OPENHERO_CHARSELECT_SCRIPT`'s `mouse:x,y`), without moving the
+/// real one.
+pub(crate) static SCRIPT_POINTER: std::sync::Mutex<Option<Vec2>> = std::sync::Mutex::new(None);
+
+/// What the mouse is over, for the hover glow (`hover_glow`).
+static HOVERED: std::sync::Mutex<Option<Pick>> = std::sync::Mutex::new(None);
+
+fn set_hovered(pick: Option<Pick>) {
+    if let Ok(mut h) = HOVERED.lock() {
+        *h = pick;
+    }
+}
+
+/// What the mouse is over now.
+pub(crate) fn hovered() -> Option<Pick> {
+    HOVERED.lock().ok().and_then(|h| *h)
+}
+
 /// What a click picked.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Pick {
     Unit(EntityId),
     Corpse(EntityId),

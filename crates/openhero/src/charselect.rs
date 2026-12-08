@@ -1434,6 +1434,20 @@ pub(crate) fn script(
         }
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
+        // `mouse:x,y`: the game's hover pointer at that fraction of the
+        // window (the real one does not move).
+        "mouse" => {
+            let v: Vec<f32> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if let [x, y] = v[..]
+                && let Ok(mut p) = crate::combat_input::SCRIPT_POINTER.lock()
+            {
+                *p = Some(Vec2::new(x, y));
+            }
+            *until = now + 0.5;
+        }
         // `keypress:KeyZ`: a key pressed and let go in the game, through
         // the player's key bindings (Bevy's key names). Escape reaches the
         // HUD's movie too, as a real one does.
