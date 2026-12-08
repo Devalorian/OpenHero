@@ -5395,17 +5395,18 @@ mod gait_tests {
                 root_motion: Default::default(),
             })
         };
+        let crossfade = viewer::tune::Animation::current().gesture_crossfade;
         let mut anim = CutsceneAnim::default();
         anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
-        // After 0.45 s the first gesture reaches full weight.
-        anim.step(0.45);
+        // After one full crossfade the first gesture reaches full weight.
+        anim.step(crossfade);
         assert!((anim.gesture.as_ref().unwrap().weight - 1.0).abs() < 1e-4);
 
         // Starting a second gesture moves the first to `outgoing` so total
         // gesture weight stays at 1.0 across the crossfade (zero snap to idle).
         anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
         assert!(anim.outgoing.is_some());
-        let steps = (viewer::tune::Animation::current().gesture_crossfade / 0.05).round() as usize;
+        let steps = (crossfade / 0.05).round() as usize;
         for _ in 0..steps {
             anim.step(0.05);
             let w_out = anim.outgoing.as_ref().map_or(0.0, |g| g.weight);
