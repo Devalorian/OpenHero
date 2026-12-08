@@ -215,43 +215,60 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
     out
 }
 
-/// A colour map scaled so that its average becomes `colour`: the skin a
-/// record's colour slot names, over the neutral map the art ships. Scaling
-/// keeps the map's own work (shading, lips, eyes), which painting it flat
-/// would throw away. The average and the scaling are in linear light, so the
-/// map's own contrast survives the way it does in the game. [verify] the game
-/// shifts hue and saturation rather than scaling, and how much of the map it
-/// counts as skin.
+/// A colour map painted in `colour`: the skin a record's colour slot names,
+/// over the neutral map the art ships. Each texel keeps its own lightness
+/// against the map's average (shading, creases, lips stay where they were)
+/// and its own small step of colour away from that average, but the colour
+/// it steps from is the skin's. The game's palettes turn a map's hue to the
+/// chosen one rather than scaling each channel, and scaling did not: a teal
+/// Twi'lek's blue channel was multiplied fourfold, so the lighter lekku part
+/// of the map went pale blue-white while the face stayed green. All of it is
+/// in linear light, so the map's contrast survives the way it does in the
+/// game. [verify] how much of the map the game counts as skin.
 pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
+    // Rec. 709 luminance weights, for linear light.
+    const WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
     let texels = (map.width as usize) * (map.height as usize);
     let mut rgba = map.rgba.clone();
     if texels > 0 && rgba.len() >= texels * 4 {
-        // The map's own average is the tone the file was painted in, so the
-        // ratio to the chosen colour is the tint.
-        // Counted per byte value, then summed: the same mean as adding
-        // every texel, and a byte maps to one output per channel, so the
-        // tint is three 256-entry tables (a 1024 x 1024 head took ~11 ms
-        // converting each texel).
-        let mut counts = [[0u32; 256]; 3];
+        let luminance = |c: [f32; 3]| c[0] * WEIGHTS[0] + c[1] * WEIGHTS[1] + c[2] * WEIGHTS[2];
+        // The tone the file was painted in: its average colour, and that
+        // colour with its lightness taken out.
+        let mut sum = [0.0f64; 3];
         for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
             for axis in 0..3 {
-                counts[axis][pixel[axis] as usize] += 1;
+                sum[axis] += f64::from(to_linear(pixel[axis]));
             }
         }
-        let mut table = [[0u8; 256]; 3];
-        for axis in 0..3 {
-            let sum: f64 = (0..256)
-                .map(|b| f64::from(counts[axis][b]) * f64::from(to_linear(b as u8)))
-                .sum();
-            let mean = (sum as f32 / texels as f32).max(0.0001);
-            let scale = (to_linear(colour[axis]) / mean).clamp(0.05, 20.0);
-            for (b, out) in table[axis].iter_mut().enumerate() {
-                *out = to_srgb(to_linear(b as u8) * scale);
-            }
-        }
+        let mean = sum.map(|s| (s / texels as f64) as f32);
+        let mean_light = luminance(mean).max(0.0001);
+        let mean_hue = mean.map(|c| c / mean_light);
+        let target = colour.map(to_linear);
+        let target_light = luminance(target).max(0.0001);
+        let target_hue = target.map(|c| c / target_light);
+        let lighten = target_light / mean_light;
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
+            let here = [
+                to_linear(pixel[0]),
+                to_linear(pixel[1]),
+                to_linear(pixel[2]),
+            ];
+            let light = luminance(here);
+            let mut out = [0.0f32; 3];
+            if light > 0.0 {
+                for axis in 0..3 {
+                    let step = here[axis] / light - mean_hue[axis];
+                    out[axis] = ((target_hue[axis] + step) * light * lighten).max(0.0);
+                }
+            }
+            // Past full on one channel, the whole colour is dimmed rather
+            // than that channel cut, which would turn its hue.
+            let top = out[0].max(out[1]).max(out[2]);
+            if top > 1.0 {
+                out = out.map(|c| c / top);
+            }
             for axis in 0..3 {
-                pixel[axis] = table[axis][pixel[axis] as usize];
+                pixel[axis] = to_srgb(out[axis]);
             }
         }
     }
@@ -2523,12 +2540,41 @@ mod tests {
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
         };
         let tinted = tinted_skin(&map, [136, 115, 108]);
-        // The average was (150, 120, 105), so the tint is a little darker; it
-        // is measured and applied in linear light, and the dark texel keeps
-        // its place below the light one.
-        assert_eq!(tinted.rgba[..4], [170, 144, 135, 255]);
-        assert_eq!(tinted.rgba[4..], [84, 71, 67, 255]);
+        let light = |at: usize| {
+            let p = &tinted.rgba[at..at + 3];
+            0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2])
+        };
+        assert!(light(4) < light(0) * 0.3, "the dark texel stays well below the light one");
+        assert_eq!(tinted.rgba[3], 255);
         assert_eq!((tinted.width, tinted.height), (2, 1));
+        // A map in one tone becomes the chosen colour itself.
+        let flat = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![190, 160, 90, 255],
+        };
+        let painted = tinted_skin(&flat, [63, 106, 109]);
+        for (got, want) in painted.rgba[..3].iter().zip([63u8, 106, 109]) {
+            assert!(got.abs_diff(want) <= 1, "{:?}", &painted.rgba[..3]);
+        }
+    }
+
+    #[test]
+    fn a_lighter_part_of_a_skin_map_keeps_the_skins_hue() {
+        // A Twi'lek's map: the face in a warm tone, the lekku lighter and a
+        // little paler. Painted teal, the lekku must come out a lighter teal,
+        // not the blue-white that scaling each channel gave.
+        let map = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![190, 150, 70, 255, 230, 215, 150, 255],
+        };
+        let tinted = tinted_skin(&map, [63, 106, 109]);
+        let [r, g, b] = [tinted.rgba[4], tinted.rgba[5], tinted.rgba[6]];
+        assert!(r < g && r < b, "lekku stay teal: {r} {g} {b}");
+        assert!(b <= g + 25, "lekku do not swing blue: {r} {g} {b}");
+        let face = &tinted.rgba[..3];
+        assert!(face[0] < face[1], "the face is teal too: {face:?}");
     }
 
     #[test]
