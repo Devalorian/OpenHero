@@ -110,6 +110,17 @@ impl Taxis {
     fn known(&self, t: &Terminal) -> bool {
         self.discovered.contains(&t.record)
     }
+
+    /// Whether the character can fly from `from` to `t`: they have been
+    /// there, or it is a free flight from here. A free flight is a starting
+    /// shuttle (Tython's Jedi Retreat hangar and Gnarls Outpost, both
+    /// ways), flown before the character has been anywhere.
+    fn open_to(&self, from: u64, t: &Terminal) -> bool {
+        self.known(t)
+            || self
+                .by_id(from)
+                .is_some_and(|f| f.routes.iter().any(|r| r.to == t.id && r.cost == 0))
+    }
 }
 
 /// A terminal's pad, in metres.
@@ -289,7 +300,9 @@ pub(crate) fn open(
             (TERMINAL_ORIGIN, 0)
         } else {
             match &legs {
-                Some(legs) if taxis.known(t) => (TERMINAL_CONNECTED, fare(&taxis.terminals, legs)),
+                Some(legs) if taxis.open_to(origin.id, t) => {
+                    (TERMINAL_CONNECTED, fare(&taxis.terminals, legs))
+                }
                 _ => (TERMINAL_DISCONNECTED, 0),
             }
         };
@@ -604,9 +617,10 @@ pub(crate) fn choose(
     else {
         return;
     };
-    let Some(legs) = route(&taxis.terminals, window.origin, to.id).filter(|_| taxis.known(&to))
+    let Some(legs) =
+        route(&taxis.terminals, window.origin, to.id).filter(|_| taxis.open_to(window.origin, &to))
     else {
-        let line = if taxis.known(&to) {
+        let line = if taxis.open_to(window.origin, &to) {
             "This taxi does not connect to this destination."
         } else {
             "You have not discovered that taxi terminal yet."
