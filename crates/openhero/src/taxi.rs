@@ -75,6 +75,9 @@ pub(crate) struct Taxis {
     discovered: HashSet<String>,
     /// For whom `discovered` was read.
     toon: Option<u32>,
+    /// The character has no taxi record yet: the terminal they first
+    /// arrive at is theirs, as a new character's starting outpost is.
+    fresh: bool,
     credits: i64,
 }
 
@@ -85,6 +88,7 @@ impl Default for Taxis {
             terminals: Vec::new(),
             discovered: HashSet::new(),
             toon: None,
+            fresh: false,
             credits: START_CREDITS,
         }
     }
@@ -138,6 +142,7 @@ fn save_discovered(taxis: &Taxis) {
 /// Reads the area's network when the area changes, and the character's
 /// found terminals when the character does; finds the terminals the player
 /// walks up to.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track(
     mut taxis: ResMut<Taxis>,
     mut game: ResMut<Game>,
@@ -147,12 +152,14 @@ pub(crate) fn track(
     walk: Option<Res<viewer::Walk>>,
     time: Res<Time>,
     mut last: Local<f32>,
+    loading: Query<(), With<crate::LoadingScreen>>,
 ) {
     let toon = crate::story::current_toon();
     if taxis.toon != toon || (taxis.discovered.is_empty() && taxis.toon.is_none()) {
         taxis.toon = toon;
-        taxis.discovered = discovered_path(toon)
-            .and_then(|p| std::fs::read_to_string(p).ok())
+        let saved = discovered_path(toon).and_then(|p| std::fs::read_to_string(p).ok());
+        taxis.fresh = toon.is_some() && saved.is_none();
+        taxis.discovered = saved
             .map(|text| {
                 text.lines()
                     .map(str::trim)
@@ -176,13 +183,27 @@ pub(crate) fn track(
             );
         }
     }
-    if time.elapsed_secs() - *last < 0.5 {
+    // Nothing is found until the area is up and the player stands in it.
+    if time.elapsed_secs() - *last < 0.5 || !loading.is_empty() {
         return;
     }
     *last = time.elapsed_secs();
     let Some(feet) = walk.and_then(|w| w.feet(&game.world)) else {
         return;
     };
+    // A new character starts with the terminal nearest where they arrive.
+    if taxis.fresh && !taxis.terminals.is_empty() {
+        taxis.fresh = false;
+        if let Some(first) = taxis
+            .terminals
+            .iter()
+            .min_by(|a, b| pad(a).distance(feet).total_cmp(&pad(b).distance(feet)))
+            .map(|t| t.record.clone())
+        {
+            taxis.discovered.insert(first);
+            save_discovered(&taxis);
+        }
+    }
     let found: Vec<String> = taxis
         .terminals
         .iter()
@@ -286,8 +307,10 @@ pub(crate) fn open(
                 Value::String(String::new()),
             ],
         );
-        // The way there, terminal by terminal, for the window's route line.
+        // The way there, terminal by terminal, for the window's route line:
+        // none to a terminal the character cannot fly to yet.
         let line: Vec<Value> = legs
+            .filter(|_| kind == TERMINAL_CONNECTED)
             .unwrap_or_default()
             .iter()
             .map(|id| Value::Number(taxis.ui_id(*id)))
@@ -510,6 +533,40 @@ fn path_points(paths: &[fmt_swtor::area::Path], name: &str, reversed: bool) -> O
     (pts.len() >= 2).then_some(pts)
 }
 
+/// How long a refusal stays on screen, in seconds.
+const NOTICE_SECONDS: f32 = 3.0;
+
+/// A refusal shown across the top of the screen, as the game shows its
+/// errors, until it fades.
+#[derive(Resource)]
+pub(crate) struct Notice {
+    text: String,
+    left: f32,
+}
+
+/// The text node a [`Notice`] is drawn in.
+#[derive(Component)]
+pub(crate) struct NoticeText;
+
+/// A flight the window cannot make: on screen and in chat.
+fn refuse(commands: &mut Commands, game: &mut Game, overlay: Option<&Overlay>, line: &str) {
+    commands.insert_resource(Notice {
+        text: line.to_string(),
+        left: NOTICE_SECONDS,
+    });
+    if let Some(o) = overlay {
+        o.thread.invoke(
+            "addChatMessage",
+            vec![
+                Value::Number(0.0),
+                Value::Number(f64::from(0xFF4444_u32)),
+                Value::String(line.to_string()),
+            ],
+        );
+    }
+    game.log.push(line.to_string());
+}
+
 /// Acts on the window: a clicked terminal is paid for and flown to; a
 /// closed window goes.
 pub(crate) fn choose(
@@ -549,13 +606,17 @@ pub(crate) fn choose(
     };
     let Some(legs) = route(&taxis.terminals, window.origin, to.id).filter(|_| taxis.known(&to))
     else {
-        game.log
-            .push("This taxi does not connect to this destination.".into());
+        let line = if taxis.known(&to) {
+            "This taxi does not connect to this destination."
+        } else {
+            "You have not discovered that taxi terminal yet."
+        };
+        refuse(&mut commands, &mut game, overlay.as_deref(), line);
         return;
     };
     let cost = fare(&taxis.terminals, &legs);
     if cost > taxis.credits {
-        game.log.push("Insufficient Credits".into());
+        refuse(&mut commands, &mut game, overlay.as_deref(), "Insufficient Credits");
         return;
     }
     taxis.credits -= cost;
@@ -1034,4 +1095,55 @@ pub(crate) fn lean(
     if let Some((_, mut t)) = bodies.iter_mut().find(|(b, _)| b.0 == sim::demo::PLAYER) {
         t.rotation = ride.turn;
     }
+}
+
+/// Draws the [`Notice`], above the HUD and its windows, fading over its
+/// last second.
+pub(crate) fn notice(
+    mut commands: Commands,
+    notice: Option<ResMut<Notice>>,
+    mut shown: Query<(Entity, &mut Text, &mut TextColor), With<NoticeText>>,
+    time: Res<Time>,
+) {
+    let Some(mut notice) = notice else {
+        for (e, _, _) in &shown {
+            commands.entity(e).despawn();
+        }
+        return;
+    };
+    notice.left -= time.delta_secs();
+    if notice.left <= 0.0 {
+        commands.remove_resource::<Notice>();
+        return;
+    }
+    let colour = Color::srgba(1.0, 0.3, 0.25, notice.left.min(1.0));
+    if let Some((_, mut text, mut tint)) = shown.iter_mut().next() {
+        if text.0 != notice.text {
+            text.0.clone_from(&notice.text);
+        }
+        tint.0 = colour;
+        return;
+    }
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Percent(18.0),
+            width: Val::Percent(100.0),
+            ..default()
+        },
+        Text::new(notice.text.clone()),
+        TextFont {
+            font_size: FontSize::Px(24.0),
+            ..default()
+        },
+        TextLayout::justify(Justify::Center),
+        TextColor(colour),
+        TextShadow {
+            offset: Vec2::new(1.5, 1.5),
+            color: Color::BLACK,
+        },
+        // Above the HUD (-1) and its windows.
+        GlobalZIndex(5),
+        NoticeText,
+    ));
 }
