@@ -463,11 +463,7 @@ pub fn step_fx(
             [1.0, 1.0, 1.0, 1.0]
         };
         beam.jolt_timer += dt;
-        let rebuild_interval = if beam.eval_random_width_per_frame && beam.random_width_percent > 0.0 {
-            beam.cpoint_recreate_time.min(0.033)
-        } else {
-            beam.cpoint_recreate_time
-        };
+        let rebuild_interval = beam.cpoint_recreate_time.max(0.05);
         let regen = beam.jolt_timer >= rebuild_interval;
         if regen {
             beam.jolt_timer = 0.0;
@@ -528,7 +524,11 @@ pub fn step_fx(
             b.cpoint_simulation_influence.as_ref(),
             b.cpoint_rotate_deg_per_sec,
             b.eval_cpoint_rotate_per_frame,
-            b.random_width_percent,
+            if b.eval_random_width_per_frame {
+                b.random_width_percent
+            } else {
+                0.0
+            },
             b.color.as_ref(),
             b.color_ramp_start,
             b.color_range,

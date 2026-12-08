@@ -76,7 +76,12 @@ impl FxTextureCache {
                         px[0] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                         px[1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
                         px[2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        let src_a = if has_alpha { px[3] as f32 / 255.0 } else { lum };
+                        let dark_fade = (lum * 4.0).clamp(0.0, 1.0);
+                        let src_a = if has_alpha {
+                            (px[3] as f32 / 255.0) * dark_fade
+                        } else {
+                            lum
+                        };
                         px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }

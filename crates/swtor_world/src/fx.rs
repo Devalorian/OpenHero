@@ -1731,6 +1731,178 @@ pub fn resolve_projectile_fallback(
     out
 }
 
+impl ResolvedFx {
+    /// Wraps a `PlayProjectile` companion `.fxspec` that has no internal mover
+    /// or arc (such as `dynamic_standard_blaster_bolt`, `tr_high_impact_projectile`,
+    /// or `sp_distraction_projectile`) in a moving `epp_proj` dummy so the
+    /// visual flies from `source_bone` on the caster to `target_bone` on the target.
+    pub fn attach_projectile_mover(
+        &mut self,
+        source_bone: &str,
+        target_bone: &str,
+        speed: f32,
+        arc: f32,
+    ) {
+        let speed_m = (speed * FX_TO_METRES).clamp(10.0, 90.0);
+        // Case A: `.fxspec` already has a `NewFxTransformArc` (e.g. thrown grenades)
+        // whose authored fallback `Duration` (often 2.0s) should be overridden by
+        // the `PlayProjectile` speed.
+        if !self.arcs.is_empty() {
+            let arc_dur = (10.0 / speed_m).clamp(0.45, 0.58);
+            let mut arc_asset_name: Option<String> = None;
+            for a in &mut self.arcs {
+                if a.duration > arc_dur {
+                    a.duration = arc_dur;
+                }
+                if arc_asset_name.is_none() && !a.asset_name.is_empty() {
+                    arc_asset_name = Some(a.asset_name.clone());
+                }
+            }
+            if let Some(ref asset) = arc_asset_name {
+                for m in &mut self.models {
+                    if m.attach_to_node
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(asset))
+                    {
+                        m.when_to_stop = FxTrigger::OnTargetComplete;
+                        m.stop_fx_name = asset.clone();
+                        m.duration = m.duration.min(arc_dur + 0.15);
+                    }
+                }
+            }
+            if self.master_timeout <= 0.0 || self.master_timeout > arc_dur + 0.25 {
+                self.master_timeout = arc_dur + 0.25;
+            }
+            return;
+        }
+        // Case B: `.fxspec` already has a moving root dummy (e.g. `dum_root_attachment`
+        // on `jc_disturbance_projectile`). Override its launch bone, speed, and
+        // offset with the `PlayProjectile` parameters and clear redundant motion
+        // on child dummies.
+        let has_mover = self.dummies.iter().any(|d| d.speed > 0.01);
+        if has_mover {
+            let mut root_mover: Option<String> = None;
+            for d in &mut self.dummies {
+                if d.attach_to_node.is_none() && d.speed > 0.01 {
+                    d.start_loc = AttachTarget::Caster;
+                    d.attach_bone = source_bone.to_string();
+                    d.target_bone = target_bone.to_string();
+                    d.offset = [0.0; 3];
+                    d.speed = speed_m.clamp(15.0, 60.0);
+                    root_mover = Some(d.name.clone());
+                }
+            }
+            if let Some(ref rm) = root_mover {
+                for d in &mut self.dummies {
+                    if d.attach_to_node
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(rm))
+                    {
+                        d.offset = [0.0; 3];
+                        d.speed = 0.0;
+                    }
+                }
+                if self.master_timeout <= 0.0 || self.master_timeout > 1.5 {
+                    self.master_timeout = 1.5;
+                }
+            }
+            return;
+        }
+        let travel = (12.0 / speed_m).clamp(0.15, 1.5);
+        let master = if self.master_name.is_empty() {
+            "epp_proj_master".to_string()
+        } else {
+            self.master_name.clone()
+        };
+        if self.master_name.is_empty() {
+            self.master_name = master.clone();
+        }
+        self.dummies.insert(
+            0,
+            ResolvedDummy {
+                name: "epp_proj".to_string(),
+                owner_name: master.clone(),
+                attach_target: AttachTarget::Caster,
+                attach_bone: source_bone.to_string(),
+                attach_to_node: None,
+                start_loc: AttachTarget::Caster,
+                start_loc_node: None,
+                target_node: "TARGET".to_string(),
+                target_bone: target_bone.to_string(),
+                speed: speed_m,
+                tolerance: 0.35,
+                move_speed: [0.0; 3],
+                move_mode_none: [false; 3],
+                move_modes: [FollowAxisMode::VelocityFollow; 3],
+                max_drift_distance: [0.0; 3],
+                drift_min: [0.0; 3],
+                drift_max: [0.0; 3],
+                rotation_mode_none: false,
+                rot_modes: [FollowAxisMode::VelocityFollow; 3],
+                velocity_curve: None,
+                velocity_curves: [None; 3],
+                velocity_curve_radius: 0.0,
+                velocity_curve_radii: [0.0; 3],
+                rotation_speed: 0.0,
+                offset: [0.0; 3],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+                facing: true,
+                when_to_start: FxTrigger::OnFxStart,
+                start_fx_name: master.clone(),
+                when_to_stop: FxTrigger::OnTargetComplete,
+                stop_fx_name: "epp_proj".to_string(),
+                start_delay: 0.0,
+                stop_delay: 0.0,
+                start_tick: 0,
+                stop_tick: 0,
+            },
+        );
+        if arc > 0.01 {
+            self.arcs.push(ResolvedArc {
+                name: "epp_proj_arc".to_string(),
+                owner_name: master.clone(),
+                asset_name: "epp_proj".to_string(),
+                when_to_start: FxTrigger::OnFxStart,
+                start_fx_name: "epp_proj".to_string(),
+                start_delay: 0.0,
+                duration: travel,
+                target_loc: AttachTarget::Target,
+                target_loc_node: None,
+                target_loc_bone: target_bone.to_string(),
+                target_offset: [0.0; 3],
+                arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
+                rotate_with_arc: true,
+            });
+        }
+        // Re-parent all top-level dummies, emitters, and models to `epp_proj`
+        // so the entire projectile visual travels with the mover and stops on impact.
+        for d in self.dummies.iter_mut().skip(1) {
+            if d.attach_to_node.is_none() {
+                d.attach_to_node = Some("epp_proj".to_string());
+                d.when_to_stop = FxTrigger::OnTargetComplete;
+                d.stop_fx_name = "epp_proj".to_string();
+            }
+        }
+        for e in &mut self.emitters {
+            if e.attach_to_node.is_none() {
+                e.attach_to_node = Some("epp_proj".to_string());
+                e.offset = e.local_offset;
+            }
+            e.when_to_stop = FxTrigger::OnTargetComplete;
+            e.stop_fx_name = "epp_proj".to_string();
+        }
+        for m in &mut self.models {
+            if m.attach_to_node.is_none() {
+                m.attach_to_node = Some("epp_proj".to_string());
+            }
+            m.when_to_stop = FxTrigger::OnTargetComplete;
+            m.stop_fx_name = "epp_proj".to_string();
+        }
+        self.master_timeout = travel + 0.5;
+    }
+}
+
 /// Convenience wrapper over [`tor_vfs::Install`].
 pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Option<ResolvedFx> {
     let base = fx_name.rsplit('/').next().unwrap_or(fx_name);
@@ -2433,7 +2605,21 @@ where
         } else {
             read_prt(&e.resource, read_file)
         };
+        let is_empty_dummy_prt = emitter_prt.as_ref().is_some_and(|p| {
+            let is_basic_emitter = prop(p, ".ParticleType")
+                .is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
+            let has_emit = prop(p, ".EmitSpec").is_some_and(|s| !s.trim().is_empty());
+            let has_fx = prop(p, ".EmitFXSpec").is_some_and(|s| !s.trim().is_empty());
+            let has_tex = prop(p, ".TextureName").is_some_and(|s| !s.trim().is_empty());
+            let has_mesh = prop(p, ".MeshName").is_some_and(|s| !s.trim().is_empty())
+                || prop(p, ".GrannyFileName").is_some_and(|s| !s.trim().is_empty());
+            let has_trail = prop(p, ".DoTrail").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+            let has_wtex = prop(p, ".SpecifyTexturePerWeaponColor")
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+            is_basic_emitter && !has_emit && !has_fx && !has_tex && !has_mesh && !has_trail && !has_wtex
+        });
         let is_dummy = base_res.to_ascii_lowercase().starts_with("fxtemplate_dummy")
+            || is_empty_dummy_prt
             || emitter_prt
                 .as_ref()
                 .and_then(|p| prop(p, ".ParticleType"))
@@ -2452,6 +2638,8 @@ where
                     && start_loc_node.is_some()
                 {
                     mul_scale3(e.start_loc_offset, FX_TO_METRES)
+                } else if attach_to_node.is_some() {
+                    mul_scale3(add3(e.attach_position, e.offset), FX_TO_METRES)
                 } else {
                     raw_local_pos
                 };
@@ -2721,7 +2909,7 @@ where
         let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
-            .unwrap_or(0.0);
+            .unwrap_or(-1.0);
         let lifespan_range_raw = prop(particle, ".LifeSpan")
             .and_then(fxspec::parse_range)
             .map(|r| r.map(|v| v.clamp(0.05, 5.0)))
@@ -3998,7 +4186,8 @@ where
         out.lightning.push(ResolvedLightning {
             name: zap.name.clone(),
             owner_name: zap.owner_name.clone(),
-            source_node: internal_attach_node(&zap.attach_to),
+            source_node: internal_attach_node(&zap.attach_to)
+                .or_else(|| internal_attach_node(&zap.start_loc)),
             source_target,
             source_bone,
             dest_node: internal_attach_node(&zap.target_name),

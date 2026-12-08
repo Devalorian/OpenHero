@@ -261,6 +261,23 @@ impl FxInstance {
             bone
         }
     }
+
+    /// Returns `self.ground_pos` only when a node actually targets an external
+    /// ground location (not a caster-retargeted FX like a GroundAoE muzzle
+    /// flash, and not a named non-ground skeleton bone like `fx_muzzle`).
+    pub(super) fn use_ground_pos(&self, target: AttachTarget, bone: &str) -> Option<Vec3> {
+        if target != AttachTarget::Target {
+            return None;
+        }
+        if self.target == Some(self.caster) {
+            return None;
+        }
+        let eff = self.effective_bone(target, bone);
+        if !eff.is_empty() && !is_ground_bone(eff) && !eff.eq_ignore_ascii_case("bip01") {
+            return None;
+        }
+        self.ground_pos
+    }
 }
 
 
@@ -1111,7 +1128,13 @@ pub fn step_fx_instances(
             }
         }
         for name in arrived {
+            let is_proj_mover = inst.spec.dynamic_travel_speed.is_some()
+                && (name.eq_ignore_ascii_case("epp_proj")
+                    || name.eq_ignore_ascii_case("dum_root_attachment"));
             inst.events.push(FxEvent::TargetComplete(name));
+            if is_proj_mover {
+                inst.max_age = inst.max_age.min(now + 0.15);
+            }
         }
 
         // Keep stationary `_fxFacing=true` dummies (e.g. Telekinetic Throw `d_BaseLookAt`)
@@ -1724,21 +1747,41 @@ pub fn step_fx_instances(
                     ActionKind::StartDummy(i) => {
                         let d = &spec.dummies[i];
                         if d.speed > 0.0 && !d.target_node.is_empty() {
-                            let start_pos = bodies
-                                .iter()
-                                .find(|(_, b, _, _)| b.0 == inst.caster)
-                                .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
-                                .unwrap_or(Vec3::ZERO);
-                            let target_pos = inst
-                                .target
-                                .and_then(|tid| {
+                            let start_pos = find_attach(
+                                d.start_loc,
+                                inst.effective_bone(d.start_loc, &d.attach_bone),
+                                inst.caster,
+                                inst.target,
+                                &bodies,
+                                &places,
+                            )
+                            .map(|(p, _, _, _)| p)
+                            .or_else(|| {
+                                bodies
+                                    .iter()
+                                    .find(|(_, b, _, _)| b.0 == inst.caster)
+                                    .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
+                            })
+                            .unwrap_or(Vec3::ZERO);
+                            let target_pos = find_attach(
+                                AttachTarget::Target,
+                                inst.effective_bone(AttachTarget::Target, &d.target_bone),
+                                inst.caster,
+                                inst.target,
+                                &bodies,
+                                &places,
+                            )
+                            .map(|(p, _, _, _)| p)
+                            .or_else(|| {
+                                inst.target.and_then(|tid| {
                                     bodies
                                         .iter()
                                         .find(|(_, b, _, _)| b.0 == tid)
                                         .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
                                 })
-                                .or(inst.ground_pos)
-                                .unwrap_or(start_pos + Vec3::Z * 10.0);
+                            })
+                            .or(inst.ground_pos)
+                            .unwrap_or(start_pos + Vec3::Z * 10.0);
                             let proj_name = inst
                                 .spec
                                 .projectile_name

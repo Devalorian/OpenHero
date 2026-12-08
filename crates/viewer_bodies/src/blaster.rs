@@ -124,8 +124,8 @@ impl BlasterVisualConfig {
             hue1: Vec4::new(1.00, 0.32, 0.12, 0.55),
             hue2: Vec4::new(1.00, 0.96, 0.90, 0.95),
             bloom_gain: 4.5,
-            length_m: 1.35,
-            width_m: 0.09,
+            length_m: 1.85,
+            width_m: 0.18,
             speed_m: 40.0,
             texture: None,
         }
@@ -138,8 +138,8 @@ impl BlasterVisualConfig {
             hue1: Vec4::new(0.25, 0.72, 1.00, 0.55),
             hue2: Vec4::new(0.92, 0.98, 1.00, 0.95),
             bloom_gain: 4.5,
-            length_m: 1.35,
-            width_m: 0.09,
+            length_m: 1.85,
+            width_m: 0.18,
             speed_m: 40.0,
             texture: None,
         }
@@ -152,8 +152,8 @@ impl BlasterVisualConfig {
             hue1: Vec4::new(0.35, 1.00, 0.28, 0.55),
             hue2: Vec4::new(0.92, 1.00, 0.92, 0.95),
             bloom_gain: 4.2,
-            length_m: 1.35,
-            width_m: 0.09,
+            length_m: 1.85,
+            width_m: 0.18,
             speed_m: 40.0,
             texture: None,
         }
@@ -166,8 +166,8 @@ impl BlasterVisualConfig {
             hue1: Vec4::new(1.00, 0.85, 0.22, 0.55),
             hue2: Vec4::new(1.00, 0.98, 0.88, 0.95),
             bloom_gain: 4.5,
-            length_m: 1.35,
-            width_m: 0.09,
+            length_m: 1.85,
+            width_m: 0.18,
             speed_m: 40.0,
             texture: None,
         }

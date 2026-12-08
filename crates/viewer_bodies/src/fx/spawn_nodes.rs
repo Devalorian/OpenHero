@@ -72,9 +72,7 @@ pub(super) fn spawn_dummy_node(
             wp,
             wr,
         )
-    } else if d.start_loc == AttachTarget::Target
-        && let Some(gp) = inst.ground_pos
-    {
+    } else if let Some(gp) = inst.use_ground_pos(d.start_loc, &d.attach_bone) {
         let wp = gp + Vec3::from_array(d.offset);
         let mut wr = rot_deg_yxz(d.rotation);
         if d.facing {
@@ -234,9 +232,7 @@ pub(super) fn spawn_model_node(
             wr,
             Quat::IDENTITY,
         )
-    } else if m.attach_target == AttachTarget::Target
-        && let Some(gp) = inst.ground_pos
-    {
+    } else if let Some(gp) = inst.use_ground_pos(m.attach_target, &m.attach_bone) {
         let wp = gp + Vec3::from_array(m.offset);
         let wr = rot_deg_yxz(m.rotation);
         (
@@ -305,12 +301,27 @@ pub(super) fn spawn_model_node(
     };
 
     // Invisible/dummy/test-axis/zero-scale models (e.g. `fx_dummy_cube.gr2`,
-    // `andy_test_axis.gr2`, `fx_invis_sphere_double.gr2`) and missing `.gr2`
-    // meshes still act as parent transform anchors and trigger downstream nodes.
+    // `andy_test_axis.gr2`, `fx_invis_sphere_double.gr2`), and models using the
+    // all-black `fx_transparent_d.dds` placeholder without an in-FX projector,
+    // act as parent transform anchors and trigger downstream nodes.
     let res_lower = m.resource.to_ascii_lowercase();
+    let is_transparent_placeholder = m
+        .diffuse_texture
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with("fx_transparent_d.dds"));
+    let fx_only_projector = if is_transparent_placeholder || res_lower.contains("fx_invis_") {
+        inst.spec
+            .projectors
+            .iter()
+            .find(|p| !p.project_on_world && p.texture.is_some())
+            .cloned()
+    } else {
+        None
+    };
     let is_invisible_anchor = res_lower.ends_with("fx_dummy_cube.gr2")
         || res_lower.contains("test_axis")
-        || res_lower.contains("fx_invis_")
+        || (res_lower.contains("fx_invis_") && fx_only_projector.is_none())
+        || (is_transparent_placeholder && fx_only_projector.is_none())
         || (m.scale[0].abs() < 1e-4 && m.scale[1].abs() < 1e-4 && m.scale[2].abs() < 1e-4);
     let mesh_list_opt = if is_invisible_anchor {
         None
@@ -465,17 +476,33 @@ pub(super) fn spawn_model_node(
         })
         .collect();
 
-    let Some((primary_mat, primary_opaque, primary_additive)) = build_mat(
-        m.diffuse_texture.as_deref(),
-        m.mask_texture.as_deref(),
-        m.tint,
-        m.blend,
-    )
-    .or_else(|| {
-        slot_mats
-            .iter()
-            .find_map(|(_, s)| s.as_ref().map(|(h, _, _, op, add)| (h.clone(), *op, *add)))
-    }) else {
+    let Some((primary_mat, primary_opaque, primary_additive)) = fx_only_projector
+        .as_ref()
+        .and_then(|proj| {
+            let pc = proj.color.sample(0.25);
+            // Multiply by 2.5 to compensate for 4 overlapping projectors in SWTOR
+            // and sRGB-to-linear darkening on StandardMaterial::base_color.
+            let tint = [
+                (pc[0].max(0.15) * 2.5).min(4.0),
+                (pc[1].max(0.15) * 2.5).min(4.0),
+                (pc[2].max(0.15) * 2.5).min(4.0),
+                pc[3].clamp(0.6, 1.0),
+            ];
+            build_mat(proj.texture.as_deref(), None, tint, ModelBlend::Additive)
+        })
+        .or_else(|| {
+            build_mat(
+                m.diffuse_texture.as_deref(),
+                m.mask_texture.as_deref(),
+                m.tint,
+                m.blend,
+            )
+        })
+        .or_else(|| {
+            slot_mats
+                .iter()
+                .find_map(|(_, s)| s.as_ref().map(|(h, _, _, op, add)| (h.clone(), *op, *add)))
+        }) else {
         let root = commands.spawn((tf, Visibility::Visible, FxNode)).id();
         if let Some(parent) = parent_ent {
             try_add_child(commands, parent, root);
@@ -623,9 +650,28 @@ pub(super) fn spawn_model_node(
                     fade_in: model_fade_in.clone(),
                     fade_out: model_fade_out.clone(),
                     color: m.color.clone(),
-                    tint: m.tint,
-                    u_scroll: m.uv_scroll[0],
-                    v_scroll: m.uv_scroll[1],
+                    tint: fx_only_projector
+                        .as_ref()
+                        .map(|p| {
+                            let pc = p.color.sample(0.25);
+                            [
+                                (pc[0].max(0.15) * 2.5).min(4.0),
+                                (pc[1].max(0.15) * 2.5).min(4.0),
+                                (pc[2].max(0.15) * 2.5).min(4.0),
+                                pc[3].clamp(0.6, 1.0),
+                            ]
+                        })
+                        .unwrap_or(m.tint),
+                    u_scroll: if fx_only_projector.is_some() && m.uv_scroll == [0.0, 0.0] {
+                        0.35
+                    } else {
+                        m.uv_scroll[0]
+                    },
+                    v_scroll: if fx_only_projector.is_some() && m.uv_scroll == [0.0, 0.0] {
+                        0.25
+                    } else {
+                        m.uv_scroll[1]
+                    },
                     u_tile: 1.0,
                     v_tile: 1.0,
                     is_opaque: primary_opaque,
@@ -677,10 +723,14 @@ pub(super) fn spawn_model_node(
                     continue;
                 }
                 let mat_key = mat_name.trim().to_ascii_lowercase();
-                let chosen = slot_mats
-                    .iter()
-                    .find(|(k, _)| *k == mat_key)
-                    .and_then(|(_, s)| s.as_ref());
+                let chosen = if fx_only_projector.is_none() {
+                    slot_mats
+                        .iter()
+                        .find(|(k, _)| *k == mat_key)
+                        .and_then(|(_, s)| s.as_ref())
+                } else {
+                    None
+                };
                 let child_mat = chosen
                     .map(|(h, _, _, _, _)| h.clone())
                     .unwrap_or_else(|| primary_mat.clone());
@@ -941,9 +991,7 @@ pub(super) fn spawn_emitter_node(
         (ppos, parent_ent, prot, prot * Vec3::from_array(e.local_offset))
     } else if let Some(anchor) = inst.anchor_override {
         (anchor, None, Quat::IDENTITY, Vec3::from_array(e.offset))
-    } else if e.attach_target == AttachTarget::Target
-        && let Some(gp) = inst.ground_pos
-    {
+    } else if let Some(gp) = inst.use_ground_pos(e.attach_target, &e.attach_bone) {
         (gp, None, Quat::IDENTITY, Vec3::from_array(e.offset))
     } else {
         let Some((pos, follow_ent, _, body_rot)) = find_attach(
@@ -995,7 +1043,7 @@ pub(super) fn spawn_emitter_node(
     } else {
         None
     };
-    let is_continuous = e.emit_frequency > 0.0 && e.emit_frequency < 1.5;
+    let is_continuous = e.emit_frequency >= 0.0 && e.emit_frequency < 1.5;
     let c0 = e.color.sample(0.0);
     let (alpha_mode, blend_tag) =
         particle_alpha_mode(e.source_blend, e.dest_blend, e.additive, e.src_one);
@@ -1455,7 +1503,7 @@ pub(super) fn spawn_emitter_node(
         } else {
             1.0
         };
-        let interval = (e.emit_frequency * e.update_rate_mult).clamp(0.016, 1.5);
+        let interval = (e.emit_frequency.max(0.033) * e.update_rate_mult).clamp(0.033, 1.5);
         let caster_entity = bodies
             .iter()
             .find(|(_, b, _, _)| b.0 == inst.caster)

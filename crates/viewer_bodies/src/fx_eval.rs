@@ -1077,7 +1077,7 @@ pub fn eval_transformer_step(
                 start_scale[1] + (target_scale[1] - start_scale[1]) * uscl[1],
                 start_scale[2] + (target_scale[2] - start_scale[2]) * uscl[2],
             );
-            Some((base_scale * s).max(Vec3::splat(0.01)))
+            Some(s.max(Vec3::splat(0.01)))
         } else {
             None
         }
@@ -1313,7 +1313,11 @@ pub fn resolve_bone_candidates(bone: &str) -> Vec<&str> {
             push_unique(&mut out, "vfx_head");
             push_unique(&mut out, "Head");
             push_unique(&mut out, "vfx_neck");
-        } else if lower == "bip01" || lower == "pelvis" || lower == "root" || lower == "fxroot" {
+        } else if lower == "bip01" || lower == "root" || lower == "fxroot" {
+            push_unique(&mut out, "Bip01");
+            push_unique(&mut out, "Root");
+            push_unique(&mut out, "Pelvis");
+        } else if lower == "pelvis" {
             push_unique(&mut out, "Pelvis");
             push_unique(&mut out, "Bip01");
             push_unique(&mut out, "Root");
