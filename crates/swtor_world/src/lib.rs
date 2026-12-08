@@ -50,6 +50,7 @@ pub mod skin;
 pub mod spawners;
 pub mod story;
 pub mod talk;
+pub mod taxi;
 pub mod terrain;
 pub mod ui;
 pub mod water;

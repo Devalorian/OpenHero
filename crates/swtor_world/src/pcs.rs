@@ -47,6 +47,10 @@ pub const SLIDER_ORDER: [&str; 8] = [
     "skincolor",
 ];
 
+/// The slots that paint on, or set into, the head itself: an NPC's head
+/// takes none of them ([`Sliders::offered`]).
+const ON_THE_HEAD: [&str; 5] = ["age", "complexion", "eyecolor", "facehair", "facepaint"];
+
 /// A 64-bit FNV-1a hash: how a record names a body type (`BMN`).
 fn fnv1a(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -191,9 +195,10 @@ impl Sliders {
     /// Offers one more head on body type `body`: a head SWTOR's creator does
     /// not list, such as one only NPCs wear. It gets an option id of its own
     /// past the record's, no random weight (Randomize keeps to the record's
-    /// heads), and no head-bound lists, so every option of the other
-    /// sliders goes with it. Answers its option id; `None` when the record
-    /// has no such body.
+    /// heads), and no head-bound lists: the sliders that are not drawn on
+    /// the head (hair, its colour, skin colour) offer every option with it,
+    /// and those that are, none. Answers its option id; `None` when the
+    /// record has no such body.
     pub fn add_head(&mut self, body: &str, slot: Slot) -> Option<u32> {
         let at = self
             .bodies
@@ -215,6 +220,13 @@ impl Sliders {
     /// The options a slot offers with `head`: the head's own list for a
     /// head-bound slot, else every option of that slot, in id order.
     pub fn offered(&self, slot: &str, head: Option<u32>) -> Vec<u32> {
+        // An NPC's head ([`Sliders::add_head`]) is drawn as the game made
+        // it: its own eyes, and no player head's scars, complexion, paint or
+        // jewellery, which are cut for the player heads' layout and smear
+        // across another.
+        if head.is_some_and(|h| h >= ADDED_HEADS) && ON_THE_HEAD.contains(&slot) {
+            return vec![];
+        }
         if let Some(list) = head
             .and_then(|h| self.per_head.get(&h))
             .and_then(|m| m.get(slot))

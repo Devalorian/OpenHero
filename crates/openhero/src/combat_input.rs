@@ -720,6 +720,37 @@ pub(crate) fn close_menu(g: &mut Game) {
     }
 }
 
+/// Whether an NPC is a taxi pad's droid: a creature spawner named for its
+/// pad (`taxi_<area>_<place>_pad`).
+pub(crate) fn is_taxi_droid(n: &Npc) -> bool {
+    n.name.to_ascii_lowercase().starts_with("taxi")
+        || n.record.to_ascii_lowercase().contains(".taxi")
+}
+
+/// A taxi droid within interaction reach: the one the player clicked, or
+/// else the nearest.
+#[cfg(feature = "flash_hud")]
+fn near_taxi_droid(g: &Game) -> Option<&Npc> {
+    let me = g.world.unit(PLAYER)?;
+    let reach = (viewer::tune::Talk::current().interact_reach * 100.0) as i64;
+    let taxi = is_taxi_droid;
+    let d2 = |n: &Npc| -> i64 {
+        (0..3)
+            .map(|i| (i64::from(n.position[i]) - i64::from(me.position[i])).pow(2))
+            .sum()
+    };
+    if let Some(n) = g.picked_npc.and_then(|i| g.npcs.get(i))
+        && taxi(n)
+        && d2(n) <= reach * reach
+    {
+        return Some(n);
+    }
+    g.npcs
+        .iter()
+        .filter(|n| taxi(n) && d2(n) <= reach * reach)
+        .min_by_key(|n| d2(n))
+}
+
 /// The nearest conversational spawner anchor within interaction reach.
 pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
@@ -949,9 +980,14 @@ pub(crate) fn click_target(
             let dz = pos[2] - player_pos[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             let reach = viewer::tune::Talk::current().interact_reach;
+            let taxi = g.npcs.get(i).is_some_and(is_taxi_droid);
             play::interact::HoverResult {
                 id: i as u64,
-                action: play::interact::CursorAction::Talk,
+                action: if taxi {
+                    play::interact::CursorAction::Taxi
+                } else {
+                    play::interact::CursorAction::Talk
+                },
                 state: if dist <= reach {
                     play::interact::CursorState::Valid
                 } else {
@@ -1035,6 +1071,11 @@ pub(crate) fn click_target(
                             }
                             let state = if item.closed { "closed" } else { "opened" };
                             g.log.push(format!("{state} {}", item.name));
+                        } else if item.kind == play::interact::InteractableKind::Taxi {
+                            // SWTOR's taxi window (`taxi`).
+                            #[cfg(feature = "flash_hud")]
+                            crate::taxi::use_pad(item.position);
+                            g.log.push(format!("used {}", item.name));
                         } else {
                             g.log.push(format!("used {}", item.name));
                         }
@@ -1223,6 +1264,20 @@ pub(crate) fn interact(
     }
     if game.menu.open || game.flash_prefs_open || game.talk.is_some() {
         return;
+    }
+    // A taxi's droid opens the taxi window, as using its pad does: the
+    // clicked one first, else one in reach when nobody there talks.
+    #[cfg(feature = "flash_hud")]
+    {
+        let picked = game.picked_npc.and_then(|i| game.npcs.get(i));
+        let droid = near_taxi_droid(&game)
+            .filter(|d| picked.is_some_and(|p| p.record == d.record) || near_npc(&game).is_none())
+            .map(|d| (to_bevy(d.position).to_array(), d.name.clone()));
+        if let Some((at, name)) = droid {
+            crate::taxi::use_pad(at);
+            game.log.push(format!("used {name}"));
+            return;
+        }
     }
     let Some(npc) = near_npc(&game).cloned() else {
         return;

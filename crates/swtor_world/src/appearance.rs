@@ -710,7 +710,80 @@ pub fn outfit_for_appearance(install: &tor_vfs::Install, appearance: &Appearance
             indexes.push((*index).clone());
         }
     }
-    appearance::outfit_from(appearance, &indexes)
+    let mut outfit = appearance::outfit_from(appearance, &indexes);
+    own_body_materials(install, &mut outfit);
+    outfit
+}
+
+/// A model made for one body type names it in its file
+/// (`head_nautolan_bfa_non_a01.gr2`). Worn on another body, its `[bt]`
+/// materials are filled with the wearer's body and can name files the game
+/// never made (`head_nautolan_bfs_…`); those take the model's own body's
+/// instead. A material the wearer's body has is kept.
+fn own_body_materials(install: &tor_vfs::Install, outfit: &mut Outfit) {
+    const CODES: [&str; 8] = ["bfs", "bfn", "bfa", "bfb", "bms", "bmn", "bma", "bmf"];
+    let wearer = outfit.body_type.to_ascii_lowercase();
+    if !CODES.contains(&wearer.as_str()) {
+        return;
+    }
+    let swap = |path: &str, made_for: &str| -> Option<String> {
+        if install.locate(path).is_some() {
+            return None;
+        }
+        let lower = path.to_ascii_lowercase();
+        let (folder, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
+        let words: Vec<&str> = file.split(['_', '.']).collect();
+        if !words.contains(&wearer.as_str()) {
+            return None;
+        }
+        let mut swapped = String::new();
+        let mut rest = file;
+        // Each `_bfs_` or `_bfs.` word, not a longer word that holds it.
+        while let Some(at) = rest.find(wearer.as_str()) {
+            let before = rest[..at].chars().last();
+            let after = rest[at + wearer.len()..].chars().next();
+            let word =
+                before.is_none_or(|c| c == '_') && after.is_some_and(|c| c == '_' || c == '.');
+            swapped.push_str(&rest[..at]);
+            swapped.push_str(if word { made_for } else { &wearer });
+            rest = &rest[at + wearer.len()..];
+        }
+        swapped.push_str(rest);
+        let full = if folder.is_empty() {
+            swapped
+        } else {
+            format!("{folder}/{swapped}")
+        };
+        install.locate(&full).is_some().then_some(full)
+    };
+    for part in &mut outfit.parts {
+        let file = part
+            .mesh
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem = file.split('.').next().unwrap_or("");
+        let Some(made_for) = stem
+            .split('_')
+            .find_map(|w| CODES.iter().copied().find(|c| *c == w))
+        else {
+            continue;
+        };
+        if made_for == wearer {
+            continue;
+        }
+        if let Some(material) = part.material.as_deref()
+            && let Some(own) = swap(material, made_for)
+        {
+            part.material = Some(own);
+        }
+        for (_, path) in &mut part.overrides {
+            if let Some(own) = swap(path, made_for) {
+                *path = own;
+            }
+        }
+    }
 }
 
 /// A record's whole look, by name: `npc.…` or `npp.…`.

@@ -215,43 +215,107 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
     out
 }
 
-/// A colour map scaled so that its average becomes `colour`: the skin a
-/// record's colour slot names, over the neutral map the art ships. Scaling
-/// keeps the map's own work (shading, lips, eyes), which painting it flat
-/// would throw away. The average and the scaling are in linear light, so the
-/// map's own contrast survives the way it does in the game. [verify] the game
-/// shifts hue and saturation rather than scaling, and how much of the map it
-/// counts as skin.
+/// A skin material's palette map and mask, with the palettes its `.mat`
+/// carries: what the game paints a character's skin colour through.
+#[derive(Debug, Clone)]
+pub struct SkinPalette {
+    pub map: Arc<Decoded>,
+    pub mask: Arc<Decoded>,
+    pub palettes: [SurfacePalette; 2],
+}
+
+impl SkinPalette {
+    /// `diffuse` with its skin painted `colour` the way the game paints a
+    /// garment dye or skin: the palette map's own hue, saturation, lightness
+    /// and occlusion, moved by palette numbers worked out so the map's
+    /// average comes out `colour`, laid over the diffuse where the mask says.
+    /// What the mask leaves out (teeth, gums, the inside of the mouth)
+    /// keeps the colours it was painted in. The game's skin colours keep
+    /// only a representative colour in the install, not their numbers, and
+    /// that colour is what the numbers are worked out from.
+    pub fn painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
+        let palettes = Library::dyed_palettes(
+            &self.palettes,
+            &self.map,
+            &self.mask,
+            Dye::colours(colour, colour),
+        );
+        palette::recolour(
+            diffuse,
+            &Recolour {
+                palettes,
+                palette_map: Some(&self.map),
+                mask: &self.mask,
+            },
+        )
+    }
+}
+
+impl Resolved {
+    /// Its colour map in a character's skin colour: through its palette when
+    /// it has one, else tinted ([`tinted_skin`]).
+    pub fn skin_painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
+        match &self.skin_palette {
+            Some(skin) => skin.painted(diffuse, colour),
+            None => tinted_skin(diffuse, colour),
+        }
+    }
+}
+
+/// A colour map painted in `colour`: the skin a record's colour slot names,
+/// over the neutral map the art ships. Each texel keeps its own lightness
+/// against the map's average (shading, creases, lips stay where they were)
+/// and its own small step of colour away from that average, but the colour
+/// it steps from is the skin's. The game's palettes turn a map's hue to the
+/// chosen one rather than scaling each channel, and scaling did not: a teal
+/// Twi'lek's blue channel was multiplied fourfold, so the lighter lekku part
+/// of the map went pale blue-white while the face stayed green. All of it is
+/// in linear light, so the map's contrast survives the way it does in the
+/// game. [verify] how much of the map the game counts as skin.
 pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
+    // Rec. 709 luminance weights, for linear light.
+    const WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
     let texels = (map.width as usize) * (map.height as usize);
     let mut rgba = map.rgba.clone();
     if texels > 0 && rgba.len() >= texels * 4 {
-        // The map's own average is the tone the file was painted in, so the
-        // ratio to the chosen colour is the tint.
-        // Counted per byte value, then summed: the same mean as adding
-        // every texel, and a byte maps to one output per channel, so the
-        // tint is three 256-entry tables (a 1024 x 1024 head took ~11 ms
-        // converting each texel).
-        let mut counts = [[0u32; 256]; 3];
+        let luminance = |c: [f32; 3]| c[0] * WEIGHTS[0] + c[1] * WEIGHTS[1] + c[2] * WEIGHTS[2];
+        // The tone the file was painted in: its average colour, and that
+        // colour with its lightness taken out.
+        let mut sum = [0.0f64; 3];
         for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
             for axis in 0..3 {
-                counts[axis][pixel[axis] as usize] += 1;
+                sum[axis] += f64::from(to_linear(pixel[axis]));
             }
         }
-        let mut table = [[0u8; 256]; 3];
-        for axis in 0..3 {
-            let sum: f64 = (0..256)
-                .map(|b| f64::from(counts[axis][b]) * f64::from(to_linear(b as u8)))
-                .sum();
-            let mean = (sum as f32 / texels as f32).max(0.0001);
-            let scale = (to_linear(colour[axis]) / mean).clamp(0.05, 20.0);
-            for (b, out) in table[axis].iter_mut().enumerate() {
-                *out = to_srgb(to_linear(b as u8) * scale);
-            }
-        }
+        let mean = sum.map(|s| (s / texels as f64) as f32);
+        let mean_light = luminance(mean).max(0.0001);
+        let mean_hue = mean.map(|c| c / mean_light);
+        let target = colour.map(to_linear);
+        let target_light = luminance(target).max(0.0001);
+        let target_hue = target.map(|c| c / target_light);
+        let lighten = target_light / mean_light;
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
+            let here = [
+                to_linear(pixel[0]),
+                to_linear(pixel[1]),
+                to_linear(pixel[2]),
+            ];
+            let light = luminance(here);
+            let mut out = [0.0f32; 3];
+            if light > 0.0 {
+                for axis in 0..3 {
+                    let step = here[axis] / light - mean_hue[axis];
+                    out[axis] = ((target_hue[axis] + step) * light * lighten).max(0.0);
+                }
+            }
+            // Past full on one channel, the whole colour is dimmed rather
+            // than that channel cut, which would turn its hue.
+            let top = out[0].max(out[1]).max(out[2]);
+            if top > 1.0 {
+                out = out.map(|c| c / top);
+            }
             for axis in 0..3 {
-                pixel[axis] = table[axis][pixel[axis] as usize];
+                pixel[axis] = to_srgb(out[axis]);
             }
         }
     }
@@ -707,6 +771,14 @@ pub struct Resolved {
     pub cap: u32,
     /// Character shader family from `<Derived>` (`HairC`, `SkinB`, `Eye`, or other).
     pub shader: ShaderKind,
+    /// Whether the character's skin colour paints it: a skin material does
+    /// where its palette mask covers. An NPC's own head
+    /// (`head_nautolan_[bt]_non_a01_v02`) has the blank default mask: the
+    /// game draws its colour map as painted.
+    pub takes_skin: bool,
+    /// A `SkinB` material's palette map and mask, which the character's
+    /// skin colour paints through ([`Resolved::skin_painted`]).
+    pub skin_palette: Option<SkinPalette>,
     /// `SkinB` and `HairC` parameters from the `.mat` file.
     pub character: CharacterParams,
     /// Its colour map, with the game's opacity already taken from the
@@ -1015,13 +1087,11 @@ impl Library {
         // as GPU-compressed BC1/BC3 mip chains with zero CPU decompression.
         let recolour = all
             .then(|| material.surface_maps().recolour)
-            .flatten()
-            .filter(|settings| {
-                if settings.skin {
-                    self.skin_kept += 1;
-                }
-                !settings.skin
-            });
+            .flatten();
+        // A skin's palette is painted when the character's colour is known,
+        // not here.
+        let skin_recolour = recolour.clone().filter(|settings| settings.skin);
+        let recolour = recolour.filter(|settings| !settings.skin);
         let shader = if material.is(&["HairC"]) {
             ShaderKind::Hair
         } else if material.is(&["SkinB"]) {
@@ -1228,8 +1298,24 @@ impl Library {
             wrinkles.as_ref().map_or((0.0, [0.0; 4], [0.0; 4]), |w| {
                 (w.intensity, w.mult1, w.mult2)
             });
+        let takes_skin = material.texture("PaletteMaskMap").is_none_or(|mask| {
+            let mask = mask.to_ascii_lowercase().replace('\\', "/");
+            !(mask.contains("defaultassets/") && mask.contains("black"))
+        });
+        let skin_palette = match (skin_recolour, material.diffuse()) {
+            (Some(settings), Some(name)) => {
+                let skin = self.skin_palette(files, &settings, &mat::full_path(name), max_side);
+                if skin.is_none() {
+                    self.skin_kept += 1;
+                }
+                skin
+            }
+            _ => None,
+        };
         Some(Arc::new(Resolved {
             layers,
+            takes_skin,
+            skin_palette,
             path: path.to_string(),
             cap: max_side,
             shader,
@@ -1447,6 +1533,37 @@ impl Library {
         made
     }
 
+    /// A skin material's palette map and mask, found beside its diffuse as a
+    /// garment's are. `None` when the install lacks either.
+    fn skin_palette(
+        &mut self,
+        files: &dyn Files,
+        settings: &SurfaceRecolour,
+        diffuse_path: &str,
+        max_side: u32,
+    ) -> Option<SkinPalette> {
+        let mut found = [None, None];
+        for (slot, name) in found
+            .iter_mut()
+            .zip([&settings.palette_map, &settings.mask_map])
+        {
+            let path = recolour_candidates(diffuse_path, name)
+                .into_iter()
+                .find(|path| files.exists(path))?;
+            *slot = self.raw(files, &path, max_side);
+        }
+        let [Some(map), Some(mask)] = found else {
+            return None;
+        };
+        // A mask that leaves everything out paints nothing.
+        palette::mean_texels(&map, &mask)[0].as_ref()?;
+        Some(SkinPalette {
+            map,
+            mask,
+            palettes: settings.palettes,
+        })
+    }
+
     /// A material's palettes with a dye's in place of the numbers its art
     /// holds. A garment dye from the install brings the game's own numbers,
     /// which are used as they are. A dye known only by its colours has its
@@ -1635,7 +1752,7 @@ impl Library {
         if self.skin_kept > 0 {
             let plural = if self.skin_kept == 1 { "" } else { "s" };
             out.push_str(&format!(
-                "; {} skin material{plural} kept their painted skin, because a character's own colour is not read",
+                "; {} skin material{plural} without a palette map and mask, tinted instead",
                 self.skin_kept
             ));
         }
@@ -2384,8 +2501,8 @@ mod tests {
     #[test]
     fn skin_keeps_the_colour_it_was_painted_with() {
         // A `SkinB` head's palette numbers come from the character's own
-        // skin colour, so the neutral numbers in the file would paint every
-        // face one flat tone. The skin is left as painted instead.
+        // skin colour, so the file's neutral numbers are not painted when it
+        // is read; the skin is painted once the colour is known.
         let head = mat(
             "None",
             &[
@@ -2398,22 +2515,21 @@ mod tests {
         let files = Map::new()
             .file("resources/art/a.mat", head)
             .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
-            .file("resources/art/x_pal.dds", dds(1, 1, [0, 255, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 140, 120, 170]))
             .file("resources/art/x_pm.dds", dds(1, 1, [255, 0, 0, 255]));
         let mut library = Library::default();
         let material = library.named(&files, r"\art\a").unwrap();
         assert!(!material.recolour, "the palette was not applied");
         let diffuse = material.diffuse.as_ref().unwrap();
         assert_eq!(&diffuse.rgba[..4], &[255, 0, 0, 255]);
-        // Only the diffuse was read: the palette maps were never asked for.
-        assert_eq!(library.textures_read, 1);
-        assert_eq!(library.skin_kept, 1);
+        // Its palette map and mask are kept for when the colour is known.
+        assert!(material.skin_palette.is_some());
+        assert_eq!(library.skin_kept, 0);
+        let painted = material.skin_painted(diffuse, [63, 106, 109]);
         assert!(
-            library
-                .report()
-                .contains("1 skin material kept their painted skin"),
-            "{}",
-            library.report()
+            painted.rgba[0] < painted.rgba[1],
+            "{:?}",
+            &painted.rgba[..4]
         );
     }
 
@@ -2513,12 +2629,44 @@ mod tests {
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
         };
         let tinted = tinted_skin(&map, [136, 115, 108]);
-        // The average was (150, 120, 105), so the tint is a little darker; it
-        // is measured and applied in linear light, and the dark texel keeps
-        // its place below the light one.
-        assert_eq!(tinted.rgba[..4], [170, 144, 135, 255]);
-        assert_eq!(tinted.rgba[4..], [84, 71, 67, 255]);
+        let light = |at: usize| {
+            let p = &tinted.rgba[at..at + 3];
+            0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2])
+        };
+        assert!(
+            light(4) < light(0) * 0.3,
+            "the dark texel stays well below the light one"
+        );
+        assert_eq!(tinted.rgba[3], 255);
         assert_eq!((tinted.width, tinted.height), (2, 1));
+        // A map in one tone becomes the chosen colour itself.
+        let flat = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![190, 160, 90, 255],
+        };
+        let painted = tinted_skin(&flat, [63, 106, 109]);
+        for (got, want) in painted.rgba[..3].iter().zip([63u8, 106, 109]) {
+            assert!(got.abs_diff(want) <= 1, "{:?}", &painted.rgba[..3]);
+        }
+    }
+
+    #[test]
+    fn a_lighter_part_of_a_skin_map_keeps_the_skins_hue() {
+        // A Twi'lek's map: the face in a warm tone, the lekku lighter and a
+        // little paler. Painted teal, the lekku must come out a lighter teal,
+        // not the blue-white that scaling each channel gave.
+        let map = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![190, 150, 70, 255, 230, 215, 150, 255],
+        };
+        let tinted = tinted_skin(&map, [63, 106, 109]);
+        let [r, g, b] = [tinted.rgba[4], tinted.rgba[5], tinted.rgba[6]];
+        assert!(r < g && r < b, "lekku stay teal: {r} {g} {b}");
+        assert!(b <= g + 25, "lekku do not swing blue: {r} {g} {b}");
+        let face = &tinted.rgba[..3];
+        assert!(face[0] < face[1], "the face is teal too: {face:?}");
     }
 
     #[test]

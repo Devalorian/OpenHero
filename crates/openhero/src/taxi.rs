@@ -1,0 +1,1168 @@
+//! SWTOR's taxis. Using a taxi pad opens the HUD's own taxi window
+//! (`UI.Window.TaxiWindow`, drawn by `bwaui_taxi`) over the area's map: the
+//! area's terminals, the routes between them and each one's fare from here.
+//! Clicking one (`cmdTakeTaxiRoute`) pays the fare and flies the player
+//! there along the routes' own area paths. A terminal can only be flown to
+//! once the character has been to it, as in the game ("You've discovered a
+//! new taxi terminal"); the ones found are kept with the character.
+//!
+//! The network is read from the game's data ([`swtor_world::taxi`]).
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+use bevy::prelude::*;
+use flash_hud::Value;
+use swtor_world::taxi::{Terminal, fare, route};
+
+use crate::Game;
+use crate::flash::Overlay;
+
+/// `TaxiWindow.TERMINAL_*`: where the player stands, one they can fly to,
+/// and one they cannot (yet).
+const TERMINAL_ORIGIN: f64 = 0.0;
+const TERMINAL_CONNECTED: f64 = 1.0;
+const TERMINAL_DISCONNECTED: f64 = 2.0;
+/// How close a pad has to be to be the one used, and to be discovered, in
+/// metres.
+const PAD_REACH: f32 = 15.0;
+/// How fast a taxi flies, in metres a second.
+const SPEED: f32 = 22.0;
+/// The credits a character starts with: the HUD shows the same.
+const START_CREDITS: i64 = 10_000;
+
+/// A pad the player used, by its place (metres): set by the interaction,
+/// taken by [`open`].
+static USED: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// The terminal the player clicked in the window, by the window's id.
+static PICKED: Mutex<Option<u32>> = Mutex::new(None);
+/// The window was closed.
+static CLOSED: Mutex<bool> = Mutex::new(false);
+
+/// The player used a taxi pad at `at`.
+pub(crate) fn use_pad(at: [f32; 3]) {
+    if let Ok(mut u) = USED.lock() {
+        *u = Some(at);
+    }
+}
+
+/// The player uses the pad they stand at (the test script's `taxi:open`).
+pub(crate) fn use_pad_here() {
+    use_pad([f32::NAN; 3]);
+}
+
+/// The player clicked a terminal (`cmdTakeTaxiRoute`).
+pub(crate) fn pick(id: u32) {
+    if let Ok(mut p) = PICKED.lock() {
+        *p = Some(id);
+    }
+}
+
+/// The window was closed (`hideTaxiMap`).
+pub(crate) fn close() {
+    if let Ok(mut c) = CLOSED.lock() {
+        *c = true;
+    }
+}
+
+/// The area's taxi network, read once per area, and what the player has
+/// of it.
+#[derive(Resource)]
+pub(crate) struct Taxis {
+    area: String,
+    terminals: Vec<Terminal>,
+    /// The terminals the character has been to, by record name.
+    discovered: HashSet<String>,
+    /// For whom `discovered` was read.
+    toon: Option<u32>,
+    /// The character has no taxi record yet: the terminal they first
+    /// arrive at is theirs, as a new character's starting outpost is.
+    fresh: bool,
+    credits: i64,
+}
+
+impl Default for Taxis {
+    fn default() -> Self {
+        Self {
+            area: String::new(),
+            terminals: Vec::new(),
+            discovered: HashSet::new(),
+            toon: None,
+            fresh: false,
+            credits: START_CREDITS,
+        }
+    }
+}
+
+impl Taxis {
+    fn by_id(&self, id: u64) -> Option<&Terminal> {
+        self.terminals.iter().find(|t| t.id == id)
+    }
+
+    /// The window's id for a terminal: its place in the list, from 1.
+    fn ui_id(&self, id: u64) -> f64 {
+        self.terminals
+            .iter()
+            .position(|t| t.id == id)
+            .map_or(0.0, |i| (i + 1) as f64)
+    }
+
+    fn known(&self, t: &Terminal) -> bool {
+        self.discovered.contains(&t.record)
+    }
+
+    /// Whether the character can fly from `from` to `t`: they have been
+    /// there, or it is a free flight from here. A free flight is a starting
+    /// shuttle (Tython's Jedi Retreat hangar and Gnarls Outpost, both
+    /// ways), flown before the character has been anywhere.
+    fn open_to(&self, from: u64, t: &Terminal) -> bool {
+        self.known(t)
+            || self
+                .by_id(from)
+                .is_some_and(|f| f.routes.iter().any(|r| r.to == t.id && r.cost == 0))
+    }
+}
+
+/// A terminal's pad, in metres.
+fn pad(t: &Terminal) -> Vec3 {
+    Vec3::from(t.at) * swtor_world::spawners::GR2_TO_METRES
+}
+
+/// Where the found terminals are kept: beside the character's quest log.
+fn discovered_path(toon: Option<u32>) -> Option<std::path::PathBuf> {
+    let dir = input::settings_dir()?;
+    Some(match toon {
+        Some(id) => dir.join("characters").join(format!("{id}.taxis")),
+        None => dir.join("taxis.txt"),
+    })
+}
+
+fn save_discovered(taxis: &Taxis) {
+    let Some(path) = discovered_path(taxis.toon) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut names: Vec<&String> = taxis.discovered.iter().collect();
+    names.sort();
+    let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+    let _ = std::fs::write(path, text);
+}
+
+/// Reads the area's network when the area changes, and the character's
+/// found terminals when the character does; finds the terminals the player
+/// walks up to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track(
+    mut taxis: ResMut<Taxis>,
+    mut game: ResMut<Game>,
+    area: Option<Res<viewer::AreaPlay>>,
+    install: Option<Res<viewer::SharedInstall>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+    walk: Option<Res<viewer::Walk>>,
+    time: Res<Time>,
+    mut last: Local<f32>,
+    loading: Query<(), With<crate::LoadingScreen>>,
+) {
+    let toon = crate::story::current_toon();
+    if taxis.toon != toon || (taxis.discovered.is_empty() && taxis.toon.is_none()) {
+        taxis.toon = toon;
+        let saved = discovered_path(toon).and_then(|p| std::fs::read_to_string(p).ok());
+        taxis.fresh = toon.is_some() && saved.is_none();
+        taxis.discovered = saved
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let (Some(area), Some(install), Some(catalog)) = (area, install, catalog) else {
+        return;
+    };
+    if taxis.area != area.id {
+        taxis.area = area.id.clone();
+        taxis.terminals = swtor_world::taxi::terminals(&install.0, &catalog.0, &area.id);
+        if !taxis.terminals.is_empty() {
+            info!(
+                "taxis: {} terminal(s) in area {}",
+                taxis.terminals.len(),
+                area.id
+            );
+        }
+    }
+    // Nothing is found until the area is up and the player stands in it.
+    if time.elapsed_secs() - *last < 0.5 || !loading.is_empty() {
+        return;
+    }
+    *last = time.elapsed_secs();
+    let Some(feet) = walk.and_then(|w| w.feet(&game.world)) else {
+        return;
+    };
+    // A new character starts with the terminal nearest where they arrive.
+    if taxis.fresh && !taxis.terminals.is_empty() {
+        taxis.fresh = false;
+        if let Some(first) = taxis
+            .terminals
+            .iter()
+            .min_by(|a, b| pad(a).distance(feet).total_cmp(&pad(b).distance(feet)))
+            .map(|t| t.record.clone())
+        {
+            taxis.discovered.insert(first);
+            save_discovered(&taxis);
+        }
+    }
+    let found: Vec<String> = taxis
+        .terminals
+        .iter()
+        .filter(|t| !taxis.known(t) && pad(t).distance(feet) < PAD_REACH)
+        .map(|t| t.record.clone())
+        .collect();
+    if !found.is_empty() {
+        for record in found {
+            taxis.discovered.insert(record);
+        }
+        save_discovered(&taxis);
+        game.log
+            .push("You've discovered a new taxi terminal".into());
+    }
+}
+
+/// The taxi window, while it is up: the terminal the player stands at.
+#[derive(Resource)]
+pub(crate) struct TaxiWindow {
+    origin: u64,
+}
+
+/// Opens the taxi window when the player uses a pad: the area's terminals
+/// on its map, with each one's fare from here.
+pub(crate) fn open(
+    mut commands: Commands,
+    mut taxis: ResMut<Taxis>,
+    mut game: ResMut<Game>,
+    overlay: Option<ResMut<Overlay>>,
+    window: Option<Res<TaxiWindow>>,
+    walk: Option<Res<viewer::Walk>>,
+) {
+    let Some(at) = USED.lock().ok().and_then(|mut u| u.take()) else {
+        return;
+    };
+    let Some(mut overlay) = overlay else { return };
+    let at = if at[0].is_nan() {
+        match walk.as_deref().and_then(|w| w.feet(&game.world)) {
+            Some(feet) => feet,
+            None => return,
+        }
+    } else {
+        Vec3::from(at)
+    };
+    let Some(origin) = taxis
+        .terminals
+        .iter()
+        .min_by(|a, b| pad(a).distance(at).total_cmp(&pad(b).distance(at)))
+        .filter(|t| pad(t).distance(at) < PAD_REACH * 2.0)
+        .cloned()
+    else {
+        game.log.push("This terminal appears to be dead.".into());
+        return;
+    };
+    if window.is_some() {
+        return;
+    }
+    if taxis.discovered.insert(origin.record.clone()) {
+        save_discovered(&taxis);
+    }
+    // The window draws the World Map's picture (`img://rtt_worldmap`): the
+    // area's top page, where its taxi pads are noted, and its bounds, x
+    // then z as the World Map places its notes.
+    let bounds = crate::flash::show_taxi_map(&mut overlay, pad(&origin))
+        .map(|b| b.map(f64::from))
+        .or_else(|| {
+            overlay
+                .last_map_info
+                .bounds
+                .map(|b| [b[0], b[2], b[3], b[5]])
+        });
+    let thread = &overlay.thread;
+    if let Some(b) = bounds {
+        thread.invoke(
+            "setTaxiMapCoordinates",
+            b.iter().map(|v| Value::Number(*v)).collect(),
+        );
+    }
+    let origin_ui = taxis.ui_id(origin.id);
+    for t in &taxis.terminals {
+        let legs = route(&taxis.terminals, origin.id, t.id);
+        let (kind, cost) = if t.id == origin.id {
+            (TERMINAL_ORIGIN, 0)
+        } else {
+            match &legs {
+                Some(legs) if taxis.open_to(origin.id, t) => {
+                    (TERMINAL_CONNECTED, fare(&taxis.terminals, legs))
+                }
+                _ => (TERMINAL_DISCONNECTED, 0),
+            }
+        };
+        let place = pad(t);
+        thread.invoke(
+            "addTaxiTerminalData",
+            vec![
+                Value::Number(taxis.ui_id(t.id)),
+                Value::Number(f64::from(place.x)),
+                Value::Number(f64::from(place.z)),
+                Value::String(t.name.clone()),
+                Value::Number(kind),
+                Value::Number(cost as f64),
+                Value::Number(0.0),
+                Value::String(String::new()),
+            ],
+        );
+        // The way there, terminal by terminal, for the window's route line:
+        // none to a terminal the character cannot fly to yet.
+        let line: Vec<Value> = legs
+            .filter(|_| kind == TERMINAL_CONNECTED)
+            .unwrap_or_default()
+            .iter()
+            .map(|id| Value::Number(taxis.ui_id(*id)))
+            .collect();
+        flash_hud::set_answer(
+            &format!("getsTaxiRoute:{origin_ui}:{}", taxis.ui_id(t.id)),
+            Value::List(line),
+        );
+    }
+    for t in &taxis.terminals {
+        for r in &t.routes {
+            if taxis.by_id(r.to).is_some() {
+                thread.invoke(
+                    "addTaxiRouteData",
+                    vec![
+                        Value::Number(taxis.ui_id(t.id)),
+                        Value::Number(taxis.ui_id(r.to)),
+                    ],
+                );
+            }
+        }
+    }
+    thread.invoke(
+        "setOriginTerminalData",
+        vec![Value::Number(origin_ui), Value::String(origin.name.clone())],
+    );
+    thread.invoke("setPlayerMoney", vec![Value::Number(taxis.credits as f64)]);
+    thread.invoke("onChangedGuiTaxiEnabled", vec![Value::Bool(true)]);
+    info!("taxis: window open at {}", origin.name);
+    commands.insert_resource(TaxiWindow { origin: origin.id });
+}
+
+/// The flight under way: the curve the speeder follows (metres) with each
+/// point's distance along it, how far along it is, where the player steps
+/// off, and the speeder.
+#[derive(Resource)]
+pub(crate) struct TaxiRide {
+    line: Vec<Vec3>,
+    along: Vec<f32>,
+    travelled: f32,
+    landing: Vec3,
+    to: String,
+    /// Where the speeder is, its heading (yaw about up, radians, 0 with its
+    /// nose down +Z), nose up and bank, and the turn they make.
+    at: Vec3,
+    yaw: f32,
+    pitch: f32,
+    bank: f32,
+    turn: Quat,
+    started: bool,
+    /// How far back the camera rides for this taxi, once its model is in.
+    chase: f32,
+    /// How far out the player had the camera before the ride.
+    zoom_before: f32,
+    /// Seconds of getting in left (unknown until the clip is loaded), and,
+    /// once landed, of getting out.
+    board: f32,
+    alight: Option<f32>,
+    /// The taxi: its model and its rider's clips.
+    vehicle: swtor_world::taxi::Vehicle,
+    /// How far the taxi is parked off its route's start.
+    shift: Vec3,
+    speeder: Option<Entity>,
+    done: bool,
+}
+
+/// The taxi when a terminal's own is not in the game's tables: the air
+/// speeder that leaves the Jedi Retreat's pad.
+fn fallback_vehicle() -> swtor_world::taxi::Vehicle {
+    swtor_world::taxi::Vehicle {
+        name: "veh.taxi.speeder_air".into(),
+        model: "/resources/art/dynamic/mag/model/mag_taxi_airspeeder_v01.gr2".into(),
+        enter: Some("as_mount_landspeeder_enter_1".into()),
+        ride: Some("as_mount_landspeeder_ride_idle".into()),
+        exit: Some("as_mount_landspeeder_exit".into()),
+    }
+}
+
+/// A clip name as the tables give it and as a body's folder may number it
+/// (`as_mount_bike_ride_idle` is `as_mount_bike_ride_idle_1` on disk).
+fn numbered(name: &str) -> Vec<String> {
+    // The numbered files first: the bare name is matched loosely, and a
+    // bike's `…_ride_idle` could find its `…_ride_idle_1_left`.
+    let mut out = Vec::new();
+    if !name.ends_with(|c: char| c.is_ascii_digit()) {
+        out.extend((1..=3).map(|n| format!("{name}_{n}")));
+    }
+    out.push(name.to_string());
+    out
+}
+
+/// How far the parked taxi eases back onto its route, metres: it parks
+/// beside the player, where its getting-in clip has them stand.
+const PARK_EASE: f32 = 10.0;
+/// How far along the route the parked speeder looks to point its nose,
+/// metres: the path's first point can sit right by the pad, any way round.
+const AIM_AHEAD: f32 = 15.0;
+/// How far ahead and behind the speeder looks along its curve for its
+/// heading, metres, so one short bend does not jerk it round.
+const LOOK: f32 = 4.0;
+/// The most it noses up or down, and banks into a turn, radians.
+const MOST_PITCH: f32 = 0.35;
+const MOST_BANK: f32 = 0.45;
+/// How much it banks per radian a second of turning.
+const BANK_PER_TURN: f32 = 0.5;
+/// How long it takes to reach full speed, seconds, and how far out from the
+/// pad it starts slowing, metres.
+const SPEED_UP: f32 = 2.0;
+const SLOW_DOWN: f32 = 30.0;
+/// How far back the camera rides: half again the taxi's length, and never
+/// nearer than this, metres.
+const CHASE_PER_LENGTH: f32 = 1.5;
+const CHASE_LEAST: f32 = 6.0;
+
+/// A smooth curve through `raw` (centripetal Catmull-Rom, which does not
+/// loop or overshoot where short and long steps meet), a point every two
+/// metres or so. Points closer than half a metre to the one before count
+/// once.
+fn smooth(raw: &[Vec3]) -> Vec<Vec3> {
+    let mut pts: Vec<Vec3> = Vec::new();
+    for &p in raw {
+        if pts.last().is_none_or(|l| l.distance(p) > 0.5) {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 3 {
+        return pts;
+    }
+    let n = pts.len();
+    // The ends carry on the way they were going.
+    let at = |i: isize| -> Vec3 {
+        if i < 0 {
+            2.0 * pts[0] - pts[1]
+        } else if i as usize >= n {
+            2.0 * pts[n - 1] - pts[n - 2]
+        } else {
+            pts[i as usize]
+        }
+    };
+    let mut out = vec![pts[0]];
+    for i in 0..n - 1 {
+        let i = i as isize;
+        let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+        let steps = ((p1.distance(p2) / 2.0).ceil() as usize).clamp(1, 128);
+        for k in 1..=steps {
+            out.push(centripetal(p0, p1, p2, p3, k as f32 / steps as f32));
+        }
+    }
+    out
+}
+
+/// The point `f` of the way from `p1` to `p2` on the centripetal
+/// Catmull-Rom curve through all four.
+fn centripetal(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, f: f32) -> Vec3 {
+    let gap = |a: Vec3, b: Vec3| a.distance(b).max(1e-3).sqrt();
+    let t0 = 0.0;
+    let t1 = t0 + gap(p0, p1);
+    let t2 = t1 + gap(p1, p2);
+    let t3 = t2 + gap(p2, p3);
+    let u = t1 + (t2 - t1) * f;
+    let mix = |a: Vec3, b: Vec3, ta: f32, tb: f32| {
+        a * ((tb - u) / (tb - ta)) + b * ((u - ta) / (tb - ta))
+    };
+    let a1 = mix(p0, p1, t0, t1);
+    let a2 = mix(p1, p2, t1, t2);
+    let a3 = mix(p2, p3, t2, t3);
+    let b1 = mix(a1, a2, t0, t2);
+    let b2 = mix(a2, a3, t1, t3);
+    mix(b1, b2, t1, t2)
+}
+
+/// Each point's distance along `line`.
+fn distances(line: &[Vec3]) -> Vec<f32> {
+    let mut d = 0.0;
+    let mut out = Vec::with_capacity(line.len());
+    for (i, p) in line.iter().enumerate() {
+        if i > 0 {
+            d += p.distance(line[i - 1]);
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// The point `s` metres along `line`, held at its ends.
+fn point_at(line: &[Vec3], along: &[f32], s: f32) -> Vec3 {
+    let Some(&last) = line.last() else {
+        return Vec3::ZERO;
+    };
+    let i = along.partition_point(|&d| d <= s);
+    if i == 0 {
+        return line[0];
+    }
+    if i >= line.len() {
+        return last;
+    }
+    let (a, b) = (along[i - 1], along[i]);
+    let f = if b > a { (s - a) / (b - a) } else { 0.0 };
+    line[i - 1].lerp(line[i], f)
+}
+
+/// An angle brought into -π..π, the short way round.
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// An area path by name, in metres, the right way round.
+fn path_points(paths: &[fmt_swtor::area::Path], name: &str, reversed: bool) -> Option<Vec<Vec3>> {
+    let name = name.to_ascii_lowercase();
+    let p = paths.iter().find(|p| p.fqn.to_ascii_lowercase() == name)?;
+    let mut pts: Vec<Vec3> = p
+        .points
+        .iter()
+        .map(|pt| Vec3::from(pt.position) * swtor_world::spawners::GR2_TO_METRES)
+        .collect();
+    if reversed {
+        pts.reverse();
+    }
+    (pts.len() >= 2).then_some(pts)
+}
+
+/// How long a refusal stays on screen, in seconds.
+const NOTICE_SECONDS: f32 = 3.0;
+
+/// A refusal shown across the top of the screen, as the game shows its
+/// errors, until it fades.
+#[derive(Resource)]
+pub(crate) struct Notice {
+    text: String,
+    left: f32,
+}
+
+/// The text node a [`Notice`] is drawn in.
+#[derive(Component)]
+pub(crate) struct NoticeText;
+
+/// A flight the window cannot make: on screen and in chat.
+fn refuse(commands: &mut Commands, game: &mut Game, overlay: Option<&Overlay>, line: &str) {
+    commands.insert_resource(Notice {
+        text: line.to_string(),
+        left: NOTICE_SECONDS,
+    });
+    if let Some(o) = overlay {
+        o.thread.invoke(
+            "addChatMessage",
+            vec![
+                Value::Number(0.0),
+                Value::Number(f64::from(0xFF4444_u32)),
+                Value::String(line.to_string()),
+            ],
+        );
+    }
+    game.log.push(line.to_string());
+}
+
+/// Acts on the window: a clicked terminal is paid for and flown to; a
+/// closed window goes.
+pub(crate) fn choose(
+    mut commands: Commands,
+    mut taxis: ResMut<Taxis>,
+    mut game: ResMut<Game>,
+    mut overlay: Option<ResMut<Overlay>>,
+    window: Option<Res<TaxiWindow>>,
+    area: Option<Res<viewer::AreaPlay>>,
+    walk: Option<Res<viewer::Walk>>,
+) {
+    let picked = PICKED.lock().ok().and_then(|mut p| p.take());
+    let closed = CLOSED
+        .lock()
+        .map(|mut c| std::mem::take(&mut *c))
+        .unwrap_or(false);
+    let Some(window) = window else { return };
+    let shut = |commands: &mut Commands, overlay: &mut Option<ResMut<Overlay>>| {
+        if let Some(o) = overlay.as_deref_mut() {
+            o.thread
+                .invoke("onChangedGuiTaxiEnabled", vec![Value::Bool(false)]);
+            crate::flash::redraw_maps(o);
+        }
+        commands.remove_resource::<TaxiWindow>();
+    };
+    if closed && picked.is_none() {
+        shut(&mut commands, &mut overlay);
+        return;
+    }
+    let Some(picked) = picked else { return };
+    let Some(to) = taxis
+        .terminals
+        .get(picked.saturating_sub(1) as usize)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(legs) =
+        route(&taxis.terminals, window.origin, to.id).filter(|_| taxis.open_to(window.origin, &to))
+    else {
+        let line = if taxis.open_to(window.origin, &to) {
+            "This taxi does not connect to this destination."
+        } else {
+            "You have not discovered that taxi terminal yet."
+        };
+        refuse(&mut commands, &mut game, overlay.as_deref(), line);
+        return;
+    };
+    let cost = fare(&taxis.terminals, &legs);
+    if cost > taxis.credits {
+        refuse(
+            &mut commands,
+            &mut game,
+            overlay.as_deref(),
+            "Insufficient Credits",
+        );
+        return;
+    }
+    taxis.credits -= cost;
+    if let Some(o) = overlay.as_deref() {
+        o.thread.invoke(
+            "setPlayerMoney",
+            vec![
+                Value::String(credits_text(taxis.credits)),
+                Value::Number(taxis.credits as f64),
+            ],
+        );
+    }
+    shut(&mut commands, &mut overlay);
+    // The flight: each leg's own path, the right way round; a leg with no
+    // path flies straight.
+    let paths = area
+        .as_deref()
+        .map(|a| a.area.paths.as_slice())
+        .unwrap_or_default();
+    let mut line: Vec<Vec3> = walk.and_then(|w| w.feet(&game.world)).into_iter().collect();
+    for pair in legs.windows(2) {
+        let (Some(a), Some(b)) = (taxis.by_id(pair[0]), taxis.by_id(pair[1])) else {
+            continue;
+        };
+        let leg = a.routes.iter().find(|r| r.to == b.id);
+        let along = leg.and_then(|r| path_points(paths, r.path.as_deref()?, r.reversed));
+        match along {
+            Some(pts) => line.extend(pts),
+            None => line.extend([pad(a) + Vec3::Y * 8.0, pad(b) + Vec3::Y * 8.0]),
+        }
+    }
+    // The terminal's own landing path brings the speeder down at its pad;
+    // the passenger steps off where it ends.
+    if let Some(pts) = to
+        .arrival
+        .as_deref()
+        .and_then(|a| path_points(paths, a, false))
+    {
+        line.extend(pts);
+    }
+    let landing = line
+        .last()
+        .copied()
+        .filter(|l| l.distance(pad(&to)) < 40.0)
+        .unwrap_or(pad(&to));
+    line.push(landing);
+    game.log
+        .push(format!("Taking a taxi to {} ({cost} credits)", to.name));
+    info!(
+        "taxis: flying {} leg(s), {} point(s), to {}",
+        legs.len() - 1,
+        line.len(),
+        to.name
+    );
+    // The game's paths are marked smooth: the speeder flies a curve through
+    // their points, not the corners between them. (Their points' own turns
+    // are not used: they hold no bank, and many are left at zero.)
+    // The taxi points where it flies first.
+    let mut yaw = 0.0;
+    if let Some(&feet) = line.first() {
+        let ahead = line
+            .iter()
+            .find(|p| Vec2::new(p.x - feet.x, p.z - feet.z).length() > AIM_AHEAD)
+            .or(line.last())
+            .copied()
+            .unwrap_or(feet);
+        let first = ahead - feet;
+        if first.x.abs() + first.z.abs() > 1e-3 {
+            yaw = first.x.atan2(first.z);
+        }
+    }
+    // The taxi is the one that leaves from here.
+    let vehicle = taxis
+        .by_id(window.origin)
+        .and_then(|t| t.vehicle.clone())
+        .unwrap_or_else(fallback_vehicle);
+    info!("taxis: the taxi is {} ({})", vehicle.name, vehicle.model);
+    let line = smooth(&line);
+    let along = distances(&line);
+    let start = line.first().copied().unwrap_or(landing);
+    commands.insert_resource(TaxiRide {
+        line,
+        along,
+        travelled: 0.0,
+        landing,
+        to: to.name.clone(),
+        at: start,
+        yaw,
+        pitch: 0.0,
+        bank: 0.0,
+        turn: Quat::IDENTITY,
+        started: false,
+        chase: 0.0,
+        zoom_before: game.zoom_target,
+        board: f32::INFINITY,
+        alight: None,
+        vehicle,
+        shift: Vec3::ZERO,
+        speeder: None,
+        done: false,
+    });
+}
+
+/// `10000` as the HUD writes credits: `10,000`.
+fn credits_text(n: i64) -> String {
+    let digits = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+/// Flies the player along the ride's line after the sim has moved them, so
+/// nothing of the walk (gravity, the floor) holds them; lands them on the
+/// destination's pad.
+pub(crate) fn fly(
+    ride: Option<ResMut<TaxiRide>>,
+    mut game: ResMut<Game>,
+    walk: Option<ResMut<viewer::Walk>>,
+    time: Res<Time>,
+) {
+    let (Some(mut ride), Some(mut walk)) = (ride, walk) else {
+        return;
+    };
+    game.movement = (0.0, 0.0);
+    if ride.done {
+        return;
+    }
+    let dt = time.delta_secs();
+    let total = ride.along.last().copied().unwrap_or(0.0);
+    // It eases off the pad and slows onto the next one.
+    let off = (ride.travelled / (SPEED * SPEED_UP)).sqrt();
+    let on = (total - ride.travelled) / SLOW_DOWN;
+    let speed = SPEED * off.min(on).clamp(0.15, 1.0);
+    // It waits on the pad while the passenger gets in.
+    let boarding = ride.board > 0.0;
+    if boarding {
+        ride.board -= dt;
+    } else {
+        ride.travelled += speed * dt;
+    }
+    let done = ride.travelled >= total;
+    let s = ride.travelled.min(total);
+    let here = if done {
+        ride.landing
+    } else {
+        point_at(&ride.line, &ride.along, s) + ride.shift * (1.0 - s / PARK_EASE).clamp(0.0, 1.0)
+    };
+    // Its heading is the curve's, a little ahead and behind; its nose is
+    // the model's +Z (the windscreen's end).
+    let ahead =
+        point_at(&ride.line, &ride.along, s + LOOK) - point_at(&ride.line, &ride.along, s - LOOK);
+    let flat = Vec2::new(ahead.x, ahead.z);
+    if flat.length() > 0.2 && !boarding {
+        let want = flat.x.atan2(flat.y);
+        let pitch = (ahead.y / ahead.length())
+            .asin()
+            .clamp(-MOST_PITCH, MOST_PITCH);
+        // Turning eases in, and it leans into the turn as hard as it turns.
+        let k = 1.0 - (-4.0 * dt).exp();
+        let before = ride.yaw;
+        ride.yaw += wrap(want - ride.yaw) * k;
+        let rate = if dt > 0.0 {
+            wrap(ride.yaw - before) / dt
+        } else {
+            0.0
+        };
+        let bank = (-rate * BANK_PER_TURN).clamp(-MOST_BANK, MOST_BANK);
+        ride.bank += (bank - ride.bank) * (1.0 - (-3.0 * dt).exp());
+        ride.pitch += (pitch - ride.pitch) * k;
+    }
+    if !ride.started && ride.chase > 0.0 {
+        // The camera pulls back to see the whole taxi.
+        game.zoom_target = game.zoom_target.max(ride.chase);
+        ride.started = true;
+    }
+    if done {
+        ride.pitch = 0.0;
+        ride.bank = 0.0;
+        game.zoom_target = ride.zoom_before;
+    }
+    // Nose up is a turn of -pitch about its side; a bank to its left (the
+    // way it turns when its heading grows) is a turn of -bank about its nose.
+    ride.turn = Quat::from_rotation_y(ride.yaw)
+        * Quat::from_rotation_x(-ride.pitch)
+        * Quat::from_rotation_z(-ride.bank);
+    ride.at = here;
+    // The rider's feet are on the speeder's origin; their clips seat them.
+    let feet = here;
+    walk.motion = viewer::collision::Motion {
+        feet: viewer::bevy_to_area(feet),
+        ..Default::default()
+    };
+    // The sim's facing is a bearing in its own ground plane (x, -z): the
+    // way the nose points.
+    let nose = Vec3::new(ride.yaw.sin(), 0.0, ride.yaw.cos());
+    game.facing = nose.x.atan2(-nose.z).rem_euclid(std::f32::consts::TAU);
+    game.body_yaw = game.facing;
+    // The camera swings round behind the speeder unless the player is
+    // holding it.
+    if !game.orbit {
+        let k = 1.0 - (-2.5 * dt).exp();
+        game.rig.yaw =
+            (game.rig.yaw + wrap(game.facing - game.rig.yaw) * k).rem_euclid(std::f32::consts::TAU);
+    }
+    if let Some(me) = game
+        .world
+        .units
+        .iter_mut()
+        .find(|u| u.id == sim::demo::PLAYER)
+    {
+        me.position[0] = (feet.x * 100.0).round() as i32;
+        me.position[1] = (-feet.z * 100.0).round() as i32;
+        me.position[2] = (feet.y * 100.0).round() as i32;
+    }
+    if done {
+        let line = format!("Arrived at {}", ride.to);
+        info!("taxis: {line}");
+        game.log.push(line);
+        ride.done = true;
+    }
+}
+
+/// Puts the speeder under the passenger and sits them in it when a ride
+/// starts, moves it with the ride, and takes both away when it lands.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn speeder(
+    mut commands: Commands,
+    ride: Option<ResMut<TaxiRide>>,
+    area: Option<ResMut<viewer::AreaMaterials>>,
+    mut builder: Option<ResMut<viewer_bodies::TestBodyBuilder>>,
+    mut gestures: ResMut<viewer_bodies::GestureCache>,
+    mut bodies: Query<(&viewer_bodies::Body, &mut viewer_bodies::SkinnedBody)>,
+    mut places: Query<&mut Transform>,
+    time: Res<Time>,
+    (mut meshes, mut materials, mut images): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<Image>>,
+    ),
+) {
+    let Some(mut ride) = ride else { return };
+    let player = bodies
+        .iter_mut()
+        .find(|(b, _)| b.0 == sim::demo::PLAYER)
+        .map(|(_, s)| s);
+    let mut player = player;
+    let install = area.as_deref().map(|a| a.install.clone());
+    let mut load = |body: &viewer_bodies::SkinnedBody, name: &str| {
+        let install = install.as_ref()?;
+        let mut local = None;
+        let names = builder
+            .as_deref_mut()
+            .map(|b| &mut b.clip_names)
+            .unwrap_or(&mut local);
+        viewer_bodies::load_gesture_clip(
+            &mut gestures,
+            install,
+            names,
+            &body.set.folder,
+            &body.set.skeleton,
+            name,
+        )
+    };
+    if ride.done {
+        match ride.alight {
+            // Landed: the passenger gets out, then the speeder goes.
+            None => {
+                let mut left = 0.0;
+                let exit = ride.vehicle.exit.clone();
+                if let (Some(body), Some(exit)) = (player.as_deref_mut(), exit) {
+                    let alight = load(body, &exit);
+                    info!(
+                        "taxis: getting out with {exit}: {}",
+                        if alight.is_some() {
+                            "loaded"
+                        } else {
+                            "missing"
+                        }
+                    );
+                    // The riding posture stays under the clip until it
+                    // ends: without one, the movement driver would stand
+                    // the passenger up over it.
+                    if let Some((clip, map)) = alight {
+                        left = clip.length;
+                        body.cutscene_anim
+                            .play(viewer_bodies::ActiveGesture::new(clip, map, 0.0, false));
+                    }
+                }
+                ride.alight = Some(left);
+            }
+            Some(left) if left > 0.0 => ride.alight = Some(left - time.delta_secs()),
+            Some(_) => {
+                if let Some(body) = player.as_deref_mut() {
+                    body.cutscene_anim.clear_posture();
+                }
+                if let Some(e) = ride.speeder.take() {
+                    commands.entity(e).despawn();
+                }
+                commands.remove_resource::<TaxiRide>();
+                info!("taxis: passenger off, speeder gone");
+            }
+        }
+        return;
+    }
+    let turn = ride.turn;
+    // The rider's feet are on the model's origin; their clips seat them.
+    let model_at = ride.at;
+    if let Some(e) = ride.speeder {
+        if let Ok(mut t) = places.get_mut(e) {
+            t.translation = model_at;
+            t.rotation = turn;
+        }
+        return;
+    }
+    let Some(mut area) = area else {
+        warn!("taxis: no area materials for the speeder");
+        ride.board = 0.0;
+        return;
+    };
+    let area = &mut *area;
+    let install = area.install.clone();
+    let root = commands
+        .spawn((
+            // The model's meshes come in metres already.
+            Transform::from_translation(model_at).with_rotation(turn),
+            Visibility::default(),
+        ))
+        .id();
+    let model = install
+        .read(&ride.vehicle.model)
+        .and_then(Result::ok)
+        .and_then(|bytes| fmt_swtor::gr2::read(&bytes).ok());
+    if model.is_none() {
+        warn!("taxis: {} did not read", ride.vehicle.model);
+    }
+    if let Some(model) = model {
+        let length =
+            (model.bounds.max[2] - model.bounds.min[2]) * swtor_world::spawners::GR2_TO_METRES;
+        ride.chase = (length * CHASE_PER_LENGTH).max(CHASE_LEAST);
+        // The finest level of detail, each piece in its own material (as
+        // the area's props are drawn, so the glass keeps its glow).
+        for part in viewer::model::submeshes(&model)
+            .into_iter()
+            .filter(|p| p.lod.is_none_or(|(level, _)| level == 0))
+        {
+            let name = part.material.unwrap_or(part.name);
+            let mesh = part.mesh;
+            let material = area
+                .library
+                .named(&install, &name, &mut materials, &mut images)
+                .unwrap_or_else(|| {
+                    warn!("taxis: no material {name}");
+                    materials.add(StandardMaterial::default())
+                });
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material),
+                Transform::default(),
+                ChildOf(root),
+            ));
+        }
+    }
+    ride.speeder = Some(root);
+    info!(
+        "taxis: speeder up, passenger {}",
+        if player.is_some() {
+            "seated"
+        } else {
+            "not found"
+        }
+    );
+    // The passenger gets in, if the taxi has a clip for it, then rides.
+    let mut board = 0.0;
+    if let Some(body) = player.as_deref_mut() {
+        let folder = body.set.folder.clone();
+        let ride_clip = ride
+            .vehicle
+            .ride
+            .as_deref()
+            .map(numbered)
+            .unwrap_or_default();
+        match ride_clip
+            .iter()
+            .find_map(|c| load(body, c).map(|hit| (c.clone(), hit)))
+        {
+            Some((name, (clip, map))) => {
+                info!("taxis: passenger rides with {folder}/{name}");
+                body.cutscene_anim
+                    .set_posture(clip, map, true, &Default::default());
+            }
+            None => warn!("taxis: no riding clip for {folder}"),
+        }
+        let enter = ride.vehicle.enter.clone();
+        if let Some((clip, map)) = enter.as_deref().and_then(|e| load(body, e)) {
+            info!(
+                "taxis: getting in with {folder}/{}",
+                enter.unwrap_or_default()
+            );
+            // The taxi parks so the player stands where the clip starts
+            // them: its root's first place, in centimetres, across (x, to
+            // the taxi's left) and along (y, to its nose) from its origin.
+            if let Some(root) = clip
+                .bones
+                .iter()
+                .position(|b| b.name.as_deref() == Some("Root"))
+            {
+                let t = clip.pose_at(0.0)[root].1;
+                let from = Vec3::new(t.x, 0.0, t.y) / 100.0;
+                ride.shift = -(Quat::from_rotation_y(ride.yaw) * from);
+            }
+            board = clip.length;
+            let mut getting_in = viewer_bodies::ActiveGesture::new(clip, map, 0.0, false);
+            getting_in.weight = 1.0;
+            body.cutscene_anim.play(getting_in);
+        }
+    }
+    ride.board = board;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_curve_passes_its_points_without_overshooting() {
+        // A short step then a long one, where a plain Catmull-Rom swings
+        // wide; this one bows out a few metres round a corner at most.
+        let raw = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 60.0),
+            Vec3::new(61.0, 0.0, 60.0),
+        ];
+        let line = smooth(&raw);
+        for p in &raw {
+            assert!(line.iter().any(|q| q.distance(*p) < 1e-3), "misses {p}");
+        }
+        for q in &line {
+            assert!(
+                q.x > -8.0 && q.x < 68.0 && q.z > -8.0 && q.z < 68.0,
+                "overshoots at {q}"
+            );
+        }
+        let along = distances(&line);
+        assert_eq!(point_at(&line, &along, -5.0), line[0]);
+        assert_eq!(point_at(&line, &along, 1e6), *line.last().unwrap());
+        let mid = point_at(&line, &along, along[3] * 0.5 + along[4] * 0.5);
+        assert!(mid.distance(line[3].lerp(line[4], 0.5)) < 1e-3);
+        assert!((wrap(1.5 * std::f32::consts::PI) + 0.5 * std::f32::consts::PI).abs() < 1e-4);
+    }
+
+    #[test]
+    fn credits_are_written_with_thousands() {
+        assert_eq!(credits_text(10_000), "10,000");
+        assert_eq!(credits_text(990), "990");
+        assert_eq!(credits_text(1_234_567), "1,234,567");
+    }
+}
+
+/// The passenger leans and pitches with the speeder: once the body is
+/// placed for the frame, it takes the speeder's whole turn. Both turn about
+/// the speeder's origin, where the passenger's feet are.
+pub(crate) fn lean(
+    ride: Option<Res<TaxiRide>>,
+    mut bodies: Query<(&viewer_bodies::Body, &mut Transform)>,
+) {
+    let Some(ride) = ride else { return };
+    if ride.speeder.is_none() || ride.done {
+        return;
+    }
+    if let Some((_, mut t)) = bodies.iter_mut().find(|(b, _)| b.0 == sim::demo::PLAYER) {
+        t.rotation = ride.turn;
+    }
+}
+
+/// Draws the [`Notice`], above the HUD and its windows, fading over its
+/// last second.
+pub(crate) fn notice(
+    mut commands: Commands,
+    notice: Option<ResMut<Notice>>,
+    mut shown: Query<(Entity, &mut Text, &mut TextColor), With<NoticeText>>,
+    time: Res<Time>,
+) {
+    let Some(mut notice) = notice else {
+        for (e, _, _) in &shown {
+            commands.entity(e).despawn();
+        }
+        return;
+    };
+    notice.left -= time.delta_secs();
+    if notice.left <= 0.0 {
+        commands.remove_resource::<Notice>();
+        return;
+    }
+    let colour = Color::srgba(1.0, 0.3, 0.25, notice.left.min(1.0));
+    if let Some((_, mut text, mut tint)) = shown.iter_mut().next() {
+        if text.0 != notice.text {
+            text.0.clone_from(&notice.text);
+        }
+        tint.0 = colour;
+        return;
+    }
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Percent(18.0),
+            width: Val::Percent(100.0),
+            ..default()
+        },
+        Text::new(notice.text.clone()),
+        TextFont {
+            font_size: FontSize::Px(24.0),
+            ..default()
+        },
+        TextLayout::justify(Justify::Center),
+        TextColor(colour),
+        TextShadow {
+            offset: Vec2::new(1.5, 1.5),
+            color: Color::BLACK,
+        },
+        // Above the HUD (-1) and its windows.
+        GlobalZIndex(5),
+        NoticeText,
+    ));
+}

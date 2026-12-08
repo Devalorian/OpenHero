@@ -140,6 +140,7 @@ mod tests {
             ],
             no_index: vec!["skincolor".into()],
             unresolved: vec!["legs: model 9 is not in its index".into()],
+            player: false,
         }
     }
 

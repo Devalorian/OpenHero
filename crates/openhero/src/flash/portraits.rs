@@ -96,6 +96,7 @@ pub fn update_portraits(
                         return;
                     };
                     if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+                        crate::portrait::player_came_back_empty();
                         return;
                     }
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
@@ -127,6 +128,7 @@ pub fn update_portraits(
                         return;
                     };
                     if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+                        crate::portrait::target_came_back_empty();
                         return;
                     }
                     mask_circle(&mut rgba, PORTRAIT_SIZE);

@@ -21,6 +21,47 @@ impl AreaMapCache {
     }
 }
 
+/// Draws the area's top map page (the overworld, where its taxi pads are
+/// noted) into the World Map's picture for the taxi window, which draws
+/// `img://rtt_worldmap`: the top page around `near`, else the first. Answers
+/// its bounds (min x, min z, max x, max z, metres). [`redraw_maps`] puts the
+/// player's own page back.
+pub(crate) fn show_taxi_map(overlay: &mut super::Overlay, near: Vec3) -> Option<[f32; 4]> {
+    let cached = overlay.area_map.as_ref()?;
+    let pages = &cached.maps.pages;
+    let around = |p: &swtor_world::minimap::Page| {
+        (p.min_xz[0]..=p.max_xz[0]).contains(&near.x)
+            && (p.min_xz[1]..=p.max_xz[1]).contains(&near.z)
+    };
+    let at = pages
+        .iter()
+        .position(|p| !p.has_parent && around(p))
+        .or_else(|| pages.iter().position(|p| !p.has_parent))?;
+    let view = cached.page(at)?;
+    // The bare page, as the game's taxi map shows it: its own icons are the
+    // terminals.
+    let image = flash_hud::game::Image {
+        width: WORLDMAP_SIZE,
+        height: WORLDMAP_SIZE,
+        rgba: page_pixels(&view, WORLDMAP_SIZE),
+    };
+    let bounds = [
+        view.min_xz[0],
+        view.min_xz[1],
+        view.max_xz[0],
+        view.max_xz[1],
+    ];
+    overlay
+        .thread
+        .set_dynamic_image("img://rtt_worldmap", image);
+    Some(bounds)
+}
+
+/// Draws the player's own map page again on the next sync.
+pub(crate) fn redraw_maps(overlay: &mut super::Overlay) {
+    overlay.map_page = None;
+}
+
 /// One page's texture and where it lies.
 pub(super) struct MapPageView<'a> {
     pub(super) image: &'a flash_hud::game::Image,
@@ -196,20 +237,10 @@ fn sample_bilinear(img: &flash_hud::game::Image, fx: f32, fy: f32) -> [u8; 4] {
     out
 }
 
-/// Render a whole map page at `out` x `out` with its area NPCs (gold) and
-/// living foes (red). The HUD draws the player's arrow itself, from the
-/// page's bounds. A page larger than `out` is averaged down, so it stays
-/// clean rather than aliased.
-pub(super) fn render_area_worldmap(
-    cached: &MapPageView<'_>,
-    game: &crate::Game,
-    walk: &crate::Walk,
-    out: u32,
-) -> flash_hud::game::Image {
-    const OUT_MAX: u32 = 4096;
-    let out = out.clamp(1, OUT_MAX);
+/// A map page's texture scaled to `out` pixels square, nothing drawn on it.
+fn page_pixels(cached: &MapPageView<'_>, out: u32) -> Vec<u8> {
     #[allow(non_snake_case)]
-    let OUT = out;
+    let OUT = out.clamp(1, 4096);
     let mut rgba = vec![0u8; (OUT * OUT * 4) as usize];
     let img = cached.image;
     let (sw, sh) = (img.width.max(1), img.height.max(1));
@@ -246,6 +277,23 @@ pub(super) fn render_area_worldmap(
             }
         }
     }
+    rgba
+}
+
+/// Render a whole map page at `out` x `out` with its area NPCs (gold) and
+/// living foes (red). The HUD draws the player's arrow itself, from the
+/// page's bounds. A page larger than `out` is averaged down, so it stays
+/// clean rather than aliased.
+pub(super) fn render_area_worldmap(
+    cached: &MapPageView<'_>,
+    game: &crate::Game,
+    walk: &crate::Walk,
+    out: u32,
+) -> flash_hud::game::Image {
+    let out = out.clamp(1, 4096);
+    #[allow(non_snake_case)]
+    let OUT = out;
+    let mut rgba = page_pixels(cached, out);
     let dot_r = (OUT as i32 / 170).max(2);
     let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
     let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);

@@ -150,9 +150,9 @@ pub(crate) fn cursor_id_for_hover(hover: Option<&HoverResult>) -> u16 {
         }
         CursorAction::Taxi => {
             if in_range {
-                211
+                226
             } else {
-                212
+                227
             }
         }
         CursorAction::Mail => {

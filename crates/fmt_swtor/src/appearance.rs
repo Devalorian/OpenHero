@@ -679,6 +679,10 @@ pub struct Outfit {
     pub no_index: Vec<String>,
     /// Slots whose index exists but cannot name their model, and why.
     pub unresolved: Vec<String>,
+    /// Whether the player wears it: a look made in the character creator,
+    /// which can be an NPC's head on another body. Set by whoever dresses
+    /// the player.
+    pub player: bool,
 }
 
 /// The folder under `art/dynamic` that holds a slot's index. It is the

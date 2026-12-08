@@ -1269,6 +1269,7 @@ pub(crate) fn script(
     mut exit: MessageWriter<AppExit>,
     mut state: Local<(usize, f32, bool)>,
     mut drag: Local<Option<(f64, f64, f64, f64, u32)>>,
+    mut game: Option<ResMut<Game>>,
 ) {
     let Ok(text) = std::env::var("OPENHERO_CHARSELECT_SCRIPT") else {
         return;
@@ -1420,6 +1421,53 @@ pub(crate) fn script(
                 };
                 overlay.thread.key(flash_hud::KeyInput::Down(key));
                 overlay.thread.key(flash_hud::KeyInput::Up(key));
+            }
+            *until = now + 0.5;
+        }
+        // `ui:<filter>`: the HUD's visible elements whose path holds the
+        // filter, with their place and size, to the log.
+        "ui" => {
+            for e in overlay.thread.inspect_ui(Some(arg.to_string())) {
+                eprintln!("ui {e:?}");
+            }
+            *until = now + 0.5;
+        }
+        // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
+        // clicks the window's terminal N.
+        // `interact`: the Interact action, as its key does.
+        "interact" => {
+            if let Some(g) = game.as_mut() {
+                g.interact = true;
+            }
+            *until = now + 0.5;
+        }
+        "taxi" => {
+            match arg.split_once(':') {
+                Some(("pick", n)) => {
+                    if let Ok(n) = n.trim().parse() {
+                        crate::taxi::pick(n);
+                    }
+                }
+                _ => crate::taxi::use_pad_here(),
+            }
+            *until = now + 0.5;
+        }
+        // `cam:<degrees>:<metres>[:<pitch>]`: the camera turned that far
+        // round from behind the player, that far out, to look them over.
+        "cam" => {
+            let mut parts = arg.split(':').map(|p| p.trim().parse::<f32>().ok());
+            if let Some(game) = game.as_deref_mut() {
+                if let Some(Some(around)) = parts.next() {
+                    game.rig.yaw =
+                        (game.facing + around.to_radians()).rem_euclid(std::f32::consts::TAU);
+                }
+                if let Some(Some(out)) = parts.next() {
+                    game.zoom_target = out;
+                    game.rig.distance = out;
+                }
+                if let Some(Some(pitch)) = parts.next() {
+                    game.rig.pitch = pitch;
+                }
             }
             *until = now + 0.5;
         }
