@@ -1,16 +1,20 @@
-// Hair material extension shader for OpenHero (`HairC`).
+// SWTOR `HairC` character hair shader for OpenHero.
 //
-// Adds strand-aligned anisotropic specular sheen and Fresnel rim lighting driven
-// by the `.mat` `RimWidth` and `RimStrength` parameters.
+// Implements the exact decompiled `HairC#firstPass` math: ramp lighting,
+// `+0.1125 * saturate(0.35 - NdotL)` shadow lift, `directionMap` anisotropic
+// highlight LUT indexed by `(saturate(NdotL), dot(N, V))` blended with Phong
+// specular (`gloss.a * 64 + 1`) tinted by `normalize(albedo + 0.05)`, stylized
+// rim light, hemisphere sky reflection, and additive local lights.
 
 #import bevy_pbr::{
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    mesh_view_bindings as view_bindings,
+    mesh_view_types,
     pbr_bindings::{base_color_texture, base_color_sampler},
-    pbr_types,
     pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT,
-    pbr_functions,
     pbr_functions::alpha_discard,
     pbr_fragment::pbr_input_from_standard_material,
-    mesh_view_bindings::view,
+    shadows,
 }
 
 #ifdef PREPASS_PIPELINE
@@ -21,8 +25,18 @@
 #else
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::main_pass_post_lighting_processing,
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+}
+#import viewer::swtor_lighting::{
+    SWTOR_MIN_RETURN_COLOR,
+    swtor_linear_to_srgb,
+    swtor_srgb_to_linear,
+    swtor_extract_gloss,
+    swtor_sample_ramp,
+    swtor_read_room_params,
+    swtor_read_diffuse_tint,
+    swtor_evaluate_local_lights,
 }
 #endif
 
@@ -35,11 +49,14 @@ struct HairMaterialUniform {
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100)
 var<uniform> hair_ext: HairMaterialUniform;
-
 @group(#{MATERIAL_BIND_GROUP}) @binding(101)
 var direction_map_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102)
 var direction_map_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+var ramp_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104)
+var ramp_sampler: sampler;
 
 fn cas_sharpen_base_color(uv: vec2<f32>, amount: f32, current: vec3<f32>) -> vec3<f32> {
     let dims = textureDimensions(base_color_texture, 0);
@@ -56,40 +73,12 @@ fn cas_sharpen_base_color(uv: vec2<f32>, amount: f32, current: vec3<f32>) -> vec
     return clamp((current + (n + s + e + w) * weight) / (vec3<f32>(1.0) + 4.0 * weight), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn cotangent_frame(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>) -> mat3x3<f32> {
-    let dp1 = dpdx(p);
-    let dp2 = dpdy(p);
-    let duv1 = dpdx(uv);
-    let duv2 = dpdy(uv);
-
-    let dp2perp = cross(dp2, N);
-    let dp1perp = cross(N, dp1);
-    let T = dp2perp * duv1.x + dp1perp * duv2.x;
-    let B = dp2perp * duv1.y + dp1perp * duv2.y;
-
-    let invmax = inverseSqrt(max(dot(T, T), dot(B, B)) + 1e-8);
-    return mat3x3<f32>(T * invmax, B * invmax, N);
-}
-
-fn kajiya_kay_spec(T: vec3<f32>, V: vec3<f32>, L: vec3<f32>, exp: f32) -> f32 {
-    let H = normalize(L + V);
-    let tdoth = dot(T, H);
-    let sin_th = sqrt(max(1.0 - tdoth * tdoth, 0.0));
-    let dir_atten = smoothstep(-1.0, 0.0, tdoth);
-    return dir_atten * pow(sin_th, exp);
-}
-
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
-    var in = vertex_output;
-
-    let is_ortho = view.clip_from_view[3].w == 1.0;
-    let V = pbr_functions::calculate_view(in.world_position, is_ortho);
-    let smooth_N = normalize(pbr_functions::prepare_world_normal(in.world_normal, false, is_front));
-
+    let in = vertex_output;
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
 
@@ -103,8 +92,7 @@ fn fragment(
 #endif
 
 #ifdef PREPASS_PIPELINE
-    let out = deferred_output(in, pbr_input);
-    return out;
+    return deferred_output(in, pbr_input);
 #else
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
@@ -113,45 +101,108 @@ fn fragment(
         return out;
     }
 
-    // Replace isotropic clearcoat glare with strand-aligned sheen below.
-    pbr_input.material.clearcoat = 0.0;
-    pbr_input.material.reflectance = vec3<f32>(0.25);
+    let N = normalize(pbr_input.N);
+    let V = normalize(pbr_input.V);
+    let diffuse_srgb = swtor_linear_to_srgb(pbr_input.material.base_color.rgb);
+    let gloss = swtor_extract_gloss(pbr_input);
+    let hair_tint = normalize(diffuse_srgb + vec3<f32>(0.05));
 
-    let lit = apply_pbr_lighting(pbr_input);
+    let room_params = swtor_read_room_params(ramp_texture);
+    let rim_scale = select(1.0, room_params.x, room_params.w > 0.5);
+    let sky_refl_scale = select(0.35, room_params.y, room_params.w > 0.5);
 
-#ifdef VERTEX_UVS
-    let TBN = cotangent_frame(smooth_N, in.world_position.xyz, in.uv);
-    var strand_dir = TBN[1];
-    if hair_ext.has_direction_map != 0u {
-        let dir_sample = textureSample(direction_map_texture, direction_map_sampler, in.uv).rg * 2.0 - 1.0;
-        let len_sq = dot(dir_sample, dir_sample);
-        if len_sq > 0.01 {
-            let local_dir = dir_sample * inverseSqrt(len_sq);
-            strand_dir = normalize(TBN[0] * local_dir.x + TBN[1] * local_dir.y);
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z,
+    ), pbr_input.world_position);
+
+    let ambient_srgb = swtor_linear_to_srgb(view_bindings::lights.ambient_color.rgb * 0.0012);
+    let n_dir = view_bindings::lights.n_directional_lights;
+
+    var lit_srgb = vec3<f32>(0.0);
+    if n_dir > 0u {
+        let key = &view_bindings::lights.directional_lights[0u];
+        let L = normalize((*key).direction_to_light);
+        var shadow_vis: f32 = 1.0;
+        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow_vis = shadows::fetch_directional_shadow(0u, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
         }
+        let key_col = select(
+            clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
+            swtor_read_diffuse_tint(ramp_texture) * max(room_params.z, 0.25),
+            room_params.w > 0.5,
+        );
+
+        let ndotl = dot(N, L);
+        let ndotv = dot(N, V);
+        let term = clamp((ndotl + 0.1) * 6.0, 0.0, 1.0);
+        let shadow_term = shadow_vis * term;
+
+        let ramp_col = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl, shadow_term) * 1.05;
+        let light_boost = shadow_term * 0.15 * clamp(ndotl, 0.0, 1.0) + 0.925;
+        let base_light = ramp_col * light_boost * key_col;
+        let shadow_lift = clamp(0.35 - ndotl, 0.0, 1.0) * 0.1125;
+        let eff_light = base_light + vec3<f32>(shadow_lift);
+
+        // `HairC` anisotropic highlight from `directionMapSampler` at `(sat(NdotL), dot(N, V))`.
+        var aniso_spec = vec3<f32>(0.0);
+        if hair_ext.has_direction_map != 0u {
+            let dir_lut = textureSampleLevel(
+                direction_map_texture,
+                direction_map_sampler,
+                vec2<f32>(clamp(ndotl, 0.0, 1.0), clamp(ndotv, 0.0, 1.0)),
+                0.0,
+            ).rgb;
+            let dir_hi = clamp((clamp(dir_lut * dir_lut - vec3<f32>(0.025), vec3<f32>(0.0), vec3<f32>(1.0))) * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
+            let dir_soft = clamp((hair_tint + gloss.rgb) * dir_lut * 0.3333, vec3<f32>(0.0), vec3<f32>(1.0));
+            aniso_spec = dir_hi * gloss.rgb + dir_soft;
+        }
+
+        // Standard Phong specular (`gloss.a * 64 + 1`) tinted by `hair_tint`.
+        let spec_shadow = clamp(shadow_term * 2.0 + 0.333, 0.0, 1.0);
+        let R = reflect(-L, N);
+        let rdotv = clamp(dot(R, V), 0.0, 1.0);
+        let spec_term = pow(rdotv, gloss.a * 64.0 + 1.0);
+        let phong_spec = (spec_shadow * gloss.rgb * hair_tint) * spec_term * clamp(ndotl * 6.0, 0.0, 1.0);
+
+        let spec_total = mix(phong_spec, aniso_spec, select(0.0, 0.45, hair_ext.has_direction_map != 0u));
+
+        // Base diffuse + ambient.
+        let eff_ambient = select(ambient_srgb, vec3<f32>(0.0), room_params.w > 0.5);
+        var base_col = clamp(diffuse_srgb * eff_light + diffuse_srgb * eff_ambient, vec3<f32>(0.0), vec3<f32>(1.5));
+
+        // `HairC` rim light tinted by `(0.75 + 0.5 * hair_tint) * eff_light`.
+        let rim_color = eff_light * (vec3<f32>(0.75) + hair_tint * 0.5) * rim_scale;
+        let rim_w = clamp(hair_ext.rim_width, 0.15, 0.9);
+        let rim_fresnel = clamp((clamp(1.0 - ndotv, 0.0, 1.0) - (1.0 - rim_w)) / max(rim_w, 0.15), 0.0, 1.0);
+        let rim_back = clamp(clamp(-ndotl * 4.0, 0.0, 1.0) + 0.5, 0.0, 1.0);
+        let rim_factor = clamp(rim_fresnel * clamp(hair_ext.rim_strength, 0.2, 1.5) * 0.35, 0.0, 0.85) * rim_back;
+        base_col = mix(base_col, rim_color, rim_factor);
+
+        lit_srgb = base_col + spec_total * eff_light;
+
+        // Hemisphere sky reflection (`HairC` uses `saturate(gloss^2 * 0.25)`).
+        let hair_gloss_sq = clamp(gloss.rgb * gloss.rgb * 0.25, vec3<f32>(0.0), vec3<f32>(1.0));
+        let VR = reflect(-V, N);
+        let sky_y = normalize(VR).y * 0.5 + 0.5;
+        let sky_power = gloss.a * 16.0 + 3.0;
+        let gloss_att = 1.0 - dot(hair_gloss_sq, vec3<f32>(0.4, 0.5, 0.1)) * 0.6;
+        lit_srgb = lit_srgb + base_light * gloss_att * hair_gloss_sq * pow(abs(sky_y), sky_power) * sky_refl_scale;
+    } else {
+        lit_srgb = diffuse_srgb * max(ambient_srgb, vec3<f32>(0.25));
     }
-    let strand_T = normalize(strand_dir + pbr_input.N * 0.18);
-#else
-    let strand_T = normalize(cross(smooth_N, vec3<f32>(1.0, 0.0, 0.0)));
-#endif
 
-    // Soft overhead-and-view strand highlight band.
-    let key_dir = normalize(vec3<f32>(0.25, 0.85, 0.35));
-    let spec_primary = kajiya_kay_spec(strand_T, V, key_dir, 42.0);
-    let spec_view = kajiya_kay_spec(strand_T, V, V, 24.0);
-    let strand_tint = mix(pbr_input.material.base_color.rgb, vec3<f32>(1.0), 0.30);
-    let lit_luma = max(dot(lit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.06);
-    let strand_add = strand_tint * (spec_primary * 0.22 + spec_view * 0.08) * sqrt(lit_luma);
+    lit_srgb = lit_srgb + swtor_evaluate_local_lights(
+        pbr_input, N, V, diffuse_srgb, gloss, view_z,
+        64.0, false, ramp_texture, ramp_sampler,
+    );
 
-    // Fresnel rim sheen using HairC's RimWidth and RimStrength.
-    let ndotv = clamp(dot(smooth_N, V), 0.0, 1.0);
-    let rim_pow = clamp(hair_ext.rim_width * 2.2, 1.5, 6.0);
-    let rim_str = clamp(hair_ext.rim_strength, 0.2, 1.5);
-    let rim = pow(1.0 - ndotv, rim_pow) * rim_str * 0.28;
-    let rim_add = (pbr_input.material.base_color.rgb + vec3<f32>(0.08)) * rim * sqrt(lit_luma);
-
+    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
     out.color = vec4<f32>(
-        lit.rgb + strand_add + rim_add,
+        swtor_srgb_to_linear(final_srgb) + pbr_input.material.emissive.rgb,
         pbr_input.material.base_color.a,
     );
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);

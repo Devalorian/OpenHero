@@ -974,11 +974,23 @@ pub fn attach_outfit(
             } else if let Some(viewer::materials::CharacterShader::Skin {
                 flush_tone,
                 flesh_brightness,
+                age_map,
+                wrinkle_map,
+                wrinkle_mask,
+                wrinkle_intensity,
+                wrinkle_mult1,
+                wrinkle_mult2,
             }) = piece.shader
             {
                 commands.entity(drawn).insert(viewer::skin::SkinMesh {
                     flush_tone,
                     flesh_brightness,
+                    age_map,
+                    wrinkle_map,
+                    wrinkle_mask,
+                    wrinkle_intensity,
+                    wrinkle_mult1,
+                    wrinkle_mult2,
                 });
             } else if let Some(viewer::materials::CharacterShader::Hair {
                 rim_width,

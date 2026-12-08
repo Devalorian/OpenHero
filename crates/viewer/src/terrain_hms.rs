@@ -9,6 +9,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
+use crate::uber::SwtorRampTexture;
+
 /// A `StandardMaterial` extended with multi-layer `.hms` terrain blending.
 pub type HmsTerrainMaterial = ExtendedMaterial<StandardMaterial, HmsTerrainExt>;
 
@@ -39,6 +41,9 @@ pub struct HmsTerrainExt {
     #[texture(103)]
     #[sampler(104)]
     pub accent_texture: Option<Handle<Image>>,
+    #[texture(105)]
+    #[sampler(106)]
+    pub ramp_texture: Handle<Image>,
 }
 
 impl Default for HmsTerrainExt {
@@ -52,6 +57,7 @@ impl Default for HmsTerrainExt {
             has_accent: 0,
             cliff_texture: None,
             accent_texture: None,
+            ramp_texture: Handle::default(),
         }
     }
 }
@@ -118,6 +124,7 @@ fn upgrade_hms_terrain_materials(
     standard: Res<Assets<StandardMaterial>>,
     mut terrains: ResMut<Assets<HmsTerrainMaterial>>,
     mut cache: ResMut<UpgradedTerrain>,
+    ramp: Res<SwtorRampTexture>,
 ) {
     for (entity, mat, hms) in &query {
         let id = mat.0.id();
@@ -129,6 +136,7 @@ fn upgrade_hms_terrain_materials(
                 has_accent: u32::from(hms.accent_texture.is_some()),
                 cliff_texture: hms.cliff_texture.clone(),
                 accent_texture: hms.accent_texture.clone(),
+                ramp_texture: ramp.handle.clone(),
                 ..default()
             };
             let handle = terrains.add(HmsTerrainMaterial {

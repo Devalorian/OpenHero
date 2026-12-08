@@ -1,0 +1,182 @@
+# Shader Lighting and Rendering Math Specification
+
+This specification documents the exact mathematical lighting, material, and post-processing equations required for OpenHero to match the rendering look of Star Wars: The Old Republic. All formulas operate in gamma-encoded display color space unless noted otherwise.
+
+## 1. Tangent-Space Normal and Opacity Unpacking
+
+All standard world, terrain, and character materials pack tangent-space normals and opacity into a single RGBA normal/rotation map (`_n.dds`):
+
+- `n_x = tex.a * 2.0 - 1.0`
+- `n_y = tex.g * 2.0 - 1.0`
+- `n_z = sqrt(max(0.0, 1.0 - n_x * n_x - n_y * n_y))`
+- `opacity = 1.0 - tex.r`
+- Alpha test discards fragments where `opacity - AlphaRef < 0.0`.
+- World normal `N = normalize(n_z * N_vert + n_x * T_vert + n_y * B_vert)`, where `B_vert = cross(N_vert, T_vert) * tangent.w`.
+
+## 2. Base World Lighting Pass (`Uber` First Pass)
+
+The primary directional, environment, and shadow pass computes lighting from a 2D lighting ramp texture (`rampLightMap`), Phong specular, stylized rim lighting, hemisphere sky reflection, a per-pixel dynamic contrast curve, and two-color sky-blended distance fog.
+
+### 2.1 Ramp-Mapped Directional and Shadow Lighting
+
+Given world normal `N`, normalized light direction `L`, and view direction `V = normalize(cameraPos - worldPos)`:
+
+1. `NdotL = dot(N, L)`
+2. Soft terminator mask: `term = saturate((NdotL + 0.1) * 6.0)`
+3. Shadow factor: `shadow = shadow_pcf * term * cloud_shadow` (when shadows are disabled, `shadow = term * cloud_shadow`).
+4. Sample the 2D lighting ramp at:
+   - `u = NdotL * 0.484375 + 0.5` (`31/64 * NdotL + 0.5`)
+   - `v = shadow * 0.5 + 0.25`
+5. `ramp_col = sample_ramp(u, v).rgb * 1.05`
+6. `light_boost = shadow * 0.15 * saturate(NdotL) + 0.925`
+7. `base_light = ramp_col * light_boost * diffuseLightColor.rgb`
+
+### 2.2 Character-Select / Cutscene (CSS) Fill and Key Blending
+
+1. `css_amb = saturate(dot(N, cssAmbientDirection)) * cssAmbientColor.rgb`
+2. `css_key = saturate(dot(N, cssKeyLightDirection)) * cssKeyLightColor.rgb`
+3. `eff_light = base_light * cssAmbientColor.w + css_key`
+
+When SSAO is enabled, the sampled screen-space occlusion `ao` multiplies `shadow`, `css_amb`, `css_key`, specular gloss, rim (`ao * ao`), and hemisphere sky reflection.
+
+### 2.3 Diffuse and Phong Specular
+
+Given diffuse map `D` and gloss map `G`:
+
+1. `spec_shadow = saturate(shadow * 2.0 + 0.3333)`
+2. `R = reflect(-L, N)`
+3. `RdotV = saturate(dot(R, V))`
+4. `spec_power = G.a * 63.0 + 1.0`
+5. `spec_term = pow(RdotV, spec_power)`
+6. `spec = eff_light * (spec_shadow * G.rgb) * spec_term`
+7. `lit = D.rgb * eff_light + spec`
+
+### 2.4 Environment Cubemap Reflection (`#envmap`)
+
+When cubemap reflections are active:
+
+1. `VR = reflect(-V, N)`
+2. Cubemap mip level: `lod = (1.0 - saturate(G.a) * gloss_mip_scale) * 7.0`
+3. Grazing Fresnel factor from `diffuse.a` (`refl_mask`) and `N.y`:
+   - `f = refl_mask * saturate(N.y * 0.75 + 0.85)`
+   - `f_edge = saturate(f * (1.6 - 0.6 * refl_mask))`
+   - `fresnel = lerp(f_edge, f^5, saturate(dot(N, V))^2)`
+4. `env_refl = saturate(env_sample * fresnel * tint * reflectionIntensity)`
+5. Diffuse is attenuated by `1.0 - fresnel * diffuse_att_scale`, and `lerp(env_refl * eff_light, env_refl, shadow)` is added after hemisphere reflection.
+
+### 2.5 Stylized Rim Light
+
+1. `rim_gloss = saturate(dot(G.rgb, vec3(0.5))) * 0.6 + 0.15`
+2. `rim_up = saturate(1.1 - N.y * N.y)`
+3. `rim_fresnel = saturate((0.5 - abs(dot(N, V))) * 2.5)`
+4. `rim_factor = (abs(dot(N, V)) <= 1.0) ? (rim_fresnel * rim_gloss * rim_up) : 0.0`
+5. `lit = lerp(lit, eff_light * advEnviroLightingParams.y, rim_factor)`
+
+### 2.6 Hemisphere Sky Reflection and CSS Ambient
+
+1. `VR = reflect(-V, N)`
+2. `sky_y = normalize(VR).y * 0.5 + 0.5`
+3. `sky_power = G.a * 16.0 + 3.0`
+4. `gloss_sat = saturate(G.rgb)`
+5. `gloss_att = 1.0 - dot(gloss_sat, vec3(0.4, 0.5, 0.1)) * 0.6`
+6. `lit += base_light * gloss_att * gloss_sat * pow(abs(sky_y), sky_power) * advEnviroLightingParams.z`
+7. `lit += D.rgb * css_amb`
+
+### 2.7 Dynamic Per-Pixel Contrast Curve
+
+World (`Uber`) and terrain (`TerrainAntiTile`) shaders apply a per-pixel gamma curve driven by `NdotL * shadow`:
+
+- `gamma = 1.08 - 0.13 * (NdotL * shadow)`
+- `lit = pow(abs(lit), gamma)`
+
+Shadowed areas (`NdotL * shadow = 0`) use `gamma = 1.08` to deepen shadows, while directly lit areas (`NdotL * shadow = 1`) use `gamma = 0.95` to lift highlights.
+
+### 2.8 Two-Color and Sky-Blended Distance Fog
+
+Given clip-space distance `dist = length(clip_pos.xyz)` and view distance `view_dist = length(cameraPos - worldPos)`:
+
+1. `fog_amt = saturate(dist * FogParams1.x) * FogParams0.x + saturate(dist * FogParams1.y - FogParams1.z) * FogParams0.y`
+2. `fog_col = IsTwoColorFog ? (FogColor0.rgb + FogColorRange.rgb * saturate(dist * FogParams0.z - FogParams0.w)) : FogColor0.rgb`
+3. When `IsTwoColorFog` is enabled, elevation blend `sky_t = saturate(((worldPos.y - cameraPos.y) * 1.75) / view_dist)` blends `fog_col = lerp(fog_col, FogColorSky.rgb, sky_t)` and boosts `fog_amt = fog_amt * (1.0 + sky_t * sky_fog_boost)`.
+4. `out.rgb = saturate(lerp(lit, fog_col, fog_amt) + minReturnColor)` (default `minReturnColor = vec3(0.005882)`).
+5. When `#emissive` is enabled, emissive adds after fog: `out.rgb += D.rgb * diffuseFlatColorProp.rgb * emissive_mask * saturate(1.4 - fog_amt)`.
+
+### 2.9 Alpha-Channel Bloom Output
+
+The forward render target stores the bloom mask in its alpha channel:
+
+1. `spec_lum = dot(vec3(0.333), eff_light * G.rgb)`
+2. `spec_bloom = max(0.0, spec_lum * (shadow * spec_term - bloomParams1.z) * bloomParams1.w)`
+3. `out.a = alphaAsBloomAmount.y * min(opacity, DiffuseTextureAlphaMax) + (spec_bloom + bloomParams.x * emissive_bloom) * alphaAsBloomAmount.x`
+
+## 3. Additive Per-Light Pass (`Uber` Local Lights)
+
+Point, spot, and projected lights execute as additive forward passes over affected geometry:
+
+1. Sample `lightIlluminationMap` (projected cone/gobo) and `lightFalloffMap` at `(radial_dist, 0.5)`.
+2. `atten = illum.rgb * falloff.rgb`; discard fragment if `dot(vec3(1.0), atten) < 0.0078125`.
+3. Sample `rampLightMap` at `(NdotL * 0.484375 + 0.5, shadow * 0.5 + 0.25)` and multiply by:
+   `ramp_col * 1.05 * (0.5 + shadow * 0.15 * saturate(NdotL) + saturate(saturate(-0.25 - NdotL) + shadow) * 0.45) * diffuseLightColor.rgb * atten`.
+4. Evaluate the same Phong specular (`G.a * 63.0 + 1.0`), stylized rim (with fixed multiplier `1.5`), contrast curve `pow(abs(lit), 1.08 - 0.13 * NdotL * shadow)`, and fog.
+
+## 4. Character Shader Equations
+
+### 4.1 Skin (`SkinB`)
+
+- **Normal composition:** Combines base normal map, age normal map (`ageMap`), and 4-channel masked expression wrinkles (`animatedWrinkleMap` + `animatedWrinkleMask` weighted by `animatedWrinkleMult1` and `animatedWrinkleMult2`).
+- **Dual-ramp RGB subsurface scattering:** Samples `rampLightMap` three times:
+  1. Red channel using a softened/wrapped `NdotL` (simulating red subsurface scatter across the terminator).
+  2. Green and blue channels using the unsoftened `NdotL`.
+  3. Ambient wrap ramp at `v = 0.25`, blended by skin scatter weight.
+- **Shadow lift:** Adds `saturate(0.35 - NdotL) * 0.1125` to `eff_light`.
+- **Complexion and facepaint:** `skin_albedo = lerp(base_albedo * (flush_mod * complexion.rgb), facepaint.rgb, facepaint.a)`.
+- **Specular and flesh sheen:** Specular is scaled by `0.625` with exponent `G.a * 64.0 + 1.0`. Adds `base_albedo * flushTone * saturate((NdotV - 0.27) * 3.0) * fleshBrightness` before multiplying by `eff_light`.
+- **No per-pixel contrast gamma:** Unlike `Uber`, `SkinB`, `HairC`, `Eye`, and `Garment` do not apply the `1.08 - 0.13 * NdotL * shadow` power curve.
+
+### 4.2 Hair (`HairC`)
+
+- **Palette math:** Evaluates `HuePixel` from `_h` palette map (`H = g * 0.3923 - 0.09806 + pal.x`, `S = (b * 0.5882)^pal.y * (1 - pal.y)`, `L = lerp(pal.z, 1.0, pal.w * (a * 0.70588)^pal.w)`), then multiplies lightness by `saturate(lerp(r, 1.0, r * pal.z))` (not raw `r`).
+- **Anisotropic highlight:** Samples `directionMap` at `(saturate(NdotL), dot(N, V))` and blends the anisotropic highlight with Phong specular (`G.a * 64.0 + 1.0`) tinted by normalized `(albedo + 0.05)`.
+
+### 4.3 Eyes (`Eye`)
+
+- **Ambient floor lift:** Adds `+0.3` to diffuse light and `+0.2` to specular light so eyes remain legible in dark interiors.
+- **Dual specular highlights:**
+  1. Iris inner highlight: `pow(saturate(dot(reflect(-L, N_iris), V)), 9.0) * (albedo * gloss * 1.2 * (iris_mask * 2.5 + 0.5))`.
+  2. Cornea wet glint: `pow(saturate(dot(reflect(-L_cornea, N_cornea), V)), 25.0) * (iris_mask * 1.1)`, where `L_cornea = normalize(V * 0.6 + L * vec3(0.4, 0.2, 0.4))`.
+
+### 4.4 Garments and Armor (`Garment`)
+
+- Evaluates `HuePixel` palette and metallic/non-metallic specular tinting from `palette1Specular` and `palette1MetallicSpecular`.
+- Computes a Blinn-Phong satin/metallic sheen term `pow(abs(dot(N, normalize(L + V))), 7.0)` blended into key/ambient lighting alongside standard Phong specular (`G.a * 64.0 + 1.0`).
+
+## 5. Environment Shaders (`Water`, `Skydome`, `Glass`, `Ice`)
+
+- **Water (`Water`):** Samples a domain-warped base normal map (`n * 0.2` UV warp) into two counter-scrolling normal map layers, sums `(n1.xy + n2.xy - 1.0) * normal_scale`, perspective-stabilizes by `V.y * V.y + 0.1`, evaluates Fresnel `(1.0 - min(max(dot(N, V), 0.0), 0.4))^4 + (1.0 - N.y) * 10.0`, blends `waterShallowColor` to deep water color, and combines ramp lighting with reflection and sun specular.
+- **Skydome (`Skydome`):** Outputs the unlit skydome diffuse color and boosts bright stars and suns by `saturate(dot(rgb, vec3(0.33333)) - bloom_threshold) * bloom_scale`.
+- **Glass (`Glass`):** Combines ramp lighting, Phong specular (`gloss.a * 63 + 1`), hemisphere sky reflection, Fresnel grazing reflection, and dynamic glass alpha `min(saturate(opacity * glass_scale + saturate(spec) + dot(refl, vec3(0.3, 0.6, 0.1))), 1.0)`.
+- **Ice (`Ice`):** Samples the diffuse texture at mip LOD `3.0` with tangent-space parallax offset `(-V_ts.xy / abs(V_ts.z + 2.0)) * 25.0 * saturate(V_ts.z * 2.0) * 0.00195312`, then evaluates ramp lighting, Phong specular (`gloss.a * 63 + 1`), stylized rim, and hemisphere sky reflection without the contrast gamma curve.
+
+## 6. Post-Processing Pipeline
+
+1. **Bloom Blur (`BloomBlurPass`):** 7-tap weighted separable blur over the scene's bloom buffer using `filterTaps[0..6].z`.
+2. **Bloom Composite (`BloomComposite`):** Combines the main scene (`glossMap`) with three bloom mip tiers:
+   - Tier 1 (4-tap box average, weight `bloomParams.y`, default `0.4`).
+   - Tier 2 (7-tap kernel `[0.15, 0.30, 0.15, 0.10, 0.10, 0.10, 0.10]`, weight `bloomParams.z`, default `0.7`).
+   - Tier 3 (12-tap wide Gaussian `[0.035714, 0.035714, 0.107142, 0.178574, 0.107142, 0.035714, ...]`, weight `bloomParams.w`, default `1.0`).
+   - `final = scene + bloomParams.y * tier1 + bloomParams.z * tier2 + bloomParams.w * tier3`.
+3. **Color Grading (`ColorLUTRemap`):** Samples a 32x32x32 3D LUT at `rgb * 0.96875 + 0.015625` (`(31/32) * rgb + (0.5/32)`), optionally preceded by FXAA using luma weights `(0.299, 0.587, 0.114)`.
+
+## 6. Gap Comparison Against Current OpenHero Shaders
+
+| Stage | SWTOR Exact Math | Current OpenHero Implementation | Gap |
+| --- | --- | --- | --- |
+| World (`Uber`) | Ramp-mapped lighting + Phong (`gloss.a * 63 + 1`) + rim + sky reflection + `pow(1.08 - 0.13 * NdotL * shadow)` | Bevy `StandardMaterial` linear GGX PBR | Major: completely different BRDF, missing ramp terminator, rim, sky reflection, and contrast curve. |
+| Local Lights | Additive forward pass with `lightIlluminationMap`, `lightFalloffMap`, and `rampLightMap` | Bevy clustered `PointLight` / `SpotLight` PBR | Major: no projected illumination/falloff textures or ramp light response. |
+| Skin (`SkinB`) | 3-tap RGB-split ramp SSS + `flushTone` + `fleshBrightness` + age/wrinkle normals | `skin.wgsl` analytic wrap on top of Bevy PBR | Major: approximates SSS instead of using the 3-tap RGB ramp and `fleshBrightness` formula. |
+| Hair (`HairC`) | `directionMap` anisotropic LUT + `HuePixel` occlusion `lerp(r, 1, r * bri)` | `hair.wgsl` on top of Bevy PBR; `palette.rs` uses raw `r` | Moderate: palette occlusion formula and lighting model differ. |
+| Eyes (`Eye`) | Dual `pow(9)` iris + `pow(25)` cornea glint + `+0.3/+0.2` lift | `eye.wgsl` on top of Bevy PBR | Moderate: different specular exponents and missing ambient lift. |
+| Garment (`Garment`) | `pow(|N·H|, 7)` sheen + Phong (`gloss.a * 64 + 1`) + ramp | `garment.wgsl` only runs CAS sharpening + Bevy PBR | Major: missing ramp lighting, sheen, and Phong specular. |
+| Terrain (`TerrainAntiTile`) | Same `Uber` ramp + Phong + rim + sky reflection + contrast curve + distant anti-tile | `terrain_splat.wgsl` / `terrain_hms.wgsl` on Bevy PBR | Major: missing `Uber` lighting model and contrast curve. |
+| Bloom | Alpha-channel bloom mask + 3-tier composite (`0.4 / 0.7 / 1.0`) | Bevy HDR `Bloom` | Moderate: HDR threshold bloom instead of per-material alpha-channel bloom mask. |
+| 3D Color LUT | 32x32x32 3D LUT at `rgb * 0.96875 + 0.015625` | `colorcube.wgsl` at `(dims - 1)/dims * srgb + 0.5/dims` | **Exact match** (for 32x32x32 LUTs). |

@@ -9,7 +9,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-/// A `StandardMaterial` extended with backlit leaf translucency.
+use crate::uber::SwtorRampTexture;
+
+/// A `StandardMaterial` extended with SWTOR ramp lighting and backlit foliage translucency.
 pub type VegetationMaterial = ExtendedMaterial<StandardMaterial, VegetationMaterialExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
@@ -27,6 +29,9 @@ pub struct VegetationMaterialExt {
     pub wrap_strength: f32,
     pub _pad0: f32,
     pub _pad1: f32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub ramp_texture: Handle<Image>,
 }
 
 impl Default for VegetationMaterialExt {
@@ -36,6 +41,7 @@ impl Default for VegetationMaterialExt {
             wrap_strength: 0.08,
             _pad0: 0.0,
             _pad1: 0.0,
+            ramp_texture: Handle::default(),
         }
     }
 }
@@ -95,6 +101,7 @@ fn upgrade_vegetation_materials(
     standard: Res<Assets<StandardMaterial>>,
     mut vegs: ResMut<Assets<VegetationMaterial>>,
     mut cache: ResMut<UpgradedVegetation>,
+    ramp: Res<SwtorRampTexture>,
 ) {
     for (entity, mat) in &query {
         let id = mat.0.id();
@@ -103,7 +110,10 @@ fn upgrade_vegetation_materials(
         } else if let Some(base) = standard.get(id) {
             let handle = vegs.add(VegetationMaterial {
                 base: base.clone(),
-                extension: VegetationMaterialExt::default(),
+                extension: VegetationMaterialExt {
+                    ramp_texture: ramp.handle.clone(),
+                    ..default()
+                },
             });
             cache.0.insert(id, handle.clone());
             handle
@@ -113,6 +123,7 @@ fn upgrade_vegetation_materials(
         commands
             .entity(entity)
             .remove::<MeshMaterial3d<StandardMaterial>>()
+            .remove::<MeshMaterial3d<crate::uber::UberMaterial>>()
             .insert(MeshMaterial3d(veg_handle));
     }
 }

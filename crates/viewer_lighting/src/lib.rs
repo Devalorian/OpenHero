@@ -59,8 +59,8 @@ impl Plugin for LightingPlugin {
                 (
                     retune_lights,
                     update_room_lighting,
+                    sync_swtor_ramp,
                     shadow_near_lamps,
-                    update_character_rim,
                     sync_skyscene,
                 )
                     .chain()
@@ -74,6 +74,84 @@ impl Plugin for LightingPlugin {
                     .after(LightingSet),
             );
     }
+}
+
+/// Keeps the shared [`viewer::uber::SwtorRampTexture`] in sync with the
+/// active room's `EnviroScheme` ramp (or studio lighting while the character
+/// creator is open), so all world, terrain, and character shaders evaluate
+/// SWTOR's exact ramp lighting without per-material churn.
+pub fn sync_swtor_ramp(
+    studio: Option<Res<StudioLighting>>,
+    area_lighting: Option<Res<AreaLighting>>,
+    transition: Option<Res<RoomTransition>>,
+    ramp_tex: Option<Res<viewer::uber::SwtorRampTexture>>,
+    mut images: ResMut<Assets<Image>>,
+    mut last_state: Local<Option<(bool, Option<usize>)>>,
+) {
+    let Some(ramp_tex) = ramp_tex else {
+        return;
+    };
+    let in_studio = studio.as_deref().is_some_and(|s| s.active);
+    let active_zone = transition.as_deref().and_then(|t| t.active_zone);
+    let state = (in_studio, active_zone);
+    if *last_state == Some(state) {
+        return;
+    }
+
+    if in_studio {
+        viewer::uber::update_swtor_ramp(
+            &mut images,
+            &ramp_tex,
+            None,
+            None,
+            [1.0, 0.96, 0.92],
+            [0.48, 0.50, 0.54],
+            [0.24, 0.27, 0.33],
+            [1.0, 1.0, 1.0],
+            1.0,
+            0.45,
+            0.25,
+        );
+        *last_state = Some(state);
+        return;
+    }
+
+    let Some(area_lighting) = area_lighting else {
+        return;
+    };
+    let (lighting, shadow_samples, lit_samples) = if let Some(idx) = active_zone
+        && let Some(zone) = area_lighting.zones.get(idx)
+    {
+        (
+            &zone.zone.lighting,
+            zone.ramp_shadow.as_deref(),
+            zone.ramp.as_deref(),
+        )
+    } else {
+        (
+            &area_lighting.lighting,
+            area_lighting.ramp_shadow.as_deref(),
+            area_lighting.ramp.as_deref(),
+        )
+    };
+
+    let rim = (lighting.rim * 0.65).clamp(0.0, 2.0);
+    let sky_refl = (lighting.skyspec_intensity * 0.45).clamp(0.0, 2.0);
+    let intensity = lighting.intensity.clamp(0.5, 2.0);
+    viewer::uber::update_swtor_ramp(
+        &mut images,
+        &ramp_tex,
+        shadow_samples,
+        lit_samples,
+        lighting.front,
+        lighting.side,
+        lighting.back,
+        [1.0, 1.0, 1.0],
+        intensity,
+        rim,
+        sky_refl,
+    );
+    *last_state = Some(state);
 }
 
 /// One line once Bevy has filtered the camera's cubemap, so a still run can
@@ -155,6 +233,8 @@ pub struct LoadedZone {
     /// The ramp and the lamps the room was lit from, kept so its lights can
     /// be worked out again when the tuning changes.
     pub ramp: Option<Vec<[f32; 3]>>,
+    /// The shadowed row (`v = 0.25`) of the room's 2D lighting ramp DDS.
+    pub ramp_shadow: Option<Vec<[f32; 3]>>,
     pub lamps: Vec<swtor_world::lighting::Lamp>,
     pub environment: Option<(Handle<Image>, f32)>,
     pub color_cube: Option<Handle<Image>>,
@@ -170,6 +250,7 @@ pub struct AreaLighting {
     pub lamps: Vec<swtor_world::lighting::Lamp>,
     pub fx_lights: Vec<swtor_world::lighting::FxAreaLight>,
     pub ramp: Option<Vec<[f32; 3]>>,
+    pub ramp_shadow: Option<Vec<[f32; 3]>>,
     /// The room's cubemap, with the average radiance its texels hold.
     pub environment: Option<(Handle<Image>, f32)>,
     /// The arrival room's 3D colour grading LUT, when named.
@@ -188,16 +269,6 @@ pub struct AreaLighting {
 /// can smoothly blend its colour, strength and direction across room transitions.
 #[derive(Component)]
 pub struct RoomLightSlot(pub usize);
-
-/// Subtle camera-relative rim light driven by the active room's
-/// `rimlight_intensity`, separating characters from darker alcoves.
-#[derive(Component)]
-pub struct CharacterRimLight;
-
-/// Subtle camera-relative key light so characters retain facial readability
-/// and eye catchlights in cool-lit interiors and conversations.
-#[derive(Component)]
-pub struct CharacterKeyLight;
 
 /// A placed skybox / space-scene mesh kept centred on the main camera.
 #[derive(Component)]
@@ -398,78 +469,6 @@ pub fn sync_skyscene(
     }
 }
 
-/// Keeps the subtle character rim light oriented opposite the camera's forward
-/// direction so characters in darker rooms retain crisp rim separation.
-// Bevy system parameters are resources, not one argument list.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn update_character_rim(
-    focus: Res<LightFocus>,
-    studio: Option<Res<StudioLighting>>,
-    transition: Option<Res<RoomTransition>>,
-    camera: Query<
-        &Transform,
-        (
-            With<MainCamera>,
-            Without<CharacterRimLight>,
-            Without<CharacterKeyLight>,
-        ),
-    >,
-    mut rim: Query<
-        (&mut Transform, &mut DirectionalLight),
-        (With<CharacterRimLight>, Without<CharacterKeyLight>),
-    >,
-    mut key: Query<
-        (&mut Transform, &mut DirectionalLight),
-        (With<CharacterKeyLight>, Without<CharacterRimLight>),
-    >,
-) {
-    let Ok(cam) = camera.single() else { return };
-    let studio_active = studio.is_some_and(|s| s.active);
-    let in_cutscene = focus.0.is_some_and(|(_, cut)| cut);
-    if let Ok((mut transform, mut light)) = rim.single_mut() {
-        if studio_active {
-            light.illuminance = 0.0;
-        } else {
-            let mut back = cam.forward().as_vec3();
-            back.y = 0.0;
-            let back = back.normalize_or(Vec3::NEG_Z);
-            let toward = (back * 0.85 + Vec3::Y * 0.45).normalize();
-            *transform = light_transform(toward);
-            let rim_mult = transition
-                .as_ref()
-                .map_or(1.0, |t| t.active_rim)
-                .clamp(0.0, 3.0);
-            // Keep camera-attached rim gentle during normal exploration so
-            // turning the camera does not wash directional light over walls;
-            // use full strength in close-up conversations.
-            let mode_scale = if in_cutscene { 1.0 } else { 0.35 };
-            let target_illum =
-                Lighting::current().character_rim_light * rim_mult * mode_scale * light_scale();
-            if (light.illuminance - target_illum).abs() > 0.1 {
-                light.illuminance = target_illum;
-            }
-        }
-    }
-    if let Ok((mut transform, mut light)) = key.single_mut() {
-        if studio_active || !in_cutscene {
-            if light.illuminance > 0.0 {
-                light.illuminance = 0.0;
-            }
-        } else {
-            let mut to_cam = -cam.forward().as_vec3();
-            to_cam.y = 0.0;
-            let to_cam = to_cam.normalize_or(Vec3::Z);
-            let right = cam.right().as_vec3();
-            let toward = (to_cam * 0.72 + right * 0.48 + Vec3::Y * 0.50).normalize();
-            *transform = light_transform(toward);
-            let target_illum = 820.0 * light_scale();
-            if (light.illuminance - target_illum).abs() > 0.1 {
-                light.illuminance = target_illum;
-            }
-        }
-    }
-}
-
 /// The share of a room's cubemap that lights it. A room with a sky over it
 /// takes the whole map; an interior takes the tuned `environment_light_interior`
 /// share of it.
@@ -657,9 +656,22 @@ pub fn shadow_near_lamps(
         let has_portals = area_lighting
             .as_deref()
             .is_some_and(|al| !al.portals.is_empty());
-        let connected_rooms = active_room_lower
-            .as_deref()
-            .and_then(|r| area_lighting.as_deref()?.portals.get(r));
+        // Collect rooms reachable within 2 portal hops of the active room so
+        // adjoining rooms and hallways visible through open doorways are lit
+        // before you step into them, while unrelated rooms stay culled.
+        let mut reachable_rooms: std::collections::HashSet<&str> = Default::default();
+        if let (Some(al), Some(active)) = (area_lighting.as_deref(), active_room_lower.as_deref()) {
+            if let Some(hop1) = al.portals.get(active) {
+                for r1 in hop1 {
+                    reachable_rooms.insert(r1.as_str());
+                    if let Some(hop2) = al.portals.get(r1) {
+                        for r2 in hop2 {
+                            reachable_rooms.insert(r2.as_str());
+                        }
+                    }
+                }
+            }
+        }
 
         for (entity, transform, spot, point, _, lamp) in &lights {
             let light_range = spot
@@ -677,9 +689,7 @@ pub fn shadow_near_lamps(
             let same_room = active_room_lower
                 .as_deref()
                 .is_none_or(|room| lamp.room == room);
-            let portal_adjacent = !same_room
-                && !lamp.restrict_to_room
-                && connected_rooms.is_some_and(|set| set.contains(&lamp.room));
+            let portal_adjacent = !same_room && reachable_rooms.contains(lamp.room.as_str());
             // When the area has explicit `\engine\portal.p` doorways, rooms
             // with no portal link to the active room are behind solid walls
             // and should not bleed light into the active room.
@@ -1181,7 +1191,7 @@ pub fn update_room_lighting(
     if let Some(mut fog) = fog {
         let c = target.zone.lighting.fog_colour;
         let f_cur = fog.color.to_srgba();
-        let max_alpha = 0.45;
+        let max_alpha = if outdoor_sun { 0.30 } else { 0.45 };
         let tgt_a = target
             .zone
             .lighting
@@ -1206,7 +1216,7 @@ pub fn update_room_lighting(
         // Outdoor planets keep foreground cliffs crisp and fade distant peaks
         // gently into sky haze.
         let min_start = if outdoor_sun {
-            120.0
+            160.0
         } else {
             15.0
         };
@@ -1404,7 +1414,7 @@ pub fn room_light(
         // as a daylight directional sun and its dark end as sky/bounce fill so
         // outdoor terrain and ruins are sunlit instead of lit like an indoor
         // ship corridor.
-        let (low, high) = ramp_ends(ramp, lighting.front);
+        let (_low, high) = ramp_ends(ramp, lighting.front);
         // Outdoor profiles give the sun past the horizon (Tython's polar is
         // 139 degrees): read as the way the light travels, the sun stands
         // the other way round, 49 degrees up, which lights the faces the
@@ -1421,43 +1431,18 @@ pub fn room_light(
             toward: sun_dir,
             shadows: lighting.shadows,
         });
-        lights.push(OneLight {
-            colour: colour(low),
-            illuminance: tune.outdoor_fill * lighting.intensity,
-            toward: Vec3::new(-sun_dir.x, 0.45, -sun_dir.z).normalize_or(Vec3::Y),
-            shadows: false,
-        });
     } else {
-        // The room's ramp runs from its darkest end to its brightest. Two
-        // slightly angled opposing directional lights approximate that ramp
-        // across both horizontal floors and vertical walls without blowing out
-        // flat decks or overpowering the room's placed lamps.
-        let (low, high) = ramp_ends(ramp, lighting.front);
+        // Interior `textured` rooms shade from their 2D ramp and placed `.lit`
+        // lamps; keep a single upper directional light for the ramp lookup.
+        let (_low, high) = ramp_ends(ramp, lighting.front);
         lights.push(OneLight {
             colour: colour(high),
             illuminance: tune.ramp_high_light * lighting.intensity * ramp_light(),
             toward: Vec3::new(0.25, 0.94, 0.22).normalize(),
             shadows: false,
         });
-        lights.push(OneLight {
-            colour: colour(low),
-            illuminance: tune.ramp_low_light * lighting.intensity * ramp_light(),
-            toward: Vec3::new(-0.25, -0.94, -0.22).normalize(),
-            shadows: false,
-        });
     }
-    // The room's own fixtures. Its lamps hang at the ceiling, so the light a
-    // room gets from them comes from above, in their colour rather than the
-    // profile's ramp colour. This is what makes the barracks read warm and a
-    // corridor read blue: rooms whose lamps are amber get amber from above.
-    if let Some((lamp_colour, lamp_strength)) = lamp_fill(lamps) {
-        lights.push(OneLight {
-            colour: colour(lamp_colour),
-            illuminance: tune.lamp_room_fill * lighting.intensity * lamp_strength,
-            toward: Vec3::Y,
-            shadows: false,
-        });
-    }
+    let _ = lamps;
     for light in &mut lights {
         light.illuminance *= scale;
     }
@@ -1468,67 +1453,9 @@ pub fn room_light(
     }
 }
 
-/// The colour a room's fixtures put into it, weighted by their strength, and
-/// their mean strength. `None` when the room places no lamp at all.
-pub fn lamp_fill(lamps: &[swtor_world::lighting::Lamp]) -> Option<([f32; 3], f32)> {
-    let mut sum = [0.0f32; 3];
-    let mut weights = 0.0f32;
-    for lamp in lamps {
-        let weight = lamp.intensity.max(0.0);
-        for (axis, part) in sum.iter_mut().enumerate() {
-            *part += lamp.colour[axis] * weight;
-        }
-        weights += weight;
-    }
-    if lamps.is_empty() || weights <= 0.0 {
-        return None;
-    }
-    let colour = [sum[0] / weights, sum[1] / weights, sum[2] / weights];
-    Some((colour, weights / lamps.len() as f32))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_room_takes_the_colour_of_its_lamps_weighted_by_strength() {
-        let lamp = |colour: [f32; 3], intensity: f32| swtor_world::lighting::Lamp {
-            room: "a_room".into(),
-            position: [0.0; 3],
-            range: 8.0,
-            colour,
-            intensity,
-            profile: None,
-            falloff: None,
-            lens: None,
-            rotation: [0.0; 3],
-            light_type: swtor_world::lighting::LightType::Omni,
-            inner_angle: None,
-            outer_angle: None,
-            shadow_angle: None,
-            shadow_dead_zone: 0.01,
-            shadow_depth_bias_modifier: 0.0,
-            source_offset: 0.0,
-            casts_shadows: false,
-            restrict_to_room: false,
-            reflect: false,
-            do_bump: true,
-            do_specular: true,
-            do_heightmaps: true,
-            do_granny: true,
-            do_characters: true,
-            do_speed_tree: true,
-            do_water: true,
-            aux_enum_3bit: 0,
-            secondary_colour: None,
-        };
-        assert!(lamp_fill(&[]).is_none(), "a room with no lamp adds no fill");
-        let warm = lamp_fill(&[lamp([1.0, 0.5, 0.0], 1.0), lamp([1.0, 0.5, 0.0], 3.0)]);
-        assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
-        let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
-        assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
-    }
 
     #[test]
     fn a_lamp_cone_stays_narrow_enough_for_its_shadow_map() {

@@ -804,28 +804,42 @@ pub fn art_texture(name: &str) -> String {
 /// read here as the shadowed and the sunlit row [verify against the game's
 /// shader]. This returns the last row, the sunlit one.
 pub fn ramp(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
+    ramp_2d(files, name).map(|[_shadow, lit]| lit)
+}
+
+/// Reads both the shadowed (`v = 0.25`) and lit (`v = 0.75`) rows of a 2D
+/// SWTOR `illumination_map` DDS ramp texture.
+pub fn ramp_2d(files: &dyn Files, name: &str) -> Result<[Vec<[f32; 3]>; 2], String> {
     let path = art_texture(name);
     let bytes = files
         .read(&path)
         .ok_or_else(|| format!("{path}: not in the install"))??;
     let image = fmt_swtor::dds::read(&bytes)?;
     let width = image.width as usize;
-    let last_row = (image.height as usize).saturating_sub(1);
-    Ok(image
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .skip(last_row * width)
-        .take(width)
-        .map(|pixel| {
-            [
-                f32::from(pixel[0]) / 255.0,
-                f32::from(pixel[1]) / 255.0,
-                f32::from(pixel[2]) / 255.0,
-            ]
-        })
-        .collect())
+    let height = image.height as usize;
+    let pixels = image.rgba.as_chunks::<4>().0;
+    let read_row = |row: usize| -> Vec<[f32; 3]> {
+        let r = row.min(height.saturating_sub(1));
+        pixels
+            .iter()
+            .skip(r * width)
+            .take(width)
+            .map(|pixel| {
+                [
+                    f32::from(pixel[0]) / 255.0,
+                    f32::from(pixel[1]) / 255.0,
+                    f32::from(pixel[2]) / 255.0,
+                ]
+            })
+            .collect()
+    };
+    let shadow_row = height / 4;
+    let lit_row = if height > 1 {
+        (height * 3 / 4).min(height - 1)
+    } else {
+        0
+    };
+    Ok([read_row(shadow_row), read_row(lit_row)])
 }
 
 /// The six faces of the cubemap a room's `environment_map` names, its first

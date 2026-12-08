@@ -10,15 +10,42 @@ use std::collections::HashMap;
 use bevy::asset::embedded_asset;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-/// A `StandardMaterial` extended with corneal parallax refraction and split
-/// concave-iris / smooth-cornea lighting.
+use crate::uber::SwtorRampTexture;
+
+/// A `StandardMaterial` extended with SWTOR's `Eye` dual-specular shading and
+/// corneal parallax refraction.
 pub type EyeMaterial = ExtendedMaterial<StandardMaterial, EyeMaterialExt>;
 
-#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-pub struct EyeMaterialExt {}
+#[derive(ShaderType, Reflect, Debug, Clone, Copy, Default)]
+pub struct EyeMaterialUniform {
+    pub parallax_scale: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, EyeMaterialUniform)]
+pub struct EyeMaterialExt {
+    pub parallax_scale: f32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub ramp_texture: Handle<Image>,
+}
+
+impl From<&EyeMaterialExt> for EyeMaterialUniform {
+    fn from(ext: &EyeMaterialExt) -> Self {
+        Self {
+            parallax_scale: ext.parallax_scale,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
+        }
+    }
+}
 
 impl MaterialExtension for EyeMaterialExt {
     fn fragment_shader() -> ShaderRef {
@@ -64,6 +91,7 @@ fn upgrade_eye_materials(
     standard: Res<Assets<StandardMaterial>>,
     mut eyes: ResMut<Assets<EyeMaterial>>,
     mut cache: ResMut<UpgradedEyes>,
+    ramp: Res<SwtorRampTexture>,
 ) {
     for (entity, mat) in &query {
         let id = mat.0.id();
@@ -72,7 +100,10 @@ fn upgrade_eye_materials(
         } else if let Some(base) = standard.get(id) {
             let handle = eyes.add(EyeMaterial {
                 base: base.clone(),
-                extension: EyeMaterialExt {},
+                extension: EyeMaterialExt {
+                    parallax_scale: 0.04,
+                    ramp_texture: ramp.handle.clone(),
+                },
             });
             cache.0.insert(id, handle.clone());
             handle

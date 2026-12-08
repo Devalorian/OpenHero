@@ -267,10 +267,15 @@ fn main() {
     .add_plugins(viewer::crash::DeviceLostPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
+    .add_plugins(viewer::uber::UberPlugin)
     .add_plugins(viewer::eye::EyePlugin)
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
+    .add_plugins(viewer::glass::GlassPlugin)
+    .add_plugins(viewer::ice::IcePlugin)
+    .add_plugins(viewer::skydome::SkydomePlugin)
+    .add_plugins(viewer::water::WaterPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::animated_uv::AnimatedUvPlugin)
     .add_plugins(viewer::force_ghost::ForceGhostPlugin)
@@ -312,7 +317,7 @@ fn main() {
     // each layer costs 16 MB, so room transitions that reallocate 24+ layers
     // spike VRAM by ~450 MB and trigger `OutOfMemory` on mid-range GPUs.
     // 1024 px keeps the whole array under 64 MB while keeping crisp shadows.
-    .insert_resource(bevy::light::DirectionalLightShadowMap { size: 1024 })
+    .insert_resource(bevy::light::DirectionalLightShadowMap { size: 2048 })
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.03, 0.05, 0.09)))
     .insert_resource(new_game(shot.is_some()))

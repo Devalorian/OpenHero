@@ -43,6 +43,10 @@ pub struct TerrainSplatExt {
     #[texture(103, dimension = "2d_array")]
     #[sampler(104)]
     pub weights: Handle<Image>,
+    /// Shared SWTOR 2D lighting ramp texture.
+    #[texture(105)]
+    #[sampler(106)]
+    pub ramp_texture: Handle<Image>,
 }
 
 impl From<&TerrainSplatExt> for TerrainSplatUniform {

@@ -650,6 +650,9 @@ pub enum ShaderKind {
     Skin,
     Eye,
     Vegetation,
+    Glass,
+    Ice,
+    Skydome,
     #[default]
     Other,
 }
@@ -706,6 +709,18 @@ pub struct Resolved {
     pub emissive_gpu: Option<Arc<dds::GpuTexture>>,
     /// Hair strand direction lookup map (`DirectionMap` on `HairC` materials).
     pub direction: Option<Arc<Decoded>>,
+    /// `SkinB` age normal map (`AgeMap`, DXT5nm packed `AG -> xy`).
+    pub age_map: Option<Arc<Decoded>>,
+    /// `SkinB` animated expression wrinkle normal map (`AnimatedWrinkleMap`).
+    pub wrinkle_map: Option<Arc<Decoded>>,
+    /// `SkinB` 4-channel animated wrinkle mask (`AnimatedWrinkleMask`).
+    pub wrinkle_mask: Option<Arc<Decoded>>,
+    /// `SkinB` `animatedWrinkleIntensity` scalar.
+    pub wrinkle_intensity: f32,
+    /// `SkinB` `animatedWrinkleMult1` positive expression channel weights.
+    pub wrinkle_mult1: [f32; 4],
+    /// `SkinB` `animatedWrinkleMult2` negative expression channel weights.
+    pub wrinkle_mult2: [f32; 4],
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
     pub metallic: bool,
     /// `ReflectionBlurIntensity` scalar from `.mat` (0 = sharp, higher = softer).
@@ -997,6 +1012,12 @@ impl Library {
             ShaderKind::Eye
         } else if material.is(&["Vegetation", "VegetationHighQuality", "Grass"]) {
             ShaderKind::Vegetation
+        } else if material.is(&["Glass"]) {
+            ShaderKind::Glass
+        } else if material.is(&["Ice"]) {
+            ShaderKind::Ice
+        } else if material.is(&["Skydome"]) {
+            ShaderKind::Skydome
         } else {
             ShaderKind::Other
         };
@@ -1161,6 +1182,29 @@ impl Library {
         } else {
             (uv_scroll, uv_rotation)
         };
+        let age_map = if shader == ShaderKind::Skin {
+            material
+                .texture("AgeMap")
+                .and_then(|name| self.raw(files, &mat::full_path(name), max_side))
+        } else {
+            None
+        };
+        let wrinkles = if shader == ShaderKind::Skin {
+            material.wrinkles()
+        } else {
+            None
+        };
+        let wrinkle_map = wrinkles
+            .as_ref()
+            .and_then(|w| self.raw(files, &mat::full_path(&w.map), max_side));
+        let wrinkle_mask = wrinkles
+            .as_ref()
+            .and_then(|w| w.mask.as_deref())
+            .and_then(|name| self.raw(files, &mat::full_path(name), max_side));
+        let (wrinkle_intensity, wrinkle_mult1, wrinkle_mult2) = wrinkles.as_ref().map_or(
+            (0.0, [0.0; 4], [0.0; 4]),
+            |w| (w.intensity, w.mult1, w.mult2),
+        );
         Some(Arc::new(Resolved {
             layers,
             path: path.to_string(),
@@ -1174,6 +1218,12 @@ impl Library {
             emissive,
             emissive_gpu,
             direction,
+            age_map,
+            wrinkle_map,
+            wrinkle_mask,
+            wrinkle_intensity,
+            wrinkle_mult1,
+            wrinkle_mult2,
             metallic: uses_reflection,
             reflection_blur,
             reflection_spec,

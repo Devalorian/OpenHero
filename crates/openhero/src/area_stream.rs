@@ -346,6 +346,10 @@ pub(crate) fn spawn_area_water(
             bevy::camera::primitives::Aabb::from_min_max(min - Vec3::Y * 0.1, max + Vec3::Y * 0.1),
             bevy::light::NotShadowCaster,
             WaterSurface(material),
+            viewer::water::WaterMesh {
+                shallow: body.shallow,
+                deep: body.deep,
+            },
         ));
     }
     Some(format!(
@@ -567,6 +571,7 @@ pub(crate) fn terrain_splat_material(
     layers: &TerrainLayers,
     images: &mut Assets<Image>,
     base: &StandardMaterial,
+    ramp_texture: Handle<Image>,
 ) -> Option<viewer::terrain_splat::TerrainSplatMaterial> {
     use viewer::terrain_splat::{MAX_SLOTS, TerrainSplatExt, TerrainSplatUniform};
     let f = tile.tile.field.as_ref()?;
@@ -601,6 +606,7 @@ pub(crate) fn terrain_splat_material(
             uniform,
             layers: layers.array.clone(),
             weights,
+            ramp_texture,
         },
     })
 }
@@ -701,14 +707,36 @@ pub(crate) fn load_area_play(
         };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
-    let lamps = swtor_world::lighting::lamps_from(&parsed);
+    // Many interior `.lit` lamps (such as the Jedi Temple's `academy_interior`)
+    // author `colour = (1, 1, 1)` and store their actual hue and brightness in
+    // their `profile` ramp DDS (e.g. `fill_053_045_087` = 20% violet-blue).
+    // Multiply each lamp's colour by its profile ramp's peak lit texel so
+    // tinted fill lamps never blow out interiors to pure white.
+    let mut lamps = swtor_world::lighting::lamps_from(&parsed);
+    {
+        let mut lamp_ramp_peak: std::collections::HashMap<String, [f32; 3]> = Default::default();
+        for lamp in &mut lamps {
+            if let Some(profile_name) = lamp.profile.as_deref() {
+                let key = profile_name.to_ascii_lowercase();
+                let peak = *lamp_ramp_peak.entry(key).or_insert_with(|| {
+                    swtor_world::lighting::ramp(&*install, profile_name)
+                        .ok()
+                        .and_then(|r| r.last().copied())
+                        .unwrap_or([1.0, 1.0, 1.0])
+                });
+                lamp.colour[0] *= peak[0];
+                lamp.colour[1] *= peak[1];
+                lamp.colour[2] *= peak[2];
+            }
+        }
+    }
     // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
     // walking between rooms transitions lighting smoothly without hitching.
     let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
         Default::default();
     let mut lut_cache: std::collections::HashMap<String, Option<Handle<Image>>> =
         Default::default();
-    let mut ramp_cache: std::collections::HashMap<String, Option<Vec<[f32; 3]>>> =
+    let mut ramp_cache: std::collections::HashMap<String, Option<[Vec<[f32; 3]>; 2]>> =
         Default::default();
     let mut load_env = |name: &str,
                         images: &mut Assets<Image>,
@@ -768,12 +796,12 @@ pub(crate) fn load_area_play(
         lut_cache.insert(key, loaded.clone());
         loaded
     };
-    let mut load_ramp = |name: &str, game: &mut Game, announce: bool| -> Option<Vec<[f32; 3]>> {
+    let mut load_ramp = |name: &str, game: &mut Game, announce: bool| -> Option<[Vec<[f32; 3]>; 2]> {
         let key = name.to_ascii_lowercase();
         if let Some(cached) = ramp_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::ramp(&*install, name) {
+        let loaded = match swtor_world::lighting::ramp_2d(&*install, name) {
             Ok(ramp) => Some(ramp),
             Err(error) => {
                 if announce {
@@ -786,10 +814,14 @@ pub(crate) fn load_area_play(
         loaded
     };
 
-    let ramp = lighting
+    let ramp_pair = lighting
         .as_ref()
         .and_then(|l| l.illumination_map.as_deref())
         .and_then(|name| load_ramp(name, &mut game, true));
+    let (ramp_shadow, ramp) = match ramp_pair {
+        Some([shadow, lit]) => (Some(shadow), Some(lit)),
+        None => (None, None),
+    };
     let environment = lighting
         .as_ref()
         .and_then(|l| l.environment_map.as_deref())
@@ -829,11 +861,15 @@ pub(crate) fn load_area_play(
         if let Some(sky) = zone.lighting.skyscene_room.as_deref() {
             register_sky(sky);
         }
-        let z_ramp = zone
+        let z_ramp_pair = zone
             .lighting
             .illumination_map
             .as_deref()
             .and_then(|n| load_ramp(n, &mut game, false));
+        let (z_ramp_shadow, z_ramp) = match z_ramp_pair {
+            Some([shadow, lit]) => (Some(shadow), Some(lit)),
+            None => (None, None),
+        };
         let z_env = zone
             .lighting
             .environment_map
@@ -862,6 +898,7 @@ pub(crate) fn load_area_play(
             zone,
             room: built,
             ramp: z_ramp.clone(),
+            ramp_shadow: z_ramp_shadow,
             lamps: here,
             environment: z_env,
             color_cube: z_lut,
@@ -907,6 +944,7 @@ pub(crate) fn load_area_play(
             lamps,
             fx_lights,
             ramp,
+            ramp_shadow,
             environment,
             color_cube,
             identity_lut,
@@ -1490,6 +1528,7 @@ pub(crate) fn show_area(
     mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
     spawner_walk: Option<Res<SpawnerWalk>>,
     mut look_prefetch: Option<ResMut<LookPrefetch>>,
+    ramp: Res<viewer::uber::SwtorRampTexture>,
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -1792,7 +1831,13 @@ pub(crate) fn show_area(
                             Vec3::from(bounds.max),
                         );
                         let splat = terrain_layers.as_ref().and_then(|layers| {
-                            terrain_splat_material(&terrain_tiles[ti], layers, &mut images, &splat_base)
+                            terrain_splat_material(
+                                &terrain_tiles[ti],
+                                layers,
+                                &mut images,
+                                &splat_base,
+                                ramp.handle.clone(),
+                            )
                         });
                         let mut entity = commands.spawn(Mesh3d(fine.clone()));
                         match splat {
@@ -2156,7 +2201,7 @@ pub(crate) fn show_area(
                     spawned.insert(bevy::light::NotShadowCaster);
                 }
                 if defer_materials && let Some(name) = &part.material {
-                    spawned.insert(Reveal(name.clone()));
+                    spawned.insert((Reveal(name.clone()), viewer::uber::PendingReveal));
                 }
             }
             if use_prop_chunks && total_streamed_props > 0 {
@@ -2866,7 +2911,7 @@ pub(crate) fn stream_prop_tier(
                 spawned.insert(bevy::light::NotShadowCaster);
             }
             if defer_materials && let Some(name) = &bp.material_name {
-                spawned.insert(Reveal(name.clone()));
+                spawned.insert((Reveal(name.clone()), viewer::uber::PendingReveal));
             }
             entities.push(spawned.id());
         }
@@ -3176,10 +3221,20 @@ pub(crate) fn occlude(
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
+            commands
+                .entity(entity)
+                .remove::<viewer::uber::PendingReveal>()
+                .remove::<MeshMaterial3d<viewer::uber::UberMaterial>>();
             if library.is_vegetation(&material) {
                 commands
                     .entity(entity)
                     .insert(viewer::vegetation::VegetationMesh);
+            } else if library.is_glass(&material) {
+                commands.entity(entity).insert(viewer::glass::GlassMesh);
+            } else if library.is_ice(&material) {
+                commands.entity(entity).insert(viewer::ice::IceMesh);
+            } else if library.is_skydome(&material) {
+                commands.entity(entity).insert(viewer::skydome::SkydomeMesh);
             }
             commands.entity(entity).insert(MeshMaterial3d(material));
         }

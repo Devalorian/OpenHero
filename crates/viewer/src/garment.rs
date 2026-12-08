@@ -11,7 +11,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-/// A `StandardMaterial` extended with opt-in conversation texture sharpening.
+use crate::uber::SwtorRampTexture;
+
+/// A `StandardMaterial` extended with SWTOR's `Garment` shader and opt-in CAS.
 pub type GarmentMaterial = ExtendedMaterial<StandardMaterial, GarmentMaterialExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
@@ -22,13 +24,16 @@ pub struct GarmentMaterialUniform {
     pub _pad2: f32,
 }
 
-#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[uniform(100, GarmentMaterialUniform)]
 pub struct GarmentMaterialExt {
     pub sharpen: f32,
     pub _pad0: f32,
     pub _pad1: f32,
     pub _pad2: f32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub ramp_texture: Handle<Image>,
 }
 
 impl From<&GarmentMaterialExt> for GarmentMaterialUniform {
@@ -86,6 +91,7 @@ fn upgrade_garment_materials(
     standard: Res<Assets<StandardMaterial>>,
     mut garments: ResMut<Assets<GarmentMaterial>>,
     mut cache: ResMut<UpgradedGarments>,
+    ramp: Res<SwtorRampTexture>,
 ) {
     for (entity, mat) in &query {
         let id = mat.0.id();
@@ -94,7 +100,13 @@ fn upgrade_garment_materials(
         } else if let Some(base) = standard.get(id) {
             let handle = garments.add(GarmentMaterial {
                 base: base.clone(),
-                extension: GarmentMaterialExt::default(),
+                extension: GarmentMaterialExt {
+                    sharpen: 0.0,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                    ramp_texture: ramp.handle.clone(),
+                },
             });
             cache.0.insert(id, handle.clone());
             handle

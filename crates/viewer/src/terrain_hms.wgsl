@@ -18,9 +18,10 @@
 #else
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::main_pass_post_lighting_processing,
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
+#import viewer::swtor_lighting::apply_swtor_uber_lighting
 #endif
 
 struct HmsTerrainUniform {
@@ -46,6 +47,10 @@ var cliff_sampler: sampler;
 var accent_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(104)
 var accent_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105)
+var ramp_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(106)
+var ramp_sampler: sampler;
 
 fn macro_blend(xz: vec2<f32>) -> f32 {
     let p = xz * hms_ext.macro_scale;
@@ -88,7 +93,13 @@ fn fragment(
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
         out.color = pbr_input.material.base_color;
     } else {
-        out.color = apply_pbr_lighting(pbr_input);
+        out.color = apply_swtor_uber_lighting(
+            pbr_input,
+            ramp_texture,
+            ramp_sampler,
+            63.0,
+            true,
+        );
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;

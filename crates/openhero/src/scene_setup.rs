@@ -23,10 +23,10 @@ pub(crate) fn setup_base(
             far: 10_000.0,
             ..default()
         }),
-        // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
-        // Reinhard, which greyed midtones) and smoothly compresses HDR
-        // highlights and emissive strips into bloom instead of clipping.
-        Tonemapping::KhronosPbrNeutral,
+        // SWTOR's shaders output display-ready sRGB into the 3D color LUT with
+        // no filmic tonemapper; disable Bevy's PBR tonemapper so colors and
+        // shadow contrast match the game directly.
+        Tonemapping::None,
         bevy::render::view::ColorGrading {
             global: bevy::render::view::ColorGradingGlobal {
                 post_saturation: tune.saturation.clamp(0.0, 2.0),
@@ -183,38 +183,24 @@ impl Default for CinematicLightData {
     }
 }
 
-/// Applies [`CinematicLightData`] overrides to the character key/rim lights and
-/// camera ambient light while cinematic lighting is enabled.
+/// Applies [`CinematicLightData`] overrides to the primary directional light
+/// and camera ambient light while cinematic lighting is enabled.
 pub(crate) fn sync_cinematic_light_data(
     cine: Res<CinematicLightData>,
-    mut key_lights: Query<
-        (&mut DirectionalLight, &mut Transform),
-        (
-            With<viewer_lighting::CharacterKeyLight>,
-            Without<viewer_lighting::CharacterRimLight>,
-        ),
-    >,
-    mut rim_lights: Query<
-        &mut DirectionalLight,
-        (
-            With<viewer_lighting::CharacterRimLight>,
-            Without<viewer_lighting::CharacterKeyLight>,
-        ),
-    >,
+    mut key_lights: Query<(&viewer_lighting::RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
     mut ambients: Query<&mut AmbientLight, With<MainCamera>>,
 ) {
     if !cine.enabled {
         return;
     }
     let dir = cine.key_direction.normalize_or(Vec3::NEG_Y);
-    for (mut light, mut tf) in &mut key_lights {
+    for (slot, mut light, mut tf) in &mut key_lights {
+        if slot.0 != 0 {
+            continue;
+        }
         light.color = Color::srgb(cine.key_color[0], cine.key_color[1], cine.key_color[2]);
         light.illuminance = (cine.key_intensity * 4_500.0).max(0.0);
         *tf = Transform::IDENTITY.looking_to(dir, Vec3::Y);
-    }
-    for mut light in &mut rim_lights {
-        light.color = Color::srgb(cine.rim_color[0], cine.rim_color[1], cine.rim_color[2]);
-        light.illuminance = (cine.rim_intensity * 2_500.0).max(0.0);
     }
     for mut ambient in &mut ambients {
         ambient.color = Color::srgb(
@@ -231,10 +217,10 @@ pub(crate) fn sync_cinematic_light_data(
 /// ahead of the third-person camera.
 pub(crate) fn directional_shadow_cascades() -> bevy::light::CascadeShadowConfig {
     bevy::light::CascadeShadowConfigBuilder {
-        num_cascades: 2,
+        num_cascades: 3,
         minimum_distance: 0.1,
-        first_cascade_far_bound: 25.0,
-        maximum_distance: 90.0,
+        first_cascade_far_bound: 20.0,
+        maximum_distance: 140.0,
         overlap_proportion: 0.2,
     }
     .build()
@@ -413,8 +399,8 @@ pub(crate) fn setup(
                         // Cast soft shadows from the primary upper light so the
                         // player and companions ground cleanly on the deck.
                         shadow_maps_enabled: light.shadows || slot == 0,
-                        shadow_depth_bias: 0.015,
-                        shadow_normal_bias: 0.6,
+                        shadow_depth_bias: 0.01,
+                        shadow_normal_bias: 0.25,
                         ..default()
                     },
                     cascade_config.clone(),
@@ -422,32 +408,6 @@ pub(crate) fn setup(
                     RoomLightSlot(slot),
                 ));
             }
-            // Subtle camera-relative character rim light driven by the room's
-            // `rimlight_intensity` so characters read cleanly in dark alcoves.
-            let rim_strength = lighting
-                .as_ref()
-                .map_or(1.0, |l| l.lighting.rim)
-                .clamp(0.0, 3.0);
-            commands.spawn((
-                DirectionalLight {
-                    color: Color::srgb(0.85, 0.92, 1.0),
-                    illuminance: tune.character_rim_light * rim_strength * light_scale(),
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                light_transform(Vec3::new(0.0, 0.35, -1.0)),
-                CharacterRimLight,
-            ));
-            commands.spawn((
-                DirectionalLight {
-                    color: Color::srgb(1.0, 0.96, 0.91),
-                    illuminance: 180.0 * light_scale(),
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                light_transform(Vec3::new(0.45, 0.50, 0.72)),
-                viewer_lighting::CharacterKeyLight,
-            ));
         }
         None => {
             commands.spawn((
@@ -471,11 +431,9 @@ pub(crate) fn setup(
     // ship's own turns point down for 92% of them.
     if let Some(lighting) = &lighting {
         for lamp in &lighting.lamps {
-            // Bevy spotlights use inverse-square falloff, so tall atrium
-            // fixtures (15-35 m range in Carrick Station vs 8 m on class
-            // ships) need super-linear range scaling to still reach the floor
-            // while keeping 8 m ship lamps at 1.0x.
-            let reach_scale = (lamp.range / 8.0).powf(1.5).clamp(0.35, 6.0);
+            // SWTOR local lights use a smooth [0..range] falloff curve with no
+            // inverse-square decay, so keep each lamp's authored intensity
+            // directly without crushing short-range ship lamps.
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
             let dir = shines.normalize_or(Vec3::NEG_Y);
@@ -490,7 +448,7 @@ pub(crate) fn setup(
                 viewer_lighting::lamp_cone(inner_raw.min(outer_raw), outer_raw);
             let room_lamp = RoomLamp {
                 room: lamp.room.to_ascii_lowercase(),
-                strength: lamp.intensity * reach_scale,
+                strength: lamp.intensity,
                 falloff_inner_scale: falloff_scale,
                 authored_inner_angle: lamp.inner_angle,
                 authored_outer_angle: lamp.outer_angle,

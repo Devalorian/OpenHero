@@ -33,6 +33,12 @@ pub enum CharacterShader {
     Skin {
         flush_tone: Vec3,
         flesh_brightness: f32,
+        age_map: Option<Handle<Image>>,
+        wrinkle_map: Option<Handle<Image>>,
+        wrinkle_mask: Option<Handle<Image>>,
+        wrinkle_intensity: f32,
+        wrinkle_mult1: [f32; 4],
+        wrinkle_mult2: [f32; 4],
     },
     Hair {
         rim_width: f32,
@@ -119,6 +125,9 @@ pub struct Library {
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
     vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
+    glass_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
+    ice_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
+    skydome_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
     gpu_images: HashMap<(usize, bool), Handle<Image>>,
     /// A head's normal map with a face's scar worked in, by the normal map
@@ -150,6 +159,9 @@ impl Default for Library {
             materials: HashMap::new(),
             character_shaders: HashMap::new(),
             vegetation_materials: std::collections::HashSet::new(),
+            glass_materials: std::collections::HashSet::new(),
+            ice_materials: std::collections::HashSet::new(),
+            skydome_materials: std::collections::HashSet::new(),
             images: HashMap::new(),
             gpu_images: HashMap::new(),
             scarred: HashMap::new(),
@@ -640,15 +652,41 @@ impl Library {
                     },
                 );
             } else if use_skin {
+                let age_map = resolved
+                    .age_map
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                let wrinkle_map = resolved
+                    .wrinkle_map
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                let wrinkle_mask = resolved
+                    .wrinkle_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Skin {
                         flush_tone: skin_flush_tint(&resolved.character, skin),
                         flesh_brightness: resolved.character.flesh_brightness,
+                        age_map,
+                        wrinkle_map,
+                        wrinkle_mask,
+                        wrinkle_intensity: resolved.wrinkle_intensity,
+                        wrinkle_mult1: resolved.wrinkle_mult1,
+                        wrinkle_mult2: resolved.wrinkle_mult2,
                     },
                 );
             } else if resolved.shader == swtor_world::materials::ShaderKind::Vegetation {
                 self.vegetation_materials.insert(handle.id());
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Glass {
+                self.glass_materials.insert(handle.id());
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Ice {
+                self.ice_materials.insert(handle.id());
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Skydome
+                || resolved.skydome
+            {
+                self.skydome_materials.insert(handle.id());
             } else if max_side == HEAD_MAX_SIDE {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Garment);
@@ -754,6 +792,21 @@ impl Library {
     /// Whether `material` was built from a `Vegetation` or `Grass` `.mat`.
     pub fn is_vegetation(&self, material: &Handle<StandardMaterial>) -> bool {
         self.vegetation_materials.contains(&material.id())
+    }
+
+    /// Whether `material` was built from a `Glass` `.mat`.
+    pub fn is_glass(&self, material: &Handle<StandardMaterial>) -> bool {
+        self.glass_materials.contains(&material.id())
+    }
+
+    /// Whether `material` was built from an `Ice` `.mat`.
+    pub fn is_ice(&self, material: &Handle<StandardMaterial>) -> bool {
+        self.ice_materials.contains(&material.id())
+    }
+
+    /// Whether `material` was built from a `Skydome` `.mat`.
+    pub fn is_skydome(&self, material: &Handle<StandardMaterial>) -> bool {
+        self.skydome_materials.contains(&material.id())
     }
 
     /// Takes every material and texture a library on another thread resolved,

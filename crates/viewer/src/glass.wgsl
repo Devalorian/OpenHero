@@ -1,0 +1,152 @@
+// SWTOR `Glass#firstPass` shader for OpenHero.
+//
+// Implements Fresnel-boosted reflection, Phong specular (`gloss.a * 63 + 1`),
+// hemisphere sky reflection, and SWTOR's dynamic glass alpha:
+// `min(saturate(opacity * glassParams.x + saturate(spec) + dot(refl, vec3(0.3, 0.6, 0.1))), 1.0)`.
+
+#import bevy_pbr::{
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    mesh_view_bindings as view_bindings,
+    mesh_view_types,
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::alpha_discard,
+    shadows,
+}
+
+#ifdef PREPASS_PIPELINE
+#import bevy_pbr::{
+    prepass_io::{VertexOutput, FragmentOutput},
+    pbr_deferred_functions::deferred_output,
+}
+#else
+#import bevy_pbr::{
+    forward_io::{VertexOutput, FragmentOutput},
+    pbr_functions::main_pass_post_lighting_processing,
+    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+}
+#import viewer::swtor_lighting::{
+    SWTOR_MIN_RETURN_COLOR,
+    swtor_linear_to_srgb,
+    swtor_srgb_to_linear,
+    swtor_extract_gloss,
+    swtor_sample_ramp,
+    swtor_read_room_params,
+    swtor_read_diffuse_tint,
+    swtor_evaluate_local_lights,
+}
+#endif
+
+struct GlassMaterialUniform {
+    glass_opacity_scale: f32,
+    reflection_intensity: f32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> glass_ext: GlassMaterialUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var ramp_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var ramp_sampler: sampler;
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    var pbr_input = pbr_input_from_standard_material(vertex_output, is_front);
+    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+
+#ifdef PREPASS_PIPELINE
+    return deferred_output(vertex_output, pbr_input);
+#else
+    var out: FragmentOutput;
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        out.color = pbr_input.material.base_color;
+        out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+        return out;
+    }
+
+    let N = normalize(pbr_input.N);
+    let V = normalize(pbr_input.V);
+    let diffuse_srgb = swtor_linear_to_srgb(pbr_input.material.base_color.rgb);
+    let gloss = swtor_extract_gloss(pbr_input);
+    let room_params = swtor_read_room_params(ramp_texture);
+    let sky_refl_scale = select(0.45, room_params.y, room_params.w > 0.5);
+
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z,
+    ), pbr_input.world_position);
+
+    var L = normalize(vec3<f32>(0.3, 0.8, 0.5));
+    var shadow_vis: f32 = 1.0;
+    var key_col = vec3<f32>(1.0);
+    if view_bindings::lights.n_directional_lights > 0u {
+        let key = &view_bindings::lights.directional_lights[0u];
+        L = normalize((*key).direction_to_light);
+        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow_vis = shadows::fetch_directional_shadow(0u, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
+        }
+        key_col = select(
+            clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
+            swtor_read_diffuse_tint(ramp_texture) * max(room_params.z, 0.25),
+            room_params.w > 0.5,
+        );
+    }
+
+    let ndotl = dot(N, L);
+    let term = clamp((ndotl + 0.1) * 6.0, 0.0, 1.0);
+    let shadow_term = shadow_vis * term;
+    let base_light = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl, shadow_term) * key_col;
+
+    // Phong specular (`gloss.a * 63 + 1`).
+    let R = reflect(-L, N);
+    let rdotv = clamp(dot(R, V), 0.0, 1.0);
+    let spec_term = pow(rdotv, gloss.a * 63.0 + 1.0);
+    let spec = base_light * gloss.rgb * spec_term;
+
+    // Fresnel grazing reflection (`Glass#firstPass`).
+    let ndotv = clamp(dot(N, V), 0.0, 1.0);
+    let up_bias = clamp(N.y * 0.75 + 0.85, 0.0, 1.0);
+    let f_edge = clamp(up_bias * 1.4, 0.0, 1.0);
+    let fresnel = mix(f_edge, pow(up_bias, 5.0), ndotv * ndotv);
+    let grazing = clamp((1.0 - ndotv) * 1.25, 0.0, 1.0);
+
+    // Hemisphere sky reflection.
+    let VR = reflect(-V, N);
+    let sky_y = normalize(VR).y * 0.5 + 0.5;
+    let sky_power = gloss.a * 16.0 + 3.0;
+    let gloss_sat = clamp(gloss.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let gloss_att = 1.0 - dot(gloss_sat, vec3<f32>(0.4, 0.5, 0.1)) * 0.6;
+    let sky_refl = base_light * gloss_att * gloss_sat * pow(abs(sky_y), sky_power) * sky_refl_scale;
+
+    let env_refl = clamp(base_light * fresnel * grazing * glass_ext.reflection_intensity, vec3<f32>(0.0), vec3<f32>(1.5));
+    let refl_total = mix(env_refl * base_light, env_refl, shadow_term);
+    var lit_srgb = diffuse_srgb * base_light * 0.45 + spec + refl_total + sky_refl;
+
+    lit_srgb = lit_srgb + swtor_evaluate_local_lights(
+        pbr_input, N, V, diffuse_srgb, gloss, view_z,
+        63.0, false, ramp_texture, ramp_sampler,
+    );
+
+    // Exact `Glass#firstPass` dynamic alpha.
+    let refl_luma = clamp(dot(refl_total, vec3<f32>(0.3, 0.6, 0.1)), 0.0, 1.0);
+    let alpha = clamp(
+        pbr_input.material.base_color.a * glass_ext.glass_opacity_scale
+            + clamp(spec_term, 0.0, 1.0)
+            + refl_luma,
+        0.12,
+        1.0,
+    );
+
+    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb) + pbr_input.material.emissive.rgb, alpha);
+    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    return out;
+#endif
+}

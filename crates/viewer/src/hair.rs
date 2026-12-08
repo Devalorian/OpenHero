@@ -11,7 +11,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-/// A `StandardMaterial` extended with strand-aligned hair shading.
+use crate::uber::SwtorRampTexture;
+
+/// A `StandardMaterial` extended with SWTOR's `HairC` shading.
 pub type HairMaterial = ExtendedMaterial<StandardMaterial, HairMaterialExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
@@ -32,6 +34,9 @@ pub struct HairMaterialExt {
     #[texture(101)]
     #[sampler(102)]
     pub direction_map: Option<Handle<Image>>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub ramp_texture: Handle<Image>,
 }
 
 impl From<&HairMaterialExt> for HairMaterialUniform {
@@ -93,6 +98,7 @@ fn upgrade_hair_materials(
     standard: Res<Assets<StandardMaterial>>,
     mut hairs: ResMut<Assets<HairMaterial>>,
     mut cache: ResMut<UpgradedHair>,
+    ramp: Res<SwtorRampTexture>,
 ) {
     for (entity, mat, hair) in &query {
         let id = mat.0.id();
@@ -108,6 +114,7 @@ fn upgrade_hair_materials(
                     sharpen: 0.0,
                     has_direction_map: u32::from(hair.direction_map.is_some()),
                     direction_map: hair.direction_map.clone(),
+                    ramp_texture: ramp.handle.clone(),
                 },
             });
             cache.0.insert(key, handle.clone());

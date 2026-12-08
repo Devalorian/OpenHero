@@ -1,21 +1,18 @@
-// Eye material extension shader for OpenHero.
+// SWTOR `Eye` character eyeball shader for OpenHero.
 //
-// Adapted from HumanShaders/eye_shader.gdshader by MatMADNESS (MIT License):
-// https://github.com/matmadness/HumanShaders
-//
-// Key techniques ported to Bevy PBR:
-// 1. Corneal Fresnel + tangent-space parallax refraction of the iris behind
-//    the curved cornea.
-// 2. Split normals: a concave bowl normal on the iris for diffuse caustic
-//    illumination, and an unperturbed smooth spherical cornea normal for
-//    sharp Schlick-GGX specular catchlights.
+// Implements the exact decompiled `Eye#firstPass` math: ramp lighting with
+// `+0.3` diffuse and `+0.2` specular floor lift, `pow(9.0)` iris inner
+// highlight, and `pow(25.0)` corneal wet glint with `L_cornea = normalize(V * 0.6 + L * vec3(0.4, 0.2, 0.4))`,
+// combined with subtle corneal parallax refraction.
 
 #import bevy_pbr::{
-    pbr_types,
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    mesh_view_bindings as view_bindings,
+    mesh_view_types,
     pbr_functions,
     pbr_functions::alpha_discard,
     pbr_fragment::pbr_input_from_standard_material,
-    mesh_view_bindings::view,
+    shadows,
 }
 
 #ifdef PREPASS_PIPELINE
@@ -26,13 +23,33 @@
 #else
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::main_pass_post_lighting_processing,
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+}
+#import viewer::swtor_lighting::{
+    SWTOR_MIN_RETURN_COLOR,
+    swtor_linear_to_srgb,
+    swtor_srgb_to_linear,
+    swtor_sample_ramp,
+    swtor_read_room_params,
+    swtor_read_diffuse_tint,
 }
 #endif
 
-// Build an orthonormal tangent frame from world position and UV derivatives so
-// parallax refraction and concave iris normals work even without vertex tangents.
+struct EyeMaterialUniform {
+    parallax_scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> eye_ext: EyeMaterialUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var ramp_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var ramp_sampler: sampler;
+
 fn cotangent_frame(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>) -> mat3x3<f32> {
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
@@ -55,35 +72,27 @@ fn fragment(
 ) -> FragmentOutput {
     var in = vertex_output;
 
-    let is_ortho = view.clip_from_view[3].w == 1.0;
+    let is_ortho = view_bindings::view.clip_from_view[3].w == 1.0;
     let V = pbr_functions::calculate_view(in.world_position, is_ortho);
     let smooth_N = normalize(pbr_functions::prepare_world_normal(in.world_normal, false, is_front));
 
 #ifdef VERTEX_UVS
     let base_uv = in.uv;
-    let uv_center = vec2<f32>(0.5, 0.5);
-    let offset = base_uv - uv_center;
+    let offset = base_uv - vec2<f32>(0.5, 0.5);
     let r = length(offset);
-
-    // SWTOR eye textures place the iris around (0.5, 0.5) with pupil radius ~0.06
-    // and outer limbal radius ~0.175.
     let iris_alpha = 1.0 - smoothstep(0.155, 0.185, r);
     let iris_depth = (1.0 - smoothstep(0.05, 0.175, r)) * iris_alpha;
 
-    // Corneal Fresnel factor and parallax refraction (from HumanShaders eye_shader.gdshader).
     let ndotv = clamp(dot(smooth_N, V), 0.0, 1.0);
     let fresnel = clamp(pow(1.0 - ndotv + 0.32, 7.0), 0.0, 1.0) + 1.0;
-
     let TBN = cotangent_frame(smooth_N, in.world_position.xyz, base_uv);
     let view_tangent = normalize(vec3<f32>(
         dot(V, TBN[0]),
         dot(V, TBN[1]),
         dot(V, TBN[2]),
     ));
-    let parallax_scale = 0.055;
-    let parallax_ofs = view_tangent.xy / (max(view_tangent.z, 0.25) * fresnel) * iris_depth * parallax_scale;
-    let refracted_uv = clamp(base_uv - parallax_ofs, vec2<f32>(0.0), vec2<f32>(1.0));
-    in.uv = mix(base_uv, refracted_uv, iris_alpha);
+    let parallax_ofs = view_tangent.xy / (max(view_tangent.z, 0.25) * fresnel) * iris_depth * eye_ext.parallax_scale;
+    in.uv = mix(base_uv, clamp(base_uv - parallax_ofs, vec2<f32>(0.0), vec2<f32>(1.0)), iris_alpha);
 #else
     let iris_alpha = 0.0;
     let offset = vec2<f32>(0.0);
@@ -91,13 +100,11 @@ fn fragment(
     let TBN = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), smooth_N);
 #endif
 
-    // Sample StandardMaterial textures at the parallax-refracted UV.
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
 
 #ifdef PREPASS_PIPELINE
-    let out = deferred_output(in, pbr_input);
-    return out;
+    return deferred_output(in, pbr_input);
 #else
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
@@ -106,21 +113,65 @@ fn fragment(
         return out;
     }
 
-    // Single-pass split-normal PBR: concave iris normal for diffuse caustic
-    // focus and smooth convex `clearcoat_N` for wet corneal catchlights.
     let radial = select(vec2<f32>(0.0), offset / max(r, 1e-4), r > 1e-4);
-    let bowl_tilt = -radial * smoothstep(0.04, 0.17, r) * 0.65;
-    let concave_N = normalize(smooth_N + TBN[0] * bowl_tilt.x + TBN[1] * bowl_tilt.y);
-    pbr_input.N = normalize(mix(smooth_N, concave_N, iris_alpha * 0.7));
-    pbr_input.clearcoat_N = smooth_N;
-    pbr_input.material.metallic = 0.0;
-    pbr_input.material.reflectance = vec3<f32>(0.04);
-    pbr_input.material.perceptual_roughness = 0.85;
-    pbr_input.material.clearcoat = 1.0;
-    pbr_input.material.clearcoat_perceptual_roughness = 0.03;
-    let lit = apply_pbr_lighting(pbr_input);
+    let bowl_tilt = -radial * smoothstep(0.04, 0.17, r) * 0.55;
+    let iris_N = normalize(mix(smooth_N, normalize(smooth_N + TBN[0] * bowl_tilt.x + TBN[1] * bowl_tilt.y), iris_alpha * 0.7));
+    let diffuse_srgb = swtor_linear_to_srgb(pbr_input.material.base_color.rgb);
 
-    out.color = vec4<f32>(lit.rgb, pbr_input.material.base_color.a);
+    let room_params = swtor_read_room_params(ramp_texture);
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z,
+    ), pbr_input.world_position);
+
+    let n_dir = view_bindings::lights.n_directional_lights;
+    var L = normalize(vec3<f32>(0.25, 0.65, 0.72));
+    var shadow_vis: f32 = 1.0;
+    var key_col = vec3<f32>(1.0);
+    if n_dir > 0u {
+        let key = &view_bindings::lights.directional_lights[0u];
+        L = normalize((*key).direction_to_light);
+        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow_vis = shadows::fetch_directional_shadow(0u, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
+        }
+        key_col = select(
+            clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
+            swtor_read_diffuse_tint(ramp_texture) * max(room_params.z, 0.25),
+            room_params.w > 0.5,
+        );
+    }
+
+    let ndotl = dot(smooth_N, L);
+    let term = clamp((ndotl + 0.1) * 6.0, 0.0, 1.0);
+    let shadow_term = shadow_vis * term;
+    let ramp_col = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl, shadow_term);
+    let base_light = ramp_col * key_col;
+
+    // `Eye#firstPass`: +0.3 diffuse lift, +0.2 specular lift.
+    let diff_light = base_light + vec3<f32>(0.3);
+    let spec_light = base_light + vec3<f32>(0.2);
+
+    // Iris inner highlight (`pow(9.0)`).
+    let iris_mask = clamp(iris_alpha, 0.0, 1.0);
+    let R_iris = reflect(-L, iris_N);
+    let iris_spec = diffuse_srgb * 0.35 * 1.2 * (iris_mask * 2.5 + 0.5)
+        * pow(clamp(dot(R_iris, V), 0.0, 1.0), 9.0)
+        * clamp(dot(iris_N, L) * 6.0, 0.0, 1.0);
+
+    // Corneal wet glint (`pow(25.0)` with `L_cornea = normalize(V * 0.6 + L * vec3(0.4, 0.2, 0.4))`).
+    let L_cornea = normalize(V * 0.6 + L * vec3<f32>(0.4, 0.2, 0.4));
+    let R_cornea = reflect(-L_cornea, smooth_N);
+    let cornea_glint = pow(clamp(dot(R_cornea, V), 0.0, 1.0), 25.0)
+        * (iris_mask * 1.1 + 0.25)
+        * clamp(mix(ndotl, dot(smooth_N, L_cornea), 0.5) * 6.0, 0.0, 1.0);
+
+    let lit_srgb = diffuse_srgb * diff_light + spec_light * (iris_spec + vec3<f32>(cornea_glint));
+    let final_srgb = clamp(lit_srgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb), pbr_input.material.base_color.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 #endif
