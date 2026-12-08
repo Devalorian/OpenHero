@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{RoomLighting, SwtorRampTexture};
 
 pub type GlassMaterial = ExtendedMaterial<StandardMaterial, GlassMaterialExt>;
 
@@ -59,7 +59,7 @@ impl MaterialExtension for GlassMaterialExt {
 pub struct GlassMesh;
 
 #[derive(Resource, Default)]
-struct UpgradedGlass(HashMap<AssetId<StandardMaterial>, Handle<GlassMaterial>>);
+struct UpgradedGlass(HashMap<(AssetId<StandardMaterial>, AssetId<Image>), Handle<GlassMaterial>>);
 
 pub struct GlassPlugin;
 
@@ -74,15 +74,26 @@ impl Plugin for GlassPlugin {
 
 fn upgrade_glass_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<GlassMesh>>,
+    query: Query<
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            Option<&RoomLighting>,
+        ),
+        Added<GlassMesh>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut glasses: ResMut<Assets<GlassMaterial>>,
     mut cache: ResMut<UpgradedGlass>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, room_light) in &query {
         let id = mat.0.id();
-        let handle = if let Some(cached) = cache.0.get(&id) {
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
+        let key = (id, ramp_handle.id());
+        let handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
             let mut b = base.clone();
@@ -94,10 +105,10 @@ fn upgrade_glass_materials(
                 extension: GlassMaterialExt {
                     glass_opacity_scale: 0.45,
                     reflection_intensity: 1.0,
-                    ramp_texture: ramp.handle.clone(),
+                    ramp_texture: ramp_handle,
                 },
             });
-            cache.0.insert(id, h.clone());
+            cache.0.insert(key, h.clone());
             h
         } else {
             continue;

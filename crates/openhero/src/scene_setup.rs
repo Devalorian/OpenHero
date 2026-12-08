@@ -214,18 +214,48 @@ pub(crate) fn sync_cinematic_light_data(
     }
 }
 
-/// Builds a wider near-cascade configuration for directional lights so shadows
-/// stay solid well past the player instead of thinning or vanishing a few metres
-/// ahead of the third-person camera.
-pub(crate) fn directional_shadow_cascades() -> bevy::light::CascadeShadowConfig {
+/// Builds a 4-cascade shadow configuration with a tight near cascade around the
+/// player for crisp, acne-free shadows while scaling out to `maximum_distance`.
+pub(crate) fn directional_shadow_cascades(
+    maximum_distance: f32,
+) -> bevy::light::CascadeShadowConfig {
+    let max_dist = maximum_distance.clamp(
+        input::options::SHADOW_DISTANCE_MIN as f32,
+        input::options::SHADOW_DISTANCE_MAX as f32,
+    );
+    let first_far = (max_dist * 0.085).clamp(8.0, 16.0).min(max_dist * 0.4);
     bevy::light::CascadeShadowConfigBuilder {
-        num_cascades: 3,
+        num_cascades: 4,
         minimum_distance: 0.1,
-        first_cascade_far_bound: 20.0,
-        maximum_distance: 140.0,
+        first_cascade_far_bound: first_far,
+        maximum_distance: max_dist,
         overlap_proportion: 0.2,
     }
     .build()
+}
+
+/// Keeps every directional light's `CascadeShadowConfig` in sync with the
+/// player's Graphics -> Shadow Distance preference.
+pub(crate) fn sync_shadow_distance(
+    game: Res<Game>,
+    mut last: Local<Option<u32>>,
+    mut lights: Query<&mut bevy::light::CascadeShadowConfig, With<DirectionalLight>>,
+) {
+    let target = game.menu.gameplay.shadow_distance.clamp(
+        input::options::SHADOW_DISTANCE_MIN,
+        input::options::SHADOW_DISTANCE_MAX,
+    );
+    if *last == Some(target) {
+        return;
+    }
+    if lights.is_empty() {
+        return;
+    }
+    let config = directional_shadow_cascades(target as f32);
+    for mut cascades in &mut lights {
+        *cascades = config.clone();
+    }
+    *last = Some(target);
 }
 
 // Bevy system parameters are resources, not one argument list.
@@ -358,17 +388,18 @@ pub(crate) fn setup(
             active_rim: area_light.lighting.rim,
         });
     }
+    let shadow_distance = game.menu.gameplay.shadow_distance as f32;
     match &room {
         Some(room) => {
-            let cascade_config = directional_shadow_cascades();
+            let cascade_config = directional_shadow_cascades(shadow_distance);
             for (slot, light) in room.lights.iter().enumerate() {
                 commands.spawn((
                     DirectionalLight {
                         color: light.colour,
                         illuminance: light.illuminance,
                         shadow_maps_enabled: light.shadows && light.illuminance > 5.0,
-                        shadow_depth_bias: 0.01,
-                        shadow_normal_bias: 0.25,
+                        shadow_depth_bias: 0.02,
+                        shadow_normal_bias: 1.6,
                         ..default()
                     },
                     cascade_config.clone(),
@@ -382,11 +413,11 @@ pub(crate) fn setup(
                 DirectionalLight {
                     illuminance: tune.arena_sun * light_scale(),
                     shadow_maps_enabled: true,
-                    shadow_depth_bias: 0.015,
-                    shadow_normal_bias: 0.6,
+                    shadow_depth_bias: 0.02,
+                    shadow_normal_bias: 1.6,
                     ..default()
                 },
-                directional_shadow_cascades(),
+                directional_shadow_cascades(shadow_distance),
                 Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
                 ArenaSun,
             ));

@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{RoomLighting, SwtorRampTexture};
 
 pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterMaterialExt>;
 
@@ -79,15 +79,26 @@ impl Plugin for WaterPlugin {
 
 fn upgrade_water_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WaterMesh), Added<WaterMesh>>,
+    query: Query<
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            &WaterMesh,
+            Option<&RoomLighting>,
+        ),
+        Added<WaterMesh>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut waters: ResMut<Assets<WaterMaterial>>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat, water) in &query {
+    for (entity, mat, water, room_light) in &query {
         let Some(base) = standard.get(mat.0.id()) else {
             continue;
         };
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
         let handle = waters.add(WaterMaterial {
             base: base.clone(),
             extension: WaterMaterialExt {
@@ -95,7 +106,7 @@ fn upgrade_water_materials(
                 deep_color: Vec4::from_array(water.deep),
                 nm_offsets: Vec4::ZERO,
                 water_params: Vec4::new(0.125, 0.45, 48.0, 0.9),
-                ramp_texture: ramp.handle.clone(),
+                ramp_texture: ramp_handle,
             },
         });
         commands

@@ -85,12 +85,13 @@ pub fn area_billboards(install: &tor_vfs::Install, area_bytes: &[u8]) -> Vec<Bil
         .collect()
 }
 
-/// One blade: where its foot stands (metres), how tall it is (metres), its
-/// sprite cell, whether it is mirrored, its turn about the vertical
-/// (radians) and its brightness.
+/// One blade: where its foot stands (metres), the terrain surface normal at
+/// its foot, how tall it is (metres), its sprite cell, whether it is mirrored,
+/// its turn about the vertical (radians) and its brightness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Blade {
     pub foot: V3,
+    pub normal: V3,
     pub height: f32,
     pub cell: u32,
     pub flip: bool,
@@ -153,6 +154,26 @@ fn cell_height(f: &fmt_swtor::hms::Field, x: usize, y: usize, fx: f32, fy: f32) 
     } else {
         h11 + (1.0 - fx) * (h01 - h11) + (1.0 - fy) * (h10 - h11)
     }
+}
+
+/// Interpolated world-space terrain normal inside cell `(x, y)` at `(fx, fy)`.
+fn cell_normal(
+    tile: &PlacedTile,
+    f: &fmt_swtor::hms::Field,
+    x: usize,
+    y: usize,
+    fx: f32,
+    fy: f32,
+) -> V3 {
+    let n00 = tile.field_normal(f, x, y);
+    let n10 = tile.field_normal(f, x + 1, y);
+    let n01 = tile.field_normal(f, x, y + 1);
+    let n11 = tile.field_normal(f, x + 1, y + 1);
+    let a = n00 + (n10 - n00) * fx;
+    let b = n01 + (n11 - n01) * fx;
+    (a + (b - a) * fy)
+        .normalized()
+        .unwrap_or(V3::new(0.0, 1.0, 0.0))
 }
 
 /// Paint at `(x + fx, y + fy)`, bilinear over the grid points, out of 1.
@@ -221,6 +242,7 @@ pub fn scatter(
                 }
                 let h = cell_height(f, x, y, fx, fy);
                 let foot = tile.place_point(x as f32 + fx, h, y as f32 + fy);
+                let normal = cell_normal(tile, f, x, y, fx, fy);
                 let n = noise(
                     foot.x / GR2_TO_METRES * kind.noise_frequency,
                     foot.z / GR2_TO_METRES * kind.noise_frequency,
@@ -232,6 +254,7 @@ pub fn scatter(
                     .max(0.0001);
                 out.push(Blade {
                     foot,
+                    normal,
                     height: CARD_HEIGHT * scale * GR2_TO_METRES * tile.scale[1],
                     cell: (cell % u64::from(frames.max(1))) as u32,
                     flip,

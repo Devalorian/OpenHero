@@ -71,6 +71,8 @@ pub struct GrassField {
     centres: Vec<(ChunkKey, Vec2)>,
     loaded: HashMap<ChunkKey, Vec<Entity>>,
     pending: HashMap<ChunkKey, Task<ChunkMeshes>>,
+    /// Outdoor lighting ramp + fog texture bound to every spawned grass chunk.
+    ramp: Handle<Image>,
     /// Chunks that turned out to hold no grass at all.
     empty: HashSet<ChunkKey>,
 }
@@ -78,11 +80,13 @@ pub struct GrassField {
 /// Sets up an area's grass from its terrain tiles. `load_texture` reads one
 /// texture as an sRGB image. Returns a log line, or `None` when the area
 /// paints no billboard grass (or grass is turned off).
+#[allow(clippy::too_many_arguments)]
 pub fn setup(
     commands: &mut Commands,
     install: &tor_vfs::Install,
     area_bytes: &[u8],
     tiles: &[PlacedTile],
+    outdoor_ramp: Handle<Image>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     mut load_texture: impl FnMut(&str, &mut Assets<Image>) -> Option<Handle<Image>>,
@@ -158,6 +162,7 @@ pub fn setup(
         centres,
         loaded: HashMap::new(),
         pending: HashMap::new(),
+        ramp: outdoor_ramp,
         empty: HashSet::new(),
     });
     Some(line)
@@ -197,6 +202,8 @@ pub fn stream(
                         MeshMaterial3d(material),
                         Transform::IDENTITY,
                         bevy::light::NotShadowCaster,
+                        viewer::vegetation::VegetationMesh,
+                        viewer::uber::RoomLighting(field.ramp.clone()),
                     ))
                     .id(),
             );
@@ -271,11 +278,24 @@ fn build_chunk(tile: &PlacedTile, kinds: &[Kind], cx: usize, cy: usize) -> Chunk
     ChunkMeshes(out)
 }
 
+/// Converts a display-space (sRGB) shade scalar to linear so Bevy's linear
+/// `ATTRIBUTE_COLOR` multiply reproduces gamma-space vertex darkening after
+/// `swtor_linear_to_srgb`.
+fn srgb_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Three crossed cards a blade, standing on its foot.
 fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
     const CARDS: usize = 3;
     let n = blades.len() * CARDS * 4;
     let mut positions = Vec::with_capacity(n);
+    let mut normals = Vec::with_capacity(n);
     let mut uvs = Vec::with_capacity(n);
     let mut colours = Vec::with_capacity(n);
     let mut indices = Vec::with_capacity(blades.len() * CARDS * 6);
@@ -289,10 +309,15 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
         }
         let (v_top, v_bottom) = (row as f32 / rows as f32, (row + 1) as f32 / rows as f32);
         let foot = Vec3::new(b.foot.x, b.foot.y, b.foot.z);
+        let normal = b.normal.to_array();
         // The kind's brightness varies blades around white rather than
         // darkening them all: its meaning in the game's shader is not
         // known [verify].
-        let shade = 0.55 + 0.45 * b.shade;
+        let shade_srgb = 0.55 + 0.45 * b.shade;
+        // Darker at the root, as grass is; converted to linear so gamma-space
+        // lighting sees the exact 0.75 root darkening factor.
+        let shade = srgb_to_linear(shade_srgb);
+        let root = srgb_to_linear(shade_srgb * 0.75);
         for c in 0..CARDS {
             let yaw = b.yaw + c as f32 * std::f32::consts::PI / CARDS as f32;
             let side = Vec3::new(yaw.cos(), 0.0, yaw.sin()) * half;
@@ -304,9 +329,8 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
                 (foot + side + up).to_array(),
                 (foot - side + up).to_array(),
             ]);
+            normals.extend([normal, normal, normal, normal]);
             uvs.extend([[u0, v_bottom], [u1, v_bottom], [u1, v_top], [u0, v_top]]);
-            // Darker at the root, as grass is.
-            let root = shade * 0.75;
             colours.extend([
                 [root, root, root, 1.0],
                 [root, root, root, 1.0],
@@ -316,13 +340,12 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
-    let count = positions.len();
     let mut mesh = Mesh::new(
         bevy::render::render_resource::PrimitiveTopology::TriangleList,
         bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; count]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
     mesh.insert_indices(bevy::mesh::Indices::U32(indices));

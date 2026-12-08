@@ -506,6 +506,11 @@ pub const DEFAULT_PROP_DETAIL: usize = 2;
 /// The play settings the options screen changes and `gameplay.txt` keeps:
 /// the class loadout, its discipline, and whether hair and cloth move with
 /// physics.
+/// Minimum, maximum, and default directional shadow draw distance in metres.
+pub const SHADOW_DISTANCE_MIN: u32 = 40;
+pub const SHADOW_DISTANCE_MAX: u32 = 260;
+pub const DEFAULT_SHADOW_DISTANCE: u32 = 140;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gameplay {
     /// Index into [`LOADOUTS`].
@@ -516,6 +521,8 @@ pub struct Gameplay {
     pub cloth_physics: bool,
     /// Index into [`PROP_DETAIL`].
     pub prop_detail: usize,
+    /// Maximum directional shadow draw distance in metres (`40` to `260`).
+    pub shadow_distance: u32,
     /// Combat FX relevance tier (`0` = Unlimited, `1` = Very Low, `2` = Low, `3` = High, `4` = Very High).
     pub fx_quality: usize,
     /// Target active combat FX cap (`5` to `50`).
@@ -542,6 +549,7 @@ impl Default for Gameplay {
             discipline: 0,
             cloth_physics: true,
             prop_detail: DEFAULT_PROP_DETAIL,
+            shadow_distance: DEFAULT_SHADOW_DISTANCE,
             fx_quality: 4,
             fx_limit: 25,
             smart_camera: true,
@@ -623,11 +631,13 @@ impl Gameplay {
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\nprop_detail {}\nfx_quality {}\nfx_limit {}\nsmart_camera {}\nability_queue_ms {}\nauto_face_target {}\nauto_target_closest {}\ngod_mode {}\nautoplay {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\nprop_detail {}\nshadow_distance {}\nfx_quality {}\nfx_limit {}\nsmart_camera {}\nability_queue_ms {}\nauto_face_target {}\nauto_target_closest {}\ngod_mode {}\nautoplay {}\n",
             self.loadout_key(),
             self.discipline_key(),
             u8::from(self.cloth_physics),
             self.prop_detail_key(),
+            self.shadow_distance
+                .clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX),
             self.fx_quality.min(4),
             self.fx_limit.clamp(5, 50),
             u8::from(self.smart_camera),
@@ -660,6 +670,14 @@ impl Gameplay {
                 "prop_detail" => {
                     if let Some(i) = PROP_DETAIL.iter().position(|(k, _, _)| *k == value) {
                         out.prop_detail = i;
+                    }
+                }
+                "shadow_distance" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        out.shadow_distance =
+                            (v.round() as u32).clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX);
                     }
                 }
                 "fx_quality" => {
@@ -1469,6 +1487,7 @@ mod tests {
             discipline: 2,
             cloth_physics: false,
             prop_detail: 0,
+            shadow_distance: 180,
             god_mode: true,
             autoplay: true,
             ..Gameplay::default()

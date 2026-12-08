@@ -74,71 +74,13 @@ impl Plugin for LightingPlugin {
     }
 }
 
-/// Keeps the shared [`viewer::uber::SwtorRampTexture`] in sync with the
-/// active room's `EnviroScheme` ramp (or studio lighting while the character
-/// creator is open), so all world, terrain, and character shaders evaluate
-/// SWTOR's exact ramp lighting without per-material churn.
-pub fn sync_swtor_ramp(
-    studio: Option<Res<StudioLighting>>,
-    area_lighting: Option<Res<AreaLighting>>,
-    transition: Option<Res<RoomTransition>>,
-    ramp_tex: Option<Res<viewer::uber::SwtorRampTexture>>,
-    mut images: ResMut<Assets<Image>>,
-    mut last_state: Local<Option<(bool, Option<usize>)>>,
-) {
-    let Some(ramp_tex) = ramp_tex else {
-        return;
-    };
-    let in_studio = studio.as_deref().is_some_and(|s| s.active);
-    let active_zone = transition.as_deref().and_then(|t| t.active_zone);
-    let area_changed = area_lighting.as_ref().is_some_and(|al| al.is_changed());
-    if !in_studio && area_lighting.is_none() {
-        *last_state = None;
-        return;
-    }
-    let state = (in_studio, active_zone);
-    if !area_changed && *last_state == Some(state) {
-        return;
-    }
-
-    if in_studio {
-        viewer::uber::update_swtor_ramp(
-            &mut images,
-            &ramp_tex,
-            None,
-            None,
-            [1.0, 0.96, 0.92],
-            [0.48, 0.50, 0.54],
-            [0.24, 0.27, 0.33],
-            [1.0, 1.0, 1.0],
-            1.0,
-            0.45,
-            0.25,
-            viewer::uber::SwtorFogParams::default(),
-        );
-        *last_state = Some(state);
-        return;
-    }
-
-    let Some(area_lighting) = area_lighting else {
-        return;
-    };
-    let (lighting, shadow_samples, lit_samples) = if let Some(idx) = active_zone
-        && let Some(zone) = area_lighting.zones.get(idx)
-    {
-        (
-            &zone.zone.lighting,
-            zone.ramp_shadow.as_deref(),
-            zone.ramp.as_deref(),
-        )
-    } else {
-        (
-            &area_lighting.lighting,
-            area_lighting.ramp_shadow.as_deref(),
-            area_lighting.ramp.as_deref(),
-        )
-    };
-
+/// Packs a single room's lighting profile and 2D ramp samples into the 64x4
+/// RGBA8 buffer consumed by `swtor_lighting.wgsl`.
+pub fn build_zone_ramp_pixels(
+    lighting: &swtor_world::lighting::Lighting,
+    shadow_samples: Option<&[[f32; 3]]>,
+    lit_samples: Option<&[[f32; 3]]>,
+) -> Vec<u8> {
     let rim = (lighting.rim * 0.65).clamp(0.0, 2.0);
     let sky_refl = (lighting.skyspec_intensity * 0.45).clamp(0.0, 2.0);
     let intensity = lighting.intensity.clamp(0.5, 2.0);
@@ -158,9 +100,7 @@ pub fn sync_swtor_ramp(
         colors_start_m: (lighting.fog_colors_start * 10.0).clamp(0.0, 512.0),
         colors_end_m: (lighting.fog_colors_end * 10.0).clamp(1.0, 1024.0),
     };
-    viewer::uber::update_swtor_ramp(
-        &mut images,
-        &ramp_tex,
+    viewer::uber::build_ramp_pixels(
         shadow_samples,
         lit_samples,
         lighting.front,
@@ -171,8 +111,156 @@ pub fn sync_swtor_ramp(
         rim,
         sky_refl,
         fog,
-    );
-    *last_state = Some(state);
+        true,
+    )
+}
+
+/// Builds per-room 64x4 ramp + fog textures for every lighting zone in
+/// `area_lighting`, plus the outdoor fallback texture used by terrain, grass,
+/// water, and outdoor props.
+pub fn build_room_ramps(
+    area_lighting: &AreaLighting,
+    images: &mut Assets<Image>,
+) -> viewer::uber::SwtorRoomRamps {
+    let mut by_room = std::collections::HashMap::with_capacity(area_lighting.zones.len());
+    let mut outdoor_handle = None;
+    for zone in &area_lighting.zones {
+        let pixels = build_zone_ramp_pixels(
+            &zone.zone.lighting,
+            zone.ramp_shadow.as_deref(),
+            zone.ramp.as_deref(),
+        );
+        let handle = images.add(viewer::uber::make_ramp_image(pixels));
+        let key = zone.zone.room.to_ascii_lowercase();
+        if outdoor_handle.is_none() && (has_outdoor_sun(&zone.zone.lighting) || key == "area") {
+            outdoor_handle = Some(handle.clone());
+        }
+        by_room.insert(key, handle);
+    }
+    let outdoor = outdoor_handle.unwrap_or_else(|| {
+        let pixels = build_zone_ramp_pixels(
+            &area_lighting.lighting,
+            area_lighting.ramp_shadow.as_deref(),
+            area_lighting.ramp.as_deref(),
+        );
+        images.add(viewer::uber::make_ramp_image(pixels))
+    });
+    viewer::uber::SwtorRoomRamps { outdoor, by_room }
+}
+
+/// Keeps the shared [`viewer::uber::SwtorRampTexture`] smoothly blended toward
+/// the active room's `EnviroScheme` ramp (or studio lighting while the
+/// character creator is open) for the player character and dynamic entities.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_swtor_ramp(
+    time: Res<Time>,
+    tune: Res<Tuned<Lighting>>,
+    studio: Option<Res<StudioLighting>>,
+    area_lighting: Option<Res<AreaLighting>>,
+    transition: Option<Res<RoomTransition>>,
+    ramp_tex: Option<Res<viewer::uber::SwtorRampTexture>>,
+    mut images: ResMut<Assets<Image>>,
+    mut last_state: Local<Option<(bool, Option<usize>)>>,
+    mut current_pixels: Local<Vec<f32>>,
+    mut target_pixels: Local<Vec<u8>>,
+    mut settled: Local<bool>,
+) {
+    let Some(ramp_tex) = ramp_tex else {
+        return;
+    };
+    let in_studio = studio.as_deref().is_some_and(|s| s.active);
+    let active_zone = transition.as_deref().and_then(|t| t.active_zone);
+    let area_changed = area_lighting.as_ref().is_some_and(|al| al.is_changed());
+    if !in_studio && area_lighting.is_none() {
+        *last_state = None;
+        *settled = true;
+        return;
+    }
+    let state = (in_studio, active_zone);
+    let snap = area_changed || last_state.is_none() || last_state.is_some_and(|(s, _)| s != in_studio);
+    if area_changed || *last_state != Some(state) {
+        *target_pixels = if in_studio {
+            viewer::uber::build_ramp_pixels(
+                None,
+                None,
+                [1.0, 0.96, 0.92],
+                [0.48, 0.50, 0.54],
+                [0.24, 0.27, 0.33],
+                [1.0, 1.0, 1.0],
+                1.0,
+                0.45,
+                0.25,
+                viewer::uber::SwtorFogParams::default(),
+                true,
+            )
+        } else {
+            let Some(area_lighting) = area_lighting.as_deref() else {
+                return;
+            };
+            let (lighting, shadow_samples, lit_samples) = if let Some(idx) = active_zone
+                && let Some(zone) = area_lighting.zones.get(idx)
+            {
+                (
+                    &zone.zone.lighting,
+                    zone.ramp_shadow.as_deref(),
+                    zone.ramp.as_deref(),
+                )
+            } else {
+                (
+                    &area_lighting.lighting,
+                    area_lighting.ramp_shadow.as_deref(),
+                    area_lighting.ramp.as_deref(),
+                )
+            };
+            build_zone_ramp_pixels(lighting, shadow_samples, lit_samples)
+        };
+        *last_state = Some(state);
+        *settled = false;
+    }
+
+    if *settled || target_pixels.is_empty() {
+        return;
+    }
+
+    if snap || current_pixels.len() != target_pixels.len() {
+        *current_pixels = target_pixels.iter().map(|&b| f32::from(b)).collect();
+        if let Some(mut image) = images.get_mut(&ramp_tex.handle) {
+            image.data = Some(target_pixels.clone());
+        }
+        *settled = true;
+        return;
+    }
+
+    let dt = time.delta_secs().min(0.1);
+    let alpha = 1.0 - (-dt * tune.room_blend_rate).exp();
+    let mut max_diff = 0.0f32;
+    let mut out = vec![0u8; target_pixels.len()];
+    // Blend all ramp texels smoothly, while keeping boolean flag bytes in row 3
+    // snapped to the target so fog mode switches do not produce invalid states.
+    let row3_start = 3 * viewer::uber::RAMP_WIDTH * 4;
+    for (i, (&tgt, cur)) in target_pixels.iter().zip(current_pixels.iter_mut()).enumerate() {
+        let is_flag = i == row3_start + 3
+            || i == row3_start + 2 * 4 + 3
+            || i == row3_start + 6 * 4 + 1;
+        if is_flag {
+            *cur = f32::from(tgt);
+        } else {
+            let diff = f32::from(tgt) - *cur;
+            max_diff = max_diff.max(diff.abs());
+            *cur += diff * alpha;
+        }
+        out[i] = cur.clamp(0.0, 255.0).round() as u8;
+    }
+    if max_diff < 0.5 {
+        for (&tgt, cur) in target_pixels.iter().zip(current_pixels.iter_mut()) {
+            *cur = f32::from(tgt);
+        }
+        out.copy_from_slice(&target_pixels);
+        *settled = true;
+    }
+    if let Some(mut image) = images.get_mut(&ramp_tex.handle) {
+        image.data = Some(out);
+    }
 }
 
 /// One line once Bevy has filtered the camera's cubemap, so a still run can
@@ -1148,8 +1236,26 @@ pub fn update_room_lighting(
     } else {
         1.0
     };
+    // When an outdoor area has a daylight sun, keep the primary directional sun
+    // direction and shadow cascades active even while standing inside an
+    // interior room so outdoor terrain, grass, and buildings visible through
+    // open doorways keep their daylight angle and shadows.
+    let area_outdoor_sun = if !outdoor_sun {
+        area_lighting
+            .zones
+            .iter()
+            .find(|z| has_outdoor_sun(&z.zone.lighting))
+            .and_then(|z| z.room.lights.first())
+    } else {
+        None
+    };
     for (slot, mut light, mut transform) in &mut dir_lights {
-        if let Some(tgt) = target.room.lights.get(slot.0) {
+        let effective_tgt = if slot.0 == 0 {
+            area_outdoor_sun.or_else(|| target.room.lights.first())
+        } else {
+            target.room.lights.get(slot.0)
+        };
+        if let Some(tgt) = effective_tgt {
             let desired_illum = if slot.0 == 0 {
                 tgt.illuminance * cloud_mod
             } else {

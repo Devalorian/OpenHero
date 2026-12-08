@@ -26,6 +26,7 @@
 }
 #import viewer::swtor_lighting::{
     SWTOR_MIN_RETURN_COLOR,
+    swtor_fetch_directional_shadow,
     swtor_linear_to_srgb,
     swtor_srgb_to_linear,
     swtor_extract_gloss,
@@ -94,7 +95,7 @@ fn fragment(
         L = normalize((*key).direction_to_light);
         if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-            shadow_vis = shadows::fetch_directional_shadow(key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
+            shadow_vis = swtor_fetch_directional_shadow(key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
         }
         key_col = select(
             clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),

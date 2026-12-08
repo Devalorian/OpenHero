@@ -22,6 +22,8 @@ pub struct OpenHeroOptions {
     pub bevy_char_sheet: bool,
     /// The prop detail level's name, such as "High".
     pub prop_detail: String,
+    /// Directional shadow draw distance in metres (`40.0` to `260.0`).
+    pub shadow_distance: f64,
     pub mouse_speed: f64,
     pub stick_speed: f64,
     pub dead_zone: f64,
@@ -51,6 +53,7 @@ impl Default for OpenHeroOptions {
             cloth_physics: true,
             bevy_char_sheet: false,
             prop_detail: "High".to_string(),
+            shadow_distance: 140.0,
             mouse_speed: 1.0,
             stick_speed: 2.5,
             dead_zone: 0.15,
@@ -398,6 +401,19 @@ pub(crate) fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -
         "High",
         &opts.prop_detail,
         &["Low", "Medium", "High", "Ultra"],
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Graphics",
+        "openhero_shadow_distance",
+        "Shadow Distance",
+        "Maximum directional shadow draw distance in metres (40 to 260). Shadows fade out smoothly near the edge.",
+        140.0,
+        opts.shadow_distance.clamp(40.0, 260.0),
+        40.0,
+        260.0,
+        10.0,
     );
 
     // Camera & Controls page

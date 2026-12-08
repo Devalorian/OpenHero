@@ -36,6 +36,36 @@ pub const RAMP_HEIGHT: usize = 4;
 #[derive(Component, Clone, Copy, Default)]
 pub struct PendingReveal;
 
+/// Per-entity lighting ramp + fog texture handle assigned from the entity's
+/// owning room (`SwtorRoomRamps`). Mirrors SWTOR's per-room `EnviroScheme`
+/// binding (`RenderingByRoomPhase`) so indoor rooms and outdoor areas visible
+/// through doorways each keep their own lighting and fog.
+#[derive(Component, Clone)]
+pub struct RoomLighting(pub Handle<Image>);
+
+/// Per-room 64x4 RGBA8 lighting ramp and fog textures for the loaded area.
+#[derive(Resource, Default, Clone)]
+pub struct SwtorRoomRamps {
+    /// Outdoor / area-wide fallback ramp + fog texture (used by terrain,
+    /// billboard grass, water, and outdoor props).
+    pub outdoor: Handle<Image>,
+    /// Per-room ramp + fog textures, keyed by lowercase room name.
+    pub by_room: HashMap<String, Handle<Image>>,
+}
+
+impl SwtorRoomRamps {
+    /// Returns the ramp + fog texture for `room` (case-insensitive), falling
+    /// back to `self.outdoor`.
+    pub fn for_room(&self, room: &str) -> Handle<Image> {
+        if !room.is_empty()
+            && let Some(h) = self.by_room.get(&room.to_ascii_lowercase())
+        {
+            return h.clone();
+        }
+        self.outdoor.clone()
+    }
+}
+
 /// Shared 64x4 RGBA8 lighting ramp image referenced by every SWTOR shader
 /// material (`Uber`, `SkinB`, `HairC`, `Eye`, `Garment`, and terrain).
 ///
@@ -193,21 +223,9 @@ pub fn build_ramp_pixels(
     pixels
 }
 
-/// Creates the default 64x4 [`Image`] for [`SwtorRampTexture`].
-pub fn default_ramp_image() -> Image {
-    let pixels = build_ramp_pixels(
-        None,
-        None,
-        [1.0, 0.98, 0.95],
-        [0.42, 0.44, 0.48],
-        [0.22, 0.24, 0.28],
-        [1.0, 1.0, 1.0],
-        1.0,
-        0.55,
-        0.30,
-        SwtorFogParams::default(),
-        false,
-    );
+/// Builds a 64x4 RGBA8 [`Image`] with linear clamp-to-edge sampling from packed
+/// ramp + fog pixels produced by [`build_ramp_pixels`].
+pub fn make_ramp_image(pixels: Vec<u8>) -> Image {
     let mut image = Image::new(
         Extent3d {
             width: RAMP_WIDTH as u32,
@@ -227,6 +245,24 @@ pub fn default_ramp_image() -> Image {
         ..default()
     });
     image
+}
+
+/// Creates the default 64x4 [`Image`] for [`SwtorRampTexture`].
+pub fn default_ramp_image() -> Image {
+    let pixels = build_ramp_pixels(
+        None,
+        None,
+        [1.0, 0.98, 0.95],
+        [0.42, 0.44, 0.48],
+        [0.22, 0.24, 0.28],
+        [1.0, 1.0, 1.0],
+        1.0,
+        0.55,
+        0.30,
+        SwtorFogParams::default(),
+        false,
+    );
+    make_ramp_image(pixels)
 }
 
 /// Updates the shared [`SwtorRampTexture`] in place so every material in the
@@ -306,7 +342,7 @@ impl MaterialExtension for UberMaterialExt {
 }
 
 #[derive(Resource, Default)]
-struct UpgradedUbers(HashMap<AssetId<StandardMaterial>, Handle<UberMaterial>>);
+struct UpgradedUbers(HashMap<(AssetId<StandardMaterial>, AssetId<Image>), Handle<UberMaterial>>);
 
 /// Registers the shared `swtor_lighting.wgsl` library, the `Uber` world shader,
 /// the shared [`SwtorRampTexture`], and automatic upgrading of standard world
@@ -332,7 +368,11 @@ impl Plugin for UberPlugin {
             .add(default_ramp_image());
 
         app.insert_resource(SwtorRampTexture {
-            handle: ramp_handle,
+            handle: ramp_handle.clone(),
+        })
+        .insert_resource(SwtorRoomRamps {
+            outdoor: ramp_handle,
+            by_room: HashMap::new(),
         })
         .add_plugins(MaterialPlugin::<UberMaterial>::default())
         .init_resource::<UpgradedUbers>()
@@ -344,7 +384,11 @@ impl Plugin for UberPlugin {
 fn upgrade_uber_materials(
     mut commands: Commands,
     query: Query<
-        (Entity, &MeshMaterial3d<StandardMaterial>),
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            Option<&RoomLighting>,
+        ),
         (
             Changed<MeshMaterial3d<StandardMaterial>>,
             Without<PendingReveal>,
@@ -365,9 +409,13 @@ fn upgrade_uber_materials(
     mut cache: ResMut<UpgradedUbers>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, room_light) in &query {
         let id = mat.0.id();
-        let uber_handle = if let Some(cached) = cache.0.get(&id) {
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
+        let key = (id, ramp_handle.id());
+        let uber_handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
             if base.unlit {
@@ -378,10 +426,10 @@ fn upgrade_uber_materials(
                 extension: UberMaterialExt {
                     spec_power_scale: 63.0,
                     apply_contrast_gamma: 1,
-                    ramp_texture: ramp.handle.clone(),
+                    ramp_texture: ramp_handle,
                 },
             });
-            cache.0.insert(id, handle.clone());
+            cache.0.insert(key, handle.clone());
             handle
         } else {
             continue;

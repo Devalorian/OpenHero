@@ -432,6 +432,17 @@ pub(super) fn drain_hud_commands(
                             game.menu.gameplay.prop_detail = i;
                         }
                     }
+                    "openhero_shadow_distance" => {
+                        if let Ok(v) = val.parse::<f32>()
+                            && v.is_finite()
+                        {
+                            game.menu.gameplay.shadow_distance = (v.round() as u32).clamp(
+                                input::options::SHADOW_DISTANCE_MIN,
+                                input::options::SHADOW_DISTANCE_MAX,
+                            );
+                            crate::config::save_gameplay(game);
+                        }
+                    }
                     "openhero_combat_style" => {
                         let action = val == "Action";
                         game.menu.action_style = action;

@@ -102,6 +102,8 @@ pub(crate) struct PropBlueprint {
     pub(crate) no_shadow_caster: bool,
     /// For one level of a model that stores several (`lod_range`).
     pub(crate) lod_range: Option<bevy::camera::visibility::VisibilityRange>,
+    /// Per-room 64x4 lighting ramp + fog texture handle for this prop's room.
+    pub(crate) room_ramp: Handle<Image>,
 }
 
 /// The camera distances (metres) between which one level of detail of a
@@ -274,11 +276,13 @@ pub(crate) fn animate_water(
 /// game's water shader (shallow colour, its own scroll and wave numbers,
 /// the per-body byte map) is not reproduced. Returns a log line when the
 /// area has water.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_area_water(
     commands: &mut Commands,
     install: &tor_vfs::Install,
     parsed: Option<&swtor_world::areas::ParsedArea>,
     area_id: &str,
+    outdoor_ramp: Handle<Image>,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -362,6 +366,7 @@ pub(crate) fn spawn_area_water(
                 shallow: body.shallow,
                 deep: body.deep,
             },
+            viewer::uber::RoomLighting(outdoor_ramp.clone()),
         ));
     }
     Some(format!(
@@ -959,7 +964,7 @@ pub(crate) fn load_area_play(
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
-        commands.insert_resource(AreaLighting {
+        let area_lighting = AreaLighting {
             lighting,
             lamps,
             fx_lights,
@@ -971,7 +976,10 @@ pub(crate) fn load_area_play(
             zones,
             portals,
             sky_anchors,
-        });
+        };
+        let room_ramps = viewer_lighting::build_room_ramps(&area_lighting, &mut images);
+        commands.insert_resource(room_ramps);
+        commands.insert_resource(area_lighting);
     }
 }
 
@@ -1570,7 +1578,7 @@ pub(crate) fn show_area(
     mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
     spawner_walk: Option<Res<SpawnerWalk>>,
     mut look_prefetch: Option<ResMut<LookPrefetch>>,
-    ramp: Res<viewer::uber::SwtorRampTexture>,
+    room_ramps: Res<viewer::uber::SwtorRoomRamps>,
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -1884,13 +1892,14 @@ pub(crate) fn show_area(
                         Vec3::from(bounds.min),
                         Vec3::from(bounds.max),
                     );
+                    let tile_ramp = room_ramps.for_room(&terrain_tiles[ti].room);
                     let splat = terrain_layers.as_ref().and_then(|layers| {
                         terrain_splat_material(
                             &terrain_tiles[ti],
                             layers,
                             &mut images,
                             &splat_base,
-                            ramp.handle.clone(),
+                            tile_ramp.clone(),
                         )
                     });
                     let mut entity = commands.spawn(Mesh3d(fine.clone()));
@@ -1900,8 +1909,11 @@ pub(crate) fn show_area(
                             entity.insert(MeshMaterial3d(splats.add(m)));
                         }
                         None => {
-                            entity
-                                .insert((MeshMaterial3d(terrain_mat.clone()), terrain_hms.clone()));
+                            entity.insert((
+                                MeshMaterial3d(terrain_mat.clone()),
+                                terrain_hms.clone(),
+                                viewer::uber::RoomLighting(tile_ramp),
+                            ));
                         }
                     }
                     entity.insert((
@@ -1926,6 +1938,7 @@ pub(crate) fn show_area(
                         &install,
                         &parsed.0.area_bytes,
                         &terrain_tiles,
+                        room_ramps.outdoor.clone(),
                         &mut materials,
                         &mut images,
                         |path, images| load_terrain_image(&install, path, true, false, images),
@@ -1951,6 +1964,7 @@ pub(crate) fn show_area(
                         .map(|p| &*p.0)
                         .filter(|p| p.area_id == id),
                     &id,
+                    room_ramps.outdoor.clone(),
                     &mut meshes,
                     &mut materials,
                     &mut images,
@@ -2208,6 +2222,7 @@ pub(crate) fn show_area(
                 let dz = (b.max[2] - b.min[2]).max(0.0);
                 let diag_sq = dx * dx + dy * dy + dz * dz;
                 let no_shadow_caster = diag_sq < 2.5 * 2.5;
+                let prop_ramp = room_ramps.for_room(&placement.room);
                 if use_prop_chunks && diag_sq < LANDMARK_PROP_DIAG * LANDMARK_PROP_DIAG {
                     let bp = PropBlueprint {
                         mesh: mesh_handle.clone(),
@@ -2218,6 +2233,7 @@ pub(crate) fn show_area(
                         material_name: part.material.clone(),
                         no_shadow_caster,
                         lod_range: lod_range.clone(),
+                        room_ramp: prop_ramp,
                     };
                     if diag_sq < LARGE_PROP_DIAG * LARGE_PROP_DIAG {
                         let key = prop_chunk_key(&part.bounds, PROP_CHUNK_SIZE);
@@ -2246,6 +2262,7 @@ pub(crate) fn show_area(
                         bounds: part.bounds,
                         occluder: part.occluder,
                     },
+                    viewer::uber::RoomLighting(prop_ramp),
                 ));
                 if let Some(aabb) = *mesh_aabb {
                     spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
@@ -2985,6 +3002,7 @@ pub(crate) fn stream_prop_tier(
                     bounds: bp.bounds,
                     occluder: bp.occluder,
                 },
+                viewer::uber::RoomLighting(bp.room_ramp.clone()),
             ));
             if let Some(aabb) = bp.aabb {
                 spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));

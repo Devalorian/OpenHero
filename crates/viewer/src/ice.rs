@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{RoomLighting, SwtorRampTexture};
 
 pub type IceMaterial = ExtendedMaterial<StandardMaterial, IceMaterialExt>;
 
@@ -59,7 +59,7 @@ impl MaterialExtension for IceMaterialExt {
 pub struct IceMesh;
 
 #[derive(Resource, Default)]
-struct UpgradedIce(HashMap<AssetId<StandardMaterial>, Handle<IceMaterial>>);
+struct UpgradedIce(HashMap<(AssetId<StandardMaterial>, AssetId<Image>), Handle<IceMaterial>>);
 
 pub struct IcePlugin;
 
@@ -74,15 +74,26 @@ impl Plugin for IcePlugin {
 
 fn upgrade_ice_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<IceMesh>>,
+    query: Query<
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            Option<&RoomLighting>,
+        ),
+        Added<IceMesh>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut ices: ResMut<Assets<IceMaterial>>,
     mut cache: ResMut<UpgradedIce>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, room_light) in &query {
         let id = mat.0.id();
-        let handle = if let Some(cached) = cache.0.get(&id) {
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
+        let key = (id, ramp_handle.id());
+        let handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
             let h = ices.add(IceMaterial {
@@ -90,10 +101,10 @@ fn upgrade_ice_materials(
                 extension: IceMaterialExt {
                     parallax_depth: 25.0 * 0.00195312,
                     mip_lod: 3.0,
-                    ramp_texture: ramp.handle.clone(),
+                    ramp_texture: ramp_handle,
                 },
             });
-            cache.0.insert(id, h.clone());
+            cache.0.insert(key, h.clone());
             h
         } else {
             continue;

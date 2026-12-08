@@ -118,6 +118,26 @@ impl PlacedTile {
         V3::from_array(self.position) + self.turn.rotate(scaled)
     }
 
+    /// World-space terrain surface normal at integer heightfield grid point
+    /// `(x, y)` using central differences, matching [`Self::field_mesh`].
+    pub fn field_normal(&self, f: &hms::Field, x: usize, y: usize) -> V3 {
+        let spacing = hms::SAMPLE_SPACING;
+        let (x0, x1) = (x.saturating_sub(1), (x + 1).min(f.width - 1));
+        let (y0, y1) = (y.saturating_sub(1), (y + 1).min(f.depth - 1));
+        let dx = (f.height(x1, y) - f.height(x0, y)) / ((x1 - x0).max(1) as f32 * spacing);
+        let dy = (f.height(x, y1) - f.height(x, y0)) / ((y1 - y0).max(1) as f32 * spacing);
+        let scale = V3::from_array(self.scale);
+        let n_local = V3::new(
+            -dx * scale.y / scale.x.max(1e-6),
+            1.0,
+            -dy * scale.y / scale.z.max(1e-6),
+        );
+        self.turn
+            .rotate(n_local)
+            .normalized()
+            .unwrap_or(V3::new(0.0, 1.0, 0.0))
+    }
+
     /// The terrain as a regular grid from the tile's heightfield, every
     /// `step`th point (and the last), two triangles a cell, the tile's holes
     /// left open. Grid point `(x, y)` sits where the trailing mesh's sample
@@ -141,23 +161,11 @@ impl PlacedTile {
             for &x in &xs {
                 let h = f.height(x, y);
                 positions.push(self.place(x as f32, h, y as f32).to_array());
-                // Slopes by central differences, in units per unit.
-                let (x0, x1) = (x.saturating_sub(1), (x + 1).min(f.width - 1));
-                let (y0, y1) = (y.saturating_sub(1), (y + 1).min(f.depth - 1));
-                let dx = (f.height(x1, y) - f.height(x0, y)) / ((x1 - x0).max(1) as f32 * spacing);
-                let dy = (f.height(x, y1) - f.height(x, y0)) / ((y1 - y0).max(1) as f32 * spacing);
-                let scale = V3::from_array(self.scale);
-                let n_local = V3::new(
-                    -dx * scale.y / scale.x.max(1e-6),
-                    1.0,
-                    -dy * scale.y / scale.z.max(1e-6),
-                );
-                let n = self
-                    .turn
-                    .rotate(n_local)
-                    .normalized()
-                    .unwrap_or(V3::new(0.0, 1.0, 0.0));
+                let n = self.field_normal(f, x, y);
                 normals.push(n.to_array());
+                let (x0, x1) = (x.saturating_sub(1), (x + 1).min(f.width - 1));
+                let dx = (f.height(x1, y) - f.height(x0, y)) / ((x1 - x0).max(1) as f32 * spacing);
+                let scale = V3::from_array(self.scale);
                 let t = self
                     .turn
                     .rotate(V3::new(1.0, dx * scale.y / scale.x.max(1e-6), 0.0))

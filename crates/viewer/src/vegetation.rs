@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{RoomLighting, SwtorRampTexture};
 
 /// A `StandardMaterial` extended with SWTOR ramp lighting and backlit foliage translucency.
 pub type VegetationMaterial = ExtendedMaterial<StandardMaterial, VegetationMaterialExt>;
@@ -73,11 +73,13 @@ impl MaterialExtension for VegetationMaterialExt {
 pub struct VegetationMesh;
 
 #[derive(Resource, Default)]
-struct UpgradedVegetation(HashMap<AssetId<StandardMaterial>, Handle<VegetationMaterial>>);
+struct UpgradedVegetation(
+    HashMap<(AssetId<StandardMaterial>, AssetId<Image>), Handle<VegetationMaterial>>,
+);
 
 impl crate::upgrades::ForgetMaterials for UpgradedVegetation {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
-        self.0.retain(|id, _| !gone.contains(id));
+        self.0.retain(|(id, _), _| !gone.contains(id));
     }
 }
 
@@ -97,25 +99,36 @@ impl Plugin for VegetationPlugin {
 
 fn upgrade_vegetation_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<VegetationMesh>>,
+    query: Query<
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            Option<&RoomLighting>,
+        ),
+        Added<VegetationMesh>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut vegs: ResMut<Assets<VegetationMaterial>>,
     mut cache: ResMut<UpgradedVegetation>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, room_light) in &query {
         let id = mat.0.id();
-        let veg_handle = if let Some(cached) = cache.0.get(&id) {
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
+        let key = (id, ramp_handle.id());
+        let veg_handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
             let handle = vegs.add(VegetationMaterial {
                 base: base.clone(),
                 extension: VegetationMaterialExt {
-                    ramp_texture: ramp.handle.clone(),
+                    ramp_texture: ramp_handle,
                     ..default()
                 },
             });
-            cache.0.insert(id, handle.clone());
+            cache.0.insert(key, handle.clone());
             handle
         } else {
             continue;

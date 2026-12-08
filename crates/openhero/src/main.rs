@@ -338,6 +338,7 @@ fn main() {
             story_start_progress,
             scene_setup::sync_cinematic_dof,
             scene_setup::sync_cinematic_light_data,
+            scene_setup::sync_shadow_distance,
         ),
     )
     .add_systems(Update, area_switch::cycle_for_testing)

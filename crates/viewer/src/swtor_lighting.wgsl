@@ -304,6 +304,38 @@ fn swtor_evaluate_local_lights(
     return total;
 }
 
+/// Fetches directional shadow visibility and smoothly fades it to `1.0` over
+/// the outer 22% of the farthest shadow cascade so distant shadows dissolve
+/// gradually instead of cutting off along a hard edge.
+fn swtor_fetch_directional_shadow(
+    light_id: u32,
+    world_position: vec4<f32>,
+    world_normal: vec3<f32>,
+    view_z: f32,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    let n_cascades = (*light).num_cascades;
+    if n_cascades == 0u {
+        return 1.0;
+    }
+    let max_dist = (*light).cascades[n_cascades - 1u].far_bound;
+    let depth = -view_z;
+    if depth >= max_dist {
+        return 1.0;
+    }
+    let shadow = shadows::fetch_directional_shadow(
+        light_id,
+        world_position,
+        world_normal,
+        view_z,
+        frag_coord_xy,
+    );
+    let fade_start = max_dist * 0.78;
+    let fade_t = smoothstep(fade_start, max_dist, depth);
+    return mix(shadow, 1.0, fade_t);
+}
+
 /// Picks the primary directional light index from Bevy's extracted directional
 /// light array (which is in arbitrary ECS order), preferring the shadow-casting
 /// sun/key light and falling back to the brightest directional light.
@@ -406,7 +438,7 @@ fn apply_swtor_uber_lighting(
         var shadow: f32 = 1.0;
         if (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-            shadow = shadows::fetch_directional_shadow(key_idx, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+            shadow = swtor_fetch_directional_shadow(key_idx, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
         }
         // Normalize Bevy directional illuminance into SWTOR diffuseLightColor (~0.5..1.5).
         let key_col = select(
@@ -430,6 +462,82 @@ fn apply_swtor_uber_lighting(
     lit_srgb = lit_srgb + swtor_evaluate_local_lights(
         in, N, V, diffuse_srgb, gloss, view_z,
         spec_power_scale, apply_contrast_gamma, ramp_tex, ramp_samp,
+    );
+
+    // SWTOR two-color sky-elevation distance fog + `minReturnColor` floor.
+    let fogged = swtor_apply_fog(lit_srgb, in.world_position.xyz, ramp_tex);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    let emissive_atten = clamp(1.4 - fogged.w, 0.0, 1.0);
+    let final_linear = swtor_srgb_to_linear(final_srgb) + in.material.emissive.rgb * emissive_atten;
+    return vec4<f32>(final_linear, in.material.base_color.a);
+}
+
+/// Evaluates SWTOR's `Grass` and `Vegetation` lighting model.
+///
+/// Unlike `Uber`, foliage and grass shaders do not apply the `1.05` ramp
+/// multiplier, `light_boost`, Phong specular, stylized rim light, or hemisphere
+/// sky reflection. They multiply the 2D lighting ramp directly by
+/// `diffuseLightColor`, add shadow-gated directional backlit translucency when
+/// looking toward the primary light, and apply the dynamic per-pixel contrast
+/// curve (`1.08 - 0.13 * (ndotl * shadow + backlit_luma)`).
+fn apply_swtor_vegetation_lighting(
+    in: PbrInput,
+    ramp_tex: texture_2d<f32>,
+    ramp_samp: sampler,
+    translucency: f32,
+) -> vec4<f32> {
+    let N = normalize(in.N);
+    let V = normalize(in.V);
+    let diffuse_srgb = swtor_linear_to_srgb(in.material.base_color.rgb);
+    let room_params = swtor_read_room_params(ramp_tex);
+
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z,
+    ), in.world_position);
+
+    let ambient_srgb = swtor_linear_to_srgb(view_bindings::lights.ambient_color.rgb * 0.0012);
+    let n_dir = view_bindings::lights.n_directional_lights;
+
+    var lit_srgb = vec3<f32>(0.0);
+    if n_dir > 0u {
+        let key_idx = swtor_primary_dir_light_index(n_dir);
+        let key = &view_bindings::lights.directional_lights[key_idx];
+        let L = normalize((*key).direction_to_light);
+        let ndotl = dot(N, L);
+        let term = clamp((ndotl + 0.1) * 6.0, 0.0, 1.0);
+        var shadow: f32 = 1.0;
+        if (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow = swtor_fetch_directional_shadow(key_idx, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
+        }
+        let shadow_term = shadow * term;
+        let key_col = select(
+            clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
+            swtor_read_diffuse_tint(ramp_tex) * max(room_params.z, 0.25),
+            room_params.w > 0.5,
+        );
+        let eff_ambient = select(ambient_srgb, vec3<f32>(0.0), room_params.w > 0.5);
+
+        let ramp_col = swtor_sample_ramp(ramp_tex, ramp_samp, ndotl, shadow_term);
+        let back_dot = pow(clamp(dot(-V, L), 0.0, 1.0), 6.0);
+        let backlit = ramp_col * (shadow_term * back_dot * translucency);
+        let base_light = ramp_col * key_col + backlit;
+
+        lit_srgb = diffuse_srgb * base_light + diffuse_srgb * eff_ambient;
+        let backlit_luma = dot(vec3<f32>(0.299, 0.587, 0.114), backlit);
+        let gamma = 1.08 - 0.13 * (ndotl * shadow_term + backlit_luma);
+        lit_srgb = pow(max(lit_srgb, vec3<f32>(1e-5)), vec3<f32>(gamma));
+    } else {
+        lit_srgb = diffuse_srgb * max(ambient_srgb, vec3<f32>(0.25));
+    }
+
+    // Additive local point and spot lights (diffuse only, no specular glare on foliage).
+    lit_srgb = lit_srgb + swtor_evaluate_local_lights(
+        in, N, V, diffuse_srgb, vec4<f32>(0.0), view_z,
+        63.0, true, ramp_tex, ramp_samp,
     );
 
     // SWTOR two-color sky-elevation distance fog + `minReturnColor` floor.

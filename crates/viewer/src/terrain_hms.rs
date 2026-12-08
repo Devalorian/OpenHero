@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{RoomLighting, SwtorRampTexture};
 
 /// A `StandardMaterial` extended with multi-layer `.hms` terrain blending.
 pub type HmsTerrainMaterial = ExtendedMaterial<StandardMaterial, HmsTerrainExt>;
@@ -97,12 +97,15 @@ pub struct HmsTerrainMesh {
 
 #[derive(Resource, Default)]
 struct UpgradedTerrain(
-    std::collections::HashMap<AssetId<StandardMaterial>, Handle<HmsTerrainMaterial>>,
+    std::collections::HashMap<
+        (AssetId<StandardMaterial>, AssetId<Image>),
+        Handle<HmsTerrainMaterial>,
+    >,
 );
 
 impl crate::upgrades::ForgetMaterials for UpgradedTerrain {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
-        self.0.retain(|id, _| !gone.contains(id));
+        self.0.retain(|(id, _), _| !gone.contains(id));
     }
 }
 
@@ -123,7 +126,12 @@ impl Plugin for HmsTerrainPlugin {
 fn upgrade_hms_terrain_materials(
     mut commands: Commands,
     query: Query<
-        (Entity, &MeshMaterial3d<StandardMaterial>, &HmsTerrainMesh),
+        (
+            Entity,
+            &MeshMaterial3d<StandardMaterial>,
+            &HmsTerrainMesh,
+            Option<&RoomLighting>,
+        ),
         Added<HmsTerrainMesh>,
     >,
     standard: Res<Assets<StandardMaterial>>,
@@ -131,9 +139,13 @@ fn upgrade_hms_terrain_materials(
     mut cache: ResMut<UpgradedTerrain>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat, hms) in &query {
+    for (entity, mat, hms, room_light) in &query {
         let id = mat.0.id();
-        let terrain_handle = if let Some(cached) = cache.0.get(&id) {
+        let ramp_handle = room_light
+            .map(|r| r.0.clone())
+            .unwrap_or_else(|| ramp.handle.clone());
+        let key = (id, ramp_handle.id());
+        let terrain_handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
             let ext = HmsTerrainExt {
@@ -141,14 +153,14 @@ fn upgrade_hms_terrain_materials(
                 has_accent: u32::from(hms.accent_texture.is_some()),
                 cliff_texture: hms.cliff_texture.clone(),
                 accent_texture: hms.accent_texture.clone(),
-                ramp_texture: ramp.handle.clone(),
+                ramp_texture: ramp_handle,
                 ..default()
             };
             let handle = terrains.add(HmsTerrainMaterial {
                 base: base.clone(),
                 extension: ext,
             });
-            cache.0.insert(id, handle.clone());
+            cache.0.insert(key, handle.clone());
             handle
         } else {
             continue;
