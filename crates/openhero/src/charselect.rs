@@ -1423,6 +1423,27 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `ui:<filter>`: the HUD's visible elements whose path holds the
+        // filter, with their place and size, to the log.
+        "ui" => {
+            for e in overlay.thread.inspect_ui(Some(arg.to_string())) {
+                eprintln!("ui {e:?}");
+            }
+            *until = now + 0.5;
+        }
+        // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
+        // clicks the window's terminal N.
+        "taxi" => {
+            match arg.split_once(':') {
+                Some(("pick", n)) => {
+                    if let Ok(n) = n.trim().parse() {
+                        crate::taxi::pick(n);
+                    }
+                }
+                _ => crate::taxi::use_pad_here(),
+            }
+            *until = now + 0.5;
+        }
         "quit" => {
             exit.write(AppExit::Success);
         }

@@ -1035,6 +1035,11 @@ pub(crate) fn click_target(
                             }
                             let state = if item.closed { "closed" } else { "opened" };
                             g.log.push(format!("{state} {}", item.name));
+                        } else if item.kind == play::interact::InteractableKind::Taxi {
+                            // SWTOR's taxi window (`taxi`).
+                            #[cfg(feature = "flash_hud")]
+                            crate::taxi::use_pad(item.position);
+                            g.log.push(format!("used {}", item.name));
                         } else {
                             g.log.push(format!("used {}", item.name));
                         }

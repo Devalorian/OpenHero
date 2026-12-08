@@ -48,6 +48,7 @@ pub mod sampler;
 pub mod sfx;
 pub mod skin;
 pub mod spawners;
+pub mod taxi;
 pub mod story;
 pub mod talk;
 pub mod terrain;

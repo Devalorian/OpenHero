@@ -701,6 +701,9 @@ pub(super) fn drain_hud_commands(
                     }
                 }
             }
+            // The taxi window: a terminal clicked, and the window closed.
+            ("cmdTakeTaxiRoute", Some(n)) if n >= 1.0 => crate::taxi::pick(n as u32),
+            ("hideTaxiMap", _) => crate::taxi::close(),
             // The Escape menu's Log Out.
             ("cmdLogout", _) => {
                 commands.insert_resource(crate::charselect::BackToSelect);

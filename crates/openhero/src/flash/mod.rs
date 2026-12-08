@@ -33,6 +33,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use flash_hud::HudThread;
 
 use maps::AreaMapCache;
+pub(crate) use maps::{redraw_maps, show_taxi_map};
 pub(crate) use render::change_root;
 use render::{
     FontLibrarySwf, GameUiFont, SharedHudGpuBridge, SharedRenderGpu, apply_game_ui_font,
@@ -239,7 +240,7 @@ pub(crate) struct Overlay {
     /// Last active missions pushed to `MissionTracker` / `LogWindow`.
     pub(super) last_missions: Vec<flash_hud::panels::MissionEntry>,
     /// Last area metadata pushed to `HudWorldMap`.
-    pub(super) last_map_info: flash_hud::panels::MapInfo,
+    pub(crate) last_map_info: flash_hud::panels::MapInfo,
     /// Last integer player `(x, y)` sent to `setPlayerPosition`.
     pub(super) last_pos: Option<(i32, i32)>,
     /// Last CharacterSheet summary tooltips pushed.

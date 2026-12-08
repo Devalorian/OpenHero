@@ -30,6 +30,8 @@ const FRONT_END_COMMANDS: &[&str] = &[
     "cssDelete",
     "quitgame",
     "cssShardSelect",
+    // The taxi window's close.
+    "hideTaxiMap",
 ];
 
 /// Whether the host acts on a front-end command: one of character
@@ -93,14 +95,20 @@ pub(crate) fn host_answer(name: &str, args: &[Value]) -> Option<Value> {
     }
     let set = ANSWERS.lock().ok().and_then(|slot| {
         let map = slot.as_ref()?;
-        let first = match args.first() {
+        let key = |v: Option<&Value>| match v {
             Some(Value::Number(n)) => Some(format!("{n}")),
             Some(Value::String(s)) => Some(s.clone()),
             Some(Value::Bool(b)) => Some(format!("{b}")),
             _ => None,
         };
+        let (first, second) = (key(args.first()), key(args.get(1)));
+        // `name:first:second` (`getsTaxiRoute:1:3`), then `name:first`, then
+        // the name alone.
         first
-            .and_then(|f| map.get(&format!("{name}:{f}")))
+            .as_ref()
+            .zip(second.as_ref())
+            .and_then(|(f, s)| map.get(&format!("{name}:{f}:{s}")))
+            .or_else(|| first.as_ref().and_then(|f| map.get(&format!("{name}:{f}"))))
             .or_else(|| map.get(name))
             .cloned()
     });

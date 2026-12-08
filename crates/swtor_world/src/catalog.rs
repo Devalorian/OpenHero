@@ -288,6 +288,10 @@ impl PrototypeCatalog {
                         | "dis"
                         | "world"
                         | "cdx"
+                        // Map note templates and taxi terminals: the taxi
+                        // network (`crate::taxi`).
+                        | "mpn"
+                        | "tax"
                 ) || (abilities
                     && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
                     || (node.kind() == "itm" && node.name.contains(".ilvl_0160.artifact."))
