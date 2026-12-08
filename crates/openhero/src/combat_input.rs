@@ -70,7 +70,9 @@ pub(crate) fn read_input(
         // that reads "carrick" must not also walk the arena's placeholder.
         return;
     }
-    if g.flash_prefs_open {
+    // Character select shows the character but does not play it: no keys
+    // walk or steer it, as with the HUD's preferences window open.
+    if g.flash_prefs_open || charselect::active() {
         g.mapper.release_all();
         let released = g.mapper.finish(0.0);
         act(
@@ -81,6 +83,9 @@ pub(crate) fn read_input(
             },
         );
         g.movement = (0.0, 0.0);
+        g.steer_keys = play::steer::Keys::default();
+        g.mouse_steer = false;
+        g.autorun = false;
         g.orbit = false;
         return;
     }
