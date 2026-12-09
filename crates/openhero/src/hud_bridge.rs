@@ -663,10 +663,10 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
     m.defeat = g.defeat.map(|d| hud::Defeat {
         title: "Defeated".to_string(),
         line: format!(
-            "You fell in the fight. The way back opens in {:.0} seconds.",
+            "You fell in the fight. You return to the medical center in {:.0} seconds.",
             (d.remaining(w.now) as f32 / 1000.0).ceil()
         ),
-        hint: "Space or Enter goes back now.".to_string(),
+        hint: "Enter: Return to Medical Center    H: Revive here".to_string(),
     });
     m.resource_percent = percent(me.resource.current, me.resource.max);
     m.resource_text = format!(

@@ -61,6 +61,12 @@ pub struct Tables {
     /// The install's names for the stats those rules name
     /// (`known::StatNames`, from `modStatData`).
     pub names: known::StatNames,
+    /// Weapon damage by weapon kind, quality and item level, from
+    /// `cbtWeaponPerLevelPrototype` (`known::WeaponTable`).
+    pub weapon: known::WeaponTable,
+    /// Armour ratings by weight, quality, level and slot, from
+    /// `cbtArmorPerLevel` (`known::ArmorTable`).
+    pub armor: known::ArmorTable,
 }
 
 /// What a character wears, and the ratings the whole set adds up to.
@@ -245,6 +251,17 @@ impl Tables {
             }
             _ => known::DerivedStats::default(),
         };
+        // Without the weapon table, a weapon attack keeps the share that
+        // stands in for its weapon (`PLAYER_WEAPON_SHARE`), so it is not a
+        // problem.
+        let weapon = source
+            .fields_by_name(known::WEAPON_TABLE)
+            .map(|fields| known::WeaponTable::from_fields(&fields))
+            .unwrap_or_default();
+        let armor = source
+            .fields_by_name(known::ARMOR_TABLE)
+            .map(|fields| known::ArmorTable::from_fields(&fields))
+            .unwrap_or_default();
         let names = match source.fields_by_name(known::STAT_DATA) {
             Ok(fields) => known::StatNames::from_fields(&fields),
             Err(error) => {
@@ -260,6 +277,8 @@ impl Tables {
                 rating,
                 derived,
                 names,
+                weapon,
+                armor,
             },
             problems,
         )
@@ -455,7 +474,16 @@ pub fn worked(
     level: i64,
     bonus: f32,
 ) -> Result<Worked, String> {
-    worked_with(a, tables, kind, key, level, bonus, PLAYER_WEAPON_SHARE)
+    worked_with(
+        a,
+        tables,
+        kind,
+        key,
+        level,
+        bonus,
+        PLAYER_WEAPON_SHARE,
+        None,
+    )
 }
 
 /// The standard-health share a player's weapon attack is given when its
@@ -474,8 +502,10 @@ pub const PLAYER_WEAPON_SHARE: f32 = 0.1;
 /// every enemy hit.
 pub const NPC_WEAPON_SHARE: f32 = 0.1;
 
-/// As [`worked`], with the share a weapon attack with no share of its own
-/// is given, as a fraction of its coefficient.
+/// As [`worked`], with the attacker's weapon damage, and the share a weapon
+/// attack is given in its place when no weapon is known, as a fraction of
+/// its coefficient.
+#[allow(clippy::too_many_arguments)]
 pub fn worked_with(
     a: &Ability,
     tables: &Tables,
@@ -484,12 +514,13 @@ pub fn worked_with(
     level: i64,
     bonus: f32,
     weapon_share: f32,
+    weapon: Option<known::WeaponDamage>,
 ) -> Result<Worked, String> {
     let (action, object) = match kind {
         Kind::Damage => (a.damage.first(), known::STANDARD_DAMAGE),
         Kind::Healing => (a.heal.first(), known::STANDARD_HEALING),
     };
-    let action = *action.ok_or_else(|| match kind {
+    let mut action = *action.ok_or_else(|| match kind {
         Kind::Damage => format!("{} has no direct-damage action", a.name),
         Kind::Healing => format!("{} has no healing action known yet", a.name),
     })?;
@@ -497,17 +528,31 @@ pub fn worked_with(
         .at(kind, key, level)
         .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
         as f32;
-    // A weapon attack (action 8) gives no standard-health share: its base is
-    // the weapon's own damage, which nothing reads yet. The caller says what
-    // stands in for it (see `PLAYER_WEAPON_SHARE` and `NPC_WEAPON_SHARE`).
-    let mut action = action;
+    // A weapon ability (no Force or tech spell type) adds the wielded
+    // weapon's damage, scaled by its amount modifier. A weapon attack
+    // (action 8) gives no standard-health share: with no weapon known, a
+    // share of its coefficient stands in for the weapon (see
+    // `PLAYER_WEAPON_SHARE` and `NPC_WEAPON_SHARE`).
+    let strikes_with_weapon = kind == Kind::Damage
+        && a.meta.spell_type == known::SpellType::None
+        && action.amount_modifier > -1.0;
+    let (mut weapon_min, mut weapon_max) = match (strikes_with_weapon, weapon) {
+        (true, Some(w)) => (w.min, w.max),
+        _ => (0.0, 0.0),
+    };
     if action.standard_health_min == 0.0
         && action.standard_health_max == 0.0
         && action.coefficient > 0.0
         && kind == Kind::Damage
+        && weapon_max == 0.0
     {
-        action.standard_health_min = action.coefficient * weapon_share;
-        action.standard_health_max = action.coefficient * weapon_share;
+        let stand_in = action.coefficient * weapon_share * standard_health;
+        if strikes_with_weapon {
+            (weapon_min, weapon_max) = (stand_in, stand_in);
+        } else {
+            let share = action.coefficient * weapon_share;
+            (action.standard_health_min, action.standard_health_max) = (share, share);
+        }
     }
     let at = |roll: i32| -> Centi {
         match kind {
@@ -518,6 +563,8 @@ pub fn worked_with(
                 action.amount_modifier,
                 bonus,
                 standard_health,
+                weapon_min,
+                weapon_max,
                 roll,
             ),
             Kind::Healing => sim::resolve::ability_healing(
@@ -548,6 +595,27 @@ pub fn damage(
     attacker_level: u8,
     bonus_damage: f32,
 ) -> Result<Worked, String> {
+    damage_with_weapon(
+        a,
+        tables,
+        keys,
+        attacker,
+        attacker_level,
+        bonus_damage,
+        None,
+    )
+}
+
+/// As [`damage`], with the attacker's wielded weapon's damage range.
+pub fn damage_with_weapon(
+    a: &Ability,
+    tables: &Tables,
+    keys: &Keys,
+    attacker: Attacker,
+    attacker_level: u8,
+    bonus_damage: f32,
+    weapon: Option<known::WeaponDamage>,
+) -> Result<Worked, String> {
     let share = match attacker {
         Attacker::Player => PLAYER_WEAPON_SHARE,
         Attacker::Rank(_) => NPC_WEAPON_SHARE,
@@ -560,6 +628,7 @@ pub fn damage(
         read_level(a, attacker_level),
         bonus_damage,
         share,
+        weapon,
     )
 }
 
@@ -616,6 +685,8 @@ pub struct Caster {
     pub attacker: Attacker,
     pub level: u8,
     pub bonus_damage: f32,
+    /// The wielded weapon's damage range (`Tables::weapon`), if known.
+    pub weapon: Option<known::WeaponDamage>,
 }
 
 /// The sim's own definition of an ability (`sim::AbilityDef`), built from the
@@ -733,13 +804,14 @@ pub fn definition(
         sim::Defence::Blockable
     };
     if !a.damage.is_empty() {
-        let hit = damage(
+        let hit = damage_with_weapon(
             a,
             tables,
             keys,
             caster.attacker,
             caster.level,
             caster.bonus_damage,
+            caster.weapon,
         )?;
         def.damage = (hit.min + hit.max) / 2;
     }
@@ -1349,6 +1421,7 @@ mod tests {
             attacker: Attacker::Player,
             level: 50,
             bonus_damage: 0.0,
+            weapon: None,
         }
     }
 

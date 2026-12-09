@@ -1220,3 +1220,63 @@ fn impact_quadrants_match_45_and_135_degree_splits() {
     assert_eq!(impact_quadrant(0, 270), ImpactQuadrant::LeftFlank);
     assert_eq!(impact_quadrant(0, 180), ImpactQuadrant::Rear);
 }
+
+#[test]
+fn heal_threat_is_shared_between_the_enemies_in_combat() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    let other = EntityId(3);
+    w.units.push(Unit::new(other, 50_000, [0, -300, 0], true));
+    for (id, at) in [(FOE, [0, 300, 0]), (other, [0, -300, 0])] {
+        let u = w.unit_mut(id).unwrap();
+        u.target = Some(ME);
+        u.brain = Some(ai::Brain::swtor(at, vec![], 400, 800, None));
+    }
+    w.unit_mut(ME).unwrap().hp = 1_000;
+    use_(&mut w, "t.mend");
+    // 5,000 healed: half of it as threat, split between the two enemies.
+    for id in [FOE, other] {
+        let brain = w.unit(id).unwrap().brain.as_ref().unwrap();
+        let mine = brain.threat.iter().find(|(who, _)| *who == ME).map(|t| t.1);
+        assert_eq!(mine, Some(1_250), "{id:?}");
+    }
+}
+
+#[test]
+fn leaving_combat_starts_recovery_after_a_delay() {
+    let mut w = world();
+    w.unit_mut(FOE).unwrap().target = Some(ME);
+    {
+        let me = w.unit_mut(ME).unwrap();
+        me.hp = 50_000;
+        me.resource.current = 1_000;
+        me.out_of_combat_drain = tuning::OUT_OF_COMBAT_FOCUS_DRAIN;
+    }
+    w.step(&[]);
+    assert!(w.unit(ME).unwrap().in_combat);
+    // The foe lets go: the player leaves combat once.
+    w.unit_mut(FOE).unwrap().target = None;
+    w.step(&[]);
+    assert!(w.events.contains(&Event::LeftCombat { who: ME }));
+    // Nothing comes back before the delay.
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS - 2 * TICK);
+    assert_eq!(w.unit(ME).unwrap().hp, 50_000);
+    assert_eq!(w.unit(ME).unwrap().resource.current, 1_000);
+    // Then 2% of 100,000 a second, and Focus drains 0.4 a second.
+    run(&mut w, 2 * TICK + 1_000);
+    let me = w.unit(ME).unwrap();
+    assert!((51_900..=52_100).contains(&me.hp), "{}", me.hp);
+    assert!(
+        (955..=965).contains(&me.resource.current),
+        "{}",
+        me.resource.current
+    );
+}

@@ -29,6 +29,7 @@ pub mod defeat;
 pub mod demo;
 pub mod quests;
 pub mod resolve;
+pub mod tuning;
 
 use play::{AbilityId, Aim, EntityId, Intent};
 use resolve::{Attack, DamageType, Outcome, Rng, Stats, Strike};
@@ -402,6 +403,14 @@ pub struct Unit {
     pub cast_pushbacks: u8,
     /// Tank stance flag (`2.5x` threat generation).
     pub tank_stance: bool,
+    /// Whether an enemy is fighting the unit, as of the last step.
+    pub in_combat: bool,
+    /// When the unit last left combat, for out-of-combat recovery.
+    pub left_combat_at: Ms,
+    /// What its resource loses each second out of combat, in hundredths:
+    /// Focus and Rage drain away (`tuning::OUT_OF_COMBAT_FOCUS_DRAIN`);
+    /// 0 for a pool that refills by itself.
+    pub out_of_combat_drain: Centi,
 }
 
 impl Unit {
@@ -439,6 +448,9 @@ impl Unit {
             cast_origin: None,
             cast_pushbacks: 0,
             tank_stance: false,
+            in_combat: false,
+            left_combat_at: 0,
+            out_of_combat_drain: 0,
         }
     }
     pub fn alive(&self) -> bool {
@@ -590,6 +602,10 @@ pub enum Event {
         who: EntityId,
         in_cover: bool,
     },
+    /// No enemy is fighting the unit any more.
+    LeftCombat {
+        who: EntityId,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -732,6 +748,45 @@ impl World {
         }
         self.tick_periodics(now);
         self.buffs.advance(now);
+        self.track_combat(now);
+    }
+
+    /// Who is in combat now, and out-of-combat recovery for the rest: a
+    /// player (no brain, not hostile) gets health back, and Focus or Rage
+    /// drains, once `tuning::OUT_OF_COMBAT_DELAY_MS` have passed since the
+    /// last enemy let go.
+    fn track_combat(&mut self, now: Ms) {
+        let engaged: Vec<bool> = self
+            .units
+            .iter()
+            .map(|u| u.alive() && self.in_combat(u.id))
+            .collect();
+        let mut left = Vec::new();
+        for (u, engaged) in self.units.iter_mut().zip(engaged) {
+            if u.in_combat && !engaged {
+                u.left_combat_at = now;
+                left.push(u.id);
+            }
+            u.in_combat = engaged;
+            if engaged || !u.alive() || u.brain.is_some() || u.hostile {
+                continue;
+            }
+            if now.saturating_sub(u.left_combat_at) < tuning::OUT_OF_COMBAT_DELAY_MS {
+                continue;
+            }
+            if u.hp < u.max_hp {
+                let gain =
+                    u.max_hp * tuning::OUT_OF_COMBAT_HEALTH_PER_MILLE * TICK as i64 / 1_000_000;
+                u.hp = (u.hp + gain.max(1)).min(u.max_hp);
+            }
+            if u.out_of_combat_drain > 0 && u.resource.current > 0 {
+                let loss = (u.out_of_combat_drain * TICK as i64 / 1_000).max(1);
+                u.resource.current = (u.resource.current - loss).max(0);
+            }
+        }
+        for who in left {
+            self.events.push(Event::LeftCombat { who });
+        }
     }
 
     /// Whether `who` is currently engaged in combat with any living opposing unit.
@@ -854,11 +909,18 @@ impl World {
         }
         let by_hostile = self.unit(by).map(|u| u.hostile);
         let Some(by_hostile) = by_hostile else { return };
-        let threat = amount / 2;
+        // SWTOR: a heal makes half its healing in threat, shared evenly
+        // between every enemy in combat, not given whole to each.
+        let engaged = |u: &Unit| {
+            u.alive() && u.hostile != by_hostile && u.target.is_some() && u.brain.is_some()
+        };
+        let enemies = self.units.iter().filter(|u| engaged(u)).count() as i64;
+        if enemies == 0 {
+            return;
+        }
+        let threat = amount / 2 / enemies;
         for u in &mut self.units {
-            if u.alive()
-                && u.hostile != by_hostile
-                && u.target.is_some()
+            if engaged(u)
                 && let Some(brain) = &mut u.brain
             {
                 brain.add_threat(by, threat);

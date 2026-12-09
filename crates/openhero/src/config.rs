@@ -600,6 +600,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         respawn: vec![],
         defeat: None,
         return_to,
+        med_centers: vec![],
         orbit: false,
         mouse_steer: false,
         mouse_run: false,

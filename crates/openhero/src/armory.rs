@@ -973,9 +973,10 @@ pub(crate) fn prepare_arm(
                     log.push(format!("abilities: {record}: {problem}"));
                 }
                 log.push(format!(
-                    "abilities: {record}: level {}, {} health",
+                    "abilities: {record}: level {}, {} health, armour {}%",
                     fight.level,
-                    fight.max_hp / 100
+                    fight.max_hp / 100,
+                    fight.armour as f32 / 10.0
                 ));
                 foes.insert(record.to_string(), (fight, (aggro * 100.0) as i32));
             }
@@ -2822,6 +2823,7 @@ pub(crate) fn arm_area_enemies(
                     unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
                     unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
                 }
+                unit.stats.armour = spec.fight.armour;
                 unit.speed = 12;
                 let aggro_group = pending.group_for(spawner.encounter_instance);
                 let mut brain = sim::ai::Brain::swtor(
@@ -3162,6 +3164,11 @@ pub(crate) fn arm_player(
                 swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
             }
         };
+        // Focus and Rage drain away out of combat; the other pools refill.
+        me.out_of_combat_drain = match class.resource {
+            swtor_world::arsenal::Resource::Focus => sim::tuning::OUT_OF_COMBAT_FOCUS_DRAIN,
+            _ => 0,
+        };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
         .abilities
@@ -3236,6 +3243,7 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
             let group = u.brain.as_ref().and_then(|b| b.aggro_group);
             u.max_hp = health;
             u.hp = health;
+            u.stats.armour = fight.armour;
             let mut brain = sim::ai::Brain::swtor(
                 home,
                 kit.bar.clone(),

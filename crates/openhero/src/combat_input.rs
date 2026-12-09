@@ -2305,6 +2305,7 @@ pub(crate) fn step(
                 who.0,
                 if in_cover { "took cover" } else { "left cover" }
             ),
+            Event::LeftCombat { who } => format!("#{} left combat", who.0),
             Event::Slowed {
                 who,
                 ability,
@@ -2358,12 +2359,28 @@ pub(crate) fn step(
         };
         g.log.push(line);
     }
-    // A defeated player waits out the countdown, or takes the way back at
-    // once with a key.
+    // A defeated player chooses as SWTOR's revive window offers: the
+    // nearest medical center (Space or Enter, or when the countdown ends),
+    // or reviving where they fell (H).
     {
-        let pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
-        if sim::defeat::tick(&mut g.world, &mut g.defeat, pressed) {
-            g.log.push("you came back at the way in".to_string());
+        let choice = if keys.just_pressed(KeyCode::KeyH) {
+            Some(sim::defeat::Choice::Here)
+        } else if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) {
+            Some(sim::defeat::Choice::MedicalCenter)
+        } else {
+            None
+        };
+        if let Some(d) = g.defeat.as_mut()
+            && let Some(fell_at) = g.world.unit(d.who).map(|u| u.position)
+            && let Some(center) = sim::defeat::nearest_medical_center(&g.med_centers, fell_at)
+        {
+            d.return_to = center;
+        }
+        if sim::defeat::tick_choice(&mut g.world, &mut g.defeat, choice) {
+            g.log.push(match choice {
+                Some(sim::defeat::Choice::Here) => "you revived where you fell".to_string(),
+                _ => "you came back at the medical center".to_string(),
+            });
             g.repeat.release();
             g.queued.clear();
         }

@@ -904,6 +904,178 @@ pub struct ShieldTier {
     pub force_absorb: f32,
 }
 
+/// The weapon table, `cbtWeaponPerLevelPrototype`: for each weapon kind
+/// (the `ref` an item's `cbtWeaponSpec` names), each item quality (1 the
+/// lowest) and each item level, the weapon's damage range and the rating it
+/// adds. Stat 13 is `cbtDamageMin` and 12 `cbtDamageMax`, as `modStatData`
+/// names them; 158 and 161 are its Force and tech power.
+pub const WEAPON_TABLE: &str = "cbtWeaponPerLevelPrototype";
+pub const WEAPON_TABLE_MAP: u64 = 0x4000_0027_8630_6132;
+pub const STAT_DAMAGE_MAX: i64 = 12;
+pub const STAT_DAMAGE_MIN: i64 = 13;
+
+/// One weapon's damage at one item level: the range a hit with it rolls.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeaponDamage {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// The install's weapon damage by kind, quality and item level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeaponTable {
+    /// Weapon kind, then quality, then (level, damage) sorted by level.
+    pub by_spec: Vec<(u64, Vec<(i64, Vec<(i64, WeaponDamage)>)>)>,
+}
+
+impl WeaponTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == WEAPON_TABLE_MAP) else {
+            return WeaponTable::default();
+        };
+        let Value::Map(specs) = &field.value else {
+            return WeaponTable::default();
+        };
+        let float = |v: &Value| match v {
+            Value::Float(x) => Some(*x),
+            Value::Int(x) => Some(*x as f32),
+            _ => None,
+        };
+        let mut by_spec = Vec::new();
+        for (spec, qualities) in specs {
+            let (Some(spec), Value::Map(qualities)) = (ref_id(spec), qualities) else {
+                continue;
+            };
+            let mut by_quality = Vec::new();
+            for (quality, levels) in qualities {
+                let (Some(quality), Value::Map(levels)) = (int_value(quality), levels) else {
+                    continue;
+                };
+                let mut rows = Vec::new();
+                for (level, stats) in levels {
+                    let (Some(level), Value::Map(stats)) = (int_value(level), stats) else {
+                        continue;
+                    };
+                    let stat = |id: i64| {
+                        stats
+                            .iter()
+                            .find(|(k, _)| int_value(k) == Some(id))
+                            .and_then(|(_, v)| float(v))
+                    };
+                    if let (Some(min), Some(max)) = (stat(STAT_DAMAGE_MIN), stat(STAT_DAMAGE_MAX)) {
+                        rows.push((level, WeaponDamage { min, max }));
+                    }
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                by_quality.push((quality, rows));
+            }
+            by_quality.sort_by_key(|(quality, _)| *quality);
+            by_spec.push((spec, by_quality));
+        }
+        by_spec.sort_by_key(|(spec, _)| *spec);
+        WeaponTable { by_spec }
+    }
+
+    /// A weapon's damage at `level`, or at the highest level below it the
+    /// table holds; the nearest quality at or below `quality` when that one
+    /// is missing.
+    pub fn damage(&self, spec: u64, quality: i64, level: i64) -> Option<WeaponDamage> {
+        let qualities = &self.by_spec.iter().find(|(s, _)| *s == spec)?.1;
+        let rows = qualities
+            .iter()
+            .filter(|(q, _)| *q <= quality.max(1))
+            .max_by_key(|(q, _)| *q)
+            .or_else(|| qualities.first())
+            .map(|(_, rows)| rows)?;
+        rows.iter()
+            .filter(|(l, _)| *l <= level.max(1))
+            .max_by_key(|(l, _)| *l)
+            .or_else(|| rows.first())
+            .map(|(_, d)| *d)
+    }
+}
+
+/// The armour table, `cbtArmorPerLevel`: for each armour weight, each item
+/// quality and each item level, the armour rating each slot's piece gives.
+/// Its four weights rank light < medium < heavy, the heavy one twice (their
+/// numbers agree); the slots are the item slot ids gear names in
+/// `itmSlotTypes`.
+pub const ARMOR_TABLE: &str = "cbtArmorPerLevel";
+pub const ARMOR_TABLE_MAP: u64 = 0x4000_0048_a2f9_99a8;
+pub const ARMOR_LIGHT: i64 = 5_763_611_092_890_301_551;
+pub const ARMOR_MEDIUM: i64 = 589_686_270_506_543_030;
+pub const ARMOR_HEAVY: i64 = 1_138_086_775_958_122_321;
+/// The seven armour slots, as an armour set's items name them: wrists,
+/// waist, chest, head, feet, hands and legs.
+pub const ARMOR_SLOTS: [i64; 7] = [5, 6, 7, 9, 10, 11, 13];
+
+/// The install's armour ratings by weight, quality, level and slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArmorTable {
+    /// Weight, then quality, then (level, (slot, rating) pairs) by level.
+    pub by_weight: Vec<(i64, Vec<(i64, Vec<(i64, Vec<(i64, i64)>)>)>)>,
+}
+
+impl ArmorTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == ARMOR_TABLE_MAP) else {
+            return ArmorTable::default();
+        };
+        let Value::Map(weights) = &field.value else {
+            return ArmorTable::default();
+        };
+        let mut by_weight = Vec::new();
+        for (weight, qualities) in weights {
+            let (Some(weight), Value::Map(qualities)) = (int_value(weight), qualities) else {
+                continue;
+            };
+            let mut by_quality = Vec::new();
+            for (quality, levels) in qualities {
+                let (Some(quality), Value::Map(levels)) = (int_value(quality), levels) else {
+                    continue;
+                };
+                let mut rows = Vec::new();
+                for (level, slots) in levels {
+                    let (Some(level), Value::Map(slots)) = (int_value(level), slots) else {
+                        continue;
+                    };
+                    let slots: Vec<(i64, i64)> = slots
+                        .iter()
+                        .filter_map(|(s, r)| Some((int_value(s)?, int_value(r)?)))
+                        .collect();
+                    rows.push((level, slots));
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                by_quality.push((quality, rows));
+            }
+            by_quality.sort_by_key(|(quality, _)| *quality);
+            by_weight.push((weight, by_quality));
+        }
+        by_weight.sort_by_key(|(weight, _)| *weight);
+        ArmorTable { by_weight }
+    }
+
+    /// A whole armour set's rating: the seven armour slots summed, at
+    /// `level` or the highest level below it the table holds.
+    pub fn set_rating(&self, weight: i64, quality: i64, level: i64) -> Option<i64> {
+        let qualities = &self.by_weight.iter().find(|(w, _)| *w == weight)?.1;
+        let rows = &qualities.iter().find(|(q, _)| *q == quality)?.1;
+        let slots = &rows
+            .iter()
+            .filter(|(l, _)| *l <= level.max(1))
+            .max_by_key(|(l, _)| *l)
+            .or_else(|| rows.first())?
+            .1;
+        Some(
+            slots
+                .iter()
+                .filter(|(slot, _)| ARMOR_SLOTS.contains(slot))
+                .map(|(_, rating)| *rating)
+                .sum(),
+        )
+    }
+}
+
 /// The install's names for stats, from `modStatData`'s dotted map.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatNames {
@@ -1346,6 +1518,91 @@ impl DerivedStats {
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    #[test]
+    fn the_armor_table_sums_a_whole_set() {
+        let slots = |base: i64| {
+            Value::Map(
+                (1..=40)
+                    .filter(|s| [5, 6, 7, 9, 10, 11, 13, 14, 40].contains(s))
+                    .map(|s| (Value::Enum(s), Value::Int(base + s)))
+                    .collect(),
+            )
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: ARMOR_TABLE_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(ARMOR_MEDIUM),
+                    Value::Map(vec![(
+                        Value::Enum(3),
+                        Value::Map(vec![
+                            (Value::Int(1), slots(0)),
+                            (Value::Int(50), slots(100)),
+                        ]),
+                    )]),
+                )]),
+            }],
+        };
+        let t = ArmorTable::from_fields(&f);
+        // 5 + 6 + 7 + 9 + 10 + 11 + 13: slots 14 and 40 are not armour.
+        assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 1), Some(61));
+        assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 60), Some(761));
+        assert_eq!(t.set_rating(ARMOR_HEAVY, 3, 60), None);
+    }
+
+    #[test]
+    fn the_weapon_table_reads_damage_by_kind_quality_and_level() {
+        let row = |min: f32, max: f32| {
+            Value::Map(vec![
+                (Value::Enum(STAT_DAMAGE_MAX), Value::Float(max)),
+                (Value::Enum(STAT_DAMAGE_MIN), Value::Float(min)),
+                (Value::Enum(158), Value::Float(42.0)),
+            ])
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: WEAPON_TABLE_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Ref(0xe000_34eb_16dd_a0f6),
+                    Value::Map(vec![
+                        (
+                            Value::Enum(1),
+                            Value::Map(vec![
+                                (Value::Int(1), row(22.0, 34.0)),
+                                (Value::Int(10), row(60.0, 90.0)),
+                            ]),
+                        ),
+                        (
+                            Value::Enum(3),
+                            Value::Map(vec![(Value::Int(1), row(49.0, 60.0))]),
+                        ),
+                    ]),
+                )]),
+            }],
+        };
+        let t = WeaponTable::from_fields(&f);
+        let saber = 0xe000_34eb_16dd_a0f6;
+        assert_eq!(
+            t.damage(saber, 1, 1),
+            Some(WeaponDamage {
+                min: 22.0,
+                max: 34.0
+            })
+        );
+        // Between levels the row below is read; a missing quality falls to
+        // the nearest one under it.
+        assert_eq!(t.damage(saber, 1, 15).map(|d| d.max), Some(90.0));
+        assert_eq!(t.damage(saber, 2, 1).map(|d| d.min), Some(22.0));
+        assert_eq!(t.damage(saber, 5, 1).map(|d| d.min), Some(49.0));
+        assert_eq!(t.damage(1, 1, 1), None, "an unknown weapon kind");
+    }
 
     #[test]
     fn the_shield_table_reads_its_tiers() {

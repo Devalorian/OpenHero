@@ -1621,6 +1621,23 @@ pub(crate) fn show_area(
                 usize,
                 std::sync::Arc<swtor_world::placeables::PathLoop>,
             > = std::collections::HashMap::new();
+            // The medical centers a defeated player can return to: each
+            // planet's `spn.location.<planet>.medcenter.med_*` spawners, not
+            // their medic droids.
+            game.med_centers = spawner_list
+                .as_ref()
+                .map(|spawners| {
+                    spawners
+                        .iter()
+                        .filter(|s| {
+                            s.fqn.contains(".medcenter.") && !s.fqn.ends_with("_medic_droid")
+                        })
+                        .map(|s| {
+                            viewer::from_bevy(Vec3::from(s.position)).map(|x| x.round() as i32)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             if let Ok(spawners) = &spawner_list {
                 commands.insert_resource(viewer::AreaPropSpawners(
                     spawners

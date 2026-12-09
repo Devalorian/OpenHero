@@ -72,6 +72,9 @@ pub struct Stats {
     pub absorb: i32,
     /// Share of kinetic and energy damage removed by armour.
     pub armour: i32,
+    /// Chance that a weapon attack on it only glances
+    /// (`rtg.glance_chance`): no critical, and `tuning::GLANCE_CUT` less.
+    pub glance: i32,
     /// What abilities add on top of their standard-health share.
     pub bonus_damage: Centi,
     /// The same for heals.
@@ -90,6 +93,7 @@ impl Stats {
         shield: 0,
         absorb: 0,
         armour: 0,
+        glance: 0,
         bonus_damage: 0,
         bonus_healing: 0,
     };
@@ -110,6 +114,7 @@ impl Stats {
         shield: 0,
         absorb: 0,
         armour: 0,
+        glance: 0,
         bonus_damage: 0,
         bonus_healing: 0,
     };
@@ -133,12 +138,15 @@ pub fn armour_reduction(rating: i64, level: i64) -> i32 {
 
 /// An ability's direct damage before the attack roll, from its numbers in
 /// the game's data (`fmt_swtor::gom::known::Damage`): the commonly cited
-/// formula, (coefficient x bonus damage + standard-health share x standard
-/// health) x (1 + amount modifier), where a modifier of -1 or below leaves
-/// the share unscaled. Standard health is a per-level table and
-/// bonus damage comes from the attacker's stats. `roll` picks between the
-/// share's minimum and maximum, 0..=1000. [verify] the formula and its
-/// rounding against the game.
+/// formula, coefficient x bonus damage + standard-health share x standard
+/// health + (1 + amount modifier) x weapon damage. The amount modifier
+/// scales the weapon's part only, and at -1 or below removes it. Standard
+/// health is a per-level table, bonus damage comes from the attacker's
+/// stats and the weapon's damage from the weapon table
+/// (`cbtWeaponPerLevelPrototype`); `weapon_min..weapon_max` is 0 for an
+/// ability that strikes with no weapon. `roll` picks between each range's
+/// minimum and maximum, 0..=1000. [verify] the rounding against the game.
+#[allow(clippy::too_many_arguments)]
 pub fn ability_damage(
     coefficient: f32,
     standard_health_min: f32,
@@ -146,20 +154,20 @@ pub fn ability_damage(
     amount_modifier: f32,
     bonus_damage: f32,
     standard_health: f32,
+    weapon_min: f32,
+    weapon_max: f32,
     roll: i32,
 ) -> Centi {
-    let share = standard_health_min
-        + (standard_health_max - standard_health_min) * (roll.clamp(0, 1000) as f32 / 1000.0);
-    // The amount modifier scales the weapon's own damage. At -1 or below it
-    // removes the weapon's part entirely: NPC attacks are written that way
-    // (Hilt Strike and Rifle Shot carry -1 with a standard-health share),
-    // and their damage is then the share alone, unscaled.
-    let scale = if amount_modifier <= -1.0 {
-        1.0
+    let t = roll.clamp(0, 1000) as f32 / 1000.0;
+    let share = standard_health_min + (standard_health_max - standard_health_min) * t;
+    // NPC attacks carry -1 with a standard-health share (Hilt Strike, Rifle
+    // Shot): no weapon part, the share alone.
+    let weapon = if amount_modifier <= -1.0 {
+        0.0
     } else {
-        1.0 + amount_modifier
+        (1.0 + amount_modifier) * (weapon_min + (weapon_max - weapon_min) * t)
     };
-    let raw = (coefficient * bonus_damage + share * standard_health) * scale;
+    let raw = coefficient * bonus_damage + share * standard_health + weapon;
     (raw * 100.0).round() as Centi
 }
 
@@ -170,13 +178,26 @@ mod ability_damage_tests {
     #[test]
     fn an_amount_modifier_of_minus_one_keeps_the_share() {
         // Hilt Strike: coefficient 1, share 0.09..0.115, modifier -1.
-        let low = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 0);
-        let high = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 1000);
-        assert_eq!((low, high), (90_000, 115_000));
-        // Slash: modifier 0.08 scales the whole hit.
+        let low = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 500.0, 900.0, 0);
+        let high = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 500.0, 900.0, 1000);
+        assert_eq!((low, high), (90_000, 115_000), "-1 drops the weapon");
+    }
+
+    #[test]
+    fn the_amount_modifier_scales_only_the_weapon() {
+        // Slash: share 0.1 of 10,000 and a 100..200 weapon at +8%.
         assert_eq!(
-            ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 0),
-            108_000
+            ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 100.0, 200.0, 0),
+            100_000 + 10_800
+        );
+        assert_eq!(
+            ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 100.0, 200.0, 1000),
+            100_000 + 21_600
+        );
+        // Bonus damage is never scaled by it.
+        assert_eq!(
+            ability_damage(1.0, 0.0, 0.0, -0.5, 1_000.0, 10_000.0, 100.0, 100.0, 0),
+            100_000 + 5_000
         );
     }
 }
@@ -212,6 +233,7 @@ pub fn stats_from_sheet(sheet: &swtor_prep::stats::Sheet) -> Stats {
         shield: per_mille(sheet.shield_percent),
         absorb: per_mille(sheet.absorb_percent),
         armour: per_mille(sheet.damage_reduction_percent),
+        glance: 0,
         bonus_damage: (sheet.bonus_damage * 100.0).round() as Centi,
         bonus_healing: (sheet.bonus_healing * 100.0).round() as Centi,
     }
@@ -315,8 +337,13 @@ pub fn resolve(s: Strike, attacker: &Stats, target: &Stats, rng: &mut Rng) -> Ou
             };
         }
     }
-    let critical = s.can_crit && rng.chance(attacker.crit);
+    // A weapon blow can glance off: it cannot crit, and it loses a share.
+    let glanced = s.attack.is_weapon() && !s.periodic && rng.chance(target.glance);
+    let critical = !glanced && s.can_crit && rng.chance(attacker.crit);
     let mut amount = s.damage;
+    if glanced {
+        amount -= amount * crate::tuning::GLANCE_CUT as i64 / 1000;
+    }
     if critical {
         amount += amount * attacker.surge as i64 / 1000;
     }
@@ -460,6 +487,43 @@ mod tests {
     }
 
     #[test]
+    fn a_glancing_blow_never_crits_and_loses_a_share() {
+        let mut rng = Rng(5);
+        let always = Stats {
+            crit: 1000,
+            ..Stats::PLAYER
+        };
+        let slippery = Stats {
+            defence: 0,
+            glance: 1000,
+            ..Stats::PLAYER
+        };
+        let blow = Strike {
+            attack: Attack::Melee,
+            damage: 1000,
+            can_crit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(blow, &always, &slippery, &mut rng),
+            Outcome::Hit {
+                amount: 1000 - crate::tuning::GLANCE_CUT as i64,
+                critical: false,
+                shielded: false
+            }
+        );
+        // Force and tech attacks never glance.
+        let force = Strike {
+            attack: Attack::Force,
+            ..blow
+        };
+        assert!(matches!(
+            resolve(force, &always, &slippery, &mut rng),
+            Outcome::Hit { critical: true, .. }
+        ));
+    }
+
+    #[test]
     fn periodic_ticks_never_miss() {
         let mut rng = Rng(9);
         let s = Strike {
@@ -487,13 +551,14 @@ mod tests {
 
     #[test]
     fn ability_damage_formula() {
-        // 1.87 x 1000 bonus + 0.167..0.207 of 10000 standard health, +1%.
+        // 1.87 x 1000 bonus + 0.167..0.207 of 10000 standard health.
+        // 1,870 + 1,670, no weapon.
         assert_eq!(
-            ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0),
-            357_540
+            ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0.0, 0.0, 0),
+            354_000
         );
-        let low = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0);
-        let high = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 1000);
+        let low = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0.0, 0.0, 0);
+        let high = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0.0, 0.0, 1000);
         assert!(high > low);
     }
 

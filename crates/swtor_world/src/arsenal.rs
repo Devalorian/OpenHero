@@ -229,6 +229,28 @@ impl ClassKit {
     }
 }
 
+/// The item quality the player's weapon is read at in the weapon table
+/// (`cbtWeaponPerLevelPrototype`, 1 the lowest): premium, the green gear a
+/// character levels in. Our choice; the item level is the character's.
+pub const PLAYER_WEAPON_QUALITY: i64 = 3;
+
+impl Weapon {
+    /// The weapon kind the install's weapon items name in `cbtWeaponSpec`,
+    /// which keys the weapon table: read from the items themselves (a
+    /// `mainhand_lightsaber` names the first, a `mainhand_polesaber` the
+    /// second, and so on). The main hand only.
+    pub fn spec(self) -> u64 {
+        match self {
+            Weapon::Lightsaber | Weapon::DualLightsabers => 0xe000_34eb_16dd_a0f6,
+            Weapon::DoubleBladedLightsaber => 0xe000_0360_0e8d_d7f9,
+            Weapon::BlasterRifle => 0xe000_230f_1541_7122,
+            Weapon::AssaultCannon => 0xe000_8b25_34d9_50e1,
+            Weapon::SniperRifle => 0xe000_28a8_c471_f254,
+            Weapon::BlasterPistol | Weapon::DualBlasterPistols => 0xe000_2aab_e8b7_0fa9,
+        }
+    }
+}
+
 /// The weapon a loadout fights with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weapon {
@@ -519,6 +541,11 @@ pub fn player_kit(
         attacker: Attacker::Player,
         level: practice.level,
         bonus_damage: 0.0,
+        weapon: tables.weapon.damage(
+            kit.weapon.spec(),
+            PLAYER_WEAPON_QUALITY,
+            i64::from(practice.level),
+        ),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
     out.problems.extend(
@@ -660,6 +687,10 @@ pub struct NpcFight {
     pub rank: NpcRank,
     pub level: u8,
     pub max_hp: Centi,
+    /// Its armour's damage reduction against an attacker of its own level,
+    /// per mille: a whole set at `sim::tuning::NPC_ARMOUR_WEIGHT` (0 without
+    /// the armour table).
+    pub armour: i32,
 }
 
 /// The level an NPC fights at: the highest level its record names, its
@@ -715,6 +746,7 @@ pub fn npc_fight(
         attacker: Attacker::Rank(rank),
         level,
         bonus_damage: 0.0,
+        weapon: None,
     };
     // An NPC with no ability package (a civilian, a creature) still fights
     // with the generic NPC basic attack added below.
@@ -796,11 +828,22 @@ pub fn npc_fight(
         }
     }
     let max_hp = npc_health(tables, keys, practice, level, rank);
+    let armour = tables
+        .armor
+        .set_rating(
+            sim::tuning::NPC_ARMOUR_WEIGHT,
+            sim::tuning::NPC_ARMOUR_QUALITY,
+            i64::from(level),
+        )
+        .map_or(0, |rating| {
+            sim::resolve::armour_reduction(rating, i64::from(level))
+        });
     NpcFight {
         kit: out,
         rank,
         level,
         max_hp,
+        armour,
     }
 }
 
@@ -890,6 +933,8 @@ mod tests {
             rating: Default::default(),
             derived: Default::default(),
             names: Default::default(),
+            weapon: Default::default(),
+            armor: Default::default(),
         };
         let (practice, keys) = (Practice::default(), Keys::default());
         // The standard rank takes the whole row, a strong one 310% of it.
