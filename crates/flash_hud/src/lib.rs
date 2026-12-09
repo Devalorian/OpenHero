@@ -491,7 +491,10 @@ impl FlashHud {
         }
         self.stage = match self.stage {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
-            Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
+            // One tick is one frame of a 30 fps movie, so this waits five
+            // frames for the layouts. It was counted in ticks when the HUD
+            // ticked at 62.5 Hz.
+            Stage::Settling(n) if n >= SETTLE_FRAMES => {
                 if let Ok(mut player) = self.player.lock() {
                     let already_ready = self.custom_functions_ready;
                     let mut ready_now = already_ready;

@@ -798,12 +798,12 @@ fn run(
         let elapsed = now - last_tick;
         // Ruffle already paces the movie's frames against the rate in its
         // header, so ticking faster than that only repeats the harness around
-        // them. During loading/settling the thread ticks at once; once Ready
-        // it ticks when the movie's next frame is due, at most 30 times a
-        // second, and at once for a discrete event so high-frequency
-        // Mouse::Move events do not saturate ActionScript.
+        // them. The thread ticks when the movie's next frame is due, at most
+        // 30 times a second, in every stage including loading, and at once
+        // for a discrete event so high-frequency Mouse::Move events do not
+        // saturate ActionScript.
         let tick_gap = next_tick_gap(hud.time_til_next_frame());
-        if hud.stage() != Stage::Ready || discrete_event || elapsed >= tick_gap {
+        if discrete_event || elapsed >= tick_gap {
             // A long stall, such as a debugger pause, is not replayed in full.
             let dt = elapsed.min(Duration::from_millis(250));
             last_tick = now;
@@ -983,15 +983,15 @@ fn run(
             window_start = Instant::now();
         }
 
-        // While Ready, wait for the next tick, waking early on any command.
-        if hud.stage() == Stage::Ready {
-            let wait = tick_gap.saturating_sub(last_tick.elapsed());
-            if wait > Duration::from_millis(1) {
-                match commands.recv_timeout(wait) {
-                    Ok(cmd) => queued_cmd = Some(cmd),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+        // Wait for the next tick in every stage, waking early on any command.
+        // A loading movie used to spin here with no sleep at all, competing
+        // for a core with the area loaders; it advances on its own frames now.
+        let wait = tick_gap.saturating_sub(last_tick.elapsed());
+        if wait > Duration::from_millis(1) {
+            match commands.recv_timeout(wait) {
+                Ok(cmd) => queued_cmd = Some(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
