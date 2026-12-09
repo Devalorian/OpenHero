@@ -320,6 +320,7 @@ pub(super) fn escape(
         return;
     }
     let targeted = g.soft.current.is_some()
+        || g.picked_npc.is_some()
         || g.world
             .unit(sim::demo::PLAYER)
             .is_some_and(|u| u.target.is_some());

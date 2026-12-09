@@ -1448,6 +1448,23 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `pick`: targets what the hover pointer is over, as a click does.
+        "pick" => {
+            if let Some(g) = game.as_mut() {
+                match crate::combat_input::hovered() {
+                    Some(crate::combat_input::Pick::Npc(i)) => {
+                        g.picked_npc = Some(i);
+                        g.queued.push(play::Intent::SetTarget(None));
+                    }
+                    Some(crate::combat_input::Pick::Unit(id)) => {
+                        g.picked_npc = None;
+                        g.queued.push(play::Intent::SetTarget(Some(id)));
+                    }
+                    _ => {}
+                }
+            }
+            *until = now + 0.5;
+        }
         // `keypress:KeyZ`: a key pressed and let go in the game, through
         // the player's key bindings (Bevy's key names). Escape reaches the
         // HUD's movie too, as a real one does.

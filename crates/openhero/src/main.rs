@@ -134,6 +134,7 @@ mod loading_screen;
 mod perf;
 mod scene_setup;
 mod sit;
+mod target_ring;
 #[cfg(feature = "flash_hud")]
 mod taxi;
 
@@ -558,6 +559,7 @@ fn main() {
     )
     .add_systems(Startup, cursor_art::setup)
     .add_plugins(hover_glow::HoverGlowPlugin)
+    .add_plugins(target_ring::TargetRingPlugin)
     .add_systems(Update, sit::sit.after(read_input).before(sync))
     .add_systems(
         Update,
