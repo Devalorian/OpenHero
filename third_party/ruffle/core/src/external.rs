@@ -1880,6 +1880,45 @@ pub fn sync_nameplate(
         let _ = np.set(applied_k, Avm1Value::Bool(true), &mut activation);
     }
 
+    // Health through the plate's own `setMaxHealth`/`setHealth`, which draw
+    // its bar under the name (SWTOR shows it at full health too, its own
+    // `m_alwaysShowHP`); out of a thousand, as the ratio is all there is.
+    if loaded {
+        let hp = (health_ratio.clamp(0.0, 1.0) * 1000.0).round();
+        let shown_hp_k = AvmString::new_utf8(activation.gc(), "__oh_hp");
+        let shown_hp = np
+            .get(shown_hp_k, &mut activation)
+            .ok()
+            .and_then(|v| match v {
+                Avm1Value::Number(n) => Some(n),
+                _ => None,
+            });
+        if shown_hp != Some(hp) {
+            for (method, value) in [
+                ("setAlwaysShowHP", Avm1Value::Bool(true)),
+                ("setMaxHealth", Avm1Value::Number(1000.0)),
+                ("setHealth", Avm1Value::Number(hp)),
+            ] {
+                let k = AvmString::new_utf8(activation.gc(), method);
+                let _ = np.call_method(
+                    k,
+                    &[value],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            // The bar's place under the name is laid out with it shown.
+            let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
+            let _ = np.call_method(
+                layout_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = np.set(shown_hp_k, Avm1Value::Number(hp), &mut activation);
+        }
+    }
+
     let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
     let mc = np
         .call_method(
@@ -1954,6 +1993,19 @@ pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
         &mut activation,
         crate::avm1::ExecutionReason::Special,
     );
+    // `NameplateLoader.destroyNameplate` only puts the plate to sleep: its
+    // clip stays on the stage, drawn where it last stood. Take it off.
+    if let Some(mc) = avm1_get_obj(&mut activation, np, "m_movieClip") {
+        let vis_k = AvmString::new_utf8(activation.gc(), "_visible");
+        let _ = mc.set(vis_k, Avm1Value::Bool(false), &mut activation);
+        let remove_k = AvmString::new_utf8(activation.gc(), "removeMovieClip");
+        let _ = mc.call_method(
+            remove_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
     let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
     let destroyed_on_root = root_obj
         .get(destroy_k, &mut activation)

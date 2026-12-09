@@ -182,6 +182,11 @@ pub struct EditTextData<'gc> {
     /// apply.
     autosize: Cell<AutoSizeMode>,
 
+    /// Scaleform's `verticalAutoSize`: which edge an autosized field keeps
+    /// when its height changes, 0 the top (Flash's own way), 1 the centre,
+    /// 2 the bottom (a nameplate's name grows up from its health bar).
+    vertical_anchor: Cell<u8>,
+
     /// Indicates if the text is scrollable using the mouse wheel.
     mouse_wheel_enabled: Cell<bool>,
 
@@ -341,6 +346,7 @@ impl<'gc> EditText<'gc> {
                 bounds: Cell::new(*swf_tag.bounds()),
                 autosize_lazy_bounds: Cell::new(None),
                 autosize: Cell::new(autosize),
+                vertical_anchor: Cell::new(0),
                 variable: Lock::new(variable),
                 bound_display_object: Lock::new(None),
                 class: Lock::new(None),
@@ -625,6 +631,13 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_autosize(self, asm: AutoSizeMode, context: &mut UpdateContext<'gc>) {
         self.0.autosize.set(asm);
+        self.relayout(context);
+    }
+
+    /// Scaleform's `verticalAutoSize`: the edge kept as the height changes
+    /// (0 top, 1 centre, 2 bottom).
+    pub fn set_vertical_anchor(self, anchor: u8, context: &mut UpdateContext<'gc>) {
+        self.0.vertical_anchor.set(anchor.min(2));
         self.relayout(context);
     }
 
@@ -955,7 +968,19 @@ impl<'gc> EditText<'gc> {
                 autosize_bounds.set_width(width);
             }
             let height = text_size.height() + padding;
-            autosize_bounds.set_height(height);
+            match self.0.vertical_anchor.get() {
+                2 => {
+                    let bottom = autosize_bounds.y_max;
+                    autosize_bounds.y_min = bottom - height;
+                    autosize_bounds.y_max = bottom;
+                }
+                1 => {
+                    let centre = (autosize_bounds.y_min + autosize_bounds.y_max) / 2;
+                    autosize_bounds.y_min = centre - height / 2;
+                    autosize_bounds.y_max = autosize_bounds.y_min + height;
+                }
+                _ => autosize_bounds.set_height(height),
+            }
         }
         self.0.autosize_lazy_bounds.set(Some(autosize_bounds));
         self.invalidate_cached_bitmap();

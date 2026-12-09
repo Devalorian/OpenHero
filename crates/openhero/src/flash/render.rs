@@ -298,6 +298,41 @@ pub(super) fn resize(
 }
 
 /// Copy the newest drawn frame into the overlay image.
+/// The nameplates drawn from the places `sync::sync_nameplates` sent this
+/// frame, waited for a little (the HUD thread lays them out and draws them
+/// the moment they arrive), so they move with the camera instead of a frame
+/// or two behind it.
+pub(super) fn show_nameplates(
+    mut overlay: ResMut<Overlay>,
+    mut images: ResMut<Assets<Image>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(6);
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    if using_shared_gpu {
+        if let Some(np_frame) = overlay.thread.wait_nameplates_gpu_frame(WAIT) {
+            let (w, h) = (np_frame.width, np_frame.height);
+            let handle = overlay.nameplates_image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h));
+            }
+            if let Ok(mut guard) = gpu_bridge.0.lock() {
+                guard.pending_nameplates_frame = Some(np_frame);
+            }
+            overlay.nameplates_shown = true;
+        }
+    } else if let Some(np_frame) = overlay.thread.wait_nameplates_frame(WAIT) {
+        let handle = overlay.nameplates_image.clone();
+        let mut image = blank(np_frame.width, np_frame.height);
+        image.data = Some(np_frame.rgba);
+        let _ = images.insert(&handle, image);
+        overlay.nameplates_shown = true;
+    }
+}
+
 pub(super) fn show(
     mut overlay: ResMut<Overlay>,
     mut images: ResMut<Assets<Image>>,
@@ -339,28 +374,7 @@ pub(super) fn show(
                 info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
             }
         }
-        if let Some(np_frame) = overlay.thread.take_nameplates_gpu_frame() {
-            let (w, h) = (np_frame.width, np_frame.height);
-            let handle = overlay.nameplates_image.clone();
-            let fits = images
-                .get(&handle)
-                .is_some_and(|i| i.width() == w && i.height() == h);
-            if !fits {
-                let _ = images.insert(&handle, blank(w, h));
-            }
-            if let Ok(mut guard) = gpu_bridge.0.lock() {
-                guard.pending_nameplates_frame = Some(np_frame);
-            }
-            overlay.nameplates_shown = true;
-        }
         return;
-    }
-    if let Some(np_frame) = overlay.thread.take_nameplates_frame() {
-        let handle = overlay.nameplates_image.clone();
-        let mut image = blank(np_frame.width, np_frame.height);
-        image.data = Some(np_frame.rgba);
-        let _ = images.insert(&handle, image);
-        overlay.nameplates_shown = true;
     }
     let Some(frame) = overlay.thread.take_frame() else {
         return;

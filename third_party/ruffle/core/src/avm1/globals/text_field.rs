@@ -666,6 +666,16 @@ pub fn set_vertical_auto_size<'gc>(
             }
             this.set_autosize(AutoSizeMode::Left, activation.context);
         }
+        // The edge that stays put as the height changes: a nameplate's name
+        // (`bottom`) grows up from the health bar under it.
+        let anchor = if mode.eq_ignore_case(WStr::from_units(b"bottom")) {
+            2
+        } else if mode.eq_ignore_case(WStr::from_units(b"center")) {
+            1
+        } else {
+            0
+        };
+        this.set_vertical_anchor(anchor, activation.context);
     }
     Ok(())
 }

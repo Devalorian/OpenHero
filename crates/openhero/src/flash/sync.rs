@@ -472,6 +472,14 @@ pub(super) fn sync_nameplates(
             !w.collision.segment_blocked(v(cam_pos), v(head))
         })
     };
+    // Where a plate goes on screen, and whether it shows: behind the camera
+    // or a wall it is kept but hidden, so it is not made again each time it
+    // comes back into view.
+    let placed = |head: Vec3| match camera.world_to_viewport(cam_gt, head) {
+        Ok(at) if seen(head) => (at, true),
+        Ok(at) => (at, false),
+        Err(_) => (Vec2::ZERO, false),
+    };
     // Where each dressed area NPC stands, by its spawner name.
     let standing: std::collections::HashMap<&str, (Vec3, f32)> = bodies
         .iter()
@@ -496,12 +504,10 @@ pub(super) fn sync_nameplates(
         }
         let head = crate::to_bevy(u.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
         let distance = cam_pos.distance(head);
-        if distance > max_dist || !seen(head) {
+        if distance > max_dist {
             continue;
         }
-        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
-            continue;
-        };
+        let (viewport_pos, visible) = placed(head);
         let health_ratio = if u.max_hp > 0 {
             (u.hp as f32 / u.max_hp as f32).clamp(0.0, 1.0)
         } else {
@@ -517,7 +523,7 @@ pub(super) fn sync_nameplates(
             distance,
             hostile: u.hostile,
             selected: Some(u.id) == selected_id,
-            visible: true,
+            visible,
         });
     }
     for (idx, npc) in game.npcs.iter().enumerate() {
@@ -538,12 +544,10 @@ pub(super) fn sync_nameplates(
         }
         let head = feet + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT * scale;
         let distance = cam_pos.distance(head);
-        if distance > max_dist || !seen(head) {
+        if distance > max_dist {
             continue;
         }
-        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
-            continue;
-        };
+        let (viewport_pos, visible) = placed(head);
         entries.push(flash_hud::nameplates::NameplateEntry {
             id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
             name: name.to_string(),
@@ -554,7 +558,7 @@ pub(super) fn sync_nameplates(
             distance,
             hostile: false,
             selected: selected_id.is_none() && game.picked_npc == Some(idx),
-            visible: true,
+            visible,
         });
     }
     overlay.thread.set_nameplates(entries);

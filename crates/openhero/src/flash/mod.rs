@@ -344,7 +344,6 @@ impl Plugin for FlashHudPlugin {
                     render::resize,
                     sync::send,
                     panels_sync::sync_panels,
-                    sync::sync_nameplates,
                     portraits::update_portraits,
                     render::show,
                     docks::menubar_dock,
@@ -355,6 +354,15 @@ impl Plugin for FlashHudPlugin {
                 )
                     .chain()
                     .in_set(FlashSet),
+            )
+            // Nameplates are placed with this frame's camera, once its
+            // transforms are final, and shown in the same frame.
+            .add_systems(
+                PostUpdate,
+                (sync::sync_nameplates, render::show_nameplates)
+                    .chain()
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .run_if(resource_exists::<Overlay>),
             );
     }
 
