@@ -699,7 +699,15 @@ pub(super) fn drain_hud_commands(
             // the window counts as open only when we opened it
             // (`showWorldMap`, from M or the menu bar). Its own close button
             // does tell us when it shuts.
-            ("cmdOnWorldMapOpened", _) => {}
+            // The window's panels are ready once it opens: the area's one
+            // instance again, so the World Map hides its instance drop-down
+            // (status 2 is `AIS_OPEN`).
+            ("cmdOnWorldMapOpened", _) => {
+                o.thread.invoke(
+                    "setInstanceTravelData",
+                    vec![Value::Number(1.0), Value::Number(1.0), Value::Number(2.0)],
+                );
+            }
             ("cmdOnWorldMapClosed", _) => {
                 o.map_open = false;
             }
