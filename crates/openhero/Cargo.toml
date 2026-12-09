@@ -32,6 +32,9 @@ viewer_bodies.workspace = true
 viewer_talk.workspace = true
 viewer_hud.workspace = true
 flash_hud = { path = "../flash_hud", optional = true }
+# The SWTOR icon on the window and taskbar, read from the install's client.
+png = "0.18"
+winit = { version = "0.30", default-features = false }
 
 [features]
 # SWTOR's own HUD, run in Ruffle. Built by default; shown when

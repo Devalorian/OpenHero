@@ -135,6 +135,7 @@ mod perf;
 mod scene_setup;
 mod sit;
 mod target_ring;
+mod window_brand;
 #[cfg(feature = "flash_hud")]
 mod taxi;
 
@@ -255,7 +256,7 @@ fn main() {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
-            title: "OpenHero viewer".into(),
+            title: window_brand::title().into(),
             // The shape the occlusion pass judges from as well: `ASPECT`
             // says how wide over tall, so the window and the report agree.
             resolution: window_resolution.into(),
@@ -268,6 +269,7 @@ fn main() {
     }))
     .insert_resource(player_run)
     .insert_resource(display_cfg)
+    .add_plugins(window_brand::WindowBrandPlugin)
     .add_plugins(viewer::crash::DeviceLostPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)

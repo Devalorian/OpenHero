@@ -4978,6 +4978,7 @@ dependencies = [
  "input",
  "movie",
  "play",
+ "png",
  "rfd",
  "serde_json",
  "sim",
@@ -4992,6 +4993,7 @@ dependencies = [
  "viewer_lighting",
  "viewer_music",
  "viewer_talk",
+ "winit",
 ]
 
 [[package]]
