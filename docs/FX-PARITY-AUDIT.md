@@ -1,0 +1,170 @@
+# FX Parity Audit
+
+This audit compares OpenHero's effect and combat-effect pipeline with the way SWTOR runs the same data. It was written on 2026-12-09, against `main` at commit `f8ea56e`. It lists every stage of the pipeline, what each stage does today, and every gap found. The gaps are ordered by how much they change what the player sees.
+
+The audit used three sources. The first is the clean-room specifications in this folder. The second is the full set of game files, copied out of the archives with `crates/cli/examples/fx_dump.rs`: 36,804 particle files (`.prt`) and 22,595 effect spec files (`.fxspec`). The third is OpenHero's own source code.
+
+## Summary
+
+Most effects look wrong because of the first two stages of the pipeline, not because of the particle math or the shaders.
+
+1. OpenHero never runs an ability's appearance script (`epp`) at cast time. A loader picks a fixed list of "on use" and "on hit" effects for each ability when the kit is built. It picks them with ability-name and script-name tests that were written by hand. The step runner that would run the script properly exists in `openhero/src/epp_runtime.rs`, but nothing calls it.
+2. OpenHero does not read the start conditions on effect nodes. In SWTOR, each node can carry a small table of conditions and value bindings (`_fxStartIF`). The conditions choose between variants of the same effect: the right hand or the left hand, a lightsaber turning on or off, trails on or off, and one node per crystal color. 18,506 nodes in the game files carry this table. OpenHero reads the table as plain text, finds nothing, and starts every variant at once.
+3. OpenHero applies dynamic data (the values an ability passes to its effects) by guessing parameter names. SWTOR binds each value to the exact node field named in the node's table. The weapon color handler in OpenHero replaces the color of every emitter and model in the effect with one flat color.
+4. The effect resolver reduces many animated values to one number, and it adds limits that SWTOR does not have. It limits effect lifetimes, light ranges, particle lifespans, emitter sizes and projectile speeds. Nodes also end after a length of time that OpenHero makes up, instead of ending when their stop trigger fires.
+
+The particle physics, curve math and shader work recorded in the other specifications is mostly sound in isolation. It cannot show the right result while the stages above it feed it the wrong nodes with the wrong values.
+
+## Pipeline stages
+
+The runtime chain has seven stages. Each one is audited below.
+
+1. Trigger. The combat simulation casts an ability, and the ability's appearance scripts start.
+2. Script scheduling. The appearance script runs its steps when their triggers arrive, checks each step's conditions, and issues commands such as `PlayFX`, `PlayProjectile`, `StopFX` and `PlaySound`.
+3. Effect binding. A `PlayFX` command loads an `.fxspec` file, passes dynamic data to it, and binds the caster, the target and bones.
+4. Effect graph. The effect's node graph starts and stops nodes through its triggers, start conditions and timers.
+5. Asset parsing. Particle files, curves, ranges and node fields are read.
+6. Simulation. Particles, trails, lightning, transforms, lights and projectors are stepped each frame.
+7. Rendering and side effects. Particles, trails and lightning are drawn, and sounds and camera shakes play.
+
+## Stage 1 and stage 2. Trigger and script scheduling
+
+What OpenHero does today:
+
+- `armory::ability_clips_and_fx` runs once for each ability when a kit is built. It reads the ability's scripts and builds two fixed lists of resolved effects, one for "use" and one for "hit". These lists are stored with `set_ability_fx` and played by `fx::graph` when the simulation sends a cast cue or a hit cue.
+- Steps are filtered once, at load time, by `step_passes_raw`. This filter always drops steps that need a death blow, being out of combat, cover, stealth or a mount. It keeps a combat-result step only if the result list includes the values 1 or 32. So critical hits, misses, parries, deflects and dodges never get their own effects.
+- The "Else" condition (29) is only compared with the step just before it.
+- Scripts are kept or dropped by tests on their names. These names are tested: `mid_range`, `long_range`, `short_range`, `marauder`, `sentinel`, `_lod`, `armorpiercing`, `plasmaclip`, `ionclip`, `combatsupport`, `combat_support`, `supercharged`, `_double`, `_real`, `_burst`, `no_charge`, `.skill.`, `flash_grenade`, `resonating_restitution`, `forbidding_fervor`, `enduring_bastion`, `.channel_end`, `force_stun` with `force_slow.debuff`, and `distraction`.
+- Some abilities get rules of their own. `force_armor`, `static_barrier`, `force_wall`, `force_barrier`, `saber_ward.buff` and `evasion.cast_loop` are treated as self shields. `jedi_knight.sweep` and `sith_warrior.smash` are treated as area casts. Effects named `target_reticle_gtaoe` and `ordnance_onslaught_rocketbackpack` are always dropped, and effect `250` is dropped from Force Lightning.
+- An effect counts as a hit effect if its script is not one of the ability's own scripts, unless the script name matches one of twelve caster-script patterns, such as `.cast_instant`, `.channel_` and `_cast`.
+- Projectile travel time is estimated as 12 metres divided by the projectile speed, limited to between 0.15 and 0.9 seconds.
+
+What SWTOR does: the appearance script runs live for every cast. Steps without a trigger run when the script starts. Other steps wait for caster animation notes, target animation notes, projectile collision, projectile proximity, projectile timeout, or the end of the script. Each step's conditions are checked when the step runs, against the real state of that cast.
+
+Gaps:
+
+- **S1. The script step runner is not used.** `EppRuntimeInstance` in `openhero/src/epp_runtime.rs` has trigger maps, condition checks, rolls and shared counters. Nothing in the program creates one.
+- **S2. Animation-note timing is not driven by the script.** Effects are split into "use" and "hit" instead of firing on the note each step names.
+- **S3. Combat-result conditions are fixed at load time.** Critical, miss, parry, deflect and dodge variants never play.
+- **S4. State conditions are fixed at load time.** These are death blow, combat state, cover, stealth, mount, body type, weapon type, class, target exists and target is caster.
+- **S5. `RandomChance` (30), `Roll` (9), `SetVar` (21) and `IncrementSharedVar` (4) do not run.** So effects that alternate or pick at random always pick the same variant, or play every variant.
+- **S6. `StopFX` (11) is not tied to the `PlayFX` handle it names.**
+- **S7. Hand-written rules for each ability and script name** stand in for the script's own logic. Every rule listed above has to be removed once the step runner is live.
+- **S8. The test `traces_five_live_abilities_end_to_end`** in `swtor_world/src/fx.rs` only checks that numbers are finite. It does not run the compiled engine pipeline, and it does not check timing, positions or colors.
+
+## Stage 3. Effect binding and dynamic data
+
+What OpenHero does today: `ResolvedFx::apply_params` compares each dynamic-data name with a fixed list of names, such as `@stop_delay`, `@fxduration`, `@color`, `weaponcolor` and `@fxdiffusecolorfloor`. When a color name matches, it replaces the color curve of every emitter and the color of every model in the effect. Named colors are turned into colors chosen by hand, for example red becomes (1.0, 0.15, 0.12).
+
+What the game data shows: an effect node's `_fxStartIF` field is a table of key and value pairs, not an expression. A key that starts with `@` binds a dynamic-data value to one field of that node. For example, `@fxTintColor` binds to `_fxTintColor`, and `@Color` binds to `_fxDiffuseColor` on some nodes and to `_fxProjectionColor` on others. A key without `@` is a condition. For example, `WEAPONHAND = RIGHT` or `WEAPONCOLOR = RED`.
+
+The count of table entries across all 22,595 effect files is listed in the appendix. These are the most common:
+
+| Entry | Kind | Count |
+| --- | --- | --- |
+| `TRAILS = TRUE` | Condition | 2,172 |
+| `ON = TRUE` | Condition | 2,024 |
+| `OFF = TRUE` | Condition | 1,963 |
+| `ON = FALSE` | Condition | 1,774 |
+| `@fxAttachBone` to `_fxAttachBone` | Binding | 1,591 |
+| `@fxScale` to `_fxScale` | Binding | 1,588 |
+| `WEAPONHAND = RIGHT` | Condition | 1,080 |
+| `WEAPONHAND = LEFT` | Condition | 1,046 |
+| `@fxAttachPosition` to `_fxAttachPosition` | Binding | 831 |
+| `@fxStartDelay` to `_fxStartDelay` | Binding | 721 |
+| `@AttachBone` to `_fxAttachBone` | Binding | 686 |
+| `@fxTimeOut` to `_fxTimeOut` | Binding | 377 |
+| `@trDuration` to `_trDuration` | Binding | 347 |
+| `FIRE = TRUE` | Condition | 146 |
+| `POWER = 3` | Condition | 74 |
+| `WEAPONCOLOR = RED` | Condition | 53 |
+
+Gaps:
+
+- **B1. `_fxStartIF` is read as plain text.** `fxspec.rs` reads it with `str_field`, so the key and value pairs are lost. `graph::eval_start_if` then checks the text against a made-up expression grammar (`!`, `==`, `!=`, `HASTARGET`). Because the text is empty, every node passes, and every variant starts.
+- **B2. Only group nodes keep `_fxStartIF` at all.** Emitters, models, lights, projectors, lightning, sounds and transformers carry the table in the game files, but the parser drops it.
+- **B3. Dynamic data is matched by name, not bound to a field.** Values for `@fxScale`, `@fxAttachBone`, `@fxAttachPosition`, `@fxAttachRotation`, `@fxStartLocBone`, `@fxTargetBoneName` and the others need to reach the one field their node names.
+- **B4. The weapon color handler recolors the whole effect** and ignores `_fxUseHue`. In SWTOR, the crystal color picks a variant through `WEAPONCOLOR` conditions, or reaches the nodes that ask for a hue. It does not recolor smoke and sparks that were authored in fixed colors.
+- **B5. The sources of the condition values are not known yet.** The values `ON`, `OFF`, `TRAILS`, `WEAPONHAND`, `FIRE` and `POWER` have to be supplied by the caller of the effect. Our notes do not record which client code supplies them. Lightsaber and weapon effects are the likely callers.
+- **B6. Projectile fallback effects are made up.** `resolve_projectile_fallback` builds an effect when the named one fails to resolve, with speeds limited to between 10 and 60 m/s and arc heights to between 0.3 and 4 m.
+
+## Stage 4. Effect graph
+
+What OpenHero does today: the graph handles all 17 trigger values by name. Nodes, lights, lightning, projectors and models end after a `duration` that the resolver makes up.
+
+Gaps:
+
+- **G1. Node lifetimes are made up.** The resolver gives each node a duration taken from its group timeout, cut to at most 4 seconds for models, projectors and lights and 2.5 seconds for lightning. A node with no timeout gets 0.8 seconds for a model, 0.35 seconds for a light and 1.2 seconds for lightning. In SWTOR a node lives until its stop trigger fires. Looping and channelled effects are cut short, and short flashes can last too long.
+- **G2. Projector lifetimes are limited again at spawn.** One path limits them to between 0.12 and 0.6 seconds, and another to between 0.18 and 4 seconds.
+- **G3. Fade curves are stretched over the made-up duration** when they have no cycle length of their own.
+- **G4. The trigger sources need a behavior check.** The names `ONCOLLIDE`, `ONEXPIRE`, `ONLOSTTARGET`, `ONANIMATIONNOTE`, the five transform triggers and the two model-fader triggers are matched, but this audit did not trace each one firing on a real effect. They are not counted as covered.
+
+## Stage 5. Asset parsing
+
+Gaps in the curve and range parser (`fmt_swtor/src/fxspec.rs`). The counts come from sorting every value in the 36,804 particle files by its format. The full table is in `census/fx-prt-value-formats.txt`.
+
+- **P1. Color two-stage curves keep only the first stage.** `parse_color_curve` drops every emitter-age slice after the first. A two-stage curve changes over the emitter's lifetime as well as over each particle's lifetime. 1,456 `DiffuseColor` values, 16 `ParticleHueColors` values, 13 `AnimatedTintColor` values and 5 values for each of `TrailColor1` to `TrailColor4` use this format. The two-stage parsers `parse_*_curve_2d` exist, but no runtime code uses them.
+- **P2. Plain random ranges are often reduced to their midpoint.** In SWTOR each particle or light draws its own value. These counts are particle files with a range value that OpenHero reduces to its midpoint: `Size2D` 5,485, `EmitFrequency` 1,557, `XScale2D` 1,332, `YScale2D` 1,215, `Buoyancy` 804, `Drag` 199, `SprayAngle` 82, `AttractorStrength` 25, `Height` 20, `ShellThickness` 8, `DomeAmount` 4 and `NormalCurvature` 1. Ranges inside vectors (`EmitterRadius` 212, `Motion` 114, `AttractorPosition` 57, `EllipsoidRadii` 4 and `BoxSize` 7) are reduced the same way. Light `_fxIntensity` ranges are reduced too. Rotation, rotation speed, lifespan, starting speed and trajectory are drawn for each particle correctly.
+- **P3. Procedural values are never parsed.** The game files use Perlin noise values written as `P(octaves)<...>` and sine values written as `~SINE(min=...,max=...,...)`. These are used by `YScale2D` 13 times, `Size2D` 11 times, `DeltaRotation2D` 7 times, `XScale2D` 5 times, `EmitFrequency` 2 times, and `InitialRotation2D`, `Buoyancy` and `Drag` once each. The types `PerlinParameter` and `TrigonometricParameter` exist in the parser, but nothing builds them from text, and the runtime never uses them. Those values fall back to defaults.
+- **P4. Sizes and scales are read at fixed curve times.** `XScale2D` and `YScale2D` are read at 25% of their curve for the base scale. Death bursts read their color and scale at 25% of the curve too.
+- **P5. Two parser faults never occur in the game data.** `parse_scalar_curve` cannot read a two-stage curve, and any curve keyframe that holds a random range makes the parser return nothing. No particle file uses either format, so these faults do not change any effect today.
+
+Gaps in the effect resolver (`swtor_world/src/fx.rs`), where a value is cut down or replaced:
+
+- **R1. Light colors are read at the halfway point of their curve** and kept constant. Light intensity and range are kept constant too. In the effect files, 876 light colors, 440 light intensities and 60 light ranges are curves, so all of that animation is lost.
+- **R2. Light range and intensity are scaled by the average brightness of the light's ramp, illumination and falloff textures.** This rule is made up. The range is then limited to between 0.25 and 30 m. Lights that affect characters but not models or terrain have their range cut to at most 4.5 m. A ramp texture with "edge" in its name adds 15% intensity.
+- **R3. Light `_fxUseHue` is not read** (627 lights set it to true).
+- **R4. Projector color intensity is read at the halfway point of its curve** and limited to between 0.1 and 8. A made-up Fresnel boost is multiplied in.
+- **R5. Particle lifespans are limited to between 0.04 and 12 seconds**, and to between 0.05 and 5 seconds in a second path. 52 particle files give a lifespan of `1e+014` seconds, which means the particle never dies of age. OpenHero kills those particles after 12 seconds.
+- **R6. Emitter radii are limited to 12 m**, and particle speed and trajectory to 25 m/s in each direction.
+- **R7. Trail decay is limited to between 0.05 and 1.5 seconds**, and the trail add rate to at most 0.25 seconds.
+- **R8. Trails keep 2 of their 4 corner colors**, and a head color that is fully transparent black is skipped. 253 particle files author `TrailColor1 = #0,0,0,0` so the trail fades in from its head. OpenHero draws that trail solid instead.
+- **R9. Death-burst children (`EmitAtDeathSpec`) are reduced to one texture, one color, one lifespan and one scale.** Their lifespan is limited to between 0.08 and 1.5 seconds. In SWTOR the child is a full particle system.
+- **R10. Camera distance limits are bent.** `MaxDistanceFromCamera` is limited to between 10 and 5,000 m, and `MinDistanceFromCamera` to at most 20 m.
+- **R11. Soft-particle depth and sharpness are limited** to between 0.05 and 2 m and to between 0.05 and 4.
+- **R12. Lightning fields are limited.** Tension is limited to between 0 and 10, tessellation distance to between 0.15 and 5 m, and control-point spacing to between 0.25 and 10 m.
+- **R13. Sizes have a floor.** Billboard size and scale are kept at 0.01 or more in HeroEngine units, which is 10 cm. Particles that are authored to shrink to nothing stay visible.
+
+The full list of every limit in the FX code, 335 lines in all, is in the appendix. Each one has to be checked against the client before it stays.
+
+## Stage 6 and stage 7. Simulation and rendering
+
+The curve math (`eval_curve`), the Gaussian range sampler, Perlin and trigonometric parameters, particle physics, collision responses, emitter shapes, billboard orientation, distance scaling and the bloom table match the clean-room specification as written. This audit read that code but did not trace it on real abilities in the running engine. These parts are not marked as covered until stages 1 to 5 feed them real data and a trace confirms the result.
+
+## Unknowns that need research in the client
+
+These items are not recorded in our notes. Each one has to be checked in the client binaries, with the raw findings kept in the private binary notes, before code is written:
+
+1. **The exact rules of the `_fxStartIF` table.** This includes how a condition compares (case, an empty value, a missing key), and whether a binding replaces the field or combines with it.
+2. **Where the condition values come from.** These are `ON`, `OFF`, `TRAILS`, `WEAPONHAND`, `FIRE`, `POWER` and `WEAPONCOLOR`.
+3. **How hue reaches a node that sets `_fxUseHue`.** This covers which values the crystal color or dye sets, and whether they feed `ParticleHue0..3`, the tint, or both.
+4. **How `Size2D`, `XScale2D` and `YScale2D` combine,** and how a range inside a curve keyframe is drawn (once for each particle, or again each frame).
+5. **How a node's life ends** when no stop trigger fires, and how group timeouts apply to their child nodes.
+6. **How child emitters behave.** This covers `EmitSpec`, `EmitAtDeathSpec` and `EmitFXSpec` children, `LinkChildren` and `ChildrenInheritMomentum`.
+
+## Recommended order of work
+
+1. Research the six unknowns above.
+2. Parse `_fxStartIF` as a table on every node type. Apply its conditions, and bind dynamic data to the named fields. Remove `apply_params` name guessing and the whole-effect recolor.
+3. Run the appearance script live for every cast with `EppRuntimeInstance`, fed by real animation notes, projectile events and combat results. Remove the hand-written ability and script rules from `armory.rs`.
+4. End nodes through their stop triggers, and remove the made-up durations.
+5. Parse two-stage curves and ranges inside keyframes, draw ranges for each particle, and keep curves animated through to the runtime. Remove the made-up limits that the client does not have.
+6. Trace 3 to 5 real abilities through the running engine, and compare spawn times, positions, colors and node counts with the authored data.
+
+## Appendix A. Every `_fxStartIF` entry
+
+The complete list is in `census/fx-startif-entries.txt`. It has 929 distinct entries, 567 bindings and 362 conditions, with the number of nodes that use each one.
+
+## Appendix B. Every limit in the FX code
+
+The complete list is in `census/fx-code-limits.txt`. It has all 335 lines in `swtor_world/src/fx.rs`, `viewer_bodies/src/fx/` and `viewer_bodies/src/fx_eval.rs` that call `clamp`, or set a floor or a ceiling with `max` or `min`.
+
+## Appendix C. Value formats in particle files
+
+The complete table of value formats for every particle property is in `census/fx-prt-value-formats.txt`, with an example of each uncommon format.
+
+## Appendix D. How to repeat the scan
+
+1. Build and run `crates/cli/examples/fx_dump.rs`. It writes every particle file and effect spec file in the install to a folder, named by archive hash.
+2. Sort the particle values by format with a small script over that folder, as the table in Appendix C shows.
+3. Collect every `_fxStartIF` table with `grep -rho "<f name='_fxStartIF'>\(<k>[^<]*</k><e>[^<]*</e>\)\+</f>"` over the effect spec folder.

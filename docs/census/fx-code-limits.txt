@@ -1,0 +1,337 @@
+# Every clamp, floor and ceiling in the FX code on main f8ea56e (335 lines).
+# Each one must be checked against the client before it stays. File:line, then the code.
+viewer_bodies/src/fx/attach.rs:242  let rx = radius[0].min(8.0);
+viewer_bodies/src/fx/attach.rs:243  let rz = radius[2].min(8.0);
+viewer_bodies/src/fx/materials.rs:79  px[0] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+viewer_bodies/src/fx/materials.rs:80  px[1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+viewer_bodies/src/fx/materials.rs:81  px[2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+viewer_bodies/src/fx/materials.rs:82  let dark_fade = (lum * 4.0).clamp(0.0, 1.0);
+viewer_bodies/src/fx/materials.rs:88  px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+viewer_bodies/src/fx/materials.rs:243  let pick = (start_frame.max(0.0) as usize) % count.max(1);
+viewer_bodies/src/fx/materials.rs:252  let frac = ((start_frame / total as f32) + dir * t.clamp(0.0, 0.9999)).rem_euclid(1.0);
+viewer_bodies/src/fx/materials.rs:292  (base + bloom * 1.25).max(0.05)
+viewer_bodies/src/fx/materials.rs:600  let t = (shell.age / shell.duration.max(0.05)).clamp(0.0, 1.0);
+viewer_bodies/src/fx/materials.rs:603  fade *= fi.sample_at(shell.age, shell.duration).clamp(0.0, 2.0);
+viewer_bodies/src/fx/materials.rs:606  fade *= fo.sample_at(shell.age, shell.duration).clamp(0.0, 2.0);
+viewer_bodies/src/fx/materials.rs:609  mat.extension.intensity = (shell.base_intensity * fade).clamp(0.0, 4.0);
+viewer_bodies/src/fx/registry.rs:63  map.insert(id, duration_secs.clamp(0.5, 12.0));
+viewer_bodies/src/fx/registry.rs:120  let dur = duration.clamp(0.05, 5.0);
+viewer_bodies/src/fx/registry.rs:123  let mag = magnitude.clamp(0.0005, 0.05);
+viewer_bodies/src/fx/registry.rs:130  frequency: frequency.max(0.0),
+viewer_bodies/src/fx/registry.rs:156  s.current_mag = (s.current_mag - s.decay_rate * dt).max(0.0);
+viewer_bodies/src/fx/registry.rs:166  let t = (dt * 24.0).clamp(0.0, 1.0);
+viewer_bodies/src/fx/registry.rs:171  let period = (1.0 / s.frequency).max(0.005);
+viewer_bodies/src/fx/registry.rs:186  let frac = (s.step_elapsed / period).clamp(0.0, 1.0);
+viewer_bodies/src/fx/registry.rs:242  let dt = time.delta_secs().min(0.05);
+viewer_bodies/src/fx/lightning.rs:101  let spacing_t = (spacing_m / len).clamp(0.04, 0.5);
+viewer_bodies/src/fx/lightning.rs:108  let count = ((len / spacing_m).ceil() as usize).clamp(3, 32);
+viewer_bodies/src/fx/lightning.rs:140  cp.t = (cp.t + travel_t_rate * dt).min(1.0);
+viewer_bodies/src/fx/lightning.rs:192  .map(|c| c.sample(cp.t).max(0.0))
+viewer_bodies/src/fx/lightning.rs:199  let blend = (1.0 + (cpoint_tension - 1.0) * rise_weight).clamp(0.05, 1.0);
+viewer_bodies/src/fx/lightning.rs:210  let tess_m = tessellation_dist.max(0.05);
+viewer_bodies/src/fx/lightning.rs:227  let n_sub = ((seg_len / tess_m + 0.25) as usize).clamp(1, 16);
+viewer_bodies/src/fx/lightning.rs:245  (len / (tile_dist * 10.0).max(0.5)).clamp(1.0, 24.0)
+viewer_bodies/src/fx/lightning.rs:279  let half_w = (0.5 * w_scale * shape_mult * rand_w).max(0.005);
+viewer_bodies/src/fx/lightning.rs:281  .map(|c| c.sample((color_ramp_start + u * color_range).clamp(0.0, 1.0)))
+viewer_bodies/src/fx/lightning.rs:417  base_color: Color::srgba(c[0], c[1], c[2], (c[3] * 0.25).clamp(0.05, 0.35)),
+viewer_bodies/src/fx/lightning.rs:437  let fade = c[3].clamp(0.0, 1.0);
+viewer_bodies/src/fx/lightning.rs:456  (chan_int + 0.08).clamp(0.2, 1.5)
+viewer_bodies/src/fx/lightning.rs:482  pl.range = (pl.range + extra).clamp(1.5, 24.0);
+viewer_bodies/src/fx/lightning.rs:506  min_width: zap.min_width.max(0.02),
+viewer_bodies/src/fx/lightning.rs:507  max_width: zap.max_width.max(zap.min_width).max(0.04),
+viewer_bodies/src/fx/lightning.rs:598  min_width: zap.min_width.max(0.02),
+viewer_bodies/src/fx/lightning.rs:599  max_width: zap.max_width.max(zap.min_width).max(0.04),
+viewer_bodies/src/fx/projectors_lights.rs:111  let lumens = (900.0 * p.color_intensity).clamp(300.0, 2800.0);
+viewer_bodies/src/fx/projectors_lights.rs:133  duration: p.duration.clamp(0.12, 0.6),
+viewer_bodies/src/fx/projectors_lights.rs:167  c0[0].max(0.05),
+viewer_bodies/src/fx/projectors_lights.rs:168  c0[1].max(0.05),
+viewer_bodies/src/fx/projectors_lights.rs:169  c0[2].max(0.05),
+viewer_bodies/src/fx/projectors_lights.rs:170  (c0[3] * 0.72).clamp(0.05, 0.90),
+viewer_bodies/src/fx/projectors_lights.rs:188  intensity: p.color_intensity.clamp(0.25, 2.5),
+viewer_bodies/src/fx/projectors_lights.rs:208  let shell_dur = p.duration.clamp(0.18, 4.0);
+viewer_bodies/src/fx/projectors_lights.rs:213  let base_intensity = p.color_intensity.clamp(0.25, 2.5);
+viewer_bodies/src/fx/projectors_lights.rs:340  .clamp(-1.0, 1.0)
+viewer_bodies/src/fx/projectors_lights.rs:347  .clamp(0.0, 1.0)
+viewer_bodies/src/fx/projectors_lights.rs:402  p.scale[0].clamp(0.3, 12.0),
+viewer_bodies/src/fx/projectors_lights.rs:403  p.scale[1].clamp(0.3, 12.0),
+viewer_bodies/src/fx/projectors_lights.rs:802  duration: l.duration.max(0.05),
+viewer_bodies/src/fx/step.rs:82  let t = (b.age - b.delay) / b.lifespan.max(0.01);
+viewer_bodies/src/fx/step.rs:97  b.velocity = b.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
+viewer_bodies/src/fx/step.rs:208  .clamp(-1.0, 1.0)
+viewer_bodies/src/fx/step.rs:215  .clamp(-1.0, 1.0)
+viewer_bodies/src/fx/step.rs:245  let threshold = atr.sample_at(t_age, t_dur).clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:247  let range = b.alpha_threshold_range.max(0.01);
+viewer_bodies/src/fx/step.rs:248  c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:265  let life_fade = (c[3] * soft_fade).clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:268  let a = (c[3] * soft_fade).clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:271  mat.base_color = Color::srgba(r, g, bl, (c[3] * soft_fade).clamp(0.0, 1.0));
+viewer_bodies/src/fx/step.rs:310  let t = elapsed / tm.duration.max(0.01);
+viewer_bodies/src/fx/step.rs:378  .clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:381  c[3] *= fade_curve.sample_at(elapsed, tm.duration).clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:384  let fade = c[3].clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:431  let t = elapsed / l.duration.max(0.01);
+viewer_bodies/src/fx/step.rs:438  mult *= fi.sample_at(elapsed, l.duration).clamp(0.0, 2.0);
+viewer_bodies/src/fx/step.rs:441  mult *= fo.sample_at(elapsed, l.duration).clamp(0.0, 2.0);
+viewer_bodies/src/fx/step.rs:474  let fade = c[3].clamp(0.0, 1.0);
+viewer_bodies/src/fx/step.rs:491  let rebuild_interval = beam.cpoint_recreate_time.max(0.05);
+viewer_bodies/src/fx/step.rs:622  .min(6.0) as u32
+viewer_bodies/src/fx/step.rs:647  .clamp(1, 12);
+viewer_bodies/src/fx/step.rs:663  }) + ((e.depth_bias - 1.0).max(0.0) * 0.005)
+viewer_bodies/src/fx/step.rs:664  + (e.draw_order.clamp(-10, 10) as f32) * 0.0002)
+viewer_bodies/src/fx/step.rs:665  .clamp(0.0, 0.05);
+viewer_bodies/src/fx/step.rs:672  let s0 = e.size.sample(0.0).max(0.01);
+viewer_bodies/src/fx/step.rs:673  let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0]).clamp(0.02, 16.0);
+viewer_bodies/src/fx/step.rs:674  let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);
+viewer_bodies/src/fx/step.rs:697  .clamp(0.05, 3.5);
+viewer_bodies/src/fx/step.rs:746  e.light_multiplier.clamp(0.25, 4.0)
+viewer_bodies/src/fx/step.rs:773  init_size: e.size.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:774  init_x_scale: e.x_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:775  init_y_scale: e.y_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:797  c0[3].clamp(0.0, 1.0)
+viewer_bodies/src/fx/step.rs:854  .map_or(0.0, |c| c.sample(0.0).clamp(0.0, 1.0));
+viewer_bodies/src/fx/step.rs:856  e.light_multiplier.clamp(0.25, 4.0)
+viewer_bodies/src/fx/step.rs:943  init_size: e.size.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:944  init_x_scale: e.x_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:945  init_y_scale: e.y_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/step.rs:1029  let half = (trail.width * 0.5).clamp(0.25, 0.75);
+viewer_bodies/src/fx/step.rs:1034  let half = (trail.width * 0.5).clamp(0.02, 2.5);
+viewer_bodies/src/fx/step.rs:1048  let half_sec = (trail.secondary_width * 0.5).clamp(0.02, 2.5);
+viewer_bodies/src/fx/step.rs:1072  (1.0 / (1.0 - accum_trails.decay_rate).max(0.1)).clamp(1.0, 6.0)
+viewer_bodies/src/fx/step.rs:1076  let decay = (trail.decay * decay_mult).max(0.05);
+viewer_bodies/src/fx/spawn_nodes.rs:402  alpha_max: (c0[3] * m.tint[3]).clamp(0.15, 1.0),
+viewer_bodies/src/fx/spawn_nodes.rs:433  (c0[3] * tint[3]).clamp(0.0, 1.0)
+viewer_bodies/src/fx/spawn_nodes.rs:484  (pc[0].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:485  (pc[1].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:486  (pc[2].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:487  pc[3].clamp(0.6, 1.0),
+viewer_bodies/src/fx/spawn_nodes.rs:548  let dur = m.duration.max(0.05);
+viewer_bodies/src/fx/spawn_nodes.rs:562  let t_in = (m.fade_in / dur).clamp(0.01, 0.9);
+viewer_bodies/src/fx/spawn_nodes.rs:587  let t_out = (1.0 - m.fade_out / dur).clamp(0.0, 0.99);
+viewer_bodies/src/fx/spawn_nodes.rs:611  let burst_count = m.burst_count.clamp(1, 12);
+viewer_bodies/src/fx/spawn_nodes.rs:681  (pc[0].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:682  (pc[1].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:683  (pc[2].max(0.15) * 2.5).min(4.0),
+viewer_bodies/src/fx/spawn_nodes.rs:684  pc[3].clamp(0.6, 1.0),
+viewer_bodies/src/fx/spawn_nodes.rs:905  tc[3].clamp(0.0, 1.0),
+viewer_bodies/src/fx/spawn_nodes.rs:923  tt[3].clamp(0.0, 1.0),
+viewer_bodies/src/fx/spawn_nodes.rs:992  let lm = e.light_multiplier.clamp(0.1, 4.0);
+viewer_bodies/src/fx/spawn_nodes.rs:1128  let s0 = e.size.sample(0.0).max(0.01);
+viewer_bodies/src/fx/spawn_nodes.rs:1137  let w0 = (e.x_scale.sample(0.0).max(0.01)
+viewer_bodies/src/fx/spawn_nodes.rs:1143  .clamp(0.01, 8192.0);
+viewer_bodies/src/fx/spawn_nodes.rs:1144  let h0 = (e.y_scale.sample(0.0).max(0.01)
+viewer_bodies/src/fx/spawn_nodes.rs:1150  .clamp(0.01, 8192.0);
+viewer_bodies/src/fx/spawn_nodes.rs:1152  let wv = (1.0 - e.wind_color_variation.clamp(0.0, 0.5) * 0.2).clamp(0.5, 1.0);
+viewer_bodies/src/fx/spawn_nodes.rs:1167  Vec3::ONE.lerp(bs, e.offset_scale_influence.clamp(0.0, 1.0))
+viewer_bodies/src/fx/spawn_nodes.rs:1193  let count = (e.count_range.sample(fx_hash_f32(emit_seed, 0)).round() as u32).clamp(1, 24);
+viewer_bodies/src/fx/spawn_nodes.rs:1213  }) + ((e.depth_bias - 1.0).max(0.0) * 0.005)
+viewer_bodies/src/fx/spawn_nodes.rs:1214  + (e.draw_order.clamp(-10, 10) as f32) * 0.0002)
+viewer_bodies/src/fx/spawn_nodes.rs:1215  .clamp(0.0, 0.05);
+viewer_bodies/src/fx/spawn_nodes.rs:1246  e.number_to_plant.min(64)
+viewer_bodies/src/fx/spawn_nodes.rs:1248  ((count as f32) * (1.0 - e.suppression.clamp(0.0, 0.95)))
+viewer_bodies/src/fx/spawn_nodes.rs:1261  p_life = p_life.min(e.group_timeout.max(0.05));
+viewer_bodies/src/fx/spawn_nodes.rs:1263  p_life = p_life.clamp(0.01, 30.0);
+viewer_bodies/src/fx/spawn_nodes.rs:1327  e.light_multiplier.clamp(0.25, 4.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1354  init_size: e.size.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1355  init_x_scale: e.x_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1356  init_y_scale: e.y_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1376  c0[3].clamp(0.0, 1.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1428  .map_or(0.0, |c| c.sample(0.0).clamp(0.0, 1.0));
+viewer_bodies/src/fx/spawn_nodes.rs:1430  e.light_multiplier.clamp(0.25, 4.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1515  init_size: e.size.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1516  init_x_scale: e.x_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1517  init_y_scale: e.y_scale.sample(0.0).max(0.01),
+viewer_bodies/src/fx/spawn_nodes.rs:1573  chan_int.clamp(0.4, 4.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1575  chan_dur.clamp(0.5, 16.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1578  e.group_timeout.clamp(0.2, 2.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1582  let interval = (e.emit_frequency.max(0.033) * e.update_rate_mult).clamp(0.033, 1.5);
+viewer_bodies/src/fx/spawn_nodes.rs:1670  chan_dur.clamp(0.5, 16.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1672  sp.group_timeout.clamp(0.5, 6.0)
+viewer_bodies/src/fx/spawn_nodes.rs:1684  interval: sp.emit_frequency.clamp(0.08, 2.0),
+viewer_bodies/src/fx/graph.rs:514  let start_delay = spec.instance_start_delay.max(0.0);
+viewer_bodies/src/fx/graph.rs:517  chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
+viewer_bodies/src/fx/graph.rs:519  chan_dur.clamp(0.5, 16.0)
+viewer_bodies/src/fx/graph.rs:521  spec.master_timeout.clamp(0.5, 6.0)
+viewer_bodies/src/fx/graph.rs:527  cd.clamp(0.3, 6.0)
+viewer_bodies/src/fx/graph.rs:531  bd.clamp(0.5, 12.0)
+viewer_bodies/src/fx/graph.rs:533  spec.master_timeout.clamp(0.5, 6.0)
+viewer_bodies/src/fx/graph.rs:535  spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
+viewer_bodies/src/fx/graph.rs:682  budget.set_tier(g.menu.gameplay.fx_quality.min(4));
+viewer_bodies/src/fx/graph.rs:688  budget.set_tier(lt.fx_relevance_tier.round().clamp(0.0, 4.0) as usize);
+viewer_bodies/src/fx/graph.rs:803  let mut gain = snd.volume.clamp(0.0, 2.0);
+viewer_bodies/src/fx/graph.rs:820  gain *= (1.0 - (dist - snd.min_distance) / span).clamp(0.0, 1.0);
+viewer_bodies/src/fx/graph.rs:828  let cone_t = ((fwd.dot(to_cam) + 0.25) / 0.75).clamp(0.0, 1.0);
+viewer_bodies/src/fx/graph.rs:844  gain: (gain * size_mult).clamp(0.0, 2.0),
+viewer_bodies/src/fx/graph.rs:854  delay: snd.start_delay.max(0.0),
+viewer_bodies/src/fx/graph.rs:886  .and_then(|spd| live_dist.map(|d| (d / spd).clamp(0.08, 2.0)))
+viewer_bodies/src/fx/graph.rs:906  let new_delay = inst.spec.instance_start_delay.max(0.0);
+viewer_bodies/src/fx/graph.rs:917  let mut new_max = inst.start_delay + inst.spec.master_timeout.clamp(0.5, 6.0);
+viewer_bodies/src/fx/graph.rs:979  Some(inst.spec.master_fire_rate.clamp(0.08, 5.0))
+viewer_bodies/src/fx/graph.rs:997  .or_else(|| inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)))
+viewer_bodies/src/fx/graph.rs:1009  inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
+viewer_bodies/src/fx/graph.rs:1232  let u = (aa.age / aa.arc.duration.max(0.01)).clamp(0.0, 1.0);
+viewer_bodies/src/fx/graph.rs:2316  sub_fx.master_timeout.clamp(0.5, 4.0)
+viewer_bodies/src/fx/particles.rs:598  let w = (db.scale[0] * 10.0).clamp(0.04, 2.0);
+viewer_bodies/src/fx/particles.rs:599  let h = (db.scale[1] * 10.0).clamp(0.04, 2.0);
+viewer_bodies/src/fx/particles.rs:725  let t = p.age / p.lifespan.max(0.01);
+viewer_bodies/src/fx/particles.rs:741  p.velocity = p.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
+viewer_bodies/src/fx/particles.rs:849  .clamp(-1.0, 1.0)
+viewer_bodies/src/fx/particles.rs:856  .clamp(-1.0, 1.0)
+viewer_bodies/src/fx/particles.rs:913  let t = elapsed / p.lifespan.max(0.01);
+viewer_bodies/src/fx/particles.rs:920  let ci = s.color_influence.clamp(0.0, 1.0);
+viewer_bodies/src/fx/particles.rs:925  (base_c[3] * at_c[3]).clamp(s.min_emit_alpha, s.max_emit_alpha),
+viewer_bodies/src/fx/particles.rs:933  let threshold = atr.sample_at(t_age, t_dur).clamp(0.0, 1.0);
+viewer_bodies/src/fx/particles.rs:934  let range = s.alpha_threshold_range.max(0.01);
+viewer_bodies/src/fx/particles.rs:935  c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
+viewer_bodies/src/fx/particles.rs:951  let life_fade = (c[3] * soft_fade).clamp(0.0, 1.0);
+viewer_bodies/src/fx/particles.rs:954  let a = (c[3] * soft_fade).clamp(0.0, 1.0);
+viewer_bodies/src/fx/particles.rs:957  Color::srgba(r, g, bl, (c[3] * soft_fade).clamp(0.0, 1.0))
+swtor_world/src/fx.rs:1161  e.trail_decay = (e.trail_decay * mult).clamp(0.05, 1.5);
+swtor_world/src/fx.rs:1171  e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
+swtor_world/src/fx.rs:1173  e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
+swtor_world/src/fx.rs:1182  p.falloff_angle_stop = (half_deg * 2.0).clamp(1.0, 360.0);
+swtor_world/src/fx.rs:1194  let inf = m.offset_scale_influence.clamp(0.0, 4.0);
+swtor_world/src/fx.rs:1223  let inf = e.offset_scale_influence.clamp(0.0, 4.0);
+swtor_world/src/fx.rs:1495  let speed_m = (speed * FX_TO_METRES).clamp(10.0, 60.0);
+swtor_world/src/fx.rs:1550  duration: (12.0 / speed_m).clamp(0.15, 1.2),
+swtor_world/src/fx.rs:1555  arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
+swtor_world/src/fx.rs:1759  let speed_m = (speed * FX_TO_METRES).clamp(10.0, 90.0);
+swtor_world/src/fx.rs:1764  let arc_dur = (10.0 / speed_m).clamp(0.45, 0.58);
+swtor_world/src/fx.rs:1804  d.speed = speed_m.clamp(15.0, 60.0);
+swtor_world/src/fx.rs:1824  let travel = (12.0 / speed_m).clamp(0.15, 1.5);
+swtor_world/src/fx.rs:1887  arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
+swtor_world/src/fx.rs:2051  raw_ranges[0].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
+swtor_world/src/fx.rs:2052  raw_ranges[1].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
+swtor_world/src/fx.rs:2053  raw_ranges[2].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
+swtor_world/src/fx.rs:2095  (dist * FX_TO_METRES).clamp(0.04, 2.0)
+swtor_world/src/fx.rs:2102  (span * FX_TO_METRES).clamp(0.04, 2.0)
+swtor_world/src/fx.rs:2195  duration: tr.duration.max(0.05),
+swtor_world/src/fx.rs:2372  .map(|dr| dr.midpoint().max(0.0))
+swtor_world/src/fx.rs:2544  duration: a.duration.max(0.05),
+swtor_world/src/fx.rs:2590  duration: mf.duration.max(0.05),
+swtor_world/src/fx.rs:2734  .map(|r| r.midpoint().max(0.0))
+swtor_world/src/fx.rs:2784  .map(|r| r.midpoint().clamp(0.1, 5.0))
+swtor_world/src/fx.rs:2816  .map(|r| r.midpoint().round().clamp(1.0, 10.0) as u32)
+swtor_world/src/fx.rs:2869  .map(|r| ((r.midpoint() - 1.0) * 5.0).clamp(-30.0, 30.0))
+swtor_world/src/fx.rs:2873  .map(|r| r.midpoint().clamp(0.0, 10.0))
+swtor_world/src/fx.rs:2943  .map(|r| r.midpoint().max(0.0))
+swtor_world/src/fx.rs:2947  .map(|r| r.map(|v| v.clamp(0.05, 5.0)))
+swtor_world/src/fx.rs:3025  let sx = x_scale.sample(0.25).max(0.01);
+swtor_world/src/fx.rs:3026  let sy = y_scale.sample(0.25).max(0.01);
+swtor_world/src/fx.rs:3136  let buoyancy = ((buoyancy_curve.sample(0.0) - 1.0) * 5.0).clamp(-30.0, 30.0);
+swtor_world/src/fx.rs:3143  let drag = drag_curve.sample(0.0).clamp(0.0, 1.0);
+swtor_world/src/fx.rs:3176  .map(|r| r.midpoint().clamp(-20.0, 20.0))
+swtor_world/src/fx.rs:3201  .map(|r| r.midpoint().clamp(0.08, 1.5))
+swtor_world/src/fx.rs:3208  .map(|c| c.sample(0.25).max(0.02))
+swtor_world/src/fx.rs:3212  .map(|c| c.sample(0.25).max(0.02))
+swtor_world/src/fx.rs:3234  .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+swtor_world/src/fx.rs:3238  .map(|r| (r.midpoint().abs() * FX_TO_METRES).clamp(0.0, 12.0))
+swtor_world/src/fx.rs:3242  .map(|r| r.midpoint().clamp(0.0, 2.0))
+swtor_world/src/fx.rs:3245  (raw_radius[0] * FX_TO_METRES).clamp(0.0, 12.0),
+swtor_world/src/fx.rs:3246  (raw_radius[1] * FX_TO_METRES).clamp(0.0, 12.0),
+swtor_world/src/fx.rs:3247  (raw_radius[2] * FX_TO_METRES).clamp(0.0, 12.0),
+swtor_world/src/fx.rs:3251  .map(|r| r.midpoint().clamp(0.0, 1.0))
+swtor_world/src/fx.rs:3281  .map(|v| (v * FX_TO_METRES).max(0.0))
+swtor_world/src/fx.rs:3288  let sec = s.parse::<f32>().unwrap_or(0.04).max(0.005);
+swtor_world/src/fx.rs:3324  .map(|r| r.midpoint().clamp(5.0, 180.0))
+swtor_world/src/fx.rs:3328  .map(|r| r.map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)))
+swtor_world/src/fx.rs:3360  .map(|r| r.midpoint().clamp(0.1, 20.0))
+swtor_world/src/fx.rs:3364  .map(|r| r.midpoint().clamp(0.0, 4.0))
+swtor_world/src/fx.rs:3390  let start_frame = raw_start_frame.max(0.0);
+swtor_world/src/fx.rs:3397  .map(|r| r.midpoint().max(0.0))
+swtor_world/src/fx.rs:3405  let u_pivot_offset = u_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
+swtor_world/src/fx.rs:3406  let v_pivot_offset = v_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
+swtor_world/src/fx.rs:3409  lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
+swtor_world/src/fx.rs:3410  let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
+swtor_world/src/fx.rs:3443  .map(|v| (v * e.trail_decay_modifier * trail_len_mod).clamp(0.05, 1.5))
+swtor_world/src/fx.rs:3447  .map(|v| v.clamp(0.0, 0.25))
+swtor_world/src/fx.rs:3543  .map(|v| (v * FX_TO_METRES).clamp(0.05, 2.0))
+swtor_world/src/fx.rs:3551  .map(|v| v.clamp(0.05, 4.0))
+swtor_world/src/fx.rs:3561  .map(|v| (v * FX_TO_METRES).clamp(0.0, 20.0))
+swtor_world/src/fx.rs:3566  .map(|v| (v * FX_TO_METRES).clamp(10.0, 5000.0))
+swtor_world/src/fx.rs:3571  .map(|v| (v * FX_TO_METRES).clamp(0.0, 100.0))
+swtor_world/src/fx.rs:3576  .map(|v| (v * FX_TO_METRES).clamp(0.0, 1000.0))
+swtor_world/src/fx.rs:3592  let inf = e.particle_scale_influence.clamp(0.0, 4.0);
+swtor_world/src/fx.rs:3596  let inf = e.particle_scale_influence.clamp(0.0, 4.0);
+swtor_world/src/fx.rs:3814  group_dur.min(4.0)
+swtor_world/src/fx.rs:3816  (m.fade_in + m.fade_out).min(3.0)
+swtor_world/src/fx.rs:3862  m.fade_in.max(0.0)
+swtor_world/src/fx.rs:3869  m.fade_out.max(0.0)
+swtor_world/src/fx.rs:3923  group_dur.min(4.0)
+swtor_world/src/fx.rs:3939  .map(|(e, f)| ((e.abs() + f.abs()) * 0.5).clamp(0.25, 3.0))
+swtor_world/src/fx.rs:3944  .map(|c| c.sample(0.5).clamp(0.1, 8.0))
+swtor_world/src/fx.rs:3947  .clamp(0.1, 8.0);
+swtor_world/src/fx.rs:3999  u_tile: p.u_tile_rate.max(0.01),
+swtor_world/src/fx.rs:4000  v_tile: p.v_tile_rate.max(0.01),
+swtor_world/src/fx.rs:4022  .map(|c| c.sample(0.5).clamp(0.1, 8.0))
+swtor_world/src/fx.rs:4064  u_tile: l1.u_tile_rate.max(0.01),
+swtor_world/src/fx.rs:4065  v_tile: l1.v_tile_rate.max(0.01),
+swtor_world/src/fx.rs:4121  let avg = (sum / count as f32).clamp(0.15, 1.5);
+swtor_world/src/fx.rs:4123  range = (range * (0.65 + avg * 0.7)).clamp(0.25, 30.0);
+swtor_world/src/fx.rs:4125  intensity *= (0.7 + avg * 0.6).clamp(0.4, 1.8);
+swtor_world/src/fx.rs:4137  range = range.min(4.5);
+swtor_world/src/fx.rs:4151  group_dur.min(4.0)
+swtor_world/src/fx.rs:4235  group_dur.min(2.5)
+swtor_world/src/fx.rs:4286  envelope_length: (zap.envelope_length * FX_TO_METRES).max(0.0),
+swtor_world/src/fx.rs:4288  cpoint_tension: zap.cpoint_tension.clamp(0.0, 10.0),
+swtor_world/src/fx.rs:4289  tessellation_dist: (zap.tessellation_dist * FX_TO_METRES).clamp(0.15, 5.0),
+swtor_world/src/fx.rs:4290  cpoint_spacing: (zap.cpoint_spacing * FX_TO_METRES).clamp(0.25, 10.0),
+swtor_world/src/fx.rs:4295  .map(|v| v.clamp(0.03, 2.0))
+swtor_world/src/fx.rs:4306  .map(|r| r.midpoint().clamp(0.0, 1.0))
+swtor_world/src/fx.rs:4315  envelope_width_amt: zap.envelope_width_amt.clamp(0.0, 4.0),
+swtor_world/src/fx.rs:4316  envelope_height_amt: zap.envelope_height_amt.clamp(0.0, 4.0),
+swtor_world/src/fx.rs:4317  envelope_depth_amt: zap.envelope_depth_amt.clamp(0.0, 4.0),
+swtor_world/src/fx.rs:4447  velocity_curve_radius: (f.velocity_curve_radius * FX_TO_METRES).max(0.0),
+swtor_world/src/fx.rs:4449  (f.velocity_curve_radii[0] * FX_TO_METRES).max(0.0),
+swtor_world/src/fx.rs:4450  (f.velocity_curve_radii[1] * FX_TO_METRES).max(0.0),
+swtor_world/src/fx.rs:4451  (f.velocity_curve_radii[2] * FX_TO_METRES).max(0.0),
+swtor_world/src/fx.rs:4501  volume: s.volume.clamp(0.0, 20.0),
+swtor_world/src/fx.rs:4506  s.fade_in_length.max(0.0)
+swtor_world/src/fx.rs:4511  s.fade_out_length.max(0.0)
+swtor_world/src/fx.rs:4515  min_distance: s.min_distance.max(0.0) * FX_TO_METRES,
+swtor_world/src/fx.rs:4516  max_distance: s.max_distance.max(0.0) * FX_TO_METRES,
+swtor_world/src/fx.rs:4517  cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
+swtor_world/src/fx.rs:4518  volume_outside_cones: s.volume_outside_cones.clamp(0.0, 2.0),
+swtor_world/src/fx.rs:4862  &dec.strings[..dec.strings.len().min(5)]
+viewer_bodies/src/fx_eval.rs:120  /// - `drag_factor = clamp(1.0 - Drag(age, lifespan), 0.0, 1.0)`
+viewer_bodies/src/fx_eval.rs:142  let drag_factor = (1.0 - drag_curve.sample_at(elapsed, lifespan)).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:258  let clamped_rot = rot_2d.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+viewer_bodies/src/fx_eval.rs:304  let u = ((d - start_dist) / (max_camera_dist - start_dist)).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:309  (d / scale_clamp_distance).min(scale).max(0.0)
+viewer_bodies/src/fx_eval.rs:311  scale.max(0.0)
+viewer_bodies/src/fx_eval.rs:325  let u = ((d - min_camera_dist) / (max_camera_dist - min_camera_dist)).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:327  (interval / factor).max(0.01)
+viewer_bodies/src/fx_eval.rs:354  let start_fade = (max_camera_dist - far_alpha_falloff).max(0.0);
+viewer_bodies/src/fx_eval.rs:380  alpha.clamp(0.0, 1.0)
+viewer_bodies/src/fx_eval.rs:406  size_curve.sample_at(elapsed, lifespan).max(0.01)
+viewer_bodies/src/fx_eval.rs:408  init_size.max(0.01)
+viewer_bodies/src/fx_eval.rs:412  x_scale_curve.sample_at(elapsed, lifespan).max(0.01) * emitter_scale[0],
+viewer_bodies/src/fx_eval.rs:413  y_scale_curve.sample_at(elapsed, lifespan).max(0.01) * emitter_scale[1],
+viewer_bodies/src/fx_eval.rs:417  init_x_scale.max(0.01) * emitter_scale[0],
+viewer_bodies/src/fx_eval.rs:418  init_y_scale.max(0.01) * emitter_scale[1],
+viewer_bodies/src/fx_eval.rs:433  (sx * s * 10.0 * dist_mult).clamp(0.0, 8192.0),
+viewer_bodies/src/fx_eval.rs:434  (sy * s * 10.0 * dist_mult).clamp(0.0, 8192.0),
+viewer_bodies/src/fx_eval.rs:442  let u = u.clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:461  (r * 0.33 + g * 0.34 + b * 0.33).clamp(0.0, 1.0)
+viewer_bodies/src/fx_eval.rs:560  let shell = shell_thickness.clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:566  let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+viewer_bodies/src/fx_eval.rs:593  let inner = (1.0 - shell).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:619  let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+viewer_bodies/src/fx_eval.rs:650  let half_h = (radius[1] * 0.5).max(0.0);
+viewer_bodies/src/fx_eval.rs:662  let dome = capsule_dome.clamp(0.0, 2.0);
+viewer_bodies/src/fx_eval.rs:681  let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+viewer_bodies/src/fx_eval.rs:698  .clamp(0.01, std::f32::consts::PI);
+viewer_bodies/src/fx_eval.rs:749  let t = (delta.abs() / velocity_curve_radius).min(1.0);
+viewer_bodies/src/fx_eval.rs:798  eval_transform_curve((dist / rad).min(1.0), vc)
+viewer_bodies/src/fx_eval.rs:867  .clamp(drift_min_deg[0].to_radians(), drift_max_deg[0].to_radians());
+viewer_bodies/src/fx_eval.rs:874  .clamp(drift_min_deg[1].to_radians(), drift_max_deg[1].to_radians());
+viewer_bodies/src/fx_eval.rs:881  .clamp(drift_min_deg[2].to_radians(), drift_max_deg[2].to_radians());
+viewer_bodies/src/fx_eval.rs:886  let max_angle = (rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
+viewer_bodies/src/fx_eval.rs:889  (max_angle / angle).min(1.0)
+viewer_bodies/src/fx_eval.rs:975  let dur = duration.max(0.01);
+viewer_bodies/src/fx_eval.rs:1137  let dur = duration.max(0.01);
+viewer_bodies/src/fx_eval.rs:1156  let alpha = (start_alpha + (target_alpha - start_alpha) * u).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:1176  let life = (1.0 - (age - sample_time) / decay.max(0.05)).clamp(0.0, 1.0);
+viewer_bodies/src/fx_eval.rs:1205  let lumens = (intensity.max(0.0) * 600.0 * profile_gain).clamp(0.0, 4000.0);
+viewer_bodies/src/fx_eval.rs:1206  let range_m = (range_he * 10.0).clamp(0.5, 40.0);
+viewer_bodies/src/fx_eval.rs:1214  .clamp(0.1, std::f32::consts::FRAC_PI_2 - 0.02);
+viewer_bodies/src/fx_eval.rs:1220  .clamp(0.0, (outer_angle_rad - 0.02).max(0.0));
