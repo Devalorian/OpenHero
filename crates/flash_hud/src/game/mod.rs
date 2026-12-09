@@ -229,6 +229,16 @@ impl Timer {
     }
 }
 
+/// The number an ability asked for by its game name (`abl.…`) is kept
+/// under: FNV-1a of the name, folded to 32 bits with the top bit set so it
+/// never meets a slot's own small number.
+pub fn fqn_ability_id(fqn: &str) -> u32 {
+    let h = fqn.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    h | 0x8000_0000
+}
+
 /// One ability as the HUD asks about it via `as.GetsAbility`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ability {

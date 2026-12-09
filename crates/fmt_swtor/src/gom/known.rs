@@ -1961,6 +1961,9 @@ pub const MAP_PAGE_TRIGGERS: u64 = 0x4000_0030_679d_7330;
 /// `mpnMapTags` to show on it (the Tython overworld page answers to
 /// `map_tython_overworld`).
 pub const MAP_PAGE_TAGS: u64 = 0x4000_0003_b970_d7b7;
+/// The id of a page's display name in the `str.sys.worldmap` table (Tython's
+/// overworld: "Tython"; `map_int_gnarls_retreat`: "Masters' Retreat").
+pub const MAP_PAGE_NAME_STRING: u64 = 0x4000_0000_858f_c65e;
 
 /// The hash `mapdata` files names under: FNV-1a (64-bit) of the name in upper
 /// case.
@@ -1992,6 +1995,8 @@ pub struct MapPage {
     pub triggers: Vec<u64>,
     /// [`MAP_PAGE_TAGS`].
     pub tags: Vec<String>,
+    /// [`MAP_PAGE_NAME_STRING`].
+    pub name_string: Option<u64>,
 }
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
@@ -2045,6 +2050,9 @@ impl WorldAreaMeta {
                                 }
                                 (MAP_PAGE_ID, Value::Int(v)) => page.id = Some(*v as u64),
                                 (MAP_PAGE_PARENT, Value::Int(v)) => page.parent = Some(*v as u64),
+                                (MAP_PAGE_NAME_STRING, Value::Int(v)) => {
+                                    page.name_string = Some(*v as u64)
+                                }
                                 (MAP_PAGE_TAGS, Value::List(items)) => {
                                     page.tags = items
                                         .iter()

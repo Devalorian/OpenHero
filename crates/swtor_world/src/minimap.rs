@@ -55,6 +55,35 @@ pub struct Page {
     /// Whether another page holds this one (an interior); the top page,
     /// the overworld, has no parent.
     pub has_parent: bool,
+    /// The name the map shows for it (`str.sys.worldmap`): "Tython" for the
+    /// overworld, "Masters' Retreat" for an interior. Line breaks the table
+    /// writes as `<br>` are joined with " - ".
+    pub display_name: Option<String>,
+}
+
+/// The `str.sys.worldmap` table (English), by entry id.
+pub fn page_names(install: &tor_vfs::Install) -> std::collections::HashMap<u64, String> {
+    let Some(Ok(bytes)) = install.read(&fmt_swtor::stb::path("en-us", "sys.worldmap")) else {
+        return Default::default();
+    };
+    fmt_swtor::stb::read(&bytes)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| !e.text.trim().is_empty())
+                .map(|e| (e.id, page_name_text(e.text)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A page name as the map shows it on one line.
+pub fn page_name_text(raw: &str) -> String {
+    raw.split("<br>")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ")
 }
 
 impl Page {
@@ -127,6 +156,7 @@ impl AreaMaps {
             .into_iter()
             .map(|(_, _, fields)| WorldAreaMeta::from_fields(&fields))
             .find(|m| !m.pages.is_empty())?;
+        let names = page_names(install);
         let pages: Vec<Page> = meta
             .pages
             .iter()
@@ -143,6 +173,7 @@ impl AreaMaps {
                     ),
                     trigger_names: p.triggers.clone(),
                     has_parent: p.parent.is_some_and(|parent| Some(parent) != p.id),
+                    display_name: p.name_string.and_then(|id| names.get(&id).cloned()),
                 })
             })
             .collect();
@@ -267,7 +298,17 @@ mod tests {
             texture: String::new(),
             trigger_names: vec![],
             has_parent: name != "world",
+            display_name: None,
         }
+    }
+
+    #[test]
+    fn page_names_join_their_lines() {
+        assert_eq!(page_name_text("Tython"), "Tython");
+        assert_eq!(
+            page_name_text("Jedi Temple<br>Level 2"),
+            "Jedi Temple - Level 2"
+        );
     }
 
     fn maps() -> AreaMaps {

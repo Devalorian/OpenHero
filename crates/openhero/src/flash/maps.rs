@@ -9,6 +9,72 @@ pub(crate) struct AreaMapCache {
     pub(super) images: Vec<Option<flash_hud::game::Image>>,
     /// The notes the area places, with their templates' icons.
     pub(super) notes: Vec<swtor_world::map_notes::AreaNote>,
+    /// The abilities the World Map's footer names (`abl.…`), with their
+    /// names and icons from the install.
+    pub(super) abilities: Vec<(String, flash_hud::game::Ability)>,
+}
+
+/// The abilities `WorldMapAbilityUnlockContainer` lists by name: Quick
+/// Travel, Fleet Pass and Priority Transport.
+pub(super) const MAP_WINDOW_ABILITIES: [&str; 3] = [
+    "abl.player.quick_travel_selection",
+    "abl.player.quick_travel_to_fleet",
+    "abl.legacy.perks.priority_transport.starship",
+];
+
+/// Each of [`MAP_WINDOW_ABILITIES`] with its name, description, icon and
+/// cooldown, from its record and `str.abl`. Missing records are left out.
+pub(super) fn map_window_abilities(
+    install: &tor_vfs::Install,
+    gom: &swtor_world::catalog::PrototypeCatalog,
+) -> Vec<(String, flash_hud::game::Ability)> {
+    // Read once a run: a catalog built without ability names (the map
+    // loader's own, before the run's shared one is ready) cannot find them,
+    // so that case indexes the abilities once, on this loader thread.
+    static FOUND: std::sync::OnceLock<Vec<(String, flash_hud::game::Ability)>> =
+        std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let found = read_map_window_abilities(install, gom);
+            if found.len() == MAP_WINDOW_ABILITIES.len() {
+                return found;
+            }
+            let indexed = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
+            read_map_window_abilities(install, &indexed)
+        })
+        .clone()
+}
+
+fn read_map_window_abilities(
+    install: &tor_vfs::Install,
+    gom: &swtor_world::catalog::PrototypeCatalog,
+) -> Vec<(String, flash_hud::game::Ability)> {
+    let records: Vec<swtor_world::abilities::Ability> = MAP_WINDOW_ABILITIES
+        .iter()
+        .filter_map(|fqn| {
+            let fields = gom.fields_by_name(install, fqn).ok()?;
+            Some(swtor_world::abilities::Ability::from_record(fqn, &fields))
+        })
+        .collect();
+    let refs: Vec<_> = records
+        .iter()
+        .filter_map(|a| a.name_ref.clone().map(|r| (a.id, r)))
+        .collect();
+    let names = swtor_world::abilities::english_names(install, &refs);
+    let descriptions = swtor_world::abilities::english_descriptions(install, &refs);
+    records
+        .into_iter()
+        .map(|a| {
+            let ability = flash_hud::game::Ability {
+                icon: a.numbers.animation.clone().unwrap_or_default(),
+                name: names.get(&a.id).cloned().unwrap_or_default(),
+                description: descriptions.get(&a.id).cloned().unwrap_or_default(),
+                cooldown: a.numbers.cooldown_seconds.map_or(0.0, f64::from),
+                ..Default::default()
+            };
+            (a.name, ability)
+        })
+        .collect()
 }
 
 impl AreaMapCache {
@@ -136,6 +202,7 @@ pub(super) fn load_area_map_cache(
                 maps,
                 images,
                 notes,
+                abilities: map_window_abilities(install, gom),
             });
         }
     }
@@ -189,6 +256,7 @@ pub(super) fn load_area_map_cache(
                             texture: path.clone(),
                             trigger_names: vec![],
                             has_parent: false,
+                            display_name: None,
                         }],
                         triggers: vec![],
                     },
@@ -198,6 +266,7 @@ pub(super) fn load_area_map_cache(
                         rgba: decoded.rgba,
                     })],
                     notes: swtor_world::map_notes::load(install, gom, area_id),
+                    abilities: map_window_abilities(install, gom),
                 });
             }
         }
