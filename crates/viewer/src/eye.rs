@@ -1,9 +1,9 @@
-//! Custom Bevy PBR material extension for character eyes, adapted from
-//! MatMADNESS's MIT-licensed `HumanShaders/eye_shader.gdshader`.
+//! Custom Bevy PBR material extension for character eyes (`Eye`).
 //!
-//! Adds corneal parallax refraction for the iris and splits lighting between a
-//! concave iris diffuse normal (caustic focus) and a smooth convex corneal
-//! specular dome (sharp catchlights).
+//! Implements SWTOR's `Eye` dual-normal method from raw `rotationMap1` and
+//! tinted `glossMap`: forward convex normal `N_fwd`, inverted-XY concave iris
+//! normal `N_inv`, 35% half-Lambert wrap, `pow(9.0)` iris specular via
+//! `reflect(-N_fwd, N_inv)`, and `pow(25.0)` corneal wet glint.
 
 use std::collections::HashMap;
 
@@ -11,43 +11,83 @@ use bevy::asset::embedded_asset;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{
+    DisableSelfShadowing, RoomLighting, ShadowId, SwtorRampTexture, find_room_lighting,
+    find_shadow_mask,
+};
 
-/// A `StandardMaterial` extended with SWTOR's `Eye` dual-specular shading and
-/// corneal parallax refraction.
+/// A `StandardMaterial` extended with SWTOR's `Eye` dual-normal shading.
 pub type EyeMaterial = ExtendedMaterial<StandardMaterial, EyeMaterialExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, Default)]
 pub struct EyeMaterialUniform {
-    pub parallax_scale: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
+    /// Bit 0 = has raw `rotation_map`, bit 1 = has `gloss_map`.
+    pub flags: u32,
+    pub dissolve_factor: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    /// Clamped `[0, 1]` `(intensity, blur, contrast, spec_influence)` for `#envmap`.
+    pub reflection_params: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[uniform(100, EyeMaterialUniform)]
 pub struct EyeMaterialExt {
-    pub parallax_scale: f32,
+    pub flags: u32,
+    pub dissolve_factor: f32,
+    pub reflection_params: Vec4,
     #[texture(101)]
     #[sampler(102)]
     pub ramp_texture: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub rotation_map: Option<Handle<Image>>,
+    #[texture(105)]
+    #[sampler(106)]
+    pub gloss_map: Option<Handle<Image>>,
+    #[storage(120, read_only)]
+    pub lighting_buffer: Handle<ShaderBuffer>,
+    #[texture(121)]
+    #[sampler(122)]
+    pub cloud_texture: Handle<Image>,
+    #[texture(123)]
+    pub cloud_mask_texture: Handle<Image>,
+    #[storage(125, read_only)]
+    pub local_lights_buffer: Handle<ShaderBuffer>,
+    #[texture(126)]
+    pub gobo_atlas_texture: Handle<Image>,
+    #[texture(127)]
+    pub falloff_ramp_texture: Handle<Image>,
 }
 
 impl From<&EyeMaterialExt> for EyeMaterialUniform {
     fn from(ext: &EyeMaterialExt) -> Self {
         Self {
-            parallax_scale: ext.parallax_scale,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
+            flags: ext.flags,
+            dissolve_factor: ext.dissolve_factor,
+            _pad0: 0,
+            _pad1: 0,
+            reflection_params: ext.reflection_params,
         }
     }
 }
 
 impl MaterialExtension for EyeMaterialExt {
+    /// Blended passes write alpha the way the game does; see
+    /// [`crate::upgrades::game_alpha_channel_blend`].
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        crate::upgrades::game_alpha_channel_blend(descriptor);
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://viewer/eye.wgsl".into()
     }
@@ -59,15 +99,21 @@ impl MaterialExtension for EyeMaterialExt {
 
 /// Marker attached to eyeball mesh entities so `EyePlugin` upgrades their
 /// `StandardMaterial` into an `EyeMaterial`.
-#[derive(Component)]
-pub struct EyeMesh;
+#[derive(Component, Clone, Default)]
+pub struct EyeMesh {
+    pub rotation_map: Option<Handle<Image>>,
+    pub gloss_map: Option<Handle<Image>>,
+    pub reflection_params: Vec4,
+}
 
 #[derive(Resource, Default)]
-struct UpgradedEyes(HashMap<AssetId<StandardMaterial>, Handle<EyeMaterial>>);
+struct UpgradedEyes(
+    HashMap<(AssetId<StandardMaterial>, AssetId<Image>, AssetId<ShaderBuffer>), Handle<EyeMaterial>>,
+);
 
 impl crate::upgrades::ForgetMaterials for UpgradedEyes {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
-        self.0.retain(|id, _| !gone.contains(id));
+        self.0.retain(|(id, _, _), _| !gone.contains(id));
     }
 }
 
@@ -87,25 +133,75 @@ impl Plugin for EyePlugin {
 
 fn upgrade_eye_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<EyeMesh>>,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &EyeMesh), crate::upgrades::Rebuild<EyeMesh>>,
+    room_lights: Query<&RoomLighting>,
+    disable_self: Query<&DisableSelfShadowing>,
+    shadow_ids: Query<&ShadowId>,
+    parents: Query<&ChildOf>,
     standard: Res<Assets<StandardMaterial>>,
     mut eyes: ResMut<Assets<EyeMaterial>>,
     mut cache: ResMut<UpgradedEyes>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, eye) in &query {
         let id = mat.0.id();
-        let eye_handle = if let Some(cached) = cache.0.get(&id) {
+        let (ramp_handle, lighting_handle, cloud_texture, cloud_mask_texture) =
+            find_room_lighting(entity, &room_lights, &parents)
+                .map(|r| {
+                    (
+                        r.0.ramp.clone(),
+                        r.0.lighting.clone(),
+                        r.0.cloud_texture.clone(),
+                        r.0.cloud_mask_texture.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        ramp.handle.clone(),
+                        ramp.lighting.clone(),
+                        ramp.cloud_texture.clone(),
+                        ramp.cloud_mask_texture.clone(),
+                    )
+                });
+        let (no_self_shadow, shadow_id) =
+            find_shadow_mask(entity, &disable_self, &shadow_ids, &parents);
+        let key = (id, ramp_handle.id(), lighting_handle.id());
+        let eye_handle = if !no_self_shadow && shadow_id == 0
+            && let Some(cached) = cache.0.get(&key)
+        {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
+            let mut flags = 0u32;
+            if eye.rotation_map.is_some() {
+                flags |= 1;
+            }
+            if eye.gloss_map.is_some() {
+                flags |= 2;
+            }
+            if no_self_shadow {
+                flags |= 1 << 16;
+            }
+            flags |= (shadow_id & 0x7fff) << 17;
             let handle = eyes.add(EyeMaterial {
                 base: base.clone(),
                 extension: EyeMaterialExt {
-                    parallax_scale: 0.04,
-                    ramp_texture: ramp.handle.clone(),
+                    flags,
+                    dissolve_factor: 0.0,
+                    reflection_params: eye.reflection_params,
+                    ramp_texture: ramp_handle,
+                    rotation_map: eye.rotation_map.clone(),
+                    gloss_map: eye.gloss_map.clone(),
+                    lighting_buffer: lighting_handle,
+                    cloud_texture,
+                    cloud_mask_texture,
+                    local_lights_buffer: ramp.local_lights.clone(),
+                    gobo_atlas_texture: ramp.gobo_atlas.clone(),
+                    falloff_ramp_texture: ramp.falloff_ramp_atlas.clone(),
                 },
             });
-            cache.0.insert(id, handle.clone());
+            if !no_self_shadow && shadow_id == 0 {
+                cache.0.insert(key, handle.clone());
+            }
             handle
         } else {
             continue;
@@ -113,6 +209,7 @@ fn upgrade_eye_materials(
         commands
             .entity(entity)
             .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(crate::upgrades::SourceMaterial(mat.0.clone()))
             .insert(MeshMaterial3d(eye_handle));
     }
 }

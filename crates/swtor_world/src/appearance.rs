@@ -624,6 +624,7 @@ struct AppearanceXmlCache {
     slots: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<Index>>>,
     colours: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<Colours>>>,
     dye_palettes: HashMap<tor_vfs::ContentKey, Option<fmt_swtor::mat::SurfacePalette>>,
+    gom_palettes: HashMap<String, Option<fmt_swtor::mat::SurfacePalette>>,
     face_xml: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<String>>>,
 }
 
@@ -813,6 +814,31 @@ pub fn skin_colour(install: &tor_vfs::Install, appearance: &Appearance) -> Optio
     cached_colour_table(install, "skincolor")?.get(id)
 }
 
+/// The authored HSbc palette record for an appearance's `skincolor` slot, when
+/// the install (or a mod) ships the `<Palette>` XML file named by
+/// `skincolor/index.xml`.
+pub fn skin_palette(
+    install: &tor_vfs::Install,
+    appearance: &Appearance,
+) -> Option<fmt_swtor::mat::SurfacePalette> {
+    let id = appearance.slot("skincolor")?.model;
+    let table = cached_colour_table(install, "skincolor")?;
+    dye_palette(install, &table, id)
+}
+
+/// The authored HSbc palette record for an appearance's `skincolor` slot,
+/// checking loose `<Palette>` XML overrides first and then the install's
+/// compiled `dynamic.skincolor.<art_name>` GOM prototype in `catalog`.
+pub fn skin_palette_with_catalog(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    appearance: &Appearance,
+) -> Option<fmt_swtor::mat::SurfacePalette> {
+    let id = appearance.slot("skincolor")?.model;
+    let table = cached_colour_table(install, "skincolor")?;
+    dye_palette_with_catalog(install, catalog, &table, "skincolor", id)
+}
+
 /// The dye a slot's two hue ids name: the primary's colour and then the
 /// secondary's, or the primary again when the slot names only one. `None`
 /// when neither hue is in the table.
@@ -846,24 +872,84 @@ pub fn dye_palette(
     parsed
 }
 
+/// The authored [`fmt_swtor::mat::SurfacePalette`] for `id` in `table`:
+/// checks loose `<Palette>` XML files first (for mod overrides and
+/// `garmenthue` XMLs), then decodes the compiled `dynamic.<slot>.<stem>`
+/// prototype from `catalog`.
+pub fn dye_palette_with_catalog(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    table: &Colours,
+    slot: &str,
+    id: u32,
+) -> Option<fmt_swtor::mat::SurfacePalette> {
+    if let Some(xml) = dye_palette(install, table, id) {
+        return Some(xml);
+    }
+    let stem = table
+        .art_name(id)
+        .map(str::to_string)
+        .or_else(|| {
+            let file = table.file(id)?;
+            let name = file.rsplit(['/', '\\']).next()?;
+            Some(
+                name.strip_suffix(".xml")
+                    .unwrap_or(name)
+                    .to_ascii_lowercase(),
+            )
+        })?;
+    let fqn = format!("dynamic.{}.{stem}", slot.to_ascii_lowercase());
+    if let Ok(guard) = xml_cache().read()
+        && let Some(cached) = guard.gom_palettes.get(&fqn)
+    {
+        return *cached;
+    }
+    let parsed = catalog
+        .fields_by_name(install, &fqn)
+        .ok()
+        .and_then(|fields| fmt_swtor::gom::known::surface_palette_from_fields(&fields));
+    if let Ok(mut guard) = xml_cache().write() {
+        guard.gom_palettes.insert(fqn, parsed);
+    }
+    parsed
+}
+
 /// The dyes an appearance's garment slots name, by our slot name (`chest`,
 /// `leg`, …). Each hue is an entry in the install's `garmenthue` table, and
 /// a garment with both is painted in its primary and secondary colours.
 pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap<String, Dye> {
+    garment_dyes_inner(install, None, appearance)
+}
+
+/// [`garment_dyes`] with GOM prototype fallback for hues without loose XMLs.
+pub fn garment_dyes_with_catalog(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    appearance: &Appearance,
+) -> HashMap<String, Dye> {
+    garment_dyes_inner(install, Some(catalog), appearance)
+}
+
+fn garment_dyes_inner(
+    install: &tor_vfs::Install,
+    catalog: Option<&PrototypeCatalog>,
+    appearance: &Appearance,
+) -> HashMap<String, Dye> {
     let mut dyes = HashMap::new();
     let Some(table) = cached_colour_table(install, "garmenthue") else {
         return dyes;
+    };
+    let read_pal = |id: u32| match catalog {
+        Some(cat) => dye_palette_with_catalog(install, cat, &table, "garmenthue", id),
+        None => dye_palette(install, &table, id),
     };
     for slot in &appearance.slots {
         if let Some(mut dye) = dye_of(&table, &slot.hues) {
             // The game paints a garment with each hue's own numbers. A
             // garment with one hue wears it as both.
-            let primary = slot
-                .hues
-                .first()
-                .and_then(|id| dye_palette(install, &table, *id));
+            let primary = slot.hues.first().and_then(|id| read_pal(*id));
             let secondary = match slot.hues.get(1) {
-                Some(id) => dye_palette(install, &table, *id),
+                Some(id) => read_pal(*id),
                 None => primary,
             };
             if let (Some(primary), Some(secondary)) = (primary, secondary) {
@@ -876,45 +962,100 @@ pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> Hash
 }
 
 /// The colour a character's own colour slot names (`haircolor`, `eyecolor`),
-/// as a dye with that colour as both of its hues.
+/// as a dye with that colour as both of its hues. When the install (or a mod)
+/// ships an authored `<Palette>` XML for that entry, its HSbc and specular
+/// numbers are attached directly.
 pub fn colour_dye(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<Dye> {
+    colour_dye_inner(install, None, appearance, slot)
+}
+
+/// [`colour_dye`] with compiled GOM prototype palette lookup from `catalog`.
+pub fn colour_dye_with_catalog(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    appearance: &Appearance,
+    slot: &str,
+) -> Option<Dye> {
+    colour_dye_inner(install, Some(catalog), appearance, slot)
+}
+
+fn colour_dye_inner(
+    install: &tor_vfs::Install,
+    catalog: Option<&PrototypeCatalog>,
+    appearance: &Appearance,
+    slot: &str,
+) -> Option<Dye> {
     let id = appearance.slot(slot)?.model;
-    let colour = cached_colour_table(install, slot)?.get(id)?;
-    Some(Dye::colours(colour, colour))
+    let table = cached_colour_table(install, slot)?;
+    let authored = match catalog {
+        Some(cat) => dye_palette_with_catalog(install, cat, &table, slot, id),
+        None => dye_palette(install, &table, id),
+    };
+    let colour = table.get(id).unwrap_or([128, 128, 128]);
+    if table.get(id).is_none() && authored.is_none() {
+        return None;
+    }
+    Some(Dye(colour, colour, authored.map(|pal| [pal, pal])))
 }
 
 /// The dyes a whole look wears: its garments' (see [`garment_dyes`]), the
 /// `hair` slot in the record's hair colour, and under the key `eyes` the
 /// colour the head's eyeball material is painted in.
 pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap<String, Dye> {
-    let mut dyes = garment_dyes(install, appearance);
-    if let Some(dye) = colour_dye(install, appearance, "haircolor") {
+    look_dyes_inner(install, None, appearance)
+}
+
+/// [`look_dyes`] with compiled GOM prototype palette lookup from `catalog` for
+/// hair, eyes, and garments.
+pub fn look_dyes_with_catalog(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    appearance: &Appearance,
+) -> HashMap<String, Dye> {
+    look_dyes_inner(install, Some(catalog), appearance)
+}
+
+fn look_dyes_inner(
+    install: &tor_vfs::Install,
+    catalog: Option<&PrototypeCatalog>,
+    appearance: &Appearance,
+) -> HashMap<String, Dye> {
+    let mut dyes = garment_dyes_inner(install, catalog, appearance);
+    if let Some(dye) = colour_dye_inner(install, catalog, appearance, "haircolor") {
         dyes.insert("hair".to_string(), dye);
     }
-    if let Some(dye) = colour_dye(install, appearance, "eyecolor") {
+    if let Some(dye) = colour_dye_inner(install, catalog, appearance, "eyecolor") {
         // Palette 1 is the iris and palette 2 is the sclera. Passing the iris
         // colour for both painted the whites of the eyes the iris colour.
-        dyes.insert("eyes".to_string(), Dye::colours(dye.0, [235, 232, 228]));
+        let authored = dye
+            .2
+            .map(|[iris, _]| [iris, fmt_swtor::mat::SurfacePalette::default()]);
+        dyes.insert("eyes".to_string(), Dye(dye.0, [235, 232, 228], authored));
     }
     dyes
 }
 
 /// The texture files a face's paint layers come from: the `complexion`
 /// slot's map (eyebrows, blush, lip and lid shading, multiplied into the
-/// skin) and the `facepaint` slot's map (makeup, laid over the skin by its
-/// alpha) and the `age` slot's map (a scar or the lines of age, which
-/// shades the skin and bends its normals). Each is an install path, such as
-/// `resources/art/dynamic/player_character/face_customization/make_up/makeup_human_non_c02_f.dds`.
+/// skin), the `cosmetics` slot's map (lipstick, eyeshadow, and blush,
+/// alpha-blended in gamma space), the `facepaint` slot's map (makeup or
+/// tattoos, alpha-blended over the skin in gamma space), and the `age` slot's
+/// map (a scar or the lines of age, which shades the skin with `FlushTone` and
+/// bends its normals). Each is an install path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FaceLayers {
     pub complexion: Option<String>,
+    pub cosmetics: Option<String>,
     pub facepaint: Option<String>,
     pub scar: Option<String>,
 }
 
 impl FaceLayers {
     pub fn is_empty(&self) -> bool {
-        self.complexion.is_none() && self.facepaint.is_none() && self.scar.is_none()
+        self.complexion.is_none()
+            && self.cosmetics.is_none()
+            && self.facepaint.is_none()
+            && self.scar.is_none()
     }
 }
 
@@ -971,6 +1112,7 @@ fn base_file_of(xml: &str, id: u32) -> Option<String> {
 pub fn face_layers(install: &tor_vfs::Install, appearance: &Appearance) -> FaceLayers {
     FaceLayers {
         complexion: face_layer(install, appearance, "complexion"),
+        cosmetics: face_layer(install, appearance, "cosmetics"),
         facepaint: face_layer(install, appearance, "facepaint"),
         scar: face_layer(install, appearance, "age"),
     }
@@ -1166,6 +1308,7 @@ mod tests {
             folder: "resources/art/dynamic/garmenthue".into(),
             by_id: vec![(10, [200, 30, 40]), (11, [20, 40, 90])],
             files: Vec::new(),
+            names: Vec::new(),
         }
     }
 

@@ -20,6 +20,8 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     /// Counts up by one for each frame drawn.
     pub number: u64,
+    /// When the HUD finished drawing it, so the host can report its age.
+    pub drawn_at: Instant,
 }
 
 enum Command {
@@ -54,10 +56,15 @@ enum Command {
     Dialog(crate::dialog::DialogState),
     DialogSkip(bool),
     Resize(u32, u32),
+    /// The game wants a frame drawn for the frame it is about to show.
+    Draw,
     Inspect(
         Option<String>,
         std::sync::mpsc::SyncSender<Vec<crate::UiElement>>,
     ),
+    /// Ask whether the movie's pick has the cursor over something it draws,
+    /// before a press is sent.
+    HitsStage(std::sync::mpsc::SyncSender<bool>),
     ChangeRoot(&'static str),
     Call(String, String, Vec<Value>),
     Stop,
@@ -89,6 +96,12 @@ pub struct HudThread {
     nameplates_handled: Arc<AtomicU64>,
     np_commands: Sender<NpCommand>,
     np_handle: Option<std::thread::JoinHandle<()>>,
+    /// When the last click, key or wheel turn went to the HUD, so the frame
+    /// drawn in answer to it can be timed.
+    input_sent: Arc<Mutex<Option<Instant>>>,
+    /// The host's HUD image, published by the render world each frame once it
+    /// exists, so a frame is drawn straight into it and never copied.
+    draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -100,11 +113,33 @@ pub struct Status {
     /// The mean cost of the last second of work, in milliseconds.
     pub tick_ms: f32,
     pub render_ms: f32,
+    /// How long the input that the last drawn frame answered waited for it.
+    pub input_to_draw_ms: f32,
 }
 
 /// The longest wait between two drawn frames when nothing asks for more:
 /// about 30 frames a second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// The shortest gap between two HUD ticks. `ui_hud` is authored at 30 fps and
+/// the panel movies at 24, so ticking faster only repeats the work around the
+/// movie's own frames; the host's draw requests do not need a tick at all.
+const TICK_GAP_MIN: Duration = Duration::from_millis(33);
+/// The longest gap, so a movie that reports no frame due cannot stall the
+/// rest of the thread, such as the dock poll.
+const TICK_GAP_MAX: Duration = Duration::from_millis(250);
+
+/// How long to wait before the movie's next frame, kept between
+/// [`TICK_GAP_MIN`] and [`TICK_GAP_MAX`].
+fn next_tick_gap(movie: Duration) -> Duration {
+    movie.clamp(TICK_GAP_MIN, TICK_GAP_MAX)
+}
+
+/// How long a press waits for the movie's own pick before it falls back to
+/// the cached answer. The HUD thread is normally waiting on its channel, so
+/// the answer comes back well inside a millisecond; only a draw in progress
+/// takes longer, and then the press uses the last frame's answer.
+const PRESS_PICK_WAIT: Duration = Duration::from_millis(2);
 
 impl HudThread {
     /// Start the HUD. `open` runs on the new thread and opens the install
@@ -179,7 +214,22 @@ impl HudThread {
                 .ok()
         };
         let np_tx = np_commands.clone();
-        let (slot, gpu_slot, pool, report, over_flag, dock_slot, mail, fs_mail, np_dist_slot) = (
+        let input_sent: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> =
+            Arc::new(Mutex::new(None));
+        let (
+            slot,
+            gpu_slot,
+            pool,
+            report,
+            over_flag,
+            dock_slot,
+            mail,
+            fs_mail,
+            np_dist_slot,
+            in_mail,
+            target_slot,
+        ) = (
             latest.clone(),
             latest_gpu.clone(),
             recycle.clone(),
@@ -189,6 +239,8 @@ impl HudThread {
             outbox.clone(),
             fs_outbox.clone(),
             nameplate_max_distance.clone(),
+            input_sent.clone(),
+            draw_target.clone(),
         );
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
@@ -207,8 +259,23 @@ impl HudThread {
                             *d = hud.game().nameplate_config().maximum_distance;
                         }
                         run(
-                            hud, width, height, np_fonts, np_gpu, receiver, slot, gpu_slot, np_tx,
-                            pool, report, over_flag, dock_slot, mail, fs_mail,
+                            hud,
+                            width,
+                            height,
+                            np_fonts,
+                            np_gpu,
+                            receiver,
+                            slot,
+                            gpu_slot,
+                            np_tx,
+                            pool,
+                            report,
+                            over_flag,
+                            dock_slot,
+                            mail,
+                            fs_mail,
+                            in_mail,
+                            target_slot,
                         )
                     }
                     Err(error) => {
@@ -237,13 +304,59 @@ impl HudThread {
             nameplates_handled,
             np_commands,
             np_handle,
+            input_sent,
+            draw_target,
             handle,
+        }
+    }
+
+    /// Ask the HUD to draw one frame for the frame the game is about to show.
+    /// The send wakes the HUD thread from its wait, so a request is answered
+    /// at once instead of at the next cadence tick.
+    pub fn request_frame(&self) {
+        let _ = self.commands.send(Command::Draw);
+    }
+
+    /// The slot the newest GPU-resident frame lands in. The render world takes
+    /// a frame from it in `Prepare`, so a frame the HUD finished drawing after
+    /// `show` ran is still copied into the frame being drawn.
+    pub fn gpu_frame_slot(&self) -> Arc<Mutex<Option<GpuFrame>>> {
+        self.latest_gpu.clone()
+    }
+
+    /// The slot the host publishes its HUD image in, so frames are drawn
+    /// straight into that image instead of into a texture it then copies.
+    pub fn draw_target_slot(&self) -> Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> {
+        self.draw_target.clone()
+    }
+
+    /// Same as [`HudThread::gpu_frame_slot`], for the nameplate movie.
+    pub fn nameplate_gpu_frame_slot(&self) -> Arc<Mutex<Option<GpuFrame>>> {
+        self.latest_nameplates_gpu.clone()
+    }
+
+    /// Remember when a click, key or wheel turn went to the HUD.
+    fn note_input(&self) {
+        if let Ok(mut slot) = self.input_sent.lock() {
+            *slot = Some(Instant::now());
         }
     }
 
     /// Whether the last mouse position hit a visible Flash HUD element.
     pub fn cursor_over(&self) -> bool {
         self.cursor_over.load(Ordering::Relaxed)
+    }
+
+    /// Whether the movie's own pick has the cursor over something it draws,
+    /// asked now. The cached answer in [`HudThread::cursor_over`] is a frame
+    /// old, and that frame is the one a window opened on.
+    pub fn hits_stage(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self.commands.send(Command::HitsStage(tx)).is_err() {
+            return self.cursor_over();
+        }
+        rx.recv_timeout(PRESS_PICK_WAIT)
+            .unwrap_or_else(|_| self.cursor_over())
     }
 
     /// Take the newest GPU-resident frame drawn by Ruffle, if any.
@@ -403,11 +516,15 @@ impl HudThread {
 
     /// Pass mouse input to the HUD.
     pub fn mouse(&self, input: crate::Mouse) {
+        if !matches!(input, crate::Mouse::Move { .. }) {
+            self.note_input();
+        }
         let _ = self.commands.send(Command::Mouse(input));
     }
 
     /// Pass keyboard, character, clipboard, or focus input to the HUD.
     pub fn key(&self, input: crate::KeyInput) {
+        self.note_input();
         let _ = self.commands.send(Command::Key(input));
     }
 
@@ -638,7 +755,11 @@ fn run_nameplates(
                             texture,
                             view,
                             dock: crate::PrefsDockState::default(),
+                            drawn_at: Instant::now(),
                             number: received,
+                            // Nameplates draw into their own texture, which the
+                            // render world copies.
+                            in_image: false,
                         });
                     }
                 } else {
@@ -651,6 +772,7 @@ fn run_nameplates(
                             height: h,
                             rgba,
                             number: received,
+                            drawn_at: Instant::now(),
                         });
                     }
                 }
@@ -659,6 +781,22 @@ fn run_nameplates(
         // After the frame is in its slot, so a host that sees the count
         // finds the frame.
         handled.store(received, Ordering::Release);
+    }
+}
+
+/// How long the input this frame answers waited for it. The previous reading
+/// stands while no input is waiting.
+fn note_drawn(
+    input_sent: &Mutex<Option<Instant>>,
+    drawn_at: Instant,
+    previous: Duration,
+) -> Duration {
+    let Ok(mut slot) = input_sent.lock() else {
+        return previous;
+    };
+    match slot.take() {
+        Some(sent) => drawn_at.saturating_duration_since(sent),
+        None => previous,
     }
 }
 
@@ -679,6 +817,8 @@ fn run(
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Outbox,
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
+    input_sent: Arc<Mutex<Option<Instant>>>,
+    draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
@@ -689,14 +829,17 @@ fn run(
         (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
     let mut window_start = Instant::now();
     let mut last_dock_poll = Instant::now() - Duration::from_secs(1);
-    let mut dock_open = false;
     let mut pending_menubar: Option<crate::menubar::MenubarConfig> = None;
     let mut dialog_state = crate::dialog::DialogState::default();
     let mut queued_cmd: Option<Command> = None;
     let mut global_scale: Option<f64> = None;
+    let mut dock_state = crate::PrefsDockState::default();
+    let mut input_to_draw = Duration::ZERO;
     loop {
         let mut discrete_event = false;
         let mut any_command = false;
+        let mut draw_requested = false;
+        let mut pointer_moved = false;
         let mut pending_resize: Option<(u32, u32)> = None;
         let mut first = queued_cmd.take();
         loop {
@@ -704,7 +847,8 @@ fn run(
                 Some(c) => Ok(c),
                 None => commands.try_recv(),
             };
-            if cmd.is_ok() {
+            // A draw request only wakes the loop; it is not activity.
+            if cmd.is_ok() && !matches!(&cmd, Ok(Command::Draw)) {
                 any_command = true;
             }
             match cmd {
@@ -774,7 +918,9 @@ fn run(
                 }
                 Ok(Command::Mouse(input)) => {
                     let is_leave = matches!(input, crate::Mouse::Leave);
-                    if !matches!(input, crate::Mouse::Move { .. }) {
+                    if matches!(input, crate::Mouse::Move { .. }) {
+                        pointer_moved = true;
+                    } else {
                         discrete_event = true;
                     }
                     hud.mouse(input);
@@ -831,6 +977,11 @@ fn run(
                     let items = hud.inspect_ui(filter.as_deref());
                     let _ = tx.send(items);
                 }
+                Ok(Command::HitsStage(tx)) => {
+                    let hits = hud.mouse_hits_stage();
+                    cursor_over.store(hits, Ordering::Relaxed);
+                    let _ = tx.send(hits);
+                }
                 Ok(Command::Call(path, method, args)) => {
                     hud.call(&path, &method, args);
                     discrete_event = true;
@@ -852,7 +1003,6 @@ fn run(
                             nameplates_told = false;
                             pending_menubar = None;
                             dialog_state = crate::dialog::DialogState::default();
-                            dock_open = false;
                             if let Ok(mut d) = prefs_dock.lock() {
                                 *d = crate::PrefsDockState::default();
                             }
@@ -862,6 +1012,7 @@ fn run(
                     }
                     discrete_event = true;
                 }
+                Ok(Command::Draw) => draw_requested = true,
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }
@@ -887,10 +1038,14 @@ fn run(
 
         let now = Instant::now();
         let elapsed = now - last_tick;
-        // During loading/settling, tick immediately; once Ready, run on a
-        // 60 Hz cadence or immediately when a discrete event arrives so
-        // high-frequency Mouse::Move events do not saturate ActionScript.
-        if hud.stage() != Stage::Ready || discrete_event || elapsed >= FRAME_INTERVAL {
+        // Ruffle already paces the movie's frames against the rate in its
+        // header, so ticking faster than that only repeats the harness around
+        // them. The thread ticks when the movie's next frame is due, at most
+        // 30 times a second, in every stage including loading, and at once
+        // for a discrete event so high-frequency Mouse::Move events do not
+        // saturate ActionScript.
+        let tick_gap = next_tick_gap(hud.time_til_next_frame());
+        if discrete_event || elapsed >= tick_gap {
             // A long stall, such as a debugger pause, is not replayed in full.
             let dt = elapsed.min(Duration::from_millis(250));
             last_tick = now;
@@ -901,15 +1056,17 @@ fn run(
                 {
                     pending_menubar = Some(cfg);
                 }
-                if dock_open
-                    || discrete_event
+                // Only a window opening, closing, resizing or being dragged
+                // can change the dock, so the stage is walked for those and
+                // for a 150 ms safety net, not after every drawn frame.
+                if discrete_event
+                    || pointer_moved
                     || last_dock_poll.elapsed() >= Duration::from_millis(150)
                 {
-                    let dock = hud.prefs_dock_state();
-                    dock_open = dock.open;
+                    dock_state = hud.prefs_dock_state();
                     last_dock_poll = now;
                     if let Ok(mut d) = prefs_dock.lock() {
-                        *d = dock;
+                        *d = dock_state;
                     }
                 }
             }
@@ -933,20 +1090,37 @@ fn run(
             || hud.game().has_active_timers()
             || dialog_state.active
             || number < 4;
+        // The game asks for a frame for each frame it shows. Drawing on that
+        // request keeps the picture at most one game frame old, and a click
+        // draws at once instead of waiting for the cadence below.
         let render_due = if active_render {
-            last_frame.elapsed() >= FRAME_INTERVAL
+            draw_requested || discrete_event || last_frame.elapsed() >= FRAME_INTERVAL
         } else {
-            last_frame.elapsed() >= Duration::from_millis(250)
+            draw_requested && last_frame.elapsed() >= Duration::from_millis(250)
         };
         if hud.stage() == Stage::Ready && render_due {
             let started = Instant::now();
             if hud.uses_shared_gpu() {
-                if let Some((width, height, texture, view)) = hud.render_to_gpu() {
-                    let dock = hud.prefs_dock_state();
-                    dock_open = dock.open;
-                    if let Ok(mut d) = prefs_dock.lock() {
-                        *d = dock;
-                    }
+                // The host publishes its HUD image once it exists; a frame is
+                // then drawn straight into it and the host has nothing to
+                // copy. Until then the blit ping-pongs and the host copies.
+                let target = draw_target.lock().ok().and_then(|t| t.clone());
+                let drawn = match &target {
+                    Some(target) => hud.render_to_gpu_into(&target.view).map(|(width, height)| {
+                        (
+                            width,
+                            height,
+                            target.texture.clone(),
+                            target.view.clone(),
+                            true,
+                        )
+                    }),
+                    None => hud
+                        .render_to_gpu()
+                        .map(|(width, height, texture, view)| (width, height, texture, view, false)),
+                };
+                if let Some((width, height, texture, view, in_image)) = drawn {
+                    let drawn_at = Instant::now();
                     number += 1;
                     if let Ok(mut slot) = latest_gpu.lock() {
                         *slot = Some(GpuFrame {
@@ -954,10 +1128,13 @@ fn run(
                             height,
                             texture,
                             view,
-                            dock,
+                            dock: dock_state,
+                            drawn_at,
                             number,
+                            in_image,
                         });
                     }
+                    input_to_draw = note_drawn(&input_sent, drawn_at, input_to_draw);
                     render_total += started.elapsed();
                     renders += 1;
                 }
@@ -968,6 +1145,7 @@ fn run(
                     .and_then(|mut p| p.take())
                     .unwrap_or_default();
                 if let Some((width, height)) = hud.render_into(&mut rgba, false) {
+                    let drawn_at = Instant::now();
                     number += 1;
                     if let Ok(mut slot) = latest.lock()
                         && let Some(prev) = slot.replace(Frame {
@@ -975,11 +1153,13 @@ fn run(
                             height,
                             rgba,
                             number,
+                            drawn_at,
                         })
                         && let Ok(mut pool) = recycle.lock()
                     {
                         *pool = Some(prev.rgba);
                     }
+                    input_to_draw = note_drawn(&input_sent, drawn_at, input_to_draw);
                     render_total += started.elapsed();
                     renders += 1;
                 } else if let Ok(mut pool) = recycle.lock()
@@ -996,20 +1176,21 @@ fn run(
                 s.ready = hud.stage() == Stage::Ready;
                 s.tick_ms = tick_total.as_secs_f32() * 1000.0 / ticks.max(1) as f32;
                 s.render_ms = render_total.as_secs_f32() * 1000.0 / renders.max(1) as f32;
+                s.input_to_draw_ms = input_to_draw.as_secs_f32() * 1000.0;
             }
             (tick_total, render_total, ticks, renders) = (Duration::ZERO, Duration::ZERO, 0, 0);
             window_start = Instant::now();
         }
 
-        // While Ready, wait until the next 60 Hz tick, waking early on any command.
-        if hud.stage() == Stage::Ready {
-            let wait = FRAME_INTERVAL.saturating_sub(last_tick.elapsed());
-            if wait > Duration::from_millis(1) {
-                match commands.recv_timeout(wait) {
-                    Ok(cmd) => queued_cmd = Some(cmd),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+        // Wait for the next tick in every stage, waking early on any command.
+        // A loading movie used to spin here with no sleep at all, competing
+        // for a core with the area loaders; it advances on its own frames now.
+        let wait = tick_gap.saturating_sub(last_tick.elapsed());
+        if wait > Duration::from_millis(1) {
+            match commands.recv_timeout(wait) {
+                Ok(cmd) => queued_cmd = Some(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }

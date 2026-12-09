@@ -48,12 +48,12 @@ use fmt_swtor::mat::SurfacePalette;
 
 /// How the palette map's green channel stores the hue: the hue is
 /// `green × HUE_SCALE + HUE_OFFSET`, before the palette turns it.
-const HUE_SCALE: f32 = 0.706 - 0.3137;
-const HUE_OFFSET: f32 = 0.3137 - 0.4118;
+const HUE_SCALE: f32 = 0.3923;
+const HUE_OFFSET: f32 = -0.09806;
 /// The palette map's blue channel times this is the saturation.
 const SATURATION_SCALE: f32 = 0.5882;
 /// The palette map's alpha times this is the lightness.
-const LIGHTNESS_SCALE: f32 = 0.7059;
+const LIGHTNESS_SCALE: f32 = 0.70588;
 
 /// The two palettes a material shifts its colours by, and the maps that say
 /// where and from which hue.
@@ -78,12 +78,16 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
     if width == 0 || height == 0 || diffuse.rgba.len() < texels * 4 {
         return out;
     }
+    // Recolouring rewrites mip 0 in place; discard the source DDS mip chain so
+    // the uploader regenerates mips from the recoloured pixels rather than
+    // sampling stale un-recoloured lower mips at distance.
+    out.mips.clear();
     for y in 0..height {
         let across = (y as f32 + 0.5) / height as f32;
         for x in 0..width {
             let along = (x as f32 + 0.5) / width as f32;
             let at = ((y * width + x) * 4) as usize;
-            let mask = sample(recolour.mask, along, across);
+            let mask = sample_bilinear(recolour.mask, along, across);
             let pixel = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
             out.rgba[at..at + 3].copy_from_slice(&shifted(pixel, mask, along, across, recolour));
         }
@@ -91,19 +95,277 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
     out
 }
 
-/// One texel with the shader's palette block applied: the colour the palette
-/// map's numbers give under the chosen palette, blended into the diffuse by
-/// the amount the mask's red and green add up to. A texel whose mask is
-/// black, and every texel when no palette map is in hand, comes back as it
-/// went in.
-fn shifted(pixel: [u8; 3], mask: [u8; 4], along: f32, across: f32, recolour: &Recolour) -> [u8; 3] {
-    let Some((amount, palette)) = weights(mask) else {
+/// `diffuse` with its paletted pixels recoloured using `SkinB`'s exact shader
+/// formula (`H = frac(g + hue - 0.5)`, `S = saturate(b - sat + 0.5)`,
+/// `L = lerp(bri, 1, con * a^con)`, `rgb * occlusion`).
+pub fn recolour_skin(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
+    let mut out = diffuse.clone();
+    let (width, height) = (diffuse.width, diffuse.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || diffuse.rgba.len() < texels * 4 {
+        return out;
+    }
+    // Discard source DDS mip levels so lower mips reflect the painted skin.
+    out.mips.clear();
+    for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let at = ((y * width + x) * 4) as usize;
+            let mask = sample_bilinear(recolour.mask, along, across);
+            let pixel = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
+            out.rgba[at..at + 3]
+                .copy_from_slice(&shifted_skin(pixel, mask, along, across, recolour));
+        }
+    }
+    out
+}
+
+/// Tints a `_s.dds` gloss map using the material's palette specular and
+/// metallic-specular colours blended by `paletteMask.b`.
+///
+/// When `garment_bands` is true (`Garment` shader), also evaluates the 3-band
+/// `paletteMetallicAdjust` and `paletteEnvMapAdjust` curves on both gloss RGB
+/// and gloss alpha. When false (`SkinB`, `HairC`, `Eye`), leaves gloss alpha
+/// untouched.
+pub fn recolour_gloss(gloss: &Decoded, recolour: &Recolour, garment_bands: bool) -> Decoded {
+    let mut out = gloss.clone();
+    let (width, height) = (gloss.width, gloss.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || gloss.rgba.len() < texels * 4 {
+        return out;
+    }
+    // Discard source DDS mip levels so lower mips match the tinted gloss map.
+    out.mips.clear();
+    for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let at = ((y * width + x) * 4) as usize;
+            let mask = sample_bilinear(recolour.mask, along, across);
+            let sum = mask[0] + mask[1];
+            let amount = sum.clamp(0.0, 1.0);
+            if amount <= 0.0 {
+                continue;
+            }
+            let t = mask[1] / (sum + 0.0001);
+            let [p1, p2] = &recolour.palettes;
+            let spec = lerp3(p1.specular, p2.specular, t);
+            let metal_spec = lerp3(p1.metallic_specular, p2.metallic_specular, t);
+
+            let orig = [
+                f32::from(gloss.rgba[at]) / 255.0,
+                f32::from(gloss.rgba[at + 1]) / 255.0,
+                f32::from(gloss.rgba[at + 2]) / 255.0,
+                f32::from(gloss.rgba[at + 3]) / 255.0,
+            ];
+            let gloss_r = orig[0];
+
+            let (new_rgb, new_a) = if garment_bands {
+                let metal_adj = lerp4(p1.metallic_adjust, p2.metallic_adjust, t);
+                let env_z = lerp1(p1.env_map_adjust[2], p2.env_map_adjust[2], t);
+                let env_w = lerp1(p1.env_map_adjust[3], p2.env_map_adjust[3], t);
+                let m_raw = (env_w * mask[2] + env_z).clamp(0.0, 1.0);
+
+                let b1 = (m_raw * 3.0).clamp(0.0, 1.0);
+                let b2 = ((m_raw - 0.33333) * 3.0).clamp(0.0, 1.0);
+                let b3 = ((m_raw - 0.66666) * 3.0).clamp(0.0, 1.0);
+
+                let s1 = (b1 * 2.0).clamp(0.0, 1.0);
+                let s2 = ((b1 - 0.5) * 2.0).max(0.0);
+                let base_tint = lerp3([1.0; 3], spec, s1);
+                let final_tint = lerp3(base_tint, metal_spec, s2);
+                let tinted = [
+                    final_tint[0] * gloss_r,
+                    final_tint[1] * gloss_r,
+                    final_tint[2] * gloss_r,
+                ];
+
+                let adj = lerp4([0.0, 1.0, 0.0, 1.0], metal_adj, b2);
+                let g_rgb = [
+                    lerp1(tinted[0], (adj[1] * tinted[0] + adj[0]).clamp(0.0, 2.0), b2),
+                    lerp1(tinted[1], (adj[1] * tinted[1] + adj[0]).clamp(0.0, 2.0), b2),
+                    lerp1(tinted[2], (adj[1] * tinted[2] + adj[0]).clamp(0.0, 2.0), b2),
+                ];
+                let g_a = (adj[3] * orig[3] + adj[2]).clamp(0.0, 1.0);
+
+                let b3_rgb = lerp3(g_rgb, [2.0; 3], b3);
+                let b3_a = lerp1(g_a, 2.0, b3);
+                (
+                    lerp3([orig[0], orig[1], orig[2]], b3_rgb, amount),
+                    lerp1(orig[3], b3_a, amount),
+                )
+            } else {
+                let s1 = (mask[2] * 2.0).clamp(0.0, 1.0);
+                let base_tint = lerp3([1.0; 3], spec, s1);
+                let s2 = ((mask[2] - 0.5) * 2.0).clamp(0.0, 1.0);
+                let final_tint = lerp3(base_tint, metal_spec, s2);
+                let tinted = [
+                    final_tint[0] * gloss_r,
+                    final_tint[1] * gloss_r,
+                    final_tint[2] * gloss_r,
+                ];
+                (lerp3([orig[0], orig[1], orig[2]], tinted, amount), orig[3])
+            };
+
+            out.rgba[at] = (new_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.rgba[at + 1] = (new_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.rgba[at + 2] = (new_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.rgba[at + 3] = (new_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// Computes a garment texel's metallic factor from its bilinearly sampled
+/// palette mask and its two palettes' `EnvMapAdjust` (`z` = offset, `w` = scale):
+/// `saturate(envAdj.w * mask.b + envAdj.z) * saturate(mask.r + mask.g)`.
+pub fn garment_metallic(mask: [f32; 4], palettes: &[SurfacePalette; 2]) -> f32 {
+    let sum = mask[0] + mask[1];
+    let amount = sum.clamp(0.0, 1.0);
+    if amount <= 0.0 {
+        return 0.0;
+    }
+    let t = mask[1] / (sum + 0.0001);
+    let env_z = lerp1(palettes[0].env_map_adjust[2], palettes[1].env_map_adjust[2], t);
+    let env_w = lerp1(palettes[0].env_map_adjust[3], palettes[1].env_map_adjust[3], t);
+    let m_raw = (env_w * mask[2] + env_z).clamp(0.0, 1.0);
+    amount * m_raw
+}
+
+/// Builds a glTF/Bevy metallic-roughness texture for a `Garment` material
+/// using the tinted gloss map's alpha for perceptual roughness (green) and
+/// [`garment_metallic`] from `paletteMask.b` and `paletteEnvMapAdjust` for
+/// metallic (blue).
+pub fn garment_metallic_roughness(
+    gloss: &Decoded,
+    mask: &Decoded,
+    palettes: &[SurfacePalette; 2],
+) -> Decoded {
+    let (width, height) = (gloss.width, gloss.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || gloss.rgba.len() < texels * 4 {
+        return gloss.clone();
+    }
+    let pixels = gloss.rgba.as_chunks::<4>().0;
+    let has_alpha_gloss = pixels.iter().any(|p| p[3] < 255);
+    let mut rgba = Vec::with_capacity(gloss.rgba.len());
+    for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let p = pixels[(y * width + x) as usize];
+            let gloss_val = if has_alpha_gloss {
+                f32::from(p[3]) / 255.0
+            } else {
+                (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
+                    / 255.0
+            };
+            let roughness = (1.0 - gloss_val * 0.85).clamp(0.15, 1.0);
+            let m_tex = sample_bilinear(mask, along, across);
+            let metallic = garment_metallic(m_tex, palettes).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[
+                p[0],
+                (roughness * 255.0).round() as u8,
+                (metallic * 255.0).round() as u8,
+                255,
+            ]);
+        }
+    }
+    Decoded {
+        width,
+        height,
+        rgba,
+        mips: Vec::new(),
+    }
+}
+
+/// Loads an authored per-species or per-dye HSbc `<Palette>` record from
+/// `files` using the `<BaseFile>` path recorded in `table` for `id`, when the
+/// install (or a mod) ships that XML file. Returns `None` when no authored
+/// palette file exists so callers can fall back cleanly to representative
+/// swatch inversion.
+pub fn authored_palette(
+    files: &dyn crate::materials::Files,
+    table: &fmt_swtor::appearance::Colours,
+    id: u32,
+) -> Option<SurfacePalette> {
+    let path = table.file(id)?;
+    let bytes = files.read(path)?.ok()?;
+    fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes))
+}
+
+#[inline]
+fn lerp1(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp1(a[0], b[0], t),
+        lerp1(a[1], b[1], t),
+        lerp1(a[2], b[2], t),
+    ]
+}
+
+#[inline]
+fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        lerp1(a[0], b[0], t),
+        lerp1(a[1], b[1], t),
+        lerp1(a[2], b[2], t),
+        lerp1(a[3], b[3], t),
+    ]
+}
+
+fn shifted_skin(
+    pixel: [u8; 3],
+    mask: [f32; 4],
+    along: f32,
+    across: f32,
+    recolour: &Recolour,
+) -> [u8; 3] {
+    let Some((amount, palette)) = weights_f32(mask) else {
         return pixel;
     };
     let Some(map) = recolour.palette_map else {
         return pixel;
     };
-    let target = hue_pixel(averaged(map, along, across), &recolour.palettes[palette]);
+    let target = hue_pixel_skin(sample_bilinear(map, along, across), &recolour.palettes[palette]);
+    [
+        blended(pixel[0], target[0], amount),
+        blended(pixel[1], target[1], amount),
+        blended(pixel[2], target[2], amount),
+    ]
+}
+
+/// One texel with the shader's palette block applied: the colour the palette
+/// map's numbers give under the chosen palette (plus optional car-paint blend
+/// when `car_paint[3] > 0.0`), blended into the diffuse by the amount the
+/// mask's red and green add up to. A texel whose mask is black, and every
+/// texel when no palette map is in hand, comes back as it went in.
+fn shifted(pixel: [u8; 3], mask: [f32; 4], along: f32, across: f32, recolour: &Recolour) -> [u8; 3] {
+    let Some((amount, palette)) = weights_f32(mask) else {
+        return pixel;
+    };
+    let Some(map) = recolour.palette_map else {
+        return pixel;
+    };
+    let mut target = hue_pixel(sample_bilinear(map, along, across), &recolour.palettes[palette]);
+    let [p1, p2] = &recolour.palettes;
+    if p1.car_paint[3] > 0.0 || p2.car_paint[3] > 0.0 {
+        let sum = mask[0] + mask[1];
+        let t = mask[1] / (sum + 0.0001);
+        let env_z = lerp1(p1.env_map_adjust[2], p2.env_map_adjust[2], t);
+        let env_w = lerp1(p1.env_map_adjust[3], p2.env_map_adjust[3], t);
+        let m_raw = (env_w * mask[2] + env_z).clamp(0.0, 1.0);
+        let cp = lerp4(p1.car_paint, p2.car_paint, t);
+        let cp_w = ((m_raw - 0.833) * 24.0).clamp(0.0, 1.0) * cp[3];
+        if cp_w > 0.0 {
+            target = lerp3(target, [cp[0], cp[1], cp[2]], cp_w);
+        }
+    }
     [
         blended(pixel[0], target[0], amount),
         blended(pixel[1], target[1], amount),
@@ -115,9 +377,9 @@ fn shifted(pixel: [u8; 3], mask: [u8; 4], along: f32, across: f32, recolour: &Re
 /// apply: the mask's red and green added and clamped, with red at or above
 /// green choosing the first palette. `None` for a black mask, which the
 /// shader skips whole.
-fn weights(mask: [u8; 4]) -> Option<(f32, usize)> {
-    let red = f32::from(mask[0]) / 255.0;
-    let green = f32::from(mask[1]) / 255.0;
+fn weights_f32(mask: [f32; 4]) -> Option<(f32, usize)> {
+    let red = mask[0];
+    let green = mask[1];
     let amount = (red + green).clamp(0.0, 1.0);
     if amount <= 0.0 {
         return None;
@@ -133,52 +395,57 @@ fn blended(pixel: u8, target: f32, amount: f32) -> u8 {
     (mixed.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// A palette map's texel at `along`/`across`, all four channels in 0..1,
-/// averaged over the 2×2 texels the coordinate falls in: the blur the
-/// shader's level of detail of one gives, since only the top level is
-/// decoded. A map one texel wide or high averages over what it has, and a
-/// map with no texels is all zero.
-fn averaged(image: &Decoded, along: f32, across: f32) -> [f32; 4] {
-    let (width, height) = (image.width, image.height);
-    if width == 0 || height == 0 {
+/// Bilinearly samples `image` at normalised UV `(along, across)`, returning
+/// all four channels in `0.0..=1.0`.
+pub fn sample_bilinear(image: &Decoded, along: f32, across: f32) -> [f32; 4] {
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.rgba.len() < w * h * 4 {
         return [0.0; 4];
     }
-    let x = ((along * width as f32) as u32).min(width.saturating_sub(1));
-    let y = ((across * height as f32) as u32).min(height.saturating_sub(1));
-    let mut sum = [0.0f32; 4];
-    let mut texels = 0.0f32;
-    for dy in 0..2 {
-        for dx in 0..2 {
-            let at = (((y + dy).min(height - 1) * width) + (x + dx).min(width - 1)) * 4;
-            let at = at as usize;
-            if at + 3 >= image.rgba.len() {
-                continue;
-            }
-            for (channel, sum) in sum.iter_mut().enumerate() {
-                *sum += f32::from(image.rgba[at + channel]);
-            }
-            texels += 1.0;
-        }
+    let fx = (along * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (across * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let texel = |x: usize, y: usize, c: usize| f32::from(image.rgba[(y * w + x) * 4 + c]) / 255.0;
+    let mut out = [0.0f32; 4];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let top = texel(x0, y0, c) * (1.0 - tx) + texel(x1, y0, c) * tx;
+        let bottom = texel(x0, y1, c) * (1.0 - tx) + texel(x1, y1, c) * tx;
+        *slot = top * (1.0 - ty) + bottom * ty;
     }
-    if texels == 0.0 {
-        return [0.0; 4];
-    }
-    sum.map(|channel| channel / texels / 255.0)
+    out
 }
 
 /// The colour one palette map texel gives under `palette`, in the 0..1
 /// space the diffuse's bytes are in. `texel` is the map's red, green, blue
 /// and alpha in 0..1. This is the `HuePixel` group of the HeroEngine shader
 /// graphs: the map's hue, saturation and lightness, moved by the palette,
-/// with the lightness darkened by the map's occlusion.
+/// with the lightness darkened by the map's occlusion. Lightness is passed
+/// unclamped into `hsl_to_rgb` to match the character pixel shaders.
 pub fn hue_pixel(texel: [f32; 4], palette: &SurfacePalette) -> [f32; 3] {
     let (hue, saturation, brightness, contrast) = neutral(palette);
     let [occlusion, green, blue, alpha] = texel;
     let h = (green * HUE_SCALE + HUE_OFFSET + hue).rem_euclid(1.0);
-    let s = ((blue * SATURATION_SCALE).powf(saturation) * (1.0 - saturation)).clamp(0.0, 1.0);
-    let l = brightness + (1.0 - brightness) * contrast * (alpha * LIGHTNESS_SCALE).powf(contrast);
+    let s = ((blue * SATURATION_SCALE).abs().powf(saturation) * (1.0 - saturation)).clamp(0.0, 1.0);
+    let l = brightness + (1.0 - brightness) * contrast * (alpha * LIGHTNESS_SCALE).abs().powf(contrast);
     let occlusion = (occlusion * ((brightness + 1.0) - brightness * occlusion)).clamp(0.0, 1.0);
-    hsl_to_rgb(h, s, (l * occlusion).clamp(0.0, 1.0))
+    hsl_to_rgb(h, s, l * occlusion)
+}
+
+/// The colour one `SkinB` palette map texel gives under `palette`, matching
+/// `SkinB#firstPass`: full-range hue `frac(g + hue - 0.5)`, linear saturation
+/// `saturate(b - sat + 0.5)`, full-range unclamped lightness
+/// `lerp(bri, 1, con * a^con)`, and direct occlusion multiply `rgb * r`.
+pub fn hue_pixel_skin(texel: [f32; 4], palette: &SurfacePalette) -> [f32; 3] {
+    let (hue, saturation, brightness, contrast) = neutral(palette);
+    let [occlusion, green, blue, alpha] = texel;
+    let h = (green + hue - 0.5).rem_euclid(1.0);
+    let s = (blue - saturation + 0.5).clamp(0.0, 1.0);
+    let a_pow = contrast * alpha.abs().powf(contrast);
+    let l = brightness + (1.0 - brightness) * a_pow;
+    let rgb = hsl_to_rgb(h, s, l);
+    [rgb[0] * occlusion, rgb[1] * occlusion, rgb[2] * occlusion]
 }
 
 /// A palette's four numbers with the ones a material without numbers reads
@@ -217,7 +484,7 @@ pub fn mean_texels(map: &Decoded, mask: &Decoded) -> [Option<[f32; 4]>; 2] {
         let across = (y as f32 + 0.5) / height as f32;
         for x in 0..width {
             let along = (x as f32 + 0.5) / width as f32;
-            let Some((_, palette)) = weights(sample(mask, along, across)) else {
+            let Some((_, palette)) = weights_f32(sample_bilinear(mask, along, across)) else {
                 continue;
             };
             let at = ((y * width + x) * 4) as usize;
@@ -271,6 +538,45 @@ pub fn numbers_for(base: [f32; 4], target: [u8; 3]) -> (f32, f32, f32, f32) {
         0.0
     };
     (hue, saturation, brightness, 1.0)
+}
+
+/// The `SkinB` palette numbers `(hue, saturation, brightness, contrast)` that
+/// paint a skin palette map texel `base` in `target` under [`hue_pixel_skin`].
+///
+/// When `lifted < alpha` (dark skin tones), solves `contrast * alpha^contrast = lifted`
+/// with `brightness = 0.0` rather than applying negative `brightness`, matching
+/// authored dark skin palettes so darker crease pixels remain smoothly shaded
+/// instead of clamping to black.
+pub fn numbers_for_skin(base: [f32; 4], target: [u8; 3]) -> (f32, f32, f32, f32) {
+    let (target_h, target_s, target_l) = rgb_to_hsl(target.map(|c| f32::from(c) / 255.0));
+    let [occlusion, green, blue, alpha] = base;
+    let base_h = (green - 0.5).rem_euclid(1.0);
+    let mut hue = (target_h - base_h).rem_euclid(1.0);
+    if hue > 0.5 {
+        hue -= 1.0;
+    }
+    let saturation = (blue + 0.5 - target_s).clamp(-1.0, 1.5);
+    let lifted = (target_l / occlusion.max(0.05)).clamp(0.0, 1.0);
+    let (brightness, contrast) = if lifted < alpha && alpha > 1e-4 && alpha < 0.999 {
+        // `f(c) = c * alpha^c` increases strictly from 0 at `c = 0` to at least
+        // `alpha` at `upper = min(1.0, -1.0 / ln(alpha))`.
+        let upper = (-1.0 / alpha.ln()).min(1.0);
+        let (mut low, mut high) = (0.0f32, upper);
+        for _ in 0..32 {
+            let mid = 0.5 * (low + high);
+            if mid * alpha.powf(mid) < lifted {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        (0.0, 0.5 * (low + high))
+    } else if alpha < 0.999 {
+        (((lifted - alpha) / (1.0 - alpha)).clamp(-1.0, 1.0), 1.0)
+    } else {
+        (0.0, 1.0)
+    };
+    (hue, saturation, brightness, contrast)
 }
 
 fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [f32; 3] {
@@ -390,8 +696,8 @@ pub fn measure(diffuse: &Decoded, recolour: &Recolour, examples: usize) -> Measu
         for x in 0..width {
             let along = (x as f32 + 0.5) / width as f32;
             let at = ((y * width + x) * 4) as usize;
-            let mask = sample(recolour.mask, along, across);
-            let Some((_, palette)) = weights(mask) else {
+            let mask = sample_bilinear(recolour.mask, along, across);
+            let Some((_, palette)) = weights_f32(mask) else {
                 continue;
             };
             measured.covered[palette] += 1;
@@ -423,18 +729,19 @@ pub fn measure(diffuse: &Decoded, recolour: &Recolour, examples: usize) -> Measu
         let across = (y as f32 + 0.5) / height as f32;
         for x in 0..width {
             let along = (x as f32 + 0.5) / width as f32;
-            let mask = sample(recolour.mask, along, across);
-            if weights(mask).is_none() {
+            let mask_f = sample_bilinear(recolour.mask, along, across);
+            if weights_f32(mask_f).is_none() {
                 continue;
             }
             let at = ((y * width + x) * 4) as usize;
             let before = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
             if wanted.get(measured.examples.len()) == Some(&seen) {
+                let mask_u8 = mask_f.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
                 measured.examples.push(Example {
                     at: (x, y),
-                    mask,
+                    mask: mask_u8,
                     before,
-                    after: shifted(before, mask, along, across, recolour),
+                    after: shifted(before, mask_f, along, across, recolour),
                 });
                 if measured.examples.len() == wanted.len() {
                     break 'spread;
@@ -605,14 +912,7 @@ mod tests {
 
     /// The palette every shipped material carries.
     fn neutral_numbers() -> SurfacePalette {
-        SurfacePalette {
-            hue: 0.0,
-            saturation: 0.5,
-            brightness: 0.0,
-            contrast: 1.0,
-            specular: [1.0; 3],
-            metallic_specular: [1.0; 3],
-        }
+        SurfacePalette::default()
     }
 
     fn hue(hue: f32) -> SurfacePalette {
@@ -629,8 +929,7 @@ mod tests {
             saturation: 0.0,
             brightness: 0.0,
             contrast: 0.0,
-            specular: [1.0; 3],
-            metallic_specular: [1.0; 3],
+            ..SurfacePalette::default()
         }
     }
 
@@ -639,6 +938,7 @@ mod tests {
             width,
             height,
             rgba: vec![0; (width as usize) * (height as usize) * 4],
+            mips: Vec::new(),
         }
     }
 
@@ -647,6 +947,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![r, g, b, 255],
+            mips: Vec::new(),
         }
     }
 
@@ -655,6 +956,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![r, g, 0, 255],
+            mips: Vec::new(),
         }
     }
 
@@ -707,6 +1009,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![occlusion, hue, saturation, lightness],
+            mips: Vec::new(),
         }
     }
 
@@ -850,16 +1153,19 @@ mod tests {
             rgba: vec![
                 255, RED_HUE, 0, 255, 255, RED_HUE, 0, 255, 0, RED_HUE, 0, 255, 0, RED_HUE, 0, 255,
             ],
+            mips: Vec::new(),
         };
         let black = Decoded {
             width: 4,
             height: 1,
             rgba: [0, 0, 0, 255].repeat(4),
+            mips: Vec::new(),
         };
         let mask_map = Decoded {
             width: 4,
             height: 1,
             rgba: [255, 0, 0, 255].repeat(4),
+            mips: Vec::new(),
         };
         let out = recolour(
             &black,
@@ -1049,5 +1355,220 @@ mod tests {
         assert!(found.contains(&Doubt::NoShift), "{found:?}");
         // With a palette map the same zeros still take the map's colour.
         assert!(!doubts(&measured, &recolour.palettes, true).contains(&Doubt::NoShift));
+    }
+
+    #[test]
+    fn recolour_gloss_tints_specular_and_metallic_specular() {
+        let gloss = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 200, 200, 128],
+            mips: Vec::new(),
+        };
+        let pal = SurfacePalette {
+            specular: [1.0, 0.5, 0.25],
+            metallic_specular: [0.2, 0.4, 1.0],
+            ..SurfacePalette::default()
+        };
+        // mask.b = 0.5 selects palette1Specular (s1=1, s2=0).
+        let mid_mask = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 128, 255],
+            mips: Vec::new(),
+        };
+        let out_mid = recolour_gloss(
+            &gloss,
+            &Recolour {
+                palettes: [pal, absent()],
+                palette_map: None,
+                mask: &mid_mask,
+            },
+            false,
+        );
+        assert!(out_mid.rgba[0] > out_mid.rgba[1] && out_mid.rgba[1] > out_mid.rgba[2]);
+        assert_eq!(out_mid.rgba[3], 128, "non-garment preserves gloss alpha");
+
+        // mask.b = 1.0 selects palette1MetallicSpecular (s1=1, s2=1).
+        let metal_mask = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 255, 255],
+            mips: Vec::new(),
+        };
+        let out_metal = recolour_gloss(
+            &gloss,
+            &Recolour {
+                palettes: [pal, absent()],
+                palette_map: None,
+                mask: &metal_mask,
+            },
+            false,
+        );
+        assert!(out_metal.rgba[2] > out_metal.rgba[0], "{:?}", out_metal.rgba);
+        assert_eq!(out_metal.rgba[3], 128);
+    }
+
+    #[test]
+    fn garment_gloss_applies_metallic_adjust_and_env_map_adjust() {
+        let gloss = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![100, 100, 100, 100],
+            mips: Vec::new(),
+        };
+        let pal = SurfacePalette {
+            specular: [1.0, 1.0, 1.0],
+            metallic_specular: [1.0, 1.0, 1.0],
+            metallic_adjust: [0.1, 2.0, 0.2, 1.5],
+            env_map_adjust: [0.0, 1.0, 0.5, 0.2], // m_raw = 0.5 at mask.b = 0 (band 2)
+            ..SurfacePalette::default()
+        };
+        let mask_map = mask(255, 0);
+        let out = recolour_gloss(
+            &gloss,
+            &Recolour {
+                palettes: [pal, absent()],
+                palette_map: None,
+                mask: &mask_map,
+            },
+            true,
+        );
+        assert!(out.rgba[0] > 100, "band 2 metallic_adjust lifts gloss RGB: {:?}", out.rgba);
+        assert!(out.rgba[3] > 100, "band 2 metallic_adjust lifts gloss alpha: {:?}", out.rgba);
+        let m = garment_metallic([1.0, 0.0, 0.0, 1.0], &[pal, absent()]);
+        assert!((m - 0.5).abs() < 1e-4, "garment metallic={m}");
+    }
+
+    #[test]
+    fn garment_car_paint_blends_above_metallic_threshold() {
+        let map = texel(255, RED_HUE, 0, 128);
+        let pal = SurfacePalette {
+            car_paint: [0.0, 1.0, 0.0, 1.0],
+            env_map_adjust: [0.0, 1.0, 0.0, 1.0],
+            ..SurfacePalette::default()
+        };
+        // Below 0.833 metallic -> no car paint (remains grey).
+        let low_metal = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 128, 255],
+            mips: Vec::new(),
+        };
+        let out_low = recolour_one(&pixel(0, 0, 0), [pal, absent()], &map, &low_metal);
+        assert_eq!(out_low[0], out_low[1], "no car paint below threshold: {out_low:?}");
+
+        // Above 0.875 metallic -> full green car paint.
+        let high_metal = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 255, 255],
+            mips: Vec::new(),
+        };
+        let out_high = recolour_one(&pixel(0, 0, 0), [pal, absent()], &map, &high_metal);
+        assert_eq!(out_high[0], 0);
+        assert_eq!(out_high[1], 255);
+        assert_eq!(out_high[2], 0);
+    }
+
+    #[test]
+    fn hue_pixel_does_not_clamp_lightness_before_hsl_to_rgb() {
+        // High brightness + high contrast pushes L > 1.0 before hsl_to_rgb
+        // (0.6 + 0.4 * 3.0 * 0.70588^3 = 1.022), and negative brightness at
+        // alpha = 0 pushes L < 0.0.
+        let bright = SurfacePalette {
+            hue: 0.0,
+            saturation: 0.5,
+            brightness: 0.6,
+            contrast: 3.0,
+            ..SurfacePalette::default()
+        };
+        let rgb = hue_pixel([1.0, RED_HUE as f32 / 255.0, 0.0, 1.0], &bright);
+        assert!(rgb[0] > 1.0, "expected unclamped L > 1.0: {rgb:?}");
+
+        let dark = SurfacePalette {
+            hue: 0.0,
+            saturation: 0.5,
+            brightness: -0.5,
+            contrast: 1.0,
+            ..SurfacePalette::default()
+        };
+        let rgb_dark = hue_pixel([1.0, RED_HUE as f32 / 255.0, 0.0, 0.0], &dark);
+        assert!(rgb_dark[0] < 0.0, "expected unclamped L < 0.0: {rgb_dark:?}");
+    }
+
+    #[test]
+    fn recolour_clears_stale_source_mips() {
+        let mut src = Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![128; 2 * 2 * 4],
+            mips: vec![vec![10, 20, 30, 255]],
+        };
+        let pmap = Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![255, 138, 105, 135].repeat(4),
+            mips: Vec::new(),
+        };
+        let m = Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![255, 0, 0, 255].repeat(4),
+            mips: Vec::new(),
+        };
+        let rec = Recolour {
+            palettes: [SurfacePalette::default(), absent()],
+            palette_map: Some(&pmap),
+            mask: &m,
+        };
+        let out_diff = recolour(&src, &rec);
+        assert!(out_diff.mips.is_empty(), "recolour must clear stale mips");
+        let out_skin = recolour_skin(&src, &rec);
+        assert!(
+            out_skin.mips.is_empty(),
+            "recolour_skin must clear stale mips"
+        );
+        let out_gloss = recolour_gloss(&src, &rec, false);
+        assert!(
+            out_gloss.mips.is_empty(),
+            "recolour_gloss must clear stale mips"
+        );
+        src.mips.clear();
+        assert!(src.mips.is_empty());
+    }
+
+    #[test]
+    fn numbers_for_skin_dark_tone_preserves_crease_detail() {
+        // Typical 7.6 modernization skin palette map mean and dark skin swatch.
+        let base = [0.98, 0.54, 0.41, 0.53];
+        let target = [60u8, 38, 28];
+        let (h, s, b, c) = numbers_for_skin(base, target);
+        assert_eq!(b, 0.0, "dark skin fallback should use contrast instead of negative brightness");
+        assert!(c > 0.0 && c < 1.0, "expected contrast in (0, 1), got {c}");
+        let pal = SurfacePalette {
+            hue: h,
+            saturation: s,
+            brightness: b,
+            contrast: c,
+            ..SurfacePalette::default()
+        };
+        let mean_rgb = hue_pixel_skin(base, &pal);
+        for ch in 0..3 {
+            let got = (mean_rgb[ch].clamp(0.0, 1.0) * 255.0).round() as i32;
+            assert!(
+                (got - target[ch] as i32).abs() <= 2,
+                "channel {ch}: got {got}, expected {}",
+                target[ch]
+            );
+        }
+        // Crease texel with lower alpha and occlusion must remain strictly positive,
+        // never crushed to black as negative brightness did.
+        let crease = [0.75, 0.54, 0.41, 0.25];
+        let crease_rgb = hue_pixel_skin(crease, &pal);
+        assert!(
+            crease_rgb[0] > 0.08 && crease_rgb[1] > 0.04 && crease_rgb[2] > 0.03,
+            "dark skin crease crushed: {crease_rgb:?}"
+        );
     }
 }

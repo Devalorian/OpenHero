@@ -12,6 +12,7 @@ use bevy::asset::embedded_asset;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
 /// A `StandardMaterial` whose albedo comes from the tile's terrain layers.
@@ -39,6 +40,10 @@ pub struct TerrainSplatExt {
     #[texture(101, dimension = "2d_array")]
     #[sampler(102)]
     pub layers: Handle<Image>,
+    /// Each layer's raw gloss map, in the same order as `layers`.
+    #[texture(107, dimension = "2d_array")]
+    #[sampler(108)]
+    pub gloss_layers: Handle<Image>,
     /// This tile's weights: array layer g holds slots 4g..4g+3 in RGBA.
     #[texture(103, dimension = "2d_array")]
     #[sampler(104)]
@@ -47,6 +52,20 @@ pub struct TerrainSplatExt {
     #[texture(105)]
     #[sampler(106)]
     pub ramp_texture: Handle<Image>,
+    /// Floating-point room lighting and fog parameters.
+    #[storage(120, read_only)]
+    pub lighting_buffer: Handle<ShaderBuffer>,
+    #[texture(121)]
+    #[sampler(122)]
+    pub cloud_texture: Handle<Image>,
+    #[texture(123)]
+    pub cloud_mask_texture: Handle<Image>,
+    #[storage(125, read_only)]
+    pub local_lights_buffer: Handle<ShaderBuffer>,
+    #[texture(126)]
+    pub gobo_atlas_texture: Handle<Image>,
+    #[texture(127)]
+    pub falloff_ramp_texture: Handle<Image>,
 }
 
 impl From<&TerrainSplatExt> for TerrainSplatUniform {

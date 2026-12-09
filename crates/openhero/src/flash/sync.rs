@@ -104,7 +104,10 @@ pub(super) fn send(
     if *feed == overlay.sent {
         return;
     }
-    let before = overlay.sent.clone();
+    // The old feed is read in place instead of copied. Health changes every
+    // frame in combat, so a copy here and another at the end were the two
+    // largest allocations the game thread made each frame.
+    let before = &overlay.sent;
     let thread = &overlay.thread;
     if let Some(player) = &feed.player {
         let style_changed = before
@@ -260,7 +263,8 @@ pub(super) fn send(
             None => thread.set_gcd(None),
         }
     }
-    overlay.sent = feed.clone();
+    // Field by field, so the strings `sent` already holds are reused.
+    overlay.sent.copy_from(&feed);
 }
 
 fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
@@ -275,8 +279,8 @@ fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
         if prev == Some(slot) {
             continue;
         }
-        if prev.is_none_or(|p| p.id != slot.id || p.ability != slot.ability) {
-            thread.set_ability(slot.id, slot.ability.clone());
+        if prev.is_none_or(|p| p.id != slot.id || *p.ability != *slot.ability) {
+            thread.set_ability(slot.id, (*slot.ability).clone());
         }
         thread.invoke(
             "onChangedQuickSlot",
@@ -403,9 +407,9 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
         thread.set_effect(
             eff.id,
             Some(flash_hud::game::Effect {
-                icon: eff.icon.clone(),
-                name: eff.name.clone(),
-                description: eff.description.clone(),
+                icon: eff.icon.to_string(),
+                name: eff.name.to_string(),
+                description: eff.description.to_string(),
                 timer,
             }),
         );
@@ -440,8 +444,13 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
 
 /// Project live actors onto the screen and feed SWTOR's `bwaui_nameplates.gfx`
 /// movie on `HudThread`.
+///
+/// The list is rewritten in place each frame and sent only when a plate has
+/// moved a whole pixel, gained or lost a percent of health or changed in some
+/// other way. Sending it every frame made the movie write every property and
+/// draw itself again for plates that were exactly where they already were.
 pub(super) fn sync_nameplates(
-    overlay: Res<Overlay>,
+    mut overlay: ResMut<Overlay>,
     game: Res<crate::Game>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
     // The player's view: portraits film with cameras of their own.
@@ -460,7 +469,12 @@ pub(super) fn sync_nameplates(
     }
     let suppressed = creating.is_some() || overlay.last_dialog_active;
     if suppressed {
-        overlay.thread.set_nameplates(Vec::new());
+        // Sent once, when there was something to clear: an empty list every
+        // frame made the movie clear itself and draw again.
+        if !overlay.nameplates.is_empty() {
+            overlay.nameplates.clear();
+            overlay.thread.set_nameplates(Vec::new());
+        }
         return;
     }
     let Ok((camera, cam_gt)) = cameras.single() else {
@@ -510,8 +524,12 @@ pub(super) fn sync_nameplates(
         .filter(|(_, shown)| shown.get())
         .map(|(body, _)| body.0)
         .collect();
-    let mut entries = Vec::new();
     let mut plated = std::collections::HashSet::new();
+    let mut changed = false;
+    let mut count = 0usize;
+    // One name to write into, kept across the loop, so a plate whose name has
+    // not changed is not allocated again.
+    let mut name = String::new();
     for u in &game.world.units {
         if u.id == crate::PLAYER || !u.alive() || !embodied.contains(&u.id) {
             continue;
@@ -527,19 +545,24 @@ pub(super) fn sync_nameplates(
         } else {
             1.0
         };
-        entries.push(flash_hud::nameplates::NameplateEntry {
-            id: u.id.0 as u64,
-            name: crate::unit_name(u, &game.foe_names),
-            title: String::new(),
+        crate::hud_bridge::write_unit_name(&mut name, u, &game.foe_names);
+        changed |= set_plate(
+            &mut overlay.nameplates,
+            count,
+            u.id.0 as u64,
+            &name,
             health_ratio,
-            screen_x: viewport_pos.x * sx,
-            screen_y: viewport_pos.y * sy,
+            viewport_pos.x * sx,
+            viewport_pos.y * sy,
             distance,
-            hostile: u.hostile,
-            neutral: u.hostile && u.brain.as_ref().is_some_and(|b| b.aggro <= 0),
-            selected: Some(u.id) == selected_id,
-            visible,
-        });
+            PlateLook {
+                hostile: u.hostile,
+                neutral: u.hostile && u.brain.as_ref().is_some_and(|b| b.aggro <= 0),
+                selected: Some(u.id) == selected_id,
+                visible,
+            },
+        );
+        count += 1;
     }
     // Spawners whose fighter is up: its plate comes from its sim unit above,
     // so its dressed body gets no second one.
@@ -579,19 +602,138 @@ pub(super) fn sync_nameplates(
             .get(&npc.record)
             .copied()
             .unwrap_or((false, false));
-        entries.push(flash_hud::nameplates::NameplateEntry {
-            id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
+        changed |= set_plate(
+            &mut overlay.nameplates,
+            count,
+            crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
+            name,
+            1.0,
+            viewport_pos.x * sx,
+            viewport_pos.y * sy,
+            distance,
+            PlateLook {
+                hostile,
+                neutral: hostile && !aggressive,
+                selected: selected_id.is_none() && game.picked_npc == Some(idx),
+                visible,
+            },
+        );
+        count += 1;
+    }
+    if overlay.nameplates.len() > count {
+        overlay.nameplates.truncate(count);
+        changed = true;
+    }
+    if changed {
+        let entries = overlay.nameplates.clone();
+        overlay.thread.set_nameplates(entries);
+    }
+}
+
+/// Screen position to whole HUD pixels, health to whole percent and distance
+/// to 5 cm: a difference smaller than that draws the same plate.
+fn px(v: f32) -> f32 {
+    v.round()
+}
+
+fn percent(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn metres(v: f32) -> f32 {
+    (v * 20.0).round() / 20.0
+}
+
+/// How a plate is drawn: its colour (hostile, or hostile but only fighting
+/// back), whether it is the target, and whether it can be seen at all.
+#[derive(Clone, Copy)]
+struct PlateLook {
+    hostile: bool,
+    neutral: bool,
+    selected: bool,
+    visible: bool,
+}
+
+/// Write one plate into `plates` at `index`, growing the list when the plate
+/// is new, and answer whether anything the movie draws has changed.
+#[allow(clippy::too_many_arguments)]
+fn set_plate(
+    plates: &mut Vec<flash_hud::nameplates::NameplateEntry>,
+    index: usize,
+    id: u64,
+    name: &str,
+    health_ratio: f32,
+    screen_x: f32,
+    screen_y: f32,
+    distance: f32,
+    look: PlateLook,
+) -> bool {
+    let PlateLook {
+        hostile,
+        neutral,
+        selected,
+        visible,
+    } = look;
+    let (screen_x, screen_y) = (px(screen_x), px(screen_y));
+    let (health_ratio, distance) = (percent(health_ratio), metres(distance));
+    if index >= plates.len() {
+        plates.push(flash_hud::nameplates::NameplateEntry {
+            id,
             name: name.to_string(),
             title: String::new(),
-            health_ratio: 1.0,
-            screen_x: viewport_pos.x * sx,
-            screen_y: viewport_pos.y * sy,
+            health_ratio,
+            screen_x,
+            screen_y,
             distance,
             hostile,
-            neutral: hostile && !aggressive,
-            selected: selected_id.is_none() && game.picked_npc == Some(idx),
+            neutral,
+            selected,
             visible,
         });
+        return true;
     }
-    overlay.thread.set_nameplates(entries);
+    let plate = &mut plates[index];
+    let mut changed = false;
+    if plate.id != id {
+        plate.id = id;
+        changed = true;
+    }
+    if plate.name != name {
+        plate.name.clear();
+        plate.name.push_str(name);
+        changed = true;
+    }
+    if plate.health_ratio != health_ratio {
+        plate.health_ratio = health_ratio;
+        changed = true;
+    }
+    if plate.screen_x != screen_x {
+        plate.screen_x = screen_x;
+        changed = true;
+    }
+    if plate.screen_y != screen_y {
+        plate.screen_y = screen_y;
+        changed = true;
+    }
+    if plate.distance != distance {
+        plate.distance = distance;
+        changed = true;
+    }
+    if plate.hostile != hostile {
+        plate.hostile = hostile;
+        changed = true;
+    }
+    if plate.neutral != neutral {
+        plate.neutral = neutral;
+        changed = true;
+    }
+    if plate.selected != selected {
+        plate.selected = selected;
+        changed = true;
+    }
+    if plate.visible != visible {
+        plate.visible = visible;
+        changed = true;
+    }
+    changed
 }

@@ -89,6 +89,8 @@ struct BucketRecord {
     name_at: u32,
     /// Names are short (`npc.location.ship.generic.c2n2`); a `u16` holds one.
     name_len: u16,
+    /// Whether the record's field payload is compressed (flag bit 0 in `PBUK`).
+    compressed: bool,
 }
 
 impl BucketRecord {
@@ -142,7 +144,7 @@ impl BucketRecord {
             id: 0,
             name: "",
             raw,
-            compressed: true,
+            compressed: self.compressed,
             layout: Some((self.data_at as usize, self.header_ids as usize)),
         };
         node.decode().map_err(|e| e.to_string())
@@ -270,6 +272,7 @@ impl PrototypeCatalog {
                     header_ids: header_ids as u16,
                     name_at,
                     name_len,
+                    compressed: node.compressed,
                 };
                 ids.push((node.id, record));
                 let wanted = matches!(
@@ -294,6 +297,11 @@ impl PrototypeCatalog {
                         | "tax"
                 ) || (abilities
                     && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
+                    || (node.kind() == "dynamic"
+                        && (node.name.starts_with("dynamic.skincolor.")
+                            || node.name.starts_with("dynamic.haircolor.")
+                            || node.name.starts_with("dynamic.eyecolor.")
+                            || node.name.starts_with("dynamic.garmenthue.")))
                     || (node.kind() == "itm" && node.name.contains(".ilvl_0160.artifact."))
                     || !node.name.contains('.');
                 if wanted {

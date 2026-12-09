@@ -5,6 +5,56 @@ use flash_hud::Value;
 
 use super::{Overlay, PLAYER_ID, SLOT_ABILITY, SavedProfiles, flytext_ui, inventory_ui};
 
+/// The host toggle a HUD window's close reports to. The HUD names its windows
+/// in `as.Loader.MainHudLoader.m_mainHudInstance._newWindows`, and a longer name
+/// turns up for some builds, so the exact names are matched first and a broad
+/// match catches the rest. Every toggle the host opens a window with is listed,
+/// so closing a window by its X leaves its toggle off and the first press of the
+/// hotkey opens it again.
+fn closed_window_toggle(key: &str) -> Option<&'static str> {
+    let key = key.trim().to_ascii_lowercase();
+    let exact = match key.as_str() {
+        "charactersheet" | "charactersheetwindow" | "disciplines" | "disciplineswindow" => {
+            Some("char_sheet")
+        }
+        "inventory" | "inventorywindow" => Some("inventory"),
+        "abilities" | "abilitieswindow" | "abilitywindow" => Some("abilities"),
+        "log" | "logwindow" | "missionlog" | "missionlogwindow" | "missionswindow" => {
+            Some("mission_log")
+        }
+        "ship" | "shipwindow" | "shipsheet" => Some("ship"),
+        "crewskills" | "crewskillswindow" | "crewskillwindow" => Some("crew_skills"),
+        "preferences" | "preferenceswindow" | "options" | "optionswindow" => Some("prefs"),
+        "worldmap" | "worldmapwindow" | "mapwindow" => Some("map"),
+        "layoutwindow" | "layouteditor" | "layouteditorwindow" => Some("layout"),
+        _ => None,
+    };
+    if exact.is_some() {
+        return exact;
+    }
+    if key.contains("character") || key.contains("discipline") {
+        Some("char_sheet")
+    } else if key.contains("inventory") {
+        Some("inventory")
+    } else if key.contains("abilit") {
+        Some("abilities")
+    } else if key.contains("log") || key.contains("mission") {
+        Some("mission_log")
+    } else if key.contains("ship") {
+        Some("ship")
+    } else if key.contains("crew") {
+        Some("crew_skills")
+    } else if key.contains("prefer") || key.contains("option") {
+        Some("prefs")
+    } else if key.contains("worldmap") || key == "map" {
+        Some("map")
+    } else if key.contains("layout") {
+        Some("layout")
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_hud_commands(
     commands: &mut Commands,
@@ -623,18 +673,24 @@ pub(super) fn drain_hud_commands(
                     Some(Value::String(s)) => s.to_ascii_lowercase(),
                     _ => String::new(),
                 };
-                if key.contains("character") || key.contains("discipline") {
-                    o.char_sheet_open = false;
-                } else if key.contains("inventory") {
-                    o.inventory_open = false;
-                } else if key.contains("abilit") {
-                    o.abilities_open = false;
-                } else if key.contains("log") || key.contains("mission") {
-                    o.mission_log_open = false;
-                } else if key.contains("ship") {
-                    o.ship_open = false;
-                } else if key.contains("crew") {
-                    o.crew_skills_open = false;
+                match closed_window_toggle(&key) {
+                    Some("char_sheet") => o.char_sheet_open = false,
+                    Some("inventory") => o.inventory_open = false,
+                    Some("abilities") => o.abilities_open = false,
+                    Some("mission_log") => o.mission_log_open = false,
+                    Some("ship") => o.ship_open = false,
+                    Some("crew_skills") => o.crew_skills_open = false,
+                    Some("prefs") => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                    }
+                    Some("map") => o.map_open = false,
+                    Some("layout") => o.layout_editor_open = false,
+                    _ => {
+                        if !key.is_empty() {
+                            debug!("SWTOR HUD closed window {key}, which has no host toggle");
+                        }
+                    }
                 }
             }
             // Both the world map window and the always-on area map overlay
@@ -654,7 +710,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
-                o.thread.invoke(
+                o.open_panel(
                     "onChangedCharacterSheetEnabled",
                     vec![Value::Bool(o.char_sheet_open)],
                 );
@@ -664,7 +720,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdToggleAbilitiesWindow", _) => {
                 o.abilities_open = !o.abilities_open;
-                o.thread.invoke(
+                o.open_panel(
                     "onChangedAbilityPageEnabled",
                     vec![Value::Bool(o.abilities_open)],
                 );
@@ -776,7 +832,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "character_sheet" | "disciplines" => {
                         o.char_sheet_open = !o.char_sheet_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedCharacterSheetEnabled",
                             vec![Value::Bool(o.char_sheet_open)],
                         );
@@ -786,7 +842,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "inventory" => {
                         o.inventory_open = !o.inventory_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedGuiInventoryEnabled",
                             vec![Value::Bool(o.inventory_open)],
                         );
@@ -796,7 +852,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "abilities" => {
                         o.abilities_open = !o.abilities_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedAbilityPageEnabled",
                             vec![Value::Bool(o.abilities_open)],
                         );
@@ -806,7 +862,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "mission_log" => {
                         o.mission_log_open = !o.mission_log_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedMissionLogEnabled",
                             vec![Value::Bool(o.mission_log_open)],
                         );
@@ -816,8 +872,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "world_map" => {
                         o.map_open = !o.map_open;
-                        o.thread
-                            .invoke("showWorldMap", vec![Value::Bool(o.map_open)]);
+                        o.open_panel("showWorldMap", vec![Value::Bool(o.map_open)]);
                         if o.map_open {
                             o.schedule_panel_sync();
                         }

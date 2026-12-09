@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::window::PrimaryWindow;
@@ -37,19 +37,32 @@ pub(super) struct SharedRenderGpu(pub(super) Option<flash_hud::SharedGpu>);
 
 #[derive(Default)]
 pub(super) struct SharedHudGpuState {
-    pub(super) active: bool,
     pub(super) image_id: Option<AssetId<Image>>,
     pub(super) nameplates_image_id: Option<AssetId<Image>>,
     /// The exact `GpuFrame` promoted by `show()` during this frame's `Update`,
     /// waiting for `swap_hud_gpu_texture` to copy it in `RenderSystems::Prepare`.
     pub(super) pending_frame: Option<flash_hud::GpuFrame>,
     pub(super) pending_nameplates_frame: Option<flash_hud::GpuFrame>,
+    /// The HUD thread's own frame slots, so a frame the HUD finished drawing
+    /// after `show` ran is still copied into the frame being drawn.
+    pub(super) frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
+    pub(super) nameplate_frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
+    /// Where the HUD thread draws: the HUD image itself, once the render
+    /// world has it.
+    pub(super) draw_target: Option<Arc<Mutex<Option<flash_hud::gpu_blit::DrawTarget>>>>,
 }
 
 /// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
 /// Bevy's `RenderApp` (`swap_hud_gpu_texture`).
 #[derive(Resource, Clone, Default)]
-pub(super) struct SharedHudGpuBridge(pub(super) Arc<Mutex<SharedHudGpuState>>);
+pub(super) struct SharedHudGpuBridge {
+    /// The image ids, the frame slots and the frames being handed over. Taken
+    /// once a frame by the render world and once by `show`.
+    pub(super) state: Arc<Mutex<SharedHudGpuState>>,
+    /// Whether the HUD draws on Bevy's GPU. Systems that only ask this read
+    /// the flag without taking the bridge lock.
+    pub(super) active: Arc<std::sync::atomic::AtomicBool>,
+}
 
 pub(super) fn flash_hud_disabled() -> bool {
     std::env::var("OPENHERO_FLASH_HUD").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
@@ -68,33 +81,104 @@ pub(super) fn swap_hud_gpu_texture(
     render_queue: Res<RenderQueue>,
     gpu_images: Res<RenderAssets<GpuImage>>,
 ) {
-    let (image_id, np_image_id) = {
-        let Ok(guard) = bridge.0.lock() else {
-            return;
-        };
-        (guard.image_id, guard.nameplates_image_id)
+    // One lock for the whole promote: the ids, the draw target, both frame
+    // slots and both waiting frames.
+    let Ok(mut guard) = bridge.state.lock() else {
+        return;
     };
-    let hud_copy = image_id.and_then(|id| {
-        let gpu_image = gpu_images.get(id)?;
-        let mut guard = bridge.0.lock().ok()?;
-        let peek = guard.pending_frame.as_ref()?;
-        let sz = gpu_image.texture_descriptor.size;
-        if sz.width != peek.width || sz.height != peek.height {
-            return None;
+    let image_id = guard.image_id;
+    let np_image_id = guard.nameplates_image_id;
+    // Publish the HUD image for the blit to draw into, so a frame lands in the
+    // texture the UI samples and nothing has to be copied into it afterwards.
+    if let Some(slot) = guard.draw_target.as_ref()
+        && let Some(id) = image_id
+        && let Some(gpu_image) = gpu_images.get(id)
+    {
+        let size = gpu_image.texture_descriptor.size;
+        if let Ok(mut target) = slot.lock() {
+            let first = target.is_none();
+            *target = Some(flash_hud::gpu_blit::DrawTarget {
+                texture: (*gpu_image.texture).clone(),
+                view: (*gpu_image.texture_view).clone(),
+                width: size.width,
+                height: size.height,
+            });
+            if first {
+                info!(
+                    "SWTOR HUD draws straight into its own image ({} by {}), with no copy",
+                    size.width, size.height
+                );
+            }
         }
-        Some((gpu_image, guard.pending_frame.take()?))
-    });
-    let np_copy = np_image_id.and_then(|id| {
-        let gpu_image = gpu_images.get(id)?;
-        let mut guard = bridge.0.lock().ok()?;
-        let peek = guard.pending_nameplates_frame.as_ref()?;
-        let sz = gpu_image.texture_descriptor.size;
-        if sz.width != peek.width || sz.height != peek.height {
-            return None;
+    }
+    // A frame only goes into a texture of its own size. A waiting frame that
+    // no longer fits is dropped, which is what the old size check did.
+    let fits = |id: Option<AssetId<Image>>, w: u32, h: u32| {
+        id.and_then(|id| gpu_images.get(id)).is_some_and(|g| {
+            let sz = g.texture_descriptor.size;
+            sz.width == w && sz.height == h
+        })
+    };
+    let hud_pending = guard.pending_frame.is_some();
+    let hud_taken = match guard.pending_frame.as_ref() {
+        Some(peek) if fits(image_id, peek.width, peek.height) => guard.pending_frame.take(),
+        _ => None,
+    };
+    let np_pending = guard.pending_nameplates_frame.is_some();
+    let np_taken = match guard.pending_nameplates_frame.as_ref() {
+        Some(peek) if fits(np_image_id, peek.width, peek.height) => {
+            guard.pending_nameplates_frame.take()
         }
-        Some((gpu_image, guard.pending_nameplates_frame.take()?))
-    });
-    if hud_copy.is_none() && np_copy.is_none() {
+        _ => None,
+    };
+    // The HUD thread's own slots, for a frame it finished drawing after `show`
+    // took its last one. Those belong to this frame, not the next.
+    let frames = guard.frames.clone();
+    let nameplate_frames = guard.nameplate_frames.clone();
+    drop(guard);
+    let hud_copy = if let Some(frame) = hud_taken {
+        image_id
+            .and_then(|id| gpu_images.get(id))
+            .map(|gpu_image| (gpu_image, frame))
+    } else if hud_pending {
+        None
+    } else {
+        image_id
+            .and_then(|id| gpu_images.get(id))
+            .and_then(|gpu_image| {
+                let sz = gpu_image.texture_descriptor.size;
+                let slot = frames.clone()?;
+                let mut slot = slot.lock().ok()?;
+                let peek = slot.as_ref()?;
+                if sz.width != peek.width || sz.height != peek.height {
+                    return None;
+                }
+                Some((gpu_image, slot.take()?))
+            })
+    };
+    let np_copy = if let Some(frame) = np_taken {
+        np_image_id
+            .and_then(|id| gpu_images.get(id))
+            .map(|gpu_image| (gpu_image, frame))
+    } else if np_pending {
+        None
+    } else {
+        np_image_id
+            .and_then(|id| gpu_images.get(id))
+            .and_then(|gpu_image| {
+                let sz = gpu_image.texture_descriptor.size;
+                let slot = nameplate_frames.clone()?;
+                let mut slot = slot.lock().ok()?;
+                let peek = slot.as_ref()?;
+                if sz.width != peek.width || sz.height != peek.height {
+                    return None;
+                }
+                Some((gpu_image, slot.take()?))
+            })
+    };
+    // A frame drawn straight into the HUD image needs no copy at all.
+    let hud_needs_copy = hud_copy.as_ref().is_some_and(|(_, frame)| !frame.in_image);
+    if !hud_needs_copy && np_copy.is_none() {
         return;
     }
     let mut encoder = render_device.create_command_encoder(
@@ -102,7 +186,9 @@ pub(super) fn swap_hud_gpu_texture(
             label: Some("flash_hud_gpu_copy"),
         },
     );
-    if let Some((gpu_image, frame)) = hud_copy {
+    if let Some((gpu_image, frame)) = hud_copy
+        && !frame.in_image
+    {
         encoder.copy_texture_to_texture(
             frame.texture.as_image_copy(),
             gpu_image.texture.as_image_copy(),
@@ -210,12 +296,19 @@ pub(super) fn start(
         shared,
     );
     prime(&thread, &game);
-    let image = images.add(blank(size.0, size.1));
-    let nameplates_image = images.add(blank(size.0, size.1));
-    if using_shared_gpu && let Ok(mut guard) = gpu_bridge.0.lock() {
-        guard.active = true;
+    let image = images.add(blank(size.0, size.1, !using_shared_gpu));
+    let nameplates_image = images.add(blank(size.0, size.1, !using_shared_gpu));
+    if using_shared_gpu {
+        gpu_bridge
+            .active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if using_shared_gpu && let Ok(mut guard) = gpu_bridge.state.lock() {
         guard.image_id = Some(image.id());
         guard.nameplates_image_id = Some(nameplates_image.id());
+        guard.frames = Some(thread.gpu_frame_slot());
+        guard.nameplate_frames = Some(thread.nameplate_gpu_frame_slot());
+        guard.draw_target = Some(thread.draw_target_slot());
     }
     commands.spawn((
         Node {
@@ -261,8 +354,16 @@ pub(super) fn start(
 /// there reaches the world.
 pub(super) const SOLID_ALPHA: u8 = 16;
 
-pub(super) fn blank(width: u32, height: u32) -> Image {
-    Image::new(
+/// An empty HUD image. `keep_pixels` says whether the CPU copy is needed: on
+/// the shared GPU path nothing reads it back, so dropping it releases 33 MB
+/// for every full-window image at 4K.
+pub(super) fn blank(width: u32, height: u32, keep_pixels: bool) -> Image {
+    let usage = if keep_pixels {
+        RenderAssetUsages::default()
+    } else {
+        RenderAssetUsages::RENDER_WORLD
+    };
+    let mut image = Image::new(
         Extent3d {
             width,
             height,
@@ -271,8 +372,12 @@ pub(super) fn blank(width: u32, height: u32) -> Image {
         TextureDimension::D2,
         vec![0; (width * height * 4) as usize],
         TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    )
+        usage,
+    );
+    // The HUD image is also the blit's target, so the HUD thread draws into
+    // it directly instead of into a texture that is copied here.
+    image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    image
 }
 
 pub(super) fn resize(
@@ -290,7 +395,7 @@ pub(super) fn resize(
                 if now.duration_since(since) >= std::time::Duration::from_millis(120) {
                     overlay.pending_resize = None;
                     overlay.size = size;
-                    if let Ok(mut guard) = gpu_bridge.0.lock() {
+                    if let Ok(mut guard) = gpu_bridge.state.lock() {
                         guard.pending_frame = None;
                         guard.pending_nameplates_frame = None;
                     }
@@ -306,7 +411,6 @@ pub(super) fn resize(
     }
 }
 
-/// Copy the newest drawn frame into the overlay image.
 /// The nameplates drawn from the places `sync::sync_nameplates` sent this
 /// frame, waited for a little (the HUD thread lays them out and draws them
 /// the moment they arrive), so they move with the camera instead of a frame
@@ -317,7 +421,7 @@ pub(super) fn show_nameplates(
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
     const WAIT: std::time::Duration = std::time::Duration::from_millis(6);
-    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     if using_shared_gpu {
         if let Some(np_frame) = overlay.thread.wait_nameplates_gpu_frame(WAIT) {
             let (w, h) = (np_frame.width, np_frame.height);
@@ -326,16 +430,16 @@ pub(super) fn show_nameplates(
                 .get(&handle)
                 .is_some_and(|i| i.width() == w && i.height() == h);
             if !fits {
-                let _ = images.insert(&handle, blank(w, h));
+                let _ = images.insert(&handle, blank(w, h, false));
             }
-            if let Ok(mut guard) = gpu_bridge.0.lock() {
+            if let Ok(mut guard) = gpu_bridge.state.lock() {
                 guard.pending_nameplates_frame = Some(np_frame);
             }
             overlay.nameplates_shown = true;
         }
     } else if let Some(np_frame) = overlay.thread.wait_nameplates_frame(WAIT) {
         let handle = overlay.nameplates_image.clone();
-        let mut image = blank(np_frame.width, np_frame.height);
+        let mut image = blank(np_frame.width, np_frame.height, true);
         image.data = Some(np_frame.rgba);
         let _ = images.insert(&handle, image);
         overlay.nameplates_shown = true;
@@ -347,6 +451,9 @@ pub(super) fn show(
     mut images: ResMut<Assets<Image>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
+    // Ask for the frame this game frame will show, so a draw started by a
+    // click or a key is already on the slot by the time `Prepare` copies it.
+    overlay.thread.request_frame();
     let status = overlay.thread.status();
     if let Some(error) = status.failed.as_ref()
         && !overlay.reported
@@ -356,15 +463,27 @@ pub(super) fn show(
     }
     // The HUD's cost, every 15 seconds, so a slow HUD shows in the log.
     if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 15) {
+        let age = if overlay.frame_age_count > 0 {
+            overlay.frame_age_ms / overlay.frame_age_count as f32
+        } else {
+            0.0
+        };
         info!(
-            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
-            status.tick_ms, status.render_ms
+            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread. \
+             A frame is drawn {:.1} ms after the input that caused it, and reaches the \
+             window {:.1} ms after it was drawn",
+            status.tick_ms, status.render_ms, status.input_to_draw_ms, age
         );
+        overlay.frame_age_ms = 0.0;
+        overlay.frame_age_count = 0;
         overlay.logged = Some(std::time::Instant::now());
     }
-    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     if using_shared_gpu {
+        let mut pending = None;
         if let Some(frame) = overlay.thread.take_gpu_frame() {
+            overlay.frame_age_ms += frame.drawn_at.elapsed().as_secs_f32() * 1000.0;
+            overlay.frame_age_count += 1;
             let (w, h) = (frame.width, frame.height);
             overlay.frame_dock = frame.dock;
             overlay.frame_size = (w, h);
@@ -372,22 +491,33 @@ pub(super) fn show(
             let fits = images
                 .get(&handle)
                 .is_some_and(|i| i.width() == w && i.height() == h);
+            // The image is the blit's target, so a new frame size means a new
+            // image. The frame that carried the new size was drawn into the
+            // old texture and is dropped; the next publish draws into the new
+            // one.
             if !fits {
-                let _ = images.insert(&handle, blank(w, h));
+                let _ = images.insert(&handle, blank(w, h, false));
             }
-            if let Ok(mut guard) = gpu_bridge.0.lock() {
-                guard.pending_frame = Some(frame);
-            }
+            pending = Some(frame);
             if !overlay.shown {
                 overlay.shown = true;
                 info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
             }
+        }
+        // The nameplates come in through `show_nameplates`, on their own
+        // thread's frames. No lock at all on a frame the HUD drew nothing for.
+        if pending.is_some()
+            && let Ok(mut guard) = gpu_bridge.state.lock()
+        {
+            guard.pending_frame = pending;
         }
         return;
     }
     let Some(frame) = overlay.thread.take_frame() else {
         return;
     };
+    overlay.frame_age_ms += frame.drawn_at.elapsed().as_secs_f32() * 1000.0;
+    overlay.frame_age_count += 1;
     let handle = overlay.image.clone();
     let fits = images
         .get(&handle)
@@ -399,7 +529,7 @@ pub(super) fn show(
             overlay.thread.recycle_buffer(old);
         }
     } else {
-        let mut image = blank(frame.width, frame.height);
+        let mut image = blank(frame.width, frame.height, true);
         image.data = Some(frame.rgba);
         let _ = images.insert(&handle, image);
     }
@@ -424,6 +554,7 @@ impl Overlay {
             size,
             pending_resize: None,
             sent: Feed::default(),
+            nameplates: Vec::new(),
             shown: false,
             nameplates_shown: false,
             reported: false,
@@ -474,6 +605,9 @@ impl Overlay {
             last_discipline_loadout: None,
             last_map_notes_hash: 0,
             synthetic_mouse_until: None,
+            pending_panel_events: Vec::new(),
+            frame_age_ms: 0.0,
+            frame_age_count: 0,
         }
     }
 }

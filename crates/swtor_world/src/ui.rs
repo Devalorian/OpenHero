@@ -710,11 +710,7 @@ mod tests {
         for i in 0..width * height {
             rgba.extend([(i % 256) as u8, 10, 20, 255]);
         }
-        Decoded {
-            width,
-            height,
-            rgba,
-        }
+        Decoded::new(width, height, rgba)
     }
 
     #[test]
@@ -830,11 +826,7 @@ mod naming_tests {
         for _ in 0..64 {
             rgba.extend([200, 200, 200, 255]);
         }
-        let picture = Decoded {
-            width: 8,
-            height: 8,
-            rgba,
-        };
+        let picture = Decoded::new(8, 8, rgba);
         let plain = sheet_of(&[Some(&picture)], 48, 1);
         let numbered = sheet_of_numbered(&[Some(&picture)], 48, 1);
         let at = (plain.width as usize + 1) * 4;

@@ -24,24 +24,22 @@ pub(crate) fn setup_base(
             ..default()
         }),
         // SWTOR's shaders output display-ready sRGB into the 3D color LUT with
-        // no filmic tonemapper; disable Bevy's PBR tonemapper so colors and
-        // shadow contrast match the game directly.
+        // no filmic tonemapper and no extra post-saturation pass.
         Tonemapping::None,
-        bevy::render::view::ColorGrading {
-            global: bevy::render::view::ColorGradingGlobal {
-                post_saturation: tune.saturation.clamp(0.0, 2.0),
-                ..default()
-            },
-            ..default()
-        },
+        default_color_grading(),
         DebandDither::Enabled,
-        // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
-        // Explicit `DepthPrepass` guarantees live scene depth for soft particles
-        // and depth-tested distortion even when SSAO is toggled off.
+        // FXAA keeps edges smooth at low cost with MSAA off. The explicit
+        // `DepthPrepass` gives soft particles and depth-tested distortion
+        // live scene depth.
+        //
+        // Bevy's SSAO is left off. Without temporal anti-aliasing it leaves a
+        // fixed per-pixel noise pattern, and the character shaders square it
+        // into the sun and cutscene key light, which drew stripes and a
+        // dotted grid on lit faces and clothes. The shaders read it as 1.0
+        // while it is off.
         Msaa::Off,
         bevy::core_pipeline::prepass::DepthPrepass,
         Fxaa::default(),
-        ScreenSpaceAmbientOcclusion::default(),
         // Bevy builds the light cluster grid from the previous frame's
         // contents unless it is told otherwise: the far plane follows the
         // farthest light seen and `dynamic_resizing` follows the index
@@ -105,113 +103,10 @@ pub(crate) fn setup_base(
     ));
 }
 
-/// Runtime Depth-of-Field control resource synced to Bevy's `DepthOfField`
-/// component on `MainCamera` (mirrors HeroEngine's `SetDepthOfField` API).
-#[derive(Resource, Debug, Clone)]
-pub(crate) struct CinematicDepthOfField {
-    pub enabled: bool,
-    pub focal_distance: f32,
-    pub aperture_f_stops: f32,
-    pub sensor_height: f32,
-    pub max_circle_of_confusion_diameter: f32,
-}
-
-impl Default for CinematicDepthOfField {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            focal_distance: 6.0,
-            aperture_f_stops: 2.8,
-            sensor_height: 0.01866,
-            max_circle_of_confusion_diameter: 32.0,
-        }
-    }
-}
-
-/// Syncs [`CinematicDepthOfField`] changes onto `MainCamera`.
-pub(crate) fn sync_cinematic_dof(
-    mut commands: Commands,
-    dof: Res<CinematicDepthOfField>,
-    cameras: Query<Entity, With<MainCamera>>,
-) {
-    if !dof.is_changed() {
-        return;
-    }
-    for cam in &cameras {
-        if dof.enabled {
-            commands
-                .entity(cam)
-                .insert(bevy::post_process::dof::DepthOfField {
-                    mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
-                    focal_distance: dof.focal_distance.max(0.1),
-                    aperture_f_stops: dof.aperture_f_stops.max(0.5),
-                    sensor_height: dof.sensor_height.max(0.001),
-                    max_circle_of_confusion_diameter: dof.max_circle_of_confusion_diameter.max(1.0),
-                    ..default()
-                });
-        } else {
-            commands
-                .entity(cam)
-                .remove::<bevy::post_process::dof::DepthOfField>();
-        }
-    }
-}
-
-/// Cinematic light override resource (`SetCinematicLightData`).
-#[derive(Resource, Debug, Clone)]
-pub(crate) struct CinematicLightData {
-    pub enabled: bool,
-    pub key_direction: Vec3,
-    pub key_color: [f32; 3],
-    pub key_intensity: f32,
-    pub ambient_color: [f32; 3],
-    pub ambient_brightness: f32,
-}
-
-impl Default for CinematicLightData {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            key_direction: Vec3::new(-0.4, -0.7, -0.5).normalize(),
-            key_color: [1.0, 0.96, 0.9],
-            key_intensity: 1.0,
-            ambient_color: [0.35, 0.4, 0.5],
-            ambient_brightness: 250.0,
-        }
-    }
-}
-
-/// Applies [`CinematicLightData`] overrides to the primary directional light
-/// and camera ambient light while cinematic lighting is enabled.
-pub(crate) fn sync_cinematic_light_data(
-    cine: Res<CinematicLightData>,
-    mut key_lights: Query<(
-        &viewer_lighting::RoomLightSlot,
-        &mut DirectionalLight,
-        &mut Transform,
-    )>,
-    mut ambients: Query<&mut AmbientLight, With<MainCamera>>,
-) {
-    if !cine.enabled {
-        return;
-    }
-    let dir = cine.key_direction.normalize_or(Vec3::NEG_Y);
-    for (slot, mut light, mut tf) in &mut key_lights {
-        if slot.0 != 0 {
-            continue;
-        }
-        light.color = Color::srgb(cine.key_color[0], cine.key_color[1], cine.key_color[2]);
-        light.illuminance = (cine.key_intensity * 4_500.0).max(0.0);
-        *tf = Transform::IDENTITY.looking_to(dir, Vec3::Y);
-    }
-    for mut ambient in &mut ambients {
-        ambient.color = Color::srgb(
-            cine.ambient_color[0],
-            cine.ambient_color[1],
-            cine.ambient_color[2],
-        );
-        ambient.brightness = cine.ambient_brightness.max(0.0);
-    }
+/// Neutral Bevy [`ColorGrading`] with `post_saturation == 1.0` so 3D color LUT
+/// grading matches SWTOR without double-saturation.
+pub(crate) fn default_color_grading() -> bevy::render::view::ColorGrading {
+    bevy::render::view::ColorGrading::default()
 }
 
 /// Builds a 4-cascade shadow configuration with a tight near cascade around the
@@ -266,6 +161,7 @@ pub(crate) fn setup(
     game: Res<Game>,
     area_play: Option<Res<AreaPlay>>,
     lighting: Option<Res<AreaLighting>>,
+    local_lights_res: Option<Res<viewer::swtor_lights::SwtorLocalLightsResource>>,
     animation: Option<Res<AnimationSet>>,
     camera: Single<Entity, With<MainCamera>>,
     mut clear_color: ResMut<ClearColor>,
@@ -283,13 +179,15 @@ pub(crate) fn setup(
     let area_mode = area_play.is_some();
     // The practice arena and outdoor areas stand under a daytime sky; indoor
     // rooms below turn it dark again.
-    clear_color.0 = Color::srgb(0.52, 0.62, 0.72);
+    // The clear colour keeps alpha 0: the bloom pass reads alpha as each
+    // pixel's bloom amount, and empty background must not bloom.
+    clear_color.0 = Color::srgba(0.52, 0.62, 0.72, 0.0);
     if let Some(area_light) = &lighting
         && !viewer_lighting::has_outdoor_sun(&area_light.lighting)
     {
         // Indoor rooms and space-facing interiors sit in dark space rather
         // than a bright daytime sky.
-        clear_color.0 = Color::srgb(0.02, 0.03, 0.05);
+        clear_color.0 = Color::srgba(0.02, 0.03, 0.05, 0.0);
     }
     // A room lights itself from its profile; the practice arena keeps a sun.
     let room = lighting.as_ref().map(|lighting| {
@@ -389,26 +287,29 @@ pub(crate) fn setup(
         });
     }
     let shadow_distance = game.menu.gameplay.shadow_distance as f32;
+    let cascade_config = directional_shadow_cascades(shadow_distance);
     match &room {
         Some(room) => {
-            let cascade_config = directional_shadow_cascades(shadow_distance);
             for (slot, light) in room.lights.iter().enumerate() {
+                let shadows_on = light.shadows && light.illuminance > 5.0;
+                let tf = light_transform(light.toward);
                 commands.spawn((
                     DirectionalLight {
                         color: light.colour,
                         illuminance: light.illuminance,
-                        shadow_maps_enabled: light.shadows && light.illuminance > 5.0,
+                        shadow_maps_enabled: shadows_on,
                         shadow_depth_bias: 0.02,
                         shadow_normal_bias: 1.6,
                         ..default()
                     },
                     cascade_config.clone(),
-                    light_transform(light.toward),
+                    tf,
                     RoomLightSlot(slot),
                 ));
             }
         }
         None => {
+            let sun_tf = Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y);
             commands.spawn((
                 DirectionalLight {
                     illuminance: tune.arena_sun * light_scale(),
@@ -417,8 +318,8 @@ pub(crate) fn setup(
                     shadow_normal_bias: 1.6,
                     ..default()
                 },
-                directional_shadow_cascades(shadow_distance),
-                Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+                cascade_config,
+                sun_tf,
                 ArenaSun,
             ));
         }
@@ -430,14 +331,16 @@ pub(crate) fn setup(
     // ship's own turns point down for 92% of them.
     if let Some(lighting) = &lighting {
         for lamp in &lighting.lamps {
-            // SWTOR local lights use a smooth [0..range] falloff curve with no
-            // inverse-square decay, so keep each lamp's authored intensity
-            // directly without crushing short-range ship lamps.
-            // A spot shines along its own -Z, so the fixture's +Z becomes that.
-            let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
-            let dir = shines.normalize_or(Vec3::NEG_Y);
+            let rot = viewer::model::placement_rotation(lamp.rotation);
+            let (dir, proj_right, proj_up) =
+                viewer::swtor_lights::SwtorLocalLightSource::projection_basis(rot);
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, dir);
-            let pos = Vec3::from(lamp.position) + dir * (lamp.source_offset * 10.0);
+            let pos = Vec3::from(lamp.position);
+            let inv_rear_falloff = if lamp.light_type == swtor_world::lighting::LightType::Omni {
+                1.0 / (1.0 - lamp.source_offset).max(0.01)
+            } else {
+                1.0
+            };
             let falloff_scale = viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref());
             let outer_raw = lamp.outer_angle.unwrap_or(tune.lamp_outer_angle);
             let inner_raw = lamp
@@ -445,6 +348,90 @@ pub(crate) fn setup(
                 .unwrap_or(tune.lamp_inner_angle * falloff_scale);
             let (inner_angle, outer_angle) =
                 viewer_lighting::lamp_cone(inner_raw.min(outer_raw), outer_raw);
+            let gobo_uv_rect = lamp
+                .lens
+                .as_deref()
+                .and_then(|n| {
+                    local_lights_res
+                        .as_deref()?
+                        .gobo_rects
+                        .get(&n.to_ascii_lowercase())
+                        .copied()
+                })
+                .unwrap_or([0.0; 4]);
+            let falloff_v = lamp
+                .falloff
+                .as_deref()
+                .and_then(|n| {
+                    local_lights_res
+                        .as_deref()?
+                        .falloff_rows
+                        .get(&n.to_ascii_lowercase())
+                        .copied()
+                })
+                .unwrap_or(-1.0);
+            let ramp_v = lamp
+                .profile
+                .as_deref()
+                .and_then(|n| {
+                    local_lights_res
+                        .as_deref()?
+                        .ramp_rows
+                        .get(&n.to_ascii_lowercase())
+                        .copied()
+                })
+                .unwrap_or(-1.0);
+            let light_type_u32 = match lamp.light_type {
+                swtor_world::lighting::LightType::Directional => {
+                    viewer::swtor_lights::SWTOR_LIGHT_TYPE_DIRECTIONAL
+                }
+                swtor_world::lighting::LightType::Omni => {
+                    viewer::swtor_lights::SWTOR_LIGHT_TYPE_OMNI
+                }
+                swtor_world::lighting::LightType::Projected => {
+                    viewer::swtor_lights::SWTOR_LIGHT_TYPE_PROJECTED
+                }
+                _ => viewer::swtor_lights::SWTOR_LIGHT_TYPE_SPOT,
+            };
+            let flags = viewer::swtor_lights::SwtorLocalLightSource::build_flags(
+                lamp.do_characters,
+                lamp.do_specular,
+                lamp.do_bump,
+                lamp.reflect,
+                lamp.do_heightmaps,
+                lamp.do_granny,
+                lamp.do_speed_tree,
+                lamp.do_water,
+                lamp.casts_shadows,
+                gobo_uv_rect[2] > 0.0 && gobo_uv_rect[3] > 0.0,
+                falloff_v >= 0.0,
+                ramp_v >= 0.0,
+            );
+            let depth_bias = (0.015 + lamp.shadow_depth_bias_modifier).clamp(0.001, 0.25);
+            let swtor_source = viewer::swtor_lights::SwtorLocalLightSource {
+                light_type: light_type_u32,
+                color: lamp.colour,
+                intensity: lamp.intensity,
+                range: lamp.range,
+                half_extents: Vec3::from(lamp.half_extents),
+                inv_rear_falloff,
+                dir,
+                proj_right,
+                proj_up,
+                inner_angle,
+                outer_angle,
+                shadow_angle: lamp.shadow_angle.unwrap_or(1.570_796_4),
+                shadow_dead_zone: lamp.shadow_dead_zone,
+                shadow_depth_bias: depth_bias,
+                flags,
+                gobo_uv_rect,
+                falloff_v,
+                ramp_v,
+                room: lamp.room.to_ascii_lowercase(),
+                restrict_to_room: lamp.restrict_to_room,
+                fade: 0.0,
+                target_fade: 0.0,
+            };
             let room_lamp = RoomLamp {
                 room: lamp.room.to_ascii_lowercase(),
                 strength: lamp.intensity,
@@ -456,7 +443,6 @@ pub(crate) fn setup(
                 fade: 0.0,
                 target_fade: 0.0,
             };
-            let depth_bias = (0.015 + lamp.shadow_depth_bias_modifier).clamp(0.001, 0.25);
             if lamp.light_type == swtor_world::lighting::LightType::Omni {
                 commands.spawn((
                     PointLight {
@@ -472,6 +458,7 @@ pub(crate) fn setup(
                     Transform::from_translation(pos),
                     Visibility::Hidden,
                     room_lamp,
+                    swtor_source,
                 ));
             } else {
                 commands.spawn((
@@ -490,6 +477,7 @@ pub(crate) fn setup(
                     Transform::from_translation(pos).with_rotation(turn),
                     Visibility::Hidden,
                     room_lamp,
+                    swtor_source,
                 ));
             }
         }
@@ -498,6 +486,33 @@ pub(crate) fn setup(
         for fx_light in &lighting.fx_lights {
             let base_intensity =
                 (fx_light.intensity * 180_000.0 * lamp_light()).clamp(5_000.0, 2_500_000.0);
+            let fx_flags = viewer::swtor_lights::SwtorLocalLightSource::build_flags(
+                true, true, true, true, true, true, true, true, false, false, false, false,
+            );
+            let fx_source = viewer::swtor_lights::SwtorLocalLightSource {
+                light_type: viewer::swtor_lights::SWTOR_LIGHT_TYPE_OMNI,
+                color: fx_light.colour,
+                intensity: fx_light.intensity.max(0.0),
+                range: fx_light.range,
+                half_extents: Vec3::splat(fx_light.range),
+                inv_rear_falloff: 1.0,
+                dir: Vec3::NEG_Y,
+                proj_right: Vec3::X,
+                proj_up: Vec3::Z,
+                inner_angle: 0.0,
+                outer_angle: 1.5,
+                shadow_angle: 1.570_796_4,
+                shadow_dead_zone: 0.01,
+                shadow_depth_bias: 0.015,
+                flags: fx_flags,
+                gobo_uv_rect: [0.0; 4],
+                falloff_v: -1.0,
+                ramp_v: -1.0,
+                room: fx_light.room.clone(),
+                restrict_to_room: false,
+                fade: 0.0,
+                target_fade: 0.0,
+            };
             commands.spawn((
                 PointLight {
                     color: Color::srgb(fx_light.colour[0], fx_light.colour[1], fx_light.colour[2]),
@@ -514,6 +529,7 @@ pub(crate) fn setup(
                     base_intensity,
                     fade: 0.0,
                 },
+                fx_source,
             ));
         }
     }
@@ -650,7 +666,6 @@ pub(crate) fn sync_character_texture_options(
     mut hairs: ResMut<Assets<viewer::hair::HairMaterial>>,
     mut garments: ResMut<Assets<viewer::garment::GarmentMaterial>>,
     mut upscaled_cache: Local<std::collections::HashMap<AssetId<Image>, Handle<Image>>>,
-    mut last_sharpen: Local<Option<f32>>,
     mut last_upscale: Local<Option<bool>>,
 ) {
     if let Some(builder) = builder.as_deref_mut()
@@ -669,31 +684,6 @@ pub(crate) fn sync_character_texture_options(
     }
 
     let in_closeup = game.talk.is_some() || game.creating;
-    let sharpen_on = (in_closeup && game.menu.subtitle.conversation_sharpen)
-        || std::env::var_os("OPENHERO_CHAR_SHARPEN").is_some_and(|v| v == "1");
-    let target = if sharpen_on { 0.65 } else { 0.0 };
-    if *last_sharpen != Some(target)
-        || skins.is_changed()
-        || hairs.is_changed()
-        || garments.is_changed()
-    {
-        *last_sharpen = Some(target);
-        set_where(
-            &mut skins,
-            |m| m.extension.sharpen != target,
-            |m| m.extension.sharpen = target,
-        );
-        set_where(
-            &mut hairs,
-            |m| m.extension.sharpen != target,
-            |m| m.extension.sharpen = target,
-        );
-        set_where(
-            &mut garments,
-            |m| m.extension.sharpen != target,
-            |m| m.extension.sharpen = target,
-        );
-    }
 
     let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
         || std::env::var_os("OPENHERO_CHAR_UPSCALE").is_some_and(|v| v == "1");
@@ -720,11 +710,6 @@ pub(crate) fn sync_character_texture_options(
                 {
                     pair.base_2x = ensure_2x(h1);
                 }
-                if pair.normal_2x.is_none()
-                    && let Some(n1) = &pair.normal_1x
-                {
-                    pair.normal_2x = ensure_2x(n1);
-                }
             }
         }
         let changed_mode = *last_upscale != Some(upscale_active);
@@ -732,9 +717,8 @@ pub(crate) fn sync_character_texture_options(
         let swaps: TextureSwaps = pairs
             .0
             .iter()
-            .flat_map(|p| [(&p.base_1x, &p.base_2x), (&p.normal_1x, &p.normal_2x)])
-            .filter_map(|(one, two)| {
-                let (one, two) = (one.as_ref()?, two.as_ref()?);
+            .filter_map(|p| {
+                let (one, two) = (p.base_1x.as_ref()?, p.base_2x.as_ref()?);
                 Some(if upscale_active {
                     (one.id(), two.clone())
                 } else {
@@ -774,17 +758,19 @@ pub(crate) fn sync_character_texture_options(
     }
 }
 
-/// Tells the room lighting where to judge the room from this frame: always
-/// the player's position (using the cutscene pose while a cutscene holds them,
-/// and otherwise the player unit). Using the player rather than the cutscene
-/// camera's `shot.eye` prevents tight reverse-angle shots from drifting across
-/// room bounds and snapping the lighting to an adjacent room.
+/// Tells the room lighting where to judge the active room from this frame.
+/// During normal gameplay it uses the player's position (matching the game's
+/// follow-camera target). During cutscenes and conversations it uses the
+/// active cutscene camera's position (`shot.eye`, or `MainCamera`), matching
+/// the game's active-room selection when the stage camera has no follow target.
 pub(crate) fn light_focus(
     game: Res<Game>,
     cutscene: Res<CutsceneState>,
     creating: Option<Res<creator::CreatorScreen>>,
+    camera: Query<&Transform, With<MainCamera>>,
     mut focus: ResMut<LightFocus>,
     mut studio: ResMut<viewer_lighting::StudioLighting>,
+    mut cinematic: ResMut<viewer_lighting::CinematicLighting>,
 ) {
     studio.active = creating.is_some();
     if let Some(screen) = creating.as_deref() {
@@ -795,13 +781,14 @@ pub(crate) fn light_focus(
         .as_deref()
         .and_then(|s| s.shot)
         .map(|(t, _)| t.forward().as_vec3());
-    let in_cutscene = cutscene.player_pose.is_some()
-        || game
-            .talk
-            .as_ref()
-            .and_then(|t| t.director.as_ref())
-            .and_then(|d| d.shot)
-            .is_some();
+    let cutscene_shot_eye = game
+        .talk
+        .as_ref()
+        .and_then(|t| t.director.as_ref())
+        .and_then(|d| d.shot)
+        .map(|s| Vec3::from(s.eye));
+    let in_cutscene = cutscene.player_pose.is_some() || cutscene_shot_eye.is_some();
+    cinematic.active = in_cutscene && creating.is_none();
     let player_pos = cutscene
         .player_pose
         .map(|pose| Vec3::from(pose.position))
@@ -812,7 +799,16 @@ pub(crate) fn light_focus(
                 .find(|u| u.id == PLAYER)
                 .map(|player| viewer::to_bevy(player.position))
         });
-    focus.0 = player_pos.map(|pos| (pos, in_cutscene));
+    let active_pos = if in_cutscene {
+        cutscene_shot_eye
+            .or_else(|| camera.single().ok().map(|tf| tf.translation))
+            .or(player_pos)
+    } else {
+        player_pos
+    };
+    focus.0 = active_pos.map(|pos| (pos, in_cutscene));
+
+    // Drive SWTOR conversation Depth-of-Field from active camera focus state
 }
 
 /// Scrolls and rotates `uv_transform` on all `AnimatedUV` displays and holograms.
@@ -842,6 +838,447 @@ pub(crate) fn animate_materials(
             } else {
                 translate * scale
             };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_three_live_rooms_with_omni_spot_projected_and_flag_masks() {
+        let Some(root) = tor_vfs::Install::find() else {
+            eprintln!("skipping live 3-room lamp trace: no SWTOR install found");
+            return;
+        };
+        let Ok(install) = tor_vfs::Install::open(&root) else {
+            eprintln!("skipping live 3-room lamp trace: failed to open SWTOR install");
+            return;
+        };
+        // Representative live rooms across Coruscant, Dromund Kaas, and Nar Shaddaa
+        // covering Omni, Spot (including `lightBox` gobo projection), Directional,
+        // `DoCharacters = false`, and `DoSpecular = false` `.lit` lamps.
+        let targets: &[(&str, &str)] = &[
+            ("4611686019047870293", "area_jedi_temple_destroyed_atrium"), // Coruscant: Omni + Spot + Directional + DoCharacters=false
+            ("4611686019618382666", "dro_citadel_mandalorian_wing_arena"), // Dromund Kaas: 31 Omni + 8 DoCharacters=false
+            ("4611686027681070173", "_Design_Numbers"), // Nar Shaddaa: Omni + 3 DoCharacters=false + 3 DoSpecular=false
+            ("4611686027681070173", "hub3_red_floor1_torture_foyer"), // Nar Shaddaa: Omni + 4 Spot (`lightBox` gobo)
+            ("4611686027681070173", "area_promenade_REBUILD"), // Nar Shaddaa: 43 Omni + 2 Spot + DoCharacters=false
+        ];
+        let mut parsed_cache: std::collections::HashMap<&str, swtor_world::areas::ParsedArea> =
+            std::collections::HashMap::new();
+        let mut traced_rooms = 0usize;
+        let mut saw_omni = false;
+        let mut saw_spot = false;
+        let mut saw_no_chars = false;
+        let mut saw_no_spec = false;
+        let mut saw_gobo = false;
+        let mut saw_falloff = false;
+        let mut saw_ramp = false;
+
+        for &(area_id, target_room) in targets {
+            let parsed = parsed_cache
+                .entry(area_id)
+                .or_insert_with(|| swtor_world::areas::ParsedArea::read(&install, area_id).unwrap());
+            let r_lamps: Vec<_> = swtor_world::lighting::lamps_from(parsed)
+                .into_iter()
+                .filter(|l| l.room.eq_ignore_ascii_case(target_room))
+                .collect();
+            assert!(
+                !r_lamps.is_empty(),
+                "expected lamps in {area_id}/{target_room}"
+            );
+
+            let n_omni = r_lamps
+                .iter()
+                .filter(|l| l.light_type == swtor_world::lighting::LightType::Omni)
+                .count();
+            let n_spot = r_lamps
+                .iter()
+                .filter(|l| l.light_type == swtor_world::lighting::LightType::Spot)
+                .count();
+            let n_dir = r_lamps
+                .iter()
+                .filter(|l| l.light_type == swtor_world::lighting::LightType::Directional)
+                .count();
+            let n_no_chars = r_lamps.iter().filter(|l| !l.do_characters).count();
+            let n_no_spec = r_lamps.iter().filter(|l| !l.do_specular).count();
+
+            // Pack every lamp's gobo, falloff, and per-light ramp through the compiled pipeline.
+            let mut gobos = Vec::new();
+            let mut falloffs = Vec::new();
+            let mut ramps = Vec::new();
+            let mut seen_g = std::collections::HashSet::new();
+            let mut seen_f = std::collections::HashSet::new();
+            let mut seen_r = std::collections::HashSet::new();
+            for l in &r_lamps {
+                if let Some(n) = l.lens.as_deref()
+                    && seen_g.insert(n.to_ascii_lowercase())
+                    && let Ok((w, h, rgba)) = swtor_world::lighting::light_texture_rgba(&install, n)
+                {
+                    gobos.push((n.to_string(), w, h, rgba));
+                }
+                if let Some(n) = l.falloff.as_deref()
+                    && seen_f.insert(n.to_ascii_lowercase())
+                    && let Ok(c) = swtor_world::lighting::falloff_1d(&install, n)
+                {
+                    falloffs.push((n.to_string(), c));
+                }
+                if let Some(n) = l.profile.as_deref()
+                    && seen_r.insert(n.to_ascii_lowercase())
+                    && let Ok([s, lit]) = swtor_world::lighting::ramp_2d(&install, n)
+                {
+                    ramps.push((n.to_string(), s, lit));
+                }
+            }
+            let (_g_img, gobo_rects) = viewer::swtor_lights::pack_gobo_atlas(&gobos);
+            let (_fr_img, f_rows, r_rows, fr_h) =
+                viewer::swtor_lights::pack_falloff_ramp_atlas(&falloffs, &ramps);
+
+            let mut gpu_batch = Vec::with_capacity(r_lamps.len());
+            for l in &r_lamps {
+                let rot = viewer::model::placement_rotation(l.rotation);
+                let (dir, right, up) =
+                    viewer::swtor_lights::SwtorLocalLightSource::projection_basis(rot);
+                let gobo_rect = l
+                    .lens
+                    .as_deref()
+                    .and_then(|n| gobo_rects.get(&n.to_ascii_lowercase()).copied())
+                    .unwrap_or([0.0; 4]);
+                let falloff_v = l
+                    .falloff
+                    .as_deref()
+                    .and_then(|n| f_rows.get(&n.to_ascii_lowercase()).copied())
+                    .unwrap_or(-1.0);
+                let ramp_v = l
+                    .profile
+                    .as_deref()
+                    .and_then(|n| r_rows.get(&n.to_ascii_lowercase()).copied())
+                    .unwrap_or(-1.0);
+                let lt = match l.light_type {
+                    swtor_world::lighting::LightType::Directional => {
+                        viewer::swtor_lights::SWTOR_LIGHT_TYPE_DIRECTIONAL
+                    }
+                    swtor_world::lighting::LightType::Omni => {
+                        viewer::swtor_lights::SWTOR_LIGHT_TYPE_OMNI
+                    }
+                    swtor_world::lighting::LightType::Projected => {
+                        viewer::swtor_lights::SWTOR_LIGHT_TYPE_PROJECTED
+                    }
+                    _ => viewer::swtor_lights::SWTOR_LIGHT_TYPE_SPOT,
+                };
+                let flags = viewer::swtor_lights::SwtorLocalLightSource::build_flags(
+                    l.do_characters,
+                    l.do_specular,
+                    l.do_bump,
+                    l.reflect,
+                    l.do_heightmaps,
+                    l.do_granny,
+                    l.do_speed_tree,
+                    l.do_water,
+                    l.casts_shadows,
+                    gobo_rect[2] > 0.0,
+                    falloff_v >= 0.0,
+                    ramp_v >= 0.0,
+                );
+                let src = viewer::swtor_lights::SwtorLocalLightSource {
+                    light_type: lt,
+                    color: l.colour,
+                    intensity: l.intensity,
+                    range: l.range,
+                    half_extents: Vec3::from(l.half_extents),
+                    inv_rear_falloff: if l.light_type == swtor_world::lighting::LightType::Omni {
+                        1.0 / (1.0 - l.source_offset).max(0.01)
+                    } else {
+                        1.0
+                    },
+                    dir,
+                    proj_right: right,
+                    proj_up: up,
+                    inner_angle: l.inner_angle.unwrap_or(0.35),
+                    outer_angle: l.outer_angle.unwrap_or(0.9),
+                    shadow_angle: l.shadow_angle.unwrap_or(1.570_796_4),
+                    shadow_dead_zone: l.shadow_dead_zone,
+                    shadow_depth_bias: (0.015 + l.shadow_depth_bias_modifier).clamp(0.001, 0.25),
+                    flags,
+                    gobo_uv_rect: gobo_rect,
+                    falloff_v,
+                    ramp_v,
+                    room: l.room.to_ascii_lowercase(),
+                    restrict_to_room: l.restrict_to_room,
+                    fade: 1.0,
+                    target_fade: 1.0,
+                };
+                let gpu = src.to_gpu(Vec3::from(l.position), 1.0, l.casts_shadows, fr_h);
+                assert_eq!(
+                    (gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_DO_CHARACTERS) != 0,
+                    l.do_characters
+                );
+                assert_eq!(
+                    (gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_DO_SPECULAR) != 0,
+                    l.do_specular
+                );
+                assert_eq!(
+                    (gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_DO_BUMP) != 0,
+                    l.do_bump
+                );
+                assert_eq!(
+                    (gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_REFLECT) != 0,
+                    l.reflect
+                );
+                gpu_batch.push(gpu);
+            }
+            assert_eq!(gpu_batch.len(), r_lamps.len());
+            saw_omni |= n_omni > 0;
+            saw_spot |= n_spot > 0;
+            saw_no_chars |= n_no_chars > 0;
+            saw_no_spec |= n_no_spec > 0;
+            saw_gobo |= !gobo_rects.is_empty();
+            saw_falloff |= !f_rows.is_empty();
+            saw_ramp |= !r_rows.is_empty();
+            traced_rooms += 1;
+            eprintln!(
+                "TRACE room={area_id}/{target_room}: total={} omni={n_omni} spot={n_spot} dir={n_dir} do_chars_false={n_no_chars} do_spec_false={n_no_spec} gobos={} falloffs={} ramps={}",
+                r_lamps.len(),
+                gobo_rects.len(),
+                f_rows.len(),
+                r_rows.len()
+            );
+        }
+
+        // Also trace a `LightType::Projected` (`4`) lamp with a real `lightBox` gobo
+        // through the exact same GPU encoding pipeline (retail `.dat` rooms across
+        // all 282 areas contain 0 `LightType = 4` entries, using `Spot` + `lightBox`
+        // instead, while the engine enum still supports `Projected = 4`).
+        let (dir, right, up) = viewer::swtor_lights::SwtorLocalLightSource::projection_basis(
+            viewer::model::placement_rotation([45.0, 0.0, 0.0]),
+        );
+        let proj_src = viewer::swtor_lights::SwtorLocalLightSource {
+            light_type: viewer::swtor_lights::SWTOR_LIGHT_TYPE_PROJECTED,
+            color: [0.9, 0.85, 0.7],
+            intensity: 1.5,
+            range: 20.0,
+            half_extents: Vec3::splat(20.0),
+            inv_rear_falloff: 1.0,
+            dir,
+            proj_right: right,
+            proj_up: up,
+            inner_angle: 0.4,
+            outer_angle: 0.8,
+            shadow_angle: 1.2,
+            shadow_dead_zone: 0.25,
+            shadow_depth_bias: 0.015,
+            flags: viewer::swtor_lights::SwtorLocalLightSource::build_flags(
+                false, false, true, true, true, true, true, true, true, true, true, true,
+            ),
+            gobo_uv_rect: [0.01, 0.01, 0.48, 0.48],
+            falloff_v: 0.125,
+            ramp_v: 0.375,
+            room: "hub3_red_floor1_torture_foyer".into(),
+            restrict_to_room: true,
+            fade: 1.0,
+            target_fade: 1.0,
+        };
+        let proj_gpu = proj_src.to_gpu(Vec3::new(1.0, 2.0, 3.0), 1.0, true, 8);
+        assert_eq!(proj_gpu.meta.x, viewer::swtor_lights::SWTOR_LIGHT_TYPE_PROJECTED);
+        assert!((proj_gpu.proj_right_cos_inner.xyz().length() - 1.0).abs() < 1e-4);
+        assert!((proj_gpu.proj_up_tan_outer.xyz().length() - 1.0).abs() < 1e-4);
+        assert_eq!(
+            proj_gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_DO_CHARACTERS,
+            0
+        );
+        assert_eq!(
+            proj_gpu.meta.y & viewer::swtor_lights::SWTOR_LIGHT_FLAG_DO_SPECULAR,
+            0
+        );
+
+        assert!(traced_rooms >= 3);
+        assert!(saw_omni, "expected at least one Omni lamp");
+        assert!(saw_spot, "expected at least one Spot lamp");
+        assert!(saw_no_chars, "expected at least one DoCharacters=false lamp");
+        assert!(saw_no_spec, "expected at least one DoSpecular=false lamp");
+        assert!(saw_gobo, "expected packed gobo atlas entries");
+        assert!(saw_falloff, "expected packed falloff atlas entries");
+        assert!(saw_ramp, "expected packed per-light ramp atlas entries");
+    }
+
+    #[test]
+    fn clip_space_fog_distance_matches_forward_z_and_screen_edges() {
+        let near = 0.1f32;
+        let far = 10_000.0f32;
+        let proj = Mat4::perspective_rh(60.0f32.to_radians(), 16.0 / 9.0, far, near);
+
+        // Screen center at 100 m should match forward-Z clip depth (~99.901), not reverse-Z (~0.1).
+        let center_100 = viewer::uber::swtor_clip_fog_distance(proj, Vec3::new(0.0, 0.0, -100.0));
+        let expected_fwd_z = (100.0 - near) * far / (far - near);
+        assert!(
+            (center_100 - expected_fwd_z).abs() < 1e-3,
+            "expected forward-Z clip fog distance ~{expected_fwd_z}, got {center_100}"
+        );
+
+        // Near plane at screen center should have ~0 clip-space fog distance.
+        let at_near = viewer::uber::swtor_clip_fog_distance(proj, Vec3::new(0.0, 0.0, -near));
+        assert!(at_near.abs() < 1e-3, "expected ~0 at near plane, got {at_near}");
+
+        // Off-center world point at the same view depth has larger clip-space distance.
+        let edge_100 = viewer::uber::swtor_clip_fog_distance(proj, Vec3::new(50.0, 0.0, -100.0));
+        assert!(
+            edge_100 > center_100 + 10.0,
+            "expected off-center clip fog distance ({edge_100}) > center ({center_100})"
+        );
+    }
+
+    #[test]
+    fn default_color_grading_has_neutral_post_saturation() {
+        let grading = default_color_grading();
+        assert!(
+            (grading.global.post_saturation - 1.0).abs() < 1e-6,
+            "expected post_saturation == 1.0 without double-saturation, got {}",
+            grading.global.post_saturation
+        );
+    }
+
+    #[test]
+    fn lamp_half_extents_and_omni_rear_falloff_pack_cleanly() {
+        use fmt_swtor::area::{Instance, POSITION, Prop, SCALE};
+        use swtor_world::lighting::{LAMP_LIGHT_TYPE, LAMP_RANGE, LAMP_SOURCE_OFFSET, LIGHT_ASSET, Lamp};
+
+        // 1. Both SCALE and LAMP_RANGE present: per-axis |scale| * range * 10.0.
+        let both = Instance {
+            id: 1,
+            asset: 1,
+            props: vec![
+                (POSITION, Prop::Vec3([1.0, 2.0, 3.0])),
+                (SCALE, Prop::Vec3([0.5, 0.25, 0.8])),
+                (LAMP_RANGE, Prop::Str("2.0".into())),
+                (LAMP_LIGHT_TYPE, Prop::Str("OMNI".into())),
+                (LAMP_SOURCE_OFFSET, Prop::Word(0.8f32.to_le_bytes())),
+            ],
+        };
+        let lamp = Lamp::of("bridge", LIGHT_ASSET, &both).unwrap();
+        assert!((lamp.half_extents[0] - 10.0).abs() < 1e-4);
+        assert!((lamp.half_extents[1] - 5.0).abs() < 1e-4);
+        assert!((lamp.half_extents[2] - 16.0).abs() < 1e-4);
+        assert!((lamp.range - 16.0).abs() < 1e-4);
+        assert!((lamp.source_offset - 0.8).abs() < 1e-5);
+
+        // 2. Only SCALE present: LAMP_RANGE defaults to 1.0.
+        let scale_only = Instance {
+            id: 2,
+            asset: 1,
+            props: vec![
+                (POSITION, Prop::Vec3([0.0; 3])),
+                (SCALE, Prop::Vec3([0.6, 0.15, 0.4])),
+            ],
+        };
+        let lamp2 = Lamp::of("bridge", LIGHT_ASSET, &scale_only).unwrap();
+        assert!((lamp2.half_extents[0] - 6.0).abs() < 1e-4);
+        assert!((lamp2.half_extents[1] - 1.5).abs() < 1e-4);
+        assert!((lamp2.half_extents[2] - 4.0).abs() < 1e-4);
+        assert!((lamp2.range - 6.0).abs() < 1e-4);
+
+        // 3. Zero scale falls back cleanly to LAMP_RANGE or DEFAULT_LAMP_RANGE.
+        let zero_scale = Instance {
+            id: 3,
+            asset: 1,
+            props: vec![
+                (POSITION, Prop::Vec3([0.0; 3])),
+                (SCALE, Prop::Vec3([0.0, 0.0, 0.0])),
+                (LAMP_RANGE, Prop::Str("1.5".into())),
+            ],
+        };
+        let lamp3 = Lamp::of("bridge", LIGHT_ASSET, &zero_scale).unwrap();
+        assert!((lamp3.half_extents[0] - 15.0).abs() < 1e-4);
+        assert!((lamp3.half_extents[1] - 15.0).abs() < 1e-4);
+        assert!((lamp3.half_extents[2] - 15.0).abs() < 1e-4);
+
+        // 4. Basis orthonormality and top-down UV handedness.
+        let (dir, right, up) =
+            viewer::swtor_lights::SwtorLocalLightSource::projection_basis(Quat::IDENTITY);
+        assert!((dir - Vec3::Z).length() < 1e-5);
+        assert!((right - Vec3::X).length() < 1e-5);
+        assert!((up - Vec3::NEG_Y).length() < 1e-5);
+        assert!(dir.dot(right).abs() < 1e-5);
+        assert!(dir.dot(up).abs() < 1e-5);
+        assert!(right.dot(up).abs() < 1e-5);
+    }
+
+    #[test]
+    fn trace_jedi_ship_lamps_and_falloff_curves() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let Ok(install) = tor_vfs::Install::open(&root) else {
+            return;
+        };
+        let parsed =
+            swtor_world::areas::ParsedArea::read(&install, "4611686051284476033").unwrap();
+        let ship_lamps = swtor_world::lighting::lamps_from(&parsed);
+        assert_eq!(ship_lamps.len(), 121);
+        let non_uniform = ship_lamps
+            .iter()
+            .filter(|l| {
+                let min_e = l.half_extents[0].min(l.half_extents[1]).min(l.half_extents[2]);
+                let max_e = l.half_extents[0].max(l.half_extents[1]).max(l.half_extents[2]);
+                max_e - min_e > 0.5
+            })
+            .count();
+        let with_offset = ship_lamps
+            .iter()
+            .filter(|l| l.source_offset.abs() > 0.01)
+            .count();
+        let dir_down = ship_lamps
+            .iter()
+            .filter(|l| {
+                let rot = viewer::model::placement_rotation(l.rotation);
+                let (dir, _, _) =
+                    viewer::swtor_lights::SwtorLocalLightSource::projection_basis(rot);
+                dir.y < -0.5
+            })
+            .count();
+        let directional_count = ship_lamps
+            .iter()
+            .filter(|l| l.light_type == swtor_world::lighting::LightType::Directional)
+            .count();
+        let spot_count = ship_lamps
+            .iter()
+            .filter(|l| l.light_type == swtor_world::lighting::LightType::Spot)
+            .count();
+        eprintln!(
+            "JEDI SHIP: total={} non_uniform_boxes={non_uniform} with_source_offset={with_offset} dir_down={dir_down} directional={directional_count} spot={spot_count}",
+            ship_lamps.len()
+        );
+        assert!(dir_down > 100, "expected majority of ship lamps to point downward");
+        assert_eq!(directional_count, 1, "expected 1 directional box lamp on Jedi ship");
+        assert_eq!(spot_count, 3, "expected 3 non-uniform spot lamps on Jedi ship");
+        assert!(
+            non_uniform > 0,
+            "expected non-uniform light box extents on the Jedi ship"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        for l in &ship_lamps {
+            if let Some(f) = l.falloff.as_deref() {
+                seen.insert(f.to_ascii_lowercase());
+            }
+        }
+        for extra in ["art/lights/falloff_spotlight", "art/lights/lightBox"] {
+            seen.insert(extra.to_ascii_lowercase());
+        }
+        for name in &seen {
+            if let Ok(curve) = swtor_world::lighting::falloff_1d(&install, name) {
+                let n = curve.len();
+                eprintln!(
+                    "FALLOFF {name} (len={n}): u=0.0 -> {:.3}, u=0.125 -> {:.3}, u=0.25 -> {:.3}, u=0.5 -> {:.3}, u=0.75 -> {:.3}, u=1.0 -> {:.3}",
+                    curve[0][0],
+                    curve[n / 8][0],
+                    curve[n / 4][0],
+                    curve[n / 2][0],
+                    curve[(3 * n) / 4][0],
+                    curve[n - 1][0],
+                );
+            }
         }
     }
 }

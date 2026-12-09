@@ -1,7 +1,9 @@
-//! Custom Bevy PBR material extension for character clothing and armor.
+//! Custom Bevy PBR material extension for character clothing and armor (`Garment`).
 //!
-//! Adds an opt-in 5-tap Contrast Adaptive Sharpening (CAS) pass that can be
-//! enabled during conversations without extra texture memory.
+//! Implements SWTOR's `Garment` shader: forward and backward `pow(7)` metallic
+//! sheen across `0.333`/`0.666` metallic bands, grazing metallic diffuse
+//! darkening, Phong specular, character rim lighting, and hemisphere sky
+//! reflection.
 
 use std::collections::HashMap;
 
@@ -9,45 +11,80 @@ use bevy::asset::embedded_asset;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{
+    DisableSelfShadowing, RoomLighting, ShadowId, SwtorRampTexture, find_room_lighting,
+    find_shadow_mask,
+};
 
 /// A `StandardMaterial` extended with SWTOR's `Garment` shader and opt-in CAS.
 pub type GarmentMaterial = ExtendedMaterial<StandardMaterial, GarmentMaterialExt>;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct GarmentMaterialUniform {
-    pub sharpen: f32,
+    pub dissolve_factor: f32,
+    /// Bit 0 = has `gloss_map`, bit 1 = `#usesFur`.
+    pub has_gloss_map: u32,
     pub _pad0: f32,
     pub _pad1: f32,
-    pub _pad2: f32,
+    /// Clamped `[0, 1]` `(intensity, blur, contrast, spec_influence)` for `#envmap`.
+    pub reflection_params: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[uniform(100, GarmentMaterialUniform)]
 pub struct GarmentMaterialExt {
-    pub sharpen: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
+    pub dissolve_factor: f32,
+    pub has_gloss_map: u32,
+    pub reflection_params: Vec4,
     #[texture(101)]
     #[sampler(102)]
     pub ramp_texture: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub gloss_map: Option<Handle<Image>>,
+    #[storage(120, read_only)]
+    pub lighting_buffer: Handle<ShaderBuffer>,
+    #[texture(121)]
+    #[sampler(122)]
+    pub cloud_texture: Handle<Image>,
+    #[texture(123)]
+    pub cloud_mask_texture: Handle<Image>,
+    #[storage(125, read_only)]
+    pub local_lights_buffer: Handle<ShaderBuffer>,
+    #[texture(126)]
+    pub gobo_atlas_texture: Handle<Image>,
+    #[texture(127)]
+    pub falloff_ramp_texture: Handle<Image>,
 }
 
 impl From<&GarmentMaterialExt> for GarmentMaterialUniform {
     fn from(ext: &GarmentMaterialExt) -> Self {
         Self {
-            sharpen: ext.sharpen,
+            dissolve_factor: ext.dissolve_factor,
+            has_gloss_map: ext.has_gloss_map,
             _pad0: 0.0,
             _pad1: 0.0,
-            _pad2: 0.0,
+            reflection_params: ext.reflection_params,
         }
     }
 }
 
 impl MaterialExtension for GarmentMaterialExt {
+    /// Blended passes write alpha the way the game does; see
+    /// [`crate::upgrades::game_alpha_channel_blend`].
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        crate::upgrades::game_alpha_channel_blend(descriptor);
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://viewer/garment.wgsl".into()
     }
@@ -59,15 +96,24 @@ impl MaterialExtension for GarmentMaterialExt {
 
 /// Marker attached to character garment/armor mesh entities so `GarmentPlugin`
 /// upgrades their `StandardMaterial` into a `GarmentMaterial`.
-#[derive(Component, Clone, Copy, Default)]
-pub struct GarmentMesh;
+#[derive(Component, Clone, Default)]
+pub struct GarmentMesh {
+    pub gloss_map: Option<Handle<Image>>,
+    pub uses_fur: bool,
+    pub reflection_params: Vec4,
+}
 
 #[derive(Resource, Default)]
-struct UpgradedGarments(HashMap<AssetId<StandardMaterial>, Handle<GarmentMaterial>>);
+struct UpgradedGarments(
+    HashMap<
+        (AssetId<StandardMaterial>, AssetId<Image>, AssetId<ShaderBuffer>),
+        Handle<GarmentMaterial>,
+    >,
+);
 
 impl crate::upgrades::ForgetMaterials for UpgradedGarments {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
-        self.0.retain(|id, _| !gone.contains(id));
+        self.0.retain(|(id, _, _), _| !gone.contains(id));
     }
 }
 
@@ -87,28 +133,71 @@ impl Plugin for GarmentPlugin {
 
 fn upgrade_garment_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<GarmentMesh>>,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &GarmentMesh), crate::upgrades::Rebuild<GarmentMesh>>,
+    room_lights: Query<&RoomLighting>,
+    disable_self: Query<&DisableSelfShadowing>,
+    shadow_ids: Query<&ShadowId>,
+    parents: Query<&ChildOf>,
     standard: Res<Assets<StandardMaterial>>,
     mut garments: ResMut<Assets<GarmentMaterial>>,
     mut cache: ResMut<UpgradedGarments>,
     ramp: Res<SwtorRampTexture>,
 ) {
-    for (entity, mat) in &query {
+    for (entity, mat, garment) in &query {
         let id = mat.0.id();
-        let garment_handle = if let Some(cached) = cache.0.get(&id) {
+        let (ramp_handle, lighting_handle, cloud_texture, cloud_mask_texture) =
+            find_room_lighting(entity, &room_lights, &parents)
+                .map(|r| {
+                    (
+                        r.0.ramp.clone(),
+                        r.0.lighting.clone(),
+                        r.0.cloud_texture.clone(),
+                        r.0.cloud_mask_texture.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        ramp.handle.clone(),
+                        ramp.lighting.clone(),
+                        ramp.cloud_texture.clone(),
+                        ramp.cloud_mask_texture.clone(),
+                    )
+                });
+        let (no_self_shadow, shadow_id) =
+            find_shadow_mask(entity, &disable_self, &shadow_ids, &parents);
+        let key = (id, ramp_handle.id(), lighting_handle.id());
+        let garment_handle = if !no_self_shadow && shadow_id == 0
+            && let Some(cached) = cache.0.get(&key)
+        {
             cached.clone()
         } else if let Some(base) = standard.get(id) {
+            let mut flags = u32::from(garment.gloss_map.is_some());
+            if garment.uses_fur {
+                flags |= 2;
+            }
+            if no_self_shadow {
+                flags |= 1 << 16;
+            }
+            flags |= (shadow_id & 0x7fff) << 17;
             let handle = garments.add(GarmentMaterial {
                 base: base.clone(),
                 extension: GarmentMaterialExt {
-                    sharpen: 0.0,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
-                    ramp_texture: ramp.handle.clone(),
+                    dissolve_factor: 0.0,
+                    has_gloss_map: flags,
+                    reflection_params: garment.reflection_params,
+                    ramp_texture: ramp_handle,
+                    gloss_map: garment.gloss_map.clone(),
+                    lighting_buffer: lighting_handle,
+                    cloud_texture,
+                    cloud_mask_texture,
+                    local_lights_buffer: ramp.local_lights.clone(),
+                    gobo_atlas_texture: ramp.gobo_atlas.clone(),
+                    falloff_ramp_texture: ramp.falloff_ramp_atlas.clone(),
                 },
             });
-            cache.0.insert(id, handle.clone());
+            if !no_self_shadow && shadow_id == 0 {
+                cache.0.insert(key, handle.clone());
+            }
             handle
         } else {
             continue;
@@ -116,6 +205,7 @@ fn upgrade_garment_materials(
         commands
             .entity(entity)
             .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(crate::upgrades::SourceMaterial(mat.0.clone()))
             .insert(MeshMaterial3d(garment_handle));
     }
 }

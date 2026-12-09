@@ -365,11 +365,7 @@ pub fn crop(picture: &fmt_swtor::dds::Decoded, rect: Rect) -> Option<fmt_swtor::
         let to = from + (width * 4) as usize;
         rgba.extend_from_slice(&picture.rgba[from..to]);
     }
-    Some(fmt_swtor::dds::Decoded {
-        width,
-        height,
-        rgba,
-    })
+    Some(fmt_swtor::dds::Decoded::new(width, height, rgba))
 }
 
 fn texture(images: &mut Assets<Image>, picture: &fmt_swtor::dds::Decoded) -> Handle<Image> {
@@ -536,11 +532,7 @@ mod tests {
                 rgba.extend([(y * 4 + x) as u8, 0, 0, 255]);
             }
         }
-        let picture = fmt_swtor::dds::Decoded {
-            width: 4,
-            height: 3,
-            rgba,
-        };
+        let picture = fmt_swtor::dds::Decoded::new(4, 3, rgba);
         let cut = crop(
             &picture,
             Rect {
@@ -558,11 +550,7 @@ mod tests {
 
     #[test]
     fn a_crop_past_the_edge_keeps_what_fits() {
-        let picture = fmt_swtor::dds::Decoded {
-            width: 2,
-            height: 2,
-            rgba: vec![255; 2 * 2 * 4],
-        };
+        let picture = fmt_swtor::dds::Decoded::new(2, 2, vec![255; 2 * 2 * 4]);
         let cut = crop(
             &picture,
             Rect {

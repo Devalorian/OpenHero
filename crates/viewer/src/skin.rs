@@ -12,9 +12,13 @@ use bevy::asset::embedded_asset;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
-use crate::uber::SwtorRampTexture;
+use crate::uber::{
+    DisableSelfShadowing, RoomLighting, ShadowId, SwtorRampTexture, find_room_lighting,
+    find_shadow_mask,
+};
 
 /// A `StandardMaterial` extended with SWTOR's `SkinB` subsurface shading.
 pub type SkinMaterial = ExtendedMaterial<StandardMaterial, SkinMaterialExt>;
@@ -23,7 +27,7 @@ pub type SkinMaterial = ExtendedMaterial<StandardMaterial, SkinMaterialExt>;
 pub struct SkinMaterialUniform {
     pub flush_tone: Vec4,
     pub flesh_brightness: f32,
-    pub sharpen: f32,
+    pub dissolve_factor: f32,
     pub wrinkle_intensity: f32,
     pub flags: u32,
     pub wrinkle_mult1: Vec4,
@@ -35,9 +39,10 @@ pub struct SkinMaterialUniform {
 pub struct SkinMaterialExt {
     pub flush_tone: Vec4,
     pub flesh_brightness: f32,
-    pub sharpen: f32,
+    pub dissolve_factor: f32,
     pub wrinkle_intensity: f32,
-    /// Bit 0 = has `age_map`, bit 1 = has `wrinkle_map` + `wrinkle_mask`.
+    /// Bit 0 = has `age_map`, bit 1 = has `wrinkle_map` + `wrinkle_mask`,
+    /// bit 2 = has raw `_s.dds` `gloss_map`, bit 3 = `#usesFur`.
     pub flags: u32,
     pub wrinkle_mult1: Vec4,
     pub wrinkle_mult2: Vec4,
@@ -53,6 +58,22 @@ pub struct SkinMaterialExt {
     #[texture(107)]
     #[sampler(108)]
     pub wrinkle_mask: Option<Handle<Image>>,
+    #[texture(109)]
+    #[sampler(110)]
+    pub gloss_map: Option<Handle<Image>>,
+    #[storage(120, read_only)]
+    pub lighting_buffer: Handle<ShaderBuffer>,
+    #[texture(121)]
+    #[sampler(122)]
+    pub cloud_texture: Handle<Image>,
+    #[texture(123)]
+    pub cloud_mask_texture: Handle<Image>,
+    #[storage(125, read_only)]
+    pub local_lights_buffer: Handle<ShaderBuffer>,
+    #[texture(126)]
+    pub gobo_atlas_texture: Handle<Image>,
+    #[texture(127)]
+    pub falloff_ramp_texture: Handle<Image>,
 }
 
 impl From<&SkinMaterialExt> for SkinMaterialUniform {
@@ -60,7 +81,7 @@ impl From<&SkinMaterialExt> for SkinMaterialUniform {
         Self {
             flush_tone: ext.flush_tone,
             flesh_brightness: ext.flesh_brightness,
-            sharpen: ext.sharpen,
+            dissolve_factor: ext.dissolve_factor,
             wrinkle_intensity: ext.wrinkle_intensity,
             flags: ext.flags,
             wrinkle_mult1: ext.wrinkle_mult1,
@@ -70,6 +91,18 @@ impl From<&SkinMaterialExt> for SkinMaterialUniform {
 }
 
 impl MaterialExtension for SkinMaterialExt {
+    /// Blended passes write alpha the way the game does; see
+    /// [`crate::upgrades::game_alpha_channel_blend`].
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        crate::upgrades::game_alpha_channel_blend(descriptor);
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://viewer/skin.wgsl".into()
     }
@@ -88,17 +121,24 @@ pub struct SkinMesh {
     pub age_map: Option<Handle<Image>>,
     pub wrinkle_map: Option<Handle<Image>>,
     pub wrinkle_mask: Option<Handle<Image>>,
+    pub gloss_map: Option<Handle<Image>>,
     pub wrinkle_intensity: f32,
     pub wrinkle_mult1: [f32; 4],
     pub wrinkle_mult2: [f32; 4],
+    pub uses_fur: bool,
 }
 
 #[derive(Resource, Default)]
-struct UpgradedSkins(HashMap<(AssetId<StandardMaterial>, [u32; 4]), Handle<SkinMaterial>>);
+struct UpgradedSkins(
+    HashMap<
+        (AssetId<StandardMaterial>, [u32; 4], AssetId<Image>, AssetId<ShaderBuffer>),
+        Handle<SkinMaterial>,
+    >,
+);
 
 impl crate::upgrades::ForgetMaterials for UpgradedSkins {
     fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
-        self.0.retain(|(id, _), _| !gone.contains(id));
+        self.0.retain(|(id, _, _, _), _| !gone.contains(id));
     }
 }
 
@@ -118,7 +158,11 @@ impl Plugin for SkinPlugin {
 
 fn upgrade_skin_materials(
     mut commands: Commands,
-    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &SkinMesh), Added<SkinMesh>>,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &SkinMesh), crate::upgrades::Rebuild<SkinMesh>>,
+    room_lights: Query<&RoomLighting>,
+    disable_self: Query<&DisableSelfShadowing>,
+    shadow_ids: Query<&ShadowId>,
+    parents: Query<&ChildOf>,
     standard: Res<Assets<StandardMaterial>>,
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut cache: ResMut<UpgradedSkins>,
@@ -126,14 +170,37 @@ fn upgrade_skin_materials(
 ) {
     for (entity, mat, skin) in &query {
         let id = mat.0.id();
+        let (ramp_handle, lighting_handle, cloud_texture, cloud_mask_texture) =
+            find_room_lighting(entity, &room_lights, &parents)
+                .map(|r| {
+                    (
+                        r.0.ramp.clone(),
+                        r.0.lighting.clone(),
+                        r.0.cloud_texture.clone(),
+                        r.0.cloud_mask_texture.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        ramp.handle.clone(),
+                        ramp.lighting.clone(),
+                        ramp.cloud_texture.clone(),
+                        ramp.cloud_mask_texture.clone(),
+                    )
+                });
+        let (no_self_shadow, shadow_id) =
+            find_shadow_mask(entity, &disable_self, &shadow_ids, &parents);
         let key = (
             id,
             [
                 skin.flush_tone.x.to_bits(),
                 skin.flush_tone.y.to_bits(),
                 skin.flush_tone.z.to_bits(),
-                skin.flesh_brightness.to_bits(),
+                skin.flesh_brightness.to_bits()
+                    ^ ((u32::from(no_self_shadow) << 16) | (shadow_id & 0x7fff)),
             ],
+            ramp_handle.id(),
+            lighting_handle.id(),
         );
         let skin_handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
@@ -145,20 +212,37 @@ fn upgrade_skin_materials(
             if skin.wrinkle_map.is_some() && skin.wrinkle_mask.is_some() {
                 flags |= 2;
             }
+            if skin.gloss_map.is_some() {
+                flags |= 4;
+            }
+            if skin.uses_fur {
+                flags |= 8;
+            }
+            if no_self_shadow {
+                flags |= 1 << 16;
+            }
+            flags |= (shadow_id & 0x7fff) << 17;
             let handle = skins.add(SkinMaterial {
                 base: base.clone(),
                 extension: SkinMaterialExt {
                     flush_tone: skin.flush_tone.extend(1.0),
                     flesh_brightness: skin.flesh_brightness,
-                    sharpen: 0.0,
+                    dissolve_factor: 0.0,
                     wrinkle_intensity: skin.wrinkle_intensity,
                     flags,
                     wrinkle_mult1: Vec4::from_array(skin.wrinkle_mult1),
                     wrinkle_mult2: Vec4::from_array(skin.wrinkle_mult2),
-                    ramp_texture: ramp.handle.clone(),
+                    ramp_texture: ramp_handle,
                     age_map: skin.age_map.clone(),
                     wrinkle_map: skin.wrinkle_map.clone(),
                     wrinkle_mask: skin.wrinkle_mask.clone(),
+                    gloss_map: skin.gloss_map.clone(),
+                    lighting_buffer: lighting_handle,
+                    cloud_texture,
+                    cloud_mask_texture,
+                    local_lights_buffer: ramp.local_lights.clone(),
+                    gobo_atlas_texture: ramp.gobo_atlas.clone(),
+                    falloff_ramp_texture: ramp.falloff_ramp_atlas.clone(),
                 },
             });
             cache.0.insert(key, handle.clone());
@@ -169,6 +253,7 @@ fn upgrade_skin_materials(
         commands
             .entity(entity)
             .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(crate::upgrades::SourceMaterial(mat.0.clone()))
             .insert(MeshMaterial3d(skin_handle));
     }
 }

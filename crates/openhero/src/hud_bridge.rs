@@ -112,11 +112,12 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 let positive =
                     !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
                 let length = a.slow.map(|(_, ms)| ms).unwrap_or(10_000) as i64;
+                let text = crate::armory::effect_text(a.id);
                 effects.push(flash::EffectSlot {
                     id: (a.id.0 as u32).max(1) ^ (u.id.0.wrapping_mul(2654435761)),
-                    name: name_of(a.id),
-                    description: game_description(a.id),
-                    icon: icon_of(a.id).unwrap_or_default(),
+                    name: text.name,
+                    description: text.description,
+                    icon: text.icon,
                     positive,
                     stacks: b.stacks,
                     ends: b.ends as i64,
@@ -134,7 +135,8 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 description: format!(
                     "Reduces incoming weapon damage by {}% and Force/Tech damage by {}%.",
                     guard.weapon_cut, guard.force_cut
-                ),
+                )
+                .into(),
                 icon: "saberward".into(),
                 positive: true,
                 stacks: 1,
@@ -339,7 +341,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
     struct CachedBarSlot {
         id: u32,
         range_cm: i32,
-        ability: flash_hud::game::Ability,
+        ability: std::sync::Arc<flash_hud::game::Ability>,
     }
     struct BarCache {
         key: (Vec<play::AbilityId>, usize, usize, u64),
@@ -450,7 +452,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                     CachedBarSlot {
                         id: (a.0 as u32).max(1),
                         range_cm,
-                        ability: flash_hud::game::Ability {
+                        ability: std::sync::Arc::new(flash_hud::game::Ability {
                             icon: icon_of(a).unwrap_or_default(),
                             name: name_of(a),
                             description: resolved_desc,
@@ -471,7 +473,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                             is_auto_cast: false,
                             on_equip: String::new(),
                             has_effect_proc_visuals: false,
-                        },
+                        }),
                     }
                 })
                 .collect();
@@ -531,14 +533,31 @@ pub(crate) fn unit_name(
     u: &sim::Unit,
     foes: &std::collections::HashMap<EntityId, String>,
 ) -> String {
+    let mut out = String::new();
+    write_unit_name(&mut out, u, foes);
+    out
+}
+
+/// [`unit_name`] written into a string the caller keeps, so a caller that asks
+/// for the same name every frame allocates nothing.
+pub(crate) fn write_unit_name(
+    out: &mut String,
+    u: &sim::Unit,
+    foes: &std::collections::HashMap<EntityId, String>,
+) {
+    use std::fmt::Write as _;
+    out.clear();
     if u.id == PLAYER {
-        crate::story::toon_name().unwrap_or_else(|| "You".into())
+        match crate::story::toon_name() {
+            Some(name) => out.push_str(&name),
+            None => out.push_str("You"),
+        }
     } else if let Some(name) = foes.get(&u.id) {
-        name.clone()
+        out.push_str(name);
     } else if u.hostile {
-        format!("Practice droid #{}", u.id.0)
+        let _ = write!(out, "Practice droid #{}", u.id.0);
     } else {
-        format!("Unit #{}", u.id.0)
+        let _ = write!(out, "Unit #{}", u.id.0);
     }
 }
 
@@ -824,45 +843,73 @@ pub(crate) fn hud(
             *feed = next;
         }
     }
-    let mut model = build_hud(g, picker.as_deref());
-    model.hide_combat = g.flash_hud;
+    // While SWTOR's HUD covers the window and no menu, picker, creator,
+    // conversation or defeat panel is up, every part of this model would be
+    // hidden, so none of it is built. The feed above is still filled, because
+    // the SWTOR HUD draws from it.
     #[cfg(feature = "flash_hud")]
-    {
-        model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
-    }
-    portrait::faces(&portraits, &mut model);
-    if let Some(enemies) = enemy_picker.as_deref() {
-        model.picker = Some(spawner::pick_list(enemies));
-    }
-    model.creator = creating
-        .as_deref()
-        .filter(|_| !creator::swtor_screen())
-        .map(creator::CreatorScreen::panel);
-    hud::apply(
-        &model,
-        &mut text,
-        &mut node,
-        &mut background,
-        &mut border,
-        &mut visibility,
-        &mut colour,
-        &mut photos,
-        &mut fonts,
-    );
-    if let Ok(mut v) = reticle.single_mut() {
-        let target_vis = if g.rig.mode == Mode::Action
-            && !g.menu.open
-            && !g.flash_prefs_open
-            && !g.creating
-            && g.talk.is_none()
+    let covered = g.flash_hud
+        && overlay.as_deref().is_some_and(|o| o.shown)
+        && !g.menu.open
+        && !g.flash_prefs_open
+        && g.talk.is_none()
+        && g.defeat.is_none()
+        && creating.is_none()
+        && picker.is_none()
+        && enemy_picker.is_none();
+    #[cfg(not(feature = "flash_hud"))]
+    let covered = false;
+    if !covered {
+        let mut model = build_hud(g, picker.as_deref());
+        model.hide_combat = g.flash_hud;
+        #[cfg(feature = "flash_hud")]
         {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *v != target_vis {
-            *v = target_vis;
+            model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
         }
+        portrait::faces(&portraits, &mut model);
+        if let Some(enemies) = enemy_picker.as_deref() {
+            model.picker = Some(spawner::pick_list(enemies));
+        }
+        model.creator = creating
+            .as_deref()
+            .filter(|_| !creator::swtor_screen())
+            .map(creator::CreatorScreen::panel);
+        hud::apply(
+            &model,
+            &mut text,
+            &mut node,
+            &mut background,
+            &mut border,
+            &mut visibility,
+            &mut colour,
+            &mut photos,
+            &mut fonts,
+        );
+    }
+    update_reticle(g, &mut reticle);
+}
+
+/// Show the action camera's reticle unless a menu, the preferences window, the
+/// creator or a conversation is up.
+fn update_reticle(
+    g: &Game,
+    reticle: &mut Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+) {
+    let Ok(mut v) = reticle.single_mut() else {
+        return;
+    };
+    let target_vis = if g.rig.mode == Mode::Action
+        && !g.menu.open
+        && !g.flash_prefs_open
+        && !g.creating
+        && g.talk.is_none()
+    {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if *v != target_vis {
+        *v = target_vis;
     }
 }
 

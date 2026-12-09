@@ -1663,24 +1663,14 @@ fn at_studio(stage: &WorldStage, mark: &str) -> Option<WorldStage> {
     Some(moved)
 }
 
-/// A camera mark's depth of field: near, far, focus and blur, as the mark
-/// stores them (`stgCameraDOFNear`, `…Far`, `…Focus`, `…Blur`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Dof {
-    focus: f32,
-    blur: f32,
-}
-
-/// What a page films: the camera, where the character faces, the depth of
-/// field and how long the camera takes to get there (`ccsStageDetail
-/// PosLerpTime`, `FovLerpTime`).
+/// What a page films: the camera, where the character faces, and how long the
+/// camera takes to get there (`ccsStageDetail` `PosLerpTime`, `FovLerpTime`).
 #[derive(Clone, Copy, Debug)]
 struct PageShot {
     shot: CameraShot,
     facing: Option<[f32; 3]>,
     /// Where the character stands: the page's mark.
     stand: Option<Vec3>,
-    dof: Dof,
     move_time: f32,
     fov_time: f32,
 }
@@ -1720,10 +1710,6 @@ fn page_shot(p: &Picks, zoomed: bool) -> Option<PageShot> {
             p.page, shot.eye, shot.rotation, shot.fov_degrees
         );
     }
-    let dof = Dof {
-        focus: numbers.get(2).copied().unwrap_or(0.15),
-        blur: numbers.get(3).copied().unwrap_or(0.25),
-    };
     let pose = stage.actor_pose(mark);
     let facing = (p.page != ALLEGIANCE)
         .then(|| pose.map(|a| a.facing))
@@ -1733,7 +1719,6 @@ fn page_shot(p: &Picks, zoomed: bool) -> Option<PageShot> {
         shot,
         facing,
         stand,
-        dof,
         move_time,
         fov_time: 1.325,
     })
@@ -1827,10 +1812,10 @@ pub(crate) fn scene_tint(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn film(
-    mut commands: Commands,
+    _commands: Commands,
     mut game: ResMut<Game>,
     mut screen: Option<ResMut<creator::CreatorScreen>>,
-    cameras: Query<Entity, With<MainCamera>>,
+    _cameras: Query<Entity, With<MainCamera>>,
     time: Res<Time>,
     mut glide: Local<Option<Glide>>,
     mut aimed: Local<Option<(u32, u32, u32, bool)>>,
@@ -1857,39 +1842,6 @@ pub(crate) fn film(
             to: target,
             started: now,
         });
-        // `OPENHERO_CCS_NO_DOF=1`: no blur, to compare.
-        // The faction page is not blurred: its smoke's streaks stay sharp
-        // in the game.
-        let blur = std::env::var_os("OPENHERO_CCS_NO_DOF").is_none() && p.page != ALLEGIANCE;
-        if !blur {
-            for camera in cameras.iter() {
-                commands
-                    .entity(camera)
-                    .remove::<bevy::post_process::dof::DepthOfField>();
-            }
-        }
-        for camera in cameras.iter().filter(|_| blur) {
-            commands
-                .entity(camera)
-                .insert(bevy::post_process::dof::DepthOfField {
-                    mode: bevy::post_process::dof::DepthOfFieldMode::Gaussian,
-                    // The mark's focus is in stage units (10 m) past the
-                    // character; the character stands where the camera aims.
-                    focal_distance: {
-                        let e = Vec3::from(target.shot.eye);
-                        let at = target.stand.unwrap_or(creator::STUDIO_ORIGIN);
-                        e.distance(at + Vec3::Y * 1.2) + target.dof.focus
-                    },
-                    // The mark's blur (0.2 to 0.5) as an aperture: about 6 px of
-                    // blur on the backdrop at 0.25.
-                    aperture_f_stops: std::env::var("OPENHERO_CCS_FSTOP")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or((0.25 / target.dof.blur.max(0.05)).clamp(0.3, 8.0)),
-                    max_depth: 40.0,
-                    ..default()
-                });
-        }
     }
     if let Some(g) = glide.as_ref() {
         let shot = g.at(now);

@@ -97,7 +97,7 @@ fn upgrade_water_materials(
             continue;
         };
         let ramp_handle = room_light
-            .map(|r| r.0.clone())
+            .map(|r| r.0.ramp.clone())
             .unwrap_or_else(|| ramp.handle.clone());
         let handle = waters.add(WaterMaterial {
             base: base.clone(),

@@ -27,7 +27,8 @@ pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET
 use swtor_world::sampler::{Address, Filter, Mip, SamplerSpec};
 
 /// Character shader parameters recorded per `StandardMaterial` so the
-/// viewer's material plugins can upgrade `SkinB`, `HairC`, and `Eye` meshes.
+/// viewer's material plugins can upgrade `SkinB`, `HairC`, `Eye`, and
+/// `Garment` meshes.
 #[derive(Debug, Clone)]
 pub enum CharacterShader {
     Skin {
@@ -36,63 +37,124 @@ pub enum CharacterShader {
         age_map: Option<Handle<Image>>,
         wrinkle_map: Option<Handle<Image>>,
         wrinkle_mask: Option<Handle<Image>>,
+        gloss_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
         wrinkle_intensity: f32,
         wrinkle_mult1: [f32; 4],
         wrinkle_mult2: [f32; 4],
+        uses_fur: bool,
     },
     Hair {
         rim_width: f32,
         rim_strength: f32,
         direction_map: Option<Handle<Image>>,
+        gloss_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        uses_fur: bool,
+        reflection_params: Vec4,
     },
-    Eye,
-    Garment,
+    Eye {
+        gloss_map: Option<Handle<Image>>,
+        rotation_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        reflection_params: Vec4,
+    },
+    Garment {
+        gloss_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        uses_fur: bool,
+        reflection_params: Vec4,
+    },
+    GarmentScrolling {
+        gloss_map: Option<Handle<Image>>,
+        animated_tex: Option<Handle<Image>>,
+        scroll_speed: Vec2,
+        uses_fur: bool,
+        reflection_params: Vec4,
+    },
+    Creature {
+        flush_tone: Vec3,
+        flesh_brightness: f32,
+        gloss_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        direction_map: Option<Handle<Image>>,
+        uses_fur: bool,
+    },
+    UberHueable {
+        hue1: Vec4,
+        hue2: Vec4,
+        gloss_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        uses_fur: bool,
+    },
+    AtlasChar {
+        mode: crate::atlas_char::AtlasCharMode,
+        flush_tone: Vec3,
+        flesh_brightness: f32,
+        skin_detail_smoothing: f32,
+        alpha_ref: f32,
+        uses_fur: bool,
+        rotation_map: Option<Handle<Image>>,
+        gloss_map: Option<Handle<Image>>,
+        direction_map: Option<Handle<Image>>,
+        palette_mask: Option<Handle<Image>>,
+        wrinkle_map: Option<Handle<Image>>,
+        wrinkle_mask: Option<Handle<Image>>,
+        wrinkle_intensity: f32,
+        wrinkle_mult1: [f32; 4],
+        wrinkle_mult2: [f32; 4],
+        animated_tex: Option<Handle<Image>>,
+        scroll_speed: Vec2,
+        reflection_params: Vec4,
+    },
 }
 
-/// Computes the blended flush tone for a `SkinB` material from its `.mat`
-/// `FlushTone` and the character's skin colour.
-fn skin_flush_tint(
-    params: &swtor_world::materials::CharacterParams,
-    skin_rgb: Option<[u8; 3]>,
-) -> Vec3 {
-    let [fr, fg, fb] = params.flush_tone;
-    if let Some([sr, sg, sb]) = skin_rgb {
-        let lr = (sr as f32 / 255.0).powf(2.2);
-        let lg = (sg as f32 / 255.0).powf(2.2);
-        let lb = (sb as f32 / 255.0).powf(2.2);
-        Vec3::new(
-            fr * 0.65 + lr * 0.35,
-            fg * 0.65 + lg * 0.35,
-            fb * 0.65 + lb * 0.35,
+/// Packs the four `#envmap` material scalars into a clamped `[0, 1]` `Vec4`,
+/// or `Vec4::ZERO` when `UsesReflection` is false.
+fn reflection_params(resolved: &swtor_world::materials::Resolved) -> Vec4 {
+    if resolved.uses_reflection {
+        Vec4::new(
+            resolved.reflection_intensity.clamp(0.0, 1.0),
+            resolved.reflection_blur.clamp(0.0, 1.0),
+            resolved.reflection_contrast.clamp(0.0, 1.0),
+            resolved.reflection_spec.clamp(0.0, 1.0),
         )
     } else {
-        Vec3::new(fr, fg, fb)
+        Vec4::ZERO
     }
 }
 
-/// Computes the subsurface scatter emission for a `SkinB` material from its
-/// `.mat` parameters (`FleshBrightness` and `FlushTone`) and the character's
-/// skin colour. Blending `FlushTone` with the character's own skin tone keeps
-/// human and Sith Pureblood faces warm in blue room lighting without tinting
-/// blue- or green-skinned species orange.
-#[cfg_attr(not(test), allow(dead_code))]
-fn skin_scatter_emissive(
-    params: &swtor_world::materials::CharacterParams,
-    skin_rgb: Option<[u8; 3]>,
-) -> LinearRgba {
-    let strength = params.flesh_brightness.clamp(0.03, 0.25);
-    let tint = skin_flush_tint(params, skin_rgb);
-    LinearRgba::new(tint.x * strength, tint.y * strength, tint.z * strength, 1.0)
+/// Disables backface culling whenever a material is double-sided so hair and
+/// cloth back faces are not culled by Bevy's default `Some(Face::Back)`.
+pub fn sync_double_sided_cull_mode(mat: &mut StandardMaterial) {
+    if mat.double_sided {
+        mat.cull_mode = None;
+    }
 }
 
-/// 1x and 2x image handles for a character material so conversations can swap
-/// to 2x upscaled textures and restore 1x when the conversation ends.
+/// Returns the `StandardMaterial::emissive` multiplier for a material.
+/// Character shaders add emissive in gamma space at 1.0 scale, while world
+/// shaders retain HDR glow scaling.
+pub fn material_emissive_color(is_character: bool) -> LinearRgba {
+    if is_character {
+        LinearRgba::WHITE
+    } else {
+        LinearRgba::rgb(3.2, 3.2, 3.2)
+    }
+}
+
+/// Returns the `.mat` `FlushTone` directly in gamma space, matching `SkinB`.
+fn skin_flush_tint(params: &swtor_world::materials::CharacterParams) -> Vec3 {
+    Vec3::from_array(params.flush_tone)
+}
+
+/// 1x and 2x diffuse image handles for a character material so conversations
+/// can swap to 2x upscaled diffuse textures and restore 1x when the
+/// conversation ends. Normal maps are never xBRZ-upscaled.
 #[derive(Clone)]
 pub struct UpscalePair {
     pub base_1x: Option<Handle<Image>>,
     pub base_2x: Option<Handle<Image>>,
-    pub normal_1x: Option<Handle<Image>>,
-    pub normal_2x: Option<Handle<Image>>,
 }
 
 /// Animation parameters for an `AnimatedUV` material ticked each frame.
@@ -187,7 +249,14 @@ impl Default for Library {
 pub struct Dress<'a> {
     pub dye: Option<Dye>,
     pub skin: Option<[u8; 3]>,
-    pub hair: Option<[u8; 3]>,
+    /// Authored `skincolor` HSbc + specular palette from the install's GOM
+    /// prototype or XML override. When present, paints `SkinB` directly instead
+    /// of inverting `RepresentativeColor`.
+    pub skin_palette: Option<fmt_swtor::mat::SurfacePalette>,
+    /// Hair colour dye (including any authored `haircolor` palette from GOM),
+    /// applied only to `HairC` materials so headbands or horns in the hair
+    /// slot keep their own colour.
+    pub hair: Option<Dye>,
     pub face: Option<&'a FaceLayers>,
     /// When true (for the `hair` slot, which holds both hair/horns and
     /// headbands/masks), skin tinting and shading only apply if the material
@@ -336,6 +405,7 @@ impl Library {
             Dress {
                 dye: None,
                 skin: None,
+                skin_palette: None,
                 hair: None,
                 face: None,
                 skin_by_shader: false,
@@ -357,6 +427,7 @@ impl Library {
         let Dress {
             dye,
             skin,
+            skin_palette,
             hair,
             face,
             skin_by_shader,
@@ -372,12 +443,13 @@ impl Library {
         // shared crate's decode and recolour, and how much is the images and
         // handles made here.
         let shared_at = std::time::Instant::now();
-        let resolved = self.inner.capped_maps_dyed(
+        let resolved = self.inner.capped_maps_dyed_hair(
             install,
             path,
             max_side,
             swtor_world::materials::Maps::All,
             dye,
+            hair,
         );
         let shared_ms = shared_at.elapsed().as_secs_f64() * 1000.0;
         let viewer_at = std::time::Instant::now();
@@ -423,82 +495,97 @@ impl Library {
             let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
             let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
             let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
+            let has_skin_choice = skin_palette.is_some() || skin.is_some();
             let use_skin = resolved.takes_skin
-                && (is_skin || (!skin_by_shader && skin.is_some() && !is_hair && !is_eye));
+                && (is_skin || (!skin_by_shader && has_skin_choice && !is_hair && !is_eye));
+            let is_character = use_skin || resolved.shader.is_character();
+            let diffuse_linear = is_character;
+            let diffuse_policy = if is_character {
+                MipPolicy::CharacterColor
+            } else {
+                MipPolicy::WorldColor
+            };
             let mut pair = UpscalePair {
                 base_1x: None,
                 base_2x: None,
-                normal_1x: None,
-                normal_2x: None,
             };
+            let mut scar_baked = false;
             if let Some(gpu) = &resolved.diffuse_gpu {
-                let handle = self.gpu_image(gpu, images, false, resolved.sampler);
+                let handle = self.gpu_image(gpu, images, diffuse_linear, resolved.sampler);
                 out.base_color_texture = Some(handle);
             } else if let Some(diffuse) = &resolved.diffuse {
-                let handle = if is_hair {
-                    match hair {
-                        Some(colour) => {
-                            let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
-                            into_image(tinted, images, false, resolved.sampler)
-                        }
-                        None => self.image(diffuse, images, false, resolved.sampler),
-                    }
-                } else if use_skin {
-                    match skin {
-                        // A head's colour map is painted in one neutral tone and
-                        // the game paints the character's skin over it.
-                        Some(_) if prepared.as_ref().is_some_and(|p| p.base.is_some()) => {
-                            let base = prepared.as_mut().and_then(|p| p.base.take()).unwrap();
-                            add_image(base, images, resolved.sampler)
-                        }
-                        Some(colour) => {
-                            let timing = std::env::var_os("OPENHERO_LOOK_TIMING").is_some();
-                            let t0 = std::time::Instant::now();
-                            let mut tinted = resolved.skin_painted(diffuse, colour);
-                            let t_tint = t0.elapsed();
-                            // A face's complexion, scar and makeup are painted
-                            // over its skin: eyebrows, blush, eyeshadow, lips and
-                            // the shading in a scar's grooves.
-                            if let Some(face) = face {
-                                let mut layer = |path: &Option<String>| {
-                                    path.as_deref()
-                                        .and_then(|path| self.inner.texture(install, path, max_side))
-                                };
-                                let t1 = std::time::Instant::now();
-                                let complexion = layer(&face.complexion);
-                                let scar = layer(&face.scar);
-                                let facepaint = layer(&face.facepaint);
-                                let t_layers = t1.elapsed();
-                                let t2 = std::time::Instant::now();
-                                tinted = swtor_world::materials::painted_face(
-                                    &tinted,
-                                    complexion.as_deref(),
-                                    scar.as_deref(),
-                                    facepaint.as_deref(),
-                                );
-                                if timing {
-                                    eprintln!(
-                                        "head timing: {}x{} tint {:.0} ms, layers {:.0} ms, paint {:.0} ms",
-                                        tinted.width, tinted.height,
-                                        t_tint.as_secs_f64() * 1000.0,
-                                        t_layers.as_secs_f64() * 1000.0,
-                                        t2.elapsed().as_secs_f64() * 1000.0
-                                    );
-                                }
-                            }
-                            let t3 = std::time::Instant::now();
-                            let handle = into_image(tinted, images, false, resolved.sampler);
+                let handle = if use_skin && has_skin_choice {
+                    // A head's colour map is painted in one neutral tone and
+                    // the game paints the character's skin over it.
+                    if prepared.as_ref().is_some_and(|p| p.base.is_some()) {
+                        scar_baked = face.is_some_and(|f| f.scar.is_some());
+                        let base = prepared.as_mut().and_then(|p| p.base.take()).unwrap();
+                        add_image(base, images, resolved.sampler)
+                    } else {
+                        let timing = std::env::var_os("OPENHERO_LOOK_TIMING").is_some();
+                        let t0 = std::time::Instant::now();
+                        let mut tinted = if let Some(pal) = skin_palette {
+                            resolved.skin_painted_palette(diffuse, pal)
+                        } else if let Some(colour) = skin {
+                            resolved.skin_painted(diffuse, colour)
+                        } else {
+                            (**diffuse).clone()
+                        };
+                        let t_tint = t0.elapsed();
+                        // A face's complexion, cosmetics, scar and facepaint
+                        // are composited in gamma space before upload.
+                        if let Some(face) = face {
+                            let mut layer = |path: &Option<String>| {
+                                path.as_deref()
+                                    .and_then(|path| self.inner.texture(install, path, max_side))
+                            };
+                            let t1 = std::time::Instant::now();
+                            let complexion = layer(&face.complexion);
+                            let cosmetics = layer(&face.cosmetics);
+                            let scar = layer(&face.scar);
+                            let facepaint = layer(&face.facepaint);
+                            let t_layers = t1.elapsed();
+                            let t2 = std::time::Instant::now();
+                            scar_baked = scar.is_some();
+                            tinted = swtor_world::materials::painted_face(
+                                &tinted,
+                                complexion.as_deref(),
+                                cosmetics.as_deref(),
+                                scar.as_deref(),
+                                facepaint.as_deref(),
+                                resolved.character.flush_tone,
+                            );
                             if timing {
-                                eprintln!("head timing: image {:.0} ms", t3.elapsed().as_secs_f64() * 1000.0);
+                                eprintln!(
+                                    "head timing: {}x{} tint {:.0} ms, layers {:.0} ms, paint {:.0} ms",
+                                    tinted.width, tinted.height,
+                                    t_tint.as_secs_f64() * 1000.0,
+                                    t_layers.as_secs_f64() * 1000.0,
+                                    t2.elapsed().as_secs_f64() * 1000.0
+                                );
                             }
-                            // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
-                            // instead of a flat emissive lift so shadow contrast stays intact.
-                            handle
                         }
-                        None => self.image(diffuse, images, false, resolved.sampler),
+                        let t3 = std::time::Instant::now();
+                        let handle = into_image_with_policy(
+                            tinted,
+                            images,
+                            diffuse_linear,
+                            diffuse_policy,
+                            resolved.sampler,
+                        );
+                        if timing {
+                            eprintln!("head timing: image {:.0} ms", t3.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        handle
                     }
                 } else {
-                    self.image(diffuse, images, false, resolved.sampler)
+                    self.image_with_policy(
+                        diffuse,
+                        images,
+                        diffuse_linear,
+                        diffuse_policy,
+                        resolved.sampler,
+                    )
                 };
                 pair.base_1x = Some(handle.clone());
                 out.base_color_texture = Some(handle);
@@ -509,12 +596,13 @@ impl Library {
             if is_hair {
                 // `HairC` carries `RimWidth` and `RimStrength` for its strand
                 // sheen. Clearcoat brightens the grazing edges of a lock
-                // without needing vertex tangents.
+                // without needing vertex tangents. Respect `<IsTwoSided>` from
+                // the `.mat` so closed thin hair shells do not Z-fight with
+                // unculled backfaces.
                 let rim = resolved.character.rim_strength.clamp(0.25, 1.5);
                 out.clearcoat = (0.35 * rim).clamp(0.2, 0.55);
                 out.clearcoat_perceptual_roughness = 0.5;
                 out.reflectance = 0.35;
-                out.double_sided = true;
             } else if use_skin {
                 // Real skin has a lower dielectric F0 than plastic (~0.028)
                 // and a soft oil sheen that catches highlights on the nose
@@ -524,23 +612,15 @@ impl Library {
                 out.clearcoat_perceptual_roughness = 0.34;
             } else if is_eye {
                 // Eyeballs are dielectric, never metallic; `UsesReflection` on
-                // an `Eye` `.mat` is for corneal reflection, not metal, and
-                // setting `metallic = 1.0` turns the white sclera black.
-                // A tight clearcoat over a low-roughness dielectric surface
-                // produces crisp corneal catchlights without washing out the
-                // iris. A gentle emissive lift from the eye's own texture
-                // keeps the sclera clean in shadow without glowing in dark rooms.
+                // an `Eye` `.mat` is for corneal reflection, not metal.
                 out.alpha_mode = AlphaMode::Opaque;
                 out.metallic = 0.0;
                 out.perceptual_roughness = 0.08;
                 out.reflectance = 0.75;
                 out.clearcoat = 0.85;
                 out.clearcoat_perceptual_roughness = 0.04;
-                if let Some(tex) = out.base_color_texture.clone() {
-                    out.emissive = LinearRgba::rgb(0.14, 0.14, 0.14);
-                    out.emissive_texture = Some(tex);
-                }
             }
+            sync_double_sided_cull_mode(&mut out);
             if !is_eye && let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true, None));
             }
@@ -556,7 +636,7 @@ impl Library {
             if let Some(normal) = &resolved.normal {
                 // A scar's bumps are added to a face's own normal map.
                 let scar_path = face
-                    .filter(|_| skin.is_some() && !is_hair && !is_eye)
+                    .filter(|_| has_skin_choice && !is_hair && !is_eye)
                     .and_then(|face| face.scar.as_deref());
                 let n1 = match scar_path {
                     Some(path) => {
@@ -572,13 +652,20 @@ impl Library {
                             None => {
                                 let n_at = std::time::Instant::now();
                                 let handle = match self.inner.texture(install, path, max_side) {
-                                    Some(scar) => into_image(
+                                    Some(scar) => into_image_with_policy(
                                         swtor_world::materials::scarred_normal(normal, &scar),
                                         images,
                                         true,
+                                        MipPolicy::Normal,
                                         None,
                                     ),
-                                    None => self.image(normal, images, true, None),
+                                    None => self.image_with_policy(
+                                        normal,
+                                        images,
+                                        true,
+                                        MipPolicy::Normal,
+                                        None,
+                                    ),
                                 };
                                 if std::env::var_os("OPENHERO_LOOK_TIMING").is_some() {
                                     eprintln!(
@@ -593,24 +680,25 @@ impl Library {
                             }
                         }
                     }
-                    None => self.image(normal, images, true, None),
+                    None => self.image_with_policy(normal, images, true, MipPolicy::Normal, None),
                 };
-                pair.normal_1x = Some(n1.clone());
                 out.normal_map_texture = Some(n1);
             }
-            if track && (pair.base_1x.is_some() || pair.normal_1x.is_some()) {
+            if track && pair.base_1x.is_some() {
                 self.upscale_pairs.push(pair);
             }
+            let emissive_color = material_emissive_color(is_character);
             if let Some(emissive_gpu) = &resolved.emissive_gpu {
-                out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
+                out.emissive = emissive_color;
                 out.emissive_exposure_weight = 0.0;
-                out.emissive_texture = Some(self.gpu_image(emissive_gpu, images, false, None));
+                out.emissive_texture = Some(self.gpu_image(emissive_gpu, images, diffuse_linear, None));
             } else if let Some(emissive) = &resolved.emissive {
                 // Emissive strips, ceiling light panels and consoles glow into
-                // the HDR bloom pass regardless of camera exposure.
-                out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
+                // the HDR bloom pass regardless of camera exposure. Character
+                // materials read emissive in gamma space at 1.0 scale.
+                out.emissive = emissive_color;
                 out.emissive_exposure_weight = 0.0;
-                out.emissive_texture = Some(self.image(emissive, images, false, None));
+                out.emissive_texture = Some(self.image(emissive, images, diffuse_linear, None));
             }
             if let Some(scale) = resolved.uv_scale {
                 out.uv_transform = bevy::math::Affine2::from_scale(Vec2::new(scale[0], scale[1]));
@@ -642,25 +730,218 @@ impl Library {
                 let ext = self.layered_ext(layers, images);
                 crate::animated_uv::register(handle.id(), crate::animated_uv::Layered { ext });
             }
+            let refl_params = reflection_params(&resolved);
             if is_eye {
-                self.character_shaders
-                    .insert(handle.id(), CharacterShader::Eye);
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let rotation_map = resolved
+                    .raw_rotation
+                    .as_ref()
+                    .map(|r| self.image(r, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Eye {
+                        gloss_map,
+                        rotation_map,
+                        palette_mask,
+                        reflection_params: refl_params,
+                    },
+                );
             } else if is_hair {
                 let direction_map = resolved
                     .direction
                     .as_ref()
                     .map(|dir| self.image(dir, images, true, None));
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Hair {
                         rim_width: resolved.character.rim_width,
                         rim_strength: resolved.character.rim_strength,
                         direction_map,
+                        gloss_map,
+                        palette_mask,
+                        uses_fur: resolved.uses_fur,
+                        reflection_params: refl_params,
                     },
                 );
             } else if use_skin {
-                let age_map = resolved
-                    .age_map
+                // Avoid double scar darkening and double scar normal application
+                // when `face.scar` was already composited on the CPU.
+                let age_map = if scar_baked {
+                    None
+                } else {
+                    resolved
+                        .age_map
+                        .as_ref()
+                        .map(|m| self.image(m, images, true, None))
+                };
+                let wrinkle_map = resolved
+                    .wrinkle_map
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                let wrinkle_mask = resolved
+                    .wrinkle_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                let gloss_map = if let Some(pal) = skin_palette
+                    && let Some(tinted_gloss) = resolved.skin_gloss_palette(pal)
+                {
+                    Some(into_image_with_policy(
+                        tinted_gloss,
+                        images,
+                        true,
+                        MipPolicy::LinearData,
+                        None,
+                    ))
+                } else {
+                    resolved
+                        .gloss
+                        .as_ref()
+                        .map(|g| self.image(g, images, true, None))
+                };
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Skin {
+                        flush_tone: skin_flush_tint(&resolved.character),
+                        flesh_brightness: resolved.character.flesh_brightness,
+                        age_map,
+                        wrinkle_map,
+                        wrinkle_mask,
+                        gloss_map,
+                        palette_mask,
+                        wrinkle_intensity: resolved.wrinkle_intensity,
+                        wrinkle_mult1: resolved.wrinkle_mult1,
+                        wrinkle_mult2: resolved.wrinkle_mult2,
+                        uses_fur: resolved.uses_fur,
+                    },
+                );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Garment {
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Garment {
+                        gloss_map,
+                        palette_mask,
+                        uses_fur: resolved.uses_fur,
+                        reflection_params: refl_params,
+                    },
+                );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::GarmentScrolling {
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let animated_tex = resolved
+                    .animated_texture1
+                    .as_ref()
+                    .map(|a| self.image(a, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::GarmentScrolling {
+                        gloss_map,
+                        animated_tex,
+                        scroll_speed: Vec2::from_array(resolved.scrolling_uv_speed),
+                        uses_fur: resolved.uses_fur,
+                        reflection_params: refl_params,
+                    },
+                );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Creature {
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                let direction_map = resolved
+                    .direction
+                    .as_ref()
+                    .map(|d| self.image(d, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Creature {
+                        flush_tone: skin_flush_tint(&resolved.character),
+                        flesh_brightness: resolved.character.flesh_brightness,
+                        gloss_map,
+                        palette_mask,
+                        direction_map,
+                        uses_fur: resolved.uses_fur,
+                    },
+                );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::UberHueable {
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
+                    .as_ref()
+                    .map(|m| self.image(m, images, true, None));
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::UberHueable {
+                        hue1: Vec4::from_array(resolved.hue1),
+                        hue2: Vec4::from_array(resolved.hue2),
+                        gloss_map,
+                        palette_mask,
+                        uses_fur: resolved.uses_fur,
+                    },
+                );
+            } else if matches!(
+                resolved.shader,
+                swtor_world::materials::ShaderKind::AtlasBody
+                    | swtor_world::materials::ShaderKind::AtlasHead
+                    | swtor_world::materials::ShaderKind::HighQualityCharacter
+            ) {
+                let mode = match resolved.shader {
+                    swtor_world::materials::ShaderKind::AtlasBody => {
+                        crate::atlas_char::AtlasCharMode::AtlasBody
+                    }
+                    swtor_world::materials::ShaderKind::AtlasHead => {
+                        crate::atlas_char::AtlasCharMode::AtlasHead
+                    }
+                    _ => crate::atlas_char::AtlasCharMode::HighQualityCharacter,
+                };
+                let rotation_map = resolved
+                    .raw_rotation
+                    .as_ref()
+                    .map(|r| self.image(r, images, true, None));
+                let gloss_map = resolved
+                    .gloss
+                    .as_ref()
+                    .map(|g| self.image(g, images, true, None));
+                let direction_map = resolved
+                    .direction
+                    .as_ref()
+                    .map(|d| self.image(d, images, true, None));
+                let palette_mask = resolved
+                    .palette_mask
                     .as_ref()
                     .map(|m| self.image(m, images, true, None));
                 let wrinkle_map = resolved
@@ -671,17 +952,35 @@ impl Library {
                     .wrinkle_mask
                     .as_ref()
                     .map(|m| self.image(m, images, true, None));
+                let animated_tex = resolved
+                    .animated_texture1
+                    .as_ref()
+                    .map(|a| self.image(a, images, true, None));
+                let alpha_ref = match resolved.alpha {
+                    swtor_world::materials::Alpha::Mask(cut) => cut,
+                    _ => 0.5,
+                };
                 self.character_shaders.insert(
                     handle.id(),
-                    CharacterShader::Skin {
-                        flush_tone: skin_flush_tint(&resolved.character, skin),
+                    CharacterShader::AtlasChar {
+                        mode,
+                        flush_tone: skin_flush_tint(&resolved.character),
                         flesh_brightness: resolved.character.flesh_brightness,
-                        age_map,
+                        skin_detail_smoothing: resolved.skin_detail_smoothing,
+                        alpha_ref,
+                        uses_fur: resolved.uses_fur,
+                        rotation_map,
+                        gloss_map,
+                        direction_map,
+                        palette_mask,
                         wrinkle_map,
                         wrinkle_mask,
                         wrinkle_intensity: resolved.wrinkle_intensity,
                         wrinkle_mult1: resolved.wrinkle_mult1,
                         wrinkle_mult2: resolved.wrinkle_mult2,
+                        animated_tex,
+                        scroll_speed: Vec2::from_array(resolved.scrolling_uv_speed),
+                        reflection_params: refl_params,
                     },
                 );
             } else if resolved.shader == swtor_world::materials::ShaderKind::Vegetation {
@@ -694,9 +993,15 @@ impl Library {
                 || resolved.skydome
             {
                 self.skydome_materials.insert(handle.id());
-            } else if max_side == HEAD_MAX_SIDE {
-                self.character_shaders
-                    .insert(handle.id(), CharacterShader::Garment);
+            }
+            // World shaders (`Uber`, glass, ice and the rest) read the raw
+            // `_s` gloss map: colour in RGB and the specular exponent in
+            // alpha. Character shaders keep their own copy above.
+            if !resolved.shader.is_character()
+                && let Some(g) = resolved.gloss.as_ref()
+            {
+                let gloss = self.image(g, images, true, None);
+                crate::uber::register_gloss(handle.id(), gloss);
             }
             if resolved.uv_scroll.is_some() || resolved.uv_rotation.is_some() {
                 let scroll = resolved
@@ -760,6 +1065,22 @@ impl Library {
         linear: bool,
         sampler: Option<SamplerSpec>,
     ) -> Handle<Image> {
+        let policy = if linear {
+            MipPolicy::LinearData
+        } else {
+            MipPolicy::WorldColor
+        };
+        self.image_with_policy(decoded, images, linear, policy, sampler)
+    }
+
+    fn image_with_policy(
+        &mut self,
+        decoded: &Arc<Decoded>,
+        images: &mut Assets<Image>,
+        linear: bool,
+        policy: MipPolicy,
+        sampler: Option<SamplerSpec>,
+    ) -> Handle<Image> {
         let key = (Arc::as_ptr(decoded) as usize, linear);
         if let Some(cached) = self.images.get(&key) {
             return cached.clone();
@@ -779,7 +1100,7 @@ impl Library {
             RenderAssetUsages::RENDER_WORLD
         };
         let made = add_image(
-            build_image_with_usages(decoded, linear, usages),
+            build_image_with_usages(decoded, linear, policy, usages),
             images,
             sampler,
         );
@@ -867,9 +1188,10 @@ impl Library {
     }
 }
 
-/// Upscales a 2D RGBA8 Bevy [`Image`] 2x on the CPU using Hybrid 2x xBRZ,
-/// preserving its `TextureFormat` and sampler. Returns `None` if the image
-/// has no CPU pixel data or is already at or above `UPSCALE_MAX_SIDE`.
+/// Upscales a 2D RGBA8 diffuse [`Image`] 2x on the CPU using Hybrid 2x xBRZ,
+/// preserving its `TextureFormat` and sampler and regenerating a full mip chain
+/// without cutout alpha boosting. Returns `None` if the image has no CPU pixel
+/// data or is already at or above `UPSCALE_MAX_SIDE`.
 pub fn upscale_image_2x(src: &Image) -> Option<Image> {
     let w = src.width();
     let h = src.height();
@@ -879,15 +1201,16 @@ pub fn upscale_image_2x(src: &Image) -> Option<Image> {
         return None;
     }
     let data = src.data.as_ref()?;
-    let decoded = Decoded {
-        width: w,
-        height: h,
-        rgba: data.clone(),
-    };
+    let mip0_bytes = (w as usize) * (h as usize) * 4;
+    if data.len() < mip0_bytes {
+        return None;
+    }
+    let decoded = Decoded::new(w, h, data[..mip0_bytes].to_vec());
     let up = swtor_world::materials::upscale_2x_deposterize(&decoded);
     if up.width == w && up.height == h {
         return None;
     }
+    let (mip_data, levels) = crate::mips::chain(up.width, up.height, &up.rgba, false);
     let mut out = Image::new(
         Extent3d {
             width: up.width,
@@ -895,10 +1218,11 @@ pub fn upscale_image_2x(src: &Image) -> Option<Image> {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        up.rgba,
+        mip_data,
         src.texture_descriptor.format,
         RenderAssetUsages::default(),
     );
+    out.texture_descriptor.mip_level_count = levels;
     out.sampler = src.sampler.clone();
     Some(out)
 }
@@ -911,13 +1235,14 @@ fn material_key(path: &str, max_side: u32, dress: &Dress<'_>) -> String {
     let Dress {
         dye,
         skin,
+        skin_palette,
         hair,
         face,
         skin_by_shader,
     } = *dress;
     let face = face.filter(|face| !face.is_empty());
     format!(
-        "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}:{skin_by_shader}",
+        "{max_side}:{}:{dye:?}:{skin:?}:{skin_palette:?}:{hair:?}:{face:?}:{skin_by_shader}",
         path.to_ascii_lowercase()
     )
 }
@@ -941,7 +1266,9 @@ pub fn prepare_skin(
 ) -> Option<PreparedSkin> {
     let max_side = HEAD_MAX_SIDE;
     let face = dress.face.filter(|face| !face.is_empty());
-    let colour = dress.skin?;
+    if dress.skin_palette.is_none() && dress.skin.is_none() {
+        return None;
+    }
     let resolved = inner.capped_maps_dyed(
         install,
         path,
@@ -958,7 +1285,13 @@ pub fn prepare_skin(
         return None;
     }
     let base = resolved.diffuse.as_ref().map(|diffuse| {
-        let tinted = resolved.skin_painted(diffuse, colour);
+        let tinted = if let Some(pal) = dress.skin_palette {
+            resolved.skin_painted_palette(diffuse, pal)
+        } else if let Some(colour) = dress.skin {
+            resolved.skin_painted(diffuse, colour)
+        } else {
+            (**diffuse).clone()
+        };
         match face {
             Some(face) => {
                 let mut layer = |p: &Option<String>| {
@@ -966,13 +1299,16 @@ pub fn prepare_skin(
                         .and_then(|p| inner.texture(install, p, max_side))
                 };
                 let complexion = layer(&face.complexion);
+                let cosmetics = layer(&face.cosmetics);
                 let scar = layer(&face.scar);
                 let facepaint = layer(&face.facepaint);
                 swtor_world::materials::painted_face(
                     &tinted,
                     complexion.as_deref(),
+                    cosmetics.as_deref(),
                     scar.as_deref(),
                     facepaint.as_deref(),
+                    resolved.character.flush_tone,
                 )
             }
             None => tinted,
@@ -986,8 +1322,8 @@ pub fn prepare_skin(
     };
     Some(PreparedSkin {
         key: material_key(path, max_side, &dress),
-        base: base.map(|d| build_image(&d, false)),
-        scarred: scarred.map(|d| build_image(&d, true)),
+        base: base.map(|d| build_image_with_policy(&d, true, MipPolicy::CharacterColor)),
+        scarred: scarred.map(|d| build_image_with_policy(&d, true, MipPolicy::Normal)),
     })
 }
 
@@ -1028,13 +1364,26 @@ fn sampler_descriptor(spec: Option<SamplerSpec>) -> ImageSamplerDescriptor {
     }
 }
 
-fn into_image(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MipPolicy {
+    /// World or prop diffuse texture: allows cutout alpha coverage boosting.
+    WorldColor,
+    /// Character diffuse texture: no cutout alpha coverage boost.
+    CharacterColor,
+    /// Non-color linear data (gloss, roughness, masks): plain box mips.
+    LinearData,
+    /// Tangent-space RGB normal map: renormalizes each CPU mip level.
+    Normal,
+}
+
+fn into_image_with_policy(
     decoded: Decoded,
     images: &mut Assets<Image>,
     linear: bool,
+    policy: MipPolicy,
     sampler: Option<SamplerSpec>,
 ) -> Handle<Image> {
-    add_image(build_image(&decoded, linear), images, sampler)
+    add_image(build_image_with_policy(&decoded, linear, policy), images, sampler)
 }
 
 /// The images for `maps` (each with whether it holds numbers), built on the
@@ -1043,9 +1392,14 @@ fn into_image(
 pub fn prebuild_images(maps: &[(Arc<Decoded>, bool)]) -> Vec<((usize, bool), Image)> {
     maps.iter()
         .map(|(map, linear)| {
+            let policy = if *linear {
+                MipPolicy::LinearData
+            } else {
+                MipPolicy::WorldColor
+            };
             (
                 (Arc::as_ptr(map) as usize, *linear),
-                build_image(map, *linear),
+                build_image_with_policy(map, *linear, policy),
             )
         })
         .collect()
@@ -1062,20 +1416,35 @@ fn add_image(
 }
 
 /// A texture's image with its full mip chain, without a sampler.
-fn build_image(decoded: &Decoded, linear: bool) -> Image {
-    build_image_with_usages(decoded, linear, RenderAssetUsages::default())
+fn build_image_with_policy(decoded: &Decoded, linear: bool, policy: MipPolicy) -> Image {
+    build_image_with_usages(decoded, linear, policy, RenderAssetUsages::default())
 }
 
-fn build_image_with_usages(decoded: &Decoded, linear: bool, usages: RenderAssetUsages) -> Image {
+fn build_image_with_usages(
+    decoded: &Decoded,
+    linear: bool,
+    policy: MipPolicy,
+    usages: RenderAssetUsages,
+) -> Image {
     let format = if linear {
         TextureFormat::Rgba8Unorm
     } else {
         TextureFormat::Rgba8UnormSrgb
     };
-    // A full mip chain (`crate::mips`): the decoder keeps the top level
-    // only. A colour texture that looks like a cut-out keeps its coverage.
-    let keep = !linear && crate::mips::is_cutout(&decoded.rgba);
-    let (data, levels) = crate::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep);
+    let (data, levels) = if !decoded.mips.is_empty() {
+        decoded.mip_chain_bytes()
+    } else {
+        match policy {
+            MipPolicy::Normal => crate::mips::chain_normal(decoded.width, decoded.height, &decoded.rgba),
+            MipPolicy::WorldColor => {
+                let keep = crate::mips::is_cutout(&decoded.rgba);
+                crate::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep)
+            }
+            MipPolicy::CharacterColor | MipPolicy::LinearData => {
+                crate::mips::chain(decoded.width, decoded.height, &decoded.rgba, false)
+            }
+        }
+    };
     let mut image = Image::new(
         Extent3d {
             width: decoded.width,
@@ -1097,18 +1466,92 @@ mod tests {
     use swtor_world::materials::CharacterParams;
 
     #[test]
-    fn skin_scatter_respects_flesh_brightness_and_skin_tone() {
+    fn skin_flush_tint_passes_gamma_flush_tone_directly() {
         let params = CharacterParams {
             flesh_brightness: 0.12,
             flush_tone: [0.85, 0.35, 0.25],
             ..CharacterParams::default()
         };
-        let human = skin_scatter_emissive(&params, Some([220, 175, 150]));
-        let chiss = skin_scatter_emissive(&params, Some([60, 110, 190]));
-        assert!(human.red > human.blue);
-        assert!(
-            chiss.blue > human.blue,
-            "blue skin should shift scatter toward blue: chiss={chiss:?} human={human:?}"
+        assert_eq!(skin_flush_tint(&params), Vec3::new(0.85, 0.35, 0.25));
+    }
+
+    #[test]
+    fn authored_dds_mips_are_uploaded_directly() {
+        let decoded = Decoded {
+            width: 4,
+            height: 4,
+            rgba: [10u8, 20, 30, 255].repeat(16),
+            mips: vec![[99u8, 88, 77, 255].repeat(4), vec![42, 43, 44, 255]],
+        };
+        let img = build_image_with_policy(&decoded, true, MipPolicy::CharacterColor);
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(img.texture_descriptor.mip_level_count, 3);
+        let bytes = img.data.as_ref().unwrap();
+        assert_eq!(&bytes[64..68], &[99, 88, 77, 255]);
+        assert_eq!(&bytes[80..84], &[42, 43, 44, 255]);
+    }
+
+    #[test]
+    fn character_diffuse_disables_cutout_alpha_boost_and_uses_unorm() {
+        // 16x16 texture with 1-texel opaque stripes every 8 texels.
+        let (w, h) = (16u32, 16u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                rgba[((y * w + x) * 4 + 3) as usize] = if x % 8 == 0 { 255 } else { 0 };
+            }
+        }
+        let decoded = Decoded::new(w, h, rgba);
+        let char_img = build_image_with_policy(&decoded, true, MipPolicy::CharacterColor);
+        assert_eq!(char_img.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+        let world_img = build_image_with_policy(&decoded, false, MipPolicy::WorldColor);
+        assert_eq!(world_img.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+
+        // At mip 2 (4x4), character map has unboosted alpha (~64) whereas world cutout boosts it.
+        let mip2_at = ((16 * 16 + 8 * 8) * 4) as usize;
+        let char_a = char_img.data.as_ref().unwrap()[mip2_at + 3];
+        let world_a = world_img.data.as_ref().unwrap()[mip2_at + 3];
+        assert!(char_a < 128, "character mip alpha should not be boosted: {char_a}");
+        assert!(world_a > char_a, "world cutout mip alpha should be boosted: {world_a} vs {char_a}");
+    }
+
+    #[test]
+    fn upscale_image_2x_retains_full_mip_chain_and_unorm_format() {
+        let decoded = Decoded::new(8, 8, [120u8, 80, 40, 255].repeat(64));
+        let src = build_image_with_policy(&decoded, true, MipPolicy::CharacterColor);
+        let up = upscale_image_2x(&src).expect("8x8 image should upscale to 16x16");
+        assert_eq!((up.width(), up.height()), (16, 16));
+        assert_eq!(up.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(up.texture_descriptor.mip_level_count, 5); // 16, 8, 4, 2, 1
+        assert_eq!(
+            up.data.as_ref().unwrap().len(),
+            (16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4
         );
+    }
+
+    #[test]
+    fn double_sided_hair_and_cloth_disable_backface_culling() {
+        let mut cloth = StandardMaterial {
+            double_sided: true,
+            ..default()
+        };
+        assert!(cloth.cull_mode.is_some());
+        sync_double_sided_cull_mode(&mut cloth);
+        assert_eq!(cloth.cull_mode, None);
+
+        let mut hair = StandardMaterial::default();
+        hair.double_sided = true;
+        sync_double_sided_cull_mode(&mut hair);
+        assert_eq!(hair.cull_mode, None);
+
+        let mut single_sided = StandardMaterial::default();
+        sync_double_sided_cull_mode(&mut single_sided);
+        assert!(single_sided.cull_mode.is_some());
+    }
+
+    #[test]
+    fn character_emissive_uses_unit_scale_not_hdr_boost() {
+        assert_eq!(material_emissive_color(true), LinearRgba::WHITE);
+        assert_eq!(material_emissive_color(false), LinearRgba::rgb(3.2, 3.2, 3.2));
     }
 }
