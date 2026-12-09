@@ -965,7 +965,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             let disciplines = class.disciplines(&names);
             let chosen = discipline.or_else(|| disciplines.first().map(String::as_str));
             (
-                arsenal::player_kit(&source, &tables, &keys, class, chosen, &practice),
+                arsenal::player_kit(&source, &tables, &keys, class, chosen, practice.level),
                 match chosen {
                     Some(key) => format!("player, {:?}, {key}", class.weapon),
                     None => format!("player, {:?}", class.weapon),

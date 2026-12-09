@@ -510,14 +510,16 @@ pub const BAR_DEFENSIVES: usize = 3;
 /// the discipline's third. An ability several list is kept once, at the level
 /// its marked entry gives. `discipline` names one of the advanced class's
 /// disciplines (see [`ClassKit::disciplines`]); `None` reads the class and
-/// advanced class packages only.
+/// advanced class packages only. `level` is the character's level: an
+/// ability whose name carries no trained level, and the weapon, strike at it
+/// (the practice arena passes [`Practice::level`]).
 pub fn player_kit(
     source: &dyn PrototypeSource,
     tables: &Tables,
     keys: &Keys,
     kit: ClassKit,
     discipline: Option<&str>,
-    practice: &Practice,
+    level: u8,
 ) -> Kit {
     let mut out = Kit::default();
     let mut packages = vec![];
@@ -539,13 +541,11 @@ pub fn player_kit(
     }
     let caster = Caster {
         attacker: Attacker::Player,
-        level: practice.level,
+        level,
         bonus_damage: 0.0,
-        weapon: tables.weapon.damage(
-            kit.weapon.spec(),
-            PLAYER_WEAPON_QUALITY,
-            i64::from(practice.level),
-        ),
+        weapon: tables
+            .weapon
+            .damage(kit.weapon.spec(), PLAYER_WEAPON_QUALITY, i64::from(level)),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
     out.problems.extend(
@@ -702,6 +702,45 @@ pub fn npc_level(record: &known::Npc, practice: &Practice) -> u8 {
         .or(record.min_level)
         .unwrap_or(i64::from(practice.level));
     level.clamp(1, i64::from(MAX_LEVEL)) as u8
+}
+
+/// A player character's share of the standard health of their level, up to
+/// level 50: the original game's balance, where a fresh level-50 character
+/// had about four times a standard enemy's health (an estimate; the game
+/// keeps player health on its servers).
+pub const PLAYER_HEALTH_SHARE_LOW: f32 = 4.0;
+
+/// The level up to which [`PLAYER_HEALTH_SHARE_LOW`] holds. Past it the share
+/// eases toward the practice level's measured health, which sits near one
+/// standard health (52,295 against the table's 52,906 at level 75).
+pub const PLAYER_HEALTH_SHARE_LOW_UNTIL: u8 = 50;
+
+/// A player character's maximum health at `level`, in whole points: the
+/// standard health the install's table gives that level (the standard-rank
+/// row, as an enemy's), times the player's share of it. The share is
+/// [`PLAYER_HEALTH_SHARE_LOW`] up to [`PLAYER_HEALTH_SHARE_LOW_UNTIL`], the
+/// practice file's measured health at its own level from there on, and in
+/// between it moves from one to the other in step with the level. With no
+/// table, the practice file's health.
+pub fn player_health(tables: &Tables, keys: &Keys, practice: &Practice, level: u8) -> i64 {
+    let standard = |level: u8| {
+        tables.at(
+            combat::Kind::Damage,
+            keys.key(Attacker::Rank(NpcRank::Standard)),
+            i64::from(level.clamp(1, MAX_LEVEL)),
+        )
+    };
+    let (Some(here), Some(anchor)) = (standard(level), standard(practice.level)) else {
+        return practice.player_health;
+    };
+    let high = practice.player_health as f32 / anchor.max(1) as f32;
+    let (low_until, top) = (
+        f32::from(PLAYER_HEALTH_SHARE_LOW_UNTIL),
+        f32::from(practice.level.max(PLAYER_HEALTH_SHARE_LOW_UNTIL + 1)),
+    );
+    let t = ((f32::from(level) - low_until) / (top - low_until)).clamp(0.0, 1.0);
+    let share = PLAYER_HEALTH_SHARE_LOW + (high - PLAYER_HEALTH_SHARE_LOW) * t;
+    ((here as f32 * share).round() as i64).max(1)
 }
 
 /// An NPC's maximum health from the game's own numbers: the standard
@@ -954,6 +993,57 @@ mod tests {
         assert_eq!(
             npc_health(&tables, &keys, &practice, 5, NpcRank::Standard),
             practice.health(NpcRank::Standard)
+        );
+    }
+
+    #[test]
+    fn a_players_health_follows_their_level() {
+        // The install's standard-rank row at the levels used here.
+        let row = [(1, 67), (50, 3_651), (60, 10_000), (75, 52_906)];
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: 1,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(3),
+                    Value::Map(
+                        row.iter()
+                            .map(|&(level, health)| (Value::Int(level), Value::Int(health)))
+                            .collect(),
+                    ),
+                )]),
+            }],
+        };
+        let tables = Tables {
+            damage: fmt_swtor::gom::known::StandardTable::from_fields(&fields),
+            healing: Default::default(),
+            shield: Default::default(),
+            rating: Default::default(),
+            derived: Default::default(),
+            names: Default::default(),
+            weapon: Default::default(),
+            armor: Default::default(),
+        };
+        let (practice, keys) = (Practice::default(), Keys::default());
+        // Up to level 50, four standard healths.
+        assert_eq!(player_health(&tables, &keys, &practice, 1), 268);
+        assert_eq!(player_health(&tables, &keys, &practice, 50), 14_604);
+        // At the practice level, the practice file's measured health.
+        assert_eq!(player_health(&tables, &keys, &practice, 75), 52_295);
+        // In between, the share moves with the level: 40% of the way at 60.
+        assert_eq!(player_health(&tables, &keys, &practice, 60), 27_954);
+        // Between the rows, the row below.
+        assert_eq!(player_health(&tables, &keys, &practice, 5), 268);
+        // With no table, the practice health.
+        let empty = Tables {
+            damage: Default::default(),
+            ..tables
+        };
+        assert_eq!(
+            player_health(&empty, &keys, &practice, 5),
+            practice.player_health
         );
     }
 

@@ -178,8 +178,10 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             }
             _ => None,
         });
+        // The level the player's numbers are set for: the character's own
+        // in an area, the practice arena's there.
         let level = if u.id == PLAYER {
-            1
+            u32::from(g.stats_level.max(1))
         } else {
             g.foe_levels.get(&u.id).copied().map(u32::from).unwrap_or(1)
         };

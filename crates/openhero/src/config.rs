@@ -615,6 +615,8 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         npc_attitudes: std::collections::HashMap::new(),
         phased_units: vec![],
         foe_died_at: std::collections::HashMap::new(),
+        player_level: 1,
+        stats_level: 0,
         foe_levels: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
