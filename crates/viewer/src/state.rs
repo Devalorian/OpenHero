@@ -87,6 +87,9 @@ pub struct Game {
     pub alignment_flash: Vec<bool>,
     /// The player's defeat and its countdown, while it lasts (`sim::defeat`).
     pub defeat: Option<sim::defeat::Defeat>,
+    /// The choice the revive window's buttons sent (`cmdRevivePlayer`),
+    /// taken on the next sim tick.
+    pub revive_choice: Option<sim::defeat::Choice>,
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],

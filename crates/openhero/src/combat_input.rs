@@ -2378,18 +2378,22 @@ pub(crate) fn step(
         };
         g.log.push(line);
     }
-    // A defeated player chooses as SWTOR's revive window offers: the
-    // nearest medical center (Space or Enter), or reviving where they fell
-    // (H). The window waits until one is chosen.
+    // A defeated player chooses in SWTOR's revive window (its buttons send
+    // `cmdRevivePlayer`): the nearest medical center, or reviving where they
+    // fell. The window waits until one is chosen. Without the Flash HUD the
+    // viewer's own panel takes Enter or Space and H; test scripts press
+    // them too.
     {
-        let pressed = |key: KeyCode| keys.just_pressed(key) || scripted_press(key);
-        let choice = if pressed(KeyCode::KeyH) {
+        let flash_window = g.flash_hud;
+        let pressed =
+            |key: KeyCode| (!flash_window && keys.just_pressed(key)) || scripted_press(key);
+        let choice = g.revive_choice.take().or(if pressed(KeyCode::KeyH) {
             Some(sim::defeat::Choice::Here)
         } else if pressed(KeyCode::Space) || pressed(KeyCode::Enter) {
             Some(sim::defeat::Choice::MedicalCenter)
         } else {
             None
-        };
+        });
         if let Some(d) = g.defeat.as_mut()
             && let Some(fell_at) = g.world.unit(d.who).map(|u| u.position)
             && let Some(center) = sim::defeat::nearest_medical_center(&g.med_centers, fell_at)
