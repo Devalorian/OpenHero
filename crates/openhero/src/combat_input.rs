@@ -1049,6 +1049,8 @@ pub(crate) fn click_target(
             }
         }
         Some(Pick::Npc(i)) => {
+            // As SWTOR: a click targets, a click on the target talks to it.
+            let again = left_clicked && g.picked_npc == Some(i);
             g.picked_npc = Some(i);
             g.soft.current = None;
             g.soft.locked = false;
@@ -1057,7 +1059,7 @@ pub(crate) fn click_target(
                 let line = format!("targeted {}", n.name);
                 g.log.push(line);
             }
-            if right_clicked {
+            if right_clicked || again {
                 g.interact = true;
             }
         }
@@ -1167,6 +1169,22 @@ impl QuestIndex {
             && let Ok(waiting) = pending.into_inner()
         {
             self.missions = waiting.recv().ok();
+        }
+        self.missions.as_ref()
+    }
+
+    /// The install's missions once the background read has finished, without
+    /// waiting for it.
+    pub(crate) fn loaded(&mut self) -> Option<&swtor_world::quests::Missions> {
+        if self.missions.is_none() {
+            let read = self
+                .pending
+                .as_ref()
+                .and_then(|p| p.lock().ok().and_then(|r| r.try_recv().ok()));
+            if read.is_some() {
+                self.missions = read;
+                self.pending = None;
+            }
         }
         self.missions.as_ref()
     }

@@ -368,7 +368,13 @@ impl NameplateMovie {
             return;
         }
         if let Ok(mut player) = self.player.lock() {
+            let ids = &self.active_ids;
             player.mutate_with_update_context(|ctx| {
+                // Each plate's clip off the stage first: clearing the
+                // registry alone leaves them drawn where they last stood.
+                for id in ids {
+                    ruffle_core::external::destroy_nameplate(ctx, *id);
+                }
                 ruffle_core::external::clear_nameplates(ctx);
             });
         }

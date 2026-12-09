@@ -399,19 +399,13 @@ pub(super) fn sync_panels(
                         let tasks = m
                             .tasks_at(step_num)
                             .iter()
-                            .map(|t| {
-                                let cur = game.world.quests.task_count(qid, t.key);
-                                let done = t.count > 0 && cur >= t.count;
-                                let base = t
+                            .map(|t| flash_hud::panels::MissionTask {
+                                text: t
                                     .text
                                     .clone()
-                                    .unwrap_or_else(|| format!("Objective {}", t.number));
-                                let label = if t.count > 1 {
-                                    format!("{base}: {cur}/{}", t.count)
-                                } else {
-                                    base
-                                };
-                                (label, done)
+                                    .unwrap_or_else(|| format!("Objective {}", t.number)),
+                                current: game.world.quests.task_count(qid, t.key).max(0) as u32,
+                                max: t.count.max(0) as u32,
                             })
                             .collect();
                         let journal = m
@@ -442,7 +436,10 @@ pub(super) fn sync_panels(
                         false,
                         false,
                         String::new(),
-                        vec![(format!("Step {step_num}"), false)],
+                        vec![flash_hud::panels::MissionTask {
+                            text: format!("Step {step_num}"),
+                            ..Default::default()
+                        }],
                     ),
                 };
             let short_id = (qid as u32).max(1);

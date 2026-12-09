@@ -1831,11 +1831,43 @@ pub fn sync_nameplate(
         );
     }
 
-    if prev_sel != selected || prev_hostile != hostile {
+    // Selection and reaction colour, once the plate's own clips exist (before
+    // `m_loaded` its arrow and name box are not there to take them), and
+    // again whenever they change. `setIsSelected` takes the movie's
+    // `NP_SELECTEDSTATE_*` (1 none, 2 the target) and shows the arrow only
+    // over the target; `setTextColor` (0..1 a channel) colours the name and
+    // bars: red for an enemy, green for anyone else.
+    let applied_k = AvmString::new_utf8(activation.gc(), "__oh_applied");
+    let applied = avm1_get_bool(&mut activation, np, "__oh_applied");
+    let loaded = avm1_get_bool(&mut activation, np, "m_loaded");
+    if loaded && (!applied || prev_sel != selected || prev_hostile != hostile) {
         let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
-        let _ = np.set(sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        // `setIsSelected` does nothing when the state is already the one asked.
+        let _ = np.set(sel_k, Avm1Value::Undefined, &mut activation);
+        let set_sel_k = AvmString::new_utf8(activation.gc(), "setIsSelected");
+        let _ = np.call_method(
+            set_sel_k,
+            &[Avm1Value::Number(if selected { 2.0 } else { 1.0 })],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let (r, g, b) = if hostile {
+            (1.0, 0.15, 0.15)
+        } else {
+            (0.15, 1.0, 0.2)
+        };
+        let colour_k = AvmString::new_utf8(activation.gc(), "setTextColor");
+        let _ = np.call_method(
+            colour_k,
+            &[
+                Avm1Value::Number(r),
+                Avm1Value::Number(g),
+                Avm1Value::Number(b),
+                Avm1Value::Number(1.0),
+            ],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
         let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
         let _ = np.call_method(
             upd_colors_k,
@@ -1843,6 +1875,48 @@ pub fn sync_nameplate(
             &mut activation,
             crate::avm1::ExecutionReason::Special,
         );
+        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        let _ = np.set(applied_k, Avm1Value::Bool(true), &mut activation);
+    }
+
+    // Health through the plate's own `setMaxHealth`/`setHealth`, which draw
+    // its bar under the name (SWTOR shows it at full health too, its own
+    // `m_alwaysShowHP`); out of a thousand, as the ratio is all there is.
+    if loaded {
+        let hp = (health_ratio.clamp(0.0, 1.0) * 1000.0).round();
+        let shown_hp_k = AvmString::new_utf8(activation.gc(), "__oh_hp");
+        let shown_hp = np
+            .get(shown_hp_k, &mut activation)
+            .ok()
+            .and_then(|v| match v {
+                Avm1Value::Number(n) => Some(n),
+                _ => None,
+            });
+        if shown_hp != Some(hp) {
+            for (method, value) in [
+                ("setAlwaysShowHP", Avm1Value::Bool(true)),
+                ("setMaxHealth", Avm1Value::Number(1000.0)),
+                ("setHealth", Avm1Value::Number(hp)),
+            ] {
+                let k = AvmString::new_utf8(activation.gc(), method);
+                let _ = np.call_method(
+                    k,
+                    &[value],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            // The bar's place under the name is laid out with it shown.
+            let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
+            let _ = np.call_method(
+                layout_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = np.set(shown_hp_k, Avm1Value::Number(hp), &mut activation);
+        }
     }
 
     let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
@@ -1919,6 +1993,19 @@ pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
         &mut activation,
         crate::avm1::ExecutionReason::Special,
     );
+    // `NameplateLoader.destroyNameplate` only puts the plate to sleep: its
+    // clip stays on the stage, drawn where it last stood. Take it off.
+    if let Some(mc) = avm1_get_obj(&mut activation, np, "m_movieClip") {
+        let vis_k = AvmString::new_utf8(activation.gc(), "_visible");
+        let _ = mc.set(vis_k, Avm1Value::Bool(false), &mut activation);
+        let remove_k = AvmString::new_utf8(activation.gc(), "removeMovieClip");
+        let _ = mc.call_method(
+            remove_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
     let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
     let destroyed_on_root = root_obj
         .get(destroy_k, &mut activation)

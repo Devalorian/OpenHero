@@ -1113,6 +1113,41 @@ impl Collision {
         best
     }
 
+    /// Whether geometry that stops the camera, or the ground, lies between
+    /// `from` and `to`: what decides that one point can see another, as a
+    /// nameplate over a character behind a wall cannot be seen.
+    pub fn segment_blocked(&self, from: V3, to: V3) -> bool {
+        let span = to - from;
+        let length = span.length();
+        if length < 1e-4 {
+            return false;
+        }
+        let dir = span * (1.0 / length);
+        // A box a piece, so a long line does not gather the whole area.
+        const PIECE: f32 = 2.0;
+        let pieces = (length / PIECE).ceil().max(1.0) as usize;
+        for i in 0..pieces {
+            let t0 = i as f32 * PIECE;
+            let t1 = ((i + 1) as f32 * PIECE).min(length);
+            let (p0, p1) = (from + dir * t0, from + dir * t1);
+            let query = Aabb3::from_min_max(
+                V3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z)),
+                V3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z)),
+            );
+            let clear = self.visit_solids_filtered(&query, true, &mut |s| {
+                ray_triangle(from, dir, &s.tri).is_none_or(|t| t <= t0 || t > t1)
+            });
+            if !clear {
+                return true;
+            }
+            let mid = from + dir * ((t0 + t1) * 0.5);
+            if self.terrain_height_at(mid).is_some_and(|(y, _)| mid.y < y) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Where a camera looking along `forward` can stand: the boom from
     /// `focus` backwards, pulled in to the first geometry in its way. With
     /// no room left it stands in the character's head instead.
@@ -1626,6 +1661,31 @@ pub const CAMERA_COLLISION_RADIUS: f32 = 0.1;
 /// Camera forward pullback margin from hit geometry in metres (`0.05` world units).
 pub const CAMERA_PULLBACK_MARGIN: f32 = 0.5;
 
+/// Where a ray from `origin` along unit `dir` meets `tri`, as a distance
+/// along it (Möller–Trumbore); either face counts.
+fn ray_triangle(origin: V3, dir: V3, tri: &Triangle) -> Option<f32> {
+    let e1 = tri.b - tri.a;
+    let e2 = tri.c - tri.a;
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = origin - tri.a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t > 0.0).then_some(t)
+}
+
 /// Where the camera ended up, and whether it is first person.
 #[derive(Debug, Clone, Copy)]
 pub struct Shot {
@@ -1753,6 +1813,24 @@ mod tests {
             Triangle::new(v(-half, bottom), v(half, bottom), v(half, top)),
             Triangle::new(v(-half, bottom), v(half, top), v(-half, top)),
         ]
+    }
+
+    #[test]
+    fn a_wall_between_two_points_blocks_the_line_and_nothing_else_does() {
+        // A wall 3 m high across z = 5, the floor at 0.
+        let mut tris = floor(0.0, 20.0);
+        tris.extend(wall(5.0, 0.0, 3.0, 4.0));
+        let c = Collision::from_triangles(tris);
+        let eye = V3::new(0.0, 2.0, 0.0);
+        // Through the wall, from either side.
+        assert!(c.segment_blocked(eye, V3::new(0.0, 2.0, 12.0)));
+        assert!(c.segment_blocked(V3::new(0.0, 2.0, 12.0), eye));
+        // Over it, beside it, short of it.
+        assert!(!c.segment_blocked(eye, V3::new(0.0, 6.0, 12.0)));
+        assert!(!c.segment_blocked(eye, V3::new(14.0, 2.0, 12.0)));
+        assert!(!c.segment_blocked(eye, V3::new(0.0, 2.0, 4.5)));
+        // Into the floor.
+        assert!(c.segment_blocked(eye, V3::new(0.0, -1.0, 3.0)));
     }
 
     /// A raised block: its top at `top`, its near face at `front` and its

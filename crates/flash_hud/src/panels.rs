@@ -14,9 +14,40 @@ pub struct MissionEntry {
     pub is_repeatable: bool,
     pub is_class_quest: bool,
     pub journal_entry: String,
-    /// `(task_label, is_complete)`.
-    pub tasks: Vec<(String, bool)>,
+    /// The current step's tasks.
+    pub tasks: Vec<MissionTask>,
 }
+
+/// One task line of a mission's current step.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionTask {
+    /// The line as the game words it ("Speak to Derrin Weller").
+    pub text: String,
+    /// How many of `max` are done.
+    pub current: u32,
+    /// How many it asks for; 0 when the data gives no count.
+    pub max: u32,
+}
+
+impl MissionTask {
+    pub fn is_complete(&self) -> bool {
+        self.max > 0 && self.current >= self.max
+    }
+
+    /// The journal's line: the count after the text when it asks for more than one.
+    pub fn journal_label(&self) -> String {
+        if self.max > 1 {
+            format!("{}: {}/{}", self.text, self.current, self.max)
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// `MissionRenderer.parseTrackedMission`'s `questType` bits
+/// (`MathUtility.isBitSet(questType, QUEST_TYPE_*)`, bit n is `1 << (n - 1)`).
+const QUEST_TYPE_CLASS_BIT: u32 = 1 << (crate::hsl_enums::QUEST_TYPE_CLASS - 1);
+const QUEST_TYPE_REPEATABLE_BIT: u32 = 1 << (crate::hsl_enums::QUEST_TYPE_REPEATABLE - 1);
 
 impl MissionEntry {
     /// Build the exact array `MissionsDataProvider.parseJournalDetails` expects
@@ -45,9 +76,9 @@ impl MissionEntry {
         out.push(Value::String(self.journal_entry.clone())); // 19: journalEntry
         out.push(Value::String(self.category.clone())); // 20: categoryName
         out.push(Value::Number(self.tasks.len() as f64)); // 21: taskCount
-        for (label, complete) in &self.tasks {
-            out.push(Value::String(label.clone()));
-            out.push(Value::Bool(*complete));
+        for task in &self.tasks {
+            out.push(Value::String(task.journal_label()));
+            out.push(Value::Bool(task.is_complete()));
         }
         out.push(Value::Undefined); // rewards
         Value::List(out)
@@ -67,6 +98,58 @@ pub fn build_add_quests_args(owner_id: f64, missions: &[MissionEntry]) -> Vec<Va
         args.push(Value::Bool(true)); // isTrackable
         args.push(Value::Bool(m.is_tracked)); // isTracked
         args.push(Value::Number(if m.is_class_quest { 1.0 } else { 0.0 })); // type
+    }
+    args
+}
+
+/// Build the invoke argument list for `onUpdateTrackedQuests`
+/// (`MissionTracker.onUpdateTrackedQuests`): the tracked missions one after
+/// another, each read by `MissionRenderer.parseTrackedMission` and its tasks
+/// by `TaskRenderer.parseTrackedMissionTasks`.
+pub fn build_tracked_quests_args(missions: &[MissionEntry]) -> Vec<Value> {
+    let mut args = Vec::new();
+    for m in missions.iter().filter(|m| m.is_tracked) {
+        let mut quest_type = 0;
+        if m.is_class_quest {
+            quest_type |= QUEST_TYPE_CLASS_BIT;
+        }
+        if m.is_repeatable {
+            quest_type |= QUEST_TYPE_REPEATABLE_BIT;
+        }
+        let icon = if m.is_class_quest {
+            crate::hsl_enums::QUEST_ICON_STORY
+        } else if m.is_repeatable {
+            crate::hsl_enums::QUEST_ICON_REPEATABLE
+        } else {
+            crate::hsl_enums::QUEST_ICON_STANDARD
+        };
+        args.push(Value::Number(f64::from(m.id))); // questId
+        args.push(Value::Number(0.0)); // gmMappedId
+        args.push(Value::Number(0.0)); // resetTime
+        args.push(Value::Number(0.0)); // timeSpan
+        args.push(Value::String(m.title.clone())); // label
+        args.push(Value::String(String::new())); // desc
+        args.push(Value::Number(0.0)); // parentId
+        args.push(Value::Bool(false)); // showPlay
+        args.push(Value::Number(f64::from(quest_type))); // questType
+        args.push(Value::Number(f64::from(icon))); // questIconType
+        args.push(Value::Number(0.0)); // deIndex
+        args.push(Value::Number(0.0)); // deLevel
+        args.push(Value::Number(m.tasks.len() as f64)); // numTasks
+        for task in &m.tasks {
+            // A count the line shows after it ("Kill Flesh Raiders: 2/6"),
+            // or the line alone.
+            let display = if task.max > 1 {
+                crate::hsl_enums::TASK_TYPE_SHOWCOUNT
+            } else {
+                crate::hsl_enums::TASK_TYPE_HIDECOUNT
+            };
+            args.push(Value::Number(0.0)); // slotIndex: no usable item
+            args.push(Value::Number(f64::from(task.current))); // current
+            args.push(Value::Number(f64::from(task.max))); // max
+            args.push(Value::Number(f64::from(display))); // displayType
+            args.push(Value::String(task.text.clone())); // trackingStr
+        }
     }
     args
 }
@@ -205,4 +288,67 @@ pub struct AbilityTabEntry {
     pub id: u32,
     pub label: String,
     pub ability_ids: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tracked_class_mission_reaches_the_tracker_as_parse_tracked_mission_reads_it() {
+        let speak = MissionEntry {
+            id: 7,
+            title: "Attack of the Flesh Raiders".into(),
+            is_tracked: true,
+            is_class_quest: true,
+            tasks: vec![
+                MissionTask {
+                    text: "Speak to Derrin Weller".into(),
+                    current: 0,
+                    max: 1,
+                },
+                MissionTask {
+                    text: "Kill Flesh Raiders".into(),
+                    current: 2,
+                    max: 6,
+                },
+            ],
+            ..Default::default()
+        };
+        let hidden = MissionEntry {
+            id: 8,
+            is_tracked: false,
+            ..Default::default()
+        };
+        let args = build_tracked_quests_args(&[speak, hidden]);
+        // 13 fields, then 5 a task; the untracked mission is left out.
+        assert_eq!(args.len(), 13 + 2 * 5);
+        assert_eq!(args[0], Value::Number(7.0));
+        assert_eq!(args[4], Value::String("Attack of the Flesh Raiders".into()));
+        assert_eq!(args[8], Value::Number(1.0), "the class bit");
+        assert_eq!(args[12], Value::Number(2.0), "two tasks");
+        // The line alone, then a line with its count.
+        assert_eq!(args[16], Value::Number(2.0));
+        assert_eq!(args[17], Value::String("Speak to Derrin Weller".into()));
+        assert_eq!(&args[19..21], &[Value::Number(2.0), Value::Number(6.0)]);
+        assert_eq!(args[21], Value::Number(3.0));
+    }
+
+    #[test]
+    fn the_journal_shows_a_count_only_when_a_task_asks_for_more_than_one() {
+        let one = MissionTask {
+            text: "Speak to Derrin Weller".into(),
+            current: 1,
+            max: 1,
+        };
+        assert_eq!(one.journal_label(), "Speak to Derrin Weller");
+        assert!(one.is_complete());
+        let six = MissionTask {
+            text: "Kill Flesh Raiders".into(),
+            current: 2,
+            max: 6,
+        };
+        assert_eq!(six.journal_label(), "Kill Flesh Raiders: 2/6");
+        assert!(!six.is_complete());
+    }
 }
