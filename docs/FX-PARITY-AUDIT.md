@@ -142,6 +142,38 @@ These items are not recorded in our notes. Each one has to be checked in the cli
 5. **How a node's life ends** when no stop trigger fires, and how group timeouts apply to their child nodes.
 6. **How child emitters behave.** This covers `EmitSpec`, `EmitAtDeathSpec` and `EmitFXSpec` children, `LinkChildren` and `ChildrenInheritMomentum`.
 
+## Research results
+
+This section records what has been learned about the unknowns so far. Each statement is marked as observed or inferred. An inferred statement is a conclusion from data counts or indirect evidence, and it still needs confirming.
+
+### Unknown 1. The `_fxStartIF` table
+
+- Every node type can carry a `_fxStartIF` table, not only groups. The table is a list of key and value pairs. (Inferred.)
+- When an effect plays, the caller passes a set of dynamic-data pairs. A key that starts with `@` is a binding. Every other key is a condition value, which is stored once for the whole effect. If the same key is passed twice, the first value is kept. (Observed.)
+- When a node's start trigger fires, the node checks its condition entries. It skips entries whose key starts with `@`. Each other entry needs a condition value with the same key, and the two values must match exactly, including letter case. If a key is missing or a value differs, the node does not start. (Observed.)
+- A node checks its conditions only when its `_fxCheckDynData` field is true. (Inferred. In the game data, 9,707 nodes with conditions set this field to true, and 168 set it to false.)
+- A binding entry names a field of the node. The value passed for the `@` key is written into that field. A node also applies bindings only when `_fxCheckDynData` is true. (Inferred.) The written value replaces the field's authored value. (Inferred.)
+
+### Unknown 2. Where the condition values come from
+
+- Appearance scripts never pass `ON`, `OFF`, `TRAILS` or `WEAPONHAND`. (Observed in all 20,655 appearance scripts.)
+- Six of the game's compiled client scripts contain these words. They handle weapon stance, weapon sockets, the right-hand melee weapon and mount flourishes. (Observed.)
+- The effects that test these values are mostly the weapon effect rig that equipped weapons play, plus eye glows, explosions, holo calls and test mounts. (Observed.)
+- The client scripts set `ON`, `OFF`, `TRAILS`, `WEAPONHAND` and `FIRE` on a weapon's equipped effect as the weapon is drawn, stowed, swung and fired. (Inferred from the scripts' text. Their code has not been decompiled yet.)
+- Appearance scripts do pass a smaller set of condition keys themselves. The most common are `ITEM`, `ONES`, `THEME`, `WEAPONCOLOR`, `PROJECTOBJECT`, `FXTRAILRT`, `FXTRAILLT`, `COLOR`, `POWER` and `ATTACKSIDE`. The tool `crates/cli/examples/epp_params_census.rs` prints the complete list.
+
+### Unknown 3. Effect hue
+
+- The game has a table of 172 named hues, `tbl.fxhuecolors`, at `/resources/server/tbl/fxhuecolors.tbl`. Each row has a name, such as `AMETHYST`, and a color gradient written in the same curve syntax as particle colors. (Observed.)
+- The request that plays an effect can carry a hue name. The client looks the name up in the table when the effect starts, and the whole effect shares that one hue. (Observed.)
+- A model node with `_fxUseHue` set applies the effect's hue to its material. Particle systems also receive the effect's hue. (Observed for the hue reaching both node kinds. Inferred for the field name `_fxUseHue`.)
+- The way a gradient becomes the four particle hue shader colors has not been traced yet. (Inferred that the gradient's keys feed those four colors.)
+- Other game data fields can also choose a hue, including a hue override on effects, an area-effect color, the item appearance's effect and default color, a weapon color, and a mount's hue source (default, none, or the captain's or occupant's color crystal). How these combine has not been traced yet.
+
+### Unknowns 4, 5 and 6
+
+These have not been researched in this pass. The existing simulation notes already cover part of them: particle size scales are drawn once at birth unless the particle is set to scale each update, ranges are drawn from a Gaussian, and child emitters are linked and spawned at death or on collision.
+
 ## Recommended order of work
 
 1. Research the six unknowns above.
