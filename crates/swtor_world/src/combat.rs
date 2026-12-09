@@ -516,14 +516,45 @@ pub fn worked_with(
     weapon_share: f32,
     weapon: Option<known::WeaponDamage>,
 ) -> Result<Worked, String> {
-    let (action, object) = match kind {
-        Kind::Damage => (a.damage.first(), known::STANDARD_DAMAGE),
-        Kind::Healing => (a.heal.first(), known::STANDARD_HEALING),
+    let action = match kind {
+        Kind::Damage => a.damage.first(),
+        Kind::Healing => a.heal.first(),
     };
-    let mut action = *action.ok_or_else(|| match kind {
+    let action = *action.ok_or_else(|| match kind {
         Kind::Damage => format!("{} has no direct-damage action", a.name),
         Kind::Healing => format!("{} has no healing action known yet", a.name),
     })?;
+    worked_action(
+        a,
+        action,
+        tables,
+        kind,
+        key,
+        level,
+        bonus,
+        weapon_share,
+        weapon,
+    )
+}
+
+/// As [`worked_with`], for one given action of the ability rather than its
+/// first: a follow-up strike (`Ability::follow_ups`) is worked the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn worked_action(
+    a: &Ability,
+    mut action: known::Damage,
+    tables: &Tables,
+    kind: Kind,
+    key: i64,
+    level: i64,
+    bonus: f32,
+    weapon_share: f32,
+    weapon: Option<known::WeaponDamage>,
+) -> Result<Worked, String> {
+    let object = match kind {
+        Kind::Damage => known::STANDARD_DAMAGE,
+        Kind::Healing => known::STANDARD_HEALING,
+    };
     let standard_health = tables
         .at(kind, key, level)
         .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
@@ -814,6 +845,29 @@ pub fn definition(
             caster.weapon,
         )?;
         def.damage = (hit.min + hit.max) / 2;
+        // Its weapon follow-ups land after the first hit on the same
+        // target, each rolled on its own (Slash, Cyclone Slash).
+        let share = match caster.attacker {
+            Attacker::Player => PLAYER_WEAPON_SHARE,
+            Attacker::Rank(_) => NPC_WEAPON_SHARE,
+        };
+        for strike in &a.follow_ups {
+            let hit = worked_action(
+                a,
+                *strike,
+                tables,
+                Kind::Damage,
+                keys.key(caster.attacker),
+                read_level(a, caster.level),
+                caster.bonus_damage,
+                share,
+                caster.weapon,
+            )?;
+            let amount = (hit.min + hit.max) / 2;
+            if amount > 0 {
+                def.follow_ups.push(amount);
+            }
+        }
     }
     if !a.heal.is_empty() {
         let level = read_level(a, caster.level);
