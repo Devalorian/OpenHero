@@ -131,6 +131,7 @@ mod harness;
 mod hover_glow;
 mod hud_bridge;
 mod loading_screen;
+mod map_givers;
 mod perf;
 mod scene_setup;
 mod sit;
@@ -334,6 +335,7 @@ fn main() {
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<mission_markers::MissionMarkers>()
+    .init_resource::<map_givers::MissionGivers>()
     .init_resource::<StartupClock>()
     .init_resource::<scene_setup::CinematicDepthOfField>()
     .init_resource::<scene_setup::CinematicLightData>()
@@ -433,6 +435,12 @@ fn main() {
     .add_systems(
         Update,
         mission_markers::sync_mission_markers
+            .after(story::story_shots)
+            .in_set(Stage::Input),
+    )
+    .add_systems(
+        Update,
+        map_givers::update_mission_givers
             .after(story::story_shots)
             .in_set(Stage::Input),
     )

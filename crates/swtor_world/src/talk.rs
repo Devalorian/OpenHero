@@ -57,6 +57,80 @@ pub fn start(
     .map(|n| n.id)
 }
 
+/// The missions a conversation would offer this player now: from the start
+/// it opens on ([`start`]), every node reachable through branches this
+/// player could take (condition not false, quest steps holding, class and
+/// gender allowed) that grants a quest they don't hold. A quest granted and
+/// ended on the same node is a reward or a flag, not an offer. How the
+/// game's map knows a mission giver (`QuestNpcGrant`).
+pub fn offers(
+    c: &Conversation,
+    quests: &HashMap<u64, Quest>,
+    log: &sim::quests::Log,
+    class: &str,
+    female: bool,
+) -> Vec<u64> {
+    /// How many nodes a search walks at most.
+    const MAX_NODES: usize = 400;
+    let Some(start) = start(c, quests, log, class, female) else {
+        return Vec::new();
+    };
+    let value = |r: u64| {
+        fmt_swtor::cnv::player_term(r, class, female)
+            .or_else(|| log.variable(quest_of_variable(r), r))
+    };
+    // A variable this conversation sets but the character hasn't is 0, as
+    // in `Conversation::start_with`.
+    let term = |r: u64| value(r).or_else(|| c.sets_variable(r).then_some(0));
+    let holds = |q: &fmt_swtor::cnv::QuestCondition| {
+        let states = match log.progress(q.quest) {
+            None => None,
+            Some(sim::quests::Progress::Done) => Some(vec![]),
+            Some(sim::quests::Progress::At(step)) => Some(
+                quests
+                    .get(&q.quest)
+                    .map(|quest| quest.states_at(step))
+                    .unwrap_or_default(),
+            ),
+        };
+        match (states, q.steps.is_empty()) {
+            (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
+            (None, false) => q.steps.contains(&fmt_swtor::qst::UNSTARTED_STATE),
+            (at, true) => q.flag.is_none_or(|f| f == at.is_some()),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut out = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        if seen.len() >= MAX_NODES || !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = c.resolve(id) else {
+            continue;
+        };
+        for q in &node.grants {
+            if log.progress(*q).is_none() && !node.ends.contains(q) && !out.contains(q) {
+                out.push(*q);
+            }
+        }
+        // A branch the character can't take is dropped, as the game would
+        // (unlike a walk, which keeps them all rather than stall).
+        for b in node
+            .next
+            .iter()
+            .filter_map(|n| c.resolve(*n))
+            .filter(|n| n.allows(class, female) && n.quests.iter().all(holds))
+            .filter(|n| {
+                fmt_swtor::cnv::eval_condition(&n.condition, &term) != fmt_swtor::cnv::Truth::False
+            })
+        {
+            queue.push_back(b.id);
+        }
+    }
+    out
+}
+
 /// The quest a quest variable belongs to: the variable's id is the quest's
 /// without its top 16 bits, shifted up 16, plus the variable's number.
 pub fn quest_of_variable(variable: u64) -> u64 {
@@ -1413,6 +1487,67 @@ mod tests {
         let mut later = Walk::new(conv, 2);
         later.know(&log);
         assert_eq!(first(&later), 18, "saved: the peaceful branch");
+    }
+
+    #[test]
+    fn a_conversation_offers_the_missions_the_player_could_be_given() {
+        const VAR: u64 = 0xa9cb_998f_eba9_00cd;
+        let quest = 0xe000_a9cb_998f_eba9;
+        let (offered, instant, barred) = (
+            0xe000_0000_0000_0001,
+            0xe000_0000_0000_0002,
+            0xe000_0000_0000_0003,
+        );
+        // Start 1 leads to a grant (2), a reward granted and ended at once
+        // (3) and a grant behind a condition on a saved choice (4).
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    plain_start: true,
+                    next: vec![2, 3, 4],
+                    line: Some((String::new(), 1)),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    grants: vec![offered],
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    grants: vec![instant],
+                    ends: vec![instant],
+                    ..Default::default()
+                },
+                Node {
+                    id: 4,
+                    grants: vec![barred],
+                    condition: vec![1, 1, 1, VAR, 1, 11, 8, 8, 8],
+                    ..Default::default()
+                },
+            ],
+            root: vec![1],
+            ..Default::default()
+        };
+        let quests = HashMap::new();
+        let mut log = sim::quests::Log::default();
+        assert_eq!(
+            offers(&conv, &quests, &log, "jedi_knight", false),
+            [offered, barred],
+            "nothing saved: the conditioned grant may still be reached"
+        );
+        log.set_variable(quest, VAR, 0);
+        assert_eq!(
+            offers(&conv, &quests, &log, "jedi_knight", false),
+            [offered],
+            "the saved choice rules the conditioned grant out"
+        );
+        log.take(offered);
+        assert!(
+            offers(&conv, &quests, &log, "jedi_knight", false).is_empty(),
+            "a mission held is no longer offered"
+        );
     }
 
     fn talk() -> Conversation {
