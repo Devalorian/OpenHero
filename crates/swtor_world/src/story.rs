@@ -269,9 +269,26 @@ pub enum Event {
     },
 }
 
-/// Light or dark side points one choice gives. The node names only the
-/// side; the game decides the amount on its servers, so this is an estimate.
-pub const ALIGNMENT_POINTS_PER_CHOICE: i64 = 50;
+/// Light or dark side points for each size of side reward a node names
+/// (`cnv::FORCE_REWARD_SIZE`), smallest (most common) first. The node gives
+/// the size as an id, not a number, so the points are estimates in SWTOR's
+/// 50-point steps, ranked by how often each size occurs.
+pub const SIDE_POINTS_BY_SIZE: [(u64, i64); 4] = [
+    (0x2914_07cd_ef51_d9ac, 50),  // on 1,744 nodes
+    (0x082e_fc89_ea77_a7b6, 100), // 1,034
+    (0xdd64_7002_f793_a2f4, 150), // 325
+    (0x5050_34aa_6092_4b6e, 200), // 70
+];
+
+/// Points for a side choice that names no size (12 nodes): the smallest.
+pub const SIDE_POINTS_UNSIZED: i64 = 50;
+
+/// The light or dark side points a node with a side gives.
+pub fn side_points(node: &Node) -> i64 {
+    node.force_reward_size
+        .and_then(|size| SIDE_POINTS_BY_SIZE.iter().find(|(id, _)| *id == size))
+        .map_or(SIDE_POINTS_UNSIZED, |(_, points)| *points)
+}
 
 /// Whether playing `node` changes anything kept in the log.
 pub fn node_matters(node: &Node) -> bool {
@@ -288,12 +305,8 @@ pub fn node_matters(node: &Node) -> bool {
 pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event> {
     let mut events = vec![];
     match node.force_reward {
-        fmt_swtor::cnv::ForceReward::LightSide => {
-            log.add_alignment(true, ALIGNMENT_POINTS_PER_CHOICE)
-        }
-        fmt_swtor::cnv::ForceReward::DarkSide => {
-            log.add_alignment(false, ALIGNMENT_POINTS_PER_CHOICE)
-        }
+        fmt_swtor::cnv::ForceReward::LightSide => log.add_alignment(true, side_points(node)),
+        fmt_swtor::cnv::ForceReward::DarkSide => log.add_alignment(false, side_points(node)),
         fmt_swtor::cnv::ForceReward::None => {}
     }
     for (companion, points) in node.transaction_reward.iter().flat_map(|t| &t.influence) {
@@ -697,6 +710,31 @@ mod tests {
         assert_eq!(log.step(2), Some(2));
         // Granting again does nothing.
         assert!(apply_node(&missions, &mut log, &give).is_empty());
+    }
+
+    #[test]
+    fn a_choice_keeps_its_side_points_influence_and_variable() {
+        let (missions, _) = fixture();
+        let mut log = Log::default();
+        let mut light = node(1, &[]);
+        light.force_reward = fmt_swtor::cnv::ForceReward::LightSide;
+        light.force_reward_size = Some(SIDE_POINTS_BY_SIZE[1].0);
+        light.transaction_reward = Some(fmt_swtor::cnv::Transaction {
+            influence: vec![(0xe000_0000_0000_0007, 300)],
+            ..Default::default()
+        });
+        light.action = Some((0xe000_0000_0000_0099, vec![0x0000_0000_0099_0003]));
+        apply_node(&missions, &mut log, &light);
+        let mut dark = node(2, &[]);
+        dark.force_reward = fmt_swtor::cnv::ForceReward::DarkSide;
+        apply_node(&missions, &mut log, &dark);
+        assert_eq!(log.alignment(), (100, SIDE_POINTS_UNSIZED));
+        assert_eq!(log.influence(0xe000_0000_0000_0007), 300);
+        assert_eq!(
+            log.variable(0xe000_0000_0000_0099, 0x0000_0000_0099_0003),
+            Some(1),
+            "a variable no task owns is still kept"
+        );
     }
 
     #[test]

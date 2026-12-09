@@ -168,6 +168,9 @@ pub const CONVERSATION_TYPE: u64 = 0x4000_0045_5381_2581;
 /// Alignment reward on a player choice node (`client.gom` enum
 /// `0x4000000e8e2f1a19`: `1` = None, `2` = Light Side, `3` = Dark Side).
 pub const FORCE_REWARD: u64 = 0x4000_000e_a744_d62a;
+/// How big a side choice's reward is: one of four ids, on nearly every node
+/// with a [`FORCE_REWARD`] (3,173 of 3,185) and almost no other node.
+pub const FORCE_REWARD_SIZE: u64 = 0x4000_000b_8c27_9053;
 /// Transaction cost (`bf1`) and reward (`bf2`) objects on a player choice node.
 /// Each holds optional credit amount, item ref->count map, and companion ref->influence map.
 pub const TRANSACTION_COST: u64 = 0x4000_0042_946e_6bf1;
@@ -618,6 +621,8 @@ pub struct Node {
     pub line: Option<(String, u64)>,
     /// Light Side or Dark Side alignment reward for picking this choice.
     pub force_reward: ForceReward,
+    /// The size of the side reward ([`FORCE_REWARD_SIZE`]), an id.
+    pub force_reward_size: Option<u64>,
     /// Credits, items, or influence spent by picking this choice.
     pub transaction_cost: Option<Transaction>,
     /// Credits, items, or influence granted by picking this choice.
@@ -1301,6 +1306,10 @@ fn node(fields: &[Field]) -> Option<Node> {
             _ => None,
         },
         force_reward,
+        force_reward_size: match get(fields, FORCE_REWARD_SIZE) {
+            Some(Value::Int(id)) => Some(*id as u64),
+            _ => None,
+        },
         transaction_cost,
         transaction_reward,
     })
