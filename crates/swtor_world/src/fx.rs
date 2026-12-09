@@ -4850,10 +4850,12 @@ mod tests {
             (0xd000_1a16_0801_4e08u64, "Missing return."),
             (0xd000_f534_bd0c_832du64, "Missing return."),
         ] {
-            let path = format!("/resources/systemgenerated/compilednative/{id:016x}.scpt");
-            let Some(Ok(bytes)) = install.read(&path) else {
-                continue;
-            };
+            // Compiled scripts are stored under their id in decimal, with no extension.
+            let path = format!("/resources/systemgenerated/compilednative/{id}");
+            let bytes = install
+                .read(&path)
+                .unwrap_or_else(|| panic!("{path} is not in the install"))
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
             let dec = fmt_swtor::scpt::decode(&bytes).expect("decode live SCPT");
             assert_eq!(dec.script_id, id);
             assert!(

@@ -2320,7 +2320,8 @@ fn main() {
                             std::process::exit(1)
                         })
                 } else if let Some(h) = hex.and_then(|s| u64::from_str_radix(s, 16).ok()) {
-                    let path = format!("/resources/systemgenerated/compilednative/{h:016x}.scpt");
+                    // Compiled scripts are stored under their id in decimal, with no extension.
+                    let path = format!("/resources/systemgenerated/compilednative/{h}");
                     i.read(&path)
                         .or_else(|| i.read_hash(h))
                         .unwrap_or_else(|| {
