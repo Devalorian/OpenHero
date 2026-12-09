@@ -92,6 +92,9 @@ pub struct HudThread {
     /// When the last click, key or wheel turn went to the HUD, so the frame
     /// drawn in answer to it can be timed.
     input_sent: Arc<Mutex<Option<Instant>>>,
+    /// The host's HUD image, published by the render world each frame once it
+    /// exists, so a frame is drawn straight into it and never copied.
+    draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -177,6 +180,8 @@ impl HudThread {
             crate::nameplates::NameplateConfig::default().maximum_distance,
         ));
         let input_sent: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> =
+            Arc::new(Mutex::new(None));
         let (
             slot,
             gpu_slot,
@@ -190,6 +195,7 @@ impl HudThread {
             fs_mail,
             np_dist_slot,
             in_mail,
+            target_slot,
         ) = (
             latest.clone(),
             latest_gpu.clone(),
@@ -203,6 +209,7 @@ impl HudThread {
             fs_outbox.clone(),
             nameplate_max_distance.clone(),
             input_sent.clone(),
+            draw_target.clone(),
         );
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
@@ -238,6 +245,7 @@ impl HudThread {
                             mail,
                             fs_mail,
                             in_mail,
+                            target_slot,
                         )
                     }
                     Err(error) => {
@@ -263,6 +271,7 @@ impl HudThread {
             fs_outbox,
             nameplate_max_distance,
             input_sent,
+            draw_target,
             handle,
         }
     }
@@ -279,6 +288,12 @@ impl HudThread {
     /// `show` ran is still copied into the frame being drawn.
     pub fn gpu_frame_slot(&self) -> Arc<Mutex<Option<GpuFrame>>> {
         self.latest_gpu.clone()
+    }
+
+    /// The slot the host publishes its HUD image in, so frames are drawn
+    /// straight into that image instead of into a texture it then copies.
+    pub fn draw_target_slot(&self) -> Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> {
+        self.draw_target.clone()
     }
 
     /// Same as [`HudThread::gpu_frame_slot`], for the nameplate movie.
@@ -602,6 +617,7 @@ fn run(
     outbox: Outbox,
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
     input_sent: Arc<Mutex<Option<Instant>>>,
+    draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
@@ -913,7 +929,25 @@ fn run(
         if hud.stage() == Stage::Ready && render_due {
             let started = Instant::now();
             if hud.uses_shared_gpu() {
-                if let Some((width, height, texture, view)) = hud.render_to_gpu() {
+                // The host publishes its HUD image once it exists; a frame is
+                // then drawn straight into it and the host has nothing to
+                // copy. Until then the blit ping-pongs and the host copies.
+                let target = draw_target.lock().ok().and_then(|t| t.clone());
+                let drawn = match &target {
+                    Some(target) => hud.render_to_gpu_into(&target.view).map(|(width, height)| {
+                        (
+                            width,
+                            height,
+                            target.texture.clone(),
+                            target.view.clone(),
+                            true,
+                        )
+                    }),
+                    None => hud
+                        .render_to_gpu()
+                        .map(|(width, height, texture, view)| (width, height, texture, view, false)),
+                };
+                if let Some((width, height, texture, view, in_image)) = drawn {
                     let drawn_at = Instant::now();
                     number += 1;
                     if let Ok(mut slot) = latest_gpu.lock() {
@@ -925,6 +959,7 @@ fn run(
                             dock: dock_state,
                             drawn_at,
                             number,
+                            in_image,
                         });
                     }
                     input_to_draw = note_drawn(&input_sent, drawn_at, input_to_draw);
@@ -976,6 +1011,7 @@ fn run(
                                 dock: crate::PrefsDockState::default(),
                                 drawn_at: Instant::now(),
                                 number: np_number,
+                                in_image: false,
                             });
                         }
                     }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::window::PrimaryWindow;
@@ -44,6 +44,9 @@ pub(super) struct SharedHudGpuState {
     /// after `show` ran is still copied into the frame being drawn.
     pub(super) frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
     pub(super) nameplate_frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
+    /// Where the HUD thread draws: the HUD image itself, once the render
+    /// world has it.
+    pub(super) draw_target: Option<Arc<Mutex<Option<flash_hud::gpu_blit::DrawTarget>>>>,
 }
 
 /// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
@@ -68,12 +71,35 @@ pub(super) fn swap_hud_gpu_texture(
     render_queue: Res<RenderQueue>,
     gpu_images: Res<RenderAssets<GpuImage>>,
 ) {
-    let (image_id, np_image_id) = {
+    let (image_id, np_image_id, draw_target) = {
         let Ok(guard) = bridge.0.lock() else {
             return;
         };
-        (guard.image_id, guard.nameplates_image_id)
+        (guard.image_id, guard.nameplates_image_id, guard.draw_target.clone())
     };
+    // Publish the HUD image for the blit to draw into, so a frame lands in the
+    // texture the UI samples and nothing has to be copied into it afterwards.
+    if let Some(slot) = draw_target
+        && let Some(id) = image_id
+        && let Some(gpu_image) = gpu_images.get(id)
+    {
+        let size = gpu_image.texture_descriptor.size;
+        if let Ok(mut target) = slot.lock() {
+            let first = target.is_none();
+            *target = Some(flash_hud::gpu_blit::DrawTarget {
+                texture: (*gpu_image.texture).clone(),
+                view: (*gpu_image.texture_view).clone(),
+                width: size.width,
+                height: size.height,
+            });
+            if first {
+                info!(
+                    "SWTOR HUD draws straight into its own image ({} by {}), with no copy",
+                    size.width, size.height
+                );
+            }
+        }
+    }
     let hud_copy = image_id.and_then(|id| {
         let gpu_image = gpu_images.get(id)?;
         let sz = gpu_image.texture_descriptor.size;
@@ -114,7 +140,9 @@ pub(super) fn swap_hud_gpu_texture(
         }
         Some((gpu_image, slot.take()?))
     });
-    if hud_copy.is_none() && np_copy.is_none() {
+    // A frame drawn straight into the HUD image needs no copy at all.
+    let hud_needs_copy = hud_copy.as_ref().is_some_and(|(_, frame)| !frame.in_image);
+    if !hud_needs_copy && np_copy.is_none() {
         return;
     }
     let mut encoder = render_device.create_command_encoder(
@@ -122,7 +150,9 @@ pub(super) fn swap_hud_gpu_texture(
             label: Some("flash_hud_gpu_copy"),
         },
     );
-    if let Some((gpu_image, frame)) = hud_copy {
+    if let Some((gpu_image, frame)) = hud_copy
+        && !frame.in_image
+    {
         encoder.copy_texture_to_texture(
             frame.texture.as_image_copy(),
             gpu_image.texture.as_image_copy(),
@@ -233,6 +263,7 @@ pub(super) fn start(
         guard.nameplates_image_id = Some(nameplates_image.id());
         guard.frames = Some(thread.gpu_frame_slot());
         guard.nameplate_frames = Some(thread.nameplate_gpu_frame_slot());
+        guard.draw_target = Some(thread.draw_target_slot());
     }
     commands.spawn((
         Node {
@@ -279,7 +310,7 @@ pub(super) fn start(
 pub(super) const SOLID_ALPHA: u8 = 16;
 
 pub(super) fn blank(width: u32, height: u32) -> Image {
-    Image::new(
+    let mut image = Image::new(
         Extent3d {
             width,
             height,
@@ -289,7 +320,11 @@ pub(super) fn blank(width: u32, height: u32) -> Image {
         vec![0; (width * height * 4) as usize],
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
-    )
+    );
+    // The HUD image is also the blit's target, so the HUD thread draws into
+    // it directly instead of into a texture that is copied here.
+    image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    image
 }
 
 pub(super) fn resize(
@@ -368,6 +403,10 @@ pub(super) fn show(
             let fits = images
                 .get(&handle)
                 .is_some_and(|i| i.width() == w && i.height() == h);
+            // The image is the blit's target, so a new frame size means a new
+            // image. The frame that carried the new size was drawn into the
+            // old texture and is dropped; the next publish draws into the new
+            // one.
             if !fits {
                 let _ = images.insert(&handle, blank(w, h));
             }

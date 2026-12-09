@@ -1379,6 +1379,30 @@ impl FlashHud {
         Some((w, h, texture, view))
     }
 
+    /// Draw the HUD straight into `target`, the host's own HUD image, and
+    /// answer the size drawn. There is nothing to copy afterwards.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render_to_gpu_into(&mut self, target: &wgpu::TextureView) -> Option<(u32, u32)> {
+        let fix_up = self.take_fixup_slot();
+        let blitter = self.gpu_blitter.as_mut()?;
+        let mut player = self.player.lock().ok()?;
+        if !player.needs_render() {
+            return None;
+        }
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let source = renderer.target();
+        let (w, h) = (source.size.width, source.size.height);
+        let texture = source.texture.clone();
+        blitter.blit_into(&texture, target);
+        Some((w, h))
+    }
+
     /// Draw the HUD and read it back into `out`, returning `(width, height)`.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
     pub fn render_into(&mut self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {

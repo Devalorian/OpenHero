@@ -3,9 +3,12 @@
 //! Ruffle renders premultiplied sRGB bytes into its `Rgba8Unorm`
 //! `TextureTarget`, while Bevy's UI (`ImageNode`) expects straight-alpha
 //! `Rgba8UnormSrgb`. This blitter converts premultiplied alpha to straight
-//! alpha in a single fullscreen-triangle pass on the shared `wgpu::Device`
-//! and ping-pongs between two output textures so Bevy never samples a texture
-//! while Ruffle is writing to it.
+//! alpha in a single fullscreen-triangle pass on the shared `wgpu::Device`.
+//!
+//! It draws straight into the host's own HUD image when the host publishes
+//! one ([`DrawTarget`]), so a frame costs one pass over the window and no
+//! copy afterwards. Until that image exists it ping-pongs between two output
+//! textures instead, which the host copies from.
 
 use std::time::Instant;
 
@@ -34,6 +37,20 @@ pub struct GpuFrame {
     pub drawn_at: Instant,
     /// Counts up by one for each frame drawn.
     pub number: u64,
+    /// Whether the blit drew straight into the host's image, leaving it
+    /// nothing to copy.
+    pub in_image: bool,
+}
+
+/// The host's HUD image on the shared device: where a frame is drawn when the
+/// host has an image to draw into.
+#[derive(Clone)]
+pub struct DrawTarget {
+    pub texture: wgpu::Texture,
+    /// Straight-alpha `Rgba8UnormSrgb` view for the blit's render pass.
+    pub view: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
 }
 
 struct OutputSlot {
@@ -109,6 +126,27 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     );
     return vec4<f32>(rgb, a);
 }
+
+// The host's image is an sRGB texture, so the hardware encodes whatever this
+// returns. The values above are already encoded, so they are decoded here and
+// the encoded bytes come out the same as they do in the unorm target.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_linear(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+    let a = max(c.a, max(c.r, max(c.g, c.b)));
+    let rgb = select(
+        vec3<f32>(0.0),
+        clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0)),
+        a > 0.001,
+    );
+    return vec4<f32>(srgb_to_linear(rgb), a);
+}
 "#;
 
 pub struct GpuBlitter {
@@ -116,8 +154,44 @@ pub struct GpuBlitter {
     queue: wgpu::Queue,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// The same pass into an sRGB target, for drawing into the host's image.
+    pipeline_srgb: wgpu::RenderPipeline,
     outputs: Option<[OutputSlot; 2]>,
     next_slot: usize,
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("flash_hud_unpremultiply_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl GpuBlitter {
@@ -144,39 +218,79 @@ impl GpuBlitter {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("flash_hud_unpremultiply_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = make_pipeline(
+            &device,
+            &shader,
+            &pipeline_layout,
+            "fs_main",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let pipeline_srgb = make_pipeline(
+            &device,
+            &shader,
+            &pipeline_layout,
+            "fs_linear",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
         Self {
             device,
             queue,
             bind_group_layout,
             pipeline,
+            pipeline_srgb,
             outputs: None,
             next_slot: 0,
         }
+    }
+
+    /// The un-premultiply pass itself, from `src` into `view`.
+    fn draw(&self, src: &wgpu::Texture, pipeline: &wgpu::RenderPipeline, view: &wgpu::TextureView) {
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            ..Default::default()
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flash_hud_unpremultiply_bg"),
+            layout: &self.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src_view),
+            }],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("flash_hud_unpremultiply_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("flash_hud_unpremultiply_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Un-premultiplies `src` straight into `target`, the host's own HUD
+    /// image, so nothing has to be copied across the window afterwards.
+    pub fn blit_into(&mut self, src: &wgpu::Texture, target: &wgpu::TextureView) {
+        self.draw(src, &self.pipeline_srgb, target);
     }
 
     /// Un-premultiplies `src` into the next ping-pong display texture on the
@@ -204,48 +318,7 @@ impl GpuBlitter {
         let slot_idx = self.next_slot;
         self.next_slot ^= 1;
         let slot = &self.outputs.as_ref().unwrap()[slot_idx];
-
-        let src_view = src.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(wgpu::TextureFormat::Rgba8Unorm),
-            ..Default::default()
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("flash_hud_unpremultiply_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&src_view),
-            }],
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("flash_hud_unpremultiply_encoder"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("flash_hud_unpremultiply_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &slot.render_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit(Some(encoder.finish()));
-
+        self.draw(src, &self.pipeline, &slot.render_view);
         (slot.texture.clone(), slot.sample_view.clone())
     }
 }
