@@ -1448,13 +1448,23 @@ mod tests {
         let mut log = Log::default();
         log.take(9);
         log.set_step(9, 4);
-        assert!(missions.waiting_calls(&log).is_empty(), "no call before step 5");
+        assert!(
+            missions.waiting_calls(&log).is_empty(),
+            "no call before step 5"
+        );
         log.set_step(9, 5);
         let calls = missions.waiting_calls(&log);
         assert_eq!(calls.len(), 1);
-        assert_eq!((calls[0].quest, calls[0].step, calls[0].npc.as_str()), (9, 5, DERRIN));
+        assert_eq!(
+            (calls[0].quest, calls[0].step, calls[0].npc.as_str()),
+            (9, 5, DERRIN)
+        );
         missions.record_holocall(&mut log, calls[0].mission);
-        assert_eq!(log.step(9), Some(6), "answering the call moves the mission on");
+        assert_eq!(
+            log.step(9),
+            Some(6),
+            "answering the call moves the mission on"
+        );
         assert!(missions.waiting_calls(&log).is_empty());
     }
 }
