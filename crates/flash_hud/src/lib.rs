@@ -188,8 +188,11 @@ pub enum Mouse {
 }
 
 /// How long after a panel opens or the window resizes the reveal and
-/// stretched-text repairs keep running. It was four ticks at 60 Hz.
-const PANEL_FIXUP_WINDOW: Duration = Duration::from_millis(64);
+/// stretched-text repairs keep running. A panel's content movie loads 240 to
+/// 870 ms after it is asked for, so the four 60 Hz ticks this used to be never
+/// reached it. The sweep runs every fourth HUD tick to keep the cost near what
+/// those four ticks used to be.
+const PANEL_FIXUP_PATIENCE: Duration = Duration::from_secs(4);
 
 /// SWTOR's HUD, playing.
 /// The panels that build a window of their own, and the event that opens each.
@@ -233,6 +236,8 @@ pub struct FlashHud {
     /// Until when panel-window reveal and stretched-text fixups keep running
     /// after entering `Stage::Ready`, opening a panel, or resizing.
     panel_fixup_until: Option<Instant>,
+    /// Ticks left before the next fixup sweep while the fixup is armed.
+    panel_fixup_cadence: u8,
     /// Which panel was last asked to open, and when, so the wait until its
     /// content is there can be logged.
     panel_open_at: Option<(&'static str, Instant)>,
@@ -458,6 +463,7 @@ impl FlashHud {
             width,
             height,
             panel_fixup_until: None,
+            panel_fixup_cadence: 0,
             panel_open_at: None,
             warming: None,
             fixup_draws: 0,
@@ -567,7 +573,18 @@ impl FlashHud {
             // be 133 ms instead of the 64 ms they were.
             if let Some(until) = self.panel_fixup_until {
                 if Instant::now() < until {
-                    if let Ok(mut player) = self.player.lock() {
+                    // One sweep every fourth HUD tick, so the longer wait costs
+                    // about what four 16 ms ticks used to.
+                    let sweep = if self.panel_fixup_cadence == 0 {
+                        self.panel_fixup_cadence = 3;
+                        true
+                    } else {
+                        self.panel_fixup_cadence -= 1;
+                        false
+                    };
+                    if sweep
+                        && let Ok(mut player) = self.player.lock()
+                    {
                         // The walk reports how many windows it just filled, so
                         // the wait from asking for a panel to having its
                         // content is logged rather than guessed.
@@ -576,17 +593,21 @@ impl FlashHud {
                             ruffle_core::external::fix_stretched_edit_texts(context);
                             filled
                         });
-                        if filled > 0
-                            && let Some((label, at)) = self.panel_open_at.take()
-                        {
-                            eprintln!(
-                                "SWTOR HUD filled the {label} window {:.0} ms after it was asked for",
-                                at.elapsed().as_secs_f32() * 1000.0
-                            );
+                        if filled > 0 {
+                            // A window that just filled can start a nested panel
+                            // loading, so give the sweep another stretch of time.
+                            self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_PATIENCE);
+                            if let Some((label, at)) = self.panel_open_at.take() {
+                                eprintln!(
+                                    "SWTOR HUD filled the {label} window {:.0} ms after it was asked for",
+                                    at.elapsed().as_secs_f32() * 1000.0
+                                );
+                            }
                         }
                     }
                 } else {
                     self.panel_fixup_until = None;
+                    self.panel_fixup_cadence = 0;
                 }
             }
             let pending_opts: Vec<_> =
@@ -1407,10 +1428,11 @@ impl FlashHud {
         }
     }
 
-    /// Keep the panel reveal and stretched-text repairs running for another
-    /// [`PANEL_FIXUP_WINDOW`], which is what four 60 Hz ticks used to be.
+    /// Keep the panel reveal and stretched-text repairs running until the
+    /// panel's content has had time to load, and sweep on the next tick.
     fn start_panel_fixup(&mut self) {
-        self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_WINDOW);
+        self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_PATIENCE);
+        self.panel_fixup_cadence = 0;
     }
 
     /// Whether this draw also repairs stretched panel text. The repair walks
