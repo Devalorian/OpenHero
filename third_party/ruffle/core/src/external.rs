@@ -1831,30 +1831,26 @@ pub fn sync_nameplate(
         );
     }
 
-    if prev_sel != selected || prev_hostile != hostile {
+    // Selection and reaction colour, once the plate's own clips exist (before
+    // `m_loaded` its arrow and name box are not there to take them), and
+    // again whenever they change. `setIsSelected` takes the movie's
+    // `NP_SELECTEDSTATE_*` (1 none, 2 the target) and shows the arrow only
+    // over the target; `setTextColor` (0..1 a channel) colours the name and
+    // bars: red for an enemy, green for anyone else.
+    let applied_k = AvmString::new_utf8(activation.gc(), "__oh_applied");
+    let applied = avm1_get_bool(&mut activation, np, "__oh_applied");
+    let loaded = avm1_get_bool(&mut activation, np, "m_loaded");
+    if loaded && (!applied || prev_sel != selected || prev_hostile != hostile) {
         let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
-        let _ = np.set(sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
-        let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
+        // `setIsSelected` does nothing when the state is already the one asked.
+        let _ = np.set(sel_k, Avm1Value::Undefined, &mut activation);
+        let set_sel_k = AvmString::new_utf8(activation.gc(), "setIsSelected");
         let _ = np.call_method(
-            upd_colors_k,
-            &[],
+            set_sel_k,
+            &[Avm1Value::Number(if selected { 2.0 } else { 1.0 })],
             &mut activation,
             crate::avm1::ExecutionReason::Special,
         );
-    }
-
-    // The reaction colour of the name and bars (`Nameplate.setTextColor`,
-    // 0..1 a channel): red for an enemy, green for anyone else.
-    let tint_k = AvmString::new_utf8(activation.gc(), "__oh_tint");
-    let tint = if hostile { "hostile" } else { "friendly" };
-    let tinted = np
-        .get(tint_k, &mut activation)
-        .ok()
-        .and_then(|v| v.coerce_to_string(&mut activation).ok())
-        .is_some_and(|s| s.to_utf8_lossy() == tint);
-    if !tinted {
         let (r, g, b) = if hostile {
             (1.0, 0.15, 0.15)
         } else {
@@ -1872,8 +1868,16 @@ pub fn sync_nameplate(
             &mut activation,
             crate::avm1::ExecutionReason::Special,
         );
-        let tint_s = AvmString::new_utf8(activation.gc(), tint);
-        let _ = np.set(tint_k, Avm1Value::String(tint_s), &mut activation);
+        let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
+        let _ = np.call_method(
+            upd_colors_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        let _ = np.set(applied_k, Avm1Value::Bool(true), &mut activation);
     }
 
     let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");

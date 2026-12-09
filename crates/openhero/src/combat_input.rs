@@ -1035,6 +1035,8 @@ pub(crate) fn click_target(
             }
         }
         Some(Pick::Npc(i)) => {
+            // As SWTOR: a click targets, a click on the target talks to it.
+            let again = left_clicked && g.picked_npc == Some(i);
             g.picked_npc = Some(i);
             g.soft.current = None;
             g.soft.locked = false;
@@ -1043,7 +1045,7 @@ pub(crate) fn click_target(
                 let line = format!("targeted {}", n.name);
                 g.log.push(line);
             }
-            if right_clicked {
+            if right_clicked || again {
                 g.interact = true;
             }
         }

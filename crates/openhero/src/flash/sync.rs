@@ -433,6 +433,13 @@ pub(super) fn sync_nameplates(
     // The player's view: portraits film with cameras of their own.
     cameras: Query<(&Camera, &GlobalTransform), With<viewer::MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    walk: Option<Res<viewer::Walk>>,
+    bodies: Query<(
+        &viewer_bodies::SkinnedBody,
+        &GlobalTransform,
+        &InheritedVisibility,
+    )>,
+    units: Query<(&viewer_bodies::Body, &InheritedVisibility)>,
 ) {
     if !overlay.shown {
         return;
@@ -457,14 +464,39 @@ pub(super) fn sync_nameplates(
     let cam_pos = cam_gt.translation();
     let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
     let max_dist = overlay.thread.nameplate_max_distance();
+    // A nameplate shows only while its character can be seen: none through
+    // a wall or the ground.
+    let seen = |head: Vec3| {
+        walk.as_deref().is_none_or(|w| {
+            let v = |p: Vec3| fmt_swtor::math::V3::new(p.x, p.y, p.z);
+            !w.collision.segment_blocked(v(cam_pos), v(head))
+        })
+    };
+    // Where each dressed area NPC stands, by its spawner name.
+    let standing: std::collections::HashMap<&str, (Vec3, f32)> = bodies
+        .iter()
+        .filter(|(_, _, shown)| shown.get())
+        .filter_map(|(skinned, at, _)| {
+            let (scale, _, feet) = at.to_scale_rotation_translation();
+            Some((skinned.spawner.as_deref()?, (feet, scale.y)))
+        })
+        .collect();
+    // The sim's units that have a body on show (the practice droids are
+    // units with none in most areas).
+    let embodied: std::collections::HashSet<play::EntityId> = units
+        .iter()
+        .filter(|(_, shown)| shown.get())
+        .map(|(body, _)| body.0)
+        .collect();
     let mut entries = Vec::new();
+    let mut plated = std::collections::HashSet::new();
     for u in &game.world.units {
-        if u.id == crate::PLAYER || !u.alive() {
+        if u.id == crate::PLAYER || !u.alive() || !embodied.contains(&u.id) {
             continue;
         }
         let head = crate::to_bevy(u.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
         let distance = cam_pos.distance(head);
-        if distance > max_dist {
+        if distance > max_dist || !seen(head) {
             continue;
         }
         let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
@@ -494,9 +526,19 @@ pub(super) fn sync_nameplates(
         let Some(name) = npc.screen_name.as_deref() else {
             continue;
         };
-        let head = crate::to_bevy(npc.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
+        // Over the body where one is dressed and shown: a spawner with none
+        // in the scene (another story phase, one not streamed in yet) gets
+        // no nameplate.
+        let Some(&(feet, scale)) = standing.get(npc.name.as_str()) else {
+            continue;
+        };
+        // Two spawners of one NPC (a story's and the area's) stand as one body.
+        if !plated.insert(npc.name.as_str()) {
+            continue;
+        }
+        let head = feet + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT * scale;
         let distance = cam_pos.distance(head);
-        if distance > max_dist {
+        if distance > max_dist || !seen(head) {
             continue;
         }
         let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
