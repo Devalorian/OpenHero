@@ -443,6 +443,7 @@ impl Overlay {
             size,
             pending_resize: None,
             sent: Feed::default(),
+            nameplates: Vec::new(),
             shown: false,
             nameplates_shown: false,
             reported: false,

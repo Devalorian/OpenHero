@@ -529,14 +529,31 @@ pub(crate) fn unit_name(
     u: &sim::Unit,
     foes: &std::collections::HashMap<EntityId, String>,
 ) -> String {
+    let mut out = String::new();
+    write_unit_name(&mut out, u, foes);
+    out
+}
+
+/// [`unit_name`] written into a string the caller keeps, so a caller that asks
+/// for the same name every frame allocates nothing.
+pub(crate) fn write_unit_name(
+    out: &mut String,
+    u: &sim::Unit,
+    foes: &std::collections::HashMap<EntityId, String>,
+) {
+    use std::fmt::Write as _;
+    out.clear();
     if u.id == PLAYER {
-        crate::story::toon_name().unwrap_or_else(|| "You".into())
+        match crate::story::toon_name() {
+            Some(name) => out.push_str(&name),
+            None => out.push_str("You"),
+        }
     } else if let Some(name) = foes.get(&u.id) {
-        name.clone()
+        out.push_str(name);
     } else if u.hostile {
-        format!("Practice droid #{}", u.id.0)
+        let _ = write!(out, "Practice droid #{}", u.id.0);
     } else {
-        format!("Unit #{}", u.id.0)
+        let _ = write!(out, "Unit #{}", u.id.0);
     }
 }
 

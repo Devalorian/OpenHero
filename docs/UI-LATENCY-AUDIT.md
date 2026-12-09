@@ -26,11 +26,14 @@ Branch `feat/ui-latency`, in the `OpenHero-ui-latency` worktree, implements the 
 | `UI-05` | Landed. The dock is read when something opens, closes, moves or resizes, plus every 150 ms, and a drawn frame carries that snapshot instead of a fresh stage walk. |
 | `UI-06` | Landed as a throttle, not a removal. The repair runs on every fourth draw, because a panel's content movie can finish loading well after the four-tick window in `advance()`; a later fix exists for exactly that case. |
 | `UI-10` | Landed. The Bevy HUD model is not built while SWTOR's HUD covers the window and no menu, picker, creator, conversation or defeat panel is up. The reticle is still updated. |
-| `UI-04`, `UI-07`..`UI-09`, `UI-11`..`UI-14`, `UI-16`..`UI-19` | Open. |
+| `UI-11` | Landed. `send` reads the last feed where it stands and writes the new one into it field by field, so the strings and vectors it already holds are kept. The two full copies of the feed per changed frame are gone, and a frame where only health moved allocates nothing. |
+| `UI-13` | Landed. The plate list is rewritten in place and sent only when something on screen changed. Screen positions are quantized to whole pixels, health to whole percent and distance to 5 cm, and the name buffer and one shared name string are reused. An unchanged list no longer reaches the movie, so it no longer writes every property and draws itself again. |
+| `UI-14` | Landed as a redraw limit, not as a GPU crop. The minimap is redrawn when the player has moved one of its texels or turned by a degree, rather than 5 cm or half a degree, and vertical movement no longer counts as movement. |
+| `UI-04`, `UI-07`..`UI-09`, `UI-12`, `UI-16`..`UI-19` | Open. |
 
 The input-to-pixels time is now measured rather than derived. `HudThread::note_input` records when a click, key or wheel turn is sent, the HUD thread times the frame drawn in answer to it, and every frame carries its own `drawn_at` so the host can report how old it was when it took it. The 15 second log line reports both numbers.
 
-Verification on this branch: the release build compiles with no warnings. No runtime test was run, so the numbers that log line prints have not been observed yet.
+Verification on this branch: the release build compiles with no warnings, and the first commit was run on screen and confirmed working. The three per-frame cuts (`UI-11`, `UI-13`, `UI-14`) have only been compiled. No profiler run has been made, so their size in milliseconds is still unmeasured, and the nameplate and minimap changes need a check on screen.
 
 ## 1. The two measurements this audit rests on
 
