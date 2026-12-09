@@ -1557,6 +1557,86 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // Threat test steps. `level:12`: the player fights at that level
+        // (its kit and health follow).
+        "level" => {
+            if let (Some(g), Ok(level)) = (game.as_mut(), arg.trim().parse::<u8>()) {
+                g.player_level = level.max(1);
+            }
+            *until = now + 1.0;
+        }
+        // `nearest`: targets the closest living enemy, as Tab does.
+        "nearest" => {
+            if let Some(g) = game.as_mut() {
+                let me = g.world.unit(crate::PLAYER).map(|u| u.position);
+                let foe = me.and_then(|at| {
+                    g.world
+                        .units
+                        .iter()
+                        .filter(|u| u.hostile && u.alive() && u.brain.is_some())
+                        .min_by_key(|u| {
+                            let d = [
+                                u.position[0] - at[0],
+                                u.position[1] - at[1],
+                                u.position[2] - at[2],
+                            ];
+                            d.iter().map(|c| i64::from(*c).pow(2)).sum::<i64>()
+                        })
+                        .map(|u| u.id)
+                });
+                eprintln!("nearest enemy: {:?}", foe.map(|f| f.0));
+                if let Some(me) = g.world.units.iter_mut().find(|u| u.id == crate::PLAYER) {
+                    me.target = foe;
+                }
+                g.queued.push(play::Intent::SetTarget(foe));
+            }
+            *until = now + 0.5;
+        }
+        // `ally`: a friendly fighter beside the player, a copy of the
+        // player's target (its attacks and damage, with a hundred times its
+        // health), that fights that target. A stand-in for a companion.
+        "ally" => {
+            if let Some(g) = game.as_mut() {
+                spawn_ally(&mut g.world);
+            }
+            *until = now + 0.5;
+        }
+        // `allytaunt`: the ally uses the player's taunt on its target.
+        "allytaunt" => {
+            if let Some(g) = game.as_mut() {
+                let taunt = g
+                    .bar
+                    .iter()
+                    .copied()
+                    .find(|id| g.world.ability(*id).is_some_and(|d| d.taunt));
+                let target = g.world.unit(ALLY).and_then(|u| u.target);
+                if let (Some(taunt), Some(target)) = (taunt, target) {
+                    let used = g.world.use_ability(ALLY, taunt, play::Aim::Target(target));
+                    eprintln!("ally taunts #{}: {used:?}", target.0);
+                }
+            }
+            *until = now + 0.5;
+        }
+        // `cast:taunt`: the player uses the bar ability whose name holds
+        // the text on their target.
+        "cast" => {
+            if let Some(g) = game.as_mut() {
+                let want = arg.trim().to_ascii_lowercase();
+                let ability = g.bar.iter().copied().find(|id| {
+                    crate::armory::name_of(*id)
+                        .to_ascii_lowercase()
+                        .contains(&want)
+                });
+                let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
+                if let (Some(ability), Some(target)) = (ability, target) {
+                    g.queued.push(play::Intent::Use {
+                        ability,
+                        aim: play::Aim::Target(target),
+                    });
+                }
+            }
+            *until = now + 0.5;
+        }
         "taxi" => {
             match arg.split_once(':') {
                 Some(("pick", n)) => {
@@ -1806,4 +1886,49 @@ pub(crate) fn logout_after(mut commands: Commands, time: Res<Time>, mut done: Lo
         *done = true;
         commands.insert_resource(BackToSelect);
     }
+}
+
+/// The `ally` script step's unit.
+const ALLY: play::EntityId = play::EntityId(9_001);
+
+/// A friendly copy of the player's target beside the player, fighting it:
+/// the threat test's second foe for an enemy to choose between. The target
+/// gets twenty times its health for the test.
+fn spawn_ally(w: &mut sim::World) {
+    let Some(me) = w.unit(crate::PLAYER) else {
+        return;
+    };
+    let (position, target) = (me.position, me.target);
+    let Some(foe) = target
+        .and_then(|t| w.unit(t))
+        .filter(|u| u.hostile && u.brain.is_some())
+    else {
+        eprintln!("ally: target an enemy first");
+        return;
+    };
+    let mut ally = foe.clone();
+    ally.id = ALLY;
+    ally.hostile = false;
+    ally.position = [position[0] + 150, position[1], position[2]];
+    ally.max_hp = foe.max_hp * 100;
+    ally.hp = ally.max_hp;
+    ally.target = target;
+    if let Some(brain) = &mut ally.brain {
+        brain.home = ally.position;
+        brain.threat.clear();
+        brain.forced = None;
+        brain.aggro_group = None;
+        brain.ready_at = 0;
+    }
+    // The foe gets twenty times its health, so the fight lasts long enough
+    // for threat to build up.
+    if let Some(t) = target
+        && let Some(foe) = w.units.iter_mut().find(|u| u.id == t)
+    {
+        foe.max_hp *= 20;
+        foe.hp = foe.max_hp;
+    }
+    w.units.retain(|u| u.id != ALLY);
+    w.units.push(ally);
+    eprintln!("ally #{} fights #{}", ALLY.0, target.map_or(0, |t| t.0));
 }
