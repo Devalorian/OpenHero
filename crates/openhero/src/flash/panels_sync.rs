@@ -287,6 +287,20 @@ pub(super) fn sync_panels(
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
+    // Seed the starter gear as soon as the install and catalog can answer, so
+    // the first panel that opens already finds its data. This runs while the
+    // HUD is still loading, and the gear icons are resolved once and kept.
+    if let (Some(inst), Some(cat)) = (
+        install.as_deref().map(|i| &*i.0),
+        catalog.as_deref().map(|c| &*c.0),
+    ) {
+        inventory.ensure_seeded(
+            game.menu.gameplay.loadout_name(),
+            overlay.player_level.max(1),
+            Some(inst),
+            Some(cat),
+        );
+    }
     if !overlay.shown {
         // Nothing to fill yet, but a panel the player asked for still opens.
         overlay.flush_panel_events();
