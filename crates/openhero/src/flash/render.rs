@@ -255,8 +255,8 @@ pub(super) fn start(
         shared,
     );
     prime(&thread, &game);
-    let image = images.add(blank(size.0, size.1));
-    let nameplates_image = images.add(blank(size.0, size.1));
+    let image = images.add(blank(size.0, size.1, !using_shared_gpu));
+    let nameplates_image = images.add(blank(size.0, size.1, !using_shared_gpu));
     if using_shared_gpu && let Ok(mut guard) = gpu_bridge.0.lock() {
         guard.active = true;
         guard.image_id = Some(image.id());
@@ -309,7 +309,15 @@ pub(super) fn start(
 /// there reaches the world.
 pub(super) const SOLID_ALPHA: u8 = 16;
 
-pub(super) fn blank(width: u32, height: u32) -> Image {
+/// An empty HUD image. `keep_pixels` says whether the CPU copy is needed: on
+/// the shared GPU path nothing reads it back, so dropping it releases 33 MB
+/// for every full-window image at 4K.
+pub(super) fn blank(width: u32, height: u32, keep_pixels: bool) -> Image {
+    let usage = if keep_pixels {
+        RenderAssetUsages::default()
+    } else {
+        RenderAssetUsages::RENDER_WORLD
+    };
     let mut image = Image::new(
         Extent3d {
             width,
@@ -319,7 +327,7 @@ pub(super) fn blank(width: u32, height: u32) -> Image {
         TextureDimension::D2,
         vec![0; (width * height * 4) as usize],
         TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
+        usage,
     );
     // The HUD image is also the blit's target, so the HUD thread draws into
     // it directly instead of into a texture that is copied here.
@@ -408,7 +416,7 @@ pub(super) fn show(
             // old texture and is dropped; the next publish draws into the new
             // one.
             if !fits {
-                let _ = images.insert(&handle, blank(w, h));
+                let _ = images.insert(&handle, blank(w, h, false));
             }
             if let Ok(mut guard) = gpu_bridge.0.lock() {
                 guard.pending_frame = Some(frame);
@@ -425,7 +433,7 @@ pub(super) fn show(
                 .get(&handle)
                 .is_some_and(|i| i.width() == w && i.height() == h);
             if !fits {
-                let _ = images.insert(&handle, blank(w, h));
+                let _ = images.insert(&handle, blank(w, h, false));
             }
             if let Ok(mut guard) = gpu_bridge.0.lock() {
                 guard.pending_nameplates_frame = Some(np_frame);
@@ -436,7 +444,7 @@ pub(super) fn show(
     }
     if let Some(np_frame) = overlay.thread.take_nameplates_frame() {
         let handle = overlay.nameplates_image.clone();
-        let mut image = blank(np_frame.width, np_frame.height);
+        let mut image = blank(np_frame.width, np_frame.height, true);
         image.data = Some(np_frame.rgba);
         let _ = images.insert(&handle, image);
         overlay.nameplates_shown = true;
@@ -457,7 +465,7 @@ pub(super) fn show(
             overlay.thread.recycle_buffer(old);
         }
     } else {
-        let mut image = blank(frame.width, frame.height);
+        let mut image = blank(frame.width, frame.height, true);
         image.data = Some(frame.rgba);
         let _ = images.insert(&handle, image);
     }
