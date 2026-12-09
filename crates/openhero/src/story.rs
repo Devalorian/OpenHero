@@ -528,6 +528,24 @@ pub(crate) fn follow_conversations(
 ) {
     let install = shared_install.as_deref().map(|s| s.0.clone());
     let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
+    // The nodes a conversation passed through in the frame it closed (a
+    // fight's silent last nodes) still do what they do, first.
+    let tail = std::mem::take(&mut game.talk_tail);
+    if !tail.is_empty() {
+        for n in &tail {
+            info!("story: node {} as the conversation closed", n.id);
+        }
+        let nodes: Vec<fmt_swtor::cnv::Node> =
+            tail.into_iter().filter(story::node_matters).collect();
+        apply_nodes(
+            &mut game,
+            &nodes,
+            &mut index,
+            &mut stories,
+            install.as_ref(),
+            catalog.as_ref(),
+        );
+    }
     let Some(talk) = game.talk.as_mut() else {
         // Left part way: not spoken to, and a story intro starts over the
         // next time.
@@ -588,11 +606,31 @@ pub(crate) fn follow_conversations(
         .filter_map(|id| talk.walk.conversation.node(*id).cloned())
         .filter(story::node_matters)
         .collect();
+    apply_nodes(
+        &mut game,
+        &nodes,
+        &mut index,
+        &mut stories,
+        install.as_ref(),
+        catalog.as_ref(),
+    );
+}
+
+/// Applies what conversation nodes do to the quest log, and says so in
+/// the log.
+fn apply_nodes(
+    game: &mut Game,
+    nodes: &[fmt_swtor::cnv::Node],
+    index: &mut QuestIndex,
+    stories: &mut StoryIndex,
+    install: Option<&Arc<tor_vfs::Install>>,
+    catalog: Option<&Arc<swtor_world::catalog::PrototypeCatalog>>,
+) {
     if nodes.is_empty() {
         return;
     }
     if index.missions.is_none()
-        && let (Some(install), Some(catalog)) = (&install, &catalog)
+        && let (Some(install), Some(catalog)) = (install, catalog)
     {
         index.start(install.clone(), catalog.clone());
     }
@@ -602,7 +640,7 @@ pub(crate) fn follow_conversations(
     let mut lines = vec![];
     let mut done = vec![];
     let alignment_before = game.world.quests.alignment();
-    for node in &nodes {
+    for node in nodes {
         for event in story::apply_node(missions, &mut game.world.quests, node) {
             let title = |q: u64| {
                 missions
@@ -655,7 +693,7 @@ pub(crate) fn follow_conversations(
         }
     }
     if !done.is_empty() {
-        if let (Some(install), Some(catalog)) = (&install, &catalog) {
+        if let (Some(install), Some(catalog)) = (install, catalog) {
             stories.start(install.clone(), catalog.clone());
         }
         if let Some(story) = stories.story() {
@@ -677,7 +715,7 @@ pub(crate) fn follow_conversations(
         info!("story: {line}");
     }
     game.log.extend(lines);
-    save_quests(&mut game);
+    save_quests(game);
 }
 
 /// The first line of a mission's step, or "(no line)".
