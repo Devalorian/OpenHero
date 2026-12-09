@@ -416,6 +416,7 @@ pub fn open_conversation_with(
                 }
             };
             let mut walk = viewer::talk::Walk::new(c.clone(), id);
+            walk.know(&game.world.quests);
             walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
                 walk,

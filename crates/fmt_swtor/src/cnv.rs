@@ -850,12 +850,7 @@ impl Conversation {
     ) -> Option<&Node> {
         let term = |r: u64| value(r).or_else(|| self.sets_variable(r).then_some(0));
         let truth = |n: &Node| eval_condition(&n.condition, &term);
-        let by_choice = |n: &Node| {
-            truth(n) == Truth::True
-                && n.condition
-                    .iter()
-                    .any(|&r| r > 0xfff && player_term(r, "", false).is_none() && term(r).is_some())
-        };
+        let by_choice = |n: &Node| decided_by_choice(n, &term);
         let holds = |q: &QuestCondition| match (quest_states(q.quest), q.steps.is_empty()) {
             (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
             // A quest the player hasn't taken is in its first step's
@@ -890,6 +885,37 @@ impl Conversation {
                     .or_else(|| starts.iter().find(plain))
             })
             .copied()
+    }
+
+    /// The same weighing as [`Self::start_with`], for the branches a node
+    /// leads to. A branch whose condition is false for this character is
+    /// dropped; unless the branches are the player's own replies (`wheel`,
+    /// which keep their order), one made true by a saved choice comes before
+    /// those resting on unknowns, so the game takes it: after the peaceful
+    /// ending, Ranna's "Maybe that's for the best" over the killed-pilgrims
+    /// line. If every branch is false, all are kept, so a conversation never
+    /// stalls.
+    pub fn weigh_branches<'a>(
+        &self,
+        branches: Vec<&'a Node>,
+        value: &dyn Fn(u64) -> Option<i64>,
+        wheel: bool,
+    ) -> Vec<&'a Node> {
+        let term = |r: u64| value(r).or_else(|| self.sets_variable(r).then_some(0));
+        let open: Vec<&Node> = branches
+            .iter()
+            .copied()
+            .filter(|n| eval_condition(&n.condition, &term) != Truth::False)
+            .collect();
+        if open.is_empty() {
+            return branches;
+        }
+        if wheel {
+            return open;
+        }
+        let (chosen, rest): (Vec<&Node>, Vec<&Node>) =
+            open.into_iter().partition(|n| decided_by_choice(n, &term));
+        chosen.into_iter().chain(rest).collect()
     }
 
     /// Follow-on numbers that reach no node, even through link nodes.
@@ -1150,6 +1176,16 @@ pub fn player_term(reference: u64, class: &str, female: bool) -> Option<i64> {
         SOLO_REF => Some(1),
         _ => None,
     }
+}
+
+/// Whether `n`'s condition holds because of something the character
+/// decided: it is true, and it reads a quest variable whose value is known
+/// (not a class, gender or group term).
+fn decided_by_choice(n: &Node, term: &dyn Fn(u64) -> Option<i64>) -> bool {
+    eval_condition(&n.condition, term) == Truth::True
+        && n.condition
+            .iter()
+            .any(|&r| r > 0xfff && player_term(r, "", false).is_none() && term(r).is_some())
 }
 
 /// Evaluates a compiled condition ([`FULL_CONDITION_STREAM`]), postfix.
@@ -2210,6 +2246,46 @@ mod tests {
         assert_eq!(pick(&[(VAR_CE, 1)]), Some(67));
         // Without the player's terms everything rests on unknowns: root order.
         assert_eq!(c.start(&states).map(|n| n.id), Some(68));
+    }
+
+    #[test]
+    fn a_saved_choice_picks_the_game_branch_and_leaves_the_wheel_in_order() {
+        const VAR_CD: u64 = 0xa9cb_998f_eba9_00cd;
+        const VAR_CE: u64 = 0xa9cb_998f_eba9_00ce;
+        // T7's node 17 leads to 24 (pilgrims killed) or 18 (dealt peacefully).
+        let branch = |id: i64, var: u64| Node {
+            id,
+            speaker: Some(7),
+            line: Some((String::new(), id as u64)),
+            condition: vec![1, 1, 1, var, 1, 11, 8, 8, 8],
+            ..Node::default()
+        };
+        let (killed, peaceful) = (branch(24, VAR_CD), branch(18, VAR_CE));
+        let c = Conversation::default();
+        let ids = |v: Vec<&Node>| v.iter().map(|n| n.id).collect::<Vec<_>>();
+        let saved = |r: u64| (r == VAR_CE).then_some(1);
+        let nothing = |_: u64| None;
+        // Nothing saved: both rest on unknowns and keep their order.
+        assert_eq!(
+            ids(c.weigh_branches(vec![&killed, &peaceful], &nothing, false)),
+            [24, 18]
+        );
+        // The peaceful choice saved: its branch goes first.
+        assert_eq!(
+            ids(c.weigh_branches(vec![&killed, &peaceful], &saved, false)),
+            [18, 24]
+        );
+        // A branch the saved state rules out is dropped.
+        let none_killed = |r: u64| (r == VAR_CD).then_some(0);
+        assert_eq!(
+            ids(c.weigh_branches(vec![&killed, &peaceful], &none_killed, false)),
+            [18]
+        );
+        // The player's replies keep their wheel order.
+        assert_eq!(
+            ids(c.weigh_branches(vec![&killed, &peaceful], &saved, true)),
+            [24, 18]
+        );
     }
 
     #[test]

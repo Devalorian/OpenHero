@@ -72,6 +72,10 @@ pub struct Walk {
     /// (`fmt_swtor::cnv::Node::grants`, `ends`, `action`), silent routing
     /// nodes too.
     pub entered: Vec<i64>,
+    /// The quest variables this character has, as far as the walk knows:
+    /// the saved ones it started with ([`Walk::know`]) and what the nodes it
+    /// has entered set since. Branches are weighed against them.
+    pub known: HashMap<u64, i64>,
 }
 
 /// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
@@ -103,10 +107,44 @@ pub fn wheel_text(line: &str) -> String {
 
 impl Walk {
     pub fn new(conversation: Conversation, start: i64) -> Walk {
-        Walk {
+        let mut walk = Walk {
             conversation,
             at: Some(start),
             entered: vec![start],
+            known: HashMap::new(),
+        };
+        walk.note_action(start);
+        walk
+    }
+
+    /// Takes in the quest variables `log` holds for every variable this
+    /// conversation's conditions read, so its branches follow the choices
+    /// the character saved.
+    pub fn know(&mut self, log: &sim::quests::Log) {
+        let read: Vec<u64> = self
+            .conversation
+            .nodes
+            .iter()
+            .flat_map(|n| n.condition.iter().copied())
+            .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
+            .collect();
+        for r in read {
+            if let Some(v) = log.variable(quest_of_variable(r), r) {
+                self.known.insert(r, v);
+            }
+        }
+    }
+
+    /// What entering node `id` sets, as the game will save it.
+    fn note_action(&mut self, id: i64) {
+        let Some((_, expression)) = self.conversation.node(id).and_then(|n| n.action.clone())
+        else {
+            return;
+        };
+        if let Some(&variable) = expression.first() {
+            let before = self.known.get(&variable).copied().unwrap_or(0);
+            let after = crate::story::expression_result(&expression, before);
+            self.known.insert(variable, after);
         }
     }
 
@@ -114,6 +152,7 @@ impl Walk {
     fn go(&mut self, id: Option<i64>) {
         if let Some(id) = id {
             self.entered.push(id);
+            self.note_action(id);
         }
         self.at = id;
     }
@@ -152,7 +191,16 @@ impl Walk {
             .copied()
             .filter(|n| n.allows(class, female))
             .collect();
-        if filtered.is_empty() { all } else { filtered }
+        let allowed = if filtered.is_empty() { all } else { filtered };
+        // The player's replies keep their order on the wheel; the game's
+        // own branches go to the one the character's choices decide.
+        let wheel = allowed
+            .iter()
+            .any(|n| n.speaker.is_none() && n.line.is_some());
+        let value = |r: u64| {
+            fmt_swtor::cnv::player_term(r, class, female).or_else(|| self.known.get(&r).copied())
+        };
+        self.conversation.weigh_branches(allowed, &value, wheel)
     }
 
     /// Whether the player must pick a response on the dialogue wheel for
@@ -1289,6 +1337,65 @@ mod tests {
             Some(2),
             "step 2 opens the main node"
         );
+    }
+
+    #[test]
+    fn the_game_branch_follows_the_choice_the_walk_saw_or_the_log_saved() {
+        const VAR_CD: u64 = 0xa9cb_998f_eba9_00cd;
+        const VAR_CE: u64 = 0xa9cb_998f_eba9_00ce;
+        let quest = 0xe000_a9cb_998f_eba9;
+        let npc = Some(0xe000_0000_0000_0007);
+        let line = |id: i64| Some((String::new(), id as u64));
+        let branch = |id: i64, var: u64| Node {
+            id,
+            speaker: npc,
+            line: line(id),
+            condition: vec![1, 1, 1, var, 1, 11, 8, 8, 8],
+            ..Default::default()
+        };
+        // 1 sets 0xce (Ranna's "Go in peace" outcome) and leads to 2, which
+        // branches to 24 (pilgrims killed) or 18 (dealt peacefully).
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2],
+                    speaker: npc,
+                    line: line(1),
+                    action: Some((quest, vec![VAR_CE, 1, 11])),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    next: vec![24, 18],
+                    speaker: npc,
+                    line: line(2),
+                    ..Default::default()
+                },
+                branch(24, VAR_CD),
+                branch(18, VAR_CE),
+            ],
+            root: vec![1, 2],
+            ..Default::default()
+        };
+        // In the same conversation: entering node 1 counts.
+        let mut w = Walk::new(conv.clone(), 1);
+        assert!(w.pick_for("jedi_knight", false, 0));
+        let first = |w: &Walk| w.options_for("jedi_knight", false)[0].id;
+        assert_eq!(
+            first(&w),
+            18,
+            "the peaceful branch after the peaceful choice"
+        );
+        // Another conversation later: the saved variable counts.
+        let mut log = sim::quests::Log::default();
+        let mut later = Walk::new(conv.clone(), 2);
+        later.know(&log);
+        assert_eq!(first(&later), 24, "nothing saved: the data's order");
+        log.set_variable(quest, VAR_CE, 1);
+        let mut later = Walk::new(conv, 2);
+        later.know(&log);
+        assert_eq!(first(&later), 18, "saved: the peaceful branch");
     }
 
     fn talk() -> Conversation {
