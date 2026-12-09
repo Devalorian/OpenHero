@@ -241,7 +241,17 @@ pub(super) fn pointer(
                     .is_some_and(|&a| a >= SOLID_ALPHA)
         })
     };
-    let over = solid || o.held;
+    let mut over = solid || o.held;
+    // A press is decided by the movie's own pick, asked at the moment of the
+    // press. The cached answer is one frame old, and that frame is the one a
+    // window opened on, so a click just after an open used to fall through
+    // to the world.
+    let pressing = mouse.just_pressed(MouseButton::Left)
+        || mouse.just_pressed(MouseButton::Right)
+        || mouse.just_pressed(MouseButton::Middle);
+    if pressing && !o.held {
+        over = o.thread.hits_stage();
+    }
     for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
         if over && mouse.just_pressed(button) {
             o.thread.mouse(flash_hud::Mouse::Down { x, y, right });

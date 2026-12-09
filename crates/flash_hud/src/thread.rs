@@ -62,6 +62,9 @@ enum Command {
         Option<String>,
         std::sync::mpsc::SyncSender<Vec<crate::UiElement>>,
     ),
+    /// Ask whether the movie's pick has the cursor over something it draws,
+    /// before a press is sent.
+    HitsStage(std::sync::mpsc::SyncSender<bool>),
     ChangeRoot(&'static str),
     Call(String, String, Vec<Value>),
     Stop,
@@ -121,6 +124,12 @@ const TICK_GAP_MAX: Duration = Duration::from_millis(250);
 fn next_tick_gap(movie: Duration) -> Duration {
     movie.clamp(TICK_GAP_MIN, TICK_GAP_MAX)
 }
+
+/// How long a press waits for the movie's own pick before it falls back to
+/// the cached answer. The HUD thread is normally waiting on its channel, so
+/// the answer comes back well inside a millisecond; only a draw in progress
+/// takes longer, and then the press uses the last frame's answer.
+const PRESS_PICK_WAIT: Duration = Duration::from_millis(2);
 
 impl HudThread {
     /// Start the HUD. `open` runs on the new thread and opens the install
@@ -287,6 +296,18 @@ impl HudThread {
     /// Whether the last mouse position hit a visible Flash HUD element.
     pub fn cursor_over(&self) -> bool {
         self.cursor_over.load(Ordering::Relaxed)
+    }
+
+    /// Whether the movie's own pick has the cursor over something it draws,
+    /// asked now. The cached answer in [`HudThread::cursor_over`] is a frame
+    /// old, and that frame is the one a window opened on.
+    pub fn hits_stage(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self.commands.send(Command::HitsStage(tx)).is_err() {
+            return self.cursor_over();
+        }
+        rx.recv_timeout(PRESS_PICK_WAIT)
+            .unwrap_or_else(|_| self.cursor_over())
     }
 
     /// Take the newest GPU-resident frame drawn by Ruffle, if any.
@@ -741,6 +762,11 @@ fn run(
                 Ok(Command::Inspect(filter, tx)) => {
                     let items = hud.inspect_ui(filter.as_deref());
                     let _ = tx.send(items);
+                }
+                Ok(Command::HitsStage(tx)) => {
+                    let hits = hud.mouse_hits_stage();
+                    cursor_over.store(hits, Ordering::Relaxed);
+                    let _ = tx.send(hits);
                 }
                 Ok(Command::Call(path, method, args)) => {
                     hud.call(&path, &method, args);
