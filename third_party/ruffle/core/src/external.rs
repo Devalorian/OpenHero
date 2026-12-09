@@ -3444,6 +3444,19 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                         let new_scale_x = old_scale_x / ratio;
                         dobj.set_scale_x(crate::types::Percent::from_unit(new_scale_x));
                         let pad = 8.0;
+                        // The glyphs keep their own width at 1:1, so the box
+                        // must still hold the whole line: a box sized to the
+                        // text under the old squeeze (SWTOR's tab labels,
+                        // `_width = textWidth + 5`) would cut its last
+                        // letters. (OpenHero patch.)
+                        let (measured_w, _) = et.measure_text(context);
+                        let needed = if et.is_multiline() || et.is_word_wrap() {
+                            0.0
+                        } else {
+                            measured_w.to_pixels() + 5.0
+                        };
+                        let new_w = (local_w * ratio + pad).max(needed);
+                        let extra = new_w - local_w * ratio;
                         let old_x = dobj.x().to_pixels();
                         let x_shift = if x_min.abs() > 1.0 {
                             x_min * old_scale_x * (1.0 - 1.0 / ratio)
@@ -3451,12 +3464,12 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                             0.0
                         };
                         let align_shift = match align {
-                            Some(swf::TextAlign::Center) => -(pad * 0.5) * new_scale_x,
-                            Some(swf::TextAlign::Right) => -pad * new_scale_x,
+                            Some(swf::TextAlign::Center) => -(extra * 0.5) * new_scale_x,
+                            Some(swf::TextAlign::Right) => -extra * new_scale_x,
                             _ => 0.0,
                         };
                         dobj.set_x(swf::Twips::from_pixels(old_x + x_shift + align_shift));
-                        et.set_width(context, local_w * ratio + pad);
+                        et.set_width(context, new_w);
                     }
                 } else if !et.is_editable()
                     && !et.is_multiline()

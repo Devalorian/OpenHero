@@ -2377,6 +2377,15 @@ pub(crate) fn step(
             d.return_to = center;
         }
         if sim::defeat::tick_choice(&mut g.world, &mut g.defeat, choice) {
+            // The walk already followed the sim this tick, so the capsule
+            // goes to the way back here, or the next tick would pull the
+            // player back to where they fell.
+            if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
+                walk.motion = viewer::collision::Motion {
+                    feet: bevy_to_area(to_bevy(at)),
+                    ..Default::default()
+                };
+            }
             g.log.push(match choice {
                 Some(sim::defeat::Choice::Here) => "you revived where you fell".to_string(),
                 _ => "you came back at the medical center".to_string(),
