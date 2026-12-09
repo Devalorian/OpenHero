@@ -1790,6 +1790,37 @@ pub(crate) fn autoplay(g: &mut Game, locked: bool) {
     }
 }
 
+/// How long a defeated practice-arena foe stays down before it comes back.
+pub(crate) const PRACTICE_RESPAWN_MS: u64 = 5_000;
+
+/// How long after its death a world mob encounter's foe comes back at its
+/// post. The game keeps this on its servers: a tuned estimate, not data.
+pub(crate) const WORLD_MOB_RESPAWN_MS: u64 = 180_000;
+
+/// How long a corpse with nothing to loot stays before it goes (estimate).
+pub(crate) const CORPSE_UNLOOTED_MS: u64 = 30_000;
+
+/// How long a looted corpse takes to fade away (estimate; nothing can be
+/// looted yet, so corpses take the [`CORPSE_UNLOOTED_MS`] path).
+#[allow(dead_code)]
+pub(crate) const CORPSE_LOOTED_FADE_MS: u64 = 2_000;
+
+/// When a foe that died comes back, if ever: soon in the practice arena;
+/// in an area only a world mob encounter's foe, after its respawn time. A
+/// dynamic event's foe (or one without an encounter) stays gone.
+pub(crate) fn respawn_delay_ms(in_area: bool, world_mob: bool) -> Option<u64> {
+    match (in_area, world_mob) {
+        (false, _) => Some(PRACTICE_RESPAWN_MS),
+        (true, true) => Some(WORLD_MOB_RESPAWN_MS),
+        (true, false) => None,
+    }
+}
+
+/// Whether a dead foe's body has gone: its corpse lingers a while first.
+pub(crate) fn corpse_gone(died_at: Option<u64>, now: u64) -> bool {
+    died_at.is_some_and(|at| now >= at + CORPSE_UNLOOTED_MS)
+}
+
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
@@ -1806,6 +1837,7 @@ pub(crate) fn step(
     mut index: ResMut<QuestIndex>,
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    area_play: Option<Res<AreaPlay>>,
 ) {
     if pending.is_some() {
         return;
@@ -2280,7 +2312,11 @@ pub(crate) fn step(
                     // and the way in, rather than the practice respawn.
                     g.defeat = Some(sim::defeat::Defeat::start(PLAYER, now, g.return_to));
                 } else {
-                    g.respawn.push((who, now + 5_000));
+                    let world_mob = g.foe_respawns.get(&who).copied().unwrap_or(false);
+                    if let Some(delay) = respawn_delay_ms(area_play.is_some(), world_mob) {
+                        g.respawn.push((who, now + delay));
+                    }
+                    g.foe_died_at.insert(who, now);
                 }
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
@@ -2320,15 +2356,26 @@ pub(crate) fn step(
     }
     let keep = g.log.len().saturating_sub(6);
     g.log.drain(..keep);
-    let due: Vec<EntityId> = g
-        .respawn
+    revive_due(&mut g.world, &mut g.respawn, &mut g.foe_died_at, now);
+}
+
+/// Brings back every defeated foe whose time has come, at full health at its
+/// post; the others stay down.
+pub(crate) fn revive_due(
+    world: &mut sim::World,
+    respawn: &mut Vec<(EntityId, u64)>,
+    died_at: &mut std::collections::HashMap<EntityId, u64>,
+    now: u64,
+) {
+    let due: Vec<EntityId> = respawn
         .iter()
         .filter(|(_, at)| *at <= now)
         .map(|(w, _)| *w)
         .collect();
-    g.respawn.retain(|(_, at)| *at > now);
+    respawn.retain(|(_, at)| *at > now);
     for who in due {
-        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == who) {
+        died_at.remove(&who);
+        if let Some(u) = world.units.iter_mut().find(|u| u.id == who) {
             u.hp = u.max_hp;
             u.target = None;
             u.blocking = false;
@@ -2472,7 +2519,8 @@ pub(crate) fn sync(
         // In first person the player's own body is in the camera's way. A
         // dressed body stays on show while dead, so its death clip and pose
         // can be seen; the shapes vanish as before.
-        let shown = u.alive() || skinned.is_some();
+        let shown = (u.alive() || skinned.is_some())
+            && (u.alive() || !corpse_gone(g.foe_died_at.get(&u.id).copied(), g.world.now));
         // SWTOR's creator shows no one on its Allegiance page.
         let off_stage = u.id == PLAYER
             && creating
@@ -2559,5 +2607,70 @@ pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
         && (p.fov - want).abs() > 1e-4
     {
         p.fov = want;
+    }
+}
+
+#[cfg(test)]
+mod respawn_tests {
+    use super::*;
+
+    const FOE: EntityId = EntityId(7);
+
+    fn downed_foe() -> World {
+        let mut w = World::default();
+        let mut foe = sim::Unit::new(FOE, 60_000, [500, 0, 0], true);
+        foe.hp = 0;
+        w.units.push(foe);
+        w
+    }
+
+    #[test]
+    fn a_world_mob_foe_stays_down_until_its_respawn() {
+        let mut w = downed_foe();
+        let died = 1_000;
+        let delay = respawn_delay_ms(true, true).unwrap();
+        let mut respawn = vec![(FOE, died + delay)];
+        let mut died_at = std::collections::HashMap::from([(FOE, died)]);
+        // Ten seconds on, and a minute on, the corpse is still a corpse.
+        for later in [10_000, 60_000] {
+            revive_due(&mut w, &mut respawn, &mut died_at, died + later);
+            assert!(!w.unit(FOE).unwrap().alive(), "back after {later} ms");
+            assert_eq!(respawn.len(), 1);
+        }
+        revive_due(
+            &mut w,
+            &mut respawn,
+            &mut died_at,
+            died + WORLD_MOB_RESPAWN_MS,
+        );
+        assert!(w.unit(FOE).unwrap().alive());
+        assert!(respawn.is_empty() && died_at.is_empty());
+    }
+
+    #[test]
+    fn a_dynamic_event_foe_never_comes_back() {
+        assert_eq!(respawn_delay_ms(true, false), None);
+    }
+
+    #[test]
+    fn a_corpse_lingers_then_goes() {
+        assert!(!corpse_gone(Some(1_000), 1_000 + 10_000));
+        assert!(corpse_gone(Some(1_000), 1_000 + CORPSE_UNLOOTED_MS));
+        assert!(!corpse_gone(None, u64::MAX));
+    }
+
+    #[test]
+    fn a_practice_foe_comes_back_soon() {
+        let mut w = downed_foe();
+        let mut respawn = vec![(FOE, respawn_delay_ms(false, false).unwrap())];
+        revive_due(
+            &mut w,
+            &mut respawn,
+            &mut Default::default(),
+            PRACTICE_RESPAWN_MS,
+        );
+        let foe = w.unit(FOE).unwrap();
+        assert!(foe.alive());
+        assert_eq!(foe.hp, foe.max_hp);
     }
 }

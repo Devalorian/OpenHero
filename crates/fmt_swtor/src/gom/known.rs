@@ -1547,6 +1547,9 @@ pub const SPN_ENCOUNTER_MUSIC_COMBAT_MAIN: u64 = 0x4000_0007_00a1_ed6a;
 pub const SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS: u64 = 0x4000_0007_00a1_ed6b;
 pub const SPN_ENCOUNTER_MUSIC_COMBAT_INTRO: u64 = 0x4000_0007_00a1_ed68;
 pub const SPN_ENCOUNTER_MAX_ALIVE: u64 = 0x4000_0004_382d_9b19;
+/// `true` on the world's standing mob encounters; dynamic-event encounters
+/// leave it out. Its name is not known: read as "this encounter respawns".
+pub const SPN_ENCOUNTER_WORLD_MOB: u64 = 0x4000_0004_1b1b_e4f1;
 
 // --- Player class and discipline fields --------------------------------
 
@@ -2894,6 +2897,9 @@ pub struct Encounter {
     pub music_combat_main: Option<String>,
     /// Combat victory music cue (`spnEncounterMusicCombatSuccess`).
     pub music_combat_success: Option<String>,
+    /// Whether this is one of the world's standing mob encounters, whose
+    /// units come back after they are defeated ([`SPN_ENCOUNTER_WORLD_MOB`]).
+    pub world_mob: bool,
 }
 
 impl Encounter {
@@ -2908,6 +2914,7 @@ impl Encounter {
                     enc.aggro_delay_max_secs = Some(*v)
                 }
                 (SPN_ENCOUNTER_MAX_ALIVE, v) => enc.max_alive = int_value(v),
+                (SPN_ENCOUNTER_WORLD_MOB, Value::Bool(b)) => enc.world_mob = *b,
                 (SPN_ENCOUNTER_MUSIC_COMBAT_INTRO, Value::Str(s)) => {
                     enc.music_combat_intro = Some(s.clone())
                 }
