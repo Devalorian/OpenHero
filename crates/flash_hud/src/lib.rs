@@ -142,6 +142,13 @@ const SETTLE_FRAMES: u32 = 5;
 /// The client's starting values for HUD settings (`as.UI.GUIOptions` keys).
 const DEFAULT_GUI_OPTIONS: &[(&str, bool)] = &[("GUI_TrackerQuestVisible", true)];
 
+/// Every kind of map icon a map's filter can hide (`MapUtility.NOTE_TYPE_*`,
+/// one bit each, vendor `1 << 0` to exploration missions `1 << 17`): a map
+/// icon whose kind's bit is off stays hidden (`MapIcon.ShouldFilterType`).
+/// SWTOR starts with every kind shown on the area map and the world map.
+const MAP_FILTER_ALL: f64 = ((1u32 << 18) - 1) as f64;
+const DEFAULT_MAP_FILTERS: &[&str] = &["GUI_AreaMapFilter", "GUI_WorldMapFilter"];
+
 /// What the HUD has done so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -963,6 +970,12 @@ impl FlashHud {
         let options = DEFAULT_GUI_OPTIONS
             .iter()
             .flat_map(|(key, on)| [Value::String((*key).to_string()), Value::Bool(*on)])
+            .chain(DEFAULT_MAP_FILTERS.iter().flat_map(|key| {
+                [
+                    Value::String((*key).to_string()),
+                    Value::Number(MAP_FILTER_ALL),
+                ]
+            }))
             .collect();
         // Its instance listens for the event; the HUD makes it on first use.
         self.call("as.UI.GUIOptions", "getGUIOptions", Vec::new());

@@ -8,7 +8,7 @@ use super::maps::{
     MINIMAP_RANGE_AT_ZOOM_1, SMALLMAP_SIZE, WORLDMAP_SIZE, load_area_map_cache,
     render_area_worldmap, render_minimap, render_radar,
 };
-use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, panel_data};
+use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, map_markers, panel_data};
 
 pub(super) fn all_disciplines() -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -417,6 +417,7 @@ pub(super) fn sync_panels(
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
+    taxis: Option<Res<crate::taxi::Taxis>>,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
@@ -618,14 +619,6 @@ pub(super) fn sync_panels(
         let area_id = map_info.area_id.clone();
         overlay.thread.set_map_info(map_info.clone());
         overlay.last_map_info = map_info;
-        overlay.area_map_notes = install
-            .as_deref()
-            .and_then(|inst| {
-                let path = format!("/resources/world/areas/{wanted_area_id}/mapnotes.not");
-                inst.0.read(&path)?.ok()
-            })
-            .and_then(|bytes| fmt_swtor::mapnotes::read(&bytes).ok())
-            .unwrap_or_default();
         overlay.last_map_notes_hash = 0;
         overlay.thread.invoke(
             "setZoneName",
@@ -708,7 +701,7 @@ pub(super) fn sync_panels(
         let page = cached.maps.page_at(at, overlay.map_page);
         if page != overlay.map_page {
             if let Some(p) = page.and_then(|i| cached.maps.pages.get(i)) {
-                info!("minimap: page {}", p.name);
+                info!("minimap: page {} (tags {:?})", p.name, p.tags);
             }
             overlay.map_page = page;
             page_changed = true;
@@ -740,13 +733,10 @@ pub(super) fn sync_panels(
             .and_then(|(cached, i)| cached.page(i));
         let (smallmap, worldmap) = match &page {
             Some(view) => (
-                render_area_worldmap(view, &game, &walk, SMALLMAP_SIZE),
-                render_area_worldmap(view, &game, &walk, WORLDMAP_SIZE),
+                render_area_worldmap(view, SMALLMAP_SIZE),
+                render_area_worldmap(view, WORLDMAP_SIZE),
             ),
-            None => (
-                render_radar(&game, &walk, player_feet, SMALLMAP_SIZE),
-                render_radar(&game, &walk, player_feet, WORLDMAP_SIZE),
-            ),
+            None => (render_radar(SMALLMAP_SIZE), render_radar(WORLDMAP_SIZE)),
         };
         overlay
             .thread
@@ -794,7 +784,7 @@ pub(super) fn sync_panels(
             .as_ref()
             .zip(overlay.map_page)
             .and_then(|(cached, i)| cached.page(i));
-        let image = render_minimap(page.as_ref(), &game, &walk, player_feet, range);
+        let image = render_minimap(page.as_ref(), player_feet, range);
         overlay.thread.set_dynamic_image("img://rtt_minimap", image);
         // The minimap's own rectangle (`MapDataProvider.setMiniMapBounds`).
         overlay.thread.invoke(
@@ -1018,32 +1008,101 @@ pub(super) fn sync_panels(
         overlay.thread.invoke("onCodexLoaded", Vec::new());
     }
 
-    // 7. Live Minimap and World Map markers (area mapnotes, quest NPCs, live units).
+    // 7. The area map's and minimap's icons: the area's notes on the page
+    // the player is on, the held missions' notes and the NPCs they send
+    // the player to (`map_markers`).
     {
         use std::hash::{Hash, Hasher};
-        let markers = panel_data::collect_live_map_markers(
-            &overlay.area_map_notes,
-            &game.npcs,
-            &game.world.units,
-            viewer::PLAYER,
-        );
+        let page = overlay
+            .area_map
+            .as_ref()
+            .zip(overlay.map_page)
+            .and_then(|(cached, i)| cached.maps.pages.get(i))
+            .map(|p| {
+                let mut tags = p.tags.clone();
+                tags.push(p.name.to_ascii_lowercase());
+                tags
+            });
+        let notes = overlay
+            .area_map
+            .as_ref()
+            .map_or(&[][..], |c| c.notes.as_slice());
+        let foes: Vec<(String, Vec3)> = game
+            .foe_records
+            .iter()
+            .filter_map(|(id, record)| {
+                let u = game.world.unit(*id).filter(|u| u.alive())?;
+                let at = walk
+                    .foes
+                    .get(id)
+                    .map(|f| viewer::area_to_bevy(f.motion.feet))
+                    .unwrap_or_else(|| viewer::to_bevy(u.position));
+                Some((record.clone(), at))
+            })
+            .collect();
+        let knows_taxi = |id: u64| taxis.as_deref().is_none_or(|t| t.knows(id));
+        let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
+        let live = map_markers::Live {
+            notes,
+            page: page.as_deref(),
+            missions: quest_index.as_deref().and_then(|qi| qi.missions.as_ref()),
+            log: &game.world.quests,
+            npcs: &game.npcs,
+            foes,
+            knows_taxi: &knows_taxi,
+            class: origin.as_deref().map(swtor_world::map_notes::class_folder),
+        };
+        let (world, mini) = map_markers::collect(&live);
+        // Each note's label (`getsMapNoteText`): a taxi pad's terminal name,
+        // else the note's own text (an area label's name).
+        let note_labels: Vec<(u32, String)> = notes
+            .iter()
+            .filter_map(|n| {
+                let terminal = n
+                    .taxi
+                    .and_then(|id| taxis.as_deref()?.name_of(id))
+                    .map(str::to_string);
+                let label = terminal.or_else(|| n.text.clone())?;
+                Some((map_markers::note_id(n.id), label))
+            })
+            .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        markers.len().hash(&mut hasher);
-        for m in &markers {
+        for m in world.iter().chain(&mini) {
             m.id.hash(&mut hasher);
-            // Quantize to 2m grid so subtle movement does not flood Ruffle.
+            m.icon_frame.hash(&mut hasher);
             ((m.pos.x * 0.5).round() as i32).hash(&mut hasher);
             ((m.pos.z * 0.5).round() as i32).hash(&mut hasher);
+            // Whole 5 m steps, so a hunting ground does not resend as its
+            // foes wander.
+            ((m.hunting_area / 5.0).round() as i32).hash(&mut hasher);
         }
+        mini.len().hash(&mut hasher);
         let hash = hasher.finish();
         if area_changed || map_loaded || page_changed || hash != overlay.last_map_notes_hash {
             overlay.last_map_notes_hash = hash;
-            let args = panel_data::build_map_notes_args(&markers);
+            // What the icons ask the game for: a hunting ground's radius
+            // (`getsMapNoteData(id).m_huntingArea`) and a note's label
+            // (`getsMapNoteText(id)`, a taxi's terminal name).
+            for m in &world {
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "m_huntingArea".to_string(),
+                    Value::Number(f64::from(m.hunting_area)),
+                );
+                flash_hud::set_answer(&format!("getsMapNoteData:{}", m.id), Value::Object(data));
+            }
+            for (id, label) in note_labels {
+                flash_hud::set_answer(&format!("getsMapNoteText:{id}"), Value::String(label));
+            }
+            let world_args = panel_data::build_map_notes_args(&world);
+            let mini_args = panel_data::build_map_notes_args(&mini);
             overlay.thread.invoke("onClearMiniMapNotes", Vec::new());
             overlay.thread.invoke("onClearMapNotes", Vec::new());
-            if !args.is_empty() {
-                overlay.thread.invoke("onSetMiniMapNotes", args.clone());
-                overlay.thread.invoke("onSetMapNotes", args);
+            if !mini_args.is_empty() {
+                overlay.thread.invoke("onSetMiniMapNotes", mini_args);
+            }
+            if !world_args.is_empty() {
+                overlay.thread.invoke("onSetMapNotes", world_args);
             }
         }
     }

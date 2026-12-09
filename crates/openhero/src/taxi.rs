@@ -128,6 +128,18 @@ impl Taxis {
         self.discovered.contains(&t.record)
     }
 
+    /// Whether the character has been to the terminal `tax_id` (a `tax.*`
+    /// record id), for the map's taxi icons. One this area does not hold
+    /// counts as known.
+    pub(crate) fn knows(&self, tax_id: u64) -> bool {
+        self.by_id(tax_id).is_none_or(|t| self.known(t))
+    }
+
+    /// A terminal's on-screen name ("Jedi Temple Speeder").
+    pub(crate) fn name_of(&self, tax_id: u64) -> Option<&str> {
+        self.by_id(tax_id).map(|t| t.name.as_str())
+    }
+
     /// Whether the character can fly from `from` to `t`: they have been
     /// there, or it is a free flight from here. A free flight is a starting
     /// shuttle (Tython's Jedi Retreat hangar and Gnarls Outpost, both

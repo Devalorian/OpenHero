@@ -472,7 +472,6 @@ impl Overlay {
             panel_sync_follow_up: None,
             last_codex_area: None,
             last_discipline_loadout: None,
-            area_map_notes: Vec::new(),
             last_map_notes_hash: 0,
             synthetic_mouse_until: None,
         }
