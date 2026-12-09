@@ -339,6 +339,7 @@ pub(super) fn escape(
     shut(&mut o.inventory_open, "onChangedGuiInventoryEnabled");
     shut(&mut o.abilities_open, "onChangedAbilityPageEnabled");
     shut(&mut o.mission_log_open, "onChangedMissionLogEnabled");
+    shut(&mut o.map_open, "showWorldMap");
     shut(&mut o.ship_open, "onChangedShipSheetEnabled");
     shut(&mut o.crew_skills_open, "onChangedGuiCrewSkillsEnabled");
     shut(&mut o.layout_editor_open, "asInvokeOnToggleEditMode");
