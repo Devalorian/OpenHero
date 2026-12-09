@@ -1001,10 +1001,22 @@ impl FlashHud {
         }
         // The tracker keeps its own list: what was tracked and no longer is
         // leaves it, and every tracked mission is sent whole again.
+        // A mission that moved to a new step (other task lines) leaves it
+        // too and comes back with the new step, or the tracker keeps
+        // showing the old tasks.
         let untracked: Vec<Value> = prev
             .iter()
             .filter(|old| old.is_tracked)
-            .filter(|old| !missions.iter().any(|m| m.id == old.id && m.is_tracked))
+            .filter(|old| {
+                !missions.iter().any(|m| {
+                    m.id == old.id
+                        && m.is_tracked
+                        && m.tasks
+                            .iter()
+                            .map(|t| &t.text)
+                            .eq(old.tasks.iter().map(|t| &t.text))
+                })
+            })
             .map(|old| Value::Number(f64::from(old.id)))
             .collect();
         if !untracked.is_empty() {

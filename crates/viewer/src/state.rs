@@ -108,6 +108,11 @@ pub struct Game {
     pub foe_names: std::collections::HashMap<EntityId, String>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
+    /// Whether each foe placed from an area spawner comes back after it is
+    /// defeated (a world mob encounter's) or stays gone (a dynamic event's).
+    pub foe_respawns: std::collections::HashMap<EntityId, bool>,
+    /// When each foe that is down died (sim milliseconds), for its corpse.
+    pub foe_died_at: std::collections::HashMap<EntityId, u64>,
     /// The level each foe fights at, from its own record.
     pub foe_levels: std::collections::HashMap<EntityId, u8>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill

@@ -1490,6 +1490,22 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `choose:1`: picks reply 1 (from the top) on an open conversation
+        // wheel, as a click would. Nothing happens while no wheel shows.
+        "choose" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && let Ok(n) = arg.parse::<usize>()
+                && n >= 1
+                && t.wheel_visible()
+                && t.walk.pick_for(&t.class, t.female, n - 1)
+            {
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
         // `press:L`: a HUD window's key, as if pressed: L (mission log),
         // C (character sheet), B (inventory) or M (map).
         "press" => {

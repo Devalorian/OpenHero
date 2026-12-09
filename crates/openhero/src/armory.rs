@@ -141,9 +141,10 @@ pub(crate) struct Armory {
     pub(crate) area_enemies: std::sync::Mutex<
         std::collections::HashMap<(String, bool), Option<std::sync::Arc<AreaEnemySpec>>>,
     >,
-    /// Cached encounter pull delays in milliseconds, keyed by `enc.*` FQN.
+    /// Cached encounter facts, keyed by `enc.*` FQN: the pull delay in
+    /// milliseconds, and whether its units respawn (a world mob encounter).
     pub(crate) encounter_delays:
-        std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
+        std::sync::Mutex<std::collections::HashMap<String, (Option<u64>, bool)>>,
 }
 
 /// Whether the player is on the Empire's side: their origin story's
@@ -2832,10 +2833,14 @@ pub(crate) fn arm_area_enemies(
                 );
                 brain.chances = spec.fight.kit.chances.clone();
                 brain.thresholds = spec.fight.kit.thresholds.clone();
-                if let Some(enc) = &spawner.encounter
-                    && let Some(delay_ms) = cached_encounter_pull_delay(&armory, install, &enc.fqn)
-                {
-                    brain.pull_delay_ms = delay_ms;
+                // Without an encounter there is nothing that says it respawns.
+                let mut respawns = false;
+                if let Some(enc) = &spawner.encounter {
+                    let (delay, world_mob) = cached_encounter(&armory, install, &enc.fqn);
+                    if let Some(delay_ms) = delay {
+                        brain.pull_delay_ms = delay_ms;
+                    }
+                    respawns = world_mob;
                 }
                 unit.brain = Some(brain);
                 g.world.units.push(unit);
@@ -2852,6 +2857,7 @@ pub(crate) fn arm_area_enemies(
                 g.foe_records.insert(id, record.clone());
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
+                g.foe_respawns.insert(id, respawns);
                 let colour = Color::srgb(0.25, 0.45, 0.85);
                 let paint = materials.add(StandardMaterial {
                     base_color: colour,
@@ -2941,25 +2947,28 @@ fn build_area_enemy_spec(
     }))
 }
 
-fn cached_encounter_pull_delay(
+/// An encounter's pull delay in milliseconds, and whether it is a world mob
+/// encounter whose units respawn.
+fn cached_encounter(
     armory: &Armory,
     install: &tor_vfs::Install,
     encounter_fqn: &str,
-) -> Option<u64> {
+) -> (Option<u64>, bool) {
     if let Ok(cache) = armory.encounter_delays.lock()
         && let Some(cached) = cache.get(encounter_fqn)
     {
         return *cached;
     }
-    let delay = armory
+    let facts = armory
         .catalog
         .fields_by_name(install, encounter_fqn)
         .ok()
-        .and_then(|fields| fmt_swtor::gom::known::Encounter::from_fields(&fields).pull_delay_ms());
+        .map(|fields| fmt_swtor::gom::known::Encounter::from_fields(&fields))
+        .map_or((None, false), |e| (e.pull_delay_ms(), e.world_mob));
     if let Ok(mut cache) = armory.encounter_delays.lock() {
-        cache.insert(encounter_fqn.to_string(), delay);
+        cache.insert(encounter_fqn.to_string(), facts);
     }
-    delay
+    facts
 }
 
 /// An ability's sounds, as the sound banks name them: those played when it

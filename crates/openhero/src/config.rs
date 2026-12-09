@@ -608,6 +608,8 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
+        foe_respawns: std::collections::HashMap::new(),
+        foe_died_at: std::collections::HashMap::new(),
         foe_levels: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
