@@ -1220,3 +1220,32 @@ fn impact_quadrants_match_45_and_135_degree_splits() {
     assert_eq!(impact_quadrant(0, 270), ImpactQuadrant::LeftFlank);
     assert_eq!(impact_quadrant(0, 180), ImpactQuadrant::Rear);
 }
+
+#[test]
+fn heal_threat_is_shared_between_the_enemies_in_combat() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    let other = EntityId(3);
+    w.units.push(Unit::new(other, 50_000, [0, -300, 0], true));
+    for (id, at) in [(FOE, [0, 300, 0]), (other, [0, -300, 0])] {
+        let u = w.unit_mut(id).unwrap();
+        u.target = Some(ME);
+        u.brain = Some(ai::Brain::swtor(at, vec![], 400, 800, None));
+    }
+    w.unit_mut(ME).unwrap().hp = 1_000;
+    use_(&mut w, "t.mend");
+    // 5,000 healed: half of it as threat, split between the two enemies.
+    for id in [FOE, other] {
+        let brain = w.unit(id).unwrap().brain.as_ref().unwrap();
+        let mine = brain.threat.iter().find(|(who, _)| *who == ME).map(|t| t.1);
+        assert_eq!(mine, Some(1_250), "{id:?}");
+    }
+}

@@ -854,11 +854,18 @@ impl World {
         }
         let by_hostile = self.unit(by).map(|u| u.hostile);
         let Some(by_hostile) = by_hostile else { return };
-        let threat = amount / 2;
+        // SWTOR: a heal makes half its healing in threat, shared evenly
+        // between every enemy in combat, not given whole to each.
+        let engaged = |u: &Unit| {
+            u.alive() && u.hostile != by_hostile && u.target.is_some() && u.brain.is_some()
+        };
+        let enemies = self.units.iter().filter(|u| engaged(u)).count() as i64;
+        if enemies == 0 {
+            return;
+        }
+        let threat = amount / 2 / enemies;
         for u in &mut self.units {
-            if u.alive()
-                && u.hostile != by_hostile
-                && u.target.is_some()
+            if engaged(u)
                 && let Some(brain) = &mut u.brain
             {
                 brain.add_threat(by, threat);
