@@ -1957,6 +1957,10 @@ pub const MAP_PAGE_PARENT: u64 = 0x4000_001c_bafd_9c86;
 /// not be the page's (`map_int_jedi_temple_fl01` shows
 /// `map_int_jedi_temple_floor01`).
 pub const MAP_PAGE_TRIGGERS: u64 = 0x4000_0030_679d_7330;
+/// The map tags a page answers to: the tags an area's map notes name in
+/// `mpnMapTags` to show on it (the Tython overworld page answers to
+/// `map_tython_overworld`).
+pub const MAP_PAGE_TAGS: u64 = 0x4000_0003_b970_d7b7;
 
 /// The hash `mapdata` files names under: FNV-1a (64-bit) of the name in upper
 /// case.
@@ -1986,6 +1990,8 @@ pub struct MapPage {
     pub parent: Option<u64>,
     /// [`MAP_PAGE_TRIGGERS`]: the name hashes of the boxes that show it.
     pub triggers: Vec<u64>,
+    /// [`MAP_PAGE_TAGS`].
+    pub tags: Vec<String>,
 }
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
@@ -2039,6 +2045,15 @@ impl WorldAreaMeta {
                                 }
                                 (MAP_PAGE_ID, Value::Int(v)) => page.id = Some(*v as u64),
                                 (MAP_PAGE_PARENT, Value::Int(v)) => page.parent = Some(*v as u64),
+                                (MAP_PAGE_TAGS, Value::List(items)) => {
+                                    page.tags = items
+                                        .iter()
+                                        .filter_map(|v| match v {
+                                            Value::Str(s) => Some(s.to_ascii_lowercase()),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                }
                                 (MAP_PAGE_TRIGGERS, Value::Map(entries)) => {
                                     page.triggers = entries
                                         .iter()

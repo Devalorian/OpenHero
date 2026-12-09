@@ -32,6 +32,7 @@ pub mod lights;
 pub mod loading;
 pub mod loadout;
 pub mod looks;
+pub mod map_notes;
 pub mod materials;
 pub mod minimap;
 pub mod models;

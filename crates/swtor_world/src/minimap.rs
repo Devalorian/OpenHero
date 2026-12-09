@@ -42,6 +42,9 @@ const TRIGGER_HEIGHT_Y: u32 = 0x16b4_f247;
 pub struct Page {
     /// The page's own name, as `mapName` holds it.
     pub name: String,
+    /// The map tags it answers to, lower case: the tags map notes name to
+    /// show on it.
+    pub tags: Vec<String>,
     /// Where its texture lies, in metres (x, z).
     pub min_xz: [f32; 2],
     pub max_xz: [f32; 2],
@@ -131,6 +134,7 @@ impl AreaMaps {
                 let (min, max) = (p.min_coord?, p.max_coord?);
                 Some(Page {
                     name: p.map_name.clone(),
+                    tags: p.tags.clone(),
                     min_xz: [min[0] * GR2_TO_METRES, min[2] * GR2_TO_METRES],
                     max_xz: [max[0] * GR2_TO_METRES, max[2] * GR2_TO_METRES],
                     texture: format!(
@@ -257,6 +261,7 @@ mod tests {
     fn page(name: &str, min: [f32; 2], max: [f32; 2]) -> Page {
         Page {
             name: name.into(),
+            tags: vec![],
             min_xz: min,
             max_xz: max,
             texture: String::new(),

@@ -1,0 +1,383 @@
+//! The icons the HUD's area map and minimap draw (`MapDataProvider`'s map
+//! notes), from the area's own notes and the player's missions.
+//!
+//! The HUD's `MapUtility.getMapNoteFrameName` turns a note's icon name and
+//! type into `MapIcon`'s frame; a frame name it does not know passes
+//! through. So each marker carries the frame SWTOR's map would end on:
+//! - an area note keeps its template's icon (`Taxi`, `BindPoint`, `Vendor`,
+//!   `DefaultMapLink`, `Wonkavator`…); a taxi pad the character has not been
+//!   to is `TaxiUndiscovered`;
+//! - a held mission's note fitting the open task of the step it is at shows:
+//!   a place to go as `QuestNpcEnd`, a hunting ground (a task with foes to
+//!   defeat) as `QuestArea` with its radius, a door to an interior as
+//!   `MapLinkMission`, a taxi breadcrumb as the pad's quest variant
+//!   (`TaxiQuest`); a class mission's take the `Story` variant;
+//! - an NPC a held mission sends the player to talk to is `QuestNpcEnd`
+//!   (`QuestNpcEndStory` for a class mission), as over its head.
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+use swtor_world::map_notes::{AreaNote, fits};
+use swtor_world::quests::{Mission, MissionTask, Missions};
+
+use super::panel_data::MapMarker;
+
+/// Ids for markers that are not area notes (NPCs).
+const NPC_MARKER_IDS: u32 = 900_000;
+/// How near a mission's note has to be to a taxi pad to be its breadcrumb.
+const BREADCRUMB_REACH_M: f32 = 3.0;
+/// A hunting ground's radius when its foes are not about: an estimate.
+const HUNTING_RADIUS_DEFAULT_M: f32 = 40.0;
+/// Foes this far from a hunting ground's note are not its own.
+const HUNTING_FOES_REACH_M: f32 = 250.0;
+
+/// What the map and minimap show, from the live state.
+pub(crate) struct Live<'a> {
+    pub notes: &'a [AreaNote],
+    /// The tags of the map page the player is on (its name and map tags,
+    /// lower case: `map_tython_overworld`).
+    pub page: Option<&'a [String]>,
+    pub missions: Option<&'a Missions>,
+    pub log: &'a sim::quests::Log,
+    pub npcs: &'a [viewer::Npc],
+    /// Living foes, with their record and where they are (metres).
+    pub foes: Vec<(String, Vec3)>,
+    /// Whether the character has been to a taxi terminal (`tax.*` id).
+    pub knows_taxi: &'a dyn Fn(u64) -> bool,
+    /// The player's class, as the data names class folders (`jedi_knight`).
+    pub class: Option<&'a str>,
+}
+
+/// One held mission at its step, with its open tasks.
+struct Held<'a> {
+    index: usize,
+    mission: &'a Mission,
+    step: i64,
+    open: Vec<&'a MissionTask>,
+}
+
+fn held<'a>(missions: &'a Missions, log: &sim::quests::Log) -> Vec<Held<'a>> {
+    let mut out = Vec::new();
+    for (id, progress) in log.iter() {
+        let sim::quests::Progress::At(step) = progress else {
+            continue;
+        };
+        let (Some(index), Some(mission)) = (missions.index_of(id), missions.get(id)) else {
+            continue;
+        };
+        if mission.hidden {
+            continue;
+        }
+        let open = mission
+            .tasks_at(step)
+            .iter()
+            .filter(|t| t.count <= 0 || log.task_count(id, t.key) < t.count)
+            .collect();
+        out.push(Held {
+            index,
+            mission,
+            step,
+            open,
+        });
+    }
+    out
+}
+
+/// The open task a mission note belongs to: the one whose line shares the
+/// most words with the note's name.
+fn task_of<'a>(note: &AreaNote, h: &Held<'a>) -> Option<&'a MissionTask> {
+    h.open
+        .iter()
+        .filter_map(|t| {
+            let line = t.text.as_deref()?;
+            let score = fits(note.stem(), line);
+            (score > 0).then_some((score, *t))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, t)| t)
+}
+
+/// A hunting ground's radius: out to its farthest foe still about.
+fn hunting_radius(
+    at: Vec3,
+    task: &MissionTask,
+    h: &Held<'_>,
+    missions: &Missions,
+    foes: &[(String, Vec3)],
+) -> f32 {
+    let farthest = foes
+        .iter()
+        .filter(|(record, _)| {
+            missions
+                .kills(record)
+                .iter()
+                .any(|o| o.mission == h.index && o.step == h.step && o.key == task.key)
+        })
+        .map(|(_, p)| Vec2::new(p.x - at.x, p.z - at.z).length())
+        .filter(|d| *d <= HUNTING_FOES_REACH_M)
+        .fold(None::<f32>, |m, d| Some(m.map_or(d, |m| m.max(d))));
+    farthest.map_or(HUNTING_RADIUS_DEFAULT_M, |d| (d + 8.0).clamp(15.0, 120.0))
+}
+
+/// A taxi pad's frame: undiscovered or not, and a held mission's variant.
+fn taxi_frame(known: bool, quest: Option<bool>) -> &'static str {
+    match (known, quest) {
+        (true, None) => "Taxi",
+        (true, Some(true)) => "TaxiStory",
+        (true, Some(false)) => "TaxiQuest",
+        (false, None) => "TaxiUndiscovered",
+        (false, Some(true)) => "TaxiUndiscoveredStory",
+        (false, Some(false)) => "TaxiUndiscoveredQuest",
+    }
+}
+
+/// The markers for the map page the player is on, and the minimap's.
+pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
+    let held = live.missions.map(|m| held(m, live.log)).unwrap_or_default();
+    let by_name: HashMap<String, &Held<'_>> = held
+        .iter()
+        .map(|h| (h.mission.name.to_ascii_lowercase(), h))
+        .collect();
+    // Another class's notes never show; the player's own class's only as
+    // its held missions' or as area labels.
+    let on_page: Vec<&AreaNote> = live
+        .notes
+        .iter()
+        .filter(|n| !n.hidden && live.page.is_none_or(|p| n.on_page(p)))
+        .filter(|n| {
+            n.class()
+                .is_none_or(|c| live.class.is_none_or(|mine| c == mine))
+        })
+        .collect();
+
+    // A note is a mission's when its folder is a mission the install has.
+    let is_mission = |n: &AreaNote| {
+        n.mission().is_some_and(|m| {
+            live.missions
+                .is_some_and(|ms| ms.find(&m).is_some_and(|f| f.name.eq_ignore_ascii_case(&m)))
+        })
+    };
+    // A held mission's notes fitting its open tasks, with the task.
+    let mut shown: Vec<(&AreaNote, &Held<'_>, &MissionTask)> = Vec::new();
+    for note in &on_page {
+        let Some(mission) = note.mission() else {
+            continue;
+        };
+        let Some(h) = by_name.get(&mission.to_ascii_lowercase()) else {
+            continue;
+        };
+        if let Some(task) = task_of(note, h) {
+            shown.push((note, h, task));
+        }
+    }
+    // Taxi pads a shown mission note marks (its breadcrumb).
+    let mut quest_taxis: HashMap<u64, bool> = HashMap::new();
+    for (note, h, _) in &shown {
+        let at = Vec3::from(note.at);
+        for pad in on_page.iter().filter(|n| n.icon == "Taxi") {
+            if Vec3::from(pad.at).distance(at) <= BREADCRUMB_REACH_M {
+                let class = h.mission.class_quest;
+                quest_taxis
+                    .entry(pad.id)
+                    .and_modify(|c| *c |= class)
+                    .or_insert(class);
+            }
+        }
+    }
+
+    let mut world = Vec::new();
+    let mut mini = Vec::new();
+    let mut push = |m: MapMarker, on_minimap: bool| {
+        if on_minimap {
+            mini.push(m.clone());
+        }
+        world.push(m);
+    };
+
+    // The area's own icons.
+    for note in &on_page {
+        // A mission's notes show only while it is held (above); a quest
+        // icon outside any mission (a dynamic event's, a heroic's) waits on
+        // the server too.
+        let label = matches!(note.icon.as_str(), "LargeText" | "SmallText");
+        if is_mission(note)
+            || note.icon.is_empty()
+            || note.icon.starts_with("Quest")
+            || note.icon == "DefaultIcon"
+            || note.breadcrumb_only
+            || note.record.starts_with("mpn.dynamic_events.")
+            || (note.class().is_some() && !label)
+            || (label && note.text.is_none())
+        {
+            continue;
+        }
+        let frame = if note.icon == "Taxi" {
+            let known = note.taxi.is_none_or(|t| (live.knows_taxi)(t));
+            taxi_frame(known, quest_taxis.get(&note.id).copied()).to_string()
+        } else {
+            note.icon.clone()
+        };
+        push(
+            MapMarker {
+                id: note_id(note.id),
+                pos: Vec3::from(note.at),
+                icon_frame: frame,
+                arrow_if_offscreen: note.offmap_arrow || quest_taxis.contains_key(&note.id),
+                note_type: 0,
+                hunting_area: 0.0,
+            },
+            !note.hidden_on_minimap,
+        );
+    }
+
+    // The held missions' own notes.
+    for (note, h, task) in &shown {
+        let at = Vec3::from(note.at);
+        let near_pad = on_page
+            .iter()
+            .any(|p| p.icon == "Taxi" && Vec3::from(p.at).distance(at) <= BREADCRUMB_REACH_M);
+        if near_pad {
+            continue;
+        }
+        let story = h.mission.class_quest;
+        let suffix = if story { "Story" } else { "" };
+        let (frame, radius) = if note.icon == "DefaultMapLink" || note.icon == "Wonkavator" {
+            (
+                if story {
+                    "MapLinkStory"
+                } else {
+                    "MapLinkMission"
+                }
+                .to_string(),
+                0.0,
+            )
+        } else if !task.kills.is_empty() {
+            let radius = live.missions.map_or(HUNTING_RADIUS_DEFAULT_M, |m| {
+                hunting_radius(at, task, h, m, &live.foes)
+            });
+            (format!("QuestArea{suffix}"), radius)
+        } else {
+            (format!("QuestNpcEnd{suffix}"), 0.0)
+        };
+        push(
+            MapMarker {
+                id: note_id(note.id),
+                pos: at,
+                icon_frame: frame,
+                arrow_if_offscreen: true,
+                note_type: 0,
+                hunting_area: radius,
+            },
+            true,
+        );
+    }
+
+    // NPCs a held mission sends the player to talk to.
+    if let Some(missions) = live.missions {
+        let mut next = NPC_MARKER_IDS;
+        for npc in live.npcs.iter().filter(|n| !n.phased_out) {
+            let Some(crate::mission_markers::Marker::Talk { class }) =
+                crate::mission_markers::marker_for(
+                    missions.talks(&npc.record),
+                    missions.kills(&npc.record),
+                    |i| missions.by_index(i),
+                    live.log,
+                )
+            else {
+                continue;
+            };
+            next += 1;
+            push(
+                MapMarker {
+                    id: next,
+                    pos: crate::to_bevy(npc.position),
+                    icon_frame: if class {
+                        "QuestNpcEndStory"
+                    } else {
+                        "QuestNpcEnd"
+                    }
+                    .to_string(),
+                    arrow_if_offscreen: true,
+                    note_type: 0,
+                    hunting_area: 0.0,
+                },
+                true,
+            );
+        }
+    }
+    (world, mini)
+}
+
+/// A note's id as the HUD keeps it (a number it can hold exactly).
+pub(super) fn note_id(id: u64) -> u32 {
+    (id & 0x0fff_ffff) as u32 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taxi_frames_follow_the_map_icons() {
+        assert_eq!(taxi_frame(true, None), "Taxi");
+        assert_eq!(taxi_frame(false, None), "TaxiUndiscovered");
+        assert_eq!(taxi_frame(true, Some(true)), "TaxiStory");
+        assert_eq!(taxi_frame(false, Some(false)), "TaxiUndiscoveredQuest");
+    }
+
+    fn note(record: &str, icon: &str, at: [f32; 3]) -> AreaNote {
+        AreaNote {
+            id: 4_611_686_039_863_670_006,
+            at,
+            pages: vec!["map_tython_overworld".into()],
+            record: record.into(),
+            icon: icon.into(),
+            hidden: false,
+            hidden_on_minimap: false,
+            offmap_arrow: false,
+            breadcrumb_only: false,
+            text: None,
+            taxi: Some(7),
+        }
+    }
+
+    #[test]
+    fn area_icons_show_on_their_page_and_undiscovered_taxis_say_so() {
+        let notes = vec![
+            note(
+                "mpn.location.tython.taxi.jeditemple",
+                "Taxi",
+                [0.0, 0.0, 0.0],
+            ),
+            note(
+                "mpn.location.tython.hearth_stone.hearth_poi08",
+                "BindPoint",
+                [10.0, 0.0, 0.0],
+            ),
+        ];
+        let log = sim::quests::Log::default();
+        let knows = |_: u64| false;
+        let overworld = vec!["map_tython_overworld".to_string()];
+        let live = Live {
+            notes: &notes,
+            page: Some(&overworld),
+            missions: None,
+            log: &log,
+            npcs: &[],
+            foes: Vec::new(),
+            knows_taxi: &knows,
+            class: Some("jedi_knight"),
+        };
+        let (world, mini) = collect(&live);
+        let frames: Vec<&str> = world.iter().map(|m| m.icon_frame.as_str()).collect();
+        assert_eq!(frames, ["TaxiUndiscovered", "BindPoint"]);
+        assert_eq!(mini.len(), 2);
+        let temple = vec!["map_int_jedi_temple_fl01".to_string()];
+        let other = Live {
+            page: Some(&temple),
+            ..live
+        };
+        assert!(collect(&other).0.is_empty(), "another page shows none");
+    }
+}

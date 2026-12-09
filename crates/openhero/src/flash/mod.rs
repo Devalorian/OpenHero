@@ -20,6 +20,7 @@ pub(crate) mod input;
 mod inventory_ui;
 #[cfg(test)]
 mod live_trace_tests;
+mod map_markers;
 mod maps;
 mod menubar_ui;
 mod panel_data;
@@ -280,8 +281,6 @@ pub(crate) struct Overlay {
     pub(super) last_codex_area: Option<String>,
     /// Last loadout index whose disciplines were pushed to `GameData`.
     pub(super) last_discipline_loadout: Option<usize>,
-    /// Parsed `mapnotes.not` POIs for the active area.
-    pub(super) area_map_notes: Vec<fmt_swtor::mapnotes::MapNote>,
     /// Quantized hash of last pushed map markers so stationary units do not spam Ruffle.
     pub(super) last_map_notes_hash: u64,
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
