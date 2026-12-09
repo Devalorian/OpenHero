@@ -145,6 +145,9 @@ pub(crate) struct Armory {
     /// milliseconds, and whether its units respawn (a world mob encounter).
     pub(crate) encounter_delays:
         std::sync::Mutex<std::collections::HashMap<String, (Option<u64>, bool)>>,
+    /// Cached attitude of an NPC record to the player's side, keyed like
+    /// `area_enemies`: (hostile, aggressive).
+    pub(crate) attitudes: std::sync::Mutex<std::collections::HashMap<(String, bool), (bool, bool)>>,
 }
 
 /// Whether the player is on the Empire's side: their origin story's
@@ -1046,6 +1049,7 @@ pub(crate) fn prepare_arm(
         factions,
         area_enemies: std::sync::Mutex::new(std::collections::HashMap::new()),
         encounter_delays: std::sync::Mutex::new(std::collections::HashMap::new()),
+        attitudes: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
@@ -2787,6 +2791,9 @@ pub(crate) fn arm_area_enemies(
     while let Some((entity, spawner)) = pending.queue.pop() {
         processed += 1;
         if let Ok(record) = swtor_world::encounter::posted_record(&source, &spawner) {
+            // Every placed NPC's nameplate colour, fighter or not.
+            let attitude = record_attitude(&armory, install, &record, empire_player);
+            game.npc_attitudes.insert(spawner.fqn.clone(), attitude);
             let cache_key = (record.clone(), empire_player);
             let cached = armory
                 .area_enemies
@@ -2954,6 +2961,38 @@ fn build_area_enemy_spec(
         aggro_cm,
         reach_cm,
     }))
+}
+
+/// An NPC record's attitude to the player's side, as its nameplate shows
+/// it: (hostile, aggressive). A hostile record that only fights back when
+/// attacked is named in yellow, an aggressive one in red, any other in green.
+fn record_attitude(
+    armory: &Armory,
+    install: &tor_vfs::Install,
+    record: &str,
+    empire_player: bool,
+) -> (bool, bool) {
+    let key = (record.to_string(), empire_player);
+    if let Ok(cache) = armory.attitudes.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return *cached;
+    }
+    let attitude = armory
+        .catalog
+        .fields_by_name(install, record)
+        .ok()
+        .map(|fields| fmt_swtor::gom::known::Npc::from_fields(&fields))
+        .map_or((false, false), |npc| {
+            let hostile = npc
+                .faction
+                .is_some_and(|f| armory.factions.is_hostile_to(f, empire_player));
+            (hostile, hostile && area_enemy_aggro_cm(&npc) > 0)
+        });
+    if let Ok(mut cache) = armory.attitudes.lock() {
+        cache.insert(key, attitude);
+    }
+    attitude
 }
 
 /// An encounter's pull delay in milliseconds, and whether it is a world mob

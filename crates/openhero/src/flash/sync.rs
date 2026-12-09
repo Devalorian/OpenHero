@@ -522,11 +522,23 @@ pub(super) fn sync_nameplates(
             screen_y: viewport_pos.y * sy,
             distance,
             hostile: u.hostile,
+            neutral: u.hostile && u.brain.as_ref().is_some_and(|b| b.aggro <= 0),
             selected: Some(u.id) == selected_id,
             visible,
         });
     }
+    // Spawners whose fighter is up: its plate comes from its sim unit above,
+    // so its dressed body gets no second one.
+    let fighting: std::collections::HashSet<&str> = game
+        .foe_spawners
+        .iter()
+        .filter(|(id, _)| game.world.unit(**id).is_some_and(|u| u.alive()))
+        .map(|(_, (spawner, _))| spawner.as_str())
+        .collect();
     for (idx, npc) in game.npcs.iter().enumerate() {
+        if fighting.contains(npc.record.as_str()) {
+            continue;
+        }
         // A placeable (a terminal, a seed point) carries no nameplate, nor an
         // NPC whose record names nobody.
         let Some(name) = npc.screen_name.as_deref() else {
@@ -548,6 +560,11 @@ pub(super) fn sync_nameplates(
             continue;
         }
         let (viewport_pos, visible) = placed(head);
+        let (hostile, aggressive) = game
+            .npc_attitudes
+            .get(&npc.record)
+            .copied()
+            .unwrap_or((false, false));
         entries.push(flash_hud::nameplates::NameplateEntry {
             id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
             name: name.to_string(),
@@ -556,7 +573,8 @@ pub(super) fn sync_nameplates(
             screen_x: viewport_pos.x * sx,
             screen_y: viewport_pos.y * sy,
             distance,
-            hostile: false,
+            hostile,
+            neutral: hostile && !aggressive,
             selected: selected_id.is_none() && game.picked_npc == Some(idx),
             visible,
         });

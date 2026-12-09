@@ -74,6 +74,9 @@ pub struct NameplateEntry {
     pub screen_y: f32,
     pub distance: f32,
     pub hostile: bool,
+    /// Hostile but fights only when attacked: SWTOR names these in yellow
+    /// rather than red.
+    pub neutral: bool,
     pub selected: bool,
     pub visible: bool,
 }
@@ -353,7 +356,11 @@ impl NameplateMovie {
                         &entry.name,
                         &entry.title,
                         f64::from(entry.health_ratio),
-                        entry.hostile,
+                        match (entry.hostile, entry.neutral) {
+                            (true, false) => 2,
+                            (true, true) => 1,
+                            _ => 0,
+                        },
                         entry.selected,
                     );
                 }
