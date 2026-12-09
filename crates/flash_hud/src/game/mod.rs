@@ -46,8 +46,88 @@ pub use profiles::{
 };
 use strings::translate_with;
 
+/// Pictures the background worker has decoded, and the paths still waiting
+/// for it.
+#[derive(Default)]
+struct PrefetchedImages {
+    done: HashMap<String, Arc<Image>>,
+    queued: std::collections::HashSet<String>,
+}
+
+/// How many pictures can wait for the prefetch worker at once.
+const PREFETCH_QUEUE_LIMIT: usize = 512;
+/// How many decoded pictures the prefetch cache keeps (about 30 MB at 128 by
+/// 128, which most icon files are or are smaller than).
+const PREFETCH_CACHE_LIMIT: usize = 512;
+
+/// The install path an icon name or `img://` address names. A bare name such
+/// as `forceleap` is an icon in `/resources/gfx/icons/`, which is how the HUD
+/// builds its `img://` addresses.
+fn icon_path(icon: &str) -> Option<String> {
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    let address = if icon.starts_with("img://") {
+        icon.to_string()
+    } else if icon.contains('/') || icon.contains('.') {
+        format!("img://{icon}")
+    } else {
+        format!("img://gfx/icons/{icon}.dds")
+    };
+    let parsed = resolve_image_address(&address)?;
+    (!parsed.is_render_target && !parsed.path.is_empty()).then_some(parsed.path)
+}
+
+/// One background thread that reads and decodes `img://` pictures. It ends
+/// when the last `GameData` drops its queue.
+fn spawn_image_prefetch(
+    install: Arc<tor_vfs::Install>,
+    state: Arc<Mutex<PrefetchedImages>>,
+) -> Option<std::sync::mpsc::Sender<String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("openhero-img-prefetch".into())
+        .spawn(move || {
+            let debug = std::env::var_os("OPENHERO_IMG_DEBUG").is_some();
+            let mut decoded_count = 0usize;
+            for path in rx {
+                let bytes = install
+                    .read(&format!("/resources/{path}"))
+                    .and_then(|r| r.ok())
+                    .map(|b| b.into_owned());
+                if debug {
+                    eprintln!(
+                        "img prefetch {path}: {} bytes",
+                        bytes.as_ref().map_or(0, |b| b.len())
+                    );
+                }
+                let decoded = bytes.and_then(|b| decode_texture_rgba(&b, &path));
+                let Ok(mut state) = state.lock() else { return };
+                state.queued.remove(&path);
+                if let Some(image) = decoded
+                    && state.done.len() < PREFETCH_CACHE_LIMIT
+                {
+                    state.done.insert(path, Arc::new(image));
+                    decoded_count += 1;
+                    if decoded_count % 32 == 0 {
+                        eprintln!(
+                            "SWTOR HUD decoded {decoded_count} pictures ahead of the movie asking for them"
+                        );
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
 pub struct GameData {
-    install: Mutex<tor_vfs::Install>,
+    install: Mutex<Arc<tor_vfs::Install>>,
+    /// Pictures decoded ahead of the HUD asking for them, and the paths queued.
+    prefetch: Arc<Mutex<PrefetchedImages>>,
+    /// The prefetch worker's queue, made on the first request.
+    prefetch_tx: Mutex<Option<std::sync::mpsc::Sender<String>>>,
     language: Mutex<String>,
     pictures: Mutex<HashMap<String, Option<Arc<Picture>>>>,
     movies: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
@@ -203,7 +283,9 @@ pub struct Image {
 impl GameData {
     pub fn new(install: tor_vfs::Install) -> Arc<Self> {
         Arc::new(Self {
-            install: Mutex::new(install),
+            install: Mutex::new(Arc::new(install)),
+            prefetch: Arc::default(),
+            prefetch_tx: Mutex::default(),
             language: Mutex::new("en-us".into()),
             pictures: Mutex::default(),
             movies: Mutex::default(),
@@ -231,6 +313,43 @@ impl GameData {
         let install = self.install.lock().ok()?;
         install.read(path)?.ok().map(|bytes| bytes.into_owned())
     }
+
+    /// Read and decode `img://` pictures on a background thread ahead of the
+    /// movie asking for them, so the HUD thread only resizes a finished
+    /// picture when a panel fills in. The queue and the cache are both capped,
+    /// and each path is queued once.
+    pub fn prefetch_images<I: IntoIterator<Item = String>>(&self, icons: I) {
+        let paths: Vec<String> = icons.into_iter().filter_map(|i| icon_path(&i)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let Ok(mut tx) = self.prefetch_tx.lock() else {
+            return;
+        };
+        if tx.is_none() {
+            let Ok(install) = self.install.lock().map(|i| i.clone()) else {
+                return;
+            };
+            *tx = spawn_image_prefetch(install, self.prefetch.clone());
+        }
+        let Some(sender) = tx.as_ref() else { return };
+        let Ok(mut state) = self.prefetch.lock() else {
+            return;
+        };
+        for path in paths {
+            if state.done.contains_key(&path) || state.queued.contains(&path) {
+                continue;
+            }
+            if state.queued.len() >= PREFETCH_QUEUE_LIMIT {
+                break;
+            }
+            state.queued.insert(path.clone());
+            if sender.send(path.clone()).is_err() {
+                state.queued.remove(&path);
+            }
+        }
+    }
+
 
     /// A movie as SWF bytes, by the name or archive path a movie or the HUD's
     /// code asks for (`bwaui_menubar`, `bwaui_textBox.swf`, `ui_hud.gfx`,
@@ -394,7 +513,7 @@ impl GameData {
         if let Some(found) = self.images.lock().ok()?.get(address) {
             return found.clone();
         }
-        let made = self.load_image_parsed(&parsed).map(Arc::new);
+        let made = self.load_image_parsed(&parsed);
         self.images
             .lock()
             .ok()?
@@ -416,23 +535,38 @@ impl GameData {
         out
     }
 
-    fn load_image_parsed(&self, parsed: &ParsedImageAddress) -> Option<Image> {
+    fn load_image_parsed(&self, parsed: &ParsedImageAddress) -> Option<Arc<Image>> {
         if parsed.is_render_target {
             return None;
+        }
+        // A picture the worker has already decoded only needs its size.
+        if let Some(base) = self
+            .prefetch
+            .lock()
+            .ok()
+            .and_then(|state| state.done.get(&parsed.path).cloned())
+        {
+            let (w, h) = parsed.target_size;
+            return Some(if w > 0 && h > 0 && (w, h) != (base.width, base.height) {
+                Arc::new(resize(&base, w, h))
+            } else {
+                base
+            });
         }
         let bytes = self.read(&format!("/resources/{}", parsed.path))?;
         let image = decode_texture_rgba(&bytes, &parsed.path)?;
         let (w, h) = parsed.target_size;
-        Some(if w > 0 && h > 0 && (w, h) != (image.width, image.height) {
+        Some(Arc::new(if w > 0 && h > 0 && (w, h) != (image.width, image.height) {
             resize(&image, w, h)
         } else {
             image
-        })
+        }))
     }
 
     /// Put an ability on the HUD under `id`, the number the host sends in
     /// `onChangedQuickSlot`. The HUD then asks for its icon and name by it.
     pub fn set_ability(&self, id: u32, ability: Ability) {
+        self.prefetch_images([ability.icon.clone()]);
         if let Ok(mut abilities) = self.abilities.lock() {
             abilities.insert(id, ability);
         }
@@ -515,6 +649,7 @@ impl GameData {
     }
 
     pub fn set_item(&self, item: crate::panels::ItemEntry) {
+        self.prefetch_images([item.icon.clone()]);
         if let Ok(mut guard) = self.items.lock() {
             guard.insert(item.id, item);
         }
@@ -525,6 +660,7 @@ impl GameData {
     }
 
     pub fn set_equipped_slots(&self, slots: Vec<(u8, crate::panels::ItemEntry)>) {
+        self.prefetch_images(slots.iter().map(|(_, it)| it.icon.clone()));
         if let Ok(mut items) = self.items.lock() {
             for (_, it) in &slots {
                 items.insert(it.id, it.clone());
@@ -575,6 +711,7 @@ impl GameData {
     }
 
     pub fn set_currencies(&self, list: Vec<crate::panels::CurrencyEntry>) {
+        self.prefetch_images(list.iter().map(|c| c.icon.clone()));
         if let Ok(mut guard) = self.currencies.lock() {
             *guard = list;
         }
@@ -607,6 +744,9 @@ impl GameData {
 
     /// Record or remove (`None`) an active effect for `as.GetsEffect`.
     pub fn set_effect(&self, id: u32, effect: Option<Effect>) {
+        if let Some(e) = &effect {
+            self.prefetch_images([e.icon.clone()]);
+        }
         if let Ok(mut guard) = self.effects.lock() {
             match effect {
                 Some(e) => {
