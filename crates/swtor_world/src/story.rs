@@ -435,7 +435,8 @@ fn set_variable(missions: &Missions, log: &mut Log, quest: u64, variable: u64) -
                 quest,
                 variable: name(),
             }];
-            for change in missions.advance(log, index) {
+            let intent = crate::quests::intent_of(&name());
+            for change in missions.advance_by_choice(log, index, intent) {
                 events.push(match change {
                     Change::Advanced { from, to, .. } => Event::Advanced { quest, from, to },
                     Change::Completed { .. } => Event::Completed { quest },
@@ -710,6 +711,7 @@ mod tests {
                     tasks: vec![task(s, s > 1, (id << 16) | s as u64)],
                     journal_text: None,
                     phases: Vec::new(),
+                    next_branches: Vec::new(),
                 })
                 .collect(),
             variables: vec![((id << 16) | 0x99, "go_somewhere".into())],

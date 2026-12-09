@@ -2729,6 +2729,49 @@ pub fn set_conversation_response_visible(context: &mut UpdateContext<'_>, visibl
     }
 }
 
+/// Hides the reply wheel a `count`-reply set does not use (2 or 3), as the
+/// wheel hides itself when its own button is released: a reply picked
+/// another way (a key, a script) never releases it, so the last wheel
+/// would stay up under the next one.
+pub fn hide_unused_conversation_wheel(context: &mut UpdateContext<'_>, count: usize) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ConversationResponseWheel]"),
+        base_clip,
+    );
+    let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.Conversation.ConversationResponse",
+    ) else {
+        return;
+    };
+    let inst_k = AvmString::new_utf8(activation.gc(), "m_conversationResponse");
+    let Some(inst) = cls
+        .get(inst_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+    else {
+        return;
+    };
+    let unused = if count >= 3 {
+        "m_twoChoice"
+    } else {
+        "m_threeChoice"
+    };
+    let wheel_k = AvmString::new_utf8(activation.gc(), unused);
+    if let Some(wheel) = inst
+        .get(wheel_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+    {
+        let visible_k = AvmString::new_utf8(activation.gc(), "visible");
+        let _ = wheel.set(visible_k, Avm1Value::Bool(false), &mut activation);
+    }
+}
+
 pub struct MenubarEntrySpec {
     pub id: String,
     pub label: String,

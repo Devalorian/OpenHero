@@ -490,6 +490,7 @@ fn open_intro(
     {
         let (class, female) = (talk.class.clone(), talk.female);
         talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), intro.node);
+        talk.walk.know(&game.world.quests);
         talk.walk.skip_silent_routing(&class, female);
     }
 }

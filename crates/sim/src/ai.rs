@@ -271,15 +271,32 @@ fn turn(w: &mut World, idx: usize) {
     });
     let Some(t) = target else {
         // Nothing to fight: clear threat, go home, and heal on disengage/arrival.
+        // A target still alive that it lets go of is past its leash.
+        let gave_up = current_target.is_some_and(|t| w.unit(t).is_some_and(|u| u.alive()));
         let u = &mut w.units[idx];
         u.target = None;
+        let hp = u.hp;
         if let Some(b) = &mut u.brain {
             b.ready_at = 0;
             b.threat.clear();
         }
+        if gave_up {
+            w.events.push(crate::Event::Leashed {
+                who: id,
+                hp,
+                max_hp,
+            });
+        }
         if dist2(position, home) > 100 * 100 {
             step_toward(w, id, position, home, speed);
         } else {
+            if hp < max_hp {
+                w.events.push(crate::Event::ReturnedHome {
+                    who: id,
+                    hp,
+                    max_hp,
+                });
+            }
             w.units[idx].hp = max_hp;
         }
         return;

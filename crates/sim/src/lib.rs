@@ -654,6 +654,20 @@ pub enum Event {
     LeftCombat {
         who: EntityId,
     },
+    /// An enemy gave up on a living target it may no longer chase (past
+    /// its leash) and turns for home, with the health it had then.
+    Leashed {
+        who: EntityId,
+        hp: Centi,
+        max_hp: Centi,
+    },
+    /// An enemy that gave up is back at its post, healed to full: `hp` is
+    /// what it had on arriving.
+    ReturnedHome {
+        who: EntityId,
+        hp: Centi,
+        max_hp: Centi,
+    },
 }
 
 #[derive(Debug, Clone, Default)]

@@ -698,6 +698,16 @@ impl FlashHud {
                     });
                 }
                 self.invoke("onConversationChoicesShow", args);
+                // The movie keeps a two-reply and a three-reply wheel, and a
+                // wheel only hides itself when its own button is released:
+                // after a reply picked by key the last wheel would linger
+                // under this one.
+                let count = next.choices.len().max(2);
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::hide_unused_conversation_wheel(ctx, count);
+                    });
+                }
                 if next.timer_seconds > 0.0 {
                     self.invoke(
                         "onConversationChoicesStartTimer",
