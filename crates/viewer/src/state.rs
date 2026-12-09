@@ -82,6 +82,9 @@ pub struct Game {
     pub talk: Option<Talk>,
     /// Practice targets to bring back: (who, when).
     pub respawn: Vec<(EntityId, u64)>,
+    /// Side choices waiting for the interface's light or dark side flash
+    /// (`true` light), oldest first.
+    pub alignment_flash: Vec<bool>,
     /// The player's defeat and its countdown, while it lasts (`sim::defeat`).
     pub defeat: Option<sim::defeat::Defeat>,
     /// Where the way back puts the player: the area's entrance, or the

@@ -645,6 +645,7 @@ pub(crate) fn follow_conversations(
         ("Dark", alignment_before.1, dark),
     ] {
         if now > before {
+            game.alignment_flash.push(side == "Light");
             lines.push(format!(
                 "{side} side +{} ({now} points, tier {})",
                 now - before,

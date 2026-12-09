@@ -598,6 +598,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         caption: String::new(),
         talk: None,
         respawn: vec![],
+        alignment_flash: vec![],
         defeat: None,
         return_to,
         orbit: false,
