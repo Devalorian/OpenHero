@@ -642,7 +642,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
-                o.thread.invoke(
+                o.open_panel(
                     "onChangedCharacterSheetEnabled",
                     vec![Value::Bool(o.char_sheet_open)],
                 );
@@ -652,7 +652,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdToggleAbilitiesWindow", _) => {
                 o.abilities_open = !o.abilities_open;
-                o.thread.invoke(
+                o.open_panel(
                     "onChangedAbilityPageEnabled",
                     vec![Value::Bool(o.abilities_open)],
                 );
@@ -743,7 +743,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "character_sheet" | "disciplines" => {
                         o.char_sheet_open = !o.char_sheet_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedCharacterSheetEnabled",
                             vec![Value::Bool(o.char_sheet_open)],
                         );
@@ -753,7 +753,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "inventory" => {
                         o.inventory_open = !o.inventory_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedGuiInventoryEnabled",
                             vec![Value::Bool(o.inventory_open)],
                         );
@@ -763,7 +763,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "abilities" => {
                         o.abilities_open = !o.abilities_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedAbilityPageEnabled",
                             vec![Value::Bool(o.abilities_open)],
                         );
@@ -773,7 +773,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "mission_log" => {
                         o.mission_log_open = !o.mission_log_open;
-                        o.thread.invoke(
+                        o.open_panel(
                             "onChangedMissionLogEnabled",
                             vec![Value::Bool(o.mission_log_open)],
                         );
@@ -783,8 +783,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "world_map" => {
                         o.map_open = !o.map_open;
-                        o.thread
-                            .invoke("showWorldMap", vec![Value::Bool(o.map_open)]);
+                        o.open_panel("showWorldMap", vec![Value::Bool(o.map_open)]);
                         if o.map_open {
                             o.schedule_panel_sync();
                         }

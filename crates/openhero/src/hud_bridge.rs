@@ -825,45 +825,73 @@ pub(crate) fn hud(
             *feed = next;
         }
     }
-    let mut model = build_hud(g, picker.as_deref());
-    model.hide_combat = g.flash_hud;
+    // While SWTOR's HUD covers the window and no menu, picker, creator,
+    // conversation or defeat panel is up, every part of this model would be
+    // hidden, so none of it is built. The feed above is still filled, because
+    // the SWTOR HUD draws from it.
     #[cfg(feature = "flash_hud")]
-    {
-        model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
-    }
-    portrait::faces(&portraits, &mut model);
-    if let Some(enemies) = enemy_picker.as_deref() {
-        model.picker = Some(spawner::pick_list(enemies));
-    }
-    model.creator = creating
-        .as_deref()
-        .filter(|_| !creator::swtor_screen())
-        .map(creator::CreatorScreen::panel);
-    hud::apply(
-        &model,
-        &mut text,
-        &mut node,
-        &mut background,
-        &mut border,
-        &mut visibility,
-        &mut colour,
-        &mut photos,
-        &mut fonts,
-    );
-    if let Ok(mut v) = reticle.single_mut() {
-        let target_vis = if g.rig.mode == Mode::Action
-            && !g.menu.open
-            && !g.flash_prefs_open
-            && !g.creating
-            && g.talk.is_none()
+    let covered = g.flash_hud
+        && overlay.as_deref().is_some_and(|o| o.shown)
+        && !g.menu.open
+        && !g.flash_prefs_open
+        && g.talk.is_none()
+        && g.defeat.is_none()
+        && creating.is_none()
+        && picker.is_none()
+        && enemy_picker.is_none();
+    #[cfg(not(feature = "flash_hud"))]
+    let covered = false;
+    if !covered {
+        let mut model = build_hud(g, picker.as_deref());
+        model.hide_combat = g.flash_hud;
+        #[cfg(feature = "flash_hud")]
         {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *v != target_vis {
-            *v = target_vis;
+            model.hide_combat |= overlay.as_deref().is_some_and(|o| o.shown);
         }
+        portrait::faces(&portraits, &mut model);
+        if let Some(enemies) = enemy_picker.as_deref() {
+            model.picker = Some(spawner::pick_list(enemies));
+        }
+        model.creator = creating
+            .as_deref()
+            .filter(|_| !creator::swtor_screen())
+            .map(creator::CreatorScreen::panel);
+        hud::apply(
+            &model,
+            &mut text,
+            &mut node,
+            &mut background,
+            &mut border,
+            &mut visibility,
+            &mut colour,
+            &mut photos,
+            &mut fonts,
+        );
+    }
+    update_reticle(g, &mut reticle);
+}
+
+/// Show the action camera's reticle unless a menu, the preferences window, the
+/// creator or a conversation is up.
+fn update_reticle(
+    g: &Game,
+    reticle: &mut Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+) {
+    let Ok(mut v) = reticle.single_mut() else {
+        return;
+    };
+    let target_vis = if g.rig.mode == Mode::Action
+        && !g.menu.open
+        && !g.flash_prefs_open
+        && !g.creating
+        && g.talk.is_none()
+    {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if *v != target_vis {
+        *v = target_vis;
     }
 }
 

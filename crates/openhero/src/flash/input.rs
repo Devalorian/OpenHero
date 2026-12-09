@@ -91,10 +91,8 @@ pub(super) fn pointer(
         };
         if keys.just_pressed(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
-            overlay.thread.invoke(
-                "onChangedCharacterSheetEnabled",
-                vec![Value::Bool(overlay.char_sheet_open)],
-            );
+            let open = overlay.char_sheet_open;
+            overlay.open_panel("onChangedCharacterSheetEnabled", vec![Value::Bool(open)]);
             if let Some(ref mut vr) = virtual_room {
                 if overlay.char_sheet_open {
                     vr.activate("rtt_csheet_pc", None);
@@ -108,39 +106,32 @@ pub(super) fn pointer(
         }
         if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
             overlay.inventory_open = !overlay.inventory_open;
-            overlay.thread.invoke(
-                "onChangedGuiInventoryEnabled",
-                vec![Value::Bool(overlay.inventory_open)],
-            );
+            let open = overlay.inventory_open;
+            overlay.open_panel("onChangedGuiInventoryEnabled", vec![Value::Bool(open)]);
             if overlay.inventory_open {
                 schedule_sync(&mut overlay);
             }
         }
         if keys.just_pressed(KeyCode::KeyL) {
             overlay.mission_log_open = !overlay.mission_log_open;
-            overlay.thread.invoke(
-                "onChangedMissionLogEnabled",
-                vec![Value::Bool(overlay.mission_log_open)],
-            );
+            let open = overlay.mission_log_open;
+            overlay.open_panel("onChangedMissionLogEnabled", vec![Value::Bool(open)]);
             if overlay.mission_log_open {
                 schedule_sync(&mut overlay);
             }
         }
         if action_just_pressed(input::Action::Map) || keys.just_pressed(KeyCode::KeyM) {
             overlay.map_open = !overlay.map_open;
-            overlay
-                .thread
-                .invoke("showWorldMap", vec![Value::Bool(overlay.map_open)]);
+            let open = overlay.map_open;
+            overlay.open_panel("showWorldMap", vec![Value::Bool(open)]);
             if overlay.map_open {
                 schedule_sync(&mut overlay);
             }
         }
         if keys.just_pressed(KeyCode::KeyP) {
             overlay.abilities_open = !overlay.abilities_open;
-            overlay.thread.invoke(
-                "onChangedAbilityPageEnabled",
-                vec![Value::Bool(overlay.abilities_open)],
-            );
+            let open = overlay.abilities_open;
+            overlay.open_panel("onChangedAbilityPageEnabled", vec![Value::Bool(open)]);
             if overlay.abilities_open {
                 schedule_sync(&mut overlay);
             }

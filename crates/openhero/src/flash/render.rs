@@ -40,6 +40,10 @@ pub(super) struct SharedHudGpuState {
     /// waiting for `swap_hud_gpu_texture` to copy it in `RenderSystems::Prepare`.
     pub(super) pending_frame: Option<flash_hud::GpuFrame>,
     pub(super) pending_nameplates_frame: Option<flash_hud::GpuFrame>,
+    /// The HUD thread's own frame slots, so a frame the HUD finished drawing
+    /// after `show` ran is still copied into the frame being drawn.
+    pub(super) frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
+    pub(super) nameplate_frames: Option<Arc<Mutex<Option<flash_hud::GpuFrame>>>>,
 }
 
 /// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
@@ -72,23 +76,43 @@ pub(super) fn swap_hud_gpu_texture(
     };
     let hud_copy = image_id.and_then(|id| {
         let gpu_image = gpu_images.get(id)?;
-        let mut guard = bridge.0.lock().ok()?;
-        let peek = guard.pending_frame.as_ref()?;
         let sz = gpu_image.texture_descriptor.size;
+        let mut guard = bridge.0.lock().ok()?;
+        if let Some(peek) = guard.pending_frame.as_ref() {
+            if sz.width != peek.width || sz.height != peek.height {
+                return None;
+            }
+            return Some((gpu_image, guard.pending_frame.take()?));
+        }
+        // `show` took the last frame during `Update`. If the HUD has finished
+        // another one since, it belongs to this frame, not the next.
+        let slot = guard.frames.clone()?;
+        drop(guard);
+        let mut slot = slot.lock().ok()?;
+        let peek = slot.as_ref()?;
         if sz.width != peek.width || sz.height != peek.height {
             return None;
         }
-        Some((gpu_image, guard.pending_frame.take()?))
+        Some((gpu_image, slot.take()?))
     });
     let np_copy = np_image_id.and_then(|id| {
         let gpu_image = gpu_images.get(id)?;
-        let mut guard = bridge.0.lock().ok()?;
-        let peek = guard.pending_nameplates_frame.as_ref()?;
         let sz = gpu_image.texture_descriptor.size;
+        let mut guard = bridge.0.lock().ok()?;
+        if let Some(peek) = guard.pending_nameplates_frame.as_ref() {
+            if sz.width != peek.width || sz.height != peek.height {
+                return None;
+            }
+            return Some((gpu_image, guard.pending_nameplates_frame.take()?));
+        }
+        let slot = guard.nameplate_frames.clone()?;
+        drop(guard);
+        let mut slot = slot.lock().ok()?;
+        let peek = slot.as_ref()?;
         if sz.width != peek.width || sz.height != peek.height {
             return None;
         }
-        Some((gpu_image, guard.pending_nameplates_frame.take()?))
+        Some((gpu_image, slot.take()?))
     });
     if hud_copy.is_none() && np_copy.is_none() {
         return;
@@ -207,6 +231,8 @@ pub(super) fn start(
         guard.active = true;
         guard.image_id = Some(image.id());
         guard.nameplates_image_id = Some(nameplates_image.id());
+        guard.frames = Some(thread.gpu_frame_slot());
+        guard.nameplate_frames = Some(thread.nameplate_gpu_frame_slot());
     }
     commands.spawn((
         Node {
@@ -303,6 +329,9 @@ pub(super) fn show(
     mut images: ResMut<Assets<Image>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
+    // Ask for the frame this game frame will show, so a draw started by a
+    // click or a key is already on the slot by the time `Prepare` copies it.
+    overlay.thread.request_frame();
     let status = overlay.thread.status();
     if let Some(error) = status.failed.as_ref()
         && !overlay.reported
@@ -312,15 +341,26 @@ pub(super) fn show(
     }
     // The HUD's cost, every 15 seconds, so a slow HUD shows in the log.
     if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 15) {
+        let age = if overlay.frame_age_count > 0 {
+            overlay.frame_age_ms / overlay.frame_age_count as f32
+        } else {
+            0.0
+        };
         info!(
-            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
-            status.tick_ms, status.render_ms
+            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread. \
+             A frame is drawn {:.1} ms after the input that caused it, and reaches the \
+             window {:.1} ms after it was drawn",
+            status.tick_ms, status.render_ms, status.input_to_draw_ms, age
         );
+        overlay.frame_age_ms = 0.0;
+        overlay.frame_age_count = 0;
         overlay.logged = Some(std::time::Instant::now());
     }
     let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
     if using_shared_gpu {
         if let Some(frame) = overlay.thread.take_gpu_frame() {
+            overlay.frame_age_ms += frame.drawn_at.elapsed().as_secs_f32() * 1000.0;
+            overlay.frame_age_count += 1;
             let (w, h) = (frame.width, frame.height);
             overlay.frame_dock = frame.dock;
             overlay.frame_size = (w, h);
@@ -365,6 +405,8 @@ pub(super) fn show(
     let Some(frame) = overlay.thread.take_frame() else {
         return;
     };
+    overlay.frame_age_ms += frame.drawn_at.elapsed().as_secs_f32() * 1000.0;
+    overlay.frame_age_count += 1;
     let handle = overlay.image.clone();
     let fits = images
         .get(&handle)
@@ -449,6 +491,9 @@ impl Overlay {
             area_map_notes: Vec::new(),
             last_map_notes_hash: 0,
             synthetic_mouse_until: None,
+            pending_panel_events: Vec::new(),
+            frame_age_ms: 0.0,
+            frame_age_count: 0,
         }
     }
 }

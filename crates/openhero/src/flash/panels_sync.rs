@@ -288,8 +288,12 @@ pub(super) fn sync_panels(
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
     if !overlay.shown {
+        // Nothing to fill yet, but a panel the player asked for still opens.
+        overlay.flush_panel_events();
         return;
     }
+    // A panel opening this frame is filled before its open event is sent.
+    let opening_panel = !overlay.pending_panel_events.is_empty();
 
     // 1. Inventory capacity, wallet currencies, and quickbar unlock (once after HUD is ready).
     if !overlay.inventory_init_sent {
@@ -765,7 +769,7 @@ pub(super) fn sync_panels(
         //    registers its invoke listeners (two pulses so nested child panels
         //    such as CharacterSheet -> Inventory also receive data).
         let now = std::time::Instant::now();
-        let mut due = false;
+        let mut due = opening_panel;
         if overlay.panel_sync_due.is_some_and(|t| now >= t) {
             overlay.panel_sync_due = None;
             due = true;
@@ -911,4 +915,9 @@ pub(super) fn sync_panels(
             }
         }
     }
+
+    // The panel events waited for their data. They go out in the same batch
+    // the HUD drains before it ticks, so the window's first drawn frame
+    // already holds it.
+    overlay.flush_panel_events();
 }

@@ -280,6 +280,12 @@ pub(crate) struct Overlay {
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
     /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
+    /// Panel open and close events held back until their data is sent.
+    pub(super) pending_panel_events: Vec<(&'static str, Vec<flash_hud::Value>)>,
+    /// How old the HUD frames were when the host took them, summed in ms.
+    pub(super) frame_age_ms: f32,
+    /// How many frames that sum covers.
+    pub(super) frame_age_count: u32,
 }
 
 impl Overlay {
@@ -296,6 +302,19 @@ impl Overlay {
         let now = std::time::Instant::now();
         self.panel_sync_due = Some(now + std::time::Duration::from_millis(80));
         self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(350));
+    }
+
+    /// Open or close a HUD panel once its data has been sent, so the window's
+    /// first drawn frame already holds the data instead of opening empty.
+    pub(crate) fn open_panel(&mut self, event: &'static str, args: Vec<flash_hud::Value>) {
+        self.pending_panel_events.push((event, args));
+    }
+
+    /// Send the panel events that were waiting for their data.
+    pub(super) fn flush_panel_events(&mut self) {
+        for (event, args) in std::mem::take(&mut self.pending_panel_events) {
+            self.thread.invoke(event, args);
+        }
     }
 }
 

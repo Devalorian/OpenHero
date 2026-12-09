@@ -7,6 +7,8 @@
 //! and ping-pongs between two output textures so Bevy never samples a texture
 //! while Ruffle is writing to it.
 
+use std::time::Instant;
+
 use ruffle_render_wgpu::wgpu;
 
 /// Shared `wgpu` handles provided by the host (Bevy's `RenderApp`) so Ruffle
@@ -28,6 +30,8 @@ pub struct GpuFrame {
     pub view: wgpu::TextureView,
     /// Docked-panel bounds snapshotted at the exact moment this frame was drawn.
     pub dock: crate::PrefsDockState,
+    /// When the HUD finished drawing it, so the host can report its age.
+    pub drawn_at: Instant,
     /// Counts up by one for each frame drawn.
     pub number: u64,
 }

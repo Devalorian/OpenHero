@@ -204,6 +204,8 @@ pub struct FlashHud {
     /// Remaining ticks to run panel-window reveal and stretched-text fixups
     /// after entering `Stage::Ready`, opening a panel, or resizing.
     panel_fixup_ticks: u8,
+    /// Draws left before the stretched-text repair walks the tree again.
+    fixup_draws: u8,
     /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
     custom_functions_ready: bool,
 }
@@ -422,6 +424,7 @@ impl FlashHud {
             width,
             height,
             panel_fixup_ticks: 0,
+            fixup_draws: 0,
             custom_functions_ready,
         })
     }
@@ -1321,16 +1324,32 @@ impl FlashHud {
         }
     }
 
+    /// Whether this draw also repairs stretched panel text. The repair walks
+    /// the whole display tree, so it runs every fourth draw; `advance` already
+    /// covers the frames right after a panel opens or the window resizes.
+    fn take_fixup_slot(&mut self) -> bool {
+        if self.fixup_draws == 0 {
+            self.fixup_draws = 3;
+            true
+        } else {
+            self.fixup_draws -= 1;
+            false
+        }
+    }
+
     /// Draw the HUD directly onto the shared GPU device and blit it into a
     /// straight-alpha `Rgba8UnormSrgb` texture ready for the host UI.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
     pub fn render_to_gpu(&mut self) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
+        let fix_up = self.take_fixup_slot();
         let blitter = self.gpu_blitter.as_mut()?;
         let mut player = self.player.lock().ok()?;
         if !player.needs_render() {
             return None;
         }
-        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
@@ -1344,11 +1363,14 @@ impl FlashHud {
     /// Draw the HUD and read it back into `out`, returning `(width, height)`.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
     pub fn render_into(&mut self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {
+        let fix_up = self.take_fixup_slot();
         let mut player = self.player.lock().ok()?;
         if !player.needs_render() {
             return None;
         }
-        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
