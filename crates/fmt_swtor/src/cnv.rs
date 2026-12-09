@@ -827,9 +827,15 @@ impl Conversation {
             .iter()
             .find(|n| !n.quests.is_empty() && n.quests.iter().all(holds))
             .or_else(|| {
+                // A plain start with nothing to say and nowhere to go (no
+                // line, no follow-on) would end the conversation before it
+                // begins; one that speaks or routes on is taken first.
+                let plain = |n: &&&Node| n.quests.is_empty() && n.other_conditions == 0;
                 starts
                     .iter()
-                    .find(|n| n.quests.is_empty() && n.other_conditions == 0)
+                    .filter(plain)
+                    .find(|n| n.line.is_some() || !n.next.is_empty())
+                    .or_else(|| starts.iter().find(plain))
             })
             .copied()
     }
@@ -1622,6 +1628,46 @@ mod tests {
         // Otherwise the first unconditioned start in the root's order.
         assert_eq!(at(Some(5)), Some(2));
         assert_eq!(at(None), Some(2));
+    }
+
+    #[test]
+    fn an_empty_plain_start_gives_way_to_one_that_speaks() {
+        // Laotah's shape: root order [40, 2, 1]; 40 has no line and leads
+        // nowhere, 2 waits for a quest step, 1 is a plain start with a line.
+        let node = |id: i64, line: bool, next: Vec<i64>, quests: Vec<QuestCondition>| Node {
+            id,
+            next,
+            line: line.then(|| ("str.cnv.x".to_string(), id as u64)),
+            quests,
+            ..Node::default()
+        };
+        let quest = 9;
+        let c = Conversation {
+            nodes: vec![
+                node(1, true, vec![], vec![]),
+                node(
+                    2,
+                    true,
+                    vec![3],
+                    vec![QuestCondition {
+                        quest,
+                        flag: None,
+                        steps: vec![77],
+                    }],
+                ),
+                node(3, true, vec![], vec![]),
+                node(40, false, vec![], vec![]),
+            ],
+            root: vec![40, 2, 1],
+            ..Conversation::default()
+        };
+        let at = |step: Option<i64>| {
+            c.start(&move |q| (q == quest).then_some(step).flatten().map(|s| vec![s]))
+                .map(|n| n.id)
+        };
+        assert_eq!(at(Some(77)), Some(2), "the quest's step picks its start");
+        assert_eq!(at(Some(5)), Some(1), "off the step, the start that speaks");
+        assert_eq!(at(None), Some(1));
     }
 
     #[test]
