@@ -268,6 +268,8 @@ pub struct Controls {
     pub guard: Option<Guard>,
     /// The caster goes to its target (a leap or a charge).
     pub to_target: bool,
+    /// How long a taunt forces its target onto the caster, in milliseconds.
+    pub taunt_ms: Option<u32>,
 }
 
 /// The scripts an effect's appearance actions name (action 3, string 8), in
@@ -348,6 +350,9 @@ impl Ability {
                 let ms = ms.min(i64::from(u32::MAX)) as u32;
                 if meta.has_stun && self.controls.stun_ms.is_none() {
                     self.controls.stun_ms = Some(ms);
+                }
+                if meta.taunts && self.controls.taunt_ms.is_none() {
+                    self.controls.taunt_ms = Some(ms);
                 }
                 if let Some(percent) = meta.movement_speed_percent
                     && percent > 0.0

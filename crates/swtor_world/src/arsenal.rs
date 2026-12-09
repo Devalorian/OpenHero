@@ -608,13 +608,17 @@ pub fn player_kit(
                 .is_some()
                 || a.meta.regen_share.is_some()
                 || a.meta.restore.is_some());
-        if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
+        // A taunt strikes nothing either, but a tank fights with it.
+        let taunts = a.controls.taunt_ms.is_some();
+        if !(is_basic || is_interrupt || loadout::strikes(a) || guards || taunts)
+            || a.numbers.passive
+        {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
-                let striking = !guards || loadout::strikes(a);
+                let striking = !guards || loadout::strikes(a) || taunts;
                 out.abilities.push((def, a.name.clone()));
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
