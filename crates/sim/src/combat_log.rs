@@ -157,6 +157,9 @@ pub fn format_event(
                 "RemoveEffect: Cover"
             }
         ),
+        Event::LeftCombat { who } => {
+            format!("[{ts}] [{}] [] [] [Event: ExitCombat] ()", unit_name(who))
+        }
         Event::Refused { .. } | Event::Whiffed { .. } | Event::Staggered { .. } => return None,
     };
     Some(line)

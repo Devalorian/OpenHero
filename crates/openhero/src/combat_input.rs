@@ -2254,6 +2254,7 @@ pub(crate) fn step(
                 who.0,
                 if in_cover { "took cover" } else { "left cover" }
             ),
+            Event::LeftCombat { who } => format!("#{} left combat", who.0),
             Event::Slowed {
                 who,
                 ability,

@@ -3153,6 +3153,11 @@ pub(crate) fn arm_player(
                 swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
             }
         };
+        // Focus and Rage drain away out of combat; the other pools refill.
+        me.out_of_combat_drain = match class.resource {
+            swtor_world::arsenal::Resource::Focus => sim::tuning::OUT_OF_COMBAT_FOCUS_DRAIN,
+            _ => 0,
+        };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
         .abilities
