@@ -348,6 +348,53 @@ impl RewardLooks {
     }
 }
 
+/// Whether the journal and tracker list a quest the player holds. A hidden
+/// quest, or one with no task line anywhere (a class's story variables,
+/// `JK Global Variables`), is the game's own bookkeeping; so is one the
+/// mission index doesn't know, as the journal names every mission it lists.
+fn listed_in_journal(meta: Option<&swtor_world::quests::Mission>) -> bool {
+    meta.is_some_and(|m| {
+        !m.hidden
+            && m.steps
+                .iter()
+                .flat_map(|s| &s.tasks)
+                .any(|t| t.text.is_some())
+    })
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::listed_in_journal;
+    use swtor_world::quests::{Mission, MissionStep, MissionTask};
+
+    #[test]
+    fn only_known_missions_with_a_task_line_are_listed() {
+        let step = |text: Option<&str>| MissionStep {
+            tasks: vec![MissionTask {
+                text: text.map(str::to_string),
+                ..MissionTask::default()
+            }],
+            ..MissionStep::default()
+        };
+        let shown = Mission {
+            steps: vec![step(None), step(Some("Defeat Flesh Raiders"))],
+            ..Mission::default()
+        };
+        assert!(listed_in_journal(Some(&shown)));
+        let variables_only = Mission {
+            steps: vec![step(None)],
+            ..Mission::default()
+        };
+        assert!(!listed_in_journal(Some(&variables_only)));
+        let hidden = Mission {
+            hidden: true,
+            ..shown.clone()
+        };
+        assert!(!listed_in_journal(Some(&hidden)));
+        assert!(!listed_in_journal(None), "an unknown quest is not listed");
+    }
+}
+
 /// The player's class as the data names it (`jedi_knight`, `jedi_wizard`):
 /// the story's, else the loadout's.
 fn player_class(g: &crate::Game) -> String {
@@ -466,17 +513,7 @@ pub(super) fn sync_panels(
                 .as_deref()
                 .and_then(|qi| qi.missions.as_ref())
                 .and_then(|ms| ms.get(qid));
-            // A hidden quest, or one with no task line anywhere (a class's story
-            // variables, `JK Global Variables`), is the game's own bookkeeping,
-            // not a mission the journal lists.
-            if meta.is_some_and(|m| {
-                m.hidden
-                    || !m
-                        .steps
-                        .iter()
-                        .flat_map(|s| &s.tasks)
-                        .any(|t| t.text.is_some())
-            }) {
+            if !listed_in_journal(meta) {
                 continue;
             }
             let (image, rewards) = match (meta, quest_index.as_deref(), &install, &catalog) {
@@ -507,13 +544,15 @@ pub(super) fn sync_panels(
                         let tasks = m
                             .tasks_at(step_num)
                             .iter()
-                            .map(|t| flash_hud::panels::MissionTask {
-                                text: t
-                                    .text
-                                    .clone()
-                                    .unwrap_or_else(|| format!("Objective {}", t.number)),
-                                current: game.world.quests.task_count(qid, t.key).max(0) as u32,
-                                max: t.count.max(0) as u32,
+                            // A task with no line is the quest's own bookkeeping:
+                            // the journal shows no placeholder for it.
+                            .filter_map(|t| {
+                                Some(flash_hud::panels::MissionTask {
+                                    text: t.text.clone()?,
+                                    current: game.world.quests.task_count(qid, t.key).max(0)
+                                        as u32,
+                                    max: t.count.max(0) as u32,
+                                })
                             })
                             .collect();
                         let journal = m
@@ -537,18 +576,8 @@ pub(super) fn sync_panels(
                             tasks,
                         )
                     }
-                    None => (
-                        format!("Quest {qid:016x}"),
-                        "Mission".to_string(),
-                        1,
-                        false,
-                        false,
-                        String::new(),
-                        vec![flash_hud::panels::MissionTask {
-                            text: format!("Step {step_num}"),
-                            ..Default::default()
-                        }],
-                    ),
+                    // Passed over above: the journal lists only known missions.
+                    None => continue,
                 };
             let short_id = (qid as u32).max(1);
             missions.push(flash_hud::panels::MissionEntry {
