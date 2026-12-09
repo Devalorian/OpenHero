@@ -1133,9 +1133,10 @@ pub fn film(
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
                 }
+                // The last line (no node follows) ends the conversation the
+                // same way, so control returns to the player on its own.
                 if !t.walk.is_choice_for(&t.class, t.female)
                     && line_done
-                    && !t.walk.options_for(&t.class, t.female).is_empty()
                     && t.walk.pick_for(&t.class, t.female, 0)
                 {
                     t.voice.finished = None;
@@ -1171,6 +1172,28 @@ pub fn film(
                     t.shot = Some((shot, now));
                     fallback_log = Some(format!("camera: {what}"));
                 }
+            }
+        }
+        // Without a director a spoken line is done when its voice ends (or
+        // after the reading pause when it has none), then the walk moves on,
+        // past the last line to the end of the conversation.
+        if t.director.is_none()
+            && let Some(node_id) = t.walk.node().filter(|n| n.line.is_some()).map(|n| n.id)
+            && !t.walk.is_choice_for(&t.class, t.female)
+        {
+            let done = if t.voice.finished == Some(node_id) {
+                true
+            } else if !t.voice.playing {
+                t.unvoiced += dt;
+                t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds
+            } else {
+                false
+            };
+            if done && t.walk.pick_for(&t.class, t.female, 0) {
+                t.voice.finished = None;
+                t.unvoiced = 0.0;
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
             }
         }
     }

@@ -96,9 +96,14 @@ pub(crate) fn read_input(
     }
     if let Some(t) = &mut g.talk {
         let closed = talk_input(t, &keys, &pads);
-        if closed || keys.just_pressed(KeyCode::Escape) {
+        // A conversation that has reached its end closes on its own, as
+        // Escape would, and hands the camera and keys back to the player.
+        // Played to its end it counts as spoken to (the "speak to" task);
+        // left part way, it doesn't.
+        let ended = t.walk.ended();
+        if closed || keys.just_pressed(KeyCode::Escape) || ended {
             g.talk = None;
-            g.talk_left = true;
+            g.talk_left = !ended;
         }
         return;
     }
