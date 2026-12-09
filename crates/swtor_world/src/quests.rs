@@ -47,6 +47,8 @@ pub struct MissionStep {
     /// The spawners and encounters (record ids) this step shows (`true`)
     /// or hides (`false`); one it doesn't name keeps its earlier state.
     pub phases: Vec<(u64, bool)>,
+    /// The branches it leads to when done (`qst::STEP_NEXT_BRANCHES`).
+    pub next_branches: Vec<i64>,
 }
 
 /// One mission, as the journal and a report see it.
@@ -102,12 +104,110 @@ impl Mission {
     /// one path through the mission, and two branches are alternatives
     /// rather than a sequence, so a step never leads into another branch.
     pub fn next_step(&self, number: i64) -> Option<i64> {
+        self.next_step_with(number, None, false)
+    }
+
+    /// The step after `number`, routed the way the mission's data routes it.
+    /// A step that lists branches ([`MissionStep::next_branches`]) leads to
+    /// the first step of one of them: with several, the one that fits the
+    /// player's choice (`intent`: `Some(true)` a fight, `Some(false)` a
+    /// peaceful end), the fighting branch for a fight and the other for a
+    /// peaceful end, else the first listed. Otherwise the next step of the
+    /// same branch; but when the step was just finished by a peaceful
+    /// choice (`by_choice`), a next step that is a fight is skipped for
+    /// where the branch's last step leads (Dark Temptations: "Go in peace"
+    /// skips "Defeat Scout Chief Moorint" and its aftermath for the merge,
+    /// "Speak to T7").
+    pub fn next_step_with(
+        &self,
+        number: i64,
+        intent: Option<bool>,
+        by_choice: bool,
+    ) -> Option<i64> {
         let at = self.steps.iter().position(|s| s.number == number)?;
-        let branch = self.steps[at].branch;
-        self.steps[at + 1..]
+        let here = &self.steps[at];
+        let first_of = |branch: i64| {
+            self.steps
+                .iter()
+                .find(|s| s.branch == branch)
+                .map(|s| s.number)
+        };
+        if !here.next_branches.is_empty() {
+            let pick = match (here.next_branches.len(), intent) {
+                (1, _) | (_, None) => here.next_branches.first(),
+                (_, Some(fight)) => here
+                    .next_branches
+                    .iter()
+                    .find(|&&b| self.branch_fights(b) == fight)
+                    .or(here.next_branches.first()),
+            };
+            return pick.and_then(|&b| first_of(b));
+        }
+        let next = self.steps[at + 1..]
             .iter()
-            .find(|s| s.branch == branch)
-            .map(|s| s.number)
+            .find(|s| s.branch == here.branch)?;
+        let fights = next.tasks.iter().any(|t| !t.kills.is_empty());
+        if by_choice && intent == Some(false) && fights {
+            let merge = self
+                .steps
+                .iter()
+                .rev()
+                .find(|s| s.branch == here.branch)
+                .and_then(|last| last.next_branches.first())
+                .and_then(|&b| first_of(b));
+            if merge.is_some() {
+                return merge;
+            }
+        }
+        Some(next.number)
+    }
+
+    /// Whether any step of `branch` has something to defeat.
+    fn branch_fights(&self, branch: i64) -> bool {
+        self.steps
+            .iter()
+            .filter(|s| s.branch == branch)
+            .any(|s| s.tasks.iter().any(|t| !t.kills.is_empty()))
+    }
+
+    /// What the choices this character made in conversations say about how
+    /// the mission goes on: the quest's `cnv_` variables that are set, read
+    /// by their names (`cnv_chose_to_fight_pilgrims` a fight,
+    /// `cnv_dealt_peacefully_pilgrims` a peaceful end). `None` when none of
+    /// them says, or they disagree.
+    pub fn choice_intent(&self, log: &Log) -> Option<bool> {
+        let mut fight = false;
+        let mut peace = false;
+        for (id, name) in &self.variables {
+            if !name.starts_with("cnv_") || log.variable(self.id, *id).unwrap_or(0) == 0 {
+                continue;
+            }
+            match intent_of(name) {
+                Some(true) => fight = true,
+                Some(false) => peace = true,
+                None => {}
+            }
+        }
+        match (fight, peace) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// What a conversation choice's variable name says: `Some(true)` a fight,
+/// `Some(false)` a peaceful end, `None` neither.
+pub fn intent_of(name: &str) -> Option<bool> {
+    const FIGHT: [&str; 5] = ["fight", "attack", "kill", "violen", "murder"];
+    const PEACE: [&str; 5] = ["peace", "spare", "mercy", "persuade", "let_go"];
+    let name = name.to_ascii_lowercase();
+    let fight = FIGHT.iter().any(|w| name.contains(w));
+    let peace = PEACE.iter().any(|w| name.contains(w));
+    match (fight, peace) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -493,6 +593,27 @@ impl Missions {
     /// Move a held mission on when every task of the step it is at is done,
     /// and finish it when its last step is.
     pub fn advance(&self, log: &mut Log, mission: usize) -> Vec<Change> {
+        self.advance_with(log, mission, None)
+    }
+
+    /// [`Self::advance`] for a step a conversation choice just finished:
+    /// `intent` is what the choice's variable says ([`intent_of`]), so a
+    /// peaceful choice skips a fight that would follow.
+    pub fn advance_by_choice(
+        &self,
+        log: &mut Log,
+        mission: usize,
+        intent: Option<bool>,
+    ) -> Vec<Change> {
+        self.advance_with(log, mission, Some(intent))
+    }
+
+    fn advance_with(
+        &self,
+        log: &mut Log,
+        mission: usize,
+        choice: Option<Option<bool>>,
+    ) -> Vec<Change> {
         let Some(m) = self.by_index(mission) else {
             return vec![];
         };
@@ -502,7 +623,8 @@ impl Missions {
         if !self.step_done(log, m, step) {
             return vec![];
         }
-        match m.next_step(step) {
+        let intent = choice.flatten().or_else(|| m.choice_intent(log));
+        match m.next_step_with(step, intent, choice.is_some()) {
             Some(next) => {
                 log.set_step(m.id, next);
                 vec![Change::Advanced {
@@ -605,6 +727,7 @@ impl Missions {
                 tasks,
                 journal_text,
                 phases: step.phases.clone(),
+                next_branches: step.next_branches.clone(),
             });
         }
         Mission {
@@ -779,6 +902,78 @@ mod tests {
     use super::*;
     use fmt_swtor::qst::task_key;
 
+    #[test]
+    fn a_fork_and_a_peaceful_choice_route_by_the_branch_data() {
+        // Dark Temptations' shape: 1 forks to 5 or 6; 5 is quiet; 6 fights
+        // and then speaks; both lead to 12.
+        let step = |branch: i64, number: i64, kills: bool, next: &[i64]| MissionStep {
+            branch,
+            number,
+            tasks: vec![MissionTask {
+                number: 1,
+                kills: if kills { vec![0xaa] } else { vec![] },
+                count: 1,
+                ..Default::default()
+            }],
+            next_branches: next.to_vec(),
+            ..Default::default()
+        };
+        let m = Mission {
+            id: 0xe000_a9cb_998f_eba9,
+            steps: vec![
+                step(1, 6, false, &[5, 6]),
+                step(5, 5001, false, &[]),
+                step(5, 5002, false, &[12]),
+                step(6, 6001, false, &[]),
+                step(6, 6002, true, &[]),
+                step(6, 6003, false, &[12]),
+                step(12, 12001, false, &[]),
+            ],
+            variables: vec![
+                (
+                    0xa9cb_998f_eba9_00ce,
+                    "cnv_dealt_peacefully_pilgrims".into(),
+                ),
+                (0xa9cb_998f_eba9_026a, "cnv_chose_to_fight_pilgrims".into()),
+                (
+                    0xa9cb_998f_eba9_00b0,
+                    "qm_force_flesh_raiders_killed".into(),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            m.next_step(6),
+            Some(5001),
+            "no choice: the first branch listed"
+        );
+        assert_eq!(
+            m.next_step_with(6, Some(true), false),
+            Some(6001),
+            "a fight: the fighting branch"
+        );
+        assert_eq!(m.next_step_with(6, Some(false), false), Some(5001));
+        assert_eq!(
+            m.next_step(5002),
+            Some(12001),
+            "a branch's end leads to its merge"
+        );
+        // "Go in peace" at 6001 skips the fight and its aftermath.
+        assert_eq!(m.next_step_with(6001, Some(false), true), Some(12001));
+        // Not finished by that choice: the branch goes on as written.
+        assert_eq!(m.next_step_with(6001, Some(false), false), Some(6002));
+        assert_eq!(m.next_step_with(6001, Some(true), true), Some(6002));
+        assert_eq!(intent_of("cnv_chose_to_fight_pilgrims"), Some(true));
+        assert_eq!(intent_of("cnv_dealt_peacefully_pilgrims"), Some(false));
+        assert_eq!(intent_of("cnv_called_upon_dark_side"), None);
+        // Only set conversation choices count, not the quest's kill counter.
+        let mut log = Log::default();
+        log.set_variable(m.id, 0xa9cb_998f_eba9_00b0, 1);
+        assert_eq!(m.choice_intent(&log), None);
+        log.set_variable(m.id, 0xa9cb_998f_eba9_00ce, 1);
+        assert_eq!(m.choice_intent(&log), Some(false));
+    }
+
     #[allow(clippy::type_complexity)]
     fn mission(id: u64, name: &str, steps: &[(i64, &[(i64, i64, &[u64])])]) -> Mission {
         Mission {
@@ -802,6 +997,7 @@ mod tests {
                         .collect(),
                     journal_text: None,
                     phases: Vec::new(),
+                    next_branches: Vec::new(),
                 })
                 .collect(),
             ..Default::default()

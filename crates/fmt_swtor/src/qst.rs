@@ -37,6 +37,11 @@ pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
 /// or hides, each an object carrying [`PHASE_SHOWN`] or [`PHASE_HIDDEN`].
 /// One the step doesn't name keeps the state an earlier step gave it.
 pub const STEP_PHASES: u64 = 0x4000_000a_731c_d8be;
+/// The branches a step leads to when it is done, by number: a step where
+/// the mission forks lists each way it can go (Dark Temptations' "Speak to
+/// Ranna Tao'Ven" leads to 5 or 6), and a branch's last step names the one
+/// it merges into (12). Empty: the next step of the same branch.
+pub const STEP_NEXT_BRANCHES: u64 = 0x4000_0001_5a78_fe7d;
 pub const PHASE_SHOWN: u64 = 0x4000_0000_5b20_eaaa;
 pub const PHASE_HIDDEN: u64 = 0x4000_0000_3aef_5105;
 
@@ -157,6 +162,8 @@ pub struct Step {
     /// The records this step shows (`true`) or hides (`false`), from
     /// [`STEP_PHASES`]; a named record with neither flag is left out.
     pub phases: Vec<(u64, bool)>,
+    /// The branches it leads to ([`STEP_NEXT_BRANCHES`]).
+    pub next_branches: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -383,6 +390,12 @@ pub fn read(fields: &Fields) -> Option<Quest> {
                         tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
                         journal_entries,
                         phases: phases(get(s, STEP_PHASES)),
+                        next_branches: match get(s, STEP_NEXT_BRANCHES) {
+                            Some(Value::List(items)) => {
+                                items.iter().filter_map(|v| int(Some(v))).collect()
+                            }
+                            _ => Vec::new(),
+                        },
                     }
                 })
                 .collect(),

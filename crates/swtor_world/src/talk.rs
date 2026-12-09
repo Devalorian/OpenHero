@@ -1238,6 +1238,7 @@ mod tests {
             }],
             journal_entries: Vec::new(),
             phases: Vec::new(),
+            next_branches: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {
