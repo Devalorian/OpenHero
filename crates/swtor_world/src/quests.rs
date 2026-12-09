@@ -640,20 +640,17 @@ impl Missions {
         }
     }
 
-    /// Whether every task of `step` has its count. Tasks that share one
-    /// state value are alternatives: any one of them done does for all. A
+    /// Whether every task of `step` has its count. A task's state value is
+    /// the kind of task it is, which a step's tasks often share ("Defeat
+    /// Suri", "Defeat Tannac", "Defeat Tannac's Followers" all carry the
+    /// same one), so it never makes tasks alternatives: each is needed. A
     /// step with no tasks is not done by this test; nothing would tick it.
     fn step_done(&self, log: &Log, mission: &Mission, step: i64) -> bool {
         let tasks = mission.tasks_at(step);
-        let done = |t: &MissionTask| log.task_count(mission.id, t.key) >= t.count;
         !tasks.is_empty()
-            && tasks.iter().all(|t| {
-                done(t)
-                    || t.state.is_some()
-                        && tasks
-                            .iter()
-                            .any(|other| other.state == t.state && done(other))
-            })
+            && tasks
+                .iter()
+                .all(|t| log.task_count(mission.id, t.key) >= t.count)
     }
 
     /// Every mission in the install, read from the catalog's one walk.
@@ -1063,7 +1060,9 @@ mod tests {
     }
 
     #[test]
-    fn tasks_sharing_a_state_are_either_one() {
+    fn tasks_sharing_a_state_are_all_needed() {
+        // Dark Temptations' ambush: Defeat Scout Chief Moorint, Saylew and
+        // Eseni all carry one state value, and all three must fall.
         let other = 0xe000_0000_0000_0022;
         let third = 0xe000_0000_0000_0033;
         let mut m = mission(
@@ -1081,6 +1080,11 @@ mod tests {
         let mut log = Log::default();
         log.take(Q);
         let changes = missions.record_kill_by_id(&mut log, other);
+        assert!(
+            !changes.iter().any(|c| matches!(c, Change::Advanced { .. })),
+            "one of two is not the step"
+        );
+        let changes = missions.record_kill_by_id(&mut log, K);
         assert!(changes.contains(&Change::Advanced {
             mission: 0,
             from: 1,
