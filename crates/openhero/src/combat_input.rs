@@ -2349,6 +2349,21 @@ pub(crate) fn step(
                 if in_cover { "took cover" } else { "left cover" }
             ),
             Event::LeftCombat { who } => format!("#{} left combat", who.0),
+            Event::Leashed { who, hp, max_hp } => {
+                format!(
+                    "#{} gave up the chase at {}/{} health",
+                    who.0,
+                    hp / 100,
+                    max_hp / 100
+                )
+            }
+            Event::ReturnedHome { who, hp, max_hp } => format!(
+                "#{} back home: {}/{} health, healed to {}",
+                who.0,
+                hp / 100,
+                max_hp / 100,
+                max_hp / 100
+            ),
             Event::Slowed {
                 who,
                 ability,

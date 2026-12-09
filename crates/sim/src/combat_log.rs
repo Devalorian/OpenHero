@@ -193,6 +193,21 @@ pub fn format_event(
         Event::LeftCombat { who } => {
             format!("[{ts}] [{}] [] [] [Event: ExitCombat] ()", unit_name(who))
         }
+        // Its health as a number, so a leash can be read from the log.
+        Event::Leashed { who, hp, max_hp } => format!(
+            "[{ts}] [{}] [] [] [Event: Leash] ({}/{} health)",
+            unit_name(who),
+            hp / 100,
+            max_hp / 100
+        ),
+        Event::ReturnedHome { who, hp, max_hp } => format!(
+            "[{ts}] [{}] [] [] [Event: ReturnedHome] ({}/{} health -> {}/{})",
+            unit_name(who),
+            hp / 100,
+            max_hp / 100,
+            max_hp / 100,
+            max_hp / 100
+        ),
         // A refused use is kept with its reason, so a parse can tell range,
         // facing, cost and target apart when a press does nothing.
         Event::Refused { by, ability, why } => format!(

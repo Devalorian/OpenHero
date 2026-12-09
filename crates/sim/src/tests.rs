@@ -426,12 +426,27 @@ fn enemies_close_in_and_fight_through_the_same_rules() {
     );
     assert!(w.unit(ME).unwrap().hp < 100_000, "and hit");
     // The player runs off past the leash: it gives up and walks home.
+    w.units[1].hp = w.units[1].max_hp / 4;
     w.units[0].position = [0, -5_000, 0];
-    run(&mut w, 10_000);
+    let mut seen = vec![];
+    for _ in 0..10_000 / TICK {
+        w.step(&[]);
+        seen.extend(w.events.iter().cloned());
+    }
     let foe = w.unit(FOE).unwrap();
     assert_eq!(foe.target, None);
     assert!(dist2(foe.position, [0, 1_000, 0]) <= 100 * 100);
     assert_eq!(foe.hp, foe.max_hp);
+    // Both ends are in the log with the health as a number.
+    let (quarter, max_hp) = (foe.max_hp / 4, foe.max_hp);
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        Event::Leashed { who: FOE, hp, .. } if *hp == quarter
+    )));
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        Event::ReturnedHome { who: FOE, hp, max_hp: m } if *hp == quarter && *m == max_hp
+    )));
 }
 
 #[test]
