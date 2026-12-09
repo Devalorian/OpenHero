@@ -73,6 +73,11 @@ pub(super) fn send(
                 if overlay.player_xp >= needed {
                     overlay.player_xp -= needed;
                     overlay.player_level += 1;
+                    // The character's combat numbers follow the level
+                    // (`armory::follow_player_level`).
+                    if let Some(g) = game.as_deref_mut() {
+                        g.player_level = u8::try_from(overlay.player_level).unwrap_or(u8::MAX);
+                    }
                     overlay.thread.invoke_function(
                         "setPlayerLevel",
                         vec![Value::Number(f64::from(overlay.player_level))],

@@ -540,6 +540,10 @@ fn main() {
     )
     .add_systems(
         Update,
+        follow_player_level.in_set(Stage::World).before(sync),
+    )
+    .add_systems(
+        Update,
         swap_player_model
             .run_if(resource_exists::<PlayerModelRequest>)
             .in_set(Stage::World)

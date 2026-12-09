@@ -121,7 +121,7 @@ pub(crate) struct Armory {
     /// player only ever has one bar.
     pub(crate) player: std::sync::Mutex<
         std::collections::HashMap<
-            (&'static str, String),
+            (&'static str, String, u8),
             std::sync::Arc<swtor_world::arsenal::Kit>,
         >,
     >,
@@ -206,8 +206,9 @@ impl Armory {
         install: &tor_vfs::Install,
         class: swtor_world::arsenal::ClassKit,
         discipline: &str,
+        level: u8,
     ) -> Option<std::sync::Arc<swtor_world::arsenal::Kit>> {
-        let key = (class.class, discipline.to_string());
+        let key = (class.class, discipline.to_string(), level);
         if let Ok(kits) = self.player.lock()
             && let Some(kit) = kits.get(&key)
         {
@@ -223,7 +224,7 @@ impl Armory {
             &self.keys,
             class,
             Some(discipline),
-            &self.practice,
+            level,
         ));
         let refs: Vec<_> = kit.name_refs.to_vec();
         let lang = active_lang();
@@ -1053,7 +1054,7 @@ pub(crate) fn prepare_arm(
     };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
-    let armed = armory.player_kit(&install, class, &discipline);
+    let armed = armory.player_kit(&install, class, &discipline, armory.practice.level);
     marks.mark("player kit");
     // Each ability's sounds, from its effect scripts. Reading the sound files
     // of every class's kit cost 5 s of the launch, and only the kit in hand
@@ -1176,6 +1177,7 @@ pub(crate) fn arm(
     ready: Option<Res<ArmReady>>,
     mut game: ResMut<Game>,
     armed: Option<Res<Armory>>,
+    area: Option<Res<viewer::AreaPlay>>,
 ) {
     let ready = ready.and_then(|r| r.0.lock().ok().and_then(|mut p| p.take()));
     commands.remove_resource::<ArmReady>();
@@ -1186,7 +1188,8 @@ pub(crate) fn arm(
     {
         let loadout = game.menu.gameplay.loadout;
         let discipline = game.menu.gameplay.discipline_key().to_string();
-        arm_player(&mut game, armory, &install.0, loadout, &discipline);
+        let level = area.is_some().then_some(game.player_level);
+        arm_player(&mut game, armory, &install.0, loadout, &discipline, level);
         arm_foes(&mut game, armory);
         return;
     }
@@ -1221,7 +1224,8 @@ pub(crate) fn arm(
     game.log.extend(log);
     commands.insert_resource(enemies);
     commands.insert_resource(sounds);
-    arm_player(&mut game, &armory, &install, loadout, &discipline);
+    let level = area.is_some().then_some(game.player_level);
+    arm_player(&mut game, &armory, &install, loadout, &discipline, level);
     arm_foes(&mut game, &armory);
     let line = format!(
         "abilities: {armed_count} player abilities and {} foe kits read in {:.1} s",
@@ -3184,10 +3188,14 @@ pub(crate) fn arm_player(
     install: &tor_vfs::Install,
     loadout: usize,
     discipline: &str,
+    level: Option<u8>,
 ) {
     let loadouts = &input::options::LOADOUTS;
     let class = kit_of(loadouts[loadout.min(loadouts.len() - 1)].0, discipline);
-    let Some(kit) = armory.player_kit(install, class, discipline) else {
+    // In an area or story the character fights at their own level; the
+    // practice arena keeps its own.
+    let level = level.unwrap_or(armory.practice.level);
+    let Some(kit) = armory.player_kit(install, class, discipline, level) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
@@ -3209,7 +3217,12 @@ pub(crate) fn arm_player(
     g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
-        me.max_hp = armory.practice.player_health * 100;
+        me.max_hp = swtor_world::arsenal::player_health(
+            &armory.tables,
+            &armory.keys,
+            &armory.practice,
+            level,
+        ) * 100;
         me.hp = me.max_hp;
         // A Knight's Focus starts empty and is built by attacks, up to 12.
         // A Trooper's energy starts full at 100 and comes back faster the
@@ -3256,12 +3269,42 @@ pub(crate) fn arm_player(
         Ok(rotation) => g.rotation = rotation,
         Err(error) => g.log.push(format!("abilities: rotation: {error:?}")),
     }
+    g.stats_level = level;
     g.log.push(format!(
-        "loadout: {} {}, {} abilities on the bar",
+        "loadout: {} {}, {} abilities on the bar, level {level}",
         swtor_world::arsenal::display_name(class.class),
         swtor_world::arsenal::display_name(discipline),
         g.bar.len()
     ));
+}
+
+/// In an area or story, keeps the player's combat numbers at the
+/// character's level: once the area is in play, and again at each level
+/// gained, the kit and health are set for the new level. A level gained
+/// heals fully, as in SWTOR.
+pub(crate) fn follow_player_level(
+    mut game: ResMut<Game>,
+    armory: Option<Res<Armory>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    area: Option<Res<viewer::AreaPlay>>,
+) {
+    if area.is_none() || game.stats_level == 0 || game.stats_level == game.player_level {
+        return;
+    }
+    let (Some(armory), Some(install)) = (armory.as_deref(), shared_install.as_deref()) else {
+        return;
+    };
+    let loadout = game.menu.gameplay.loadout;
+    let discipline = game.menu.gameplay.discipline_key().to_string();
+    let level = game.player_level;
+    arm_player(
+        &mut game,
+        armory,
+        &install.0,
+        loadout,
+        &discipline,
+        Some(level),
+    );
 }
 
 /// Gives each practice foe a record to fight as, melee foes a melee record
@@ -3337,6 +3380,7 @@ pub(crate) fn swap_loadout(
     mut players: Option<ResMut<TestPlayers>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
     area: Option<Res<AreaMaterials>>,
+    area_play: Option<Res<viewer::AreaPlay>>,
     bodies: Query<(Entity, &Body)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -3357,7 +3401,8 @@ pub(crate) fn swap_loadout(
     };
     let install: &tor_vfs::Install = &shared.0;
     let before = game.player_weapons.clone();
-    arm_player(&mut game, &armory, install, index, discipline);
+    let level = area_play.is_some().then_some(game.player_level);
+    arm_player(&mut game, &armory, install, index, discipline, level);
     // The kit's sounds are read when it is armed. At startup only the kit in
     // hand and the foes' were read, so a class this run has not played yet
     // pays for its own sound files here rather than every class paying at the
@@ -3368,7 +3413,7 @@ pub(crate) fn swap_loadout(
             input::options::LOADOUTS[index.min(input::options::LOADOUTS.len() - 1)].0,
             discipline,
         );
-        if let Some(kit) = armory.player_kit(install, class, discipline) {
+        if let Some(kit) = armory.player_kit(install, class, discipline, game.stats_level.max(1)) {
             let source = swtor_world::catalog::InstallSource {
                 catalog: &armory.catalog,
                 install,

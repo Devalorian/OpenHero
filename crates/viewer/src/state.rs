@@ -119,6 +119,12 @@ pub struct Game {
     pub foe_respawns: std::collections::HashMap<EntityId, bool>,
     /// When each foe that is down died (sim milliseconds), for its corpse.
     pub foe_died_at: std::collections::HashMap<EntityId, u64>,
+    /// The character's level in an area or story: their health, ability
+    /// damage and weapon follow it. Experience raises it.
+    pub player_level: u8,
+    /// The level the player's combat numbers were last set for: the practice
+    /// arena's own level there, 0 before the first arming.
+    pub stats_level: u8,
     /// The spawner (`spn.…`) and encounter (`enc.…`) records each foe placed
     /// from an area spawner comes from, which missions' steps show or hide.
     pub foe_spawners: std::collections::HashMap<EntityId, (String, Option<String>)>,
