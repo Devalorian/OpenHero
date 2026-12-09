@@ -607,6 +607,14 @@ pub(super) fn drain_hud_commands(
                     vec![Value::Bool(o.layout_editor_open)],
                 );
             }
+            ("cmdRevivePlayer", _) => {
+                // A revive window button: the ability it names.
+                if let Some(Value::String(ability)) = args.first()
+                    && let Some(choice) = super::death_window::choice(ability)
+                {
+                    game.revive_choice = Some(choice);
+                }
+            }
             ("cmdEditWindowClosed", _) => {
                 o.layout_editor_open = false;
             }
