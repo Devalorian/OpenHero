@@ -687,6 +687,10 @@ pub struct NpcFight {
     pub rank: NpcRank,
     pub level: u8,
     pub max_hp: Centi,
+    /// Its armour's damage reduction against an attacker of its own level,
+    /// per mille: a whole set at `sim::tuning::NPC_ARMOUR_WEIGHT` (0 without
+    /// the armour table).
+    pub armour: i32,
 }
 
 /// The level an NPC fights at: the highest level its record names, its
@@ -824,11 +828,22 @@ pub fn npc_fight(
         }
     }
     let max_hp = npc_health(tables, keys, practice, level, rank);
+    let armour = tables
+        .armor
+        .set_rating(
+            sim::tuning::NPC_ARMOUR_WEIGHT,
+            sim::tuning::NPC_ARMOUR_QUALITY,
+            i64::from(level),
+        )
+        .map_or(0, |rating| {
+            sim::resolve::armour_reduction(rating, i64::from(level))
+        });
     NpcFight {
         kit: out,
         rank,
         level,
         max_hp,
+        armour,
     }
 }
 
@@ -919,6 +934,7 @@ mod tests {
             derived: Default::default(),
             names: Default::default(),
             weapon: Default::default(),
+            armor: Default::default(),
         };
         let (practice, keys) = (Practice::default(), Keys::default());
         // The standard rank takes the whole row, a strong one 310% of it.

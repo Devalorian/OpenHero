@@ -64,6 +64,9 @@ pub struct Tables {
     /// Weapon damage by weapon kind, quality and item level, from
     /// `cbtWeaponPerLevelPrototype` (`known::WeaponTable`).
     pub weapon: known::WeaponTable,
+    /// Armour ratings by weight, quality, level and slot, from
+    /// `cbtArmorPerLevel` (`known::ArmorTable`).
+    pub armor: known::ArmorTable,
 }
 
 /// What a character wears, and the ratings the whole set adds up to.
@@ -255,6 +258,10 @@ impl Tables {
             .fields_by_name(known::WEAPON_TABLE)
             .map(|fields| known::WeaponTable::from_fields(&fields))
             .unwrap_or_default();
+        let armor = source
+            .fields_by_name(known::ARMOR_TABLE)
+            .map(|fields| known::ArmorTable::from_fields(&fields))
+            .unwrap_or_default();
         let names = match source.fields_by_name(known::STAT_DATA) {
             Ok(fields) => known::StatNames::from_fields(&fields),
             Err(error) => {
@@ -271,6 +278,7 @@ impl Tables {
                 derived,
                 names,
                 weapon,
+                armor,
             },
             problems,
         )
