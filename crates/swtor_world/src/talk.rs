@@ -26,23 +26,40 @@ pub fn quests_checked(c: &Conversation) -> Vec<u64> {
     out
 }
 
-/// Where the conversation starts for a player with this quest log.
+/// Where the conversation starts for a player of `class` with this quest
+/// log: its quest steps, and the quest variables earlier choices saved
+/// ([`fmt_swtor::cnv::Conversation::start_with`]).
 pub fn start(
     c: &Conversation,
     quests: &HashMap<u64, Quest>,
     log: &sim::quests::Log,
+    class: &str,
+    female: bool,
 ) -> Option<i64> {
-    c.start(&|q| match log.progress(q)? {
-        sim::quests::Progress::At(step) => Some(
-            quests
-                .get(&q)
-                .map(|quest| quest.states_at(step))
-                .unwrap_or_default(),
-        ),
-        // A finished quest is held but at no step: no step condition holds.
-        sim::quests::Progress::Done => Some(vec![]),
-    })
+    let value = |r: u64| {
+        fmt_swtor::cnv::player_term(r, class, female)
+            .or_else(|| log.variable(quest_of_variable(r), r))
+    };
+    c.start_with(
+        &|q| match log.progress(q)? {
+            sim::quests::Progress::At(step) => Some(
+                quests
+                    .get(&q)
+                    .map(|quest| quest.states_at(step))
+                    .unwrap_or_default(),
+            ),
+            // A finished quest is held but at no step: no step condition holds.
+            sim::quests::Progress::Done => Some(vec![]),
+        },
+        &value,
+    )
     .map(|n| n.id)
+}
+
+/// The quest a quest variable belongs to: the variable's id is the quest's
+/// without its top 16 bits, shifted up 16, plus the variable's number.
+pub fn quest_of_variable(variable: u64) -> u64 {
+    0xe000_0000_0000_0000 | (variable >> 16)
 }
 
 /// Playing a conversation: the node it is at and what can follow.
@@ -1255,19 +1272,19 @@ mod tests {
         let mut log = sim::quests::Log::default();
         assert_eq!(quests_checked(&conv), [quest_id]);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(1),
             "no quest: the plain start"
         );
         log.take(quest_id);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(1),
             "step 1 is not the one"
         );
         log.set_step(quest_id, 2);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(2),
             "step 2 opens the main node"
         );
