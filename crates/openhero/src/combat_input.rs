@@ -2376,9 +2376,10 @@ pub(crate) fn step(
     // nearest medical center (Space or Enter, or when the countdown ends),
     // or reviving where they fell (H).
     {
-        let choice = if keys.just_pressed(KeyCode::KeyH) {
+        let pressed = |key: KeyCode| keys.just_pressed(key) || scripted_press(key);
+        let choice = if pressed(KeyCode::KeyH) {
             Some(sim::defeat::Choice::Here)
-        } else if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) {
+        } else if pressed(KeyCode::Space) || pressed(KeyCode::Enter) {
             Some(sim::defeat::Choice::MedicalCenter)
         } else {
             None
@@ -2660,6 +2661,22 @@ pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
         && (p.fov - want).abs() > 1e-4
     {
         p.fov = want;
+    }
+}
+
+/// A key a test script pressed (`press:h`), taken once, as the HUD's own
+/// window keys take theirs.
+fn scripted_press(key: KeyCode) -> bool {
+    #[cfg(feature = "flash_hud")]
+    {
+        crate::flash::input::SCRIPTED_KEYS
+            .lock()
+            .is_ok_and(|mut k| k.remove(&key))
+    }
+    #[cfg(not(feature = "flash_hud"))]
+    {
+        let _ = key;
+        false
     }
 }
 

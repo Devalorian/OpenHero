@@ -122,6 +122,9 @@ pub struct Game {
     /// The spawner (`spn.…`) and encounter (`enc.…`) records each foe placed
     /// from an area spawner comes from, which missions' steps show or hide.
     pub foe_spawners: std::collections::HashMap<EntityId, (String, Option<String>)>,
+    /// Each placed NPC's attitude to the player's side, by its spawner
+    /// (`spn.…`): (hostile, aggressive), for its nameplate's colour.
+    pub npc_attitudes: std::collections::HashMap<String, (bool, bool)>,
     /// Foes a mission step hides, parked out of the fight (not targeted,
     /// not fighting, not counted) until a step shows them again.
     pub phased_units: Vec<sim::Unit>,

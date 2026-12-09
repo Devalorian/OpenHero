@@ -1507,7 +1507,8 @@ pub(crate) fn script(
             *until = now + 0.5;
         }
         // `press:L`: a HUD window's key, as if pressed: L (mission log),
-        // C (character sheet), B (inventory) or M (map).
+        // C (character sheet), B (inventory) or M (map); also the defeat
+        // window's H (revive here), Enter and Space (medical center).
         "press" => {
             #[cfg(feature = "flash_hud")]
             {
@@ -1516,6 +1517,9 @@ pub(crate) fn script(
                     "c" => Some(KeyCode::KeyC),
                     "b" => Some(KeyCode::KeyB),
                     "m" => Some(KeyCode::KeyM),
+                    "h" => Some(KeyCode::KeyH),
+                    "enter" => Some(KeyCode::Enter),
+                    "space" => Some(KeyCode::Space),
                     _ => None,
                 };
                 if let Some(key) = key

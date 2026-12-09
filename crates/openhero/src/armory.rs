@@ -145,6 +145,9 @@ pub(crate) struct Armory {
     /// milliseconds, and whether its units respawn (a world mob encounter).
     pub(crate) encounter_delays:
         std::sync::Mutex<std::collections::HashMap<String, (Option<u64>, bool)>>,
+    /// Cached attitude of an NPC record to the player's side, keyed like
+    /// `area_enemies`: (hostile, aggressive).
+    pub(crate) attitudes: std::sync::Mutex<std::collections::HashMap<(String, bool), (bool, bool)>>,
 }
 
 /// Whether the player is on the Empire's side: their origin story's
@@ -1046,6 +1049,7 @@ pub(crate) fn prepare_arm(
         factions,
         area_enemies: std::sync::Mutex::new(std::collections::HashMap::new()),
         encounter_delays: std::sync::Mutex::new(std::collections::HashMap::new()),
+        attitudes: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
@@ -2650,6 +2654,7 @@ pub(crate) fn spawn_enemy(
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
     let health = max_hp;
     let mut unit = sim::Unit::new(id, health, sim_at, true);
+    unit.own_damage = own_damage(&kit);
     // The avoidance the install gives a fighter, from its own shield table
     // rather than the sim's default.
     if let Some(row) = armory.tables.shield.first() {
@@ -2787,6 +2792,9 @@ pub(crate) fn arm_area_enemies(
     while let Some((entity, spawner)) = pending.queue.pop() {
         processed += 1;
         if let Ok(record) = swtor_world::encounter::posted_record(&source, &spawner) {
+            // Every placed NPC's nameplate colour, fighter or not.
+            let attitude = record_attitude(&armory, install, &record, empire_player);
+            game.npc_attitudes.insert(spawner.fqn.clone(), attitude);
             let cache_key = (record.clone(), empire_player);
             let cached = armory
                 .area_enemies
@@ -2819,6 +2827,7 @@ pub(crate) fn arm_area_enemies(
                 let at = Vec3::from(spawner.position);
                 let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
                 let mut unit = sim::Unit::new(id, spec.fight.max_hp, sim_at, true);
+                unit.own_damage = own_damage(&spec.fight.kit);
                 if let Some(row) = armory.tables.shield.first() {
                     unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
                     unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
@@ -2956,6 +2965,38 @@ fn build_area_enemy_spec(
     }))
 }
 
+/// An NPC record's attitude to the player's side, as its nameplate shows
+/// it: (hostile, aggressive). A hostile record that only fights back when
+/// attacked is named in yellow, an aggressive one in red, any other in green.
+fn record_attitude(
+    armory: &Armory,
+    install: &tor_vfs::Install,
+    record: &str,
+    empire_player: bool,
+) -> (bool, bool) {
+    let key = (record.to_string(), empire_player);
+    if let Ok(cache) = armory.attitudes.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return *cached;
+    }
+    let attitude = armory
+        .catalog
+        .fields_by_name(install, record)
+        .ok()
+        .map(|fields| fmt_swtor::gom::known::Npc::from_fields(&fields))
+        .map_or((false, false), |npc| {
+            let hostile = npc
+                .faction
+                .is_some_and(|f| armory.factions.is_hostile_to(f, empire_player));
+            (hostile, hostile && area_enemy_aggro_cm(&npc) > 0)
+        });
+    if let Ok(mut cache) = armory.attitudes.lock() {
+        cache.insert(key, attitude);
+    }
+    attitude
+}
+
 /// An encounter's pull delay in milliseconds, and whether it is a world mob
 /// encounter whose units respawn.
 fn cached_encounter(
@@ -3089,6 +3130,18 @@ pub(crate) fn network_action_clips(action: &str) -> Vec<String> {
 }
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
+/// A unit's own damage for each ability of its kit, read at its level and
+/// rank. Abilities are registered once by id, and several enemies share one
+/// (the generic NPC melee attack), so each keeps its own amounts.
+pub(crate) fn own_damage(
+    kit: &swtor_world::arsenal::Kit,
+) -> Vec<(play::AbilityId, swtor_prep::combat::Centi)> {
+    kit.abilities
+        .iter()
+        .map(|(def, _)| (def.id, def.damage))
+        .collect()
+}
+
 pub(crate) fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     if let Ok(mut icons) = ABILITY_ICONS.lock() {
         icons
@@ -3251,6 +3304,7 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
             u.max_hp = health;
             u.hp = health;
             u.stats.armour = fight.armour;
+            u.own_damage = own_damage(kit);
             let mut brain = sim::ai::Brain::swtor(
                 home,
                 kit.bar.clone(),

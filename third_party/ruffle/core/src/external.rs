@@ -1728,7 +1728,8 @@ pub fn sync_nameplate(
     name: &str,
     title: &str,
     health_ratio: f64,
-    hostile: bool,
+    // 0 friendly (green), 1 neutral (yellow), 2 hostile (red).
+    attitude: u8,
     selected: bool,
 ) -> bool {
     let Some(base_clip) = context.stage.root_clip() else {
@@ -1809,7 +1810,11 @@ pub fn sync_nameplate(
         .map(|s| s.to_utf8_lossy().into_owned())
         .unwrap_or_default();
     let prev_sel = avm1_get_bool(&mut activation, np, "__oh_sel");
-    let prev_hostile = avm1_get_bool(&mut activation, np, "__oh_hostile");
+    let prev_attitude = np
+        .get(prev_hostile_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_f64(&mut activation).ok())
+        .unwrap_or(-1.0);
 
     if prev_name != name || prev_title != title {
         let name_s = AvmString::new_utf8(activation.gc(), name);
@@ -1840,7 +1845,7 @@ pub fn sync_nameplate(
     let applied_k = AvmString::new_utf8(activation.gc(), "__oh_applied");
     let applied = avm1_get_bool(&mut activation, np, "__oh_applied");
     let loaded = avm1_get_bool(&mut activation, np, "m_loaded");
-    if loaded && (!applied || prev_sel != selected || prev_hostile != hostile) {
+    if loaded && (!applied || prev_sel != selected || prev_attitude != f64::from(attitude)) {
         let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
         // `setIsSelected` does nothing when the state is already the one asked.
         let _ = np.set(sel_k, Avm1Value::Undefined, &mut activation);
@@ -1851,10 +1856,10 @@ pub fn sync_nameplate(
             &mut activation,
             crate::avm1::ExecutionReason::Special,
         );
-        let (r, g, b) = if hostile {
-            (1.0, 0.15, 0.15)
-        } else {
-            (0.15, 1.0, 0.2)
+        let (r, g, b) = match attitude {
+            2 => (1.0, 0.15, 0.15),
+            1 => (1.0, 0.85, 0.15),
+            _ => (0.15, 1.0, 0.2),
         };
         let colour_k = AvmString::new_utf8(activation.gc(), "setTextColor");
         let _ = np.call_method(
@@ -1876,7 +1881,11 @@ pub fn sync_nameplate(
             crate::avm1::ExecutionReason::Special,
         );
         let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        let _ = np.set(
+            prev_hostile_k,
+            Avm1Value::Number(f64::from(attitude)),
+            &mut activation,
+        );
         let _ = np.set(applied_k, Avm1Value::Bool(true), &mut activation);
     }
 

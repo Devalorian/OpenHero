@@ -273,7 +273,9 @@ pub(crate) fn update_flytext(
     overlay: Option<Res<Overlay>>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    // The player's view: portraits and the character sheet film with 3D
+    // cameras of their own, so "the one 3D camera" would find none.
+    cameras: Query<(&Camera, &GlobalTransform), With<viewer::MainCamera>>,
     mut slots: Query<(
         &FlytextSlot,
         &mut Node,
