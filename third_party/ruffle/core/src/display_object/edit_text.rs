@@ -193,6 +193,11 @@ pub struct EditTextData<'gc> {
     /// filters ActionScript sets.
     scaleform_shadow: Cell<ScaleformShadow>,
 
+    /// OpenHero patch: the alpha of the colour in the field's
+    /// `DefineEditText` tag, which Scaleform draws the text at (255 when
+    /// the tag has no colour, or a fully transparent one).
+    text_alpha: Cell<u8>,
+
     /// OpenHero patch: Scaleform's `verticalAlign`, where the text sits in a
     /// box taller than it: 0 the top (Flash's own way), 1 the centre, 2 the
     /// bottom.
@@ -379,6 +384,10 @@ impl<'gc> EditText<'gc> {
                 autosize: Cell::new(autosize),
                 vertical_anchor: Cell::new(0),
                 scaleform_shadow: Cell::new(ScaleformShadow::default()),
+                text_alpha: Cell::new(match swf_tag.color() {
+                    Some(color) if color.a != 0 => color.a,
+                    _ => 255,
+                }),
                 vertical_align: Cell::new(0),
                 shrink_to_fit: Cell::new(false),
                 variable: Lock::new(variable),
@@ -2895,8 +2904,20 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         );
         context.commands.activate_mask();
 
+        // OpenHero patch: Scaleform draws the text at the alpha of the
+        // field's colour in its `DefineEditText` tag (an HTML `<font
+        // color>` only changes the RGB), where Flash ignores that alpha.
+        let text_alpha = self.0.text_alpha.get();
         context.transform_stack.push(&Transform {
             matrix: self.layout_to_local_matrix(),
+            color_transform: if text_alpha == 255 {
+                ColorTransform::IDENTITY
+            } else {
+                ColorTransform {
+                    a_multiply: swf::Fixed8::from_f32(f32::from(text_alpha) / 255.0),
+                    ..ColorTransform::IDENTITY
+                }
+            },
             ..Default::default()
         });
 

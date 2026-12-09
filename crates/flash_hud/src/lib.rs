@@ -130,6 +130,10 @@ const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 
+/// `CharacterDataManager.STATE_NO_GROUP`: the player is in no group (the
+/// HUD's group states are 0 no group, 1 party, 2 raid).
+const GROUP_MODE_SOLO: f64 = 0.0;
+
 /// Frames to wait after the last component loads before the profile is
 /// replayed. The HUD builds its window layouts in the frame after the load
 /// completes.
@@ -1029,7 +1033,11 @@ impl FlashHud {
     }
 
     /// Replay all currently active missions via `onAddQuests` so a newly
-    /// opened `LogWindow` receives the full list.
+    /// opened `LogWindow` receives the full list, and tell it the player's
+    /// group mode as the game does with `setGroupMode`:
+    /// `MissionsPanel.updateGroupMode` disables the GROUP tab for
+    /// `CharacterDataManager.STATE_NO_GROUP` and enables it in a party or
+    /// raid. The player is always solo here.
     pub fn replay_missions(&mut self, owner_id: f64) {
         let missions = self.game.missions();
         if !missions.is_empty() {
@@ -1038,6 +1046,7 @@ impl FlashHud {
                 panels::build_add_quests_args(owner_id, &missions),
             );
         }
+        self.invoke("setGroupMode", vec![Value::Number(GROUP_MODE_SOLO)]);
     }
 
     pub fn set_map_info(&self, info: panels::MapInfo) {
