@@ -19,7 +19,7 @@ pub fn format_timestamp(ms: Ms) -> String {
 }
 
 /// Formats one simulation event into a combat log line, returning `None` for
-/// UI-only refusals that do not belong in a combat parse.
+/// UI-only events that do not belong in a combat parse.
 pub fn format_event(
     now: Ms,
     event: &Event,
@@ -160,7 +160,15 @@ pub fn format_event(
         Event::LeftCombat { who } => {
             format!("[{ts}] [{}] [] [] [Event: ExitCombat] ()", unit_name(who))
         }
-        Event::Refused { .. } | Event::Whiffed { .. } | Event::Staggered { .. } => return None,
+        // A refused use is kept with its reason, so a parse can tell range,
+        // facing, cost and target apart when a press does nothing.
+        Event::Refused { by, ability, why } => format!(
+            "[{ts}] [{}] [{}] [{}] [Event: AbilityRefused] ({why:?})",
+            unit_name(by),
+            unit_name(by),
+            ability_name(ability)
+        ),
+        Event::Whiffed { .. } | Event::Staggered { .. } => return None,
     };
     Some(line)
 }

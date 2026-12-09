@@ -911,6 +911,16 @@ impl World {
         let tank = self.unit(by).is_some_and(|u| u.tank_stance);
         let stance_mult: i64 = if tank { 250 } else { 100 };
         let threat = (amount.max(0) * stance_mult / 100) * i64::from(mult_pct.max(0)) / 100;
+        // Striking or being struck is combat: the out-of-combat delay
+        // (`tuning::OUT_OF_COMBAT_DELAY_MS`) starts again for both, so a
+        // builder's Focus does not drain in the moment before the rest of a
+        // pull comes in.
+        let now = self.now;
+        for id in [by, on] {
+            if let Some(u) = self.unit_mut(id) {
+                u.left_combat_at = now;
+            }
+        }
         if let Some(target_u) = self.unit_mut(on)
             && let Some(brain) = &mut target_u.brain
         {
