@@ -3025,10 +3025,12 @@ where
         let sx = x_scale.sample(0.25).max(0.01);
         let sy = y_scale.sample(0.25).max(0.01);
 
+        // The particle's own `.UseParticleHueing` stands whatever the
+        // emitter's `_fxUseHue` says: SWTOR's overhead mission markers set
+        // `_fxUseHue=false` on every layer and still draw their gold
+        // triangle purple through the particle's hue ramp.
         let use_hueing = e.use_hue.unwrap_or(false)
-            || (e.use_hue != Some(false)
-                && prop(particle, ".UseParticleHueing")
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true")));
+            || prop(particle, ".UseParticleHueing").is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let hue_ramp = if use_hueing {
             prop(particle, ".ParticleHueColors").and_then(fxspec::parse_color_curve)
         } else {

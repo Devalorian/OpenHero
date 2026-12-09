@@ -58,7 +58,7 @@ pub fn sync_post_accum_blend(
     mut commands: Commands,
     time: Res<Time>,
     mut state: ResMut<FxAccumTrailState>,
-    cameras: Query<Entity, With<Camera3d>>,
+    cameras: Query<(Entity, Has<viewer::MainCamera>), With<Camera3d>>,
     mut overlays: Query<&mut Visibility, With<PostAccumBlendOverlay>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<PostAccumBlendMaterial>>,
@@ -76,7 +76,7 @@ pub fn sync_post_accum_blend(
     }
     let live = state.enabled || state.active_blend > 0.005;
     if overlays.is_empty()
-        && let Some(cam) = cameras.iter().next()
+        && let Some(cam) = crate::fx::view_camera(cameras.iter())
     {
         let quad = meshes.add(Rectangle::new(4.0, 4.0));
         let mat = mats.add(PostAccumBlendMaterial {

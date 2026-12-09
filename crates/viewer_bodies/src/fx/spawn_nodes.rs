@@ -1218,11 +1218,13 @@ pub(super) fn spawn_emitter_node(
     } else {
         Some(bevy::render::render_resource::Face::Back)
     };
+    // The hue ramp is applied in `soft_particle.wgsl` only.
     let needs_soft_ext = e.soft_particle_depth > 0.0
         || e.blur_factor > 0.01
         || e.normal_curvature > 0.01
         || e.reflect
-        || gpu_mask_tex.is_some();
+        || gpu_mask_tex.is_some()
+        || e.hue_ramp.is_some();
     let batched_death_burst = death_tex.as_ref().map(|dt| DeathBurst {
         texture: dt.clone(),
         quad: quad.clone(),

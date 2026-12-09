@@ -237,7 +237,7 @@ impl AttenuatedSoundEvent {
 pub fn apply_camera_shake(
     time: Res<Time>,
     mut shake: ResMut<FxCameraShake>,
-    mut cams: Query<&mut Transform, With<Camera3d>>,
+    mut cams: Query<(&mut Transform, Has<viewer::MainCamera>), With<Camera3d>>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let prev = shake.last_offset;
@@ -247,7 +247,8 @@ pub fn apply_camera_shake(
         offset += delta;
         s.age < s.duration
     });
-    if let Ok(mut cam_tf) = cams.single_mut() {
+    // The player's view; with portrait cameras about there is more than one.
+    if let Some(mut cam_tf) = super::view_camera(cams.iter_mut()) {
         cam_tf.translation += offset - prev;
     }
     shake.last_offset = offset;

@@ -10,6 +10,7 @@
 // - Radial blur feathering, volumetric hemisphere normal curvature, and Fresnel reflection
 
 #import bevy_pbr::{
+    pbr_bindings::{material, base_color_texture, base_color_sampler},
     pbr_fragment::pbr_input_from_standard_material,
     forward_io::{VertexOutput, FragmentOutput},
     pbr_functions::main_pass_post_lighting_processing,
@@ -110,8 +111,17 @@ fn fragment(
     }
 
     // Optional GPU 3-stop hue ramp (`ParticleHue` / `ParticleSecondTexture` / `ParticleLitHue`).
+    // The ramp reads the texture alone and the particle's colour (its
+    // diffuse curve, tint and bloom boost) multiplies what it gives: read
+    // through that colour, a bright texture lands at the ramp's pale end.
     if soft_ext.use_hue_ramp != 0u {
+#ifdef VERTEX_UVS_A
+        let uv = (material.uv_transform * vec3<f32>(vertex_output.uv, 1.0)).xy;
+        let texel = textureSample(base_color_texture, base_color_sampler, uv);
+        let ramped = eval_particle_hue(texel.rgb) * material.base_color.rgb;
+#else
         let ramped = eval_particle_hue(out.color.rgb);
+#endif
         out.color = vec4<f32>(ramped, out.color.a);
     }
 

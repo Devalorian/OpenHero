@@ -462,7 +462,7 @@ pub(super) fn sync_nameplates(
         if u.id == crate::PLAYER || !u.alive() {
             continue;
         }
-        let head = crate::to_bevy(u.position) + Vec3::Y * 2.15;
+        let head = crate::to_bevy(u.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
         let distance = cam_pos.distance(head);
         if distance > max_dist {
             continue;
@@ -494,7 +494,7 @@ pub(super) fn sync_nameplates(
         let Some(name) = npc.screen_name.as_deref() else {
             continue;
         };
-        let head = crate::to_bevy(npc.position) + Vec3::Y * 2.15;
+        let head = crate::to_bevy(npc.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
         let distance = cam_pos.distance(head);
         if distance > max_dist {
             continue;
