@@ -1620,6 +1620,17 @@ impl FormatSpans {
         TextSpanIter::for_format_spans(self)
     }
 
+    /// OpenHero patch: a copy with every span's font size and letter
+    /// spacing multiplied by `factor`, for Scaleform's `textAutoSize`.
+    pub fn scaled(&self, factor: f64) -> Self {
+        let mut copy = self.clone();
+        for span in &mut copy.spans {
+            span.font.size *= factor;
+            span.font.letter_spacing *= factor;
+        }
+        copy
+    }
+
     pub fn to_html(&self, swf_version: u8) -> WString {
         if self.text.is_empty() {
             return WString::new();

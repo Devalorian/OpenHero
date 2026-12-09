@@ -308,6 +308,7 @@ pub struct FlashHudPlugin;
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameUiFont>()
+            .init_resource::<render::GameUiFontBold>()
             .init_resource::<FontLibrarySwf>()
             .init_resource::<SharedRenderGpu>()
             .init_resource::<SharedHudGpuBridge>()
