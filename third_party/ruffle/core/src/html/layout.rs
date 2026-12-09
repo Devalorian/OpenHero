@@ -366,7 +366,13 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         line_size_bounds +=
             Position::from((left_adjustment + align_adjustment, baseline_adjustment));
 
-        if self.current_line_index == 0 {
+        // OpenHero patch: Scaleform puts leading only between lines, so its
+        // text is one leading shorter than Flash Player's, which gives the
+        // first line its leading even when no line follows. SWTOR's buttons
+        // and windows size themselves from that height.
+        if self.current_line_index == 0
+            && !crate::loader::SCALEFORM_LOAD_ORDER.load(std::sync::atomic::Ordering::Relaxed)
+        {
             // The very first line always gets the leading.
             line_size_bounds += Size::from((Twips::ZERO, self.max_leading));
         }
