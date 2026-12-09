@@ -253,9 +253,9 @@ impl Bridge {
                     Value::String(info.map_name),
                 ])
             }
-            "getsWorldMapPageNameWithInstance" | "getsAreaDisplayName" => {
-                Value::String(self.game.map_info().area_name)
-            }
+            // The page the World Map shows (`WorldMapLeftPanel.textFieldMapName`).
+            "getsWorldMapPageNameWithInstance" => Value::String(self.game.map_info().map_name),
+            "getsAreaDisplayName" => Value::String(self.game.map_info().area_name),
             // Portrait level tooltip and header class/loadout queries.
             // All other Character Sheet, Equipment, Vanity, Map Bounds, Currency,
             // Codex, Ability, Effect, and Item queries dispatch through `ext::dispatch_query`.

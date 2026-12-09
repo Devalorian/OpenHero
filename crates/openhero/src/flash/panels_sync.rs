@@ -607,8 +607,10 @@ pub(super) fn sync_panels(
         Some(a) => (a.area.name.as_str(), a.id.as_str()),
         None => ("Practice Arena", "0"),
     };
-    let area_changed = overlay.last_map_info.area_name != wanted_area_name
-        || overlay.last_map_info.area_id != wanted_area_id;
+    // The id alone: the name shown is replaced by the map's own once its
+    // pages load.
+    let area_changed = overlay.last_map_info.area_id != wanted_area_id
+        || overlay.last_map_info.area_name.is_empty();
     if area_changed {
         let map_info = flash_hud::panels::MapInfo {
             area_name: wanted_area_name.to_string(),
@@ -631,6 +633,14 @@ pub(super) fn sync_panels(
         overlay
             .thread
             .invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
+        // One instance of the area (`WorldMapLeftPanel.onSetInstanceTravelData`:
+        // the current instance, then each instance's number and status), so
+        // the World Map hides its instance drop-down as the game does when
+        // there is nothing to switch to. Status 2 is `AIS_OPEN`.
+        overlay.thread.invoke(
+            "setInstanceTravelData",
+            vec![Value::Number(1.0), Value::Number(1.0), Value::Number(2.0)],
+        );
         overlay.area_map = None;
         overlay.map_page = None;
         overlay.last_minimap = None;
@@ -684,6 +694,15 @@ pub(super) fn sync_panels(
             overlay.thread.set_map_info(info.clone());
             overlay.last_map_info = info;
         }
+        // The World Map footer's Quick Travel, Fleet Pass and Priority
+        // Transport buttons ask for their abilities by name.
+        if let Some(cached) = loaded.as_ref() {
+            for (fqn, ability) in &cached.abilities {
+                overlay
+                    .thread
+                    .set_ability(flash_hud::game::fqn_ability_id(fqn), ability.clone());
+            }
+        }
         overlay.area_map = loaded;
         overlay.area_map_rx = None;
         map_loaded = true;
@@ -706,6 +725,41 @@ pub(super) fn sync_panels(
             }
             overlay.map_page = page;
             page_changed = true;
+        }
+    }
+    // The names the map windows show: the area's top page names the zone
+    // ("Tython"), the page the player is on names the map ("Masters'
+    // Retreat"), both from `str.sys.worldmap` rather than the area's file
+    // name (`tython_blockout`).
+    if map_loaded || page_changed {
+        let names = overlay.area_map.as_ref().map(|cached| {
+            let pages = &cached.maps.pages;
+            let zone = pages
+                .iter()
+                .find(|p| !p.has_parent)
+                .and_then(|p| p.display_name.clone());
+            let here = overlay
+                .map_page
+                .and_then(|i| pages.get(i))
+                .and_then(|p| p.display_name.clone());
+            (zone, here)
+        });
+        if let Some((zone, here)) = names {
+            let mut info = overlay.last_map_info.clone();
+            if let Some(zone) = zone.clone() {
+                info.area_name = zone;
+            }
+            if let Some(here) = here.or(zone) {
+                info.map_name = here;
+            }
+            if info != overlay.last_map_info {
+                overlay.thread.set_map_info(info.clone());
+                overlay.thread.invoke(
+                    "setZoneName",
+                    vec![Value::String(info.area_name.clone()), Value::Bool(false)],
+                );
+                overlay.last_map_info = info;
+            }
         }
     }
     // The map's own axes are the area's: x, then z (the HUD's

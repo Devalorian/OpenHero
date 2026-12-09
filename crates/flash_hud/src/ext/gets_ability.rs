@@ -15,7 +15,12 @@ fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
 
 /// Handle all 25 `as.GetsAbility` and 4 `as.GetsEffect` queries.
 pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {
-    let id = arg_u32(args, 0);
+    // A window that names an ability by its game name (`abl.…`) instead of
+    // a slot's number finds it under that name.
+    let id = arg_u32(args, 0).or_else(|| match args.first() {
+        Some(Value::String(s)) if s.starts_with("abl.") => Some(crate::game::fqn_ability_id(s)),
+        _ => None,
+    });
 
     // `as.GetsEffect` (4 / 4)
     match name {
