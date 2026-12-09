@@ -1274,6 +1274,19 @@ pub(crate) fn tick_missions(
     if waited > 0.05 {
         info!("perf: missions waited for {:.1} ms", waited * 1000.0);
     }
+    if interaction {
+        let objectives = missions.talks(record);
+        info!(
+            "missions: spoke to {record}: tasks on steps {:?}",
+            objectives
+                .iter()
+                .map(|o| (
+                    missions.by_index(o.mission).map_or("?", |m| m.label()),
+                    o.step
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
     let changes = if interaction {
         missions.record_interact(&mut g.world.quests, record)
     } else {
@@ -1307,6 +1320,7 @@ pub(crate) fn tick_missions(
                 format!("mission {}: complete", label(mission))
             }
         };
+        info!("{line}");
         g.log.push(line);
     }
 }

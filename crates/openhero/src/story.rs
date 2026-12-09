@@ -547,6 +547,7 @@ pub(crate) fn follow_conversations(
             *intro = None;
         }
         if let Some(Some(npc)) = talking_to.take() {
+            info!("story: spoke to {npc} to the end");
             crate::tick_missions(
                 &mut game,
                 &npc,
