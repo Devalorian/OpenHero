@@ -274,6 +274,92 @@ pub(super) fn build_options(g: &crate::Game, bevy_char_sheet: bool) -> flash_hud
 
 /// and Inventory capacity from live OpenHero state into `HudThread`.
 #[allow(clippy::too_many_arguments)]
+/// The mission log's reward items, read once each: an item's look, whether
+/// a reward's condition holds, and the player's class record.
+#[derive(Default)]
+pub(crate) struct RewardLooks {
+    looks: std::collections::HashMap<u64, Option<swtor_world::quest_rewards::ItemLook>>,
+    conditions: std::collections::HashMap<u64, bool>,
+    class: Option<(String, Option<u64>)>,
+}
+
+impl RewardLooks {
+    /// The items a mission gives this player, with their looks.
+    fn items(
+        &mut self,
+        mission: &swtor_world::quests::Mission,
+        tables: &swtor_world::quest_rewards::RewardTables,
+        class: &str,
+        install: &tor_vfs::Install,
+        catalog: &swtor_world::catalog::PrototypeCatalog,
+    ) -> Vec<flash_hud::panels::RewardItemEntry> {
+        if self.class.as_ref().is_none_or(|(c, _)| c != class) {
+            let id = catalog.id_by_name(install, &format!("class.pc.{class}"));
+            self.class = Some((class.to_string(), id));
+        }
+        let class_id = self.class.as_ref().and_then(|(_, id)| *id);
+        let level = mission.level.unwrap_or(1).max(1);
+        let given: Vec<&swtor_world::quest_rewards::RewardItem> = tables
+            .items(mission.id)
+            .iter()
+            .filter(|item| {
+                item.is_for(class_id, level, |condition| {
+                    // A new character has no discipline yet, so a reward
+                    // behind one goes to the damage role: the conditions
+                    // that hold are the `…_dps_only` ones (the Jedi Knight's
+                    // lightsaber is `is_weapon_mainhand_saber_dps_only`,
+                    // its tank one `is_jugg_guard_tank`).
+                    *self.conditions.entry(condition).or_insert_with(|| {
+                        catalog
+                            .name_by_id(install, condition)
+                            .is_some_and(|n| n.ends_with("_dps_only"))
+                    })
+                })
+            })
+            .collect();
+        let missing: Vec<u64> = given
+            .iter()
+            .map(|i| i.item)
+            .filter(|id| !self.looks.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            let found = swtor_world::quest_rewards::item_looks(install, catalog, &missing, "en-us");
+            for id in missing {
+                self.looks.insert(id, found.get(&id).cloned());
+            }
+        }
+        given
+            .iter()
+            .filter_map(|item| {
+                let look = self.looks.get(&item.item)?.as_ref()?;
+                Some(flash_hud::panels::RewardItemEntry {
+                    id: item.item as u32,
+                    name: look.name.clone(),
+                    icon: look.icon.clone(),
+                    quality: look.quality,
+                    count: if look.stacks {
+                        item.count.max(1) as u32
+                    } else {
+                        0
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+/// The player's class as the data names it (`jedi_knight`, `jedi_wizard`):
+/// the story's, else the loadout's.
+fn player_class(g: &crate::Game) -> String {
+    crate::story::requested_class().unwrap_or_else(|| {
+        input::options::LOADOUTS
+            .get(g.menu.gameplay.loadout)
+            .and_then(|(_, label)| crate::story::class_of_label(label))
+            .unwrap_or("jedi_knight")
+            .to_string()
+    })
+}
+
 pub(super) fn sync_panels(
     overlay: Option<ResMut<Overlay>>,
     feed: Res<Feed>,
@@ -393,6 +479,28 @@ pub(super) fn sync_panels(
             }) {
                 continue;
             }
+            let (image, rewards) = match (meta, quest_index.as_deref(), &install, &catalog) {
+                (Some(m), Some(qi), Some(install), Some(catalog)) => match qi.missions.as_ref() {
+                    Some(ms) => {
+                        let tables = &ms.rewards;
+                        let level = m.level.unwrap_or(1).max(1);
+                        let class = player_class(&game);
+                        let items = overlay
+                            .reward_looks
+                            .items(m, tables, &class, &install.0, &catalog.0);
+                        (
+                            m.image.clone().unwrap_or_default(),
+                            flash_hud::panels::MissionRewards {
+                                experience: tables.experience(level, m.difficulty),
+                                credits: tables.credits(m.credits_row, level, m.difficulty),
+                                items,
+                            },
+                        )
+                    }
+                    None => Default::default(),
+                },
+                _ => Default::default(),
+            };
             let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) =
                 match meta {
                     Some(m) => {
@@ -453,6 +561,8 @@ pub(super) fn sync_panels(
                 is_class_quest,
                 journal_entry,
                 tasks,
+                image,
+                rewards,
             });
         }
         if overlay.last_missions != missions {

@@ -386,6 +386,45 @@ The tracker (`as.QuestTracker`, holding `MissionTracker` from
   `onChangedGUIOptions([key, value, ...])`. Characters' `PlayerGUIState.ini`
   files do not write it, so the client's own value, on, applies.
 
+## The mission log
+
+The log's Missions tab (L) reads a mission with
+`getsQuestJournalDetails(missionId, ownerId)`
+(`MissionsDataProvider.parseJournalDetails`): 21 fields, the tasks, then
+the rewards as `MissionRewards.setAllRewardsFromParamList` reads them:
+experience, credits, command points (each row shows only above 0), then each
+item as `IconButtonIdItem.update` reads it (type 6, id, name, icon,
+quantity, quality, container, timer, range) and whether it is one to choose
+(`false` puts it under "Provided Rewards"). A quantity with no text shows no
+number, which is how a weapon's icon is sent.
+
+- The picture (`questImg`) is the mission's `qstMissionIcon`, a codex
+  image's name (`cdx.location.tython.the_gnarls`); empty shows the log's
+  default.
+- The difficulty drop-down selects `getsScaledQuestDifficultyForMember - 1`:
+  1 is STORY.
+- Experience is `qstExperiencePrototype`'s amount for the mission's level
+  times `qstExperienceMultiplierPrototype`'s factor for its `qstDifficulty`
+  (4, normal, is 1.0). Attack of the Flesh Raiders gives 448 this way; the
+  live game shows 1,125, so it adds a boost these tables do not hold.
+- Credits are the row of `qstrewardscreditsData` the mission's
+  `qstRewardsCredits` names, at its level, times the difficulty's factor in
+  `qstrewardscreditsdifficultyscale`: 15 for Attack of the Flesh Raiders, as
+  the live game shows.
+- Items are the mission's list in `qstRewardsInfoPrototype`: each for some
+  classes (or all), maybe behind a `cnd.` condition such as a discipline,
+  and for a range of levels. A character with no discipline yet meets the
+  `…_dps_only` conditions: the Jedi Knight gets the damage lightsaber and a
+  medpac. An item's stack size is `0x4000_0002_ae77_3354`.
+- The rewards box sizes its background and scroll bar by its icon rows'
+  height. It is measured as Scaleform measures, leaving out the spare icon
+  slots it hides; measured as Flash does, the slots grew a scroll bar SWTOR
+  does not show. Measuring the whole HUD that way emptied the inventory
+  grid, so only the box's three containers are measured so
+  (`set_scaleform_visible_bounds_clips`).
+
+A test script presses a window's key with `press:L` (or C, B, M).
+
 ## Mission markers over NPCs
 
 SWTOR's overhead marker is an effect, not Flash: `bwaui_nameplates`' own

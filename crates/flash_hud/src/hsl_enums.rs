@@ -76,3 +76,7 @@ pub const EQUIP_SLOT_HANDS: u8 = 12;
 pub const EQUIP_SLOT_CHEST: u8 = 13;
 pub const EQUIP_SLOT_HEAD: u8 = 14;
 pub const EQUIP_SLOT_TACTICAL: u8 = 15;
+
+/// `QST_DIFFICULTY_*`: a mission's difficulty, as the log's drop-down lists
+/// them (`JournalTop.populateDifficultyDropDown` selects `difficulty - 1`).
+pub const QST_DIFFICULTY_STORY: f64 = 1.0;

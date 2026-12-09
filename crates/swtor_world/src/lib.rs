@@ -42,6 +42,7 @@ pub mod palette;
 pub mod pcs;
 pub mod placeables;
 pub mod preset;
+pub mod quest_rewards;
 pub mod quests;
 pub mod retarget;
 pub mod sampler;

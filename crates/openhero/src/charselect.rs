@@ -1434,6 +1434,26 @@ pub(crate) fn script(
         }
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
+        // `press:L`: a HUD window's key, as if pressed: L (mission log),
+        // C (character sheet), B (inventory) or M (map).
+        "press" => {
+            #[cfg(feature = "flash_hud")]
+            {
+                let key = match arg.to_ascii_lowercase().as_str() {
+                    "l" => Some(KeyCode::KeyL),
+                    "c" => Some(KeyCode::KeyC),
+                    "b" => Some(KeyCode::KeyB),
+                    "m" => Some(KeyCode::KeyM),
+                    _ => None,
+                };
+                if let Some(key) = key
+                    && let Ok(mut keys) = crate::flash::input::SCRIPTED_KEYS.lock()
+                {
+                    keys.insert(key);
+                }
+            }
+            *until = now + 0.5;
+        }
         // `interact`: the Interact action, as its key does.
         "interact" => {
             if let Some(g) = game.as_mut() {

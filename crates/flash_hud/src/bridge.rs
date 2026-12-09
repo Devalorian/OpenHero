@@ -222,6 +222,12 @@ impl Bridge {
                 .map_or(Value::Undefined, |m| m.journal_details_value()),
             "getsQuestCanAbandon" => Value::Bool(true),
             "getsQuestCanReset" => Value::Bool(false),
+            // `JournalTop.populateDifficultyDropDown`: the drop-down shows
+            // `difficulty - 1`, so 0 left it blank; a mission is played at
+            // story difficulty.
+            "getsScaledQuestDifficultyForMember" => {
+                Value::Number(crate::hsl_enums::QST_DIFFICULTY_STORY)
+            }
             "getsQuestRelativeDifficulty" => Value::Number(0.0),
             "getsQuestTimer" => Value::Number(0.0),
             // World Map (`HudWorldMap.getMapInfoText` / `getMapPageName`).

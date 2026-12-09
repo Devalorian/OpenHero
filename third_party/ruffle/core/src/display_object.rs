@@ -1754,8 +1754,8 @@ pub trait TDisplayObject<'gc>:
         let mut bounds = *matrix * self.self_bounds(mode);
 
         if let Some(ctr) = self.as_container() {
-            let visible_only =
-                crate::loader::SCALEFORM_VISIBLE_BOUNDS.load(std::sync::atomic::Ordering::Relaxed);
+            let name = self.name();
+            let visible_only = crate::loader::measures_visible_only(name.as_deref());
             for child in ctr.iter_render_list() {
                 if visible_only && !child.visible() {
                     continue;

@@ -61,6 +61,14 @@ pub struct Mission {
     pub variables: Vec<(u64, String)>,
     /// The areas its tasks point the player to, first first.
     pub areas: Vec<u64>,
+    /// Its difficulty (`qstDifficulty`: 4 is normal), which scales its
+    /// experience and credits.
+    pub difficulty: Option<i64>,
+    /// Its row of the credits table (`qstRewardsCredits`).
+    pub credits_row: Option<i64>,
+    /// The picture the mission log shows (`qstMissionIcon`): a codex
+    /// image's name, such as `cdx.location.tython.the_gnarls`.
+    pub image: Option<String>,
 }
 
 impl Mission {
@@ -136,6 +144,8 @@ pub struct Missions {
     pub untitled: usize,
     /// Tasks whose line the string table did not hold.
     pub unlettered: usize,
+    /// What missions give: experience, credits and items.
+    pub rewards: crate::quest_rewards::RewardTables,
 }
 
 impl Missions {
@@ -383,6 +393,7 @@ impl Missions {
             out.by_id.insert(m.id, i);
         }
         out.reindex(install, catalog);
+        out.rewards = crate::quest_rewards::RewardTables::load(install, catalog);
         out
     }
 
@@ -441,6 +452,9 @@ impl Missions {
             steps,
             variables: quest.variables,
             areas: quest.areas,
+            difficulty: quest.difficulty,
+            credits_row: quest.credits,
+            image: quest.icon.filter(|i| !i.is_empty()),
         }
     }
 

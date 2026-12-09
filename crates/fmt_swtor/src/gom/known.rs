@@ -1812,6 +1812,8 @@ pub const ITM_BINDING_RULE: u64 = 0x4000_0002_c7c4_8e7f;
 pub const ITM_MINIMUM_LEVEL: u64 = 0x4000_0002_c7c4_8e80;
 pub const ITM_VALUE: u64 = 0x4000_0002_c7c4_8e8e;
 pub const ITM_NAME_ENCODED: u64 = 0x4000_000a_b30b_6c77;
+/// How many make a full stack: 20 for the first medpac; gear has none.
+pub const ITM_STACK_SIZE: u64 = 0x4000_0002_ae77_3354;
 pub const ITM_SHIELD_SPEC: u64 = 0x4000_001c_f070_8c61;
 pub const ITM_ARMOR_SPEC: u64 = 0x4000_0048_a2f9_99a6;
 pub const ITM_EFFECTIVE_RATING: u64 = 0x4000_004f_191f_29c8;
@@ -1841,6 +1843,8 @@ pub struct ItemRecord {
     pub weapon_spec: Option<u64>,
     pub weapon_appearance_spec: Option<String>,
     pub sound_type: Option<String>,
+    /// How many make a full stack; none for an item that does not stack.
+    pub stack_size: Option<i64>,
 }
 
 impl ItemRecord {
@@ -1874,6 +1878,7 @@ impl ItemRecord {
                     out.weapon_appearance_spec = Some(s.clone())
                 }
                 (ITM_SOUND_TYPE, Value::Str(s)) => out.sound_type = Some(s.clone()),
+                (ITM_STACK_SIZE, v) => out.stack_size = int_value(v),
                 _ => {}
             }
         }
