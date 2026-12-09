@@ -594,6 +594,9 @@ pub fn player_kit(
     let basic = basic_attack(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
     let interrupt = interrupt_of(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
     let (mut attacks, mut defensives) = (vec![], vec![]);
+    // The first taunt the class learns keeps a slot of its own, as the
+    // interrupt does: a tank needs it however many attacks there are.
+    let mut taunt_slot = None;
     for (a, _) in &read {
         let is_basic = Some(&a.name) == basic.as_ref();
         let is_interrupt = Some(&a.name) == interrupt.as_ref();
@@ -608,13 +611,17 @@ pub fn player_kit(
                 .is_some()
                 || a.meta.regen_share.is_some()
                 || a.meta.restore.is_some());
-        if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
+        // A taunt strikes nothing either, but a tank fights with it.
+        let taunts = a.controls.taunt_ms.is_some();
+        if !(is_basic || is_interrupt || loadout::strikes(a) || guards || taunts)
+            || a.numbers.passive
+        {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
-                let striking = !guards || loadout::strikes(a);
+                let striking = !guards || loadout::strikes(a) || taunts;
                 out.abilities.push((def, a.name.clone()));
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
@@ -629,6 +636,8 @@ pub fn player_kit(
                     out.basic = Some(id);
                 } else if is_interrupt {
                     out.interrupt = Some(id);
+                } else if taunts && !loadout::strikes(a) && taunt_slot.is_none() {
+                    taunt_slot = Some(id);
                 } else if striking {
                     attacks.push(id);
                 } else if a.meta.regen_share.is_some() {
@@ -647,12 +656,14 @@ pub fn player_kit(
     // the place of the highest-level attack.
     let basic_slots = usize::from(out.basic.is_some());
     defensives.truncate(BAR_DEFENSIVES);
-    attacks.truncate(BAR_ATTACKS.saturating_sub(basic_slots + defensives.len()));
+    let taunt_slots = usize::from(taunt_slot.is_some());
+    attacks.truncate(BAR_ATTACKS.saturating_sub(basic_slots + defensives.len() + taunt_slots));
     if let Some(id) = out.basic {
         out.bar.push(id);
     }
     out.bar.extend(attacks);
     out.bar.extend(defensives);
+    out.bar.extend(taunt_slot);
     // The interrupt goes last on the bar, where a player looks for it.
     if let Some(id) = out.interrupt {
         out.bar.push(id);

@@ -2310,6 +2310,30 @@ pub(crate) fn step(
             Event::Taunted { who, ability, .. } => {
                 format!("#{} TAUNTED by {}", who.0, name_of(ability))
             }
+            Event::ThreatHeld {
+                who,
+                on,
+                by,
+                held_threat,
+                by_threat,
+            } => format!(
+                "#{} stays on #{} ({held_threat}) over #{} ({by_threat})",
+                who.0, on.0, by.0
+            ),
+            Event::ThreatSwitch {
+                who,
+                from,
+                to,
+                from_threat,
+                to_threat,
+                taunted,
+            } => format!(
+                "#{} turns from #{} ({from_threat}) to #{} ({to_threat}){}",
+                who.0,
+                from.0,
+                to.0,
+                if taunted { ", taunted" } else { "" }
+            ),
             Event::StealthChanged { who, stealthed } => format!(
                 "#{} {}",
                 who.0,

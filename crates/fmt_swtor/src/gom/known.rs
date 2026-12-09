@@ -273,6 +273,9 @@ pub const PARAM_REGEN_SHARE: i64 = 108;
 /// `effAction_BallisticToCaster`: the target is pulled to the caster
 /// (Harpoon).
 pub const ACTION_BALLISTIC_TO_CASTER: i64 = 36;
+/// Forces the target to attack the caster while its effect lasts: the
+/// taunts (Jedi Knight and Sith Warrior Taunt carry it in a 6 s effect).
+pub const ACTION_TAUNT: i64 = 106;
 /// `effAction_AbilityInterrupt`: breaks the target's cast (an interrupt).
 pub const ACTION_ABILITY_INTERRUPT: i64 = 25;
 pub const ACTION_BALLISTIC_TO_TARGET: i64 = 51;
@@ -446,6 +449,8 @@ pub struct EffectMeta {
     pub restore: Option<f32>,
     /// Whether it pulls its target to the caster (action 36).
     pub pulls: bool,
+    /// Whether it forces its target onto the caster (action 106).
+    pub taunts: bool,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -703,6 +708,7 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
             ACTION_TELEPORT_TO_TARGET | ACTION_BALLISTIC_TO_TARGET => meta.to_target = true,
             ACTION_ABILITY_INTERRUPT => meta.interrupts = true,
             ACTION_BALLISTIC_TO_CASTER => meta.pulls = true,
+            ACTION_TAUNT => meta.taunts = true,
             ACTION_REGEN_HEALTH => {
                 if let Some(share) = action.float(PARAM_REGEN_SHARE).filter(|s| *s > 0.0) {
                     meta.regen_share = Some(meta.regen_share.unwrap_or(0.0).max(share));
@@ -3430,6 +3436,7 @@ mod combat_movement_tests {
                                 ),
                             ]),
                             Value::Object(vec![fl(ACTION_TYPE, Value::Enum(ACTION_STUN))]),
+                            Value::Object(vec![fl(ACTION_TYPE, Value::Enum(ACTION_TAUNT))]),
                         ]),
                     ),
                 ])]),
@@ -3441,6 +3448,7 @@ mod combat_movement_tests {
         assert_eq!(meta.gcd_ms, Some(1_500));
         assert_eq!(meta.action_point_gain, 2.0);
         assert!(meta.has_stun);
+        assert!(meta.taunts, "action 106 forces the target onto the caster");
         assert_eq!(meta.spell_type, SpellType::Force);
         assert_eq!(
             meta.areas,

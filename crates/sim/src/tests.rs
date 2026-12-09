@@ -1348,3 +1348,132 @@ fn a_builder_that_fells_its_target_keeps_its_focus() {
         "it drains once out of combat"
     );
 }
+
+#[test]
+fn a_taunt_holds_its_target_for_its_duration_then_threat_decides() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 100, 0], false));
+    let mut taunt = AbilityDef::instant(ability("t.taunt"), 0, 3_000);
+    taunt.taunt = true;
+    taunt.taunt_ms = 6_000;
+    taunt.on_gcd = false;
+    w.abilities.push(taunt);
+    {
+        let foe = w.unit_mut(FOE).unwrap();
+        let mut brain = ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None);
+        brain.add_threat(ALLY, 1_000);
+        foe.brain = Some(brain);
+        foe.target = Some(ALLY);
+    }
+    use_(&mut w, "t.taunt");
+    assert_eq!(
+        w.unit(FOE).unwrap().target,
+        Some(ME),
+        "the taunt pulls it at once"
+    );
+    // The ally's threat far past 110% of the taunter's: the taunt still
+    // holds for its 6 s.
+    w.unit_mut(FOE)
+        .unwrap()
+        .brain
+        .as_mut()
+        .unwrap()
+        .add_threat(ALLY, 50_000);
+    run(&mut w, 5_000);
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME), "held for the taunt");
+    let mut switched = None;
+    for _ in 0..(2_000 / TICK) {
+        w.step(&[]);
+        switched = switched.or_else(|| {
+            w.events.iter().find_map(|e| match e {
+                Event::ThreatSwitch { to, taunted, .. } => Some((*to, *taunted)),
+                _ => None,
+            })
+        });
+    }
+    assert_eq!(
+        w.unit(FOE).unwrap().target,
+        Some(ALLY),
+        "then threat decides"
+    );
+    assert_eq!(switched, Some((ALLY, false)), "the switch is reported");
+}
+
+#[test]
+fn a_taunted_unit_deals_less_damage_to_anyone_but_its_taunter() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 200, 0], false));
+    w.unit_mut(ALLY).unwrap().stats = Stats {
+        defence: 0,
+        crit: 0,
+        ..Stats::PLAYER
+    };
+    let hit = AbilityDef::instant(ability("foe.hit"), 1_000, 400);
+    w.abilities.push(hit);
+    let hit_ally = |w: &mut World| {
+        let before = w.unit(ALLY).unwrap().hp;
+        w.step(&[(
+            FOE,
+            Intent::Use {
+                ability: ability("foe.hit"),
+                aim: Aim::Target(ALLY),
+            },
+        )]);
+        let lost = before - w.unit(ALLY).unwrap().hp;
+        run(w, GCD);
+        lost
+    };
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None));
+    let plain = hit_ally(&mut w);
+    let now = w.now;
+    w.unit_mut(FOE)
+        .unwrap()
+        .brain
+        .as_mut()
+        .unwrap()
+        .taunt(ME, now + 6_000);
+    let taunted = hit_ally(&mut w);
+    assert!(plain > 0, "the hit lands");
+    assert_eq!(taunted, plain * (100 - TAUNT_DAMAGE_CUT) / 100, "30% less");
+}
+
+#[test]
+fn an_enemy_keeps_its_target_until_another_passes_110_percent() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 250, 0], false));
+    {
+        let foe = w.unit_mut(FOE).unwrap();
+        let mut brain = ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None);
+        brain.add_threat(ALLY, 10_000);
+        brain.add_threat(ME, 9_500);
+        foe.brain = Some(brain);
+        foe.target = Some(ALLY);
+    }
+    // A 1,000-threat hit puts the player at 105% of the ally: held.
+    let ev = use_(&mut w, "t.builder");
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::ThreatHeld { who, on, by, .. } if *who == FOE && *on == ALLY && *by == ME
+        )),
+        "105%: the enemy stays on the ally"
+    );
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ALLY));
+    // Another hit (115%): it turns to the player.
+    run(&mut w, GCD);
+    let mut switched = use_(&mut w, "t.builder")
+        .iter()
+        .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    for _ in 0..(1_000 / TICK) {
+        w.step(&[]);
+        switched |= w
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    }
+    assert!(switched, "past 110%: the switch is reported");
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
+}

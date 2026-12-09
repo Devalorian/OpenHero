@@ -42,6 +42,12 @@ pub const TICK: Ms = 25;
 pub const GCD: Ms = combat::BASE_GCD;
 /// How long a stagger stops its victim.
 pub const STAGGER: Ms = 1_500;
+/// How long a taunt with no duration of its own holds its target: SWTOR's
+/// taunts last 6 s.
+pub const TAUNT_MS: Ms = 6_000;
+/// How much less damage a taunted unit deals to anyone but its taunter, in
+/// percent (the taunts' own effect carries 0.3).
+pub const TAUNT_DAMAGE_CUT: Centi = 30;
 /// After a stagger, how long before the same unit can be staggered again
 /// (in the spirit of SWTOR's Resolve: no stagger-locking).
 pub const STAGGER_IMMUNITY: Ms = 10_000;
@@ -234,6 +240,9 @@ pub struct AbilityDef {
     pub stealth: bool,
     /// Forces target onto caster and raises threat to top of threat table.
     pub taunt: bool,
+    /// How long a taunt holds its target on the caster, in milliseconds
+    /// (its effect's duration; 0 means [`TAUNT_MS`]).
+    pub taunt_ms: Ms,
     /// Threat multiplier in percent (default `100`; action 11).
     pub threat_multiplier: i32,
     /// Optional periodic DoT/HoT applied when the ability lands.
@@ -333,6 +342,7 @@ impl AbilityDef {
             aoe: AoE::None,
             stealth: false,
             taunt: false,
+            taunt_ms: 0,
             threat_multiplier: 100,
             periodic: None,
             debuff: None,
@@ -610,6 +620,25 @@ pub enum Event {
         who: EntityId,
         by: EntityId,
         ability: AbilityId,
+    },
+    /// An enemy stayed on `on` though `by` now has more threat on it:
+    /// `by` is still short of 110% of `on`'s.
+    ThreatHeld {
+        who: EntityId,
+        on: EntityId,
+        by: EntityId,
+        held_threat: i64,
+        by_threat: i64,
+    },
+    /// An enemy turned from one foe to another: `to` passed 110% of
+    /// `from`'s threat, or a taunt (`taunted`) made it.
+    ThreatSwitch {
+        who: EntityId,
+        from: EntityId,
+        to: EntityId,
+        from_threat: i64,
+        to_threat: i64,
+        taunted: bool,
     },
     /// A unit entered or exited stealth.
     StealthChanged {
@@ -929,6 +958,29 @@ impl World {
             && let Some(brain) = &mut target_u.brain
         {
             brain.add_threat(by, threat);
+        }
+        // Past the current target's threat but short of 110%: the enemy
+        // stays on its target, and the log says so.
+        let held = self.unit(on).and_then(|u| {
+            let (b, current) = (u.brain.as_ref()?, u.target?);
+            let of = |who: EntityId| {
+                b.threat
+                    .iter()
+                    .find(|(id, _)| *id == who)
+                    .map_or(0, |(_, t)| *t)
+            };
+            let (mine, theirs) = (of(by), of(current));
+            (current != by && mine > theirs && mine * 100 < theirs * 110)
+                .then_some((current, theirs, mine))
+        });
+        if let Some((current, held_threat, by_threat)) = held {
+            self.events.push(Event::ThreatHeld {
+                who: on,
+                on: current,
+                by,
+                held_threat,
+                by_threat,
+            });
         }
     }
 
@@ -1736,10 +1788,16 @@ impl World {
         }
         // Taunt forces the target onto the caster and raises threat to top.
         if def.taunt {
+            let now = self.now;
             if let Some(tu) = self.unit_mut(t) {
                 tu.target = Some(by);
                 if let Some(brain) = &mut tu.brain {
-                    brain.taunt(by);
+                    let hold = if def.taunt_ms > 0 {
+                        def.taunt_ms
+                    } else {
+                        TAUNT_MS
+                    };
+                    brain.taunt(by, now + hold);
                 }
             }
             self.events.push(Event::Taunted {
@@ -1755,7 +1813,16 @@ impl World {
         let strike = Strike {
             attack: def.attack,
             damage_type: def.damage_type,
-            damage: self.unit(by).map_or(def.damage, |u| u.damage_of(&def)),
+            damage: self.unit(by).map_or(def.damage, |u| {
+                // A taunted unit deals less damage to anyone but its taunter.
+                let amount = u.damage_of(&def);
+                match u.brain.as_ref().and_then(|b| b.forced) {
+                    Some((on, until)) if self.now < until && on != t => {
+                        amount * (100 - TAUNT_DAMAGE_CUT) / 100
+                    }
+                    _ => amount,
+                }
+            }),
             can_crit: def.can_crit,
             periodic: false,
         };

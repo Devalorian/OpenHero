@@ -798,6 +798,8 @@ pub fn definition(
     def.on_gcd = shape.on_gcd;
     def.activation = shape.activation;
     def.stun = a.controls.stun_ms.map_or(0, u64::from);
+    def.taunt = a.controls.taunt_ms.is_some();
+    def.taunt_ms = a.controls.taunt_ms.map_or(0, u64::from);
     def.slow = a
         .controls
         .slow
