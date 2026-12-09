@@ -2654,6 +2654,7 @@ pub(crate) fn spawn_enemy(
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
     let health = max_hp;
     let mut unit = sim::Unit::new(id, health, sim_at, true);
+    unit.own_damage = own_damage(&kit);
     // The avoidance the install gives a fighter, from its own shield table
     // rather than the sim's default.
     if let Some(row) = armory.tables.shield.first() {
@@ -2826,6 +2827,7 @@ pub(crate) fn arm_area_enemies(
                 let at = Vec3::from(spawner.position);
                 let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
                 let mut unit = sim::Unit::new(id, spec.fight.max_hp, sim_at, true);
+                unit.own_damage = own_damage(&spec.fight.kit);
                 if let Some(row) = armory.tables.shield.first() {
                     unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
                     unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
@@ -3128,6 +3130,18 @@ pub(crate) fn network_action_clips(action: &str) -> Vec<String> {
 }
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
+/// A unit's own damage for each ability of its kit, read at its level and
+/// rank. Abilities are registered once by id, and several enemies share one
+/// (the generic NPC melee attack), so each keeps its own amounts.
+pub(crate) fn own_damage(
+    kit: &swtor_world::arsenal::Kit,
+) -> Vec<(play::AbilityId, swtor_prep::combat::Centi)> {
+    kit.abilities
+        .iter()
+        .map(|(def, _)| (def.id, def.damage))
+        .collect()
+}
+
 pub(crate) fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     if let Ok(mut icons) = ABILITY_ICONS.lock() {
         icons
@@ -3290,6 +3304,7 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
             u.max_hp = health;
             u.hp = health;
             u.stats.armour = fight.armour;
+            u.own_damage = own_damage(kit);
             let mut brain = sim::ai::Brain::swtor(
                 home,
                 kit.bar.clone(),

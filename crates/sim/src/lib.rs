@@ -411,6 +411,12 @@ pub struct Unit {
     /// Focus and Rage drain away (`tuning::OUT_OF_COMBAT_FOCUS_DRAIN`);
     /// 0 for a pool that refills by itself.
     pub out_of_combat_drain: Centi,
+    /// The unit's own damage for abilities that units of other levels and
+    /// ranks share: one record (the generic NPC melee attack) is registered
+    /// once in `World::abilities`, but a weak level-3 raider and a level-75
+    /// champion strike it for their own amounts. Empty: the registered
+    /// damage.
+    pub own_damage: Vec<(AbilityId, Centi)>,
 }
 
 impl Unit {
@@ -451,7 +457,16 @@ impl Unit {
             in_combat: false,
             left_combat_at: 0,
             out_of_combat_drain: 0,
+            own_damage: vec![],
         }
+    }
+    /// The damage the unit strikes `def` for: its own amount where it has
+    /// one, else the ability's registered damage.
+    pub fn damage_of(&self, def: &AbilityDef) -> Centi {
+        self.own_damage
+            .iter()
+            .find(|(id, _)| *id == def.id)
+            .map_or(def.damage, |(_, amount)| *amount)
     }
     pub fn alive(&self) -> bool {
         self.hp > 0
@@ -1639,7 +1654,7 @@ impl World {
         let strike = Strike {
             attack: def.attack,
             damage_type: def.damage_type,
-            damage: def.damage,
+            damage: self.unit(by).map_or(def.damage, |u| u.damage_of(&def)),
             can_crit: def.can_crit,
             periodic: false,
         };

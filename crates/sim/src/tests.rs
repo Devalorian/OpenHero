@@ -1280,3 +1280,15 @@ fn leaving_combat_starts_recovery_after_a_delay() {
         me.resource.current
     );
 }
+
+#[test]
+fn a_shared_ability_strikes_for_each_units_own_damage() {
+    // Two enemies share one registered attack (the generic NPC melee): the
+    // weak one strikes it for its own small amount, not the registered one.
+    let melee = AbilityDef::instant(ability("npc.melee"), 44_000, 400);
+    let mut weak = Unit::new(EntityId(2), 3_500, [0, 0, 0], true);
+    weak.own_damage = vec![(melee.id, 700)];
+    assert_eq!(weak.damage_of(&melee), 700);
+    let champion = Unit::new(EntityId(3), 3_500, [0, 0, 0], true);
+    assert_eq!(champion.damage_of(&melee), 44_000);
+}
