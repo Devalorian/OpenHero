@@ -42,6 +42,7 @@ enum Command {
     AbilityTabs(Vec<crate::panels::AbilityTabEntry>),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
+    TargetLevelGap(Option<i32>),
     Effect(u32, Option<crate::game::Effect>),
     CastTimer(u32, Option<crate::game::Timer>),
     Mouse(crate::Mouse),
@@ -372,6 +373,13 @@ impl HudThread {
     /// separately.
     pub fn set_gcd(&self, timer: Option<crate::game::Timer>) {
         let _ = self.commands.send(Command::Gcd(timer));
+    }
+
+    /// The current target's level less the player's (`None` with no
+    /// target), which the target frame colours its level by. Send it before
+    /// the target's level so the frame reads the new value.
+    pub fn set_target_level_gap(&self, gap: Option<i32>) {
+        let _ = self.commands.send(Command::TargetLevelGap(gap));
     }
 
     /// Record or clear (`None`) an active buff or debuff for `as.GetsEffect`.
@@ -752,6 +760,9 @@ fn run(
                 Ok(Command::Gcd(timer)) => {
                     hud.game().set_gcd(timer);
                     discrete_event = true;
+                }
+                Ok(Command::TargetLevelGap(gap)) => {
+                    hud.game().set_target_level_gap(gap);
                 }
                 Ok(Command::Effect(id, effect)) => {
                     hud.game().set_effect(id, effect);

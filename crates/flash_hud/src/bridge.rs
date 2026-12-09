@@ -132,6 +132,20 @@ impl Bridge {
                 let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
+            // The target frame reads `parseInt("0x" + this)` for its level's
+            // colour: a hex colour from the colour table.
+            "getsRelativeLevelColorToTarget" => {
+                let name = crate::game::relative_level_colour_name(
+                    self.game.target_level_gap().unwrap_or(0),
+                );
+                let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
+                let hex = colours
+                    .chunks(2)
+                    .find(|p| p[0] == name)
+                    .and_then(|p| p.get(1).cloned())
+                    .unwrap_or_else(|| "F7F55A".to_string());
+                Value::String(hex)
+            }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
             "cmdActivateVirtualRoom" => {
                 let id = match args.first() {

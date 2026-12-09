@@ -159,6 +159,12 @@ pub(super) fn send(
     match (&feed.target, &before.target) {
         (Some(target), old) => {
             let changed_target = old.as_ref().is_none_or(|o| o.sim_id != target.sim_id);
+            // The frame colours the target's level by how far it is from the
+            // player's, read when the level arrives: set it first.
+            if changed_target || old.as_ref().is_some_and(|o| o.level != target.level) {
+                let player_level = feed.player.as_ref().map_or(1, |p| p.level);
+                thread.set_target_level_gap(Some(target.level as i32 - player_level as i32));
+            }
             if changed_target {
                 thread.invoke("onChangedTargetId", vec![Value::Number(target_id(target))]);
             }
@@ -172,7 +178,10 @@ pub(super) fn send(
                 thread.invoke("onChangedTargetRange", vec![Value::Number(d)]);
             }
         }
-        (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
+        (None, Some(_)) => {
+            thread.set_target_level_gap(None);
+            thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]);
+        }
         (None, None) => {}
     }
     match (&feed.target_of_target, &before.target_of_target) {
