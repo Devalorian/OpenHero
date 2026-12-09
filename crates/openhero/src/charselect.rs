@@ -1611,6 +1611,11 @@ pub(crate) fn script(
                     .find(|id| g.world.ability(*id).is_some_and(|d| d.taunt));
                 let target = g.world.unit(ALLY).and_then(|u| u.target);
                 if let (Some(taunt), Some(target)) = (taunt, target) {
+                    // The ally's own attacks take every global cooldown, so
+                    // its taunt goes between them.
+                    if let Some(ally) = g.world.units.iter_mut().find(|u| u.id == ALLY) {
+                        ally.gcd_until = 0;
+                    }
                     let used = g.world.use_ability(ALLY, taunt, play::Aim::Target(target));
                     eprintln!("ally taunts #{}: {used:?}", target.0);
                 }
