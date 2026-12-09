@@ -269,10 +269,39 @@ pub enum Event {
     },
 }
 
+/// Light or dark side points one choice gives. The node names only the
+/// side; the game decides the amount on its servers, so this is an estimate.
+pub const ALIGNMENT_POINTS_PER_CHOICE: i64 = 50;
+
+/// Whether playing `node` changes anything kept in the log.
+pub fn node_matters(node: &Node) -> bool {
+    !node.grants.is_empty()
+        || !node.ends.is_empty()
+        || node.action.is_some()
+        || node.force_reward != fmt_swtor::cnv::ForceReward::None
+        || node.has_transaction()
+}
+
 /// Apply what `node` does as it plays: its grants, then its action, then
-/// its ends.
+/// its ends. The choice's light or dark side points and companion
+/// influence are kept in the log too.
 pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event> {
     let mut events = vec![];
+    match node.force_reward {
+        fmt_swtor::cnv::ForceReward::LightSide => {
+            log.add_alignment(true, ALIGNMENT_POINTS_PER_CHOICE)
+        }
+        fmt_swtor::cnv::ForceReward::DarkSide => {
+            log.add_alignment(false, ALIGNMENT_POINTS_PER_CHOICE)
+        }
+        fmt_swtor::cnv::ForceReward::None => {}
+    }
+    for (companion, points) in node.transaction_reward.iter().flat_map(|t| &t.influence) {
+        log.add_influence(*companion, *points);
+    }
+    for (companion, points) in node.transaction_cost.iter().flat_map(|t| &t.influence) {
+        log.add_influence(*companion, -*points);
+    }
     for q in &node.grants {
         if log.progress(*q).is_some() {
             continue;
@@ -291,6 +320,8 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
     if let Some((q, expression)) = &node.action
         && let Some(variable) = expression.first().copied()
     {
+        // Kept whether or not a task owns it: it is the choice's memory.
+        log.set_variable(*q, variable, 1);
         events.extend(set_variable(missions, log, *q, variable));
     }
     for q in &node.ends {

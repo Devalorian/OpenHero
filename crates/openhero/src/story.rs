@@ -585,7 +585,7 @@ pub(crate) fn follow_conversations(
     let nodes: Vec<fmt_swtor::cnv::Node> = entered
         .iter()
         .filter_map(|id| talk.walk.conversation.node(*id).cloned())
-        .filter(|n| !n.grants.is_empty() || !n.ends.is_empty() || n.action.is_some())
+        .filter(story::node_matters)
         .collect();
     if nodes.is_empty() {
         return;
@@ -600,6 +600,7 @@ pub(crate) fn follow_conversations(
     };
     let mut lines = vec![];
     let mut done = vec![];
+    let alignment_before = game.world.quests.alignment();
     for node in &nodes {
         for event in story::apply_node(missions, &mut game.world.quests, node) {
             let title = |q: u64| {
@@ -635,6 +636,20 @@ pub(crate) fn follow_conversations(
                     format!("mission {}: story flag {variable} set", title(quest))
                 }
             });
+        }
+    }
+    // A light or dark side choice: the points it gave, the total and its tier.
+    let (light, dark) = game.world.quests.alignment();
+    for (side, before, now) in [
+        ("Light", alignment_before.0, light),
+        ("Dark", alignment_before.1, dark),
+    ] {
+        if now > before {
+            lines.push(format!(
+                "{side} side +{} ({now} points, tier {})",
+                now - before,
+                sim::quests::alignment_tier(now)
+            ));
         }
     }
     if !done.is_empty() {

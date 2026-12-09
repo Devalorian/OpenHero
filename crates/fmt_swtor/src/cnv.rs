@@ -136,6 +136,10 @@ pub const CLASS_REF_SPY: u64 = 0x9267_32e5_5b40_006c;
 /// and 8,148 the male id.
 pub const GENDER_REF_FEMALE: u64 = 0x0f74_c2d6_8f49_0065;
 pub const GENDER_REF_MALE: u64 = 0x0f74_c2d6_8f49_0066;
+/// Condition-stream predicate: the player is in a group.
+pub const GROUP_REF: u64 = 0x0f74_c2d6_8f49_006f;
+/// Condition-stream predicate: the player is on their own.
+pub const SOLO_REF: u64 = 0x0f74_c2d6_8f49_0070;
 
 /// Link nodes: a second map whose entries only jump to another node.
 pub const LINKS: u64 = 0x4000_0007_6683_c66e;
@@ -631,6 +635,10 @@ pub struct Node {
     /// for female players, `Some(false)` for male players, and `None` when
     /// the stream names no gender or names both.
     pub female_only: Option<bool>,
+    /// Whether the condition stream limits this node to a player in a group
+    /// (`Some(true)`) or on their own (`Some(false)`); `None` when it names
+    /// neither, or both.
+    pub group_only: Option<bool>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
     /// Quests this node gives the player when it plays.
@@ -692,10 +700,13 @@ impl Node {
     /// then the class. A class slot joins several classes with 9 ("or"). No
     /// shape negates anything, so a node needs all its slots, any one of its
     /// classes and its one gender, which is how this reads it. The unknown
-    /// predicate (ids `0x0f74_c2d6_8f49_006f`, `..._0070` and a few others,
-    /// on about 3,200 nodes) is not read, so a node it limits is allowed.
+    /// predicate is the group check ([`GROUP_REF`] in a group, [`SOLO_REF`]
+    /// alone; a few other ids there are not read). The player always plays
+    /// alone here, so a group-only node is never allowed.
     pub fn allows(&self, class: &str, female: bool) -> bool {
-        self.allows_class(class) && self.female_only.is_none_or(|f| f == female)
+        self.allows_class(class)
+            && self.female_only.is_none_or(|f| f == female)
+            && self.group_only != Some(true)
     }
 
     /// Whether picking this choice involves spending or receiving credits,
@@ -1059,6 +1070,24 @@ fn parse_gender(value: Option<&Value>) -> Option<bool> {
     }
 }
 
+/// Whether a node's condition stream asks for a group ([`GROUP_REF`],
+/// `Some(true)`) or a player alone ([`SOLO_REF`], `Some(false)`).
+fn parse_group(value: Option<&Value>) -> Option<bool> {
+    let Some(Value::List(items)) = value else {
+        return None;
+    };
+    let has = |wanted: u64| {
+        items
+            .iter()
+            .any(|item| matches!(item, Value::Ref(id) | Value::Ref2(id) if *id == wanted))
+    };
+    match (has(GROUP_REF), has(SOLO_REF)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// A stage reference without a `:mark` suffix. Some records write the mark
 /// into the stage field (`stg.alliance.old_wounds.scene_030_malgus:NPC62`),
 /// and the stage it names is the part before the colon.
@@ -1239,6 +1268,7 @@ fn node(fields: &[Field]) -> Option<Node> {
         },
         classes: parse_classes(get(fields, CONDITION_STREAM)),
         female_only: parse_gender(get(fields, CONDITION_STREAM)),
+        group_only: parse_group(get(fields, CONDITION_STREAM)),
         quests,
         special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
@@ -1878,6 +1908,25 @@ mod tests {
         assert_eq!(tl.keyframes[0].actions[0].kind, "Set Camera");
         assert_eq!(tl.keyframes[0].actions[1].param_f32("start"), Some(0.5));
         assert_eq!(node.duration("trooper", false), Some(2.0));
+    }
+
+    #[test]
+    fn a_group_only_node_is_never_played_alone() {
+        let stream = |id| Some(Value::List(vec![Value::Ref(id), Value::Int(1)]));
+        assert_eq!(parse_group(stream(GROUP_REF).as_ref()), Some(true));
+        assert_eq!(parse_group(stream(SOLO_REF).as_ref()), Some(false));
+        assert_eq!(parse_group(stream(GENDER_REF_MALE).as_ref()), None);
+        let group = Node {
+            group_only: Some(true),
+            ..Node::default()
+        };
+        let solo = Node {
+            group_only: Some(false),
+            ..Node::default()
+        };
+        assert!(!group.allows("jedi_knight", false));
+        assert!(solo.allows("jedi_knight", false));
+        assert!(Node::default().allows("jedi_knight", true));
     }
 
     #[test]
