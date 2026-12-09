@@ -207,8 +207,10 @@ pub(crate) fn face_mission_markers(
             continue;
         };
         let centre = over.translation() + Vec3::Y * MARKER_RISE;
+        // Square on to the camera, tilting with it, as SWTOR's billboard
+        // particle (`OrientationAxis=XYZ`) does.
         *at = Transform::from_translation(centre)
-            .looking_at(centre - (eye.translation() - centre).with_y(0.0), Vec3::Y);
+            .looking_at(centre - (eye.translation() - centre), Vec3::Y);
         *shown = Visibility::Inherited;
     }
 }
