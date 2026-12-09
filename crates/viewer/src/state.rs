@@ -87,6 +87,9 @@ pub struct Game {
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],
+    /// The area's medical centers, where a defeated player returns: the
+    /// nearest is the way back when the area places any.
+    pub med_centers: Vec<[i32; 3]>,
     /// A mouse button is held that turns the camera (left or right, in the
     /// classic camera).
     pub orbit: bool,

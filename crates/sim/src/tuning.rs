@@ -18,6 +18,10 @@ pub const OUT_OF_COMBAT_HEALTH_PER_MILLE: i64 = 20;
 pub const NPC_ARMOUR_WEIGHT: i64 = 589_686_270_506_543_030;
 pub const NPC_ARMOUR_QUALITY: i64 = 3;
 
+/// The health a player revived where they fell comes back with, per mille
+/// of the maximum. [estimate: half]
+pub const REVIVE_HERE_HEALTH_PER_MILLE: i64 = 500;
+
 /// How much of a glancing blow's damage is lost, per mille. The install
 /// has the glance chance as a rating but not the cut. [estimate: 30%]
 pub const GLANCE_CUT: i32 = 300;
