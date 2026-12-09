@@ -137,6 +137,22 @@ pub fn format_event(
             unit_name(who),
             ability_name(ability)
         ),
+        Event::ThreatHeld {
+            who,
+            on,
+            by,
+            held_threat,
+            by_threat,
+        } => format!(
+            "[{ts}] [{}] [{}] [] [Event: TargetKept] ({} {} over {} {}, {}%)",
+            unit_name(who),
+            unit_name(on),
+            unit_name(on),
+            held_threat,
+            unit_name(by),
+            by_threat,
+            by_threat * 100 / held_threat.max(1)
+        ),
         Event::ThreatSwitch {
             who,
             from,

@@ -621,6 +621,15 @@ pub enum Event {
         by: EntityId,
         ability: AbilityId,
     },
+    /// An enemy stayed on `on` though `by` now has more threat on it:
+    /// `by` is still short of 110% of `on`'s.
+    ThreatHeld {
+        who: EntityId,
+        on: EntityId,
+        by: EntityId,
+        held_threat: i64,
+        by_threat: i64,
+    },
     /// An enemy turned from one foe to another: `to` passed 110% of
     /// `from`'s threat, or a taunt (`taunted`) made it.
     ThreatSwitch {
@@ -949,6 +958,29 @@ impl World {
             && let Some(brain) = &mut target_u.brain
         {
             brain.add_threat(by, threat);
+        }
+        // Past the current target's threat but short of 110%: the enemy
+        // stays on its target, and the log says so.
+        let held = self.unit(on).and_then(|u| {
+            let (b, current) = (u.brain.as_ref()?, u.target?);
+            let of = |who: EntityId| {
+                b.threat
+                    .iter()
+                    .find(|(id, _)| *id == who)
+                    .map_or(0, |(_, t)| *t)
+            };
+            let (mine, theirs) = (of(by), of(current));
+            (current != by && mine > theirs && mine * 100 < theirs * 110)
+                .then_some((current, theirs, mine))
+        });
+        if let Some((current, held_threat, by_threat)) = held {
+            self.events.push(Event::ThreatHeld {
+                who: on,
+                on: current,
+                by,
+                held_threat,
+                by_threat,
+            });
         }
     }
 

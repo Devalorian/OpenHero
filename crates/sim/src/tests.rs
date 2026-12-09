@@ -1438,3 +1438,42 @@ fn a_taunted_unit_deals_less_damage_to_anyone_but_its_taunter() {
     assert!(plain > 0, "the hit lands");
     assert_eq!(taunted, plain * (100 - TAUNT_DAMAGE_CUT) / 100, "30% less");
 }
+
+#[test]
+fn an_enemy_keeps_its_target_until_another_passes_110_percent() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 250, 0], false));
+    {
+        let foe = w.unit_mut(FOE).unwrap();
+        let mut brain = ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None);
+        brain.add_threat(ALLY, 10_000);
+        brain.add_threat(ME, 9_500);
+        foe.brain = Some(brain);
+        foe.target = Some(ALLY);
+    }
+    // A 1,000-threat hit puts the player at 105% of the ally: held.
+    let ev = use_(&mut w, "t.builder");
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::ThreatHeld { who, on, by, .. } if *who == FOE && *on == ALLY && *by == ME
+        )),
+        "105%: the enemy stays on the ally"
+    );
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ALLY));
+    // Another hit (115%): it turns to the player.
+    run(&mut w, GCD);
+    let mut switched = use_(&mut w, "t.builder")
+        .iter()
+        .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    for _ in 0..(1_000 / TICK) {
+        w.step(&[]);
+        switched |= w
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    }
+    assert!(switched, "past 110%: the switch is reported");
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
+}
