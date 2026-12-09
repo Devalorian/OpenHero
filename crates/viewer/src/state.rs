@@ -244,6 +244,9 @@ pub struct Npc {
     /// The name its nameplate shows ("Derrin Weller"), from the NPC record's
     /// string; `None` for a placeable or when the install names none.
     pub screen_name: Option<String>,
+    /// Hidden by the player's missions (a step's phasing): not shown, not
+    /// to be talked to or marked.
+    pub phased_out: bool,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored

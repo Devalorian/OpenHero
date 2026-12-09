@@ -8,7 +8,7 @@
 
 use fmt_swtor::qst::{self, Quest};
 use fmt_swtor::stb;
-use sim::quests::Log;
+use sim::quests::{Log, Progress};
 use std::collections::HashMap;
 
 use crate::catalog::PrototypeCatalog;
@@ -38,6 +38,9 @@ pub struct MissionStep {
     pub number: i64,
     pub tasks: Vec<MissionTask>,
     pub journal_text: Option<String>,
+    /// The spawners and encounters (record ids) this step shows (`true`)
+    /// or hides (`false`); one it doesn't name keeps its earlier state.
+    pub phases: Vec<(u64, bool)>,
 }
 
 /// One mission, as the journal and a report see it.
@@ -171,6 +174,10 @@ pub struct Missions {
     talks_by_name: HashMap<String, Vec<Objective>>,
     kills_by_id: HashMap<u64, Vec<Objective>>,
     talks_by_id: HashMap<u64, Vec<Objective>>,
+    /// The missions whose steps show or hide a record, by its name.
+    phased_by_name: HashMap<String, Vec<usize>>,
+    /// A phased record's id, by its name.
+    phase_ids: HashMap<String, u64>,
     /// Records whose fields did not decode, or held no branch list.
     pub unreadable: usize,
     /// Quests whose title the string table did not hold.
@@ -309,6 +316,30 @@ impl Missions {
 
     /// How many distinct records a kill ticks, and how many an interaction
     /// ticks.
+    /// Whether the player's missions show (`Some(true)`) or hide
+    /// (`Some(false)`) the spawner or encounter `record`, or leave it alone
+    /// (`None`: no mission phases it). A mission the player holds or has
+    /// done decides over one not taken yet; among those, hidden wins.
+    pub fn phase(&self, record: &str, log: &Log) -> Option<bool> {
+        let missions = self.phased_by_name.get(record)?;
+        let id = *self.phase_ids.get(record)?;
+        let (mut held, mut other) = (None, None);
+        for &i in missions {
+            let m = &self.missions[i];
+            let progress = log.progress(m.id);
+            let Some(shown) = phase_at(m, id, progress) else {
+                continue;
+            };
+            let slot = if progress.is_some() {
+                &mut held
+            } else {
+                &mut other
+            };
+            *slot = Some(slot.unwrap_or(true) && shown);
+        }
+        held.or(other)
+    }
+
     pub fn objective_records(&self) -> (usize, usize) {
         (self.kills_by_name.len(), self.talks_by_name.len())
     }
@@ -487,6 +518,7 @@ impl Missions {
                 number: step_number(branch.number, step.number),
                 tasks,
                 journal_text,
+                phases: step.phases.clone(),
             });
         }
         Mission {
@@ -550,11 +582,73 @@ impl Missions {
                 }
             }
         }
+        let phased = catalog.names_by_ids(
+            install,
+            self.missions
+                .iter()
+                .flat_map(|m| &m.steps)
+                .flat_map(|s| s.phases.iter().map(|(id, _)| *id)),
+        );
+        for (index, mission) in self.missions.iter().enumerate() {
+            let mut ids: Vec<u64> = mission
+                .steps
+                .iter()
+                .flat_map(|s| s.phases.iter().map(|(id, _)| *id))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                if let Some(name) = phased.get(&id) {
+                    self.phased_by_name
+                        .entry(name.clone())
+                        .or_default()
+                        .push(index);
+                    self.phase_ids.insert(name.clone(), id);
+                }
+            }
+        }
         self.kills_by_name = by_name.0;
         self.talks_by_name = by_name.1;
         self.kills_by_id = by_id.0;
         self.talks_by_id = by_id.1;
     }
+}
+
+/// Whether one mission shows `record` with the player at `progress`: the
+/// flag of the last step up to the player's that names it, in the order the
+/// branch lists its steps. Before the first step that names it (or with the
+/// mission not taken) only a record a later step first shows is hidden (the
+/// captured Benor Unaw); one the first step shows is there to offer the
+/// mission, and one a step hides is there until then. A finished mission
+/// leaves its last step's states. `None` when no step names it.
+pub fn phase_at(m: &Mission, record: u64, progress: Option<Progress>) -> Option<bool> {
+    let branch = match progress {
+        Some(Progress::At(s)) => m.step(s).map_or(1, |st| st.branch),
+        _ => 1,
+    };
+    let steps: Vec<&MissionStep> = m.steps.iter().filter(|s| s.branch == branch).collect();
+    let flag = |s: &MissionStep| s.phases.iter().find(|(id, _)| *id == record).map(|p| p.1);
+    let (at, first) = steps
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| flag(s).map(|f| (i, f)))?;
+    // Before it is named: hidden only when a later step first shows it.
+    let before = !(first && at > 0);
+    let upto = match progress {
+        Some(Progress::At(at)) => steps.iter().position(|s| s.number == at),
+        Some(Progress::Done) => steps.len().checked_sub(1),
+        None => None,
+    };
+    let Some(upto) = upto else {
+        return Some(before);
+    };
+    Some(
+        steps[..=upto]
+            .iter()
+            .rev()
+            .find_map(|s| flag(s))
+            .unwrap_or(before),
+    )
 }
 
 /// The `str.qst` table, keyed both ways a string id can arrive: exactly,
@@ -621,6 +715,7 @@ mod tests {
                         })
                         .collect(),
                     journal_text: None,
+                    phases: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -819,5 +914,40 @@ mod tests {
         );
         assert!(missions.search("joy").len() == 1);
         assert!(missions.find("nothing").is_none());
+    }
+
+    #[test]
+    fn a_step_shows_or_hides_a_record_until_a_later_step_says_otherwise() {
+        // Derrin Weller: shown at step 1, hidden from step 5. The captured
+        // Benor: shown at step 6, hidden from step 8.
+        let (derrin, benor) = (1u64, 2u64);
+        let step = |number: i64, phases: Vec<(u64, bool)>| MissionStep {
+            branch: 1,
+            number,
+            phases,
+            ..Default::default()
+        };
+        let m = Mission {
+            id: 9,
+            steps: vec![
+                step(1, vec![(derrin, true)]),
+                step(2, vec![]),
+                step(5, vec![(derrin, false)]),
+                step(6, vec![(benor, true)]),
+                step(8, vec![(benor, false)]),
+            ],
+            ..Default::default()
+        };
+        let at = |s| Some(Progress::At(s));
+        assert_eq!(phase_at(&m, derrin, at(2)), Some(true));
+        assert_eq!(phase_at(&m, derrin, at(6)), Some(false));
+        assert_eq!(phase_at(&m, benor, at(2)), Some(false), "not yet");
+        assert_eq!(phase_at(&m, benor, at(6)), Some(true));
+        assert_eq!(phase_at(&m, benor, Some(Progress::Done)), Some(false));
+        // Not taken: before the first step that names it. Derrin, shown
+        // from the first step, is there to offer the mission.
+        assert_eq!(phase_at(&m, benor, None), Some(false));
+        assert_eq!(phase_at(&m, derrin, None), Some(true));
+        assert_eq!(phase_at(&m, 3, at(6)), None, "never named");
     }
 }

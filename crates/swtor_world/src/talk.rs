@@ -1220,6 +1220,7 @@ mod tests {
                 ..Default::default()
             }],
             journal_entries: Vec::new(),
+            phases: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {

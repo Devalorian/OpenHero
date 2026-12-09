@@ -33,6 +33,12 @@ pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
 /// Journal entry string IDs for a step (`qstStepJournalEntryStringIdList`).
 pub const STEP_JOURNAL_ENTRIES: u64 = 0x4000_0034_c8b8_9fb1;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
+/// A step's phasing: spawners and encounters (by record id) the step shows
+/// or hides, each an object carrying [`PHASE_SHOWN`] or [`PHASE_HIDDEN`].
+/// One the step doesn't name keeps the state an earlier step gave it.
+pub const STEP_PHASES: u64 = 0x4000_000a_731c_d8be;
+pub const PHASE_SHOWN: u64 = 0x4000_0000_5b20_eaaa;
+pub const PHASE_HIDDEN: u64 = 0x4000_0000_3aef_5105;
 
 /// The quest's internal name (`qstQuestDefinitionName`), the same text as
 /// the record's own name.
@@ -133,6 +139,9 @@ pub struct Step {
     pub tasks: Vec<Task>,
     /// Journal description string IDs in `str.qst` (`qstStepJournalEntryStringIdList`).
     pub journal_entries: Vec<u64>,
+    /// The records this step shows (`true`) or hides (`false`), from
+    /// [`STEP_PHASES`]; a named record with neither flag is left out.
+    pub phases: Vec<(u64, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -234,6 +243,31 @@ fn objects(v: Option<&Value>) -> impl Iterator<Item = &Vec<Field>> {
     })
 }
 
+/// A step's phasing map: each record with its show or hide flag.
+fn phases(v: Option<&Value>) -> Vec<(u64, bool)> {
+    let Some(Value::Map(entries)) = v else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| {
+            let (Value::Ref(id) | Value::Ref2(id)) = *k else {
+                return None;
+            };
+            let Value::Object(f) = v else {
+                return None;
+            };
+            if flag(get(f, PHASE_HIDDEN)) {
+                Some((id, false))
+            } else if flag(get(f, PHASE_SHOWN)) {
+                Some((id, true))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn int(v: Option<&Value>) -> Option<i64> {
     match v {
         Some(Value::Int(i) | Value::Enum(i)) => Some(*i),
@@ -323,6 +357,7 @@ pub fn read(fields: &Fields) -> Option<Quest> {
                         number: int(get(s, STEP_NUMBER)).unwrap_or(0),
                         tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
                         journal_entries,
+                        phases: phases(get(s, STEP_PHASES)),
                     }
                 })
                 .collect(),
@@ -493,6 +528,20 @@ mod tests {
         task.retain(|f| f.id != TASK_COUNT);
         let q = read(&fields).unwrap();
         assert_eq!(q.tasks().next().unwrap().2.count, 1);
+    }
+
+    #[test]
+    fn reads_a_step_s_phasing() {
+        let shown = Value::Object(vec![f(PHASE_SHOWN, Value::Bool(true))]);
+        let hidden = Value::Object(vec![f(PHASE_HIDDEN, Value::Bool(true))]);
+        let neither = Value::Object(vec![]);
+        let map = Value::Map(vec![
+            (Value::Ref(1), shown),
+            (Value::Ref(2), hidden),
+            (Value::Ref(3), neither),
+        ]);
+        assert_eq!(phases(Some(&map)), vec![(1, true), (2, false)]);
+        assert!(phases(None).is_empty());
     }
 
     #[test]

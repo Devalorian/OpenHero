@@ -2411,6 +2411,7 @@ pub(crate) fn show_area(
                                     .map(|x| x.round() as i32),
                                 conversation,
                                 screen_name: screen_names[at].clone(),
+                                phased_out: false,
                             });
                         }
                     }

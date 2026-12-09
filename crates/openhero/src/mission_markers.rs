@@ -3,7 +3,7 @@
 //! head, purple for a class mission and gold for any other, as long as that
 //! task is open, drawn with SWTOR's own picture for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use swtor_world::quests::{Mission, Objective};
@@ -111,7 +111,7 @@ pub(crate) fn sync_mission_markers(
     *since_talk = since_talk.saturating_sub(1);
     let mut wanted: HashMap<&str, Marker> = HashMap::new();
     if !talking && let Some(missions) = index.loaded() {
-        for npc in &game.npcs {
+        for npc in game.npcs.iter().filter(|n| !n.phased_out) {
             if let Some(marker) = marker_for(
                 missions.talks(&npc.record),
                 missions.kills(&npc.record),
@@ -196,6 +196,74 @@ pub(crate) fn sync_mission_markers(
             .id();
         info!("mission marker: {marker:?} over {name}");
         markers.shown.insert(name.to_string(), (marker, entity));
+    }
+}
+
+/// SWTOR's phasing: the spawners a mission's steps show or hide come and go
+/// with the player's step (Benor Unaw captured, then freed; Derrin Weller
+/// gone once the Gnarls call comes). Worked out again when the log or the
+/// area's NPCs change; a hidden NPC's body is hidden and it can't be talked
+/// to. A conversation keeps its cast as it is until it closes.
+pub(crate) fn apply_phasing(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    mut bodies: Query<(Entity, &viewer_bodies::SkinnedBody, &mut Visibility)>,
+    mut last: Local<Option<(sim::quests::Log, usize)>>,
+    mut hidden: Local<HashSet<String>>,
+    mut ours: Local<HashSet<Entity>>,
+) {
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    let same = last
+        .as_ref()
+        .is_some_and(|(log, n)| *log == game.world.quests && *n == game.npcs.len());
+    if !same {
+        let log = game.world.quests.clone();
+        for npc in &mut game.npcs {
+            npc.phased_out = missions.phase(&npc.record, &log) == Some(false);
+        }
+        // A body knows only its spawner's short name, which unrelated
+        // spawners share ("guardian"): hide a name only when every NPC
+        // with it is phased out.
+        let shown: HashSet<&str> = game
+            .npcs
+            .iter()
+            .filter(|n| !n.phased_out)
+            .map(|n| n.name.as_str())
+            .collect();
+        *hidden = game
+            .npcs
+            .iter()
+            .filter(|n| n.phased_out && !shown.contains(n.name.as_str()))
+            .map(|n| n.name.clone())
+            .collect();
+        if !hidden.is_empty() {
+            let mut some: Vec<&str> = hidden.iter().map(String::as_str).take(6).collect();
+            some.sort_unstable();
+            info!(
+                "phasing: {} hidden by the player's missions ({}, …)",
+                hidden.len(),
+                some.join(", ")
+            );
+        }
+        *last = Some((log, game.npcs.len()));
+    }
+    if game.talk.is_some() {
+        return;
+    }
+    for (entity, skinned, mut shown) in &mut bodies {
+        let Some(name) = skinned.spawner.as_deref() else {
+            continue;
+        };
+        if hidden.contains(name) {
+            if *shown != Visibility::Hidden {
+                *shown = Visibility::Hidden;
+            }
+            ours.insert(entity);
+        } else if ours.remove(&entity) {
+            *shown = Visibility::Inherited;
+        }
     }
 }
 

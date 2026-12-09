@@ -434,6 +434,7 @@ fn main() {
             .after(story::story_shots)
             .in_set(Stage::Input),
     )
+    .add_systems(Update, mission_markers::apply_phasing.after(sync))
     .add_systems(
         PostUpdate,
         mission_markers::face_mission_markers

@@ -927,6 +927,9 @@ pub(crate) fn click_target(
         }
     }
     for (i, n) in g.npcs.iter().enumerate() {
+        if n.phased_out {
+            continue;
+        }
         let feet = to_bevy(n.position);
         offer_capsule(
             feet + Vec3::Y * 0.15,
