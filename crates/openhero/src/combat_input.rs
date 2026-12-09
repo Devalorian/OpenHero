@@ -102,8 +102,7 @@ pub(crate) fn read_input(
         // left part way, it doesn't.
         let ended = t.walk.ended();
         if closed || keys.just_pressed(KeyCode::Escape) || ended {
-            g.talk = None;
-            g.talk_left = !ended;
+            g.close_talk(!ended);
         }
         return;
     }
