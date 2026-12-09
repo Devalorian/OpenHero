@@ -159,7 +159,13 @@ This section records what has been learned about the unknowns so far. Each state
 - Appearance scripts never pass `ON`, `OFF`, `TRAILS` or `WEAPONHAND`. (Observed in all 20,655 appearance scripts.)
 - Six of the game's compiled client scripts contain these words. They handle weapon stance, weapon sockets, the right-hand melee weapon and mount flourishes. (Observed.)
 - The effects that test these values are mostly the weapon effect rig that equipped weapons play, plus eye glows, explosions, holo calls and test mounts. (Observed.)
-- The client scripts set `ON`, `OFF`, `TRAILS`, `WEAPONHAND` and `FIRE` on a weapon's equipped effect as the weapon is drawn, stowed, swung and fired. (Inferred from the scripts' text. Their code has not been decompiled yet.)
+- A client script sets these values on each equipped weapon's effect when the weapon is turned on or off. (Observed in the decompiled script.) The script uses two inputs. The first says whether the weapon is active. The second appears to ask for trails only. (Inferred.) The values it passes are:
+  - Active weapon: `ON=TRUE` and `TRAILS=TRUE`.
+  - Active weapon, trails only: `ON=FALSE` and `TRAILS=TRUE`.
+  - Inactive weapon: `OFF=TRUE`.
+  - Inactive weapon, trails only: `TRAILS=TRUE`.
+- The same script sets `WEAPONHAND=LEFT` for an offhand weapon and `WEAPONHAND=RIGHT` for every other weapon. (Observed.)
+- When a weapon fires, the script plays the weapon's effect again with only `FIRE=TRUE`. (Observed.)
 - Appearance scripts do pass a smaller set of condition keys themselves. The most common are `ITEM`, `ONES`, `THEME`, `WEAPONCOLOR`, `PROJECTOBJECT`, `FXTRAILRT`, `FXTRAILLT`, `COLOR`, `POWER` and `ATTACKSIDE`. The tool `crates/cli/examples/epp_params_census.rs` prints the complete list.
 
 ### Unknown 3. Effect hue
