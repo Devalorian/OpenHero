@@ -495,6 +495,49 @@ pub fn damage_actions(fields: &[Field]) -> Vec<Damage> {
         .collect()
 }
 
+/// An action that starts another branch of the same effect: the actions
+/// after it are an alternative to the ones before it (Force Leap holds its
+/// damage twice, one on each side of it, and strikes once) ([verify]).
+pub const ACTION_BRANCH: i64 = 20;
+/// A damage action's weapon slot (1 main hand, 2 off hand).
+pub const PARAM_WEAPON_SLOT: i64 = 155;
+
+/// The weapon follow-ups an effect lands after a strike: a main-hand
+/// weapon action with no coefficient and no share of its own (only an
+/// amount modifier) that comes after another damage action of the same
+/// branch, before any [`ACTION_BRANCH`]. Slash and Cyclone Slash carry one.
+/// Off-hand actions (weapon slot 2) are left out, as no off-hand weapon is
+/// wielded; other repeated damage actions are taken for alternatives, not
+/// further strikes, since the conditions that choose between them are not
+/// read ([verify]).
+pub fn follow_up_actions(fields: &[Field]) -> Vec<Damage> {
+    let mut out = vec![];
+    let mut struck = false;
+    for action in actions(fields) {
+        if action.kind == ACTION_BRANCH {
+            break;
+        }
+        if action.kind != ACTION_DAMAGE && action.kind != ACTION_WEAPON_DAMAGE {
+            continue;
+        }
+        if action.int(PARAM_WEAPON_SLOT) == Some(2) {
+            continue;
+        }
+        let d = action.damage;
+        // The record's own coefficient: a weapon action's 0 reads as 1.
+        let weapon_only = action.kind == ACTION_WEAPON_DAMAGE
+            && action.float(PARAM_COEFFICIENT).unwrap_or(0.0) == 0.0
+            && d.standard_health_min == 0.0
+            && d.standard_health_max == 0.0
+            && d.amount_modifier > -1.0;
+        if struck && weapon_only {
+            out.push(d);
+        }
+        struck = true;
+    }
+    out
+}
+
 fn int_value(v: &Value) -> Option<i64> {
     match v {
         Value::Int(x) | Value::Enum(x) | Value::Time(x) => Some(*x),

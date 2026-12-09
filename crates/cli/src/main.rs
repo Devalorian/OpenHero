@@ -986,7 +986,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 "spare"
             };
             println!(
-                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}",
+                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}{}",
                 role,
                 names
                     .get(&def.id)
@@ -1006,6 +1006,14 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                     g.weapon_cut as f32 / 10.0,
                     g.force_cut as f32 / 10.0
                 )),
+                if def.follow_ups.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", then {:?}",
+                        def.follow_ups.iter().map(|d| d / 100).collect::<Vec<_>>()
+                    )
+                },
             );
         }
         for problem in &kit.problems {
@@ -1373,6 +1381,12 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
             h.coefficient, h.standard_health, h.share.0, h.share.1
         ),
         None => println!("  damage {} hundredths, before the roll", def.damage),
+    }
+    if !def.follow_ups.is_empty() {
+        println!(
+            "  then follow-up strikes of {:?} hundredths",
+            def.follow_ups
+        );
     }
     println!(
         "  {activation}, {}, {}",

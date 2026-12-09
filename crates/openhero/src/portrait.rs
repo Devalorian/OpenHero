@@ -8,9 +8,10 @@
 //! A portrait camera sees only [`PORTRAIT_LAYER`], which every body's pieces
 //! are given beside layer 0, so the main camera keeps drawing them. Its far
 //! plane is short, so a character standing behind the one a portrait is for
-//! cannot show through. Its lights are on that same layer, and stand where
-//! they do from whichever of these cameras is drawing, so a face is lit from
-//! in front however its owner is turned.
+//! cannot show through, and its near plane is just short of the face, so one
+//! standing between the camera and the face is clipped. Its lights are on
+//! that same layer, and stand where they do from whichever of these cameras
+//! is drawing, so a face is lit from in front however its owner is turned.
 //!
 //! Nothing here reads the game's files: the face is the geometry the viewer
 //! already draws, seen from in front of the head.
@@ -270,7 +271,10 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
         }),
         Projection::Perspective(PerspectiveProjection {
             fov: 26f32.to_radians(),
-            near: 0.05,
+            // Just short of the face (it sits REACH away): a body standing
+            // between the camera and the face, a foe in melee, is clipped
+            // rather than drawn over it.
+            near: REACH - 0.2,
             far: SIGHT,
             ..default()
         }),
@@ -460,6 +464,16 @@ fn aim(
             }
             continue;
         };
+        // A fallen character keeps the face it had: re-shooting a body lying
+        // on the ground frames whoever stands over it.
+        let unit = match kind {
+            Portrait::Player => Some(viewer::PLAYER),
+            Portrait::Target => target,
+        };
+        if unit.is_some_and(|id| !game.world.unit(id).is_some_and(|u| u.alive())) {
+            camera.is_active = false;
+            continue;
+        }
         let snap = &mut *snap;
         let (tracked, frames_left) = match kind {
             Portrait::Player => (&mut snap.player_entity, &mut snap.player_frames_left),

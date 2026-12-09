@@ -1292,3 +1292,59 @@ fn a_shared_ability_strikes_for_each_units_own_damage() {
     let champion = Unit::new(EntityId(3), 3_500, [0, 0, 0], true);
     assert_eq!(champion.damage_of(&melee), 44_000);
 }
+
+#[test]
+fn a_follow_up_strike_lands_after_the_first() {
+    let mut w = world();
+    let mut two = AbilityDef::instant(ability("t.two"), 2_000, 400);
+    two.follow_ups = vec![700];
+    w.abilities.push(two);
+    let events = use_(&mut w, "t.two");
+    let hits: Vec<Centi> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Hit { amount, .. } => Some(*amount),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hits, vec![2_000, 700], "both strikes, in order");
+    assert_eq!(w.unit(FOE).unwrap().hp, 50_000 - 2_700);
+}
+
+#[test]
+fn no_follow_up_strike_on_a_fallen_target() {
+    let mut w = world();
+    w.units[1].hp = 1_500;
+    let mut two = AbilityDef::instant(ability("t.two"), 2_000, 400);
+    two.follow_ups = vec![700];
+    w.abilities.push(two);
+    let hits = use_(&mut w, "t.two")
+        .iter()
+        .filter(|e| matches!(e, Event::Hit { .. }))
+        .count();
+    assert_eq!(hits, 1, "the first strike fells it");
+}
+
+#[test]
+fn a_builder_that_fells_its_target_keeps_its_focus() {
+    // Force Leap onto a weak foe: it lands, builds 3 Focus and kills, and
+    // nobody is fighting the player for a moment. The Focus must last
+    // until the out-of-combat delay is over, as in SWTOR, not drain at once.
+    let mut w = world();
+    w.units[1].hp = 500;
+    w.units[0].out_of_combat_drain = tuning::OUT_OF_COMBAT_FOCUS_DRAIN;
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS + 1_000);
+    use_(&mut w, "t.builder");
+    assert!(!w.unit(FOE).unwrap().alive());
+    run(&mut w, 2_000);
+    assert_eq!(
+        w.unit(ME).unwrap().resource.current,
+        100,
+        "nothing drained yet"
+    );
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS + 1_000);
+    assert!(
+        w.unit(ME).unwrap().resource.current < 100,
+        "it drains once out of combat"
+    );
+}

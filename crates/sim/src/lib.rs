@@ -267,6 +267,9 @@ pub struct AbilityDef {
     /// user's maximum health, per mille (Introspection: 70). Such a rest
     /// cannot start while an enemy is fighting the user.
     pub regen: i32,
+    /// Further strikes after the first, on the same target, each rolled on
+    /// its own (Slash's weapon follow-up): per hit, as `damage` is.
+    pub follow_ups: Vec<Centi>,
 }
 
 /// How long a leap takes, in ms. This is our choice ([verify]).
@@ -344,6 +347,7 @@ impl AbilityDef {
             leap: false,
             pull: false,
             regen: 0,
+            follow_ups: vec![],
         }
     }
 
@@ -911,6 +915,16 @@ impl World {
         let tank = self.unit(by).is_some_and(|u| u.tank_stance);
         let stance_mult: i64 = if tank { 250 } else { 100 };
         let threat = (amount.max(0) * stance_mult / 100) * i64::from(mult_pct.max(0)) / 100;
+        // Striking or being struck is combat: the out-of-combat delay
+        // (`tuning::OUT_OF_COMBAT_DELAY_MS`) starts again for both, so a
+        // builder's Focus does not drain in the moment before the rest of a
+        // pull comes in.
+        let now = self.now;
+        for id in [by, on] {
+            if let Some(u) = self.unit_mut(id) {
+                u.left_combat_at = now;
+            }
+        }
         if let Some(target_u) = self.unit_mut(on)
             && let Some(brain) = &mut target_u.brain
         {
@@ -1495,6 +1509,93 @@ impl World {
         self.land(by, def, target);
     }
 
+    /// An ability's strikes after its first (`AbilityDef::follow_ups`), on
+    /// the same target: each rolls to hit and crit on its own and is cut by
+    /// the target's guard, until the target falls. A unit with its own
+    /// amount for the ability scales them as its first strike is scaled.
+    fn follow_up_strikes(
+        &mut self,
+        by: EntityId,
+        t: EntityId,
+        def: &AbilityDef,
+        guard: Option<Guard>,
+    ) {
+        let scale = |amount: Centi, own: Centi| {
+            if def.damage > 0 {
+                amount * own / def.damage
+            } else {
+                amount
+            }
+        };
+        let own = self.unit(by).map_or(def.damage, |u| u.damage_of(def));
+        let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
+        for &follow_up in &def.follow_ups {
+            let Some(target_unit) = self.unit(t).filter(|u| u.alive()) else {
+                return;
+            };
+            let mut target = target_unit.stats;
+            if let Some(g) = guard {
+                target.defence += g.defence;
+            }
+            let strike = Strike {
+                attack: def.attack,
+                damage_type: def.damage_type,
+                damage: scale(follow_up, own),
+                can_crit: def.can_crit,
+                periodic: false,
+            };
+            let (mut amount, critical, shielded) =
+                match resolve::resolve(strike, &attacker, &target, &mut self.rng) {
+                    Outcome::Hit {
+                        amount,
+                        critical,
+                        shielded,
+                    } => (amount, critical, shielded),
+                    Outcome::Defended => {
+                        self.events.push(Event::Defended {
+                            by,
+                            on: t,
+                            ability: def.id,
+                        });
+                        continue;
+                    }
+                    Outcome::Resisted => {
+                        self.events.push(Event::Resisted {
+                            by,
+                            on: t,
+                            ability: def.id,
+                        });
+                        continue;
+                    }
+                };
+            if let Some(g) = guard {
+                let cut = if def.attack.is_weapon() {
+                    g.weapon_cut
+                } else {
+                    g.force_cut
+                };
+                amount = amount * i64::from(1_000 - cut.clamp(0, 1_000)) / 1_000;
+            }
+            let tu = self.unit_mut(t).unwrap();
+            if !tu.god_mode {
+                tu.hp = (tu.hp - amount).max(0);
+            }
+            if !tu.alive() {
+                tu.blocking = false;
+                tu.in_cover = false;
+            }
+            self.record_damage_threat(by, t, amount, def.threat_multiplier);
+            self.events.push(Event::Hit {
+                by,
+                on: t,
+                ability: def.id,
+                amount,
+                critical,
+                shielded,
+            });
+        }
+    }
+
     fn land(&mut self, by: EntityId, def: &AbilityDef, target: Option<EntityId>) {
         let now = self.now;
         if def.regen > 0
@@ -1753,6 +1854,10 @@ impl World {
         if blocked && def.defence == Defence::Staggers {
             self.stagger(by);
         }
+        if !blocked && !died {
+            self.follow_up_strikes(by, t, &def, guard);
+        }
+        let died = died || !self.unit(t).is_some_and(|u| u.alive());
         if def.stun > 0 && !died {
             self.stun(by, t, def.id, def.stun);
         }

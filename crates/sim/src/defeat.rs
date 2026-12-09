@@ -1,7 +1,7 @@
 //! A defeated player: the fight ends and SWTOR's revive window offers two
 //! ways back: the nearest medical center, with health back, or reviving
-//! where they fell, with part of it. Waiting out the countdown takes the
-//! medical center.
+//! where they fell, with part of it. The window waits for the choice, as
+//! SWTOR's does: nothing takes the player back on its own.
 //!
 //! A unit at zero health is already dead to the world (`Unit::alive`), so it
 //! can neither act nor be struck. This module holds the rest of the rule:
@@ -59,8 +59,8 @@ pub enum Choice {
     Here,
 }
 
-/// One tick of a defeat: takes the player's choice, or the medical center
-/// when the countdown ends. Clears `defeat` when it does, and answers
+/// One tick of a defeat: takes the player's choice, and waits while there
+/// is none. Clears `defeat` when it does, and answers
 /// whether the unit came back.
 pub fn tick(world: &mut World, defeat: &mut Option<Defeat>, key: bool) -> bool {
     tick_choice(world, defeat, key.then_some(Choice::MedicalCenter))
@@ -73,7 +73,6 @@ pub fn tick_choice(world: &mut World, defeat: &mut Option<Defeat>, choice: Optio
     };
     let choice = match choice {
         Some(choice) => choice,
-        None if d.ready(world.now) => Choice::MedicalCenter,
         None => return false,
     };
     *defeat = None;
@@ -168,11 +167,12 @@ mod choice_tests {
     }
 
     #[test]
-    fn the_medical_center_is_the_default_way_back() {
+    fn the_window_waits_for_the_players_choice() {
         let (mut w, mut d) = fallen();
-        assert!(!tick_choice(&mut w, &mut d, None), "the countdown runs");
-        w.now = RETURN_MS;
-        assert!(tick_choice(&mut w, &mut d, None));
+        w.now = RETURN_MS * 100;
+        assert!(!tick_choice(&mut w, &mut d, None), "no way back on its own");
+        assert!(d.is_some());
+        assert!(tick_choice(&mut w, &mut d, Some(Choice::MedicalCenter)));
         let me = w.unit(ME).unwrap();
         assert_eq!((me.position, me.hp), ([5, 5, 5], 30_000));
     }
@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_happens_before_the_countdown_ends() {
+    fn nothing_happens_without_a_choice() {
         let mut w = arena();
         w.units.iter_mut().find(|u| u.id == ME).unwrap().hp = 0;
         w.now = 1_000;
@@ -222,8 +222,9 @@ mod tests {
         assert!(!tick(&mut w, &mut d, false));
         assert!(d.is_some(), "the way back is still closed");
         assert_eq!(w.unit(ME).unwrap().hp, 0);
-        w.now = 6_000;
-        assert!(tick(&mut w, &mut d, false));
+        w.now = 600_000;
+        assert!(!tick(&mut w, &mut d, false), "still waiting");
+        assert!(tick(&mut w, &mut d, true));
         assert!(d.is_none());
         assert_eq!(w.unit(ME).unwrap().position, [9, 9, 9]);
     }

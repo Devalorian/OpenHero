@@ -1490,6 +1490,26 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `steer:-1,0,0`: holds the classic camera's movement keys (forward,
+        // turn, strafe; -1 backs up) until the next `steer:`; `steer:0,0,0`
+        // lets go.
+        "steer" => {
+            let v: Vec<f32> = arg
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            if let [forward, turn, strafe] = v[..]
+                && let Ok(mut held) = crate::combat_input::SCRIPT_STEER.lock()
+            {
+                *held =
+                    (forward != 0.0 || turn != 0.0 || strafe != 0.0).then_some(play::steer::Keys {
+                        forward,
+                        turn,
+                        strafe,
+                    });
+            }
+            *until = now + 0.5;
+        }
         // `choose:1`: picks reply 1 (from the top) on an open conversation
         // wheel, as a click would. Nothing happens while no wheel shows.
         "choose" => {

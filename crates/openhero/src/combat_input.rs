@@ -168,6 +168,12 @@ pub(crate) fn read_input(
         }) {
             g.steer_keys = held;
         }
+        // A test script's `steer:` step holds them the same way, until the next.
+        if let Ok(held) = SCRIPT_STEER.lock()
+            && let Some(held) = *held
+        {
+            g.steer_keys = held;
+        }
         g.mapper.key_movement(0.0, 0.0);
     } else {
         g.steer_keys = play::steer::Keys::default();
@@ -2373,8 +2379,8 @@ pub(crate) fn step(
         g.log.push(line);
     }
     // A defeated player chooses as SWTOR's revive window offers: the
-    // nearest medical center (Space or Enter, or when the countdown ends),
-    // or reviving where they fell (H).
+    // nearest medical center (Space or Enter), or reviving where they fell
+    // (H). The window waits until one is chosen.
     {
         let pressed = |key: KeyCode| keys.just_pressed(key) || scripted_press(key);
         let choice = if pressed(KeyCode::KeyH) {
@@ -2666,6 +2672,11 @@ pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
 
 /// A key a test script pressed (`press:h`), taken once, as the HUD's own
 /// window keys take theirs.
+/// The movement keys a test script holds (`steer:forward,turn,strafe`), in the
+/// classic camera; `None` once it lets go (`steer:0,0,0`).
+pub(crate) static SCRIPT_STEER: std::sync::Mutex<Option<play::steer::Keys>> =
+    std::sync::Mutex::new(None);
+
 fn scripted_press(key: KeyCode) -> bool {
     #[cfg(feature = "flash_hud")]
     {
