@@ -192,6 +192,31 @@ pub enum Mouse {
 const PANEL_FIXUP_WINDOW: Duration = Duration::from_millis(64);
 
 /// SWTOR's HUD, playing.
+/// The panels that build a window of their own, and the event that opens each.
+static PANEL_EVENTS: [(&str, &str); 4] = [
+    ("onChangedCharacterSheetEnabled", "character sheet"),
+    ("onChangedGuiInventoryEnabled", "inventory"),
+    ("onChangedMissionLogEnabled", "mission log"),
+    ("onChangedAbilityPageEnabled", "abilities"),
+];
+
+/// Log how long a panel took to reach the screen, once for each ask.
+fn log_panel_drawn(open_at: &mut Option<(&'static str, Instant)>) {
+    if let Some((label, at)) = open_at.take() {
+        eprintln!(
+            "SWTOR HUD drew the {label} window {:.0} ms after it was asked for",
+            at.elapsed().as_secs_f32() * 1000.0
+        );
+    }
+}
+
+fn panel_label(event: &str) -> Option<&'static str> {
+    PANEL_EVENTS
+        .iter()
+        .find(|(name, _)| *name == event)
+        .map(|(_, label)| *label)
+}
+
 pub struct FlashHud {
     player: Arc<Mutex<Player>>,
     executor: NullExecutor,
@@ -208,6 +233,11 @@ pub struct FlashHud {
     /// Until when panel-window reveal and stretched-text fixups keep running
     /// after entering `Stage::Ready`, opening a panel, or resizing.
     panel_fixup_until: Option<Instant>,
+    /// Which panel was last asked to open, and when, so the wait until its
+    /// content is there can be logged.
+    panel_open_at: Option<(&'static str, Instant)>,
+    /// The panel opened for the settle-time warm-up, closed on the next tick.
+    warming: Option<&'static str>,
     /// Draws left before the stretched-text repair walks the tree again.
     fixup_draws: u8,
     /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
@@ -428,6 +458,8 @@ impl FlashHud {
             width,
             height,
             panel_fixup_until: None,
+            panel_open_at: None,
+            warming: None,
             fixup_draws: 0,
             custom_functions_ready,
         })
@@ -523,7 +555,10 @@ impl FlashHud {
                 self.start_panel_fixup();
                 Stage::Ready
             }
-            Stage::Settling(n) => Stage::Settling(n + 1),
+            Stage::Settling(n) => {
+                self.warm_panel(n);
+                Stage::Settling(n + 1)
+            }
             other => other,
         };
         if self.stage == Stage::Ready {
@@ -533,10 +568,22 @@ impl FlashHud {
             if let Some(until) = self.panel_fixup_until {
                 if Instant::now() < until {
                     if let Ok(mut player) = self.player.lock() {
-                        player.mutate_with_update_context(|context| {
-                            ruffle_core::external::reveal_loaded_panel_windows(context);
+                        // The walk reports how many windows it just filled, so
+                        // the wait from asking for a panel to having its
+                        // content is logged rather than guessed.
+                        let filled = player.mutate_with_update_context(|context| {
+                            let filled = ruffle_core::external::reveal_loaded_panel_windows(context);
                             ruffle_core::external::fix_stretched_edit_texts(context);
+                            filled
                         });
+                        if filled > 0
+                            && let Some((label, at)) = self.panel_open_at.take()
+                        {
+                            eprintln!(
+                                "SWTOR HUD filled the {label} window {:.0} ms after it was asked for",
+                                at.elapsed().as_secs_f32() * 1000.0
+                            );
+                        }
                     }
                 } else {
                     self.panel_fixup_until = None;
@@ -1286,6 +1333,11 @@ impl FlashHud {
 
     /// Call `method` on the ActionScript object at `path`.
     pub fn call(&mut self, path: &str, method: &str, args: Vec<Value>) -> Option<Value> {
+        if matches!(args.first(), Some(Value::Bool(true)))
+            && let Some(label) = panel_label(method)
+        {
+            self.panel_open_at = Some((label, Instant::now()));
+        }
         let mut player = self.player.lock().ok()?;
         player.mutate_with_update_context(|ctx| {
             ruffle_core::external::call_avm1_path(ctx, path, method, args)
@@ -1337,6 +1389,24 @@ impl FlashHud {
         }
     }
 
+    /// The four panels build their window and load their content movie the
+    /// first time they open, which leaves an empty window for about a quarter
+    /// of a second. Opening each one for a frame while the movie is still
+    /// settling builds it while nothing is being drawn, so the first real open
+    /// has nothing to load.
+    fn warm_panel(&mut self, tick: u32) {
+        if let Some(event) = self.warming.take() {
+            self.call(INVOKE_FUNCTIONS, event, vec![Value::Bool(false)]);
+        }
+        if !self.custom_functions_ready {
+            return;
+        }
+        if let Some((event, _)) = PANEL_EVENTS.get(tick as usize) {
+            self.call(INVOKE_FUNCTIONS, event, vec![Value::Bool(true)]);
+            self.warming = Some(*event);
+        }
+    }
+
     /// Keep the panel reveal and stretched-text repairs running for another
     /// [`PANEL_FIXUP_WINDOW`], which is what four 60 Hz ticks used to be.
     fn start_panel_fixup(&mut self) {
@@ -1376,6 +1446,7 @@ impl FlashHud {
         let target = renderer.target();
         let (w, h) = (target.size.width, target.size.height);
         let (texture, view) = blitter.blit(&target.texture, w, h);
+        log_panel_drawn(&mut self.panel_open_at);
         Some((w, h, texture, view))
     }
 
@@ -1400,6 +1471,7 @@ impl FlashHud {
         let (w, h) = (source.size.width, source.size.height);
         let texture = source.texture.clone();
         blitter.blit_into(&texture, target);
+        log_panel_drawn(&mut self.panel_open_at);
         Some((w, h))
     }
 
