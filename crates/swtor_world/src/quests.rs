@@ -490,6 +490,9 @@ impl Missions {
     /// [`fmt_swtor::qst::TASK_MAP_PAGE`] holds it): every held mission whose
     /// step has a task with nothing to kill or use that points there ("Take
     /// a Speeder to the Gnarls", "Go to the Jedi Temple") does that task.
+    /// A task with no line is the mission's own bookkeeping, done by a
+    /// conversation or a script (Dark Temptations' confrontation with
+    /// Ranna points at the Matriarch's building), so arriving doesn't.
     pub fn record_arrival(&self, log: &mut Log, page: u64) -> Vec<Change> {
         let mut objectives = vec![];
         for (quest, _) in log.iter() {
@@ -498,6 +501,7 @@ impl Missions {
             };
             for t in self.missions[index].tasks_at(step) {
                 if t.map_page == Some(page)
+                    && t.text.is_some()
                     && t.kills.is_empty()
                     && t.talks.is_empty()
                     && log.task_count(quest, t.key) < t.count
@@ -1246,6 +1250,7 @@ mod tests {
             count: 1,
             kills,
             map_page: page,
+            text: Some("Take a Speeder to the Gnarls".into()),
             ..Default::default()
         };
         let step = |number: i64, t: MissionTask| MissionStep {
@@ -1277,6 +1282,19 @@ mod tests {
         // Step 4 has foes to defeat: being there is not enough.
         assert!(missions.record_arrival(&mut log, GNARLS).is_empty());
         assert_eq!(log.step(9), Some(4));
+        // A task with no line (a conversation's or a script's) is not done
+        // by arriving where it points.
+        let mut quiet = task(3, Some(GNARLS), vec![]);
+        quiet.text = None;
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            steps: vec![step(3, quiet), step(4, task(4, None, vec![0xaa]))],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 3);
+        assert!(missions.record_arrival(&mut log, GNARLS).is_empty());
     }
 
     #[test]
