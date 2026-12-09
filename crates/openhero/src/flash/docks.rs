@@ -50,12 +50,12 @@ pub(super) fn menubar_dock(
         state.applied_once = true;
         overlay.thread.set_menubar(state.config.clone());
     }
-    let dock = if gpu_bridge.0.lock().is_ok_and(|g| g.active) {
+    let dock = if gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed) {
         overlay.frame_dock
     } else {
         overlay.thread.prefs_dock()
     };
-    let hud_size = if gpu_bridge.0.lock().is_ok_and(|g| g.active) {
+    let hud_size = if gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed) {
         overlay.frame_size
     } else {
         overlay.size
@@ -91,7 +91,7 @@ pub(super) fn issue_dock(
     font: Option<Res<GameUiFont>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
-    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     let dock = if using_shared_gpu {
         overlay.frame_dock
     } else {

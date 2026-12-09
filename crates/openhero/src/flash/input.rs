@@ -225,7 +225,7 @@ pub(super) fn pointer(
         o.thread.mouse(flash_hud::Mouse::Move { x, y });
         o.cursor = Some((x, y));
     }
-    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     let solid = if using_shared_gpu {
         o.thread.cursor_over()
     } else {
