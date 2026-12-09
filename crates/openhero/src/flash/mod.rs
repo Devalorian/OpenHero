@@ -14,6 +14,7 @@
 mod bevy_char_sheet;
 mod commands;
 mod death_window;
+mod holocom;
 mod docks;
 mod flytext_ui;
 pub(crate) mod input;
@@ -333,6 +334,9 @@ pub(crate) struct Overlay {
     pub(super) mission_log_open: bool,
     /// SWTOR's revive window, shown while the player is defeated.
     pub(super) death_window_open: bool,
+    /// The mission whose holocom call the player clicked (`cmdAnswerCall`),
+    /// opened on the next frame.
+    pub(super) answer_call: Option<usize>,
     /// SWTOR's game options (the Escape menu: Quit Game, Logout, ...).
     pub(super) game_options_open: bool,
     pub(super) abilities_open: bool,
@@ -466,6 +470,7 @@ impl Plugin for FlashHudPlugin {
                     sync::send,
                     panels_sync::sync_panels,
                     death_window::sync,
+                    holocom::sync,
                     portraits::update_portraits,
                     render::show,
                     docks::menubar_dock,

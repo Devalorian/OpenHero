@@ -665,6 +665,15 @@ pub(super) fn drain_hud_commands(
                     game.revive_choice = Some(choice);
                 }
             }
+            ("cmdAnswerCall", _) => {
+                // The holocom button: the call's mission (the id it was
+                // sent with) and its conversation type.
+                if let Some(Value::Number(mission)) = args.first()
+                    && *mission >= 0.0
+                {
+                    o.answer_call = Some(*mission as usize);
+                }
+            }
             ("cmdEditWindowClosed", _) => {
                 o.layout_editor_open = false;
             }

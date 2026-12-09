@@ -602,6 +602,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         alignment_flash: vec![],
         defeat: None,
         revive_choice: None,
+        holocall: None,
         return_to,
         med_centers: vec![],
         orbit: false,
