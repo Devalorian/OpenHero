@@ -226,6 +226,9 @@ pub struct Npc {
     pub record: String,
     pub position: [i32; 3],
     pub conversation: Option<String>,
+    /// The name its nameplate shows ("Derrin Weller"), from the NPC record's
+    /// string; `None` for a placeable or when the install names none.
+    pub screen_name: Option<String>,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored

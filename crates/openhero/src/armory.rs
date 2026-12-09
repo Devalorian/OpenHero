@@ -669,6 +669,46 @@ pub(crate) fn finish_sounds_build(
 pub(crate) struct SpawnerWalk {
     pub(crate) area_id: String,
     pub(crate) conversations: Vec<Option<String>>,
+    /// Each spawner's on-screen NPC name, in the same order.
+    pub(crate) screen_names: Vec<Option<String>>,
+}
+
+/// The on-screen names of the NPCs `spawners` place, in order: each string
+/// table they use read once.
+pub(crate) fn screen_names(
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+    spawners: &[viewer::model::Spawner],
+) -> Vec<Option<String>> {
+    let refs: Vec<Option<(String, u64)>> = spawners
+        .iter()
+        .map(|s| catalog.screen_name_ref_for_spawner(install, s))
+        .collect();
+    let lang = viewer_talk::active_lang();
+    let mut names = vec![None; refs.len()];
+    let mut by_table: std::collections::HashMap<&str, Vec<(usize, u64)>> =
+        std::collections::HashMap::new();
+    for (at, r) in refs.iter().enumerate() {
+        if let Some((table, id)) = r {
+            by_table.entry(table.as_str()).or_default().push((at, *id));
+        }
+    }
+    for (table, wanted) in by_table {
+        let t = table.strip_prefix("str.").unwrap_or(table);
+        let Some(Ok(bytes)) = install.read(&fmt_swtor::stb::path(&lang, t)) else {
+            continue;
+        };
+        let Ok(entries) = fmt_swtor::stb::read(&bytes) else {
+            continue;
+        };
+        for (at, id) in wanted {
+            names[at] = fmt_swtor::stb::lookup(&entries, id)
+                .first()
+                .map(|e| e.text.to_string())
+                .filter(|t| !t.trim().is_empty());
+        }
+    }
+    names
 }
 
 #[derive(Resource)]
@@ -712,6 +752,7 @@ pub(crate) fn start_spawner_walk(
             .iter()
             .map(|s| catalog.conversation_spec_for_spawner(&install, s).ok())
             .collect();
+        let screen_names = screen_names(&catalog, &install, &spawners);
         info!(
             "perf: spawner walk ({} spawners) took {:.0} ms on a worker",
             spawners.len(),
@@ -720,6 +761,7 @@ pub(crate) fn start_spawner_walk(
         SpawnerWalk {
             area_id: parsed.area_id.clone(),
             conversations,
+            screen_names,
         }
     });
     commands.insert_resource(SpawnerWalkBuild(task));

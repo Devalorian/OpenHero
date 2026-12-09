@@ -430,7 +430,8 @@ pub(super) fn sync_nameplates(
     overlay: Res<Overlay>,
     game: Res<crate::Game>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    // The player's view: portraits film with cameras of their own.
+    cameras: Query<(&Camera, &GlobalTransform), With<viewer::MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if !overlay.shown {
@@ -488,9 +489,11 @@ pub(super) fn sync_nameplates(
         });
     }
     for (idx, npc) in game.npcs.iter().enumerate() {
-        if npc.name.is_empty() {
+        // A placeable (a terminal, a seed point) carries no nameplate, nor an
+        // NPC whose record names nobody.
+        let Some(name) = npc.screen_name.as_deref() else {
             continue;
-        }
+        };
         let head = crate::to_bevy(npc.position) + Vec3::Y * 2.15;
         let distance = cam_pos.distance(head);
         if distance > max_dist {
@@ -501,7 +504,7 @@ pub(super) fn sync_nameplates(
         };
         entries.push(flash_hud::nameplates::NameplateEntry {
             id: crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
-            name: npc.name.clone(),
+            name: name.to_string(),
             title: String::new(),
             health_ratio: 1.0,
             screen_x: viewport_pos.x * sx,

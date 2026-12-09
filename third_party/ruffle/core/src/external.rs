@@ -1845,6 +1845,37 @@ pub fn sync_nameplate(
         );
     }
 
+    // The reaction colour of the name and bars (`Nameplate.setTextColor`,
+    // 0..1 a channel): red for an enemy, green for anyone else.
+    let tint_k = AvmString::new_utf8(activation.gc(), "__oh_tint");
+    let tint = if hostile { "hostile" } else { "friendly" };
+    let tinted = np
+        .get(tint_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .is_some_and(|s| s.to_utf8_lossy() == tint);
+    if !tinted {
+        let (r, g, b) = if hostile {
+            (1.0, 0.15, 0.15)
+        } else {
+            (0.15, 1.0, 0.2)
+        };
+        let colour_k = AvmString::new_utf8(activation.gc(), "setTextColor");
+        let _ = np.call_method(
+            colour_k,
+            &[
+                Avm1Value::Number(r),
+                Avm1Value::Number(g),
+                Avm1Value::Number(b),
+                Avm1Value::Number(1.0),
+            ],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let tint_s = AvmString::new_utf8(activation.gc(), tint);
+        let _ = np.set(tint_k, Avm1Value::String(tint_s), &mut activation);
+    }
+
     let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
     let mc = np
         .call_method(

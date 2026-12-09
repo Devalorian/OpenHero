@@ -98,6 +98,7 @@ mod creator;
 mod cursor_art;
 #[allow(dead_code)]
 mod epp_runtime;
+mod mission_markers;
 mod portrait;
 mod spawner;
 mod story;
@@ -327,6 +328,7 @@ fn main() {
     .init_resource::<area_switch::AreaGeneration>()
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
+    .init_resource::<mission_markers::MissionMarkers>()
     .init_resource::<StartupClock>()
     .init_resource::<scene_setup::CinematicDepthOfField>()
     .init_resource::<scene_setup::CinematicLightData>()
@@ -422,6 +424,17 @@ fn main() {
             .chain()
             .after(interact)
             .in_set(Stage::Input),
+    )
+    .add_systems(
+        Update,
+        mission_markers::sync_mission_markers
+            .after(story::story_shots)
+            .in_set(Stage::Input),
+    )
+    .add_systems(
+        PostUpdate,
+        mission_markers::face_mission_markers
+            .after(bevy::transform::TransformSystems::Propagate),
     )
     .add_systems(Update, sync.in_set(Stage::World))
     .add_systems(

@@ -2374,6 +2374,11 @@ pub(crate) fn show_area(
                     let walked = spawner_walk
                         .as_deref()
                         .filter(|w| w.area_id == id && w.conversations.len() == spawners.len());
+                    // Read here when the worker's walk is not of this area.
+                    let screen_names = match walked {
+                        Some(w) if w.screen_names.len() == spawners.len() => w.screen_names.clone(),
+                        _ => crate::armory::screen_names(&catalog, &install, &spawners),
+                    };
                     for (at, spawner) in spawners.iter().enumerate() {
                         let conversation = match walked {
                             Some(w) => w.conversations[at].clone(),
@@ -2405,6 +2410,7 @@ pub(crate) fn show_area(
                                 position: viewer::from_bevy(Vec3::from(spawner.position))
                                     .map(|x| x.round() as i32),
                                 conversation,
+                                screen_name: screen_names[at].clone(),
                             });
                         }
                     }

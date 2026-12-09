@@ -55,7 +55,7 @@ pub struct VoiceLineAudio;
 
 /// Active install language for dialogue text and voice banks (`OPENHERO_LANG`,
 /// defaulting to `"en-us"`).
-fn active_lang() -> String {
+pub fn active_lang() -> String {
     std::env::var("OPENHERO_LANG")
         .ok()
         .filter(|s| !s.trim().is_empty())

@@ -807,6 +807,38 @@ impl PrototypeCatalog {
         conversation_spec_for_spawner_from(&source, spawner)
     }
 
+    /// The on-screen name of the NPC a creature spawner places, as a string
+    /// reference (table, id): what its nameplate shows. A placeable spawner
+    /// has none.
+    pub fn screen_name_ref_for_spawner(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Option<(String, u64)> {
+        if spawner.kind != SpawnerKind::Creature {
+            return None;
+        }
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        let spawner_fields = spawner_fields_from(&source, spawner).ok()?;
+        let rows = field(&spawner_fields, SPAWNER_ROWS).map(rows)?;
+        rows.into_iter().find_map(|row| {
+            let record_name = object_field(row, SPAWNED_FQN)
+                .and_then(as_text)
+                .filter(|name| name.starts_with("npc."))?;
+            let record = match object_field(row, SPAWNED_ID).and_then(as_id) {
+                Some(id) if id != 0 => source
+                    .fields_by_id(id)
+                    .or_else(|_| source.fields_by_name(record_name)),
+                _ => source.fields_by_name(record_name),
+            }
+            .ok()?;
+            fmt_swtor::cnv::string_ref(&record.fields)
+        })
+    }
+
     /// The conversation a spawner links to, decoded.
     pub fn conversation_for_spawner(
         &self,

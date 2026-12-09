@@ -135,6 +135,9 @@ const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 /// completes.
 const SETTLE_FRAMES: u32 = 5;
 
+/// The client's starting values for HUD settings (`as.UI.GUIOptions` keys).
+const DEFAULT_GUI_OPTIONS: &[(&str, bool)] = &[("GUI_TrackerQuestVisible", true)];
+
 /// What the HUD has done so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -502,6 +505,7 @@ impl FlashHud {
                 }
                 self.enable_movable_windows();
                 self.hide_empty_party_frames();
+                self.send_default_gui_options();
                 while let Some((direct, name, args)) = self.queued.pop_front() {
                     if direct {
                         self.call(INVOKE_FUNCTIONS, &name, args);
@@ -937,6 +941,20 @@ impl FlashHud {
 
     /// Hide empty party member frames (`PartyMember28..30`, `PartyTarget3`)
     /// when the player is solo so they do not stack in the top-left corner.
+    /// The client's own values for the HUD's settings that no settings file
+    /// has written yet, sent as `onChangedGUIOptions` fills
+    /// `as.UI.GUIOptions`: the mission tracker's list shows only while
+    /// `GUI_TrackerQuestVisible` is on, and SWTOR starts with it on.
+    fn send_default_gui_options(&mut self) {
+        let options = DEFAULT_GUI_OPTIONS
+            .iter()
+            .flat_map(|(key, on)| [Value::String((*key).to_string()), Value::Bool(*on)])
+            .collect();
+        // Its instance listens for the event; the HUD makes it on first use.
+        self.call("as.UI.GUIOptions", "getGUIOptions", Vec::new());
+        self.dispatch("onChangedGUIOptions", vec![Value::List(options)]);
+    }
+
     fn hide_empty_party_frames(&mut self) {
         if let Ok(mut player) = self.player.lock() {
             player.mutate_with_update_context(ruffle_core::external::hide_avm1_empty_party_frames);
@@ -980,6 +998,21 @@ impl FlashHud {
             .collect();
         if !updated.is_empty() {
             self.invoke("onUpdateQuests", updated);
+        }
+        // The tracker keeps its own list: what was tracked and no longer is
+        // leaves it, and every tracked mission is sent whole again.
+        let untracked: Vec<Value> = prev
+            .iter()
+            .filter(|old| old.is_tracked)
+            .filter(|old| !missions.iter().any(|m| m.id == old.id && m.is_tracked))
+            .map(|old| Value::Number(f64::from(old.id)))
+            .collect();
+        if !untracked.is_empty() {
+            self.invoke("onRemoveTrackedQuests", untracked);
+        }
+        let tracked = panels::build_tracked_quests_args(&missions);
+        if !tracked.is_empty() {
+            self.invoke("onUpdateTrackedQuests", tracked);
         }
     }
 
