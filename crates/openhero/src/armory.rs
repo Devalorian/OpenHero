@@ -146,6 +146,23 @@ pub(crate) struct Armory {
         std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
 }
 
+/// Whether the player is on the Empire's side: their origin story's
+/// (`OPENHERO_CLASS`, the character played), not their combat style's, so a
+/// Jedi Knight fighting in a Sith style is still a Republic character the
+/// Jedi do not attack. With no character, the class loadout decides.
+fn empire_player(loadout: &str) -> bool {
+    let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
+    let side = origin.as_deref().and_then(|class| match class {
+        "jedi_consular" => Some("republic"),
+        "sith_inquisitor" | "agent" | "imperial_agent" => Some("empire"),
+        other => fmt_swtor::cnv::class_faction(other),
+    });
+    match side {
+        Some(side) => side == "empire",
+        None => swtor_world::arsenal::class_kit(loadout).is_empire(),
+    }
+}
+
 /// Cached combat specification for one live area enemy `npc.*` record.
 pub(crate) struct AreaEnemySpec {
     pub(crate) fight: swtor_world::arsenal::NpcFight,
@@ -2757,10 +2774,8 @@ pub(crate) fn arm_area_enemies(
         install,
     };
     let loadout = game.menu.gameplay.loadout;
-    let empire_player = swtor_world::arsenal::class_kit(
-        input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0,
-    )
-    .is_empire();
+    let empire_player =
+        empire_player(input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0);
 
     const MAX_PER_FRAME: usize = 16;
     const BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
@@ -2881,6 +2896,10 @@ fn build_area_enemy_spec(
     if !armory.factions.is_hostile_to(faction_id, empire_player) {
         return None;
     }
+    debug!(
+        "foes: {record} is hostile to the {}",
+        if empire_player { "Empire" } else { "Republic" }
+    );
     let fight = swtor_world::arsenal::npc_fight(
         source,
         &armory.tables,
