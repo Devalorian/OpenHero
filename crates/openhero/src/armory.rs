@@ -2858,6 +2858,13 @@ pub(crate) fn arm_area_enemies(
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
                 g.foe_respawns.insert(id, respawns);
+                g.foe_spawners.insert(
+                    id,
+                    (
+                        spawner.fqn.clone(),
+                        spawner.encounter.as_ref().map(|e| e.fqn.clone()),
+                    ),
+                );
                 let colour = Color::srgb(0.25, 0.45, 0.85);
                 let paint = materials.add(StandardMaterial {
                     base_color: colour,

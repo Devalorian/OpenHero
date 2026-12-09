@@ -610,6 +610,8 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
         foe_respawns: std::collections::HashMap::new(),
+        foe_spawners: std::collections::HashMap::new(),
+        phased_units: vec![],
         foe_died_at: std::collections::HashMap::new(),
         foe_levels: std::collections::HashMap::new(),
         player_weapons: None,

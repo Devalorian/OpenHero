@@ -116,6 +116,12 @@ pub struct Game {
     pub foe_respawns: std::collections::HashMap<EntityId, bool>,
     /// When each foe that is down died (sim milliseconds), for its corpse.
     pub foe_died_at: std::collections::HashMap<EntityId, u64>,
+    /// The spawner (`spn.…`) and encounter (`enc.…`) records each foe placed
+    /// from an area spawner comes from, which missions' steps show or hide.
+    pub foe_spawners: std::collections::HashMap<EntityId, (String, Option<String>)>,
+    /// Foes a mission step hides, parked out of the fight (not targeted,
+    /// not fighting, not counted) until a step shows them again.
+    pub phased_units: Vec<sim::Unit>,
     /// The level each foe fights at, from its own record.
     pub foe_levels: std::collections::HashMap<EntityId, u8>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill
