@@ -19,14 +19,20 @@ pub(crate) enum Marker {
 
 /// The marker an NPC carries, from the tasks an interaction with it would
 /// tick (`objectives`): one on the step its mission is at and not done yet.
-/// A class mission's marker wins over another's.
+/// A task its death also ticks (`kills`, "Defeat Flesh Raiders") is a foe to
+/// fight, not someone to talk to, and SWTOR marks no foe overhead. A class
+/// mission's marker wins over another's.
 pub(crate) fn marker_for<'a>(
     objectives: &[Objective],
+    kills: &[Objective],
     mission: impl Fn(usize) -> Option<&'a Mission>,
     log: &sim::quests::Log,
 ) -> Option<Marker> {
     let mut found = None;
     for o in objectives {
+        if kills.contains(o) {
+            continue;
+        }
         let Some(m) = mission(o.mission) else {
             continue;
         };
@@ -108,6 +114,7 @@ pub(crate) fn sync_mission_markers(
         for npc in &game.npcs {
             if let Some(marker) = marker_for(
                 missions.talks(&npc.record),
+                missions.kills(&npc.record),
                 |i| missions.by_index(i),
                 &game.world.quests,
             ) {
@@ -244,15 +251,15 @@ mod tests {
         log.take(10);
         log.set_step(10, 2);
         // Its mission is at another step, or not held: no marker.
-        assert_eq!(marker_for(&[talk(0, 3)], at, &log), None);
-        assert_eq!(marker_for(&[talk(1, 2)], at, &log), None);
+        assert_eq!(marker_for(&[talk(0, 3)], &[], at, &log), None);
+        assert_eq!(marker_for(&[talk(1, 2)], &[], at, &log), None);
         assert_eq!(
-            marker_for(&[talk(0, 2)], at, &log),
+            marker_for(&[talk(0, 2)], &[], at, &log),
             Some(Marker::Talk { class: true })
         );
         // Spoken to: the task is done and the marker goes.
         log.add_task(10, 7, 1);
-        assert_eq!(marker_for(&[talk(0, 2)], at, &log), None);
+        assert_eq!(marker_for(&[talk(0, 2)], &[], at, &log), None);
     }
 
     #[test]
@@ -267,13 +274,28 @@ mod tests {
             log.set_step(id, 1);
         }
         assert_eq!(
-            marker_for(&[talk(1, 1), talk(0, 1)], at, &log),
+            marker_for(&[talk(1, 1), talk(0, 1)], &[], at, &log),
             Some(Marker::Talk { class: true })
         );
         assert_eq!(
-            marker_for(&[talk(1, 1)], at, &log),
+            marker_for(&[talk(1, 1)], &[], at, &log),
             Some(Marker::Talk { class: false })
         );
-        assert_eq!(marker_for(&[talk(2, 1)], at, &log), None);
+        assert_eq!(marker_for(&[talk(2, 1)], &[], at, &log), None);
+    }
+
+    #[test]
+    fn a_foe_a_task_has_you_defeat_carries_no_marker() {
+        let missions = [mission(10, true)];
+        let at = |i: usize| missions.get(i);
+        let mut log = sim::quests::Log::default();
+        log.take(10);
+        log.set_step(10, 4);
+        // "Defeat Flesh Raiders" lists the raiders both to kill and to use.
+        assert_eq!(marker_for(&[talk(0, 4)], &[talk(0, 4)], at, &log), None);
+        assert_eq!(
+            marker_for(&[talk(0, 4)], &[], at, &log),
+            Some(Marker::Talk { class: true })
+        );
     }
 }
