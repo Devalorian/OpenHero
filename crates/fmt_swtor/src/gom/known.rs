@@ -914,6 +914,36 @@ pub const WEAPON_TABLE_MAP: u64 = 0x4000_0027_8630_6132;
 pub const STAT_DAMAGE_MAX: i64 = 12;
 pub const STAT_DAMAGE_MIN: i64 = 13;
 
+/// An item's weapon kind (`cbtWeaponSpec`, the key of [`WEAPON_TABLE`]),
+/// its quality (2 standard, 3 premium, 4 prototype, as the item paths name
+/// them) and its item level.
+pub const ITEM_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
+pub const ITEM_QUALITY: u64 = 0x4000_0002_c7c4_8e7d;
+pub const ITEM_LEVEL: u64 = 0x4000_0002_c7c4_8e7c;
+
+/// What a weapon item looks its damage up by in [`WeaponTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponItem {
+    pub spec: u64,
+    pub quality: i64,
+    pub item_level: i64,
+}
+
+impl WeaponItem {
+    /// Reads an `itm.*` weapon record; `None` when it names no weapon kind.
+    pub fn from_fields(f: &Fields) -> Option<WeaponItem> {
+        Some(WeaponItem {
+            spec: field(&f.fields, ITEM_WEAPON_SPEC).and_then(ref_id)?,
+            quality: field(&f.fields, ITEM_QUALITY)
+                .and_then(int_value)
+                .unwrap_or(1),
+            item_level: field(&f.fields, ITEM_LEVEL)
+                .and_then(int_value)
+                .unwrap_or(1),
+        })
+    }
+}
+
 /// One weapon's damage at one item level: the range a hit with it rolls.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WeaponDamage {
@@ -1552,6 +1582,34 @@ mod table_tests {
         assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 1), Some(61));
         assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 60), Some(761));
         assert_eq!(t.set_rating(ARMOR_HEAVY, 3, 60), None);
+    }
+
+    #[test]
+    fn a_weapon_item_names_its_kind_quality_and_item_level() {
+        let fl = |id: u64, value: Value| Field { id, kind: 0, value };
+        let f = Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![
+                fl(ITEM_LEVEL, Value::Int(1)),
+                fl(ITEM_QUALITY, Value::Enum(2)),
+                fl(ITEM_WEAPON_SPEC, Value::Ref(0xe000_5423_10e1_2851)),
+            ],
+        };
+        assert_eq!(
+            WeaponItem::from_fields(&f),
+            Some(WeaponItem {
+                spec: 0xe000_5423_10e1_2851,
+                quality: 2,
+                item_level: 1
+            })
+        );
+        let no_weapon = Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![fl(ITEM_LEVEL, Value::Int(1))],
+        };
+        assert_eq!(WeaponItem::from_fields(&no_weapon), None);
     }
 
     #[test]

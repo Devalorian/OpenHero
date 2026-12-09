@@ -234,6 +234,45 @@ impl ClassKit {
 /// character levels in. Our choice; the item level is the character's.
 pub const PLAYER_WEAPON_QUALITY: i64 = 3;
 
+/// The weapon a new character of `class` starts with: the install's
+/// `starting_items` records. Every Force user starts with the training
+/// saber (`wep.melee.training.saber`), the Trooper and the Agent with a
+/// blaster rifle, the Smuggler and the Bounty Hunter with a blaster pistol.
+pub fn starter_weapon_record(class: &str) -> &'static str {
+    match class {
+        "trooper" | "agent" | "imperial_agent" => "itm.gen.quest.starting_items.mainhand_rifle",
+        "smuggler" | "bounty_hunter" => "itm.gen.quest.starting_items.mainhand_blaster",
+        _ => "itm.gen.quest.starting_items.mainhand_vibroblade",
+    }
+}
+
+/// The weapon damage a player of `level` strikes with: the class's starter
+/// weapon at its own kind, quality and item level while the character is no
+/// higher than that item level, then levelling gear (premium, at the
+/// character's level).
+pub fn player_weapon(
+    source: &dyn PrototypeSource,
+    tables: &Tables,
+    kit: ClassKit,
+    level: u8,
+) -> Option<known::WeaponDamage> {
+    let level = i64::from(level);
+    let starter = source
+        .fields_by_name(starter_weapon_record(kit.class))
+        .ok()
+        .and_then(|f| known::WeaponItem::from_fields(&f));
+    match starter {
+        Some(item) if level <= item.item_level => {
+            tables
+                .weapon
+                .damage(item.spec, item.quality, item.item_level)
+        }
+        _ => tables
+            .weapon
+            .damage(kit.weapon.spec(), PLAYER_WEAPON_QUALITY, level),
+    }
+}
+
 impl Weapon {
     /// The weapon kind the install's weapon items name in `cbtWeaponSpec`,
     /// which keys the weapon table: read from the items themselves (a
@@ -543,9 +582,7 @@ pub fn player_kit(
         attacker: Attacker::Player,
         level,
         bonus_damage: 0.0,
-        weapon: tables
-            .weapon
-            .damage(kit.weapon.spec(), PLAYER_WEAPON_QUALITY, i64::from(level)),
+        weapon: player_weapon(source, tables, kit, level),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
     out.problems.extend(
@@ -907,6 +944,60 @@ pub fn reach(kit: &Kit) -> i32 {
 mod tests {
     use super::*;
     use fmt_swtor::gom::fields::{Field, Value};
+
+    struct Starter(Fields);
+
+    impl PrototypeSource for Starter {
+        fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+            if name == starter_weapon_record("jedi_knight") {
+                Ok(self.0.clone())
+            } else {
+                Err(format!("no fixture {name}"))
+            }
+        }
+        fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+            Err(format!("no fixture id {id:#x}"))
+        }
+    }
+
+    #[test]
+    fn a_new_character_strikes_with_its_starter_weapon_then_levelling_gear() {
+        const TRAINING: u64 = 0xe000_5423_10e1_2851;
+        let wd = |min: f32, max: f32| known::WeaponDamage { min, max };
+        let mut tables = Tables::default();
+        tables.weapon.by_spec = vec![
+            (TRAINING, vec![(2, vec![(1, wd(22.0, 32.0))])]),
+            (
+                Weapon::Lightsaber.spec(),
+                vec![(3, vec![(1, wd(27.0, 41.0)), (2, wd(27.5, 41.5))])],
+            ),
+        ];
+        let fl = |id: u64, value: Value| Field { id, kind: 0, value };
+        let source = Starter(Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![
+                fl(known::ITEM_LEVEL, Value::Int(1)),
+                fl(known::ITEM_QUALITY, Value::Enum(2)),
+                fl(known::ITEM_WEAPON_SPEC, Value::Ref(TRAINING)),
+            ],
+        });
+        let knight = CLASS_KITS[0];
+        assert_eq!(
+            player_weapon(&source, &tables, knight, 1),
+            Some(wd(22.0, 32.0)),
+            "level 1: the training saber, standard quality"
+        );
+        assert_eq!(
+            player_weapon(&source, &tables, knight, 2),
+            Some(wd(27.5, 41.5)),
+            "past the starter's item level: levelling gear"
+        );
+        assert_eq!(
+            starter_weapon_record("smuggler"),
+            "itm.gen.quest.starting_items.mainhand_blaster"
+        );
+    }
 
     #[test]
     fn the_practice_file_reads_its_settings_and_refuses_a_typo() {
