@@ -14,9 +14,9 @@
 mod bevy_char_sheet;
 mod commands;
 mod death_window;
-mod holocom;
 mod docks;
 mod flytext_ui;
+mod holocom;
 pub(crate) mod input;
 mod inventory_ui;
 #[cfg(test)]
