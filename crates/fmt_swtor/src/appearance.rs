@@ -905,12 +905,14 @@ pub struct Colours {
     /// The folder the table sits in, as an install path
     /// (`resources/art/dynamic/skincolor`).
     pub folder: String,
-    /// Each colour's id and the colour it paints, as sRGB bytes.
+    /// Each colour's id and the colour it paints, as gamma-space sRGB bytes.
     pub by_id: Vec<(u32, [u8; 3])>,
     /// Each colour's id and the file its numbers are in, as an install path
-    /// (`resources/art/dynamic/garmenthue/garmenthue_bh_h01_p.xml`). Only the
-    /// garment dyes' files are in the install.
+    /// (`resources/art/dynamic/garmenthue/garmenthue_bh_h01_p.xml`).
     pub files: Vec<(u32, String)>,
+    /// Each colour's id and its `<ArtName>` stem, used to resolve prototype
+    /// records when the install omits loose palette XML files.
+    pub names: Vec<(u32, String)>,
 }
 
 impl Colours {
@@ -922,10 +924,13 @@ impl Colours {
         colour_entries(&root, &mut by_id);
         let mut files = vec![];
         colour_files(&root, &mut files);
+        let mut names = vec![];
+        colour_names(&root, &mut names);
         Ok(Self {
             folder,
             by_id,
             files,
+            names,
         })
     }
 
@@ -936,6 +941,14 @@ impl Colours {
             .iter()
             .find(|(at, _)| *at == id)
             .map(|(_, path)| path.as_str())
+    }
+
+    /// The `<ArtName>` stem of the colour a slot's id names.
+    pub fn art_name(&self, id: u32) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(at, _)| *at == id)
+            .map(|(_, name)| name.as_str())
     }
 
     /// The colour a slot's id names, as sRGB bytes.
@@ -953,7 +966,7 @@ fn colour_entries(element: &crate::mat::Element, out: &mut Vec<(u32, [u8; 3])>) 
         let id = element
             .child_text("ID")
             .and_then(|text| text.trim().parse::<u32>().ok());
-        let colour = below(element, "RepresentativeColor").and_then(linear_colour);
+        let colour = below(element, "RepresentativeColor").and_then(gamma_colour);
         if let (Some(id), Some(rgb)) = (id, colour) {
             out.push((id, rgb));
         }
@@ -961,6 +974,26 @@ fn colour_entries(element: &crate::mat::Element, out: &mut Vec<(u32, [u8; 3])>) 
     }
     for child in &element.children {
         colour_entries(child, out);
+    }
+}
+
+/// Every asset in a colour table that has both an id and an `<ArtName>`.
+fn colour_names(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
+    if element.name.eq_ignore_ascii_case("Asset") {
+        let id = element
+            .child_text("ID")
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let name = element
+            .child_text("ArtName")
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let (Some(id), Some(name)) = (id, name) {
+            out.push((id, name.to_ascii_lowercase()));
+        }
+        return;
+    }
+    for child in &element.children {
+        colour_names(child, out);
     }
 }
 
@@ -1007,6 +1040,17 @@ pub fn read_dye_palette(xml: &str) -> Option<crate::mat::SurfacePalette> {
         }
         out
     };
+    let vec4 = |name: &str, default: [f32; 4]| -> [f32; 4] {
+        let mut out = default;
+        if let Some(text) = root.child_text(name) {
+            for (slot, part) in out.iter_mut().zip(text.split(',')) {
+                if let Ok(value) = part.trim().parse() {
+                    *slot = value;
+                }
+            }
+        }
+        out
+    };
     Some(crate::mat::SurfacePalette {
         hue: number("Hue")?,
         saturation: number("Saturation")?,
@@ -1014,6 +1058,9 @@ pub fn read_dye_palette(xml: &str) -> Option<crate::mat::SurfacePalette> {
         contrast: number("Contrast")?,
         specular: colour("Specular"),
         metallic_specular: colour("Metallicspecular"),
+        car_paint: vec4("CarPaintColor", [0.0; 4]),
+        metallic_adjust: vec4("MetallicAdjust", [0.0, 1.0, 0.0, 1.0]),
+        env_map_adjust: vec4("EnvMapAdjust", [0.0, 1.0, 0.0, 1.0]),
     })
 }
 
@@ -1027,25 +1074,19 @@ fn below<'a>(element: &'a crate::mat::Element, name: &str) -> Option<&'a str> {
     element.children.iter().find_map(|child| below(child, name))
 }
 
-/// Three floats in linear light, as sRGB bytes.
-fn linear_colour(value: &str) -> Option<[u8; 3]> {
+/// Three floats in gamma-space `[0, 1]`, as 8-bit sRGB bytes.
+///
+/// The `RepresentativeColor` entries in colour-slot indexes are generated
+/// directly from the gamma-space palette shader output, so they map linearly
+/// to 8-bit bytes without a second sRGB transfer function.
+fn gamma_colour(value: &str) -> Option<[u8; 3]> {
     let mut out = [0u8; 3];
     let mut parts = value.split(',');
     for slot in out.iter_mut() {
-        let linear: f32 = parts.next()?.trim().parse().ok()?;
-        *slot = srgb_byte(linear.clamp(0.0, 1.0));
+        let channel: f32 = parts.next()?.trim().parse().ok()?;
+        *slot = (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     Some(out)
-}
-
-/// One channel of linear light as an sRGB byte.
-fn srgb_byte(linear: f32) -> u8 {
-    let encoded = if linear <= 0.003_130_8 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Every model record in the document: for each `.gr2` text, the nearest
@@ -1572,8 +1613,8 @@ mod tests {
 
     #[test]
     fn a_colour_table_gives_the_colour_each_id_paints() {
-        // A colour slot has no mesh: its table writes the colour itself, in
-        // linear light, and the record names the colour by id.
+        // A colour slot has no mesh: its table writes `RepresentativeColor`
+        // directly in gamma space `[0, 1]`, and the record names the colour by id.
         let table = Colours::read(
             "resources/art/dynamic/skincolor",
             r#"<Assets><Asset>
@@ -1588,7 +1629,9 @@ mod tests {
                </Asset></Assets>"#,
         )
         .unwrap();
-        assert_eq!(table.get(7), Some([136, 115, 108]));
+        assert_eq!(table.get(7), Some([63, 44, 38]));
+        assert_eq!(table.art_name(7), Some("skincolor_sith_non_h06_p"));
+        assert_eq!(table.art_name(8), Some("skincolor_nautolan_pc_h01_p"));
         // An asset with no colour, and an id the table does not have.
         assert_eq!(table.get(8), None);
         assert_eq!(table.get(9), None);

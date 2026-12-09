@@ -73,13 +73,40 @@ pub struct Unit {
     pub effects: Vec<EffectSlot>,
 }
 
+impl Unit {
+    /// Take `other`'s values in place, reusing the strings this unit already
+    /// holds. A frame where only the health moved allocates nothing.
+    fn copy_from(&mut self, other: &Unit) {
+        self.sim_id = other.sim_id;
+        self.name.clone_from(&other.name);
+        self.level = other.level;
+        self.hp = other.hp;
+        self.max_hp = other.max_hp;
+        self.resource = other.resource;
+        self.max_resource = other.max_resource;
+        self.resource_style = other.resource_style;
+        self.npc = other.npc;
+        self.class.clone_from(&other.class);
+        self.distance = other.distance;
+        self.cast_end_outcome = other.cast_end_outcome;
+        if self.cast != other.cast {
+            self.cast.clone_from(&other.cast);
+        }
+        if self.effects != other.effects {
+            self.effects.clone_from(&other.effects);
+        }
+    }
+}
+
 /// One active buff or debuff on a unit frame's effect tray.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EffectSlot {
     pub id: u32,
-    pub name: String,
-    pub description: String,
-    pub icon: String,
+    /// Shared with the cached ability text, so a feed built every frame does
+    /// not copy or re-format it.
+    pub name: std::sync::Arc<str>,
+    pub description: std::sync::Arc<str>,
+    pub icon: std::sync::Arc<str>,
     pub positive: bool,
     pub stacks: u32,
     /// When the effect expires, in sim ms.
@@ -139,6 +166,37 @@ pub struct Feed {
     pub clock: Clock,
 }
 
+impl Feed {
+    /// Take `other`'s values in place, reusing every string and vector this
+    /// feed already owns. Only `Unit` and the quickbar hold text, and both
+    /// copy theirs field by field, so a frame in combat copies numbers.
+    fn copy_from(&mut self, other: &Feed) {
+        fn unit(dst: &mut Option<Unit>, src: &Option<Unit>) {
+            match (dst.as_mut(), src) {
+                (Some(dst), Some(src)) => dst.copy_from(src),
+                (None, None) => {}
+                _ => *dst = src.clone(),
+            }
+        }
+        unit(&mut self.player, &other.player);
+        unit(&mut self.target, &other.target);
+        unit(&mut self.target_of_target, &other.target_of_target);
+        self.chat_lines.clone_from(&other.chat_lines);
+        if self.bar.len() != other.bar.len() {
+            self.bar.clear();
+            self.bar.extend_from_slice(&other.bar);
+        } else {
+            for (mine, theirs) in self.bar.iter_mut().zip(&other.bar) {
+                mine.copy_from(theirs);
+            }
+        }
+        self.keys.clone_from(&other.keys);
+        self.cooldowns.clone_from(&other.cooldowns);
+        self.gcd = other.gcd;
+        self.clock = other.clock;
+    }
+}
+
 /// The sim's time, in ms, ignored when feeds are compared.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Clock(pub i64);
@@ -166,8 +224,25 @@ pub struct Slot {
     pub in_range: bool,
     /// Whether this ability is currently held in the ability queue.
     pub is_queued: bool,
-    /// Full tooltip and slot metadata answered via `as.GetsAbility`.
-    pub ability: flash_hud::game::Ability,
+    /// Full tooltip and slot metadata answered via `as.GetsAbility`. Shared
+    /// with the bar's cache, so a feed built every frame copies no text.
+    pub ability: std::sync::Arc<flash_hud::game::Ability>,
+}
+
+impl Slot {
+    /// Take `other`'s values in place, keeping this slot's ability when both
+    /// hold the same one.
+    fn copy_from(&mut self, other: &Slot) {
+        if *self == *other {
+            return;
+        }
+        self.id = other.id;
+        self.in_range = other.in_range;
+        self.is_queued = other.is_queued;
+        if *self.ability != *other.ability {
+            self.ability = other.ability.clone();
+        }
+    }
 }
 
 /// The HUD's type number for an ability slot (`ICONBUTTONID_TYPE_ABILITY`).
@@ -195,6 +270,9 @@ pub(crate) struct Overlay {
     /// Debounced pending window resize `(new_size, last_changed_at)`.
     pub(super) pending_resize: Option<((u32, u32), std::time::Instant)>,
     pub(super) sent: Feed,
+    /// The nameplates last sent, rewritten in place each frame, so a list that
+    /// has not changed on screen is neither sent nor drawn again.
+    pub(super) nameplates: Vec<flash_hud::nameplates::NameplateEntry>,
     pub(crate) shown: bool,
     pub(super) nameplates_shown: bool,
     pub(super) reported: bool,
@@ -286,6 +364,12 @@ pub(crate) struct Overlay {
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
     /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
+    /// Panel open and close events held back until their data is sent.
+    pub(super) pending_panel_events: Vec<(&'static str, Vec<flash_hud::Value>)>,
+    /// How old the HUD frames were when the host took them, summed in ms.
+    pub(super) frame_age_ms: f32,
+    /// How many frames that sum covers.
+    pub(super) frame_age_count: u32,
 }
 
 impl Overlay {
@@ -311,6 +395,19 @@ impl Overlay {
         let now = std::time::Instant::now();
         self.panel_sync_due = Some(now + std::time::Duration::from_millis(80));
         self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(350));
+    }
+
+    /// Open or close a HUD panel once its data has been sent, so the window's
+    /// first drawn frame already holds the data instead of opening empty.
+    pub(crate) fn open_panel(&mut self, event: &'static str, args: Vec<flash_hud::Value>) {
+        self.pending_panel_events.push((event, args));
+    }
+
+    /// Send the panel events that were waiting for their data.
+    pub(super) fn flush_panel_events(&mut self) {
+        for (event, args) in std::mem::take(&mut self.pending_panel_events) {
+            self.thread.invoke(event, args);
+        }
     }
 }
 

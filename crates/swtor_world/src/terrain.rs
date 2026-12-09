@@ -374,6 +374,9 @@ pub struct TerrainLayerMaterial {
     pub diffuse: Option<String>,
     /// The normal map (`RotationMap1`), as an archive path.
     pub normal: Option<String>,
+    /// The gloss map (`GlossMap`), as an archive path: specular colour in
+    /// RGB and the specular exponent in alpha.
+    pub gloss: Option<String>,
     /// The material's `UvScaling`: repeats per game unit (10 m) of ground
     /// ([verify] the unit).
     pub uv_scale: [f32; 2],
@@ -411,19 +414,21 @@ pub fn area_terrain_materials(
                 .and_then(Result::ok)
                 .and_then(|bytes| fmt_swtor::mat::decode_text(&bytes).ok())
                 .and_then(|text| fmt_swtor::mat::Material::read(&text).ok());
-            let (diffuse, normal, uv_scale) = match &mat {
+            let (diffuse, normal, gloss, uv_scale) = match &mat {
                 Some(m) => (
                     m.texture("DiffuseMap").map(texture_path),
                     m.texture("RotationMap1").map(texture_path),
+                    m.texture("GlossMap").map(texture_path),
                     m.vector::<2>("UvScaling", 1.0).unwrap_or([1.0, 1.0]),
                 ),
-                None => (None, None, [1.0, 1.0]),
+                None => (None, None, None, [1.0, 1.0]),
             };
             TerrainLayerMaterial {
                 id,
                 name,
                 diffuse,
                 normal,
+                gloss,
                 uv_scale,
             }
         })

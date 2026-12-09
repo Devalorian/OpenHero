@@ -2142,7 +2142,9 @@ fn panel_window_on_close<'gc>(
 /// Reveal any loaded `PanelWindow` (`CharacterSheet`, `Inventory`, `LogWindow`,
 /// `AbilitiesWindow`) whose `windowContainer.window` stayed at `alpha == 0`
 /// waiting for `onWindowConfigForm`.
-pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
+/// Returns how many windows this call just filled, so the host can time the
+/// wait from asking for a panel to seeing its content.
+pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) -> usize {
     use crate::display_object::{
         BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
     };
@@ -2203,11 +2205,12 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
         &mut swtor_windows,
     );
     if bars.is_empty() && groups.is_empty() && swtor_windows.is_empty() {
-        return;
+        return 0;
     }
     let Some(base_clip) = context.stage.root_clip() else {
-        return;
+        return 0;
     };
+    let mut filled = 0usize;
     let mut activation = Avm1Activation::from_nothing(
         context,
         Avm1ActivationIdentifier::root("[ActivatePanelBars]"),
@@ -2459,6 +2462,7 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
                         crate::avm1::ExecutionReason::Special,
                     );
                     let _ = c.set(drag_wired_key, Avm1Value::Bool(true), &mut activation);
+                    filled += 1;
                 }
                 // Centring needs the window's size, which it only has once its
                 // panels have loaded: hand it to the window manager then and
@@ -2675,6 +2679,7 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
             );
         }
     }
+    filled
 }
 
 /// Set `as.UI.Managers.GUIProfileManager.GUIProfileManager.m_currentProfileName`

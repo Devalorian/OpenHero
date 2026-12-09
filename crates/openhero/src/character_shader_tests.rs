@@ -1,0 +1,466 @@
+//! Unit tests for character material render states and WGSL shader compilation.
+
+use bevy::asset::AssetId;
+use bevy::asset::uuid::Uuid;
+use bevy::prelude::*;
+use bevy::render::render_resource::DownlevelFlags;
+use bevy::shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal, ValidateShader};
+
+fn test_asset_id(n: u128) -> AssetId<Shader> {
+    AssetId::Uuid {
+        uuid: Uuid::from_u128(0x5074_0000_0000_4000_8000_0000_0000_0000 | n),
+    }
+}
+
+fn load_stub(
+    _: &(),
+    source: ShaderCacheSource<'_>,
+    _: &ValidateShader,
+) -> Result<(), ShaderCacheError> {
+    match source {
+        ShaderCacheSource::Naga(_) | ShaderCacheSource::Wgsl(_) | ShaderCacheSource::SpirV(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn register_bevy_pbr_stubs(cache: &mut ShaderCache<(), ()>) {
+    let stubs: &[(&str, &str)] = &[
+        (
+            "bevy_pbr::mesh_types",
+            r#"
+#define_import_path bevy_pbr::mesh_types
+const MESH_FLAGS_SHADOW_RECEIVER_BIT: u32 = 1u;
+"#,
+        ),
+        (
+            "bevy_pbr::mesh_view_types",
+            r#"
+#define_import_path bevy_pbr::mesh_view_types
+const DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT: u32 = 1u;
+const POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT: u32 = 1u;
+const POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE: u32 = 2u;
+
+struct DirectionalCascade {
+    clip_from_world: mat4x4<f32>,
+    texel_size: f32,
+    far_bound: f32,
+}
+
+struct DirectionalLight {
+    direction_to_light: vec3<f32>,
+    flags: u32,
+    color: vec4<f32>,
+    num_cascades: u32,
+    cascades_overlap_proportion: f32,
+    depth_texture_base_index: u32,
+    shadow_depth_bias: f32,
+    shadow_normal_bias: f32,
+    cascades: array<DirectionalCascade, 4>,
+}
+
+struct Lights {
+    directional_lights: array<DirectionalLight, 4>,
+    ambient_color: vec4<f32>,
+    n_directional_lights: u32,
+}
+
+struct ClusterLight {
+    position_radius: vec4<f32>,
+    color_inverse_square_range: vec4<f32>,
+    light_custom_data: vec4<f32>,
+    flags: u32,
+    shadow_map_near_z: f32,
+}
+
+struct ClusteredLights {
+    data: array<ClusterLight, 16>,
+}
+
+struct View {
+    view_from_world: mat4x4<f32>,
+    clip_from_view: mat4x4<f32>,
+    world_position: vec3<f32>,
+}
+
+struct Globals {
+    time: f32,
+}
+"#,
+        ),
+        (
+            "bevy_pbr::mesh_view_bindings",
+            r#"
+#define_import_path bevy_pbr::mesh_view_bindings
+#import bevy_pbr::mesh_view_types::{View, Lights, ClusteredLights, Globals}
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var<uniform> lights: Lights;
+@group(0) @binding(2) var<storage, read> clustered_lights: ClusteredLights;
+@group(0) @binding(3) var<uniform> globals: Globals;
+@group(0) @binding(4) var directional_shadow_textures: texture_depth_2d_array;
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_types",
+            r#"
+#define_import_path bevy_pbr::pbr_types
+const STANDARD_MATERIAL_FLAGS_UNLIT_BIT: u32 = 1u;
+const STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT: u32 = 2u;
+
+struct StandardMaterial {
+    base_color: vec4<f32>,
+    emissive: vec4<f32>,
+    perceptual_roughness: f32,
+    metallic: f32,
+    flags: u32,
+}
+
+struct PbrInput {
+    material: StandardMaterial,
+    world_position: vec4<f32>,
+    world_normal: vec3<f32>,
+    N: vec3<f32>,
+    V: vec3<f32>,
+    frag_coord: vec4<f32>,
+    is_orthographic: bool,
+    flags: u32,
+}
+"#,
+        ),
+        (
+            "bevy_pbr::clustered_forward",
+            r#"
+#define_import_path bevy_pbr::clustered_forward
+struct ClusterRanges {
+    first_point_light_index_offset: u32,
+    first_spot_light_index_offset: u32,
+    first_reflection_probe_index_offset: u32,
+}
+fn view_fragment_cluster_index(xy: vec2<f32>, view_z: f32, is_ortho: bool) -> u32 { return 0u; }
+fn unpack_clusterable_object_index_ranges(idx: u32) -> ClusterRanges {
+    return ClusterRanges(0u, 0u, 0u);
+}
+fn get_clusterable_object_id(i: u32) -> u32 { return i; }
+"#,
+        ),
+        (
+            "bevy_pbr::shadows",
+            r#"
+#define_import_path bevy_pbr::shadows
+fn fetch_directional_shadow(id: u32, wp: vec4<f32>, wn: vec3<f32>, vz: f32, fc: vec2<f32>) -> f32 { return 1.0; }
+fn fetch_point_shadow(id: u32, wp: vec4<f32>, wn: vec3<f32>, fc: vec2<f32>) -> f32 { return 1.0; }
+fn fetch_spot_shadow(id: u32, wp: vec4<f32>, wn: vec3<f32>, near_z: f32, fc: vec2<f32>) -> f32 { return 1.0; }
+fn world_to_directional_light_local(light_id: u32, cascade_index: u32, offset_position: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(0.5, 0.5, 0.5, 1.0);
+}
+"#,
+        ),
+        (
+            "bevy_pbr::shadow_sampling",
+            r#"
+#define_import_path bevy_pbr::shadow_sampling
+fn sample_shadow_map_hardware(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 { return 1.0; }
+"#,
+        ),
+        (
+            "bevy_pbr::forward_io",
+            r#"
+#define_import_path bevy_pbr::forward_io
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) world_tangent: vec4<f32>,
+    @location(4) uv_b: vec2<f32>,
+}
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+}
+"#,
+        ),
+        (
+            "bevy_pbr::prepass_io",
+            r#"
+#define_import_path bevy_pbr::prepass_io
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) world_tangent: vec4<f32>,
+    @location(4) previous_world_position: vec4<f32>,
+}
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) motion_vector: vec2<f32>,
+}
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_prepass_functions",
+            r#"
+#define_import_path bevy_pbr::pbr_prepass_functions
+#import bevy_pbr::prepass_io::VertexOutput
+fn prepass_alpha_discard(in: VertexOutput) {}
+fn calculate_motion_vector(world_pos: vec4<f32>, prev_world_pos: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(0.0, 0.0);
+}
+"#,
+        ),
+        (
+            "bevy_core_pipeline::fullscreen_vertex_shader",
+            r#"
+#define_import_path bevy_core_pipeline::fullscreen_vertex_shader
+struct FullscreenVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_deferred_functions",
+            r#"
+#define_import_path bevy_pbr::pbr_deferred_functions
+#import bevy_pbr::prepass_io::{VertexOutput, FragmentOutput}
+#import bevy_pbr::pbr_types::PbrInput
+fn deferred_output(in: VertexOutput, pbr_input: PbrInput) -> FragmentOutput {
+    var out: FragmentOutput;
+    out.color = vec4<f32>(0.0);
+    return out;
+}
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_functions",
+            r#"
+#define_import_path bevy_pbr::pbr_functions
+#import bevy_pbr::pbr_types::{PbrInput, StandardMaterial}
+fn prepare_world_normal(n: vec3<f32>, double_sided: bool, is_front: bool) -> vec3<f32> { return n; }
+fn calculate_view(world_pos: vec4<f32>, is_ortho: bool) -> vec3<f32> { return vec3<f32>(0.0, 0.0, 1.0); }
+fn alpha_discard(mat: StandardMaterial, col: vec4<f32>) -> vec4<f32> { return col; }
+fn main_pass_post_lighting_processing(input: PbrInput, col: vec4<f32>) -> vec4<f32> { return col; }
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_bindings",
+            r#"
+#define_import_path bevy_pbr::pbr_bindings
+@group(2) @binding(1) var base_color_texture: texture_2d<f32>;
+@group(2) @binding(2) var base_color_sampler: sampler;
+"#,
+        ),
+        (
+            "bevy_pbr::pbr_fragment",
+            r#"
+#define_import_path bevy_pbr::pbr_fragment
+#import bevy_pbr::forward_io::VertexOutput
+#import bevy_pbr::pbr_types::{PbrInput, StandardMaterial}
+fn pbr_input_from_standard_material(in: VertexOutput, is_front: bool) -> PbrInput {
+    var out: PbrInput;
+    out.world_position = in.world_position;
+    out.world_normal = in.world_normal;
+    out.N = in.world_normal;
+    out.V = vec3<f32>(0.0, 0.0, 1.0);
+    out.frag_coord = in.position;
+    out.is_orthographic = false;
+    out.flags = 0u;
+    out.material.base_color = vec4<f32>(1.0);
+    out.material.emissive = vec4<f32>(0.0);
+    out.material.perceptual_roughness = 0.5;
+    out.material.metallic = 0.0;
+    out.material.flags = 0u;
+    return out;
+}
+"#,
+        ),
+    ];
+
+    for (idx, (name, src)) in stubs.iter().enumerate() {
+        cache.set_shader(test_asset_id((idx + 1) as u128), Shader::from_wgsl(*src, *name));
+    }
+}
+
+#[test]
+fn double_sided_hair_and_cloth_disable_backface_culling() {
+    let mut cloth = StandardMaterial {
+        double_sided: true,
+        ..default()
+    };
+    assert!(cloth.cull_mode.is_some());
+    viewer::materials::sync_double_sided_cull_mode(&mut cloth);
+    assert_eq!(cloth.cull_mode, None);
+
+    let mut hair = StandardMaterial::default();
+    hair.double_sided = true;
+    viewer::materials::sync_double_sided_cull_mode(&mut hair);
+    assert_eq!(hair.cull_mode, None);
+
+    let mut single_sided = StandardMaterial::default();
+    viewer::materials::sync_double_sided_cull_mode(&mut single_sided);
+    assert!(single_sided.cull_mode.is_some());
+
+    assert_eq!(viewer::materials::material_emissive_color(true), LinearRgba::WHITE);
+    assert_eq!(
+        viewer::materials::material_emissive_color(false),
+        LinearRgba::rgb(3.2, 3.2, 3.2)
+    );
+}
+
+#[test]
+fn modified_character_wgsl_shaders_compile_and_validate() {
+    let mut cache = ShaderCache::new((), Default::default(), DownlevelFlags::empty(), load_stub);
+    register_bevy_pbr_stubs(&mut cache);
+
+    let lighting_src = include_str!("../../viewer/src/swtor_lighting.wgsl");
+    cache.set_shader(
+        test_asset_id(100),
+        Shader::from_wgsl(lighting_src, "viewer/swtor_lighting.wgsl"),
+    );
+
+    let shaders: &[(&str, &str, u128)] = &[
+        ("viewer/uber.wgsl", include_str!("../../viewer/src/uber.wgsl"), 1001),
+        ("viewer/skin.wgsl", include_str!("../../viewer/src/skin.wgsl"), 101),
+        ("viewer/hair.wgsl", include_str!("../../viewer/src/hair.wgsl"), 102),
+        ("viewer/eye.wgsl", include_str!("../../viewer/src/eye.wgsl"), 103),
+        ("viewer/garment.wgsl", include_str!("../../viewer/src/garment.wgsl"), 104),
+        ("viewer/atlas_char.wgsl", include_str!("../../viewer/src/atlas_char.wgsl"), 105),
+        ("viewer/garment_scrolling.wgsl", include_str!("../../viewer/src/garment_scrolling.wgsl"), 106),
+        ("viewer/creature.wgsl", include_str!("../../viewer/src/creature.wgsl"), 107),
+        ("viewer/uber_hueable.wgsl", include_str!("../../viewer/src/uber_hueable.wgsl"), 108),
+        ("viewer/vegetation.wgsl", include_str!("../../viewer/src/vegetation.wgsl"), 1002),
+        ("viewer/glass.wgsl", include_str!("../../viewer/src/glass.wgsl"), 1003),
+        ("viewer/ice.wgsl", include_str!("../../viewer/src/ice.wgsl"), 1004),
+        ("viewer/terrain_hms.wgsl", include_str!("../../viewer/src/terrain_hms.wgsl"), 1005),
+        ("viewer/terrain_splat.wgsl", include_str!("../../viewer/src/terrain_splat.wgsl"), 1006),
+        ("viewer/hologram.wgsl", include_str!("../../viewer/src/hologram.wgsl"), 109),
+        ("viewer/force_ghost.wgsl", include_str!("../../viewer/src/force_ghost.wgsl"), 110),
+    ];
+
+    let def_sets: &[&[ShaderDefVal]] = &[
+        &[
+            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 2),
+            ShaderDefVal::Bool("VERTEX_UVS".into(), true),
+            ShaderDefVal::Bool("VERTEX_UVS_B".into(), true),
+            ShaderDefVal::Bool("VERTEX_TANGENTS".into(), true),
+        ],
+        &[
+            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 2),
+            ShaderDefVal::Bool("VERTEX_UVS".into(), true),
+        ],
+    ];
+
+    for &(name, src, id_num) in shaders {
+        let id = test_asset_id(id_num);
+        cache.set_shader(id, Shader::from_wgsl(src, name));
+        for (variant_idx, defs) in def_sets.iter().enumerate() {
+            if let Err(err) = cache.get(0, id, defs) {
+                panic!("WGSL validation failed for {name} (variant {variant_idx}): {err:?}");
+            }
+        }
+    }
+
+    // Validate Z-prepass (`ZPrepass_AtlasBody`, `ZPrepass_AtlasHead`) and
+    // shadow-map (`ShadowMap_AtlasBody`) variants of `atlas_char_prepass.wgsl`.
+    let prepass_id = test_asset_id(111);
+    cache.set_shader(
+        prepass_id,
+        Shader::from_wgsl(
+            include_str!("../../viewer/src/atlas_char_prepass.wgsl"),
+            "viewer/atlas_char_prepass.wgsl",
+        ),
+    );
+    let prepass_defs: &[&[ShaderDefVal]] = &[
+        &[
+            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 2),
+            ShaderDefVal::Bool("VERTEX_UVS_A".into(), true),
+            ShaderDefVal::Bool("PREPASS_FRAGMENT".into(), true),
+            ShaderDefVal::Bool("NORMAL_PREPASS".into(), true),
+        ],
+        &[
+            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 2),
+            ShaderDefVal::Bool("VERTEX_UVS_A".into(), true),
+        ],
+    ];
+    for (variant_idx, defs) in prepass_defs.iter().enumerate() {
+        if let Err(err) = cache.get(0, prepass_id, defs) {
+            panic!("WGSL prepass validation failed (variant {variant_idx}): {err:?}");
+        }
+    }
+
+    // Validate fullscreen post-composite shaders (`hologram_post.wgsl`, `force_ghost_post.wgsl`).
+    for &(name, src, id_num) in &[
+        ("viewer/hologram_post.wgsl", include_str!("../../viewer/src/hologram_post.wgsl"), 112),
+        ("viewer/force_ghost_post.wgsl", include_str!("../../viewer/src/force_ghost_post.wgsl"), 113),
+    ] {
+        let id = test_asset_id(id_num);
+        cache.set_shader(id, Shader::from_wgsl(src, name));
+        if let Err(err) = cache.get(0, id, &[]) {
+            panic!("WGSL post-composite validation failed for {name}: {err:?}");
+        }
+    }
+}
+
+#[test]
+fn character_envmap_reflections_stay_in_gamma_range_and_opt_in() {
+    let lighting_src = include_str!("../../viewer/src/swtor_lighting.wgsl");
+    assert!(
+        !lighting_src.contains("intensity_for_view"),
+        "swtor_sample_envmap_reflection must not multiply [0,1] cubemap samples by Bevy physical intensity_for_view"
+    );
+    assert!(
+        lighting_src.contains("1.0001 - contrast"),
+        "swtor_sample_envmap_reflection must evaluate the reflection contrast curve"
+    );
+    assert!(
+        lighting_src.contains("max(clamp(shadow, 0.0, 1.0), 0.5)"),
+        "swtor_blend_envmap must clamp shadow floor to 0.5"
+    );
+
+    let skin_src = include_str!("../../viewer/src/skin.wgsl");
+    assert!(
+        !skin_src.contains("swtor_sample_envmap_reflection"),
+        "SkinB has no #envmap permutation"
+    );
+    assert!(
+        skin_src.contains("0.2 + gloss_sum * 0.2"),
+        "SkinB rim weight must be 0.2 + 0.2 * gloss_sum"
+    );
+
+    let hair_src = include_str!("../../viewer/src/hair.wgsl");
+    assert!(
+        hair_src.contains("0.2 + gloss_sum * 0.2") && hair_src.contains("1.2903226"),
+        "HairC rim must use 0.2 + 0.2 * gloss_sum and (1 - ndotv - 0.1) / 0.775"
+    );
+    assert!(
+        !hair_src.contains("hair_ext.rim_strength"),
+        "HairC firstPass rim must not multiply by RimStrength"
+    );
+
+    let eye_src = include_str!("../../viewer/src/eye.wgsl");
+    assert!(
+        !eye_src.contains("swtor_blend_envmap"),
+        "Eye#firstPass#envmap adds env_sample.rgb directly"
+    );
+
+    let garment_src = include_str!("../../viewer/src/garment.wgsl");
+    assert!(
+        garment_src.contains("0.2 + gloss_sum * 0.2") && garment_src.contains("- 0.25) * 1.6"),
+        "Garment rim must use 0.2 + 0.2 * gloss_sum and (1 - ndotv - 0.25) * 1.6"
+    );
+
+    assert_eq!(viewer::eye::EyeMesh::default().reflection_params, bevy::prelude::Vec4::ZERO);
+    assert_eq!(
+        viewer::garment::GarmentMesh::default().reflection_params,
+        bevy::prelude::Vec4::ZERO
+    );
+    assert_eq!(
+        viewer::garment_scrolling::GarmentScrollingMesh::default().reflection_params,
+        bevy::prelude::Vec4::ZERO
+    );
+    assert_eq!(
+        viewer::atlas_char::AtlasCharMesh::default().reflection_params,
+        bevy::prelude::Vec4::ZERO
+    );
+}

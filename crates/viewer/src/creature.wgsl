@@ -1,0 +1,305 @@
+// `Creature` character shader: per-pixel back-lit flush (`paletteMask.r`),
+// skin wrap and velvet (`paletteMask.g`), hair/fur anisotropic sheen
+// (`paletteMask.b`), `#usesFur`, and `*_fade` player dissolve.
+
+#import bevy_pbr::{
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    mesh_view_bindings as view_bindings,
+    mesh_view_types,
+    pbr_functions::alpha_discard,
+    pbr_fragment::pbr_input_from_standard_material,
+    shadows,
+}
+
+#ifdef PREPASS_PIPELINE
+#import bevy_pbr::{
+    prepass_io::{VertexOutput, FragmentOutput},
+    pbr_deferred_functions::deferred_output,
+}
+#else
+#import bevy_pbr::{
+    forward_io::{VertexOutput, FragmentOutput},
+    pbr_functions::main_pass_post_lighting_processing,
+    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+}
+#import viewer::swtor_char_lighting::{
+    GpuSwtorLocalLights,
+    SWTOR_MIN_RETURN_COLOR,
+    SWTOR_SURFACE_CHARACTER,
+    SwtorLightingUniform,
+    swtor_fetch_directional_shadow_ex,
+    swtor_sample_cloud_shadow,
+    swtor_linear_to_srgb,
+    swtor_srgb_to_linear,
+    swtor_extract_gloss,
+    swtor_sample_ramp,
+    swtor_read_room_params,
+    swtor_read_diffuse_tint,
+    swtor_resolve_character_light,
+    swtor_eval_css_lighting,
+    swtor_eval_uber_local_light_one,
+    swtor_primary_dir_light_index,
+    swtor_apply_character_fog,
+    swtor_output_bloom_alpha,
+    swtor_spec_bloom,
+    swtor_player_dissolve_should_discard,
+    swtor_fur_sheen,
+    swtor_sample_ssao,
+    swtor_char_ao,
+    swtor_char_ao_brightness,
+}
+#endif
+
+struct CreatureMaterialUniform {
+    flush_tone: vec4<f32>,
+    flags: u32,
+    dissolve_factor: f32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> creature_ext: CreatureMaterialUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var ramp_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var ramp_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+var gloss_map_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104)
+var gloss_map_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105)
+var palette_mask_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(106)
+var palette_mask_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(107)
+var direction_map_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(108)
+var direction_map_sampler: sampler;
+#ifndef PREPASS_PIPELINE
+@group(#{MATERIAL_BIND_GROUP}) @binding(120)
+var<storage, read> swtor_lighting: SwtorLightingUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(121)
+var swtor_cloud_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(122)
+var swtor_cloud_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(123)
+var swtor_cloud_mask_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(125)
+var<storage, read> swtor_local_lights: GpuSwtorLocalLights;
+@group(#{MATERIAL_BIND_GROUP}) @binding(126)
+var swtor_gobo_atlas_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(127)
+var swtor_falloff_ramp_texture: texture_2d<f32>;
+#endif
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    let in = vertex_output;
+    var pbr_input = pbr_input_from_standard_material(in, is_front);
+    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+
+#ifdef PREPASS_PIPELINE
+    return deferred_output(in, pbr_input);
+#else
+    if swtor_player_dissolve_should_discard(pbr_input.frag_coord.xy, creature_ext.dissolve_factor) {
+        discard;
+    }
+
+    var out: FragmentOutput;
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        out.color = vec4<f32>(
+            swtor_srgb_to_linear(pbr_input.material.base_color.rgb),
+            pbr_input.material.base_color.a,
+        );
+        out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+        return out;
+    }
+
+    let N = normalize(pbr_input.N);
+    let V = normalize(pbr_input.V);
+    let diffuse_srgb = pbr_input.material.base_color.rgb;
+    var gloss = swtor_extract_gloss(pbr_input);
+    var mask = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+#ifdef VERTEX_UVS
+    if (creature_ext.flags & 1u) != 0u {
+        gloss = textureSample(gloss_map_texture, gloss_map_sampler, in.uv);
+    }
+    if (creature_ext.flags & 2u) != 0u {
+        mask = textureSample(palette_mask_texture, palette_mask_sampler, in.uv);
+    }
+#endif
+    let has_dir = (creature_ext.flags & 4u) != 0u;
+    let uses_fur = (creature_ext.flags & 8u) != 0u;
+    if uses_fur {
+        gloss.a = gloss.a * 0.5;
+    }
+
+    let flush_mask = clamp(mask.r, 0.0, 1.0);
+    let skin_w = clamp(mask.g, 0.0, 1.0);
+    let hair_w = clamp(mask.b, 0.0, 1.0);
+    let flush_tone = creature_ext.flush_tone.rgb;
+    let flesh_brightness = creature_ext.flush_tone.w;
+
+    // `Creature` scales gloss RGB down by `1.0 - skin_w * 0.25` on skin regions.
+    gloss = vec4<f32>(gloss.rgb * (1.0 - skin_w * 0.25), gloss.a);
+
+    let room_params = swtor_read_room_params(swtor_lighting);
+    let rim_scale = select(1.0, room_params.x, room_params.w > 0.5);
+    let sky_refl_scale = select(0.35, room_params.y, room_params.w > 0.5);
+    // The game's character ambient-occlusion curve. The cutscene key and
+    // ambient are scaled by `0.25 + 0.75 * ao`.
+    let ao = swtor_char_ao(swtor_sample_ssao(pbr_input.frag_coord.xy));
+    let css_ao = 0.25 + 0.75 * ao;
+    let ao_sq = ao * ao;
+
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z,
+    ), pbr_input.world_position);
+
+    let ambient_srgb = swtor_linear_to_srgb(view_bindings::lights.ambient_color.rgb * 0.0012);
+    let n_dir = view_bindings::lights.n_directional_lights;
+
+    var lit_srgb = vec3<f32>(0.0);
+    var spec_bloom: f32 = 0.0;
+    if n_dir > 0u {
+        let key_idx = swtor_primary_dir_light_index(n_dir);
+        let key = &view_bindings::lights.directional_lights[key_idx];
+        let global_shadows = ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u;
+        let resolved = swtor_resolve_character_light(swtor_lighting, normalize((*key).direction_to_light), global_shadows);
+        let L = resolved.xyz;
+        var shadow_vis: f32 = 1.0;
+        let disable_self = (creature_ext.flags & (1u << 16u)) != 0u;
+        let shadow_id = (creature_ext.flags >> 17u) & 0x7fffu;
+        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && resolved.w > 0.5 {
+            shadow_vis = swtor_fetch_directional_shadow_ex(
+                key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy,
+                swtor_lighting, disable_self, shadow_id,
+            );
+        }
+        let cloud_shadow = swtor_sample_cloud_shadow(
+            swtor_lighting, pbr_input.world_position.xyz,
+            swtor_cloud_texture, swtor_cloud_sampler, swtor_cloud_mask_texture,
+        );
+        let key_col = select(
+            clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
+            swtor_read_diffuse_tint(swtor_lighting) * max(room_params.z, 0.25),
+            room_params.w > 0.5,
+        );
+
+        let ndotl_raw = dot(N, L);
+        let ndotv = dot(N, V);
+        let neg_ndotl = clamp(-ndotl_raw, 0.0, 1.0);
+        let half_inv = 0.5 - 0.5 * ndotl_raw;
+        let wrap_skin = mix(ndotl_raw + half_inv * 0.25, ndotl_raw, neg_ndotl * 0.25);
+        let wrap_hair = mix(ndotl_raw + half_inv * 0.65, ndotl_raw, neg_ndotl * 0.5);
+        let ndotl = mix(mix(ndotl_raw, wrap_skin, skin_w), wrap_hair, hair_w);
+
+        let term = clamp((ndotl_raw + 0.25) * 6.0, 0.0, 1.0);
+        let shadow_term = shadow_vis * term * cloud_shadow;
+
+        let ramp_col = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl, shadow_term * ao)
+            * swtor_char_ao_brightness(ndotl, ao, shadow_term);
+        let light_boost = shadow_term * 0.15 * clamp(ndotl, 0.0, 1.0) + 0.925;
+        let flush_back = clamp(dot(-V, L), 0.0, 1.0) * flush_mask * flush_tone;
+        let base_light = (ramp_col * light_boost + flush_back) * key_col;
+
+        let shadow_lift = clamp(0.35 - ndotl_raw, 0.0, 1.0) * 0.1125;
+        let css = swtor_eval_css_lighting(swtor_lighting, N, false);
+        let eff_light_no_lift = base_light * css.base_weight + css.key_rgb * css_ao;
+        let eff_light = eff_light_no_lift + vec3<f32>(shadow_lift);
+
+        let spec_shadow = clamp(shadow_term * 2.0 + 0.333, 0.0, 1.0) * ao;
+        let R = reflect(-L, N);
+        let rdotv = clamp(dot(R, V), 0.0, 1.0);
+        let spec_term = pow(rdotv, gloss.a * 64.0 + 1.0);
+        let phong_spec = (spec_shadow * gloss.rgb) * spec_term * clamp(ndotl_raw * 6.0, 0.0, 1.0);
+        spec_bloom = swtor_spec_bloom(eff_light, gloss.rgb, shadow_term, spec_term, swtor_lighting.bloom_params.zw);
+
+        let hair_tint = normalize(diffuse_srgb + vec3<f32>(0.05));
+        var hair_spec = vec3<f32>(0.0);
+        if has_dir && hair_w > 0.01 {
+            let dir_uv = vec2<f32>(clamp(ndotl_raw, 0.0, 1.0), clamp(ndotv, 0.0, 1.0));
+            let dir_s = textureSample(direction_map_texture, direction_map_sampler, dir_uv).rgb;
+            let dir_hi = clamp(clamp(dir_s * dir_s - vec3<f32>(0.025), vec3<f32>(0.0), vec3<f32>(1.0)) * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
+            let dir_soft = clamp((hair_tint + gloss.rgb) * dir_s * 0.3333, vec3<f32>(0.0), vec3<f32>(1.0));
+            hair_spec = (dir_hi * gloss.rgb + dir_soft) * eff_light_no_lift * ao;
+        }
+
+        let flush_velvet = clamp((ndotl_raw - 0.27) * 3.0, 0.0, 1.0)
+            * flesh_brightness * flush_tone * diffuse_srgb * skin_w;
+        let eff_ambient = select(ambient_srgb * ao, vec3<f32>(0.0), room_params.w > 0.5) + css.amb_rgb * css_ao;
+        lit_srgb = clamp(
+            (diffuse_srgb + flush_velvet + phong_spec * (1.0 - hair_w)) * eff_light + diffuse_srgb * eff_ambient,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+
+        if uses_fur {
+            lit_srgb = clamp(lit_srgb + swtor_fur_sheen(N, V, ndotl, diffuse_srgb) * eff_light, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+
+        let gloss_sum = clamp(dot(gloss.rgb, vec3<f32>(1.0)), 0.0, 0.35);
+        let rim_up = clamp(N.y + 1.0, 0.0, 1.0);
+        let one_minus_ndotv = clamp(1.0 - ndotv, 0.0, 1.0);
+        let rim_fresnel_body = clamp((one_minus_ndotv - 0.25) * 1.6, 0.0, 1.0);
+        let rim_fresnel_hair = clamp((one_minus_ndotv - 0.1) * 1.2903226, 0.0, 1.0);
+        let rim_back = clamp(clamp(-ndotl_raw * 4.0, 0.0, 1.0) + 0.5, 0.0, 1.0);
+        let rim_body_f = clamp((0.2 + gloss_sum * 0.2) * rim_up * rim_fresnel_body * ao_sq, 0.0, 1.0) * rim_back;
+        let rim_hair_f = clamp((0.2 + gloss_sum * 0.2) * rim_up * rim_fresnel_hair * ao_sq, 0.0, 1.0) * rim_back;
+        let rim_skin = mix(lit_srgb, eff_light_no_lift * rim_scale, rim_body_f);
+        let rim_hair = mix(lit_srgb, eff_light_no_lift * (vec3<f32>(0.75) + 0.5 * hair_tint) * rim_scale, rim_hair_f);
+        lit_srgb = mix(rim_skin, rim_hair, hair_w) + hair_spec * hair_w;
+
+        let sky_gloss = clamp(mix(gloss.rgb, gloss.rgb * gloss.rgb * 0.25, hair_w), vec3<f32>(0.0), vec3<f32>(1.0)) * ao_sq;
+        let VR = reflect(-V, N);
+        let sky_y = normalize(VR).y * 0.5 + 0.5;
+        let sky_power = gloss.a * 16.0 + 3.0;
+        let gloss_att = 1.0 - dot(sky_gloss, vec3<f32>(0.4, 0.5, 0.1)) * 0.6;
+        lit_srgb = lit_srgb + base_light * gloss_att * sky_gloss * pow(abs(sky_y), sky_power) * sky_refl_scale;
+    } else {
+        lit_srgb = diffuse_srgb * max(ambient_srgb, vec3<f32>(0.25)) * ao;
+    }
+
+    let geom_N = normalize(pbr_input.world_normal);
+    for (var li: u32 = 0u; li < swtor_local_lights.count; li = li + 1u) {
+        lit_srgb = lit_srgb + swtor_eval_uber_local_light_one(
+            pbr_input, N, geom_N, V, diffuse_srgb, gloss, view_z,
+            64.0, false, SWTOR_SURFACE_CHARACTER,
+            swtor_local_lights.lights[li], swtor_gobo_atlas_texture, swtor_falloff_ramp_texture, ramp_sampler,
+        );
+    }
+
+    let emissive_srgb = pbr_input.material.emissive.rgb;
+    let diff_max = max(diffuse_srgb.r, max(diffuse_srgb.g, diffuse_srgb.b));
+    let emis_max = max(emissive_srgb.r, max(emissive_srgb.g, emissive_srgb.b));
+    let emissive_mask = select(0.0, clamp(emis_max / max(diff_max, 0.001), 0.0, 1.0), emis_max > 0.0001);
+    lit_srgb = lit_srgb * (1.0 - emissive_mask);
+
+    let fogged = swtor_apply_character_fog(lit_srgb, pbr_input.world_position.xyz, swtor_lighting);
+    let emissive_atten = clamp(1.4 - fogged.w, 0.0, 1.0);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0))
+        + emissive_srgb * emissive_atten;
+    let out_alpha = swtor_output_bloom_alpha(
+        pbr_input.material.flags,
+        pbr_input.material.base_color.a,
+        spec_bloom,
+        emissive_mask * emissive_atten,
+        swtor_lighting,
+        vec2<f32>(1.0, 0.0),
+        1.0,
+    );
+    out.color = vec4<f32>(
+        swtor_srgb_to_linear(final_srgb),
+        out_alpha,
+    );
+    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    return out;
+#endif
+}

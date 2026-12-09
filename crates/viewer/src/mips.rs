@@ -110,6 +110,71 @@ fn half(level: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
     next
 }
 
+/// One normal-map level down: unpacks each 2 x 2 block from `[0, 255]` to
+/// tangent-space `[-1, 1]` vectors, averages the four vectors, renormalizes
+/// to unit length, and repacks to `[0, 255]` with alpha 255.
+fn half_normal(level: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    let mut next = vec![0u8; nw * nh * 4];
+    let row = w * 4;
+    for y in 0..nh {
+        let r0 = &level[(2 * y).min(h - 1) * row..][..row];
+        let r1 = &level[(2 * y + 1).min(h - 1) * row..][..row];
+        let out = &mut next[y * nw * 4..][..nw * 4];
+        for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x0 = (2 * x).min(w - 1) * 4;
+            let x1 = (2 * x + 1).min(w - 1) * 4;
+            let samples = [
+                &r0[x0..x0 + 3],
+                &r0[x1..x1 + 3],
+                &r1[x0..x0 + 3],
+                &r1[x1..x1 + 3],
+            ];
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut sz = 0.0f32;
+            for s in samples {
+                sx += f32::from(s[0]) / 127.5 - 1.0;
+                sy += f32::from(s[1]) / 127.5 - 1.0;
+                sz += f32::from(s[2]) / 127.5 - 1.0;
+            }
+            let len = (sx * sx + sy * sy + sz * sz).sqrt();
+            let (nx, ny, nz) = if len > 1e-6 {
+                (sx / len, sy / len, sz / len)
+            } else {
+                (0.0, 0.0, 1.0)
+            };
+            o[0] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            o[1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            o[2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            o[3] = 255;
+        }
+    }
+    next
+}
+
+/// The full mip chain of a tangent-space RGB normal map, renormalizing each
+/// averaged 2 x 2 normal vector back to unit length at every mip level.
+pub fn chain_normal(width: u32, height: u32, rgba: &[u8]) -> (Vec<u8>, u32) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("OPENHERO_NO_MIPS").is_ok_and(|v| v == "1")) {
+        return (rgba.to_vec(), 1);
+    }
+    let levels = level_count(width, height);
+    let (mut w, mut h) = (width.max(1) as usize, height.max(1) as usize);
+    let mut out = Vec::with_capacity(rgba.len() * 4 / 3 + 64);
+    out.extend_from_slice(rgba);
+    let mut level = rgba.to_vec();
+    for _ in 1..levels {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let next = half_normal(&level, w, h, nw, nh);
+        out.extend_from_slice(&next);
+        level = next;
+        w = nw;
+        h = nh;
+    }
+    (out, levels)
+}
+
 /// The full mip chain of an RGBA8 image (box filter), every level one
 /// after another from the top, and the level count. `keep_coverage` scales
 /// each lower level's alpha so its coverage at the cut matches the top's.
@@ -200,5 +265,25 @@ mod tests {
         assert_eq!(coverage(&level2(&plain), 1.0), 0.0);
         let (kept, _) = chain(w, h, &rgba, true);
         assert!(coverage(&level2(&kept), 1.0) > 0.0);
+    }
+
+    #[test]
+    fn normal_chain_renormalizes_opposing_tangents_to_unit_length() {
+        // Two opposing +X normals and two opposing -X normals with slight +Z.
+        // Plain box averaging yields (0, 0, +0.2) -> z ~ 153 (unnormalized);
+        // renormalized mip generation yields (0, 0, +1.0) -> (128, 128, 255).
+        let pos_x = [252u8, 128, 153, 255];
+        let neg_x = [3u8, 128, 153, 255];
+        let rgba = [pos_x, neg_x, pos_x, neg_x].concat();
+        let (data, levels) = chain_normal(2, 2, &rgba);
+        assert_eq!(levels, 2);
+        let mip1 = &data[16..20];
+        let nx = f32::from(mip1[0]) / 127.5 - 1.0;
+        let ny = f32::from(mip1[1]) / 127.5 - 1.0;
+        let nz = f32::from(mip1[2]) / 127.5 - 1.0;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        assert!((len - 1.0).abs() < 0.02, "mip1 normal not unit length: {mip1:?} len={len}");
+        assert_eq!(mip1[2], 255, "averaged opposing X normals should point along +Z: {mip1:?}");
+        assert_eq!(mip1[3], 255);
     }
 }

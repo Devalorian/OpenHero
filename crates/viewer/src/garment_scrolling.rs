@@ -1,0 +1,234 @@
+//! Custom Bevy PBR material extension for `GarmentScrolling` character armor
+//! and clothing with scrolling emissive `animatedTexture1` overlays.
+
+use std::collections::HashMap;
+
+use bevy::asset::embedded_asset;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
+use bevy::shader::ShaderRef;
+
+use crate::uber::{
+    DisableSelfShadowing, RoomLighting, ShadowId, SwtorRampTexture, find_room_lighting,
+    find_shadow_mask,
+};
+
+/// A `StandardMaterial` extended with `GarmentScrolling` lighting and scrolling
+/// `animatedTexture1` emissive modulation.
+pub type GarmentScrollingMaterial =
+    ExtendedMaterial<StandardMaterial, GarmentScrollingMaterialExt>;
+
+pub const GS_FLAG_GLOSS_MAP: u32 = 1 << 0;
+pub const GS_FLAG_ANIMATED_TEX: u32 = 1 << 1;
+pub const GS_FLAG_USES_FUR: u32 = 1 << 2;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct GarmentScrollingUniform {
+    pub flags: u32,
+    pub dissolve_factor: f32,
+    pub clock_offset: f32,
+    pub _pad0: f32,
+    pub scroll_speed: Vec4,
+    /// Clamped `[0, 1]` `(intensity, blur, contrast, spec_influence)` for `#envmap`.
+    pub reflection_params: Vec4,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, GarmentScrollingUniform)]
+pub struct GarmentScrollingMaterialExt {
+    pub flags: u32,
+    pub dissolve_factor: f32,
+    pub clock_offset: f32,
+    pub scroll_speed: Vec4,
+    pub reflection_params: Vec4,
+    #[texture(101)]
+    #[sampler(102)]
+    pub ramp_texture: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub gloss_map: Option<Handle<Image>>,
+    #[texture(105)]
+    #[sampler(106)]
+    pub animated_tex: Option<Handle<Image>>,
+    #[storage(120, read_only)]
+    pub lighting_buffer: Handle<ShaderBuffer>,
+    #[texture(121)]
+    #[sampler(122)]
+    pub cloud_texture: Handle<Image>,
+    #[texture(123)]
+    pub cloud_mask_texture: Handle<Image>,
+    #[storage(125, read_only)]
+    pub local_lights_buffer: Handle<ShaderBuffer>,
+    #[texture(126)]
+    pub gobo_atlas_texture: Handle<Image>,
+    #[texture(127)]
+    pub falloff_ramp_texture: Handle<Image>,
+}
+
+impl From<&GarmentScrollingMaterialExt> for GarmentScrollingUniform {
+    fn from(ext: &GarmentScrollingMaterialExt) -> Self {
+        Self {
+            flags: ext.flags,
+            dissolve_factor: ext.dissolve_factor,
+            clock_offset: ext.clock_offset,
+            _pad0: 0.0,
+            scroll_speed: ext.scroll_speed,
+            reflection_params: ext.reflection_params,
+        }
+    }
+}
+
+impl MaterialExtension for GarmentScrollingMaterialExt {
+    /// Blended passes write alpha the way the game does; see
+    /// [`crate::upgrades::game_alpha_channel_blend`].
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        crate::upgrades::game_alpha_channel_blend(descriptor);
+        Ok(())
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer/garment_scrolling.wgsl".into()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        "embedded://viewer/garment_scrolling.wgsl".into()
+    }
+}
+
+/// Marker attached to `GarmentScrolling` character meshes.
+#[derive(Component, Clone, Default)]
+pub struct GarmentScrollingMesh {
+    pub gloss_map: Option<Handle<Image>>,
+    pub animated_tex: Option<Handle<Image>>,
+    pub scroll_speed: Vec2,
+    pub uses_fur: bool,
+    pub reflection_params: Vec4,
+}
+
+#[derive(Resource, Default)]
+struct UpgradedGarmentScrolling(
+    HashMap<
+        (AssetId<StandardMaterial>, AssetId<Image>, AssetId<ShaderBuffer>),
+        Handle<GarmentScrollingMaterial>,
+    >,
+);
+
+impl crate::upgrades::ForgetMaterials for UpgradedGarmentScrolling {
+    fn forget(&mut self, gone: &std::collections::HashSet<AssetId<StandardMaterial>>) {
+        self.0.retain(|(id, _, _), _| !gone.contains(id));
+    }
+}
+
+/// Registers the embedded `GarmentScrolling` shader and material upgrade system.
+pub struct GarmentScrollingPlugin;
+
+impl Plugin for GarmentScrollingPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "garment_scrolling.wgsl");
+        app.add_plugins(MaterialPlugin::<GarmentScrollingMaterial>::default())
+            .init_resource::<UpgradedGarmentScrolling>()
+            .add_systems(PostUpdate, upgrade_garment_scrolling_materials)
+            .add_systems(
+                PostUpdate,
+                crate::upgrades::prune::<UpgradedGarmentScrolling>,
+            );
+    }
+}
+
+fn upgrade_garment_scrolling_materials(
+    mut commands: Commands,
+    query: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>, &GarmentScrollingMesh),
+        crate::upgrades::Rebuild<GarmentScrollingMesh>,
+    >,
+    room_lights: Query<&RoomLighting>,
+    disable_self: Query<&DisableSelfShadowing>,
+    shadow_ids: Query<&ShadowId>,
+    parents: Query<&ChildOf>,
+    standard: Res<Assets<StandardMaterial>>,
+    mut mats: ResMut<Assets<GarmentScrollingMaterial>>,
+    mut cache: ResMut<UpgradedGarmentScrolling>,
+    ramp: Res<SwtorRampTexture>,
+) {
+    for (entity, mat, gs) in &query {
+        let id = mat.0.id();
+        let (ramp_handle, lighting_handle, cloud_texture, cloud_mask_texture) =
+            find_room_lighting(entity, &room_lights, &parents)
+                .map(|r| {
+                    (
+                        r.0.ramp.clone(),
+                        r.0.lighting.clone(),
+                        r.0.cloud_texture.clone(),
+                        r.0.cloud_mask_texture.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        ramp.handle.clone(),
+                        ramp.lighting.clone(),
+                        ramp.cloud_texture.clone(),
+                        ramp.cloud_mask_texture.clone(),
+                    )
+                });
+        let (no_self_shadow, shadow_id) =
+            find_shadow_mask(entity, &disable_self, &shadow_ids, &parents);
+        let key = (id, ramp_handle.id(), lighting_handle.id());
+        let handle = if !no_self_shadow && shadow_id == 0
+            && let Some(cached) = cache.0.get(&key)
+        {
+            cached.clone()
+        } else if let Some(base) = standard.get(id) {
+            let mut flags = 0u32;
+            if gs.gloss_map.is_some() {
+                flags |= GS_FLAG_GLOSS_MAP;
+            }
+            if gs.animated_tex.is_some() {
+                flags |= GS_FLAG_ANIMATED_TEX;
+            }
+            if gs.uses_fur {
+                flags |= GS_FLAG_USES_FUR;
+            }
+            if no_self_shadow {
+                flags |= 1 << 16;
+            }
+            flags |= (shadow_id & 0x7fff) << 17;
+            let handle = mats.add(GarmentScrollingMaterial {
+                base: base.clone(),
+                extension: GarmentScrollingMaterialExt {
+                    flags,
+                    dissolve_factor: 0.0,
+                    clock_offset: 0.0,
+                    scroll_speed: Vec4::new(gs.scroll_speed.x, gs.scroll_speed.y, 0.0, 0.0),
+                    reflection_params: gs.reflection_params,
+                    ramp_texture: ramp_handle,
+                    gloss_map: gs.gloss_map.clone(),
+                    animated_tex: gs.animated_tex.clone(),
+                    lighting_buffer: lighting_handle,
+                    cloud_texture,
+                    cloud_mask_texture,
+                    local_lights_buffer: ramp.local_lights.clone(),
+                    gobo_atlas_texture: ramp.gobo_atlas.clone(),
+                    falloff_ramp_texture: ramp.falloff_ramp_atlas.clone(),
+                },
+            });
+            if !no_self_shadow && shadow_id == 0 {
+                cache.0.insert(key, handle.clone());
+            }
+            handle
+        } else {
+            continue;
+        };
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(crate::upgrades::SourceMaterial(mat.0.clone()))
+            .insert(MeshMaterial3d(handle));
+    }
+}

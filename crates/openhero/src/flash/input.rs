@@ -116,10 +116,8 @@ pub(super) fn pointer(
         };
         if keys.just_pressed(KeyCode::KeyC) || scripted(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
-            overlay.thread.invoke(
-                "onChangedCharacterSheetEnabled",
-                vec![Value::Bool(overlay.char_sheet_open)],
-            );
+            let open = overlay.char_sheet_open;
+            overlay.open_panel("onChangedCharacterSheetEnabled", vec![Value::Bool(open)]);
             if let Some(ref mut vr) = virtual_room {
                 if overlay.char_sheet_open {
                     vr.activate("rtt_csheet_pc", None);
@@ -136,20 +134,16 @@ pub(super) fn pointer(
             || scripted(KeyCode::KeyB)
         {
             overlay.inventory_open = !overlay.inventory_open;
-            overlay.thread.invoke(
-                "onChangedGuiInventoryEnabled",
-                vec![Value::Bool(overlay.inventory_open)],
-            );
+            let open = overlay.inventory_open;
+            overlay.open_panel("onChangedGuiInventoryEnabled", vec![Value::Bool(open)]);
             if overlay.inventory_open {
                 schedule_sync(&mut overlay);
             }
         }
         if keys.just_pressed(KeyCode::KeyL) || scripted(KeyCode::KeyL) {
             overlay.mission_log_open = !overlay.mission_log_open;
-            overlay.thread.invoke(
-                "onChangedMissionLogEnabled",
-                vec![Value::Bool(overlay.mission_log_open)],
-            );
+            let open = overlay.mission_log_open;
+            overlay.open_panel("onChangedMissionLogEnabled", vec![Value::Bool(open)]);
             if overlay.mission_log_open {
                 schedule_sync(&mut overlay);
             }
@@ -159,19 +153,16 @@ pub(super) fn pointer(
             || scripted(KeyCode::KeyM)
         {
             overlay.map_open = !overlay.map_open;
-            overlay
-                .thread
-                .invoke("showWorldMap", vec![Value::Bool(overlay.map_open)]);
+            let open = overlay.map_open;
+            overlay.open_panel("showWorldMap", vec![Value::Bool(open)]);
             if overlay.map_open {
                 schedule_sync(&mut overlay);
             }
         }
         if keys.just_pressed(KeyCode::KeyP) {
             overlay.abilities_open = !overlay.abilities_open;
-            overlay.thread.invoke(
-                "onChangedAbilityPageEnabled",
-                vec![Value::Bool(overlay.abilities_open)],
-            );
+            let open = overlay.abilities_open;
+            overlay.open_panel("onChangedAbilityPageEnabled", vec![Value::Bool(open)]);
             if overlay.abilities_open {
                 schedule_sync(&mut overlay);
             }
@@ -265,7 +256,7 @@ pub(super) fn pointer(
         o.thread.mouse(flash_hud::Mouse::Move { x, y });
         o.cursor = Some((x, y));
     }
-    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     let solid = if using_shared_gpu {
         o.thread.cursor_over()
     } else {
@@ -281,7 +272,17 @@ pub(super) fn pointer(
                     .is_some_and(|&a| a >= SOLID_ALPHA)
         })
     };
-    let over = solid || o.held;
+    let mut over = solid || o.held;
+    // A press is decided by the movie's own pick, asked at the moment of the
+    // press. The cached answer is one frame old, and that frame is the one a
+    // window opened on, so a click just after an open used to fall through
+    // to the world.
+    let pressing = mouse.just_pressed(MouseButton::Left)
+        || mouse.just_pressed(MouseButton::Right)
+        || mouse.just_pressed(MouseButton::Middle);
+    if pressing && !o.held {
+        over = o.thread.hits_stage();
+    }
     for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
         if over && mouse.just_pressed(button) {
             o.thread.mouse(flash_hud::Mouse::Down { x, y, right });

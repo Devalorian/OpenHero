@@ -5,7 +5,7 @@ use flash_hud::Value;
 use viewer_hud::TalkScene as _;
 
 use super::maps::{
-    MINIMAP_RANGE_AT_ZOOM_1, SMALLMAP_SIZE, WORLDMAP_SIZE, load_area_map_cache,
+    MINIMAP_RANGE_AT_ZOOM_1, MINIMAP_SIZE, SMALLMAP_SIZE, WORLDMAP_SIZE, load_area_map_cache,
     render_area_worldmap, render_minimap, render_radar,
 };
 use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, map_markers, panel_data};
@@ -422,9 +422,27 @@ pub(super) fn sync_panels(
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
+    // Seed the starter gear as soon as the install and catalog can answer, so
+    // the first panel that opens already finds its data. This runs while the
+    // HUD is still loading, and the gear icons are resolved once and kept.
+    if let (Some(inst), Some(cat)) = (
+        install.as_deref().map(|i| &*i.0),
+        catalog.as_deref().map(|c| &*c.0),
+    ) {
+        inventory.ensure_seeded(
+            game.menu.gameplay.loadout_name(),
+            overlay.player_level.max(1),
+            Some(inst),
+            Some(cat),
+        );
+    }
     if !overlay.shown {
+        // Nothing to fill yet, but a panel the player asked for still opens.
+        overlay.flush_panel_events();
         return;
     }
+    // A panel opening this frame is filled before its open event is sent.
+    let opening_panel = !overlay.pending_panel_events.is_empty();
 
     // 1. Inventory capacity, wallet currencies, and quickbar unlock (once after HUD is ready).
     if !overlay.inventory_init_sent {
@@ -765,12 +783,20 @@ pub(super) fn sync_panels(
     // map around the player at the HUD's zoom, north up, and tells the HUD
     // the world rectangle it drew, so the HUD's arrow and icons sit on it.
     let facing = game.facing;
+    let range = MINIMAP_RANGE_AT_ZOOM_1 / overlay.minimap_zoom.max(0.1);
+    // The picture is 256 texels across, so a move of less than one texel, or
+    // a turn too small to move the arrow's tip a pixel, would draw the same
+    // minimap. The old limits were 5 cm and half a degree, which is most
+    // frames while the player walks or turns.
+    let texel = (2.0 * range / MINIMAP_SIZE as f32).max(0.05);
     let state = (player_feet, facing, overlay.map_page, overlay.minimap_zoom);
     let redraw = match overlay.last_minimap {
         None => true,
         Some((feet, f, page, zoom)) => {
-            feet.distance(player_feet) > 0.05
-                || (f - facing).abs() > 0.5_f32.to_radians()
+            // Vertical movement does not show on the minimap.
+            let moved = Vec2::new(feet.x - player_feet.x, feet.z - player_feet.z).length();
+            moved >= texel
+                || (f - facing).abs() >= 1.0_f32.to_radians()
                 || page != overlay.map_page
                 || zoom != overlay.minimap_zoom
                 || area_changed
@@ -779,7 +805,6 @@ pub(super) fn sync_panels(
     };
     if redraw {
         overlay.last_minimap = Some(state);
-        let range = MINIMAP_RANGE_AT_ZOOM_1 / overlay.minimap_zoom.max(0.1);
         let page = overlay
             .area_map
             .as_ref()
@@ -892,7 +917,7 @@ pub(super) fn sync_panels(
         //    registers its invoke listeners (two pulses so nested child panels
         //    such as CharacterSheet -> Inventory also receive data).
         let now = std::time::Instant::now();
-        let mut due = false;
+        let mut due = opening_panel;
         if overlay.panel_sync_due.is_some_and(|t| now >= t) {
             overlay.panel_sync_due = None;
             due = true;
@@ -1116,4 +1141,9 @@ pub(super) fn sync_panels(
             }
         }
     }
+
+    // The panel events waited for their data. They go out in the same batch
+    // the HUD drains before it ticks, so the window's first drawn frame
+    // already holds it.
+    overlay.flush_panel_events();
 }

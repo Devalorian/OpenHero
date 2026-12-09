@@ -1,17 +1,51 @@
-//! DDS textures: the formats SWTOR's character art uses, decoded to RGBA
-//! pixels. The viewer turns these into images; nothing from the game is
-//! stored.
-//!
-//! It reads DXT1 and DXT5 (with or without a DX10 header) and uncompressed
-//! 32-bit colour, first mip only, which is what a head's textures need.
+//! DDS textures: the formats SWTOR's character and world art use, decoded to
+//! RGBA pixels with authored mip chains preserved. The viewer turns these into
+//! images; nothing from the game is stored.
 
-/// A decoded texture: its size and its pixels, row by row from the top,
-/// four bytes each (red, green, blue, alpha).
+#[path = "dds_bc7.rs"]
+mod dds_bc7;
+
+/// A decoded texture: its size, top-level pixels (row by row from the top,
+/// four bytes each: red, green, blue, alpha), and any authored lower mip
+/// levels decoded from the `.dds` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Authored lower mip levels (mip 1, mip 2, ...) decoded directly from the
+    /// `.dds` file. Empty when the texture has only one mip or was synthesized
+    /// on the CPU.
+    pub mips: Vec<Vec<u8>>,
+}
+
+impl Decoded {
+    /// Creates a single-mip decoded image with no authored lower mips.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            mips: Vec::new(),
+        }
+    }
+
+    /// Total number of mip levels held by this decoded image (at least 1).
+    pub fn mip_count(&self) -> u32 {
+        1 + self.mips.len() as u32
+    }
+
+    /// Returns a contiguous RGBA8 buffer containing mip 0 followed by all
+    /// authored lower mip levels, along with the total mip count.
+    pub fn mip_chain_bytes(&self) -> (Vec<u8>, u32) {
+        let total: usize = self.rgba.len() + self.mips.iter().map(Vec::len).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.rgba);
+        for level in &self.mips {
+            out.extend_from_slice(level);
+        }
+        (out, self.mip_count())
+    }
 }
 
 /// GPU-native block-compressed texture format read directly from a `.dds` file
@@ -174,9 +208,15 @@ pub fn format(bytes: &[u8]) -> Result<String, String> {
     if fourcc == *b"DX10" {
         let dxgi = u32_at(128).ok_or("DX10 header is short")?;
         let kind = match dxgi {
+            28 | 29 | 87 | 88 | 91 | 93 => "uncompressed 32-bit",
+            49 | 85 | 86 | 115 => "uncompressed 16-bit",
+            61 | 65 => "uncompressed 8-bit",
             71 | 72 => "BC1/DXT1",
+            74 | 75 => "BC2/DXT3",
             77 | 78 => "BC3/DXT5",
-            87 | 88 | 91 | 93 => "uncompressed",
+            80 | 81 => "BC4/ATI1",
+            83 | 84 => "BC5/ATI2",
+            98 | 99 => "BC7",
             _ => "not read",
         };
         return Ok(format!("DXGI {dxgi} ({kind})"));
@@ -198,12 +238,41 @@ pub fn capped_size(width: u32, height: u32, max: u32) -> (u32, u32) {
     (width, height)
 }
 
-/// `decoded` halved until neither side is over `max`, each pixel the mean
-/// of the ones it covers. The readers take a texture's first mip only, so a
-/// cap here bounds what a whole area costs without loading mips nobody
-/// would see; a texture already within `max` comes back as it is.
+/// `decoded` halved until neither side is over `max`. When authored lower mip
+/// levels are already present, those levels are stepped through directly
+/// instead of averaging on the CPU; otherwise each pixel is the mean of the
+/// 2×2 block it covers. A texture already within `max` comes back unchanged.
 pub fn capped(decoded: &Decoded, max: u32) -> Decoded {
     let (width, height) = capped_size(decoded.width, decoded.height, max);
+    if (decoded.width, decoded.height) == (width, height) {
+        return decoded.clone();
+    }
+    let mut cur_w = decoded.width;
+    let mut cur_h = decoded.height;
+    let mut mip_idx = 0usize;
+    while (cur_w, cur_h) != (width, height) && mip_idx < decoded.mips.len() {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let expected = next_w as usize * next_h as usize * 4;
+        if decoded.mips[mip_idx].len() != expected {
+            break;
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        mip_idx += 1;
+    }
+    if mip_idx > 0 {
+        let mut out = Decoded {
+            width: cur_w,
+            height: cur_h,
+            rgba: decoded.mips[mip_idx - 1].clone(),
+            mips: decoded.mips[mip_idx..].to_vec(),
+        };
+        while (out.width, out.height) != (width, height) {
+            out = halve(&out);
+        }
+        return out;
+    }
     let mut out = decoded.clone();
     while (out.width, out.height) != (width, height) {
         out = halve(&out);
@@ -263,44 +332,107 @@ fn halve(src: &Decoded) -> Decoded {
         width,
         height,
         rgba,
+        mips: Vec::new(),
     }
 }
 
-/// The pixels of a `.dds` file, its first face and first mip.
+/// The pixels of a `.dds` file, its first face and full authored mip chain.
 pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
     read_face(bytes, 0)
 }
 
-/// Reads the first face of a `.dds` file at a mip level whose width and height
-/// fit within `max_side`, avoiding decoding and downscaling higher-resolution
-/// mips when the file already carries a mip chain.
+/// Reads the first face of a `.dds` file starting at a mip level whose width
+/// and height fit within `max_side`, preserving all remaining authored lower
+/// mip levels.
 pub fn read_capped(bytes: &[u8], max_side: u32) -> Result<Decoded, String> {
+    read_mip_capped(bytes, 0, max_side)
+}
+
+/// Reads a specific mip level of the first face of a `.dds` file along with
+/// any remaining authored lower mip levels. When the file carries fewer mip
+/// levels than `mip + 1`, the highest available mip is halved until the
+/// requested level's resolution is reached.
+pub fn read_mip(bytes: &[u8], mip: u32) -> Result<Decoded, String> {
+    read_mip_capped(bytes, mip, u32::MAX)
+}
+
+/// Reads the first face of a `.dds` file starting at the first mip level
+/// `>= min_mip` whose width and height fit within `max_side`, preserving all
+/// remaining authored lower mip levels. When the file has fewer mips than
+/// `min_mip + 1`, mip 0 is halved down to match `min_mip` and then capped at
+/// `max_side`.
+pub fn read_mip_capped(bytes: &[u8], min_mip: u32, max_side: u32) -> Result<Decoded, String> {
     let (width, height) = size(bytes)?;
     let max_side = max_side.max(1);
-    if width <= max_side && height <= max_side {
+    if min_mip == 0 && width <= max_side && height <= max_side {
         return read_face(bytes, 0);
     }
     let layout = Layout::read(bytes)?;
-    let mips = u32_at(bytes, 28).unwrap_or(1).max(1);
+    let total_mips = u32_at(bytes, 28).unwrap_or(1).max(1);
     let mut offset = layout.data_at;
-    for level in 0..mips {
+    for level in 0..total_mips {
         let mw = (width >> level).max(1);
         let mh = (height >> level).max(1);
         let lbytes = layout.level_bytes(mw, mh);
         let Some(slice) = bytes.get(offset..offset + lbytes) else {
             break;
         };
-        if mw <= max_side && mh <= max_side {
+        if level >= min_mip && mw <= max_side && mh <= max_side {
+            let rgba = layout.decode(slice, mw, mh)?;
+            let mips = decode_tail_mips(
+                &layout,
+                bytes,
+                offset + lbytes,
+                mw,
+                mh,
+                total_mips.saturating_sub(level + 1),
+            );
             return Ok(Decoded {
                 width: mw,
                 height: mh,
-                rgba: layout.decode(slice, mw, mh)?,
+                rgba,
+                mips,
             });
         }
         offset += lbytes;
     }
-    let decoded = read_face(bytes, 0)?;
+    let mut decoded = read_face(bytes, 0)?;
+    for _ in 0..min_mip {
+        if decoded.width == 1 && decoded.height == 1 {
+            break;
+        }
+        let target_side = (decoded.width.max(decoded.height) / 2).max(1);
+        decoded = capped(&decoded, target_side);
+    }
     Ok(capped(&decoded, max_side))
+}
+
+fn decode_tail_mips(
+    layout: &Layout,
+    bytes: &[u8],
+    mut offset: usize,
+    mut mw: u32,
+    mut mh: u32,
+    remaining: u32,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for _ in 0..remaining {
+        if mw == 1 && mh == 1 {
+            break;
+        }
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+        let lbytes = layout.level_bytes(mw, mh);
+        let Some(slice) = bytes.get(offset..offset + lbytes) else {
+            break;
+        };
+        let Ok(level_rgba) = layout.decode(slice, mw, mh) else {
+            break;
+        };
+        out.push(level_rgba);
+        offset += lbytes;
+    }
+    out
 }
 
 /// The cubemap flag in a header's `caps2` word.
@@ -380,11 +512,22 @@ pub fn read_face(bytes: &[u8], face: u32) -> Result<Decoded, String> {
         .map(|level| layout.level_bytes((width >> level).max(1), (height >> level).max(1)))
         .sum();
     let at = layout.data_at + face as usize * stride;
+    let level0_bytes = layout.level_bytes(width, height);
     let data = bytes.get(at..).ok_or("DDS has no pixel data")?;
+    let rgba = layout.decode(data, width, height)?;
+    let tail = decode_tail_mips(
+        &layout,
+        bytes,
+        at + level0_bytes,
+        width,
+        height,
+        mips.saturating_sub(1),
+    );
     Ok(Decoded {
         width,
         height,
-        rgba: layout.decode(data, width, height)?,
+        rgba,
+        mips: tail,
     })
 }
 
@@ -398,6 +541,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 /// header.
 struct Layout {
     format: Format,
+    pf_flags: u32,
     bits: u32,
     masks: [u32; 4],
     data_at: usize,
@@ -417,6 +561,7 @@ impl Layout {
         };
         Ok(Layout {
             format,
+            pf_flags: u32_at(bytes, 80).unwrap_or(0),
             bits: u32_at(bytes, 88).unwrap_or(0),
             masks: [
                 u32_at(bytes, 92).unwrap_or(0),
@@ -432,30 +577,85 @@ impl Layout {
     /// is a whole block across, so a level under four texels still takes one.
     fn level_bytes(&self, width: u32, height: u32) -> usize {
         let block = match self.format {
-            Format::FourCC(f) if f == *b"DXT1" => Some(8),
-            Format::FourCC(f) if f == *b"DXT5" => Some(16),
-            Format::Dxgi(71 | 72) => Some(8),
-            Format::Dxgi(77 | 78) => Some(16),
+            Format::FourCC(f) if f == *b"DXT1" || f == *b"ATI1" || f == *b"BC4U" || f == *b"BC4S" => {
+                Some(8)
+            }
+            Format::FourCC(f)
+                if f == *b"DXT3"
+                    || f == *b"DXT5"
+                    || f == *b"ATI2"
+                    || f == *b"BC5U"
+                    || f == *b"BC5S" =>
+            {
+                Some(16)
+            }
+            Format::Dxgi(71 | 72 | 80 | 81) => Some(8),
+            Format::Dxgi(74 | 75 | 77 | 78 | 83 | 84 | 98 | 99) => Some(16),
             _ => None,
         };
         match block {
             Some(bytes) => {
                 width.div_ceil(4).max(1) as usize * height.div_ceil(4).max(1) as usize * bytes
             }
-            None => width as usize * height as usize * (self.bits as usize / 8).max(1),
+            None => {
+                let bpp = match self.format {
+                    Format::Dxgi(61 | 65) => 1,
+                    Format::Dxgi(49 | 85 | 86 | 115) => 2,
+                    Format::Dxgi(28 | 29 | 87 | 88 | 91 | 93) => 4,
+                    _ => (self.bits as usize / 8).max(1),
+                };
+                width as usize * height as usize * bpp
+            }
         }
     }
 
     fn decode(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
         match self.format {
             Format::FourCC(f) if f == *b"DXT1" => compressed(Kind::Dxt1, data, width, height),
+            Format::FourCC(f) if f == *b"DXT3" => compressed(Kind::Dxt3, data, width, height),
             Format::FourCC(f) if f == *b"DXT5" => compressed(Kind::Dxt5, data, width, height),
-            Format::FourCC(f) if f == [0, 0, 0, 0] && self.bits == 32 => {
-                uncompressed(data, width, height, self.masks)
+            Format::FourCC(f) if f == *b"ATI1" || f == *b"BC4U" => {
+                compressed(Kind::Bc4Unorm, data, width, height)
             }
+            Format::FourCC(f) if f == *b"BC4S" => compressed(Kind::Bc4Snorm, data, width, height),
+            Format::FourCC(f) if f == *b"ATI2" || f == *b"BC5U" => {
+                compressed(Kind::Bc5Unorm, data, width, height)
+            }
+            Format::FourCC(f) if f == *b"BC5S" => compressed(Kind::Bc5Snorm, data, width, height),
+            Format::FourCC(f) if f == [0, 0, 0, 0] => match self.bits {
+                8 => uncompressed_8(data, width, height, self.pf_flags, self.masks),
+                16 => uncompressed_16(data, width, height, self.pf_flags, self.masks),
+                24 => uncompressed_24(data, width, height, self.masks),
+                32 => uncompressed(data, width, height, self.masks),
+                other => Err(format!("DDS uncompressed {other}-bit is not read")),
+            },
             Format::Dxgi(71 | 72) => compressed(Kind::Dxt1, data, width, height),
+            Format::Dxgi(74 | 75) => compressed(Kind::Dxt3, data, width, height),
             Format::Dxgi(77 | 78) => compressed(Kind::Dxt5, data, width, height),
-            Format::Dxgi(87 | 88 | 91 | 93) => uncompressed(data, width, height, self.masks),
+            Format::Dxgi(80) => compressed(Kind::Bc4Unorm, data, width, height),
+            Format::Dxgi(81) => compressed(Kind::Bc4Snorm, data, width, height),
+            Format::Dxgi(83) => compressed(Kind::Bc5Unorm, data, width, height),
+            Format::Dxgi(84) => compressed(Kind::Bc5Snorm, data, width, height),
+            Format::Dxgi(98 | 99) => compressed(Kind::Bc7, data, width, height),
+            Format::Dxgi(28 | 29) => {
+                uncompressed(data, width, height, [0x0000_00ff, 0x0000_ff00, 0x00ff_0000, 0xff00_0000])
+            }
+            Format::Dxgi(87 | 91) => {
+                uncompressed(data, width, height, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000])
+            }
+            Format::Dxgi(88 | 93) => {
+                uncompressed(data, width, height, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0])
+            }
+            Format::Dxgi(49) => uncompressed_16(data, width, height, 0, [0x00ff, 0xff00, 0, 0]),
+            Format::Dxgi(85) => uncompressed_16(data, width, height, 0, [0xf800, 0x07e0, 0x001f, 0]),
+            Format::Dxgi(86) => {
+                uncompressed_16(data, width, height, 0, [0x7c00, 0x03e0, 0x001f, 0x8000])
+            }
+            Format::Dxgi(115) => {
+                uncompressed_16(data, width, height, 0, [0x0f00, 0x00f0, 0x000f, 0xf000])
+            }
+            Format::Dxgi(61) => uncompressed_8(data, width, height, 0, [0xff, 0, 0, 0]),
+            Format::Dxgi(65) => uncompressed_8(data, width, height, 0x2, [0, 0, 0, 0xff]),
             Format::Dxgi(other) => Err(format!("DDS format DXGI {other} is not read")),
             Format::FourCC(f) => Err(format!(
                 "DDS format {} is not read",
@@ -470,15 +670,19 @@ impl Layout {
 /// (`GlossMap`, where white is polished) becomes `255 - gloss` in green
 /// with no metal in blue. The red channel keeps the gloss.
 pub fn roughness_from_gloss(gloss: &Decoded) -> Decoded {
-    let mut rgba = Vec::with_capacity(gloss.rgba.len());
-    for pixel in gloss.rgba.as_chunks::<4>().0 {
-        let shine = pixel[0];
-        rgba.extend_from_slice(&[shine, 255 - shine, 0, 255]);
-    }
+    let convert = |src: &[u8]| {
+        let mut rgba = Vec::with_capacity(src.len());
+        for pixel in src.as_chunks::<4>().0 {
+            let shine = pixel[0];
+            rgba.extend_from_slice(&[shine, 255 - shine, 0, 255]);
+        }
+        rgba
+    };
     Decoded {
         width: gloss.width,
         height: gloss.height,
-        rgba,
+        rgba: convert(&gloss.rgba),
+        mips: gloss.mips.iter().map(|m| convert(m)).collect(),
     }
 }
 
@@ -498,39 +702,43 @@ pub fn metallic_roughness_from_gloss(
     let pixels = gloss.rgba.as_chunks::<4>().0;
     let has_alpha_gloss = pixels.iter().any(|p| p[3] < 255);
     let refl_scale = reflection_intensity.clamp(0.25, 1.5);
-    let mut rgba = Vec::with_capacity(gloss.rgba.len());
-    for pixel in pixels {
-        let spec_luma = (0.299 * f32::from(pixel[0])
-            + 0.587 * f32::from(pixel[1])
-            + 0.114 * f32::from(pixel[2]))
-            / 255.0;
-        let gloss_val = if has_alpha_gloss {
-            f32::from(pixel[3]) / 255.0
-        } else {
-            spec_luma
-        };
-        // Map SWTOR gloss (0..1) into Bevy's perceptual roughness range so
-        // zero gloss is fully rough (1.0) and polished metal catches crisp
-        // highlights without turning matte trims into wet mirrors.
-        let roughness = (1.0 - gloss_val * 0.85).clamp(0.15, 1.0);
-        let metallic = if uses_reflection {
-            // Only the shinier specular regions of reflective materials act as
-            // brushed/polished metal; dark seams stay dielectric.
-            ((spec_luma - 0.08).max(0.0) * 1.45 * refl_scale).clamp(0.0, 0.88)
-        } else {
-            0.0
-        };
-        rgba.extend_from_slice(&[
-            pixel[0],
-            (roughness * 255.0).round() as u8,
-            (metallic * 255.0).round() as u8,
-            255,
-        ]);
-    }
+    let convert = |src: &[u8]| {
+        let mut rgba = Vec::with_capacity(src.len());
+        for pixel in src.as_chunks::<4>().0 {
+            let spec_luma = (0.299 * f32::from(pixel[0])
+                + 0.587 * f32::from(pixel[1])
+                + 0.114 * f32::from(pixel[2]))
+                / 255.0;
+            let gloss_val = if has_alpha_gloss {
+                f32::from(pixel[3]) / 255.0
+            } else {
+                spec_luma
+            };
+            // Map SWTOR gloss (0..1) into Bevy's perceptual roughness range so
+            // zero gloss is fully rough (1.0) and polished metal catches crisp
+            // highlights without turning matte trims into wet mirrors.
+            let roughness = (1.0 - gloss_val * 0.85).clamp(0.15, 1.0);
+            let metallic = if uses_reflection {
+                // Only the shinier specular regions of reflective materials act as
+                // brushed/polished metal; dark seams stay dielectric.
+                ((spec_luma - 0.08).max(0.0) * 1.45 * refl_scale).clamp(0.0, 0.88)
+            } else {
+                0.0
+            };
+            rgba.extend_from_slice(&[
+                pixel[0],
+                (roughness * 255.0).round() as u8,
+                (metallic * 255.0).round() as u8,
+                255,
+            ]);
+        }
+        rgba
+    };
     Decoded {
         width: gloss.width,
         height: gloss.height,
-        rgba,
+        rgba: convert(&gloss.rgba),
+        mips: gloss.mips.iter().map(|m| convert(m)).collect(),
     }
 }
 
@@ -582,6 +790,7 @@ pub fn emissive_from_mask(diffuse: &Decoded, rotation: &Decoded) -> Option<Decod
         width: diffuse.width,
         height: diffuse.height,
         rgba,
+        mips: Vec::new(),
     })
 }
 
@@ -593,22 +802,26 @@ pub fn emissive_from_mask(diffuse: &Decoded, rotation: &Decoded) -> Option<Decod
 /// [verify] the channel assignment, which comes from the `.mat` reader's
 /// notes on KJK's packed layout.
 pub fn unpacked_normal(packed: &Decoded) -> Decoded {
-    let mut rgba = Vec::with_capacity(packed.rgba.len());
-    for pixel in packed.rgba.as_chunks::<4>().0 {
-        let x = f32::from(pixel[3]) / 127.5 - 1.0;
-        let y = -(f32::from(pixel[1]) / 127.5 - 1.0);
-        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-        rgba.extend_from_slice(&[
-            ((x * 0.5 + 0.5) * 255.0).round() as u8,
-            ((y * 0.5 + 0.5) * 255.0).round() as u8,
-            ((z * 0.5 + 0.5) * 255.0).round() as u8,
-            255,
-        ]);
-    }
+    let unpack = |src: &[u8]| {
+        let mut rgba = Vec::with_capacity(src.len());
+        for pixel in src.as_chunks::<4>().0 {
+            let x = f32::from(pixel[3]) / 127.5 - 1.0;
+            let y = -(f32::from(pixel[1]) / 127.5 - 1.0);
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            rgba.extend_from_slice(&[
+                ((x * 0.5 + 0.5) * 255.0).round() as u8,
+                ((y * 0.5 + 0.5) * 255.0).round() as u8,
+                ((z * 0.5 + 0.5) * 255.0).round() as u8,
+                255,
+            ]);
+        }
+        rgba
+    };
     Decoded {
         width: packed.width,
         height: packed.height,
-        rgba,
+        rgba: unpack(&packed.rgba),
+        mips: packed.mips.iter().map(|m| unpack(m)).collect(),
     }
 }
 
@@ -631,24 +844,80 @@ pub fn unpacked_normal(packed: &Decoded) -> Decoded {
 /// selects the opaque surface and `1` selects `BsdfTransparent`, so opacity is
 /// `1 - red` (`255 - alpha[0]`).
 ///
-/// `None` when the two are not the same size, rather than guessing a fit.
+/// Returns `None` only when either texture is empty or truncated. When the two
+/// textures differ in resolution, `opacity` is bilinearly resampled at each
+/// diffuse texel's normalised UV coordinate so mismatched diffuse and rotation
+/// maps still keep their cut-out opacity.
 pub fn with_opacity(diffuse: &Decoded, opacity: &Decoded) -> Option<Decoded> {
-    if (diffuse.width, diffuse.height) != (opacity.width, opacity.height) {
+    if diffuse.width == 0 || diffuse.height == 0 || opacity.width == 0 || opacity.height == 0 {
+        return None;
+    }
+    let diff_bytes = (diffuse.width as usize) * (diffuse.height as usize) * 4;
+    let op_bytes = (opacity.width as usize) * (opacity.height as usize) * 4;
+    if diffuse.rgba.len() < diff_bytes || opacity.rgba.len() < op_bytes {
         return None;
     }
     let mut rgba = diffuse.rgba.clone();
-    for (pixel, alpha) in rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(opacity.rgba.as_chunks::<4>().0)
+    if (diffuse.width, diffuse.height) == (opacity.width, opacity.height) {
+        for (pixel, alpha) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(opacity.rgba.as_chunks::<4>().0)
+        {
+            pixel[3] = 255 - alpha[0];
+        }
+    } else {
+        let (ow, oh) = (opacity.width as usize, opacity.height as usize);
+        let red_at = |x: usize, y: usize| f32::from(opacity.rgba[(y * ow + x) * 4]);
+        for y in 0..diffuse.height {
+            let v = (y as f32 + 0.5) / diffuse.height as f32;
+            let fy = (v * oh as f32 - 0.5).clamp(0.0, (oh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(oh - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..diffuse.width {
+                let u = (x as f32 + 0.5) / diffuse.width as f32;
+                let fx = (u * ow as f32 - 0.5).clamp(0.0, (ow - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(ow - 1);
+                let tx = fx - x0 as f32;
+                let top = red_at(x0, y0) * (1.0 - tx) + red_at(x1, y0) * tx;
+                let bottom = red_at(x0, y1) * (1.0 - tx) + red_at(x1, y1) * tx;
+                let red = (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8;
+                let at = ((y * diffuse.width + x) * 4) as usize;
+                rgba[at + 3] = 255 - red;
+            }
+        }
+    }
+    let mut mips = Vec::new();
+    if (diffuse.width, diffuse.height) == (opacity.width, opacity.height)
+        && !diffuse.mips.is_empty()
+        && diffuse.mips.len() == opacity.mips.len()
+        && diffuse
+            .mips
+            .iter()
+            .zip(opacity.mips.iter())
+            .all(|(dm, om)| dm.len() == om.len())
     {
-        pixel[3] = 255 - alpha[0];
+        for (dm, om) in diffuse.mips.iter().zip(opacity.mips.iter()) {
+            let mut m = dm.clone();
+            for (pixel, alpha) in m
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(om.as_chunks::<4>().0)
+            {
+                pixel[3] = 255 - alpha[0];
+            }
+            mips.push(m);
+        }
     }
     Some(Decoded {
         width: diffuse.width,
         height: diffuse.height,
         rgba,
+        mips,
     })
 }
 
@@ -661,16 +930,22 @@ enum Format {
 #[derive(Clone, Copy)]
 enum Kind {
     Dxt1,
+    Dxt3,
     Dxt5,
+    Bc4Unorm,
+    Bc4Snorm,
+    Bc5Unorm,
+    Bc5Snorm,
+    Bc7,
 }
 
 /// Blocks are four by four; a texture's last blocks are padded out.
 fn compressed(kind: Kind, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let (w, h) = (width as usize, height as usize);
     let mut out = vec![0u8; w * h * 4];
-    let (block, step) = match kind {
-        Kind::Dxt1 => (8, 8),
-        Kind::Dxt5 => (16, 16),
+    let block = match kind {
+        Kind::Dxt1 | Kind::Bc4Unorm | Kind::Bc4Snorm => 8,
+        Kind::Dxt3 | Kind::Dxt5 | Kind::Bc5Unorm | Kind::Bc5Snorm | Kind::Bc7 => 16,
     };
     let blocks = w.div_ceil(4) * h.div_ceil(4);
     if data.len() < blocks * block {
@@ -683,16 +958,58 @@ fn compressed(kind: Kind, data: &[u8], width: u32, height: u32) -> Result<Vec<u8
     let mut at = 0;
     for by in 0..h.div_ceil(4) {
         for bx in 0..w.div_ceil(4) {
-            let alphas = match kind {
-                Kind::Dxt1 => [255u8; 16],
-                Kind::Dxt5 => alpha_block(&data[at..at + 8]),
-            };
-            let colour_at = match kind {
-                Kind::Dxt1 => at,
-                Kind::Dxt5 => at + 8,
-            };
-            let mut colours = [0u8; 64];
-            colour_block(&data[colour_at..colour_at + 8], &mut colours);
+            let mut pixels = [0u8; 64];
+            match kind {
+                Kind::Dxt1 => {
+                    colour_block(&data[at..at + 8], true, &mut pixels);
+                }
+                Kind::Dxt3 => {
+                    let alphas = dxt3_alpha_block(&data[at..at + 8]);
+                    colour_block(&data[at + 8..at + 16], false, &mut pixels);
+                    for i in 0..16 {
+                        pixels[i * 4 + 3] = alphas[i];
+                    }
+                }
+                Kind::Dxt5 => {
+                    let alphas = alpha_block(&data[at..at + 8]);
+                    colour_block(&data[at + 8..at + 16], false, &mut pixels);
+                    for i in 0..16 {
+                        pixels[i * 4 + 3] = alphas[i];
+                    }
+                }
+                Kind::Bc4Unorm => {
+                    let reds = alpha_block(&data[at..at + 8]);
+                    for i in 0..16 {
+                        let r = reds[i];
+                        pixels[i * 4..i * 4 + 4].copy_from_slice(&[r, r, r, 255]);
+                    }
+                }
+                Kind::Bc4Snorm => {
+                    let reds = signed_alpha_block(&data[at..at + 8]);
+                    for i in 0..16 {
+                        let r = reds[i];
+                        pixels[i * 4..i * 4 + 4].copy_from_slice(&[r, r, r, 255]);
+                    }
+                }
+                Kind::Bc5Unorm => {
+                    let reds = alpha_block(&data[at..at + 8]);
+                    let greens = alpha_block(&data[at + 8..at + 16]);
+                    for i in 0..16 {
+                        pixels[i * 4..i * 4 + 4].copy_from_slice(&[reds[i], greens[i], 0, 255]);
+                    }
+                }
+                Kind::Bc5Snorm => {
+                    let reds = signed_alpha_block(&data[at..at + 8]);
+                    let greens = signed_alpha_block(&data[at + 8..at + 16]);
+                    for i in 0..16 {
+                        pixels[i * 4..i * 4 + 4].copy_from_slice(&[reds[i], greens[i], 0, 255]);
+                    }
+                }
+                Kind::Bc7 => {
+                    let blk: &[u8; 16] = data[at..at + 16].try_into().unwrap();
+                    dds_bc7::decode_block(blk, &mut pixels);
+                }
+            }
             for y in 0..4 {
                 for x in 0..4 {
                     let (px, py) = (bx * 4 + x, by * 4 + y);
@@ -701,21 +1018,16 @@ fn compressed(kind: Kind, data: &[u8], width: u32, height: u32) -> Result<Vec<u8
                     }
                     let i = y * 4 + x;
                     let o = (py * w + px) * 4;
-                    out[o..o + 4].copy_from_slice(&[
-                        colours[i * 4],
-                        colours[i * 4 + 1],
-                        colours[i * 4 + 2],
-                        alphas[i],
-                    ]);
+                    out[o..o + 4].copy_from_slice(&pixels[i * 4..i * 4 + 4]);
                 }
             }
-            at += step;
+            at += block;
         }
     }
     Ok(out)
 }
 
-fn colour_block(block: &[u8], out: &mut [u8; 64]) {
+fn colour_block(block: &[u8], punchthrough: bool, out: &mut [u8; 64]) {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     let mut table = [[0u8; 4]; 4];
@@ -724,7 +1036,7 @@ fn colour_block(block: &[u8], out: &mut [u8; 64]) {
     let [a, b] = [table[0], table[1]];
     let third = |x: u8, y: u8| ((2 * x as u16 + y as u16) / 3) as u8;
     let half = |x: u8, y: u8| ((x as u16 + y as u16) / 2) as u8;
-    if c0 > c1 {
+    if !punchthrough || c0 > c1 {
         table[2] = [third(a[0], b[0]), third(a[1], b[1]), third(a[2], b[2]), 255];
         table[3] = [third(b[0], a[0]), third(b[1], a[1]), third(b[2], a[2]), 255];
     } else {
@@ -736,6 +1048,45 @@ fn colour_block(block: &[u8], out: &mut [u8; 64]) {
         let index = ((bits >> (i * 2)) & 3) as usize;
         out[i * 4..i * 4 + 4].copy_from_slice(&table[index]);
     }
+}
+
+fn dxt3_alpha_block(block: &[u8]) -> [u8; 16] {
+    let bits = u64::from_le_bytes(block[..8].try_into().unwrap());
+    let mut out = [0u8; 16];
+    for (i, alpha) in out.iter_mut().enumerate() {
+        let a4 = ((bits >> (i * 4)) & 0x0f) as u8;
+        *alpha = (a4 << 4) | a4;
+    }
+    out
+}
+
+fn signed_alpha_block(block: &[u8]) -> [u8; 16] {
+    let a0 = (block[0] as i8).max(-127) as i16;
+    let a1 = (block[1] as i8).max(-127) as i16;
+    let mut table = [0i16; 8];
+    table[0] = a0;
+    table[1] = a1;
+    if a0 > a1 {
+        for i in 0..6 {
+            table[2 + i] = ((6 - i as i16) * a0 + (1 + i as i16) * a1) / 7;
+        }
+    } else {
+        for i in 0..4 {
+            table[2 + i] = ((4 - i as i16) * a0 + (1 + i as i16) * a1) / 5;
+        }
+        table[6] = -127;
+        table[7] = 127;
+    }
+    let mut bits = 0u64;
+    for (i, byte) in block[2..8].iter().enumerate() {
+        bits |= (*byte as u64) << (i * 8);
+    }
+    let mut out = [0u8; 16];
+    for (i, val) in out.iter_mut().enumerate() {
+        let s = table[((bits >> (i * 3)) & 7) as usize];
+        *val = (((s as f32 / 127.0) * 127.5 + 127.5).round().clamp(0.0, 255.0)) as u8;
+    }
+    out
 }
 
 fn alpha_block(block: &[u8]) -> [u8; 16] {
@@ -778,6 +1129,95 @@ fn expand565(c: u16) -> [u8; 4] {
     ]
 }
 
+#[inline]
+fn unpack_masked(value: u32, masks: [u32; 4], luminance: bool) -> [u8; 4] {
+    let mut rgba = [0u8, 0, 0, 255];
+    for (c, mask) in masks.iter().enumerate() {
+        if *mask == 0 {
+            continue;
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        let channel = (value & mask) >> shift;
+        rgba[c] = ((channel * 255 + max / 2) / max) as u8;
+    }
+    if luminance && masks[1] == 0 && masks[2] == 0 {
+        rgba[1] = rgba[0];
+        rgba[2] = rgba[0];
+    }
+    rgba
+}
+
+/// Uncompressed 8-bit colour (L8, A8, or R8).
+fn uncompressed_8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    pf_flags: u32,
+    masks: [u32; 4],
+) -> Result<Vec<u8>, String> {
+    let count = width as usize * height as usize;
+    if data.len() < count {
+        return Err("DDS holds less colour than its size says".into());
+    }
+    let is_luminance = (pf_flags & 0x20000) != 0;
+    let is_alpha_only = (pf_flags & 0x2) != 0 && masks[0] == 0 && masks[1] == 0 && masks[2] == 0;
+    let mut out = Vec::with_capacity(count * 4);
+    for &byte in data.iter().take(count) {
+        let rgba = if is_alpha_only {
+            [255, 255, 255, byte]
+        } else if masks == [0; 4] {
+            [byte, byte, byte, 255]
+        } else {
+            unpack_masked(u32::from(byte), masks, is_luminance)
+        };
+        out.extend_from_slice(&rgba);
+    }
+    Ok(out)
+}
+
+/// Uncompressed 16-bit colour (R5G6B5, A1R5G5B5, A4R4G4B4, A8L8, R8G8, etc.).
+fn uncompressed_16(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    pf_flags: u32,
+    masks: [u32; 4],
+) -> Result<Vec<u8>, String> {
+    let count = width as usize * height as usize;
+    if data.len() < count * 2 {
+        return Err("DDS holds less colour than its size says".into());
+    }
+    let is_luminance = (pf_flags & 0x20000) != 0;
+    let mut out = Vec::with_capacity(count * 4);
+    let (pixels, _) = data.as_chunks::<2>();
+    for pixel in pixels.iter().take(count) {
+        let value = u32::from(u16::from_le_bytes(*pixel));
+        out.extend_from_slice(&unpack_masked(value, masks, is_luminance));
+    }
+    Ok(out)
+}
+
+/// Uncompressed 24-bit colour (RGB888 / BGR888).
+fn uncompressed_24(data: &[u8], width: u32, height: u32, masks: [u32; 4]) -> Result<Vec<u8>, String> {
+    let count = width as usize * height as usize;
+    if data.len() < count * 3 {
+        return Err("DDS holds less colour than its size says".into());
+    }
+    let masks = if masks == [0; 4] {
+        [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0]
+    } else {
+        masks
+    };
+    let mut out = Vec::with_capacity(count * 4);
+    let (pixels, _) = data.as_chunks::<3>();
+    for pixel in pixels.iter().take(count) {
+        let value = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]);
+        out.extend_from_slice(&unpack_masked(value, masks, false));
+    }
+    Ok(out)
+}
+
 /// Uncompressed 32-bit colour, its channels taken from the header's masks.
 fn uncompressed(data: &[u8], width: u32, height: u32, masks: [u32; 4]) -> Result<Vec<u8>, String> {
     let count = width as usize * height as usize;
@@ -788,17 +1228,7 @@ fn uncompressed(data: &[u8], width: u32, height: u32, masks: [u32; 4]) -> Result
     let (pixels, _) = data.as_chunks::<4>();
     for pixel in pixels.iter().take(count) {
         let value = u32::from_le_bytes(*pixel);
-        let mut rgba = [255u8; 4];
-        for (c, mask) in masks.iter().enumerate() {
-            if *mask == 0 {
-                continue;
-            }
-            let shift = mask.trailing_zeros();
-            let max = mask >> shift;
-            let channel = (value & mask) >> shift;
-            rgba[c] = ((channel * 255) / max) as u8;
-        }
-        out.extend_from_slice(&rgba);
+        out.extend_from_slice(&unpack_masked(value, masks, false));
     }
     Ok(out)
 }
@@ -910,9 +1340,9 @@ mod tests {
 
     #[test]
     fn a_format_it_cannot_read_says_so() {
-        let file = header(4, 4, b"ATI2", 0, [0; 4]);
+        let file = header(4, 4, b"XYZW", 0, [0; 4]);
         let error = read(&file).unwrap_err();
-        assert!(error.contains("ATI2"), "{error}");
+        assert!(error.contains("XYZW"), "{error}");
     }
 
     #[test]
@@ -940,21 +1370,17 @@ mod tests {
         assert_eq!(capped_size(0, 0, 512), (1, 1));
 
         // 4×4 of one value halves to 2×2 of the same value.
-        let flat = Decoded {
-            width: 4,
-            height: 4,
-            rgba: [40, 80, 120, 255].repeat(16),
-        };
+        let flat = Decoded::new(4, 4, [40, 80, 120, 255].repeat(16));
         let out = capped(&flat, 2);
         assert_eq!((out.width, out.height), (2, 2));
         assert_eq!(out.rgba, [40, 80, 120, 255].repeat(4));
 
         // A mean: two dark and two bright pixels become their average.
-        let mixed = Decoded {
-            width: 2,
-            height: 2,
-            rgba: vec![0, 0, 0, 255, 100, 0, 0, 255, 0, 0, 0, 255, 200, 0, 0, 255],
-        };
+        let mixed = Decoded::new(
+            2,
+            2,
+            vec![0, 0, 0, 255, 100, 0, 0, 255, 0, 0, 0, 255, 200, 0, 0, 255],
+        );
         let out = capped(&mixed, 1);
         assert_eq!((out.width, out.height), (1, 1));
         assert_eq!(out.rgba[0], 75);
@@ -968,11 +1394,7 @@ mod tests {
 
     #[test]
     fn a_spent_budget_shrinks_a_texture_rather_than_dropping_it() {
-        let texture = Decoded {
-            width: 4,
-            height: 4,
-            rgba: [10, 20, 30, 255].repeat(16),
-        };
+        let texture = Decoded::new(4, 4, [10, 20, 30, 255].repeat(16));
         // Room for four texels: one halving is enough.
         let fitted = shrink_to_fit(&texture, 0, 4);
         assert_eq!((fitted.width, fitted.height), (2, 2));
@@ -992,11 +1414,7 @@ mod tests {
     }
 
     fn pixel(rgba: [u8; 4]) -> Decoded {
-        Decoded {
-            width: 1,
-            height: 1,
-            rgba: rgba.to_vec(),
-        }
+        Decoded::new(1, 1, rgba.to_vec())
     }
 
     #[test]
@@ -1009,25 +1427,58 @@ mod tests {
 
     #[test]
     fn opacity_comes_from_the_rotation_maps_red() {
-        let diffuse = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![10, 20, 30, 255, 40, 50, 60, 255],
-        };
-        let opacity = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![0, 9, 9, 255, 255, 9, 9, 255],
-        };
+        let diffuse = Decoded::new(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+        let opacity = Decoded::new(2, 1, vec![0, 9, 9, 255, 255, 9, 9, 255]);
         let out = with_opacity(&diffuse, &opacity).unwrap();
         assert_eq!(&out.rgba[..4], &[10, 20, 30, 255], "red 0 stays opaque");
         assert_eq!(&out.rgba[4..], &[40, 50, 60, 0], "red 255 sees through");
 
         let half = pixel([0, 0, 0, 255]);
-        assert!(
-            with_opacity(&diffuse, &half).is_none(),
-            "a size mismatch is refused, not fitted"
-        );
+        let resampled = with_opacity(&diffuse, &half).unwrap();
+        assert_eq!((resampled.width, resampled.height), (2, 1));
+        assert_eq!(&resampled.rgba[..4], &[10, 20, 30, 255]);
+        assert_eq!(&resampled.rgba[4..], &[40, 50, 60, 255]);
+
+        let half_transparent = pixel([255, 0, 0, 255]);
+        let resampled_clear = with_opacity(&diffuse, &half_transparent).unwrap();
+        assert_eq!(resampled_clear.rgba[3], 0);
+        assert_eq!(resampled_clear.rgba[7], 0);
+
+        // Upsampling a 2x1 opacity mask onto a 4x1 diffuse interpolates across UV.
+        let wide = Decoded::new(4, 1, [10, 20, 30, 255].repeat(4));
+        let wide_out = with_opacity(&wide, &opacity).unwrap();
+        assert_eq!(wide_out.rgba[3], 255, "left edge stays opaque");
+        assert!(wide_out.rgba[7] < 255 && wide_out.rgba[7] > 128);
+        assert!(wide_out.rgba[11] > 0 && wide_out.rgba[11] < 128);
+        assert_eq!(wide_out.rgba[15], 0, "right edge sees through");
+    }
+
+    #[test]
+    fn read_mip_decodes_authored_mip_1_directly() {
+        let mut file = header(8, 8, b"DXT1", 0, [0; 4]);
+        file[28..32].copy_from_slice(&2u32.to_le_bytes()); // 2 mips: 8x8, 4x4
+        // Mip 0 (8x8 = 4 blocks): solid red (0xf800)
+        for _ in 0..4 {
+            file.extend_from_slice(&0xf800u16.to_le_bytes());
+            file.extend_from_slice(&0xf800u16.to_le_bytes());
+            file.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // Mip 1 (4x4 = 1 block): solid blue (0x001f)
+        file.extend_from_slice(&0x001fu16.to_le_bytes());
+        file.extend_from_slice(&0x001fu16.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+
+        let mip0 = read(&file).unwrap();
+        assert_eq!((mip0.width, mip0.height), (8, 8));
+        assert_eq!(&mip0.rgba[0..4], &[255, 0, 0, 255]);
+
+        let mip1 = read_mip(&file, 1).unwrap();
+        assert_eq!((mip1.width, mip1.height), (4, 4));
+        assert_eq!(&mip1.rgba[0..4], &[0, 0, 255, 255]);
+
+        let mip1_capped = read_mip_capped(&file, 1, 1024).unwrap();
+        assert_eq!((mip1_capped.width, mip1_capped.height), (4, 4));
+        assert_eq!(&mip1_capped.rgba[0..4], &[0, 0, 255, 255]);
     }
 
     #[test]
@@ -1048,11 +1499,7 @@ mod tests {
 
     #[test]
     fn a_budget_on_sizes_matches_the_real_shrink() {
-        let texture = Decoded {
-            width: 8,
-            height: 4,
-            rgba: [10, 20, 30, 255].repeat(32),
-        };
+        let texture = Decoded::new(8, 4, [10, 20, 30, 255].repeat(32));
         for budget in [0usize, 1, 2, 4, 8, 16, 31, 32, 64] {
             let fitted = shrink_to_fit(&texture, 0, budget);
             assert_eq!(
@@ -1090,12 +1537,12 @@ mod tests {
 
     #[test]
     fn metallic_roughness_uses_alpha_gloss_and_reflection_metal() {
-        let map = Decoded {
-            width: 2,
-            height: 1,
+        let map = Decoded::new(
+            2,
+            1,
             // Pixel 0: bright specular + high alpha gloss; pixel 1: dark matte.
-            rgba: vec![200, 200, 200, 240, 10, 10, 10, 10],
-        };
+            vec![200, 200, 200, 240, 10, 10, 10, 10],
+        );
         let reflective = metallic_roughness_from_gloss(&map, true, 1.0);
         // Glossy pixel has lower roughness (G) and higher metallic (B) than matte pixel.
         assert!(reflective.rgba[1] < reflective.rgba[5], "{reflective:?}");
@@ -1109,23 +1556,11 @@ mod tests {
 
     #[test]
     fn emissive_mask_reads_rotation_blue_channel() {
-        let diffuse = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![100, 200, 255, 255, 100, 200, 255, 255],
-        };
-        let dark = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![0, 128, 0, 128, 0, 128, 0, 128],
-        };
+        let diffuse = Decoded::new(2, 1, vec![100, 200, 255, 255, 100, 200, 255, 255]);
+        let dark = Decoded::new(2, 1, vec![0, 128, 0, 128, 0, 128, 0, 128]);
         assert!(emissive_from_mask(&diffuse, &dark).is_none());
 
-        let masked = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![0, 128, 255, 128, 0, 128, 0, 128],
-        };
+        let masked = Decoded::new(2, 1, vec![0, 128, 255, 128, 0, 128, 0, 128]);
         let out = emissive_from_mask(&diffuse, &masked).unwrap();
         assert_eq!(&out.rgba[0..4], &[100, 200, 255, 255]);
         assert_eq!(&out.rgba[4..8], &[0, 0, 0, 255]);
@@ -1190,5 +1625,225 @@ mod tests {
         assert_eq!((capped.width, capped.height, capped.mip_count), (8, 8, 2));
         assert_eq!(capped.data.len(), 32 + 8);
         assert_eq!(capped.data[0], 0x22);
+    }
+
+    fn dx10_header(width: u32, height: u32, dxgi_format: u32) -> Vec<u8> {
+        let mut h = header(width, height, b"DX10", 0, [0; 4]);
+        h.extend_from_slice(&dxgi_format.to_le_bytes());
+        h.extend_from_slice(&3u32.to_le_bytes()); // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+        h.extend_from_slice(&0u32.to_le_bytes()); // miscFlag
+        h.extend_from_slice(&1u32.to_le_bytes()); // arraySize
+        h.extend_from_slice(&0u32.to_le_bytes()); // miscFlags2
+        h
+    }
+
+    fn pack_bc7_bits(bits: &[(u32, usize)]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut pos = 0usize;
+        for &(val, count) in bits {
+            for i in 0..count {
+                if ((val >> i) & 1) != 0 {
+                    out[pos >> 3] |= 1 << (pos & 7);
+                }
+                pos += 1;
+            }
+        }
+        assert_eq!(pos, 128, "BC7 block must be exactly 128 bits");
+        out
+    }
+
+    #[test]
+    fn bc2_dxt3_decodes_explicit_4bit_alpha_and_color() {
+        let mut file = header(4, 4, b"DXT3", 0, [0; 4]);
+        // Pixel 0 alpha = 0x0 (0), pixel 1 alpha = 0x8 (136), pixel 2 alpha = 0xf (255).
+        let alpha_bits: u64 = 0x0 | (0x8 << 4) | (0xf << 8);
+        file.extend_from_slice(&alpha_bits.to_le_bytes());
+        // c0 = green (0x07e0), c1 = blue (0x001f); pixel 0 = c0, pixel 1 = c1, pixel 2 = 2/3 c0 + 1/3 c1
+        file.extend_from_slice(&0x07e0u16.to_le_bytes());
+        file.extend_from_slice(&0x001fu16.to_le_bytes());
+        let color_bits: u32 = 0 | (1 << 2) | (2 << 4);
+        file.extend_from_slice(&color_bits.to_le_bytes());
+
+        let out = read(&file).unwrap();
+        assert_eq!(&out.rgba[0..4], &[0, 255, 0, 0]);
+        assert_eq!(&out.rgba[4..8], &[0, 0, 255, 136]);
+        assert_eq!(&out.rgba[8..12], &[0, 170, 85, 255]);
+    }
+
+    #[test]
+    fn bc4_ati1_decodes_unsigned_and_signed_single_channel() {
+        let mut file = header(4, 4, b"ATI1", 0, [0; 4]);
+        // a0 = 200, a1 = 60 -> index 0 = 200, index 1 = 60, index 2 = (6*200 + 60)/7 = 180
+        file.extend_from_slice(&[200, 60]);
+        let bits: u64 = 0 | (1 << 3) | (2 << 6);
+        file.extend_from_slice(&bits.to_le_bytes()[..6]);
+        let out = read(&file).unwrap();
+        assert_eq!(&out.rgba[0..4], &[200, 200, 200, 255]);
+        assert_eq!(&out.rgba[4..8], &[60, 60, 60, 255]);
+        assert_eq!(&out.rgba[8..12], &[180, 180, 180, 255]);
+
+        // Signed BC4S: s0 = 127 (+1.0 -> 255), s1 = -127 (-1.0 -> 0)
+        let mut signed = header(4, 4, b"BC4S", 0, [0; 4]);
+        signed.extend_from_slice(&[127u8, (-127i8) as u8]);
+        let sbits: u64 = 0 | (1 << 3);
+        signed.extend_from_slice(&sbits.to_le_bytes()[..6]);
+        let sout = read(&signed).unwrap();
+        assert_eq!(&sout.rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&sout.rgba[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn bc5_ati2_decodes_two_independent_channels() {
+        let mut file = header(4, 4, b"ATI2", 0, [0; 4]);
+        // Red channel: 240 for pixel 0, 30 for pixel 1
+        file.extend_from_slice(&[240, 30]);
+        let rbits: u64 = 0 | (1 << 3);
+        file.extend_from_slice(&rbits.to_le_bytes()[..6]);
+        // Green channel: 128 for pixel 0, 255 for pixel 1
+        file.extend_from_slice(&[128, 255]);
+        let gbits: u64 = 0 | (1 << 3);
+        file.extend_from_slice(&gbits.to_le_bytes()[..6]);
+
+        let out = read(&file).unwrap();
+        assert_eq!(&out.rgba[0..4], &[240, 128, 0, 255]);
+        assert_eq!(&out.rgba[4..8], &[30, 255, 0, 255]);
+    }
+
+    #[test]
+    fn bc7_decodes_mode6_and_mode4_blocks() {
+        // Mode 6: 7-bit mode prefix (0b1000000), 1 subset, 7-bit RGBA, 2 endpoint P-bits, 4-bit indices.
+        // Endpoints: e0 = (200, 100, 50, 255) -> (100, 50, 25, 127) with p0=0/1;
+        // use e0 = (254, 0, 128, 254) (p0=0 -> 127, 0, 64, 127) and e1 = (1, 255, 129, 1) (p1=1 -> 0, 127, 64, 0)
+        let mut bits = Vec::new();
+        bits.push((1 << 6, 7)); // mode 6
+        bits.push((127, 7)); // R0 -> (127<<1)|0 = 254
+        bits.push((0, 7)); // R1 -> (0<<1)|1 = 1
+        bits.push((0, 7)); // G0 -> 0
+        bits.push((127, 7)); // G1 -> 255
+        bits.push((64, 7)); // B0 -> 128
+        bits.push((64, 7)); // B1 -> 129
+        bits.push((127, 7)); // A0 -> 254
+        bits.push((0, 7)); // A1 -> 1
+        bits.push((0, 1)); // P0
+        bits.push((1, 1)); // P1
+        // Texel 0 (anchor): 3-bit index 0 (e0)
+        bits.push((0, 3));
+        // Texel 1: 4-bit index 15 (e1)
+        bits.push((15, 4));
+        // Texels 2..16: index 0
+        for _ in 2..16 {
+            bits.push((0, 4));
+        }
+        let mut file = dx10_header(4, 4, 98);
+        file.extend_from_slice(&pack_bc7_bits(&bits));
+        let out = read(&file).unwrap();
+        assert_eq!(&out.rgba[0..4], &[254, 0, 128, 254]);
+        assert_eq!(&out.rgba[4..8], &[1, 255, 129, 1]);
+
+        // Mode 4 with rotation = 1 (swap R and A) and isb = 0.
+        let mut m4 = Vec::new();
+        m4.push((1 << 4, 5)); // mode 4
+        m4.push((1, 2)); // rotation = 1 (swap R <-> A)
+        m4.push((0, 1)); // index_sel = 0
+        // 5-bit R0=0, R1=31; G0=16, G1=16; B0=0, B1=0; 6-bit A0=63, A1=0
+        m4.push((0, 5));
+        m4.push((31, 5));
+        m4.push((16, 5));
+        m4.push((16, 5));
+        m4.push((0, 5));
+        m4.push((0, 5));
+        m4.push((63, 6));
+        m4.push((0, 6));
+        // Primary 2-bit indices (anchor texel 0 has 1 bit): all 0 (e0)
+        m4.push((0, 1));
+        for _ in 1..16 {
+            m4.push((0, 2));
+        }
+        // Secondary 3-bit indices (anchor texel 0 has 2 bits): all 0 (e0)
+        m4.push((0, 2));
+        for _ in 1..16 {
+            m4.push((0, 3));
+        }
+        let mut file4 = dx10_header(4, 4, 98);
+        file4.extend_from_slice(&pack_bc7_bits(&m4));
+        let out4 = read(&file4).unwrap();
+        // Before swap: R=0, G=132, B=0, A=255. After rot=1 swap R<->A: R=255, G=132, B=0, A=0.
+        assert_eq!(&out4.rgba[0..4], &[255, 132, 0, 0]);
+    }
+
+    #[test]
+    fn uncompressed_8_16_and_24_bit_formats_decode_accurately() {
+        // 8-bit luminance (L8)
+        let mut l8 = header(2, 1, &[0; 4], 8, [0xff, 0, 0, 0]);
+        l8[80..84].copy_from_slice(&0x20000u32.to_le_bytes()); // DDPF_LUMINANCE
+        l8.extend_from_slice(&[64, 200]);
+        let l8_out = read(&l8).unwrap();
+        assert_eq!(l8_out.rgba, vec![64, 64, 64, 255, 200, 200, 200, 255]);
+
+        // 8-bit alpha-only (A8)
+        let mut a8 = header(1, 1, &[0; 4], 8, [0, 0, 0, 0xff]);
+        a8[80..84].copy_from_slice(&0x2u32.to_le_bytes()); // DDPF_ALPHA
+        a8.push(128);
+        assert_eq!(read(&a8).unwrap().rgba, vec![255, 255, 255, 128]);
+
+        // 16-bit R5G6B5: pure red (0xf800), pure green (0x07e0), pure blue (0x001f)
+        let mut rgb565 = header(3, 1, &[0; 4], 16, [0xf800, 0x07e0, 0x001f, 0]);
+        rgb565.extend_from_slice(&0xf800u16.to_le_bytes());
+        rgb565.extend_from_slice(&0x07e0u16.to_le_bytes());
+        rgb565.extend_from_slice(&0x001fu16.to_le_bytes());
+        assert_eq!(
+            read(&rgb565).unwrap().rgba,
+            vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+        );
+
+        // 16-bit A4R4G4B4
+        let mut argb4444 = header(1, 1, &[0; 4], 16, [0x0f00, 0x00f0, 0x000f, 0xf000]);
+        argb4444.extend_from_slice(&0x8f04u16.to_le_bytes());
+        assert_eq!(read(&argb4444).unwrap().rgba, vec![255, 0, 68, 136]);
+
+        // 24-bit BGR888
+        let mut bgr24 = header(1, 1, &[0; 4], 24, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0]);
+        bgr24.extend_from_slice(&[10, 20, 30]); // B, G, R
+        assert_eq!(read(&bgr24).unwrap().rgba, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn authored_mip_chains_are_preserved_on_decode_and_unpack() {
+        let mut file = header(8, 8, b"DXT5", 0, [0; 4]);
+        file[28..32].copy_from_slice(&3u32.to_le_bytes()); // 3 mips: 8x8, 4x4, 2x2
+        let push_dxt5 = |buf: &mut Vec<u8>, blocks: usize, alpha: u8, c565: u16| {
+            for _ in 0..blocks {
+                buf.extend_from_slice(&[alpha, alpha, 0, 0, 0, 0, 0, 0]);
+                buf.extend_from_slice(&c565.to_le_bytes());
+                buf.extend_from_slice(&c565.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+        };
+        push_dxt5(&mut file, 4, 128, 0x0400); // mip 0 (8x8): alpha=128, g=130
+        push_dxt5(&mut file, 1, 255, 0x0400); // mip 1 (4x4): alpha=255
+        push_dxt5(&mut file, 1, 0, 0x0400); // mip 2 (2x2): alpha=0
+
+        let decoded = read(&file).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        assert_eq!(decoded.mip_count(), 3);
+        assert_eq!(decoded.mips.len(), 2);
+        assert_eq!(decoded.mips[0].len(), 4 * 4 * 4);
+        assert_eq!(decoded.mips[1].len(), 2 * 2 * 4);
+        assert_eq!(decoded.rgba[3], 128);
+        assert_eq!(decoded.mips[0][3], 255);
+        assert_eq!(decoded.mips[1][3], 0);
+
+        // Capping to 4x4 steps into authored mip 1 and keeps mip 2.
+        let capped_4 = capped(&decoded, 4);
+        assert_eq!((capped_4.width, capped_4.height), (4, 4));
+        assert_eq!(capped_4.mip_count(), 2);
+        assert_eq!(capped_4.rgba[3], 255);
+        assert_eq!(capped_4.mips[0][3], 0);
+
+        // Unpacking normals preserves the authored mip chain.
+        let unpacked = unpacked_normal(&decoded);
+        assert_eq!(unpacked.mip_count(), 3);
+        assert_eq!(unpacked.mips[0][0], 255); // mip 1 alpha=255 -> nx=+1 -> 255
+        assert_eq!(unpacked.mips[1][0], 0); // mip 2 alpha=0 -> nx=-1 -> 0
     }
 }

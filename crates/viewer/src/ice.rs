@@ -90,7 +90,7 @@ fn upgrade_ice_materials(
     for (entity, mat, room_light) in &query {
         let id = mat.0.id();
         let ramp_handle = room_light
-            .map(|r| r.0.clone())
+            .map(|r| r.0.ramp.clone())
             .unwrap_or_else(|| ramp.handle.clone());
         let key = (id, ramp_handle.id());
         let handle = if let Some(cached) = cache.0.get(&key) {

@@ -50,7 +50,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::backend::ui::FontDefinition;
@@ -201,7 +201,39 @@ pub enum Mouse {
     Leave,
 }
 
+/// How long after a panel opens or the window resizes the reveal and
+/// stretched-text repairs keep running. A panel's content movie loads 240 to
+/// 870 ms after it is asked for, so the four 60 Hz ticks this used to be never
+/// reached it. The sweep runs every fourth HUD tick to keep the cost near what
+/// those four ticks used to be.
+const PANEL_FIXUP_PATIENCE: Duration = Duration::from_secs(4);
+
 /// SWTOR's HUD, playing.
+/// The panels that build a window of their own, and the event that opens each.
+static PANEL_EVENTS: [(&str, &str); 4] = [
+    ("onChangedCharacterSheetEnabled", "character sheet"),
+    ("onChangedGuiInventoryEnabled", "inventory"),
+    ("onChangedMissionLogEnabled", "mission log"),
+    ("onChangedAbilityPageEnabled", "abilities"),
+];
+
+/// Log how long a panel took to reach the screen, once for each ask.
+fn log_panel_drawn(open_at: &mut Option<(&'static str, Instant)>) {
+    if let Some((label, at)) = open_at.take() {
+        eprintln!(
+            "SWTOR HUD drew the {label} window {:.0} ms after it was asked for",
+            at.elapsed().as_secs_f32() * 1000.0
+        );
+    }
+}
+
+fn panel_label(event: &str) -> Option<&'static str> {
+    PANEL_EVENTS
+        .iter()
+        .find(|(name, _)| *name == event)
+        .map(|(_, label)| *label)
+}
+
 pub struct FlashHud {
     player: Arc<Mutex<Player>>,
     executor: NullExecutor,
@@ -215,9 +247,18 @@ pub struct FlashHud {
     gpu_blitter: Option<gpu_blit::GpuBlitter>,
     width: u32,
     height: u32,
-    /// Remaining ticks to run panel-window reveal and stretched-text fixups
+    /// Until when panel-window reveal and stretched-text fixups keep running
     /// after entering `Stage::Ready`, opening a panel, or resizing.
-    panel_fixup_ticks: u8,
+    panel_fixup_until: Option<Instant>,
+    /// Ticks left before the next fixup sweep while the fixup is armed.
+    panel_fixup_cadence: u8,
+    /// Which panel was last asked to open, and when, so the wait until its
+    /// content is there can be logged.
+    panel_open_at: Option<(&'static str, Instant)>,
+    /// The panel opened for the settle-time warm-up, closed on the next tick.
+    warming: Option<&'static str>,
+    /// Draws left before the stretched-text repair walks the tree again.
+    fixup_draws: u8,
     /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
     custom_functions_ready: bool,
 }
@@ -435,7 +476,11 @@ impl FlashHud {
             gpu_blitter,
             width,
             height,
-            panel_fixup_ticks: 0,
+            panel_fixup_until: None,
+            panel_fixup_cadence: 0,
+            panel_open_at: None,
+            warming: None,
+            fixup_draws: 0,
             custom_functions_ready,
         })
     }
@@ -498,7 +543,10 @@ impl FlashHud {
         }
         self.stage = match self.stage {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
-            Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
+            // One tick is one frame of a 30 fps movie, so this waits five
+            // frames for the layouts. It was counted in ticks when the HUD
+            // ticked at 62.5 Hz.
+            Stage::Settling(n) if n >= SETTLE_FRAMES => {
                 if let Ok(mut player) = self.player.lock() {
                     let already_ready = self.custom_functions_ready;
                     let mut ready_now = already_ready;
@@ -525,20 +573,56 @@ impl FlashHud {
                     }
                 }
                 self.game.clear_startup_caches();
-                self.panel_fixup_ticks = 4;
+                self.start_panel_fixup();
                 Stage::Ready
             }
-            Stage::Settling(n) => Stage::Settling(n + 1),
+            Stage::Settling(n) => {
+                self.warm_panel(n);
+                Stage::Settling(n + 1)
+            }
             other => other,
         };
         if self.stage == Stage::Ready {
-            if self.panel_fixup_ticks > 0 {
-                self.panel_fixup_ticks -= 1;
-                if let Ok(mut player) = self.player.lock() {
-                    player.mutate_with_update_context(|context| {
-                        ruffle_core::external::reveal_loaded_panel_windows(context);
-                        ruffle_core::external::fix_stretched_edit_texts(context);
-                    });
+            // For a stretch of time rather than for a number of ticks: the
+            // HUD now ticks at the movie's own 30 fps, where four ticks would
+            // be 133 ms instead of the 64 ms they were.
+            if let Some(until) = self.panel_fixup_until {
+                if Instant::now() < until {
+                    // One sweep every fourth HUD tick, so the longer wait costs
+                    // about what four 16 ms ticks used to.
+                    let sweep = if self.panel_fixup_cadence == 0 {
+                        self.panel_fixup_cadence = 3;
+                        true
+                    } else {
+                        self.panel_fixup_cadence -= 1;
+                        false
+                    };
+                    if sweep
+                        && let Ok(mut player) = self.player.lock()
+                    {
+                        // The walk reports how many windows it just filled, so
+                        // the wait from asking for a panel to having its
+                        // content is logged rather than guessed.
+                        let filled = player.mutate_with_update_context(|context| {
+                            let filled = ruffle_core::external::reveal_loaded_panel_windows(context);
+                            ruffle_core::external::fix_stretched_edit_texts(context);
+                            filled
+                        });
+                        if filled > 0 {
+                            // A window that just filled can start a nested panel
+                            // loading, so give the sweep another stretch of time.
+                            self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_PATIENCE);
+                            if let Some((label, at)) = self.panel_open_at.take() {
+                                eprintln!(
+                                    "SWTOR HUD filled the {label} window {:.0} ms after it was asked for",
+                                    at.elapsed().as_secs_f32() * 1000.0
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.panel_fixup_until = None;
+                    self.panel_fixup_cadence = 0;
                 }
             }
             let pending_opts: Vec<_> =
@@ -1336,7 +1420,7 @@ impl FlashHud {
             || name.contains("Panel")
             || name.contains("Dialog")
         {
-            self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
+            self.start_panel_fixup();
         }
         self.call(
             INVOKES,
@@ -1347,6 +1431,11 @@ impl FlashHud {
 
     /// Call `method` on the ActionScript object at `path`.
     pub fn call(&mut self, path: &str, method: &str, args: Vec<Value>) -> Option<Value> {
+        if matches!(args.first(), Some(Value::Bool(true)))
+            && let Some(label) = panel_label(method)
+        {
+            self.panel_open_at = Some((label, Instant::now()));
+        }
         let mut player = self.player.lock().ok()?;
         player.mutate_with_update_context(|ctx| {
             ruffle_core::external::call_avm1_path(ctx, path, method, args)
@@ -1388,7 +1477,7 @@ impl FlashHud {
         }
         self.width = width;
         self.height = height;
-        self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
+        self.start_panel_fixup();
         if let Ok(mut player) = self.player.lock() {
             player.set_viewport_dimensions(ViewportDimensions {
                 width,
@@ -1398,16 +1487,57 @@ impl FlashHud {
         }
     }
 
+    /// The four panels build their window and load their content movie the
+    /// first time they open, which leaves an empty window for about a quarter
+    /// of a second. Opening each one for a frame while the movie is still
+    /// settling builds it while nothing is being drawn, so the first real open
+    /// has nothing to load.
+    fn warm_panel(&mut self, tick: u32) {
+        if let Some(event) = self.warming.take() {
+            self.call(INVOKE_FUNCTIONS, event, vec![Value::Bool(false)]);
+        }
+        if !self.custom_functions_ready {
+            return;
+        }
+        if let Some((event, _)) = PANEL_EVENTS.get(tick as usize) {
+            self.call(INVOKE_FUNCTIONS, event, vec![Value::Bool(true)]);
+            self.warming = Some(*event);
+        }
+    }
+
+    /// Keep the panel reveal and stretched-text repairs running until the
+    /// panel's content has had time to load, and sweep on the next tick.
+    fn start_panel_fixup(&mut self) {
+        self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_PATIENCE);
+        self.panel_fixup_cadence = 0;
+    }
+
+    /// Whether this draw also repairs stretched panel text. The repair walks
+    /// the whole display tree, so it runs every fourth draw; `advance` already
+    /// covers the frames right after a panel opens or the window resizes.
+    fn take_fixup_slot(&mut self) -> bool {
+        if self.fixup_draws == 0 {
+            self.fixup_draws = 3;
+            true
+        } else {
+            self.fixup_draws -= 1;
+            false
+        }
+    }
+
     /// Draw the HUD directly onto the shared GPU device and blit it into a
     /// straight-alpha `Rgba8UnormSrgb` texture ready for the host UI.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
     pub fn render_to_gpu(&mut self) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
+        let fix_up = self.take_fixup_slot();
         let blitter = self.gpu_blitter.as_mut()?;
         let mut player = self.player.lock().ok()?;
         if !player.needs_render() {
             return None;
         }
-        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
@@ -1415,17 +1545,46 @@ impl FlashHud {
         let target = renderer.target();
         let (w, h) = (target.size.width, target.size.height);
         let (texture, view) = blitter.blit(&target.texture, w, h);
+        log_panel_drawn(&mut self.panel_open_at);
         Some((w, h, texture, view))
+    }
+
+    /// Draw the HUD straight into `target`, the host's own HUD image, and
+    /// answer the size drawn. There is nothing to copy afterwards.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render_to_gpu_into(&mut self, target: &wgpu::TextureView) -> Option<(u32, u32)> {
+        let fix_up = self.take_fixup_slot();
+        let blitter = self.gpu_blitter.as_mut()?;
+        let mut player = self.player.lock().ok()?;
+        if !player.needs_render() {
+            return None;
+        }
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let source = renderer.target();
+        let (w, h) = (source.size.width, source.size.height);
+        let texture = source.texture.clone();
+        blitter.blit_into(&texture, target);
+        log_panel_drawn(&mut self.panel_open_at);
+        Some((w, h))
     }
 
     /// Draw the HUD and read it back into `out`, returning `(width, height)`.
     /// Returns `None` when Ruffle's stage has not changed since the last draw.
     pub fn render_into(&mut self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {
+        let fix_up = self.take_fixup_slot();
         let mut player = self.player.lock().ok()?;
         if !player.needs_render() {
             return None;
         }
-        player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        if fix_up {
+            player.mutate_with_update_context(ruffle_core::external::fix_stretched_edit_texts);
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),

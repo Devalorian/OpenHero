@@ -64,6 +64,9 @@ pub(crate) struct PlayerInventory {
     pub dark_side_corruption: bool,
     seeded_class: Option<String>,
     seeded_with_catalog: bool,
+    /// Starter gear icons resolved from the install, kept so a later re-seed
+    /// does not read and parse the catalog again.
+    gear_icons: Option<GearIcons>,
     /// Set whenever any slot or vanity flag changes so the HUD refreshes.
     pub dirty: bool,
 }
@@ -79,8 +82,78 @@ impl Default for PlayerInventory {
             dark_side_corruption: false,
             seeded_class: None,
             seeded_with_catalog: false,
+            gear_icons: None,
             dirty: true,
         }
+    }
+}
+
+/// Icon names the starter gear uses, resolved from the install's `itm.*`
+/// records.
+#[derive(Debug, Clone, Default)]
+struct GearIcons {
+    saber: String,
+    offhand: String,
+    chest: String,
+    legs: String,
+    hands: String,
+    feet: String,
+    waist: String,
+    head: String,
+}
+
+/// Read the starter gear icons out of the install. Each lookup parses an item
+/// record, and the lightsaber fallback walks the weapon names until one has an
+/// icon, so the result is kept in `PlayerInventory::gear_icons` and resolved
+/// once per run.
+fn resolve_gear_icons(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+) -> GearIcons {
+    let resolve = |fqn: &str| -> Option<String> {
+        let fields = catalog.fields_by_name(install, fqn).ok()?;
+        fmt_swtor::gom::known::ItemRecord::from_fields(&fields)
+            .icon
+            .filter(|s| !s.is_empty())
+    };
+    let find_matching = |prefix: &str, contains: &str| -> Option<String> {
+        for fqn in catalog.names_starting_with(prefix) {
+            if !contains.is_empty() && !fqn.contains(contains) {
+                continue;
+            }
+            if let Ok(fields) = catalog.fields_by_name(install, &fqn)
+                && let Some(icon) = fmt_swtor::gom::known::ItemRecord::from_fields(&fields).icon
+                && !icon.is_empty()
+            {
+                return Some(icon);
+            }
+        }
+        None
+    };
+    GearIcons {
+        saber: resolve(
+            "itm.gen.lots.weapon.inq_jco_dps.operation.ilvl_0160.artifact.mainhand_polesaber",
+        )
+        .or_else(|| find_matching("itm.gen.lots.weapon.", "lightsaber"))
+        .unwrap_or_default(),
+        offhand: resolve(
+            "itm.gen.lots.relics.operation.ilvl_0160.artifact.fixed.relic_dps_power_onuse",
+        )
+        .unwrap_or_default(),
+        chest: resolve(
+            "itm.gen.lots.armor.inq_jco_dps.operation.ilvl_0160.artifact.armor_chest",
+        )
+        .unwrap_or_default(),
+        legs: resolve("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_legs")
+            .unwrap_or_default(),
+        hands: resolve("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_hands")
+            .unwrap_or_default(),
+        feet: resolve("itm.gen.lots.armor.agnt_smu_dps.operation.ilvl_0160.artifact.armor_feet")
+            .unwrap_or_default(),
+        waist: resolve("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_waist")
+            .unwrap_or_default(),
+        head: resolve("itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head")
+            .unwrap_or_default(),
     }
 }
 
@@ -106,56 +179,15 @@ impl PlayerInventory {
         self.equipped = std::array::from_fn(|_| None);
         self.bag = std::array::from_fn(|_| None);
 
-        let resolve_icon = |fqn: &str| -> Option<String> {
-            let (inst, cat) = (install?, catalog?);
-            let fields = cat.fields_by_name(inst, fqn).ok()?;
-            fmt_swtor::gom::known::ItemRecord::from_fields(&fields)
-                .icon
-                .filter(|s| !s.is_empty())
-        };
-        let find_icon_matching = |prefix: &str, contains: &str| -> Option<String> {
-            let (inst, cat) = (install?, catalog?);
-            for fqn in cat.names_starting_with(prefix) {
-                if !contains.is_empty() && !fqn.contains(contains) {
-                    continue;
+        let icons = match (install, catalog) {
+            (Some(inst), Some(cat)) => {
+                if self.gear_icons.is_none() {
+                    self.gear_icons = Some(resolve_gear_icons(inst, cat));
                 }
-                if let Ok(fields) = cat.fields_by_name(inst, &fqn)
-                    && let Some(icon) = fmt_swtor::gom::known::ItemRecord::from_fields(&fields).icon
-                    && !icon.is_empty()
-                {
-                    return Some(icon);
-                }
+                self.gear_icons.clone().unwrap_or_default()
             }
-            None
+            _ => self.gear_icons.clone().unwrap_or_default(),
         };
-
-        let saber_icon = resolve_icon(
-            "itm.gen.lots.weapon.inq_jco_dps.operation.ilvl_0160.artifact.mainhand_polesaber",
-        )
-        .or_else(|| find_icon_matching("itm.gen.lots.weapon.", "lightsaber"))
-        .unwrap_or_default();
-        let offhand_icon = resolve_icon(
-            "itm.gen.lots.relics.operation.ilvl_0160.artifact.fixed.relic_dps_power_onuse",
-        )
-        .unwrap_or_default();
-        let chest_icon =
-            resolve_icon("itm.gen.lots.armor.inq_jco_dps.operation.ilvl_0160.artifact.armor_chest")
-                .unwrap_or_default();
-        let legs_icon =
-            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_legs")
-                .unwrap_or_default();
-        let hands_icon =
-            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_hands")
-                .unwrap_or_default();
-        let feet_icon =
-            resolve_icon("itm.gen.lots.armor.agnt_smu_dps.operation.ilvl_0160.artifact.armor_feet")
-                .unwrap_or_default();
-        let head_icon =
-            resolve_icon("itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head")
-                .unwrap_or_default();
-        let waist_icon =
-            resolve_icon("itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_waist")
-                .unwrap_or_default();
 
         let base_rating = 8 + level * 4;
         let base_armor = 40 + level * 5;
@@ -182,7 +214,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_MAIN_HAND - 1) as usize] = Some(make(
             9001,
             "Training Lightsaber",
-            &saber_icon,
+            &icons.saber,
             2,
             SLOT_MAIN_HAND,
             0,
@@ -191,7 +223,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_OFFHAND - 1) as usize] = Some(make(
             9002,
             "Force Focus",
-            &offhand_icon,
+            &icons.offhand,
             2,
             SLOT_OFFHAND,
             0,
@@ -200,7 +232,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_CHEST - 1) as usize] = Some(make(
             9003,
             "Initiate's Tunic",
-            &chest_icon,
+            &icons.chest,
             1,
             SLOT_CHEST,
             0,
@@ -209,7 +241,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_LEGS - 1) as usize] = Some(make(
             9004,
             "Initiate's Greaves",
-            &legs_icon,
+            &icons.legs,
             1,
             SLOT_LEGS,
             0,
@@ -218,7 +250,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_FEET - 1) as usize] = Some(make(
             9005,
             "Initiate's Boots",
-            &feet_icon,
+            &icons.feet,
             1,
             SLOT_FEET,
             0,
@@ -227,7 +259,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_HANDS - 1) as usize] = Some(make(
             9006,
             "Initiate's Gloves",
-            &hands_icon,
+            &icons.hands,
             1,
             SLOT_HANDS,
             0,
@@ -236,7 +268,7 @@ impl PlayerInventory {
         self.equipped[(SLOT_WAIST - 1) as usize] = Some(make(
             9007,
             "Initiate's Belt",
-            &waist_icon,
+            &icons.waist,
             1,
             SLOT_WAIST,
             0,
@@ -248,7 +280,7 @@ impl PlayerInventory {
         self.bag[0] = Some(make(
             9101,
             "Guardian's Lightsaber",
-            &saber_icon,
+            &icons.saber,
             3,
             SLOT_MAIN_HAND,
             12,
@@ -257,7 +289,7 @@ impl PlayerInventory {
         self.bag[1] = Some(make(
             9102,
             "Battlelord's Chestpiece",
-            &chest_icon,
+            &icons.chest,
             3,
             SLOT_CHEST,
             10,
@@ -266,7 +298,7 @@ impl PlayerInventory {
         self.bag[2] = Some(make(
             9103,
             "Battlelord's Pants",
-            &legs_icon,
+            &icons.legs,
             3,
             SLOT_LEGS,
             8,
@@ -275,7 +307,7 @@ impl PlayerInventory {
         self.bag[3] = Some(make(
             9104,
             "Battlelord's Gloves",
-            &hands_icon,
+            &icons.hands,
             3,
             SLOT_HANDS,
             8,
@@ -284,7 +316,7 @@ impl PlayerInventory {
         self.bag[4] = Some(make(
             9105,
             "Battlelord's Boots",
-            &feet_icon,
+            &icons.feet,
             3,
             SLOT_FEET,
             8,
@@ -293,7 +325,7 @@ impl PlayerInventory {
         self.bag[5] = Some(make(
             9106,
             "Battlelord's Helmet",
-            &head_icon,
+            &icons.head,
             3,
             SLOT_HEAD,
             10,

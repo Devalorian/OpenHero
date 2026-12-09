@@ -70,6 +70,44 @@ pub(crate) fn remember_name(id: AbilityId, label: String) {
     if let Ok(mut names) = ABILITY_NAMES.lock() {
         names.get_or_insert_with(Default::default).insert(id, label);
     }
+    // The effect text and bar caches keep what they formatted, so a new name
+    // has to invalidate them.
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// An effect's name, tooltip and icon, formatted once per ability and kept
+/// until the ability tables change, so the per-frame HUD feed hands out
+/// references instead of formatting text and locking the tables again.
+#[derive(Clone)]
+pub(crate) struct EffectText {
+    pub(crate) name: std::sync::Arc<str>,
+    pub(crate) description: std::sync::Arc<str>,
+    pub(crate) icon: std::sync::Arc<str>,
+}
+
+thread_local! {
+    static EFFECT_TEXT: std::cell::RefCell<(u64, std::collections::HashMap<u64, EffectText>)> =
+        std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
+}
+
+pub(crate) fn effect_text(id: AbilityId) -> EffectText {
+    EFFECT_TEXT.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let epoch = ABILITY_META_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if cache.0 != epoch {
+            cache.1.clear();
+            cache.0 = epoch;
+        }
+        cache
+            .1
+            .entry(id.0)
+            .or_insert_with(|| EffectText {
+                name: name_of(id).into(),
+                description: game_description(id).into(),
+                icon: icon_of(id).unwrap_or_default().into(),
+            })
+            .clone()
+    })
 }
 
 pub(crate) fn name_of(a: AbilityId) -> String {
