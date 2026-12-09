@@ -14,6 +14,10 @@ use bevy::prelude::*;
 #[derive(Component)]
 pub struct Dressed;
 
+/// The tip's line pitch in ems: SWTOREuro's ascent, descent and leading
+/// (0.993 + 0.25 + 0.243), which Scaleform spaces lines by.
+const TIP_LINE_HEIGHT: f32 = 1.486;
+
 /// The stage the pieces are laid out on.
 const STAGE: (f32, f32) = (1600.0, 1200.0);
 
@@ -285,7 +289,10 @@ pub fn dress(
                         font_size: bevy::text::FontSize::Px(tip_px),
                         ..default()
                     },
-                    TextColor(Color::srgb(0.88, 0.88, 0.86)),
+                    // The movie's tip: cream (0xFFF8C6), its lines as far
+                    // apart as SWTOREuro's own ascent, descent and leading.
+                    TextColor(Color::srgb_u8(0xFF, 0xF8, 0xC6)),
+                    bevy::text::LineHeight::RelativeToFont(TIP_LINE_HEIGHT),
                 )],
             ))
             .id(),
