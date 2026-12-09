@@ -334,8 +334,12 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
         && let Some(variable) = expression.first().copied()
     {
         // Kept whether or not a task owns it: it is the choice's memory.
-        log.set_variable(*q, variable, 1);
-        events.extend(set_variable(missions, log, *q, variable));
+        let before = log.variable(*q, variable).unwrap_or(0);
+        let after = expression_result(expression, before);
+        log.set_variable(*q, variable, after);
+        if after != 0 {
+            events.extend(set_variable(missions, log, *q, variable));
+        }
     }
     for q in &node.ends {
         if log.progress(*q) != Some(Progress::Done) {
@@ -344,6 +348,25 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
         }
     }
     events
+}
+
+/// A node action's compiled expression `[variable, operand, operator]`
+/// applied to the variable's current value. Across the install's
+/// conversations the operator is 11 (set, 8,677 actions), 14 (add, 460),
+/// 15 (subtract, 71) or 12 (1,183, its meaning unknown); the operand is a
+/// small literal. An unknown operator or operand sets the variable to 1,
+/// the "this happened" a choice leaves behind.
+pub fn expression_result(expression: &[u64], current: i64) -> i64 {
+    let operand = expression
+        .get(1)
+        .filter(|v| **v < 0x1000)
+        .map(|v| *v as i64);
+    match (expression.get(2), operand) {
+        (Some(11), Some(v)) => v,
+        (Some(14), Some(v)) => current + v,
+        (Some(15), Some(v)) => current - v,
+        _ => 1,
+    }
 }
 
 /// A step that only stands for "taken": tasks with no line and nothing to
@@ -648,6 +671,18 @@ fn cast_fqn(fields: &[Field], actor: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_action_sets_adds_or_takes_away() {
+        let var = 0xa9cb_998f_eba9_00cf;
+        assert_eq!(super::expression_result(&[var, 1, 11], 0), 1);
+        assert_eq!(super::expression_result(&[var, 0, 11], 1), 0);
+        assert_eq!(super::expression_result(&[var, 1, 14], 2), 3);
+        assert_eq!(super::expression_result(&[var, 1, 15], 2), 1);
+        // An operator not read yet leaves "it happened".
+        assert_eq!(super::expression_result(&[var, 1, 12], 0), 1);
+        assert_eq!(super::expression_result(&[var], 0), 1);
+    }
+
     use super::*;
     use crate::quests::{Mission, MissionStep, MissionTask};
     use fmt_swtor::qst::task_key;

@@ -112,6 +112,13 @@ pub const LISTENER: u64 = 0x4000_000b_ada8_873f;
 /// Compiled node condition stream (holds class predicate references among others).
 pub const CONDITION_STREAM: u64 = 0x4000_0034_bc12_6753;
 
+/// A node's whole condition, compiled the same way as [`CONDITION_STREAM`]
+/// but with every term: besides class, gender and group it tests quest
+/// variables, which an earlier choice sets (Ranna Taoven's starts #67 and
+/// #68 differ only here: one needs Dark Temptations' variable `0xce`, the
+/// other `0xcd`). Read by [`eval_condition`].
+pub const FULL_CONDITION_STREAM: u64 = 0x4000_0034_bc12_6754;
+
 /// Class predicate reference ids seen in `CONDITION_STREAM`. All four
 /// Republic ids and all four Empire ids are named by pairing a node's own
 /// `Is Class` track condition with the one class reference its stream holds
@@ -644,6 +651,9 @@ pub struct Node {
     /// (`Some(true)`) or on their own (`Some(false)`); `None` when it names
     /// neither, or both.
     pub group_only: Option<bool>,
+    /// The whole compiled condition ([`FULL_CONDITION_STREAM`]), token by
+    /// token, for [`eval_condition`].
+    pub condition: Vec<u64>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
     /// Quests this node gives the player when it plays.
@@ -811,6 +821,41 @@ impl Conversation {
     /// with conditions not decoded yet (`other_conditions`) are passed
     /// over, as their conditions can't be checked.
     pub fn start(&self, quest_states: &dyn Fn(u64) -> Option<Vec<i64>>) -> Option<&Node> {
+        self.start_with(quest_states, &|_| None)
+    }
+
+    /// Whether some node of this conversation sets quest variable
+    /// `variable` (its action's expression names it first).
+    pub fn sets_variable(&self, variable: u64) -> bool {
+        self.nodes.iter().any(|n| {
+            n.action
+                .as_ref()
+                .is_some_and(|(_, e)| e.first() == Some(&variable))
+        })
+    }
+
+    /// [`Self::start`], also weighing each start's whole condition
+    /// ([`eval_condition`]). `value` gives a term's value for this player:
+    /// class, gender and group ([`player_term`]) and the quest variables
+    /// the character has saved; a variable this conversation sets but the
+    /// character hasn't is 0 (it would be saved had the choice been made),
+    /// any other is unknown. A start whose condition is false is passed
+    /// over. Among the starts whose quests hold, one made true by a saved
+    /// variable wins over earlier ones that rest on unknowns: of Ranna's
+    /// pair, the one whose choice the character made.
+    pub fn start_with(
+        &self,
+        quest_states: &dyn Fn(u64) -> Option<Vec<i64>>,
+        value: &dyn Fn(u64) -> Option<i64>,
+    ) -> Option<&Node> {
+        let term = |r: u64| value(r).or_else(|| self.sets_variable(r).then_some(0));
+        let truth = |n: &Node| eval_condition(&n.condition, &term);
+        let by_choice = |n: &Node| {
+            truth(n) == Truth::True
+                && n.condition
+                    .iter()
+                    .any(|&r| r > 0xfff && player_term(r, "", false).is_none() && term(r).is_some())
+        };
         let holds = |q: &QuestCondition| match (quest_states(q.quest), q.steps.is_empty()) {
             (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
             // A quest the player hasn't taken is in its first step's
@@ -822,10 +867,17 @@ impl Conversation {
             .root
             .iter()
             .filter_map(|id| self.resolve(*id))
+            .filter(|n| truth(n) != Truth::False)
             .collect();
-        starts
+        let questing: Vec<&&Node> = starts
             .iter()
-            .find(|n| !n.quests.is_empty() && n.quests.iter().all(holds))
+            .filter(|n| !n.quests.is_empty() && n.quests.iter().all(holds))
+            .collect();
+        questing
+            .iter()
+            .find(|n| by_choice(n))
+            .or_else(|| questing.first())
+            .copied()
             .or_else(|| {
                 // A plain start with nothing to say and nowhere to go (no
                 // line, no follow-on) would end the conversation before it
@@ -1064,6 +1116,88 @@ fn parse_classes(value: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// What a condition comes to: settled either way, or resting on a term
+/// this side can't know (a variable only the server sets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+/// The value of a class, gender or group term for this player; `None` for
+/// any other reference.
+pub fn player_term(reference: u64, class: &str, female: bool) -> Option<i64> {
+    let class_name = match reference {
+        CLASS_REF_JEDI_KNIGHT => Some("jedi_knight"),
+        CLASS_REF_JEDI_WIZARD => Some("jedi_wizard"),
+        CLASS_REF_TROOPER => Some("trooper"),
+        CLASS_REF_SMUGGLER => Some("smuggler"),
+        CLASS_REF_SITH_WARRIOR => Some("sith_warrior"),
+        CLASS_REF_SITH_SORCERER => Some("sith_sorcerer"),
+        CLASS_REF_BOUNTY_HUNTER => Some("bounty_hunter"),
+        CLASS_REF_SPY => Some("spy"),
+        _ => None,
+    };
+    if let Some(name) = class_name {
+        return Some(i64::from(name.eq_ignore_ascii_case(class)));
+    }
+    match reference {
+        GENDER_REF_FEMALE => Some(i64::from(female)),
+        GENDER_REF_MALE => Some(i64::from(!female)),
+        // Always played alone.
+        GROUP_REF => Some(0),
+        SOLO_REF => Some(1),
+        _ => None,
+    }
+}
+
+/// Evaluates a compiled condition ([`FULL_CONDITION_STREAM`]), postfix.
+/// Across the install's 622k streams the small tokens are the literals 0
+/// and 1, 8 ("and"), 9 ("or"), 11 ("equals") and a few rarer comparisons
+/// (3 to 7, 12) whose meaning isn't settled, read as unknown. Every other
+/// token is a reference: a class, gender or group term, or a quest
+/// variable (the quest's id without its top 16 bits, shifted up 16, plus
+/// the variable's number), whose value `value` gives (`None`: unknown). A
+/// lone reference counts as true when nonzero. An empty stream holds.
+pub fn eval_condition(tokens: &[u64], value: &dyn Fn(u64) -> Option<i64>) -> Truth {
+    if tokens.is_empty() {
+        return Truth::True;
+    }
+    let mut stack: Vec<Option<i64>> = Vec::new();
+    for &t in tokens {
+        match t {
+            0..=2 => stack.push(Some(t as i64)),
+            8 | 9 | 11 | 3..=7 | 10 | 12..=0xfff => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return Truth::Unknown;
+                };
+                let truth = |v: Option<i64>| v.map(|n| n != 0);
+                stack.push(match t {
+                    8 => match (truth(a), truth(b)) {
+                        (Some(false), _) | (_, Some(false)) => Some(0),
+                        (Some(true), Some(true)) => Some(1),
+                        _ => None,
+                    },
+                    9 => match (truth(a), truth(b)) {
+                        (Some(true), _) | (_, Some(true)) => Some(1),
+                        (Some(false), Some(false)) => Some(0),
+                        _ => None,
+                    },
+                    11 => a.zip(b).map(|(a, b)| i64::from(a == b)),
+                    _ => None,
+                });
+            }
+            r => stack.push(value(r)),
+        }
+    }
+    match stack.as_slice() {
+        [Some(0)] => Truth::False,
+        [Some(_)] => Truth::True,
+        _ => Truth::Unknown,
+    }
+}
+
 /// The gender a node's condition stream names, when it names exactly one.
 fn parse_gender(value: Option<&Value>) -> Option<bool> {
     let Some(Value::List(items)) = value else {
@@ -1280,6 +1414,17 @@ fn node(fields: &[Field]) -> Option<Node> {
         classes: parse_classes(get(fields, CONDITION_STREAM)),
         female_only: parse_gender(get(fields, CONDITION_STREAM)),
         group_only: parse_group(get(fields, CONDITION_STREAM)),
+        condition: match get(fields, FULL_CONDITION_STREAM) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Ref(r) | Value::Ref2(r) => Some(*r),
+                    Value::Int(i) => Some(*i as u64),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        },
         quests,
         special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
@@ -1982,6 +2127,89 @@ mod tests {
         assert!(!group.allows("jedi_knight", false));
         assert!(solo.allows("jedi_knight", false));
         assert!(Node::default().allows("jedi_knight", true));
+    }
+
+    #[test]
+    fn a_condition_reads_class_and_quest_variables() {
+        const VAR_CD: u64 = 0xa9cb_998f_eba9_00cd;
+        const VAR_CE: u64 = 0xa9cb_998f_eba9_00ce;
+        // Ranna Taoven's start #67, as the install holds it.
+        let ranna_67 = [1, 1, CLASS_REF_JEDI_KNIGHT, 1, 11, VAR_CE, 1, 11, 8, 8, 8];
+        let knight = |ce: Option<i64>| {
+            move |r: u64| {
+                player_term(r, "jedi_knight", false).or(if r == VAR_CE { ce } else { None })
+            }
+        };
+        assert_eq!(eval_condition(&ranna_67, &knight(Some(1))), Truth::True);
+        assert_eq!(eval_condition(&ranna_67, &knight(Some(0))), Truth::False);
+        assert_eq!(eval_condition(&ranna_67, &knight(None)), Truth::Unknown);
+        let trooper = |r: u64| player_term(r, "trooper", false).or(Some(1));
+        assert_eq!(eval_condition(&ranna_67, &trooper), Truth::False);
+        // A class list joined by "or"; an always-true stream; no stream.
+        let either = [
+            1,
+            1,
+            CLASS_REF_TROOPER,
+            1,
+            11,
+            CLASS_REF_JEDI_KNIGHT,
+            9,
+            8,
+            8,
+        ];
+        assert_eq!(eval_condition(&either, &knight(None)), Truth::True);
+        assert_eq!(eval_condition(&[1, 1, 8], &knight(None)), Truth::True);
+        assert_eq!(eval_condition(&[], &knight(None)), Truth::True);
+        // A comparison not settled yet is unknown, never false.
+        let unread = [1, 1, VAR_CD, 0, 3, 8, 8];
+        assert_eq!(eval_condition(&unread, &|_| Some(5)), Truth::Unknown);
+    }
+
+    #[test]
+    fn a_saved_choice_picks_between_starts_that_share_their_quests() {
+        const VAR_CD: u64 = 0xa9cb_998f_eba9_00cd;
+        const VAR_CE: u64 = 0xa9cb_998f_eba9_00ce;
+        let quest = 0xe000_a9cb_998f_eba9;
+        let at = vec![QuestCondition {
+            quest,
+            flag: None,
+            steps: vec![5],
+        }];
+        let start = |id: i64, var: u64| Node {
+            id,
+            next: vec![id * 10],
+            quests: at.clone(),
+            condition: vec![1, 1, CLASS_REF_JEDI_KNIGHT, 1, 11, var, 1, 11, 8, 8, 8],
+            ..Node::default()
+        };
+        // Node 9 sets 0xce, as Ranna's node 340 does; 0xcd only the server sets.
+        let setter = Node {
+            id: 9,
+            action: Some((quest, vec![VAR_CE, 1, 11])),
+            ..Node::default()
+        };
+        let c = Conversation {
+            nodes: vec![start(68, VAR_CD), start(67, VAR_CE), setter],
+            root: vec![68, 67],
+            ..Conversation::default()
+        };
+        let states = |q: u64| (q == quest).then(|| vec![5]);
+        let pick = |saved: &[(u64, i64)]| {
+            let saved = saved.to_vec();
+            c.start_with(&states, &move |r| {
+                player_term(r, "jedi_knight", false)
+                    .or_else(|| saved.iter().find(|(v, _)| *v == r).map(|(_, n)| *n))
+            })
+            .map(|n| n.id)
+        };
+        // Nothing saved: 0xce, which this conversation sets, reads 0, so
+        // #67 is out and #68 (resting on the server's 0xcd) plays.
+        assert_eq!(pick(&[]), Some(68));
+        assert_eq!(pick(&[(VAR_CD, 1)]), Some(68));
+        // The choice that set 0xce was made: #67 wins though #68 comes first.
+        assert_eq!(pick(&[(VAR_CE, 1)]), Some(67));
+        // Without the player's terms everything rests on unknowns: root order.
+        assert_eq!(c.start(&states).map(|n| n.id), Some(68));
     }
 
     #[test]

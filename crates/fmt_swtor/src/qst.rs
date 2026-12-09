@@ -227,9 +227,14 @@ impl Quest {
 
     /// The state values of step `number` (first branch that has it): what
     /// a conversation sees while the quest is at that step.
+    /// `number` as a quest log names a step: its own number in the first
+    /// branch, the branch in the thousands for a later one (branch 12's
+    /// first step is 12001), as `swtor_world::quests::step_number` makes it.
     pub fn states_at(&self, number: i64) -> Vec<i64> {
         self.steps()
-            .find(|(_, s)| s.number == number)
+            .find(|(b, s)| {
+                s.number == number || (b.number > 1 && b.number * 1000 + s.number == number)
+            })
             .map(|(_, s)| s.tasks.iter().filter_map(|t| t.state).collect())
             .unwrap_or_default()
     }
@@ -492,6 +497,36 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    #[test]
+    fn a_later_branch_step_is_found_by_its_log_number() {
+        let step = |number, state| Step {
+            number,
+            tasks: vec![Task {
+                state: Some(state),
+                ..Task::default()
+            }],
+            ..Step::default()
+        };
+        let q = Quest {
+            branches: vec![
+                Branch {
+                    number: 1,
+                    steps: vec![step(1, 100)],
+                    ..Branch::default()
+                },
+                Branch {
+                    number: 12,
+                    steps: vec![step(1, 1201)],
+                    ..Branch::default()
+                },
+            ],
+            ..Quest::default()
+        };
+        assert_eq!(q.states_at(1), [100]);
+        assert_eq!(q.states_at(12001), [1201]);
+        assert!(q.states_at(12002).is_empty());
     }
 
     #[test]

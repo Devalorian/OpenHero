@@ -331,7 +331,17 @@ pub fn open_conversation_with(
         };
         game.log.push(format!("  checks quest {}: {at}", short(*q)));
     }
-    match viewer::talk::start(&c, quests, &game.world.quests) {
+    let loadouts = &input::options::LOADOUTS;
+    let active_loadout = loadouts
+        .get(game.menu.gameplay.loadout)
+        .map(|(key, _)| *key)
+        .unwrap_or("jedi_knight");
+    let class: String = viewer::run_env::var("OPENHERO_CLASS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
+    let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
+    match viewer::talk::start(&c, quests, &game.world.quests, &class, female) {
         Some(id) => {
             let speaker = c
                 .node(id)
@@ -405,16 +415,6 @@ pub fn open_conversation_with(
                     None
                 }
             };
-            let loadouts = &input::options::LOADOUTS;
-            let active_loadout = loadouts
-                .get(game.menu.gameplay.loadout)
-                .map(|(key, _)| *key)
-                .unwrap_or("jedi_knight");
-            let class = viewer::run_env::var("OPENHERO_CLASS")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
-            let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
             let mut walk = viewer::talk::Walk::new(c.clone(), id);
             walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
