@@ -637,9 +637,13 @@ pub(super) fn drain_hud_commands(
                     o.crew_skills_open = false;
                 }
             }
-            ("cmdOnWorldMapOpened", _) => {
-                o.map_open = true;
-            }
+            // Both the world map window and the always-on area map overlay
+            // (`HudWorldMap`, which sends it as soon as it is enabled, at
+            // every load) say "opened", with nothing to tell them apart, so
+            // the window counts as open only when we opened it
+            // (`showWorldMap`, from M or the menu bar). Its own close button
+            // does tell us when it shuts.
+            ("cmdOnWorldMapOpened", _) => {}
             ("cmdOnWorldMapClosed", _) => {
                 o.map_open = false;
             }
