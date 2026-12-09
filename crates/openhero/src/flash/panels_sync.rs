@@ -418,6 +418,7 @@ pub(super) fn sync_panels(
     catalog: Option<Res<viewer::SharedCatalog>>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
     taxis: Option<Res<crate::taxi::Taxis>>,
+    givers: Option<Res<crate::map_givers::MissionGivers>>,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
@@ -1042,7 +1043,16 @@ pub(super) fn sync_panels(
             .collect();
         let knows_taxi = |id: u64| taxis.as_deref().is_none_or(|t| t.knows(id));
         let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
+        let offers = |npc: &viewer::Npc| {
+            givers
+                .as_deref()
+                .map(|g| g.offers(npc).to_vec())
+                .unwrap_or_default()
+        };
+        let level = i64::from(overlay.player_level.max(1));
         let live = map_markers::Live {
+            offers: &offers,
+            level,
             notes,
             page: page.as_deref(),
             missions: quest_index.as_deref().and_then(|qi| qi.missions.as_ref()),

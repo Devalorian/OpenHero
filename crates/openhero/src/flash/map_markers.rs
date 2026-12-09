@@ -47,6 +47,29 @@ pub(crate) struct Live<'a> {
     pub knows_taxi: &'a dyn Fn(u64) -> bool,
     /// The player's class, as the data names class folders (`jedi_knight`).
     pub class: Option<&'a str>,
+    /// The missions an NPC would offer now ([`crate::map_givers`]).
+    pub offers: &'a dyn Fn(&viewer::Npc) -> Vec<u64>,
+    /// The character's level, for the missions they can take.
+    pub level: i64,
+}
+
+/// A mission giver's frame: a class mission's story variant, a repeatable
+/// one's, or the plain one; `None` when nothing offered can be taken yet
+/// (hidden, or above the character's level).
+fn giver_frame(offered: &[&Mission], level: i64) -> Option<&'static str> {
+    let open: Vec<&&Mission> = offered
+        .iter()
+        .filter(|m| !m.hidden && m.min_level.is_none_or(|min| min <= level))
+        .collect();
+    if open.is_empty() {
+        None
+    } else if open.iter().any(|m| m.class_quest) {
+        Some("QuestNpcGrantStory")
+    } else if open.iter().all(|m| m.repeatable) {
+        Some("QuestNpcGrantRepeat")
+    } else {
+        Some("QuestNpcGrant")
+    }
 }
 
 /// One held mission at its step, with its open tasks.
@@ -273,31 +296,37 @@ pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
         );
     }
 
-    // NPCs a held mission sends the player to talk to.
+    // NPCs a held mission sends the player to talk to, and those who would
+    // offer one.
     if let Some(missions) = live.missions {
         let mut next = NPC_MARKER_IDS;
         for npc in live.npcs.iter().filter(|n| !n.phased_out) {
-            let Some(crate::mission_markers::Marker::Talk { class }) =
-                crate::mission_markers::marker_for(
-                    missions.talks(&npc.record),
-                    missions.kills(&npc.record),
-                    |i| missions.by_index(i),
-                    live.log,
-                )
-            else {
-                continue;
+            let talk = crate::mission_markers::marker_for(
+                missions.talks(&npc.record),
+                missions.kills(&npc.record),
+                |i| missions.by_index(i),
+                live.log,
+            );
+            let frame = match talk {
+                Some(crate::mission_markers::Marker::Talk { class: true }) => "QuestNpcEndStory",
+                Some(crate::mission_markers::Marker::Talk { class: false }) => "QuestNpcEnd",
+                None => {
+                    let offered: Vec<&Mission> = (live.offers)(npc)
+                        .into_iter()
+                        .filter_map(|q| missions.get(q))
+                        .collect();
+                    let Some(frame) = giver_frame(&offered, live.level) else {
+                        continue;
+                    };
+                    frame
+                }
             };
             next += 1;
             push(
                 MapMarker {
                     id: next,
                     pos: crate::to_bevy(npc.position),
-                    icon_frame: if class {
-                        "QuestNpcEndStory"
-                    } else {
-                        "QuestNpcEnd"
-                    }
-                    .to_string(),
+                    icon_frame: frame.to_string(),
                     arrow_if_offscreen: true,
                     note_type: 0,
                     hunting_area: 0.0,
@@ -358,6 +387,7 @@ mod tests {
         ];
         let log = sim::quests::Log::default();
         let knows = |_: u64| false;
+        let offers = |_: &viewer::Npc| Vec::new();
         let overworld = vec!["map_tython_overworld".to_string()];
         let live = Live {
             notes: &notes,
@@ -368,6 +398,8 @@ mod tests {
             foes: Vec::new(),
             knows_taxi: &knows,
             class: Some("jedi_knight"),
+            offers: &offers,
+            level: 1,
         };
         let (world, mini) = collect(&live);
         let frames: Vec<&str> = world.iter().map(|m| m.icon_frame.as_str()).collect();
@@ -379,5 +411,26 @@ mod tests {
             ..live
         };
         assert!(collect(&other).0.is_empty(), "another page shows none");
+    }
+
+    fn mission(class_quest: bool, repeatable: bool, min_level: Option<i64>) -> Mission {
+        Mission {
+            class_quest,
+            repeatable,
+            min_level,
+            ..Mission::default()
+        }
+    }
+
+    #[test]
+    fn mission_givers_show_what_the_character_can_take() {
+        let class = mission(true, false, None);
+        let side = mission(false, false, Some(2));
+        let daily = mission(false, true, None);
+        assert_eq!(giver_frame(&[&side, &class], 5), Some("QuestNpcGrantStory"));
+        assert_eq!(giver_frame(&[&side], 5), Some("QuestNpcGrant"));
+        assert_eq!(giver_frame(&[&daily], 1), Some("QuestNpcGrantRepeat"));
+        assert_eq!(giver_frame(&[&side], 1), None, "too high a level yet");
+        assert_eq!(giver_frame(&[], 50), None);
     }
 }
