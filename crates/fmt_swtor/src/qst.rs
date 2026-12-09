@@ -79,7 +79,7 @@ pub const TASK_ID: u64 = 0x4000_0030_7860_fc01;
 /// The state value conversations test.
 pub const TASK_STATE: u64 = 0x4000_0041_6428_7098;
 /// How many of the task's objects count (`qstTaskCountMax`).
-pub const TASK_COUNT: u64 = 0x4000_0000_5086_14f0;
+pub const TASK_COUNT: u64 = 0x4000_0005_0862_14f0;
 pub const TASK_MAX_COUNT: u64 = 0x4000_0000_2afe_250d;
 /// The task's variable name (`qstVariableName`), such as `_b1_s1_t1`.
 pub const TASK_VARIABLE: u64 = 0x4000_0000_2ade_c3c7;
@@ -522,6 +522,13 @@ mod tests {
         assert_eq!(t.objects, [0xaa]);
         assert_eq!(t.interacts, [0xbb]);
         assert_eq!(task_key(1, 2, 3), 1 << 20 | 2 << 10 | 3);
+    }
+
+    #[test]
+    fn the_task_count_is_read_from_its_own_field() {
+        // Attack of the Flesh Raiders, "Defeat Flesh Raiders": the task's
+        // count (10) sits in this field; reading another left every count 1.
+        assert_eq!(TASK_COUNT, 0x4000_0005_0862_14f0);
     }
 
     #[test]
