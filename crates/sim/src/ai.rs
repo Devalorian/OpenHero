@@ -329,4 +329,32 @@ mod tests {
         assert!(threshold_allows(50, 49, 100));
         assert!(!threshold_allows(50, 51, 100));
     }
+
+    #[test]
+    fn a_new_top_threat_takes_over_only_past_110_percent() {
+        use super::Brain;
+        use play::EntityId;
+        let (tank, dps) = (EntityId(1), EntityId(2));
+        let mut b = Brain::new([0, 0, 0], vec![], 200);
+        b.add_threat(tank, 1_000);
+        b.add_threat(dps, 1_090);
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |_| true),
+            Some(tank),
+            "109%: the current target keeps it"
+        );
+        b.add_threat(dps, 10);
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |_| true),
+            Some(dps),
+            "110%: the switch"
+        );
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |id| id != dps),
+            Some(tank),
+            "a top that cannot be chased (dead or past the leash) is passed over"
+        );
+        b.taunt(tank);
+        assert_eq!(b.highest_threat_target(Some(dps), |_| true), Some(tank));
+    }
 }
