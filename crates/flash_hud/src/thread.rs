@@ -108,6 +108,20 @@ pub struct Status {
 /// about 30 frames a second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+/// The shortest gap between two HUD ticks. `ui_hud` is authored at 30 fps and
+/// the panel movies at 24, so ticking faster only repeats the work around the
+/// movie's own frames; the host's draw requests do not need a tick at all.
+const TICK_GAP_MIN: Duration = Duration::from_millis(33);
+/// The longest gap, so a movie that reports no frame due cannot stall the
+/// rest of the thread, such as the dock poll.
+const TICK_GAP_MAX: Duration = Duration::from_millis(250);
+
+/// How long to wait before the movie's next frame, kept between
+/// [`TICK_GAP_MIN`] and [`TICK_GAP_MAX`].
+fn next_tick_gap(movie: Duration) -> Duration {
+    movie.clamp(TICK_GAP_MIN, TICK_GAP_MAX)
+}
+
 impl HudThread {
     /// Start the HUD. `open` runs on the new thread and opens the install
     /// there, because the HUD's player cannot move between threads.
@@ -782,10 +796,14 @@ fn run(
 
         let now = Instant::now();
         let elapsed = now - last_tick;
-        // During loading/settling, tick immediately; once Ready, run on a
-        // 60 Hz cadence or immediately when a discrete event arrives so
-        // high-frequency Mouse::Move events do not saturate ActionScript.
-        if hud.stage() != Stage::Ready || discrete_event || elapsed >= FRAME_INTERVAL {
+        // Ruffle already paces the movie's frames against the rate in its
+        // header, so ticking faster than that only repeats the harness around
+        // them. During loading/settling the thread ticks at once; once Ready
+        // it ticks when the movie's next frame is due, at most 30 times a
+        // second, and at once for a discrete event so high-frequency
+        // Mouse::Move events do not saturate ActionScript.
+        let tick_gap = next_tick_gap(hud.time_til_next_frame());
+        if hud.stage() != Stage::Ready || discrete_event || elapsed >= tick_gap {
             // A long stall, such as a debugger pause, is not replayed in full.
             let dt = elapsed.min(Duration::from_millis(250));
             last_tick = now;
@@ -965,9 +983,9 @@ fn run(
             window_start = Instant::now();
         }
 
-        // While Ready, wait until the next 60 Hz tick, waking early on any command.
+        // While Ready, wait for the next tick, waking early on any command.
         if hud.stage() == Stage::Ready {
-            let wait = FRAME_INTERVAL.saturating_sub(last_tick.elapsed());
+            let wait = tick_gap.saturating_sub(last_tick.elapsed());
             if wait > Duration::from_millis(1) {
                 match commands.recv_timeout(wait) {
                     Ok(cmd) => queued_cmd = Some(cmd),

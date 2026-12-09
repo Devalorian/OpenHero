@@ -50,7 +50,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
 use ruffle_core::backend::ui::FontDefinition;
@@ -187,6 +187,10 @@ pub enum Mouse {
     Leave,
 }
 
+/// How long after a panel opens or the window resizes the reveal and
+/// stretched-text repairs keep running. It was four ticks at 60 Hz.
+const PANEL_FIXUP_WINDOW: Duration = Duration::from_millis(64);
+
 /// SWTOR's HUD, playing.
 pub struct FlashHud {
     player: Arc<Mutex<Player>>,
@@ -201,9 +205,9 @@ pub struct FlashHud {
     gpu_blitter: Option<gpu_blit::GpuBlitter>,
     width: u32,
     height: u32,
-    /// Remaining ticks to run panel-window reveal and stretched-text fixups
+    /// Until when panel-window reveal and stretched-text fixups keep running
     /// after entering `Stage::Ready`, opening a panel, or resizing.
-    panel_fixup_ticks: u8,
+    panel_fixup_until: Option<Instant>,
     /// Draws left before the stretched-text repair walks the tree again.
     fixup_draws: u8,
     /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
@@ -423,7 +427,7 @@ impl FlashHud {
             gpu_blitter,
             width,
             height,
-            panel_fixup_ticks: 0,
+            panel_fixup_until: None,
             fixup_draws: 0,
             custom_functions_ready,
         })
@@ -513,20 +517,26 @@ impl FlashHud {
                     }
                 }
                 self.game.clear_startup_caches();
-                self.panel_fixup_ticks = 4;
+                self.start_panel_fixup();
                 Stage::Ready
             }
             Stage::Settling(n) => Stage::Settling(n + 1),
             other => other,
         };
         if self.stage == Stage::Ready {
-            if self.panel_fixup_ticks > 0 {
-                self.panel_fixup_ticks -= 1;
-                if let Ok(mut player) = self.player.lock() {
-                    player.mutate_with_update_context(|context| {
-                        ruffle_core::external::reveal_loaded_panel_windows(context);
-                        ruffle_core::external::fix_stretched_edit_texts(context);
-                    });
+            // For a stretch of time rather than for a number of ticks: the
+            // HUD now ticks at the movie's own 30 fps, where four ticks would
+            // be 133 ms instead of the 64 ms they were.
+            if let Some(until) = self.panel_fixup_until {
+                if Instant::now() < until {
+                    if let Ok(mut player) = self.player.lock() {
+                        player.mutate_with_update_context(|context| {
+                            ruffle_core::external::reveal_loaded_panel_windows(context);
+                            ruffle_core::external::fix_stretched_edit_texts(context);
+                        });
+                    }
+                } else {
+                    self.panel_fixup_until = None;
                 }
             }
             let pending_opts: Vec<_> =
@@ -1262,7 +1272,7 @@ impl FlashHud {
             || name.contains("Panel")
             || name.contains("Dialog")
         {
-            self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
+            self.start_panel_fixup();
         }
         self.call(
             INVOKES,
@@ -1314,7 +1324,7 @@ impl FlashHud {
         }
         self.width = width;
         self.height = height;
-        self.panel_fixup_ticks = self.panel_fixup_ticks.max(4);
+        self.start_panel_fixup();
         if let Ok(mut player) = self.player.lock() {
             player.set_viewport_dimensions(ViewportDimensions {
                 width,
@@ -1322,6 +1332,12 @@ impl FlashHud {
                 scale_factor: 1.0,
             });
         }
+    }
+
+    /// Keep the panel reveal and stretched-text repairs running for another
+    /// [`PANEL_FIXUP_WINDOW`], which is what four 60 Hz ticks used to be.
+    fn start_panel_fixup(&mut self) {
+        self.panel_fixup_until = Some(Instant::now() + PANEL_FIXUP_WINDOW);
     }
 
     /// Whether this draw also repairs stretched panel text. The repair walks
