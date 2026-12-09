@@ -102,6 +102,27 @@ impl Mission {
     }
 }
 
+/// A record name without its last spawner-variant suffix: a placement word
+/// (`_wanderer`, `_patrol`, `_ambient`, `_static`, `_idle`) or a number
+/// (`_02`). None when it has none.
+fn strip_variant(record: &str) -> Option<&str> {
+    const WORDS: [&str; 8] = [
+        "wanderer",
+        "wander",
+        "patrol",
+        "patroller",
+        "ambient",
+        "static",
+        "idle",
+        "roamer",
+    ];
+    let (head, last) = record.rsplit_once('_')?;
+    let leaf_start = record.rfind('.').map_or(0, |i| i + 1);
+    let variant =
+        WORDS.contains(&last) || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()));
+    (variant && head.len() > leaf_start).then_some(head)
+}
+
 /// The number a step goes by in the log. Each branch numbers its steps from
 /// 1, so a step of another branch than the first is told apart by its
 /// branch in the thousands (branch 3, step 2 is 3002). The first branch's
@@ -256,9 +277,20 @@ impl Missions {
             .collect()
     }
 
-    /// The objectives a record's death ticks.
+    /// The objectives a record's death ticks. A spawner's variant of a
+    /// record (`..._wanderer`, `..._patrol`, `..._02`) counts as the record
+    /// a task names when the variant itself is named by none.
     pub fn kills(&self, record: &str) -> &[Objective] {
-        self.kills_by_name.get(record).map_or(&[], Vec::as_slice)
+        let mut name = record;
+        loop {
+            if let Some(found) = self.kills_by_name.get(name) {
+                return found;
+            }
+            match strip_variant(name) {
+                Some(shorter) => name = shorter,
+                None => return &[],
+            }
+        }
     }
 
     /// The objectives a record's death ticks, by record id.
@@ -677,6 +709,24 @@ mod tests {
             from: 1,
             to: 2
         }));
+    }
+
+    #[test]
+    fn a_spawner_variant_counts_as_its_record() {
+        assert_eq!(
+            strip_variant("npc.tython.flesh_raider_wanderer"),
+            Some("npc.tython.flesh_raider")
+        );
+        assert_eq!(
+            strip_variant("npc.tython.flesh_raider_02"),
+            Some("npc.tython.flesh_raider")
+        );
+        assert_eq!(strip_variant("npc.tython.flesh_raider"), None);
+        assert_eq!(
+            strip_variant("npc.tython.patrol"),
+            None,
+            "a leaf is never emptied"
+        );
     }
 
     #[test]
