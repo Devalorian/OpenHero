@@ -48,8 +48,9 @@ pub fn start(
                     .map(|quest| quest.states_at(step))
                     .unwrap_or_default(),
             ),
-            // A finished quest is held but at no step: no step condition holds.
-            sim::quests::Progress::Done => Some(vec![]),
+            // A finished quest is in the shared state of a quest's last
+            // step, as the game shows it to conversations.
+            sim::quests::Progress::Done => Some(vec![fmt_swtor::qst::FINAL_STATE]),
         },
         &value,
     )
@@ -1336,6 +1337,22 @@ mod tests {
             start(&conv, &quests, &log, "jedi_knight", false),
             Some(2),
             "step 2 opens the main node"
+        );
+        // A node for "not taken, or finished" (Ranna's replies after the
+        // confrontation ends her extortion quest) holds once it's done.
+        let mut after = conv.clone();
+        after.nodes[1].quests[0].steps =
+            vec![fmt_swtor::qst::UNSTARTED_STATE, fmt_swtor::qst::FINAL_STATE];
+        assert_eq!(
+            start(&after, &quests, &log, "jedi_knight", false),
+            Some(1),
+            "in progress: neither"
+        );
+        log.finish(quest_id);
+        assert_eq!(
+            start(&after, &quests, &log, "jedi_knight", false),
+            Some(2),
+            "finished: the quest's final state"
         );
     }
 
