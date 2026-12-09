@@ -100,9 +100,11 @@ impl Unit {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EffectSlot {
     pub id: u32,
-    pub name: String,
-    pub description: String,
-    pub icon: String,
+    /// Shared with the cached ability text, so a feed built every frame does
+    /// not copy or re-format it.
+    pub name: std::sync::Arc<str>,
+    pub description: std::sync::Arc<str>,
+    pub icon: std::sync::Arc<str>,
     pub positive: bool,
     pub stacks: u32,
     /// When the effect expires, in sim ms.
@@ -220,8 +222,9 @@ pub struct Slot {
     pub in_range: bool,
     /// Whether this ability is currently held in the ability queue.
     pub is_queued: bool,
-    /// Full tooltip and slot metadata answered via `as.GetsAbility`.
-    pub ability: flash_hud::game::Ability,
+    /// Full tooltip and slot metadata answered via `as.GetsAbility`. Shared
+    /// with the bar's cache, so a feed built every frame copies no text.
+    pub ability: std::sync::Arc<flash_hud::game::Ability>,
 }
 
 impl Slot {
@@ -234,7 +237,7 @@ impl Slot {
         self.id = other.id;
         self.in_range = other.in_range;
         self.is_queued = other.is_queued;
-        if self.ability != other.ability {
+        if *self.ability != *other.ability {
             self.ability = other.ability.clone();
         }
     }

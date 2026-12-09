@@ -265,8 +265,8 @@ fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
         if prev == Some(slot) {
             continue;
         }
-        if prev.is_none_or(|p| p.id != slot.id || p.ability != slot.ability) {
-            thread.set_ability(slot.id, slot.ability.clone());
+        if prev.is_none_or(|p| p.id != slot.id || *p.ability != *slot.ability) {
+            thread.set_ability(slot.id, (*slot.ability).clone());
         }
         thread.invoke(
             "onChangedQuickSlot",
@@ -393,9 +393,9 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
         thread.set_effect(
             eff.id,
             Some(flash_hud::game::Effect {
-                icon: eff.icon.clone(),
-                name: eff.name.clone(),
-                description: eff.description.clone(),
+                icon: eff.icon.to_string(),
+                name: eff.name.to_string(),
+                description: eff.description.to_string(),
                 timer,
             }),
         );

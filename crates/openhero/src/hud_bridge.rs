@@ -112,11 +112,12 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 let positive =
                     !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
                 let length = a.slow.map(|(_, ms)| ms).unwrap_or(10_000) as i64;
+                let text = crate::armory::effect_text(a.id);
                 effects.push(flash::EffectSlot {
                     id: (a.id.0 as u32).max(1) ^ (u.id.0.wrapping_mul(2654435761)),
-                    name: name_of(a.id),
-                    description: game_description(a.id),
-                    icon: icon_of(a.id).unwrap_or_default(),
+                    name: text.name,
+                    description: text.description,
+                    icon: text.icon,
                     positive,
                     stacks: b.stacks,
                     ends: b.ends as i64,
@@ -134,7 +135,8 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 description: format!(
                     "Reduces incoming weapon damage by {}% and Force/Tech damage by {}%.",
                     guard.weapon_cut, guard.force_cut
-                ),
+                )
+                .into(),
                 icon: "saberward".into(),
                 positive: true,
                 stacks: 1,
@@ -337,7 +339,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
     struct CachedBarSlot {
         id: u32,
         range_cm: i32,
-        ability: flash_hud::game::Ability,
+        ability: std::sync::Arc<flash_hud::game::Ability>,
     }
     struct BarCache {
         key: (Vec<play::AbilityId>, usize, usize, u64),
@@ -448,7 +450,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                     CachedBarSlot {
                         id: (a.0 as u32).max(1),
                         range_cm,
-                        ability: flash_hud::game::Ability {
+                        ability: std::sync::Arc::new(flash_hud::game::Ability {
                             icon: icon_of(a).unwrap_or_default(),
                             name: name_of(a),
                             description: resolved_desc,
@@ -469,7 +471,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                             is_auto_cast: false,
                             on_equip: String::new(),
                             has_effect_proc_visuals: false,
-                        },
+                        }),
                     }
                 })
                 .collect();
