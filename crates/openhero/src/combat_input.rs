@@ -1300,7 +1300,13 @@ pub(crate) fn tick_missions(
     } else {
         missions.record_kill(&mut g.world.quests, record)
     };
+    // Kept at once, as SWTOR keeps a kill: quitting after the fight must
+    // not take the mission back a step.
+    let changed = !changes.is_empty();
     report_mission_changes(g, missions, changes);
+    if changed {
+        story::save_quests(g);
+    }
 }
 
 /// The log lines for what a kill, an interaction or an arrival did to the
@@ -2398,9 +2404,21 @@ pub(crate) fn step(
                 if who != PLAYER
                     && let Some(record) = g.foe_records.get(&who).cloned()
                 {
+                    // A task can name the foe's encounter rather than its
+                    // record (Dark Temptations' ambush names
+                    // `enc.….scout_chief_moorint`).
+                    let encounter = g.foe_spawners.get(&who).and_then(|(_, e)| e.clone());
+                    let name = match (encounter, index.missions()) {
+                        (Some(e), Some(m))
+                            if m.kills(&record).is_empty() && !m.kills(&e).is_empty() =>
+                        {
+                            e
+                        }
+                        _ => record,
+                    };
                     tick_missions(
                         g,
-                        &record,
+                        &name,
                         false,
                         &mut index,
                         shared_install.as_deref().map(|s| &s.0),

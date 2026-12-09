@@ -2765,6 +2765,7 @@ pub(crate) fn arm_area_enemies(
     mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
     mut audio: ResMut<Assets<AudioSource>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut index: ResMut<crate::QuestIndex>,
 ) {
     let Some(pending) = pending.as_deref_mut() else {
         return;
@@ -2805,7 +2806,7 @@ pub(crate) fn arm_area_enemies(
                 .lock()
                 .ok()
                 .and_then(|map| map.get(&cache_key).cloned());
-            let spec = match cached {
+            let mut spec = match cached {
                 Some(entry) => entry,
                 None => {
                     let built = build_area_enemy_spec(
@@ -2814,6 +2815,7 @@ pub(crate) fn arm_area_enemies(
                         &armory,
                         &record,
                         empire_player,
+                        false,
                         banks.as_deref(),
                         &mut audio,
                         &mut sounds,
@@ -2824,6 +2826,26 @@ pub(crate) fn arm_area_enemies(
                     built
                 }
             };
+            // An NPC a mission's task has the player defeat is a foe, even
+            // one whose faction is friendly: Dark Temptations' pilgrims
+            // turn on the player once their step shows the ambush. Phasing
+            // keeps it out of the fight until then.
+            if spec.is_none() && mission_foe(&mut index, &spawner) {
+                spec = build_area_enemy_spec(
+                    install,
+                    &source,
+                    &armory,
+                    &record,
+                    empire_player,
+                    true,
+                    banks.as_deref(),
+                    &mut audio,
+                    &mut sounds,
+                );
+                if spec.is_some() {
+                    info!("foes: {} fights as a mission's target", spawner.fqn);
+                }
+            }
             if let Some(spec) = spec {
                 let g = &mut *game;
                 add_kit(&mut g.world, &spec.fight.kit);
@@ -2907,6 +2929,19 @@ pub(crate) fn arm_area_enemies(
     }
 }
 
+/// Whether a mission's kill task names this spawner, or the encounter it
+/// belongs to.
+fn mission_foe(index: &mut crate::QuestIndex, spawner: &viewer::model::Spawner) -> bool {
+    let Some(missions) = index.missions() else {
+        return false;
+    };
+    !missions.kills(&spawner.fqn).is_empty()
+        || spawner
+            .encounter
+            .as_ref()
+            .is_some_and(|e| !missions.kills(&e.fqn).is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_area_enemy_spec(
     install: &tor_vfs::Install,
@@ -2914,15 +2949,18 @@ fn build_area_enemy_spec(
     armory: &Armory,
     record: &str,
     empire_player: bool,
+    mission_target: bool,
     banks: Option<&viewer_music::sfx::SfxBanks>,
     audio: &mut Assets<AudioSource>,
     sounds: &mut viewer_music::sfx::AbilitySounds,
 ) -> Option<std::sync::Arc<AreaEnemySpec>> {
     let fields = armory.catalog.fields_by_name(install, record).ok()?;
     let npc = fmt_swtor::gom::known::Npc::from_fields(&fields);
-    let faction_id = npc.faction?;
-    if !armory.factions.is_hostile_to(faction_id, empire_player) {
-        return None;
+    if !mission_target {
+        let faction_id = npc.faction?;
+        if !armory.factions.is_hostile_to(faction_id, empire_player) {
+            return None;
+        }
     }
     debug!(
         "foes: {record} is hostile to the {}",
