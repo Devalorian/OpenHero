@@ -154,9 +154,22 @@ pub fn build_add_quests_args(owner_id: f64, missions: &[MissionEntry]) -> Vec<Va
         args.push(Value::Number(f64::from(m.level))); // level
         args.push(Value::Bool(true)); // isTrackable
         args.push(Value::Bool(m.is_tracked)); // isTracked
-        args.push(Value::Number(if m.is_class_quest { 1.0 } else { 0.0 })); // type
+        args.push(Value::Number(f64::from(quest_icon(m)))); // type
     }
     args
+}
+
+/// The quest's icon type, which both lists read as its type: the log's row
+/// (`MissionLogTreeListViewNode.setQuestType`) shows its purple story
+/// highlight for `QUEST_ICON_STORY`, and the tracker picks its icon by it.
+fn quest_icon(m: &MissionEntry) -> u32 {
+    if m.is_class_quest {
+        crate::hsl_enums::QUEST_ICON_STORY
+    } else if m.is_repeatable {
+        crate::hsl_enums::QUEST_ICON_REPEATABLE
+    } else {
+        crate::hsl_enums::QUEST_ICON_STANDARD
+    }
 }
 
 /// Build the invoke argument list for `onUpdateTrackedQuests`
@@ -173,13 +186,7 @@ pub fn build_tracked_quests_args(missions: &[MissionEntry]) -> Vec<Value> {
         if m.is_repeatable {
             quest_type |= QUEST_TYPE_REPEATABLE_BIT;
         }
-        let icon = if m.is_class_quest {
-            crate::hsl_enums::QUEST_ICON_STORY
-        } else if m.is_repeatable {
-            crate::hsl_enums::QUEST_ICON_REPEATABLE
-        } else {
-            crate::hsl_enums::QUEST_ICON_STANDARD
-        };
+        let icon = quest_icon(m);
         args.push(Value::Number(f64::from(m.id))); // questId
         args.push(Value::Number(0.0)); // gmMappedId
         args.push(Value::Number(0.0)); // resetTime
@@ -454,5 +461,21 @@ mod tests {
         };
         assert_eq!(six.journal_label(), "Kill Flesh Raiders: 2/6");
         assert!(!six.is_complete());
+    }
+
+    #[test]
+    fn a_class_mission_reaches_the_log_list_as_a_story_quest() {
+        let m = MissionEntry {
+            id: 7,
+            is_class_quest: true,
+            ..Default::default()
+        };
+        let args = build_add_quests_args(1.0, &[m]);
+        assert_eq!(
+            args.last(),
+            Some(&Value::Number(f64::from(
+                crate::hsl_enums::QUEST_ICON_STORY
+            )))
+        );
     }
 }
