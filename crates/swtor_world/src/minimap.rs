@@ -55,6 +55,14 @@ pub struct Page {
 }
 
 impl Page {
+    /// The page's own id, as missions' tasks name it: FNV-1a (64-bit) of
+    /// its name in upper case.
+    pub fn id(&self) -> u64 {
+        self.name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b.to_ascii_uppercase())).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
     /// Where `p` (metres) falls on the texture, from 0 to 1 each way.
     pub fn uv(&self, x: f32, z: f32) -> (f32, f32) {
         (

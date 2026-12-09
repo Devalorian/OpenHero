@@ -107,6 +107,17 @@ pub const VARIABLE_ID: u64 = 0x4000_0034_b21e_56a4;
 /// anywhere inside the quest's tasks. "Take a Speeder to the Gnarls" names
 /// Tython's.
 pub const TASK_AREA: u64 = 0x4000_001c_e455_7d03;
+/// Where a task sends the player: an object holding [`TASK_AREA`] and
+/// [`TASK_MAP_PAGE`].
+pub const TASK_LOCATION: u64 = 0x4000_0030_679d_7334;
+/// The map page a task points to: FNV-1a of the page's `mapName` in upper
+/// case, the page's own id ("Take a Speeder to the Gnarls" names the
+/// Gnarls' page, "Secure the Gnarls Cavern" `map_int_gnarls_cave01`).
+pub const TASK_MAP_PAGE: u64 = 0x4000_001c_e455_7d04;
+/// The quest variable a task's script event sets ("Take a Speeder to the
+/// Gnarls" names `hook_take_a_transport_to_the_gnarls`): one of the quest's
+/// own variables, by id.
+pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
 /// The shared state value of every quest's first step (branch 1, step 1),
 /// which is also what a conversation sees for a quest the player has not
 /// taken: the nodes that grant a quest test for it (`Master Satele Shan`
@@ -131,6 +142,10 @@ pub struct Task {
     /// The records a kill ticks, then those an interaction ticks.
     pub objects: Vec<u64>,
     pub interacts: Vec<u64>,
+    /// The map page it points to ([`TASK_MAP_PAGE`]).
+    pub map_page: Option<u64>,
+    /// The quest variable its script event sets ([`TASK_HOOK`]).
+    pub hook: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -329,6 +344,11 @@ fn task(fields: &[Field]) -> Task {
         variable: text(get(fields, TASK_VARIABLE)),
         objects: map_keys(get(fields, TASK_OBJECTS)),
         interacts: map_keys(get(fields, TASK_INTERACTS)),
+        map_page: match get(fields, TASK_LOCATION) {
+            Some(Value::Object(at)) => int(get(at, TASK_MAP_PAGE)).map(|p| p as u64),
+            _ => None,
+        },
+        hook: ref_id(get(fields, TASK_HOOK)),
     }
 }
 

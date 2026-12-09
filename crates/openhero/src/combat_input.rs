@@ -1295,6 +1295,16 @@ pub(crate) fn tick_missions(
     } else {
         missions.record_kill(&mut g.world.quests, record)
     };
+    report_mission_changes(g, missions, changes);
+}
+
+/// The log lines for what a kill, an interaction or an arrival did to the
+/// player's missions.
+pub(crate) fn report_mission_changes(
+    g: &mut Game,
+    missions: &swtor_world::quests::Missions,
+    changes: Vec<swtor_world::quests::Change>,
+) {
     for change in changes {
         let label = |mission| missions.by_index(mission).map_or("?", |m| m.label());
         let line = match change {

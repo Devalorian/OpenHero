@@ -435,6 +435,7 @@ fn main() {
             .in_set(Stage::Input),
     )
     .add_systems(Update, mission_markers::apply_phasing.after(sync))
+    .add_systems(Update, mission_markers::arrive_on_pages.after(sync))
     .add_systems(
         PostUpdate,
         mission_markers::face_mission_markers

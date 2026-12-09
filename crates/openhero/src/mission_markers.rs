@@ -308,6 +308,56 @@ pub(crate) fn apply_phasing(
     }
 }
 
+/// Arrival tasks, which the game's server finishes from its own triggers:
+/// a taxi ride landing where a task's event says ("Take a Speeder to the
+/// Gnarls": `hook_take_a_transport_to_the_gnarls`, done at the Gnarls
+/// Outpost terminal), and entering the interior a task points to ("Secure
+/// the Gnarls Cavern": the cave's map page). The overworld page is not a
+/// place to arrive at: a task pointing there waits for its event. Looked at
+/// again whenever the page or the log changes, so a step that starts with
+/// the player already inside is done too.
+pub(crate) fn arrive_on_pages(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    overlay: Option<Res<crate::flash::Overlay>>,
+    mut last: Local<Option<(u64, sim::quests::Log)>>,
+) {
+    if let Some(missions) = index.loaded()
+        && let Some(terminal) = crate::taxi::take_arrival()
+    {
+        let g = &mut *game;
+        let changes = missions.record_transport(&mut g.world.quests, &terminal);
+        if !changes.is_empty() {
+            info!("missions: a taxi landed at {terminal}");
+            crate::combat_input::report_mission_changes(g, missions, changes);
+            crate::story::save_quests(g);
+        }
+    }
+    let Some((page, interior)) = overlay.and_then(|o| o.map_page_id()) else {
+        return;
+    };
+    if game.talk.is_some()
+        || last
+            .as_ref()
+            .is_some_and(|(p, log)| *p == page && *log == game.world.quests)
+    {
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    let g = &mut *game;
+    if interior {
+        let changes = missions.record_arrival(&mut g.world.quests, page);
+        if !changes.is_empty() {
+            info!("missions: arrived on map page {page:016x}");
+            crate::combat_input::report_mission_changes(g, missions, changes);
+            crate::story::save_quests(g);
+        }
+    }
+    *last = Some((page, g.world.quests.clone()));
+}
+
 /// Keeps each marker over its NPC's head, facing the camera.
 pub(crate) fn face_mission_markers(
     cameras: Query<&GlobalTransform, With<viewer::MainCamera>>,

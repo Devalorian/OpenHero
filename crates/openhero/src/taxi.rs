@@ -38,6 +38,14 @@ static USED: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 static PICKED: Mutex<Option<u32>> = Mutex::new(None);
 /// The window was closed.
 static CLOSED: Mutex<bool> = Mutex::new(false);
+/// The `tax.*` record of the terminal the last ride landed at, until the
+/// missions have seen it (`take_arrival`).
+static ARRIVED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The terminal the last taxi ride landed at, once.
+pub(crate) fn take_arrival() -> Option<String> {
+    ARRIVED.lock().ok().and_then(|mut a| a.take())
+}
 
 /// The player used a taxi pad at `at`.
 pub(crate) fn use_pad(at: [f32; 3]) {
@@ -402,6 +410,8 @@ pub(crate) struct TaxiRide {
     travelled: f32,
     landing: Vec3,
     to: String,
+    /// The destination terminal's `tax.*` record.
+    to_record: String,
     /// Where the speeder is, its heading (yaw about up, radians, 0 with its
     /// nose down +Z), nose up and bank, and the turn they make.
     at: Vec3,
@@ -780,6 +790,7 @@ pub(crate) fn choose(
         travelled: 0.0,
         landing,
         to: to.name.clone(),
+        to_record: to.record.clone(),
         at: start,
         yaw,
         pitch: 0.0,
@@ -917,6 +928,9 @@ pub(crate) fn fly(
         let line = format!("Arrived at {}", ride.to);
         info!("taxis: {line}");
         game.log.push(line);
+        if let Ok(mut a) = ARRIVED.lock() {
+            *a = Some(ride.to_record.clone());
+        }
         ride.done = true;
     }
 }

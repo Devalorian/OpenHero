@@ -30,6 +30,12 @@ pub struct MissionTask {
     /// The task's own quest variable (`qstTaskTrackingItemId`): a
     /// conversation that sets it does the task.
     pub variable: Option<u64>,
+    /// The map page it sends the player to (`qst::TASK_MAP_PAGE`): a task
+    /// with nothing to kill or use is done on arriving there.
+    pub map_page: Option<u64>,
+    /// The name of the quest variable its script event sets
+    /// (`hook_take_a_transport_to_the_gnarls`).
+    pub hook: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -380,6 +386,78 @@ impl Missions {
         self.tick(log, self.talks_by_id(id))
     }
 
+    /// The player has arrived on the map page `page` (its id, as
+    /// [`fmt_swtor::qst::TASK_MAP_PAGE`] holds it): every held mission whose
+    /// step has a task with nothing to kill or use that points there ("Take
+    /// a Speeder to the Gnarls", "Go to the Jedi Temple") does that task.
+    pub fn record_arrival(&self, log: &mut Log, page: u64) -> Vec<Change> {
+        let mut objectives = vec![];
+        for (quest, _) in log.iter() {
+            let (Some(step), Some(&index)) = (log.step(quest), self.by_id.get(&quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.map_page == Some(page)
+                    && t.kills.is_empty()
+                    && t.talks.is_empty()
+                    && log.task_count(quest, t.key) < t.count
+                {
+                    objectives.push(Objective {
+                        mission: index,
+                        step,
+                        key: t.key,
+                        count: t.count,
+                    });
+                }
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
+    /// A taxi ride has landed at the terminal `terminal` (its `tax.*`
+    /// record's name). A held mission's task with nothing to kill or use
+    /// whose event is taking a transport somewhere
+    /// (`hook_take_a_transport_to_the_gnarls`) is done when every word of
+    /// that place is in the terminal's name (`tax.tython.poi_gnarlsoutpost…`).
+    pub fn record_transport(&self, log: &mut Log, terminal: &str) -> Vec<Change> {
+        let terminal = terminal.to_ascii_lowercase();
+        let goes_there = |hook: &str| {
+            let hook = hook.to_ascii_lowercase();
+            let Some(place) = ["transport_to_", "taxi_to_", "speeder_to_", "shuttle_to_"]
+                .iter()
+                .find_map(|k| hook.split_once(k).map(|(_, p)| p.to_string()))
+            else {
+                return false;
+            };
+            let words: Vec<&str> = place
+                .split('_')
+                .filter(|w| !w.is_empty() && *w != "the")
+                .collect();
+            !words.is_empty() && words.iter().all(|w| terminal.contains(w))
+        };
+        let mut objectives = vec![];
+        for (quest, _) in log.iter() {
+            let (Some(step), Some(&index)) = (log.step(quest), self.by_id.get(&quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.kills.is_empty()
+                    && t.talks.is_empty()
+                    && t.hook.as_deref().is_some_and(goes_there)
+                    && log.task_count(quest, t.key) < t.count
+                {
+                    objectives.push(Objective {
+                        mission: index,
+                        step,
+                        key: t.key,
+                        count: t.count,
+                    });
+                }
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
     fn tick(&self, log: &mut Log, objectives: &[Objective]) -> Vec<Change> {
         let mut changes = vec![];
         // One event completes at most one step of a mission: a record that
@@ -503,6 +581,14 @@ impl Missions {
                         kills: t.objects.clone(),
                         talks: t.interacts.clone(),
                         variable: t.id,
+                        map_page: t.map_page,
+                        hook: t.hook.and_then(|h| {
+                            quest
+                                .variables
+                                .iter()
+                                .find(|(id, _)| *id == h)
+                                .map(|v| v.1.clone())
+                        }),
                     }
                 })
                 .collect();
@@ -949,5 +1035,85 @@ mod tests {
         assert_eq!(phase_at(&m, benor, None), Some(false));
         assert_eq!(phase_at(&m, derrin, None), Some(true));
         assert_eq!(phase_at(&m, 3, at(6)), None, "never named");
+    }
+
+    #[test]
+    fn arriving_on_a_task_s_page_does_a_task_with_nothing_to_kill_or_use() {
+        const GNARLS: u64 = 0xc661_dfb6_9e26_89bc;
+        let task = |step: i64, page: Option<u64>, kills: Vec<u64>| MissionTask {
+            number: 1,
+            key: task_key(1, step, 1),
+            count: 1,
+            kills,
+            map_page: page,
+            ..Default::default()
+        };
+        let step = |number: i64, t: MissionTask| MissionStep {
+            branch: 1,
+            number,
+            tasks: vec![t],
+            ..Default::default()
+        };
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.speeder".into(),
+            steps: vec![
+                step(3, task(3, Some(GNARLS), vec![])),
+                step(4, task(4, Some(GNARLS), vec![0xaa])),
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 3);
+        // Elsewhere: nothing.
+        assert!(missions.record_arrival(&mut log, 1).is_empty());
+        let changes = missions.record_arrival(&mut log, GNARLS);
+        assert!(changes.contains(&Change::Advanced {
+            mission: 0,
+            from: 3,
+            to: 4
+        }));
+        // Step 4 has foes to defeat: being there is not enough.
+        assert!(missions.record_arrival(&mut log, GNARLS).is_empty());
+        assert_eq!(log.step(9), Some(4));
+    }
+
+    #[test]
+    fn a_taxi_landing_where_a_task_s_event_says_does_it() {
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.speeder".into(),
+            steps: vec![
+                MissionStep {
+                    branch: 1,
+                    number: 3,
+                    tasks: vec![MissionTask {
+                        number: 1,
+                        key: task_key(1, 3, 1),
+                        count: 1,
+                        hook: Some("hook_take_a_transport_to_the_gnarls".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                MissionStep {
+                    branch: 1,
+                    number: 4,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 3);
+        assert!(
+            missions
+                .record_transport(&mut log, "tax.tython.poi_jedi_temple")
+                .is_empty()
+        );
+        missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
+        assert_eq!(log.step(9), Some(4));
     }
 }
