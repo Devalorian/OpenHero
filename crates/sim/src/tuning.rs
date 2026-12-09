@@ -18,6 +18,10 @@ pub const OUT_OF_COMBAT_HEALTH_PER_MILLE: i64 = 20;
 pub const NPC_ARMOUR_WEIGHT: i64 = 589_686_270_506_543_030;
 pub const NPC_ARMOUR_QUALITY: i64 = 3;
 
+/// How much of a glancing blow's damage is lost, per mille. The install
+/// has the glance chance as a rating but not the cut. [estimate: 30%]
+pub const GLANCE_CUT: i32 = 300;
+
 /// Focus and Rage lost each second out of combat, in hundredths: about one
 /// point every 2.5 s. [community]
 pub const OUT_OF_COMBAT_FOCUS_DRAIN: Centi = 40;
