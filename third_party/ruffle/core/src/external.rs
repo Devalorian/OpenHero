@@ -2332,6 +2332,23 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
             fn_proto,
             None,
         );
+        let centered_key = AvmString::new_utf8(activation.gc(), "_ohCentered");
+        let size_key = AvmString::new_utf8(activation.gc(), "m_dynamic_window_size");
+        let x_key = AvmString::new_utf8(activation.gc(), "x");
+        let y_key = AvmString::new_utf8(activation.gc(), "y");
+        let layout_key = AvmString::new_utf8(activation.gc(), "layoutWindow");
+        let wm = avm1_object_at_path(&mut activation, "as.UI.Window.WindowManager.WindowManager")
+            .and_then(|cls| {
+                let get_wm = AvmString::new_utf8(activation.gc(), "getWindowManager");
+                cls.call_method(
+                    get_wm,
+                    &[],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+                .ok()
+            })
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten());
         let keys = new_windows.get_keys(&mut activation, false);
         for k in keys {
             if let Some(w) = new_windows
@@ -2386,17 +2403,34 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
+                        // Centred on screen, as the game opens these windows:
+                        // a window pinned near the top-left corner sits under
+                        // the player's and companion's frames, which hide its
+                        // first tab (the log's MISSIONS, the sheet's GEAR).
+                        let centered = avm1_object_at_path(
+                            &mut activation,
+                            "as.UI.Window.WindowManager.WindowManager",
+                        )
+                        .and_then(|m| {
+                            let k = AvmString::new_utf8(activation.gc(), "ALIGN_CENTERED");
+                            m.get(k, &mut activation).ok()
+                        })
+                        .filter(|v| !matches!(v, Avm1Value::Undefined));
+                        let (align, offset) = match centered {
+                            Some(c) => (c, (0.0, 0.0)),
+                            None => (Avm1Value::Number(1.0), (80.0, 60.0)),
+                        };
                         let set_align = AvmString::new_utf8(activation.gc(), "setAnchorAlignment");
                         let _ = w.call_method(
                             set_align,
-                            &[Avm1Value::Number(1.0)],
+                            &[align],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
                         let set_off = AvmString::new_utf8(activation.gc(), "setAnchorOffset");
                         let _ = w.call_method(
                             set_off,
-                            &[Avm1Value::Number(80.0), Avm1Value::Number(60.0)],
+                            &[Avm1Value::Number(offset.0), Avm1Value::Number(offset.1)],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
@@ -2416,6 +2450,40 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
                         crate::avm1::ExecutionReason::Special,
                     );
                     let _ = c.set(drag_wired_key, Avm1Value::Bool(true), &mut activation);
+                }
+                // Centring needs the window's size, which it only has once its
+                // panels have loaded: hand it to the window manager then and
+                // lay the window out again, once.
+                if !matches!(
+                    w.get(centered_key, &mut activation),
+                    Ok(Avm1Value::Bool(true))
+                ) && let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && matches!(
+                        win.get(content_key, &mut activation)
+                            .ok()
+                            .and_then(|v| v.as_object(&mut activation))
+                            .map(|c| c.get(drag_wired_key, &mut activation)),
+                        Some(Ok(Avm1Value::Bool(true)))
+                    )
+                    && let Some(d) = win.as_display_object()
+                    && let Ok(Avm1Value::Object(size)) = w.get(size_key, &mut activation)
+                    && let Some(wm) = wm
+                {
+                    let (width, height) = (d.width(), d.height());
+                    if width > 200.0 && height > 150.0 {
+                        let _ = size.set(x_key, Avm1Value::Number(width), &mut activation);
+                        let _ = size.set(y_key, Avm1Value::Number(height), &mut activation);
+                        let _ = wm.call_method(
+                            layout_key,
+                            &[Avm1Value::Object(w)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let _ = w.set(centered_key, Avm1Value::Bool(true), &mut activation);
+                    }
                 }
                 if matches!(
                     w.get(win_flag_key, &mut activation),
