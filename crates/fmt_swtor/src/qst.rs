@@ -131,6 +131,13 @@ pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
 /// for it.
 pub const UNSTARTED_STATE: i64 = 0x76f7_df05_cf70_f26c;
 
+/// The shared state value of a quest's last step (4,189 of the install's
+/// 9,442 quests end on it), which is also what a conversation sees for a
+/// quest the player has finished: nodes test a quest for "not taken or
+/// finished" as this and [`UNSTARTED_STATE`] together (Ranna Tao'Ven's
+/// replies after the confrontation, which ends her extortion quest).
+pub const FINAL_STATE: i64 = 0xc8db_32f4_ddab_5a75_u64 as i64;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Task {
     /// Its number within the step (`qstTaskId`), from 1.

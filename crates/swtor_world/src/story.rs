@@ -847,6 +847,60 @@ mod tests {
     }
 
     #[test]
+    fn the_confrontations_last_choice_moves_the_mission_down_its_branch() {
+        use crate::quests::{Mission, MissionStep, MissionTask, Missions};
+        // Dark Temptations at 6001: "Go in peace" (#340) sets the peaceful
+        // flag and skips the fight; "You made a deal with a monster" ends
+        // on #836, which sets the fight flag, and the fight step follows.
+        const QUEST: u64 = 0xe000_a9cb_998f_eba9;
+        const PEACE: u64 = 0xa9cb_998f_eba9_00ce;
+        const FIGHT: u64 = 0xa9cb_998f_eba9_026a;
+        let step = |branch: i64, number: i64, kills: bool, next: &[i64]| MissionStep {
+            branch,
+            number,
+            tasks: vec![MissionTask {
+                number: 1,
+                key: number as u32,
+                kills: if kills { vec![0xaa] } else { vec![] },
+                count: 1,
+                ..Default::default()
+            }],
+            next_branches: next.to_vec(),
+            ..Default::default()
+        };
+        let missions = Missions::from_list(vec![Mission {
+            id: QUEST,
+            steps: vec![
+                step(6, 6001, false, &[]),
+                step(6, 6002, true, &[]),
+                step(6, 6003, false, &[12]),
+                step(12, 12001, false, &[]),
+            ],
+            variables: vec![
+                (PEACE, "cnv_dealt_peacefully_pilgrims".into()),
+                (FIGHT, "cnv_chose_to_fight_pilgrims".into()),
+            ],
+            ..Default::default()
+        }]);
+        for (flag, to) in [(FIGHT, 6002), (PEACE, 12001)] {
+            let mut log = Log::default();
+            log.take(QUEST);
+            log.set_step(QUEST, 6001);
+            let mut choice = node(836, &[]);
+            choice.action = Some((QUEST, vec![flag, 1, 0xb]));
+            let events = apply_node(&missions, &mut log, &choice);
+            assert!(
+                events.contains(&Event::Advanced {
+                    quest: QUEST,
+                    from: 6001,
+                    to
+                }),
+                "{flag:x}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_end_completes_and_a_grant_then_end_is_done_at_once() {
         let (missions, story) = fixture();
         let _ = story;

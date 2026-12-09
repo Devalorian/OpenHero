@@ -580,6 +580,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         holster: false,
         sit: false,
         talk_left: false,
+        talk_tail: Vec::new(),
         escape: false,
         autorun: false,
         focus_target: None,

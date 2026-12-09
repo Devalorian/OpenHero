@@ -1472,8 +1472,7 @@ pub(crate) fn script(
             if let Some(g) = game.as_mut() {
                 // In a conversation Escape leaves it, as `read_input` does.
                 if arg == "Escape" && g.talk.is_some() {
-                    g.talk = None;
-                    g.talk_left = true;
+                    g.close_talk(true);
                 } else {
                     g.mapper.press(input::Source::Key(arg.to_string()));
                     g.mapper.release(input::Source::Key(arg.to_string()));

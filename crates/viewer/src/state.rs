@@ -45,6 +45,10 @@ pub struct Game {
     /// The player left the conversation part way (Escape), rather than
     /// playing it to its end: it does not count as spoken to.
     pub talk_left: bool,
+    /// Nodes the conversation entered in the frame it closed: what they do
+    /// to the quest log still happens (a fight's last silent nodes set its
+    /// story flag and move the mission on).
+    pub talk_tail: Vec<fmt_swtor::cnv::Node>,
     /// Escape was pressed with the SWTOR HUD up: it closes a window, clears
     /// the target or opens the game options, in that order.
     pub escape: bool,
@@ -356,6 +360,23 @@ pub struct Talk {
     pub npc: Option<String>,
     /// The node whose face was last started, so each line starts once.
     pub faced: Option<i64>,
+}
+
+impl Game {
+    /// Closes the conversation. Nodes it entered and the story has not
+    /// read yet go to [`Game::talk_tail`], so their quest actions still
+    /// apply. `left`: left part way (Escape), not played to its end.
+    pub fn close_talk(&mut self, left: bool) {
+        if let Some(mut t) = self.talk.take() {
+            let entered = std::mem::take(&mut t.walk.entered);
+            self.talk_tail.extend(
+                entered
+                    .iter()
+                    .filter_map(|id| t.walk.conversation.node(*id).cloned()),
+            );
+        }
+        self.talk_left = left;
+    }
 }
 
 impl Talk {
