@@ -1447,6 +1447,7 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 attacker: Attacker::Player,
                 level,
                 bonus_damage: bonus,
+                weapon: None,
             };
             match numbers::definition(&a, &tables, &keys, caster, numbers::Shape::default()) {
                 Ok(def) => print_definition(&a.name, &def, as_json),
