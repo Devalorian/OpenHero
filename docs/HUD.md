@@ -401,13 +401,14 @@ and tinted by each particle's `ParticleHueColors`; a package such as
 the NPC as caster and target both. The names carry neither "mission" nor
 "marker", and the client's own code names none of them.
 
-The viewer draws the finished picture instead of the effect
-(`quest_icon_story_complete.dds`, `quest_icon_complete.dds`), facing the
-camera above the `nameplate` bone, while a held mission's "speak to" task
-names the NPC (`openhero::mission_markers`). Played through the effect
-runtime, the layers spawn on the right bone but are not drawn, and an
-emitter whose interval is 1.5 s or more (these emit every 3.5 to 5 s) emits
-once only.
+The viewer draws the finished picture (`quest_icon_story_complete.dds`,
+`quest_icon_complete.dds`), square on to the camera above the nameplate,
+while a held mission's "speak to" task names the NPC
+(`openhero::mission_markers`). The effect itself now plays too (its layers
+face the player's camera, keep emitting and take their hue), but the
+viewer's bloom calibration multiplies a `FULLBASE_MEDIUM` particle about
+four times (a 1.8 boost and a 2.25 gain), which turns its purple pale pink,
+and its particles come out about two thirds of the picture's size.
 
 ## NPC nameplates
 
