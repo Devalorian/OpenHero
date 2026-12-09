@@ -149,6 +149,7 @@ pub fn dress(
     shared_install: Option<Res<viewer::SharedInstall>>,
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window>,
+    ui_scale: Res<UiScale>,
 ) {
     let Some((screen, children)) = screens.iter().next() else {
         return;
@@ -238,14 +239,10 @@ pub fn dress(
             name.to_string()
         }
     });
-    // The tip's text is small in the game: about a 75th of the stage's
-    // height, the stage being the largest 4:3 box the window holds.
     let tip_px = windows
         .iter()
         .next()
-        .map(|w| (w.height()).min(w.width() * STAGE.1 / STAGE.0) / 75.0)
-        .unwrap_or(11.0)
-        .clamp(9.0, 22.0);
+        .map_or(11.0, |w| tip_size(w, ui_scale.0));
     let mut pieces = Vec::new();
     if let Some(image) = backdrop {
         pieces.push(
@@ -284,6 +281,7 @@ pub fn dress(
                 BackgroundColor(Color::srgba(0.01, 0.03, 0.05, 0.92)),
                 BorderColor::all(Color::srgba(0.16, 0.45, 0.55, 0.8)),
                 children![(
+                    LoadingTip,
                     Text::new(tip),
                     TextFont {
                         font_size: bevy::text::FontSize::Px(tip_px),
@@ -364,14 +362,43 @@ pub fn dress(
     commands.entity(stage).add_children(&pieces);
 }
 
+/// The loading tip's text, sized from the window each frame.
+#[derive(Component)]
+pub struct LoadingTip;
+
+/// The tip's text is small in the game: about a 75th of the stage's
+/// height, the stage being the largest 4:3 box the window holds. The
+/// interface's own scale (`UiScale`, the window against the 1280x720 the
+/// layout is drawn for) multiplies every font size, so it is taken back
+/// out: counted twice, the tip came out half as large again at 1080p.
+fn tip_size(w: &Window, ui_scale: f32) -> f32 {
+    let on_screen = (w.height().min(w.width() * STAGE.1 / STAGE.0) / 75.0).clamp(9.0, 22.0);
+    on_screen / ui_scale.max(0.1)
+}
+
 /// Fills the bar while the screen is drawn (toward 90%: how far a load has
 /// come is not reported, and the build itself holds the frame) and turns
-/// the spinner.
+/// the spinner. The tip follows the window's size and the interface scale
+/// as they are now, so a resize while loading keeps it right.
 pub fn animate(
     time: Res<Time>,
     mut bars: Query<(&mut Node, &Progress)>,
     mut spinners: Query<&mut UiTransform, With<Spin>>,
+    windows: Query<&Window>,
+    ui_scale: Res<UiScale>,
+    mut tips: Query<&mut TextFont, With<LoadingTip>>,
 ) {
+    if let Some(w) = windows.iter().next() {
+        let px = tip_size(w, ui_scale.0);
+        for mut font in &mut tips {
+            let bevy::text::FontSize::Px(now) = font.font_size else {
+                continue;
+            };
+            if (now - px).abs() > 0.01 {
+                font.font_size = bevy::text::FontSize::Px(px);
+            }
+        }
+    }
     for (mut node, progress) in &mut bars {
         let t = progress.0.elapsed().as_secs_f32();
         let share = 0.9 * (1.0 - (-t / 1.5).exp());
