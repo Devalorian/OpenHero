@@ -53,9 +53,8 @@ pub const REPEATABLE: u64 = 0x4000_0000_2c98_4a81;
 pub const CAN_FAIL: u64 = 0x4000_0000_2b8c_1d8c;
 pub const FAIL_TIME: u64 = 0x4000_0000_2b8c_1d8e;
 pub const ABANDONABLE: u64 = 0x4000_0018_9575_bff1;
-/// Named `qstRewardsCredits` by the emu's field list, but its values are far
-/// too large for a credit amount (from -7e18 to 2.7e18 seen), so its
-/// meaning is not settled and the mission reader does not show it.
+/// The quest's row of the credits table (`qstRewardsCredits`): a key of
+/// `qstrewardscreditsData`, whose row gives the credits by level.
 pub const CREDITS: u64 = 0x4000_000b_8c27_905a;
 /// The journal category's name, as a string id (`qstCategoryDisplayName`).
 pub const CATEGORY: u64 = 0x4000_0035_0898_6660;

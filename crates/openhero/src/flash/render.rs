@@ -439,6 +439,7 @@ impl Overlay {
             player_xp: 0,
             player_level: 1,
             last_missions: Vec::new(),
+            reward_looks: Default::default(),
             last_map_info: flash_hud::panels::MapInfo::default(),
             last_pos: None,
             last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),

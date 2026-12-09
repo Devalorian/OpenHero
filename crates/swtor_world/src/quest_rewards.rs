@@ -1,0 +1,358 @@
+//! What a mission gives: its experience, its credits and the items it hands
+//! out, from the install's reward tables.
+//!
+//! - Experience is `qstExperiencePrototype`'s amount for the mission's level,
+//!   times `qstExperienceMultiplierPrototype`'s factor for its difficulty.
+//! - Credits are a row of `qstrewardscreditsData` (the row the mission's
+//!   `qstRewardsCredits` names) at its level, times the difficulty's factor
+//!   in `qstrewardscreditsdifficultyscale`.
+//! - Items are the mission's list in `qstRewardsInfoPrototype`: each item
+//!   for some classes (or all), maybe behind a condition such as the
+//!   player's discipline, and for a range of levels.
+//!
+//! The live game can add its own boosts on top (experience events and the
+//! like); none of those are in these tables.
+
+use fmt_swtor::gom::fields::{Fields, Value};
+use std::collections::HashMap;
+
+use crate::catalog::PrototypeCatalog;
+
+const EXPERIENCE: &str = "qstExperiencePrototype";
+/// Level to experience.
+const EXPERIENCE_BY_LEVEL: u64 = 0x4000_0041_436f_3641;
+const EXPERIENCE_MULTIPLIER: &str = "qstExperienceMultiplierPrototype";
+/// Difficulty to the experience's factor.
+const EXPERIENCE_BY_DIFFICULTY: u64 = 0x4000_000e_68c4_3612;
+const CREDITS: &str = "qstrewardscreditsData";
+/// Row to (level to credits).
+const CREDITS_ROWS: u64 = 0x4000_000b_8c27_9054;
+const CREDITS_SCALE: &str = "qstrewardscreditsdifficultyscale";
+/// Rows of (difficulty's name, credits' factor, a second factor).
+const CREDITS_SCALE_ROWS: u64 = 0x4000_0000_0069_c692;
+/// Difficulty's name to its number.
+const CREDITS_SCALE_NAMES: u64 = 0x4000_0000_0069_c693;
+const ITEMS: &str = "qstRewardsInfoPrototype";
+/// Mission to its list of items.
+const ITEMS_BY_MISSION: u64 = 0x4000_0042_e146_d0c0;
+const ITEM: u64 = 0x4000_0010_d9f3_5ee6;
+const ITEM_CLASSES: u64 = 0x4000_0010_d9f3_5ee9;
+const ITEM_COUNT: u64 = 0x4000_0011_0795_8075;
+const ITEM_CONDITION: u64 = 0x4000_0043_3a9c_8933;
+const ITEM_MIN_LEVEL: u64 = 0x4000_0049_b300_6cb8;
+const ITEM_MAX_LEVEL: u64 = 0x4000_0049_b300_6cb9;
+
+/// One item a mission can give.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RewardItem {
+    /// The `itm.` record.
+    pub item: u64,
+    /// The classes (`class.pc.`) it is for; empty for every class.
+    pub classes: Vec<u64>,
+    /// A `cnd.` record the player must meet, such as a discipline.
+    pub condition: Option<u64>,
+    pub count: i64,
+    pub min_level: i64,
+    pub max_level: i64,
+}
+
+impl RewardItem {
+    /// Whether a player of `class` at `level` gets it, `met` telling
+    /// whether a condition holds.
+    pub fn is_for(&self, class: Option<u64>, level: i64, met: impl FnMut(u64) -> bool) -> bool {
+        (self.classes.is_empty() || class.is_some_and(|c| self.classes.contains(&c)))
+            && (self.min_level <= 0 || level >= self.min_level)
+            && (self.max_level <= 0 || level <= self.max_level)
+            && self.condition.is_none_or(met)
+    }
+}
+
+/// The install's reward tables, read once.
+#[derive(Debug, Clone, Default)]
+pub struct RewardTables {
+    experience: HashMap<i64, i64>,
+    experience_factor: HashMap<i64, f64>,
+    credits: HashMap<i64, HashMap<i64, f64>>,
+    credits_factor: HashMap<i64, f64>,
+    items: HashMap<u64, Vec<RewardItem>>,
+}
+
+impl RewardTables {
+    pub fn load(install: &tor_vfs::Install, catalog: &PrototypeCatalog) -> Self {
+        let read = |name: &str| catalog.fields_by_name(install, name).ok();
+        let mut out = RewardTables::default();
+        if let Some(f) = read(EXPERIENCE) {
+            out.experience = int_map(field(&f, EXPERIENCE_BY_LEVEL), int);
+        }
+        if let Some(f) = read(EXPERIENCE_MULTIPLIER) {
+            out.experience_factor = int_map(field(&f, EXPERIENCE_BY_DIFFICULTY), float);
+        }
+        if let Some(f) = read(CREDITS) {
+            out.credits = int_map(field(&f, CREDITS_ROWS), |v| Some(int_map(Some(v), float)));
+        }
+        if let Some(f) = read(CREDITS_SCALE) {
+            out.credits_factor = credits_factors(&f);
+        }
+        if let Some(f) = read(ITEMS) {
+            out.items = items(field(&f, ITEMS_BY_MISSION));
+        }
+        out
+    }
+
+    /// The experience a mission at `level` and `difficulty` gives.
+    pub fn experience(&self, level: i64, difficulty: Option<i64>) -> u32 {
+        let base = self.experience.get(&level).copied().unwrap_or(0) as f64;
+        let factor = difficulty
+            .and_then(|d| self.experience_factor.get(&d).copied())
+            .unwrap_or(1.0);
+        (base * factor).round().max(0.0) as u32
+    }
+
+    /// The credits a mission gives: `row` is its `qstRewardsCredits`.
+    pub fn credits(&self, row: Option<i64>, level: i64, difficulty: Option<i64>) -> u32 {
+        let Some(base) = row
+            .and_then(|r| self.credits.get(&r))
+            .and_then(|levels| levels.get(&level))
+        else {
+            return 0;
+        };
+        let factor = difficulty
+            .and_then(|d| self.credits_factor.get(&d).copied())
+            .unwrap_or(1.0);
+        (base * factor).round().max(0.0) as u32
+    }
+
+    /// Every item a mission's list holds, for any class.
+    pub fn items(&self, mission: u64) -> &[RewardItem] {
+        self.items.get(&mission).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// How an item shows in a window: its name, icon and quality.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ItemLook {
+    pub name: String,
+    pub icon: String,
+    pub quality: u32,
+    /// Whether it stacks (a medpac does, a weapon does not).
+    pub stacks: bool,
+}
+
+/// Each item's look, its name from the `str.itm` table in `lang` (read once
+/// for the lot); an item the install does not hold is left out.
+pub fn item_looks(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    items: &[u64],
+    lang: &str,
+) -> HashMap<u64, ItemLook> {
+    use fmt_swtor::stb;
+    let records: Vec<(u64, fmt_swtor::gom::known::ItemRecord)> = items
+        .iter()
+        .filter_map(|&id| {
+            let (_, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
+            Some((id, fmt_swtor::gom::known::ItemRecord::from_fields(&fields)))
+        })
+        .collect();
+    let bytes = install.read(&stb::path(lang, "itm")).and_then(Result::ok);
+    let entries = bytes
+        .as_deref()
+        .and_then(|b| stb::read(b).ok())
+        .unwrap_or_default();
+    records
+        .into_iter()
+        .map(|(id, record)| {
+            let name = record
+                .name_encoded
+                .as_deref()
+                .and_then(stb::parse_ref)
+                .and_then(|(_, sid)| {
+                    stb::lookup(&entries, sid)
+                        .first()
+                        .map(|e| e.text.to_string())
+                })
+                .unwrap_or_default();
+            let look = ItemLook {
+                name,
+                icon: record.icon.unwrap_or_default(),
+                quality: record.base_quality.unwrap_or(0).max(0) as u32,
+                stacks: record.stack_size.is_some_and(|n| n > 1),
+            };
+            (id, look)
+        })
+        .collect()
+}
+
+fn field(fields: &Fields, id: u64) -> Option<&Value> {
+    crate::catalog::field(fields, id)
+}
+
+fn int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) | Value::Enum(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float(f) => Some(f64::from(*f)),
+        Value::Int(n) => Some(*n as f64),
+        Value::Str(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn int_map<T>(value: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> HashMap<i64, T> {
+    let Some(Value::Map(entries)) = value else {
+        return HashMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| Some((int(k)?, read(v)?)))
+        .collect()
+}
+
+/// Difficulty number to the credits' factor: the scale's rows are named
+/// by difficulty, and its map gives each name's number.
+fn credits_factors(f: &Fields) -> HashMap<i64, f64> {
+    let numbers: HashMap<&str, i64> = match field(f, CREDITS_SCALE_NAMES) {
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .filter_map(|(k, v)| match k {
+                Value::Str(name) => Some((name.as_str(), int(v)?)),
+                _ => None,
+            })
+            .collect(),
+        _ => HashMap::new(),
+    };
+    let Some(Value::List(rows)) = field(f, CREDITS_SCALE_ROWS) else {
+        return HashMap::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let Value::List(cells) = row else {
+                return None;
+            };
+            let Some(Value::Str(name)) = cells.first() else {
+                return None;
+            };
+            Some((*numbers.get(name.as_str())?, float(cells.get(1)?)?))
+        })
+        .collect()
+}
+
+fn items(value: Option<&Value>) -> HashMap<u64, Vec<RewardItem>> {
+    let Some(Value::Map(entries)) = value else {
+        return HashMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(mission, list)| {
+            let mission = crate::catalog::as_id(mission)?;
+            let Value::List(list) = list else {
+                return None;
+            };
+            let items = list.iter().filter_map(item).collect();
+            Some((mission, items))
+        })
+        .collect()
+}
+
+fn item(value: &Value) -> Option<RewardItem> {
+    let Value::Object(fields) = value else {
+        return None;
+    };
+    let get = |id: u64| fields.iter().find(|f| f.id == id).map(|f| &f.value);
+    let id_of = |v: Option<&Value>| match v {
+        Some(Value::Ref(id) | Value::Ref2(id)) => Some(*id),
+        _ => None,
+    };
+    Some(RewardItem {
+        item: id_of(get(ITEM))?,
+        classes: match get(ITEM_CLASSES) {
+            Some(Value::Map(entries)) => entries
+                .iter()
+                .filter(|(_, on)| !matches!(on, Value::Bool(false)))
+                .filter_map(|(k, _)| id_of(Some(k)))
+                .collect(),
+            _ => Vec::new(),
+        },
+        condition: id_of(get(ITEM_CONDITION)),
+        count: get(ITEM_COUNT).and_then(int).unwrap_or(1),
+        min_level: get(ITEM_MIN_LEVEL).and_then(int).unwrap_or(0),
+        max_level: get(ITEM_MAX_LEVEL).and_then(int).unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::gom::fields::Field;
+
+    fn obj(fields: &[(u64, Value)]) -> Value {
+        Value::Object(
+            fields
+                .iter()
+                .map(|(id, value)| Field {
+                    id: *id,
+                    kind: 0,
+                    value: value.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn experience_and_credits_follow_level_and_difficulty() {
+        let tables = RewardTables {
+            experience: HashMap::from([(1, 448)]),
+            experience_factor: HashMap::from([(4, 1.0), (2, 0.15)]),
+            credits: HashMap::from([(77, HashMap::from([(1, 15.0)]))]),
+            credits_factor: HashMap::from([(4, 1.0), (3, 0.75)]),
+            ..Default::default()
+        };
+        assert_eq!(tables.experience(1, Some(4)), 448);
+        assert_eq!(tables.experience(1, Some(2)), 67);
+        assert_eq!(tables.credits(Some(77), 1, Some(4)), 15);
+        assert_eq!(tables.credits(Some(77), 1, Some(3)), 11);
+        assert_eq!(tables.credits(None, 1, Some(4)), 0);
+    }
+
+    #[test]
+    fn an_item_is_for_its_classes_levels_and_condition() {
+        const KNIGHT: u64 = 10;
+        const TANK: u64 = 20;
+        let list = items(Some(&Value::Map(vec![(
+            Value::Ref(1),
+            Value::List(vec![
+                obj(&[
+                    (ITEM, Value::Ref(100)),
+                    (
+                        ITEM_CLASSES,
+                        Value::Map(vec![(Value::Ref(KNIGHT), Value::Bool(true))]),
+                    ),
+                    (ITEM_CONDITION, Value::Ref(TANK)),
+                    (ITEM_MIN_LEVEL, Value::Int(1)),
+                    (ITEM_MAX_LEVEL, Value::Int(80)),
+                ]),
+                obj(&[(ITEM, Value::Ref(200)), (ITEM_COUNT, Value::Int(3))]),
+            ]),
+        )])));
+        let tables = RewardTables {
+            items: list,
+            ..Default::default()
+        };
+        let given: Vec<u64> = tables
+            .items(1)
+            .iter()
+            .filter(|i| i.is_for(Some(KNIGHT), 1, |c| c != TANK))
+            .map(|i| i.item)
+            .collect();
+        assert_eq!(given, vec![200]);
+        assert!(tables.items(1)[0].is_for(Some(KNIGHT), 1, |_| true));
+        assert!(!tables.items(1)[0].is_for(Some(99), 1, |_| true));
+        assert!(!tables.items(1)[0].is_for(Some(KNIGHT), 81, |_| true));
+        assert_eq!(tables.items(1)[1].count, 3);
+    }
+}

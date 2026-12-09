@@ -16,6 +16,32 @@ pub struct MissionEntry {
     pub journal_entry: String,
     /// The current step's tasks.
     pub tasks: Vec<MissionTask>,
+    /// The log's picture of the mission: a codex image's name, or empty
+    /// for the log's own default.
+    pub image: String,
+    /// What it gives on completion.
+    pub rewards: MissionRewards,
+}
+
+/// What a mission gives, as the log's MISSION REWARDS box shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionRewards {
+    pub experience: u32,
+    pub credits: u32,
+    /// The items it hands out ("Provided Rewards").
+    pub items: Vec<RewardItemEntry>,
+}
+
+/// One item a mission hands out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RewardItemEntry {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+    pub quality: u32,
+    /// How many it gives; 0 for an item that does not stack, whose icon
+    /// shows no number.
+    pub count: u32,
 }
 
 /// One task line of a mission's current step.
@@ -65,13 +91,13 @@ impl MissionEntry {
         out.push(Value::Number(0.0)); // 8: timeSpan
         out.push(Value::Bool(false)); // 9: isEpisode
         out.push(Value::Bool(true)); // 10: showTaskOutline
-        out.push(Value::Bool(false)); // 11: isShareable
+        out.push(Value::Bool(true)); // 11: isShareable
         out.push(Value::Bool(false)); // 12: isAbleToBeReset
         out.push(Value::Bool(false)); // 13: canDifficultyScale
         out.push(Value::Bool(false)); // 14: isCCDelivered
         out.push(Value::Number(f64::from(self.level))); // 15: level
-        out.push(Value::Number(0.0)); // 16: difficulty
-        out.push(Value::String(String::new())); // 17: questImg
+        out.push(Value::Number(crate::hsl_enums::QST_DIFFICULTY_STORY)); // 16: difficulty
+        out.push(Value::String(self.image.clone())); // 17: questImg
         out.push(Value::Number(0.0)); // 18: groupMembersOnQuestBitfield
         out.push(Value::String(self.journal_entry.clone())); // 19: journalEntry
         out.push(Value::String(self.category.clone())); // 20: categoryName
@@ -80,8 +106,39 @@ impl MissionEntry {
             out.push(Value::String(task.journal_label()));
             out.push(Value::Bool(task.is_complete()));
         }
-        out.push(Value::Undefined); // rewards
+        self.rewards.push_values(&mut out);
         Value::List(out)
+    }
+}
+
+impl MissionRewards {
+    /// The rest of `getsQuestJournalDetails`, as
+    /// `MissionRewards.setAllRewardsFromParamList` reads it: experience,
+    /// credits, command points (a row shows only above 0), then each item as
+    /// `IconButtonIdItem.update` reads it and whether it is one to choose
+    /// (an item given outright is "Provided Rewards").
+    pub fn push_values(&self, out: &mut Vec<Value>) {
+        out.push(Value::Number(f64::from(self.experience)));
+        out.push(Value::Number(f64::from(self.credits)));
+        out.push(Value::Number(0.0)); // command points
+        for item in &self.items {
+            out.push(Value::Number(ICON_TYPE_ITEM));
+            out.push(Value::Number(f64::from(item.id)));
+            out.push(Value::String(item.name.clone()));
+            out.push(Value::String(item.icon.clone()));
+            // `ConversionIconButton.setQuantityText` shows the quantity as
+            // text when it has any: a weapon's icon shows none.
+            out.push(if item.count == 0 {
+                Value::String(String::new())
+            } else {
+                Value::Number(f64::from(item.count))
+            });
+            out.push(Value::Number(f64::from(item.quality)));
+            out.push(Value::Number(0.0)); // containerID
+            out.push(Value::Number(0.0)); // timerID
+            out.push(Value::Number(0.0)); // rangeEnum
+            out.push(Value::Bool(false)); // selectable
+        }
     }
 }
 
@@ -332,6 +389,53 @@ mod tests {
         assert_eq!(args[17], Value::String("Speak to Derrin Weller".into()));
         assert_eq!(&args[19..21], &[Value::Number(2.0), Value::Number(6.0)]);
         assert_eq!(args[21], Value::Number(3.0));
+    }
+
+    #[test]
+    fn the_journal_ends_with_the_rewards_as_the_log_reads_them() {
+        let mission = MissionEntry {
+            title: "Attack of the Flesh Raiders".into(),
+            image: "cdx.location.tython.the_gnarls".into(),
+            tasks: vec![MissionTask {
+                text: "Defeat Flesh Raiders".into(),
+                current: 0,
+                max: 10,
+            }],
+            rewards: MissionRewards {
+                experience: 448,
+                credits: 15,
+                items: vec![RewardItemEntry {
+                    id: 3,
+                    name: "Medpac".into(),
+                    icon: "minormedpac".into(),
+                    quality: 2,
+                    count: 1,
+                }],
+            },
+            ..Default::default()
+        };
+        let Value::List(args) = mission.journal_details_value() else {
+            panic!("a list");
+        };
+        assert_eq!(args[16], Value::Number(1.0), "story difficulty");
+        assert_eq!(
+            args[17],
+            Value::String("cdx.location.tython.the_gnarls".into())
+        );
+        assert_eq!(args[22], Value::String("Defeat Flesh Raiders: 0/10".into()));
+        let rewards = &args[24..];
+        assert_eq!(
+            &rewards[..3],
+            &[
+                Value::Number(448.0),
+                Value::Number(15.0),
+                Value::Number(0.0)
+            ]
+        );
+        assert_eq!(rewards[3], Value::Number(ICON_TYPE_ITEM));
+        assert_eq!(rewards[6], Value::String("minormedpac".into()));
+        assert_eq!(rewards.len(), 3 + 10);
+        assert_eq!(rewards[12], Value::Bool(false));
     }
 
     #[test]

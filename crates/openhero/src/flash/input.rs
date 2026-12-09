@@ -4,6 +4,16 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use flash_hud::Value;
 
+/// Keys a test script presses (`press:L` in `OPENHERO_CHARSELECT_SCRIPT`),
+/// taken as the keys themselves the next frame.
+pub(crate) static SCRIPTED_KEYS: std::sync::Mutex<std::collections::BTreeSet<KeyCode>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a test script pressed `key`, taking the press.
+fn scripted(key: KeyCode) -> bool {
+    SCRIPTED_KEYS.lock().is_ok_and(|mut k| k.remove(&key))
+}
+
 use super::panels_sync::{build_dialog, build_hotkeys, build_options, options_fingerprint};
 use super::render::{SOLID_ALPHA, SharedHudGpuBridge};
 use super::{
@@ -26,7 +36,9 @@ pub(super) fn pointer(
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
     profiles: Option<Res<SavedProfiles>>,
     picker: Option<Res<viewer::chooser::Picker>>,
-    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    // The enemy spawner's list while it is open (`EnemyList`, every enemy
+    // record, is there from an area's load on and took the keys for good).
+    enemy_list: Option<Res<crate::spawner::EnemyPicker>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
     mut flytext: ResMut<flytext_ui::FlytextState>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
@@ -89,7 +101,7 @@ pub(super) fn pointer(
         let schedule_sync = |overlay: &mut Overlay| {
             overlay.schedule_panel_sync();
         };
-        if keys.just_pressed(KeyCode::KeyC) {
+        if keys.just_pressed(KeyCode::KeyC) || scripted(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
             overlay.thread.invoke(
                 "onChangedCharacterSheetEnabled",
@@ -106,7 +118,10 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
+        if action_just_pressed(input::Action::Inventory)
+            || keys.just_pressed(KeyCode::KeyB)
+            || scripted(KeyCode::KeyB)
+        {
             overlay.inventory_open = !overlay.inventory_open;
             overlay.thread.invoke(
                 "onChangedGuiInventoryEnabled",
@@ -116,7 +131,7 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if keys.just_pressed(KeyCode::KeyL) {
+        if keys.just_pressed(KeyCode::KeyL) || scripted(KeyCode::KeyL) {
             overlay.mission_log_open = !overlay.mission_log_open;
             overlay.thread.invoke(
                 "onChangedMissionLogEnabled",
@@ -126,7 +141,10 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if action_just_pressed(input::Action::Map) || keys.just_pressed(KeyCode::KeyM) {
+        if action_just_pressed(input::Action::Map)
+            || keys.just_pressed(KeyCode::KeyM)
+            || scripted(KeyCode::KeyM)
+        {
             overlay.map_open = !overlay.map_open;
             overlay
                 .thread
@@ -344,7 +362,9 @@ pub(super) fn forward_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut events: MessageReader<bevy::input::keyboard::KeyboardInput>,
     picker: Option<Res<viewer::chooser::Picker>>,
-    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    // The enemy spawner's list while it is open (`EnemyList`, every enemy
+    // record, is there from an area's load on and took the keys for good).
+    enemy_list: Option<Res<crate::spawner::EnemyPicker>>,
 ) {
     if !overlay.shown || game.creating || game.menu.open || picker.is_some() || enemy_list.is_some()
     {

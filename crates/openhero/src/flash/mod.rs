@@ -15,7 +15,7 @@ mod bevy_char_sheet;
 mod commands;
 mod docks;
 mod flytext_ui;
-mod input;
+pub(crate) mod input;
 mod inventory_ui;
 #[cfg(test)]
 mod live_trace_tests;
@@ -239,6 +239,8 @@ pub(crate) struct Overlay {
     pub(super) player_level: u32,
     /// Last active missions pushed to `MissionTracker` / `LogWindow`.
     pub(super) last_missions: Vec<flash_hud::panels::MissionEntry>,
+    /// What the mission log has shown of each reward item, read once.
+    pub(super) reward_looks: panels_sync::RewardLooks,
     /// Last area metadata pushed to `HudWorldMap`.
     pub(crate) last_map_info: flash_hud::panels::MapInfo,
     /// Last integer player `(x, y)` sent to `setPlayerPosition`.
