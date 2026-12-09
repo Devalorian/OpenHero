@@ -287,6 +287,15 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
+    /// The id of the map page the player is on (`minimap::Page::id`), and
+    /// whether it is a page inside another (an interior), once the area's
+    /// maps are read.
+    pub(crate) fn map_page_id(&self) -> Option<(u64, bool)> {
+        let maps = &self.area_map.as_ref()?.maps;
+        let page = maps.pages.get(self.map_page?)?;
+        Some((page.id(), page.has_parent))
+    }
+
     pub(crate) fn clear_missions_cache(&mut self) {
         self.untracked_quests.clear();
         self.last_missions_hash = None;

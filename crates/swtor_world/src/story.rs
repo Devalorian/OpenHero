@@ -674,6 +674,7 @@ mod tests {
                     number: s,
                     tasks: vec![task(s, s > 1, (id << 16) | s as u64)],
                     journal_text: None,
+                    phases: Vec::new(),
                 })
                 .collect(),
             variables: vec![((id << 16) | 0x99, "go_somewhere".into())],

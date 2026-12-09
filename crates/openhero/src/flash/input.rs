@@ -76,6 +76,19 @@ pub(super) fn pointer(
             }
         }
     }
+    // A side choice: SWTOR's light or dark side flash and its sound
+    // (`AlignmentDisplay`, opened on the reward's type).
+    for light in std::mem::take(&mut game.alignment_flash) {
+        let side = if light {
+            flash_hud::dialog::ForceRewardType::LightSide
+        } else {
+            flash_hud::dialog::ForceRewardType::DarkSide
+        };
+        overlay.thread.invoke(
+            "onForceAlignmentRewardChange",
+            vec![Value::Number(f64::from(side as u8))],
+        );
+    }
     if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
         overlay.thread.skip_dialog(true);
     }

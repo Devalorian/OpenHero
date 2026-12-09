@@ -33,6 +33,12 @@ pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
 /// Journal entry string IDs for a step (`qstStepJournalEntryStringIdList`).
 pub const STEP_JOURNAL_ENTRIES: u64 = 0x4000_0034_c8b8_9fb1;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
+/// A step's phasing: spawners and encounters (by record id) the step shows
+/// or hides, each an object carrying [`PHASE_SHOWN`] or [`PHASE_HIDDEN`].
+/// One the step doesn't name keeps the state an earlier step gave it.
+pub const STEP_PHASES: u64 = 0x4000_000a_731c_d8be;
+pub const PHASE_SHOWN: u64 = 0x4000_0000_5b20_eaaa;
+pub const PHASE_HIDDEN: u64 = 0x4000_0000_3aef_5105;
 
 /// The quest's internal name (`qstQuestDefinitionName`), the same text as
 /// the record's own name.
@@ -101,6 +107,17 @@ pub const VARIABLE_ID: u64 = 0x4000_0034_b21e_56a4;
 /// anywhere inside the quest's tasks. "Take a Speeder to the Gnarls" names
 /// Tython's.
 pub const TASK_AREA: u64 = 0x4000_001c_e455_7d03;
+/// Where a task sends the player: an object holding [`TASK_AREA`] and
+/// [`TASK_MAP_PAGE`].
+pub const TASK_LOCATION: u64 = 0x4000_0030_679d_7334;
+/// The map page a task points to: FNV-1a of the page's `mapName` in upper
+/// case, the page's own id ("Take a Speeder to the Gnarls" names the
+/// Gnarls' page, "Secure the Gnarls Cavern" `map_int_gnarls_cave01`).
+pub const TASK_MAP_PAGE: u64 = 0x4000_001c_e455_7d04;
+/// The quest variable a task's script event sets ("Take a Speeder to the
+/// Gnarls" names `hook_take_a_transport_to_the_gnarls`): one of the quest's
+/// own variables, by id.
+pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
 /// The shared state value of every quest's first step (branch 1, step 1),
 /// which is also what a conversation sees for a quest the player has not
 /// taken: the nodes that grant a quest test for it (`Master Satele Shan`
@@ -125,6 +142,10 @@ pub struct Task {
     /// The records a kill ticks, then those an interaction ticks.
     pub objects: Vec<u64>,
     pub interacts: Vec<u64>,
+    /// The map page it points to ([`TASK_MAP_PAGE`]).
+    pub map_page: Option<u64>,
+    /// The quest variable its script event sets ([`TASK_HOOK`]).
+    pub hook: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -133,6 +154,9 @@ pub struct Step {
     pub tasks: Vec<Task>,
     /// Journal description string IDs in `str.qst` (`qstStepJournalEntryStringIdList`).
     pub journal_entries: Vec<u64>,
+    /// The records this step shows (`true`) or hides (`false`), from
+    /// [`STEP_PHASES`]; a named record with neither flag is left out.
+    pub phases: Vec<(u64, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -234,6 +258,31 @@ fn objects(v: Option<&Value>) -> impl Iterator<Item = &Vec<Field>> {
     })
 }
 
+/// A step's phasing map: each record with its show or hide flag.
+fn phases(v: Option<&Value>) -> Vec<(u64, bool)> {
+    let Some(Value::Map(entries)) = v else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| {
+            let (Value::Ref(id) | Value::Ref2(id)) = *k else {
+                return None;
+            };
+            let Value::Object(f) = v else {
+                return None;
+            };
+            if flag(get(f, PHASE_HIDDEN)) {
+                Some((id, false))
+            } else if flag(get(f, PHASE_SHOWN)) {
+                Some((id, true))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn int(v: Option<&Value>) -> Option<i64> {
     match v {
         Some(Value::Int(i) | Value::Enum(i)) => Some(*i),
@@ -295,6 +344,11 @@ fn task(fields: &[Field]) -> Task {
         variable: text(get(fields, TASK_VARIABLE)),
         objects: map_keys(get(fields, TASK_OBJECTS)),
         interacts: map_keys(get(fields, TASK_INTERACTS)),
+        map_page: match get(fields, TASK_LOCATION) {
+            Some(Value::Object(at)) => int(get(at, TASK_MAP_PAGE)).map(|p| p as u64),
+            _ => None,
+        },
+        hook: ref_id(get(fields, TASK_HOOK)),
     }
 }
 
@@ -323,6 +377,7 @@ pub fn read(fields: &Fields) -> Option<Quest> {
                         number: int(get(s, STEP_NUMBER)).unwrap_or(0),
                         tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
                         journal_entries,
+                        phases: phases(get(s, STEP_PHASES)),
                     }
                 })
                 .collect(),
@@ -493,6 +548,20 @@ mod tests {
         task.retain(|f| f.id != TASK_COUNT);
         let q = read(&fields).unwrap();
         assert_eq!(q.tasks().next().unwrap().2.count, 1);
+    }
+
+    #[test]
+    fn reads_a_step_s_phasing() {
+        let shown = Value::Object(vec![f(PHASE_SHOWN, Value::Bool(true))]);
+        let hidden = Value::Object(vec![f(PHASE_HIDDEN, Value::Bool(true))]);
+        let neither = Value::Object(vec![]);
+        let map = Value::Map(vec![
+            (Value::Ref(1), shown),
+            (Value::Ref(2), hidden),
+            (Value::Ref(3), neither),
+        ]);
+        assert_eq!(phases(Some(&map)), vec![(1, true), (2, false)]);
+        assert!(phases(None).is_empty());
     }
 
     #[test]

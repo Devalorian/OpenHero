@@ -82,6 +82,9 @@ pub struct Game {
     pub talk: Option<Talk>,
     /// Practice targets to bring back: (who, when).
     pub respawn: Vec<(EntityId, u64)>,
+    /// Side choices waiting for the interface's light or dark side flash
+    /// (`true` light), oldest first.
+    pub alignment_flash: Vec<bool>,
     /// The player's defeat and its countdown, while it lasts (`sim::defeat`).
     pub defeat: Option<sim::defeat::Defeat>,
     /// Where the way back puts the player: the area's entrance, or the
@@ -116,6 +119,12 @@ pub struct Game {
     pub foe_respawns: std::collections::HashMap<EntityId, bool>,
     /// When each foe that is down died (sim milliseconds), for its corpse.
     pub foe_died_at: std::collections::HashMap<EntityId, u64>,
+    /// The spawner (`spn.…`) and encounter (`enc.…`) records each foe placed
+    /// from an area spawner comes from, which missions' steps show or hide.
+    pub foe_spawners: std::collections::HashMap<EntityId, (String, Option<String>)>,
+    /// Foes a mission step hides, parked out of the fight (not targeted,
+    /// not fighting, not counted) until a step shows them again.
+    pub phased_units: Vec<sim::Unit>,
     /// The level each foe fights at, from its own record.
     pub foe_levels: std::collections::HashMap<EntityId, u8>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill
@@ -247,6 +256,9 @@ pub struct Npc {
     /// The name its nameplate shows ("Derrin Weller"), from the NPC record's
     /// string; `None` for a placeable or when the install names none.
     pub screen_name: Option<String>,
+    /// Hidden by the player's missions (a step's phasing): not shown, not
+    /// to be talked to or marked.
+    pub phased_out: bool,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored
