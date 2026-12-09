@@ -128,10 +128,34 @@ pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {
             }
             Value::List(out)
         }
-        "getsAbilityIconData" => ab.map_or_else(
-            || Value::List(Vec::new()),
-            |a| Value::List(vec![Value::String(a.icon), Value::String(a.name)]),
-        ),
+        // `IconButtonIdBase.updateIBData` hands this to
+        // `IconButtonIdAbility.parseData(data, 1)`, which reads from the
+        // second value on: the ability's id, then a quick slot's range
+        // state, in use, timer, charge timer, quantity, max quantity,
+        // container, rank, queued, auto-cast and owner. The button then asks
+        // `GetsAbility` for the icon and name by that id. An unknown ability
+        // answers an empty list, which leaves the button empty.
+        "getsAbilityIconData" => match (id, ab) {
+            (Some(id), Some(_)) => {
+                let id = Value::Number(f64::from(id));
+                Value::List(vec![
+                    id.clone(),
+                    id,
+                    Value::Number(0.0),
+                    Value::Bool(false),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(1.0),
+                    Value::Bool(false),
+                    Value::Bool(false),
+                    Value::Number(1.0),
+                ])
+            }
+            _ => Value::List(Vec::new()),
+        },
         _ => return None,
     };
 
