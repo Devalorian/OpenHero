@@ -102,8 +102,8 @@ pub(crate) struct PropBlueprint {
     pub(crate) no_shadow_caster: bool,
     /// For one level of a model that stores several (`lod_range`).
     pub(crate) lod_range: Option<bevy::camera::visibility::VisibilityRange>,
-    /// Per-room 64x4 lighting ramp + fog texture handle for this prop's room.
-    pub(crate) room_ramp: Handle<Image>,
+    /// Per-room 64x4 lighting ramp + floating-point lighting buffer handle for this prop's room.
+    pub(crate) room_ramp: viewer::uber::SwtorRoomHandle,
 }
 
 /// The camera distances (metres) between which one level of detail of a
@@ -282,7 +282,7 @@ pub(crate) fn spawn_area_water(
     install: &tor_vfs::Install,
     parsed: Option<&swtor_world::areas::ParsedArea>,
     area_id: &str,
-    outdoor_ramp: Handle<Image>,
+    outdoor_ramp: viewer::uber::SwtorRoomHandle,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -522,6 +522,10 @@ pub(crate) fn build_terrain_material(
 /// one array, and where each palette id sits in it with its tiling.
 pub(crate) struct TerrainLayers {
     pub(crate) array: Handle<Image>,
+    /// Each layer's gloss map, in the same order as `array`. A layer whose
+    /// material names no gloss map, or whose gloss map does not decode, is
+    /// black there, which gives it no specular highlight.
+    pub(crate) gloss_array: Handle<Image>,
     /// Palette id -> (array layer, repeats per metre).
     pub(crate) slot: std::collections::HashMap<u8, (i32, f32)>,
 }
@@ -540,6 +544,7 @@ pub(crate) fn build_terrain_layers(
     let palette = swtor_world::terrain::area_terrain_materials(install, area_id);
     let side = TERRAIN_LAYER_SIDE;
     let mut layers: Vec<Vec<u8>> = Vec::new();
+    let mut gloss_layers: Vec<Vec<u8>> = Vec::new();
     let mut by_path: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
     let mut slot = std::collections::HashMap::new();
     for m in &palette {
@@ -553,18 +558,16 @@ pub(crate) fn build_terrain_layers(
             let Ok(d) = fmt_swtor::dds::read_capped(&bytes, side) else {
                 continue;
             };
-            // Every layer the same size: resample to `side` (nearest).
-            let mut rgba = vec![0u8; (side * side * 4) as usize];
-            for y in 0..side {
-                for x in 0..side {
-                    let sx = (x * d.width / side).min(d.width - 1);
-                    let sy = (y * d.height / side).min(d.height - 1);
-                    let s = ((sy * d.width + sx) * 4) as usize;
-                    let o = ((y * side + x) * 4) as usize;
-                    rgba[o..o + 4].copy_from_slice(&d.rgba[s..s + 4]);
-                }
-            }
-            layers.push(rgba);
+            layers.push(resample_layer(&d, side));
+            let gloss = m
+                .gloss
+                .as_ref()
+                .and_then(|g| install.read(g))
+                .and_then(Result::ok)
+                .and_then(|bytes| fmt_swtor::dds::read_capped(&bytes, side).ok())
+                .map(|g| resample_layer(&g, side))
+                .unwrap_or_else(|| vec![0u8; (side * side * 4) as usize]);
+            gloss_layers.push(gloss);
             let i = (layers.len() - 1) as i32;
             by_path.insert(path.clone(), i);
             i
@@ -585,7 +588,29 @@ pub(crate) fn build_terrain_layers(
         layers.len()
     );
     let array = images.add(viewer::terrain_splat::layer_array(side, &layers, true));
-    Some(TerrainLayers { array, slot })
+    // Gloss maps hold data, not colour, so they are read without the sRGB curve.
+    let gloss_array = images.add(viewer::terrain_splat::layer_array(side, &gloss_layers, false));
+    Some(TerrainLayers {
+        array,
+        gloss_array,
+        slot,
+    })
+}
+
+/// Resamples a decoded texture to `side` by `side` texels (nearest), so
+/// every layer of a terrain array is the same size.
+fn resample_layer(d: &fmt_swtor::dds::Decoded, side: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        for x in 0..side {
+            let sx = (x * d.width / side).min(d.width - 1);
+            let sy = (y * d.height / side).min(d.height - 1);
+            let s = ((sy * d.width + sx) * 4) as usize;
+            let o = ((y * side + x) * 4) as usize;
+            rgba[o..o + 4].copy_from_slice(&d.rgba[s..s + 4]);
+        }
+    }
+    rgba
 }
 
 /// A tile's own terrain material: its layer slots mapped into the area's
@@ -595,7 +620,8 @@ pub(crate) fn terrain_splat_material(
     layers: &TerrainLayers,
     images: &mut Assets<Image>,
     base: &StandardMaterial,
-    ramp_texture: Handle<Image>,
+    room_handle: viewer::uber::SwtorRoomHandle,
+    global_ramp: &viewer::uber::SwtorRampTexture,
 ) -> Option<viewer::terrain_splat::TerrainSplatMaterial> {
     use viewer::terrain_splat::{MAX_SLOTS, TerrainSplatExt, TerrainSplatUniform};
     let f = tile.tile.field.as_ref()?;
@@ -629,8 +655,15 @@ pub(crate) fn terrain_splat_material(
         extension: TerrainSplatExt {
             uniform,
             layers: layers.array.clone(),
+            gloss_layers: layers.gloss_array.clone(),
             weights,
-            ramp_texture,
+            ramp_texture: room_handle.ramp,
+            lighting_buffer: room_handle.lighting,
+            cloud_texture: room_handle.cloud_texture,
+            cloud_mask_texture: room_handle.cloud_mask_texture,
+            local_lights_buffer: global_ramp.local_lights.clone(),
+            gobo_atlas_texture: global_ramp.gobo_atlas.clone(),
+            falloff_ramp_texture: global_ramp.falloff_ramp_atlas.clone(),
         },
     })
 }
@@ -648,6 +681,8 @@ pub(crate) fn load_area_play(
     shared_install: Option<Res<viewer::SharedInstall>>,
     mut game: ResMut<Game>,
     mut images: ResMut<Assets<Image>>,
+    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
+    mut local_lights_res: Option<ResMut<viewer::swtor_lights::SwtorLocalLightsResource>>,
     choice: Res<AreaChoice>,
 ) {
     let started = std::time::Instant::now();
@@ -731,29 +766,7 @@ pub(crate) fn load_area_play(
         };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
-    // Many interior `.lit` lamps (such as the Jedi Temple's `academy_interior`)
-    // author `colour = (1, 1, 1)` and store their actual hue and brightness in
-    // their `profile` ramp DDS (e.g. `fill_053_045_087` = 20% violet-blue).
-    // Multiply each lamp's colour by its profile ramp's peak lit texel so
-    // tinted fill lamps never blow out interiors to pure white.
     let mut lamps = swtor_world::lighting::lamps_from(&parsed);
-    {
-        let mut lamp_ramp_peak: std::collections::HashMap<String, [f32; 3]> = Default::default();
-        for lamp in &mut lamps {
-            if let Some(profile_name) = lamp.profile.as_deref() {
-                let key = profile_name.to_ascii_lowercase();
-                let peak = *lamp_ramp_peak.entry(key).or_insert_with(|| {
-                    swtor_world::lighting::ramp(&*install, profile_name)
-                        .ok()
-                        .and_then(|r| r.last().copied())
-                        .unwrap_or([1.0, 1.0, 1.0])
-                });
-                lamp.colour[0] *= peak[0];
-                lamp.colour[1] *= peak[1];
-                lamp.colour[2] *= peak[2];
-            }
-        }
-    }
     // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
     // walking between rooms transitions lighting smoothly without hitching.
     let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
@@ -838,6 +851,41 @@ pub(crate) fn load_area_play(
             ramp_cache.insert(key, loaded.clone());
             loaded
         };
+    let mut cloud_cache: std::collections::HashMap<String, Option<Handle<Image>>> =
+        std::collections::HashMap::new();
+    let mut load_cloud = |name: &str, images: &mut Assets<Image>| -> Option<Handle<Image>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = cloud_cache.get(&key) {
+            return cached.clone();
+        }
+        let loaded = swtor_world::lighting::light_texture_rgba(&*install, name)
+            .ok()
+            .map(|(w, h, rgba)| {
+                let mut img = Image::new(
+                    bevy::render::render_resource::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    bevy::render::render_resource::TextureDimension::D2,
+                    rgba,
+                    bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+                    bevy::asset::RenderAssetUsages::default(),
+                );
+                img.sampler = bevy::image::ImageSampler::Descriptor(
+                    bevy::image::ImageSamplerDescriptor {
+                        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                        address_mode_v: bevy::image::ImageAddressMode::Repeat,
+                        mag_filter: bevy::image::ImageFilterMode::Linear,
+                        min_filter: bevy::image::ImageFilterMode::Linear,
+                        ..default()
+                    },
+                );
+                images.add(img)
+            });
+        cloud_cache.insert(key, loaded.clone());
+        loaded
+    };
 
     let ramp_pair = lighting
         .as_ref()
@@ -856,6 +904,16 @@ pub(crate) fn load_area_play(
         .and_then(|l| l.color_lookup_table.as_deref())
         .and_then(|name| load_lut(name, &mut images, &mut game, true));
     let identity_lut = images.add(viewer::colorcube::identity_cube());
+    let cloud_texture = lighting
+        .as_ref()
+        .filter(|l| l.scrolling.enabled)
+        .and_then(|l| l.scrolling.texture_map.as_deref())
+        .and_then(|n| load_cloud(n, &mut images));
+    let cloud_mask_texture = lighting
+        .as_ref()
+        .filter(|l| l.scrolling.enabled)
+        .and_then(|l| l.scrolling.mask_map.as_deref())
+        .and_then(|n| load_cloud(n, &mut images));
 
     // Build per-room lighting zones when no single profile was forced by env.
     let raw_zones = if profile.is_some() {
@@ -905,6 +963,24 @@ pub(crate) fn load_area_play(
             .color_lookup_table
             .as_deref()
             .and_then(|n| load_lut(n, &mut images, &mut game, false));
+        let z_cloud = if zone.lighting.scrolling.enabled {
+            zone.lighting
+                .scrolling
+                .texture_map
+                .as_deref()
+                .and_then(|n| load_cloud(n, &mut images))
+        } else {
+            None
+        };
+        let z_cloud_mask = if zone.lighting.scrolling.enabled {
+            zone.lighting
+                .scrolling
+                .mask_map
+                .as_deref()
+                .and_then(|n| load_cloud(n, &mut images))
+        } else {
+            None
+        };
         let here: Vec<swtor_world::lighting::Lamp> = lamps
             .iter()
             .filter(|lamp| lamp.room.eq_ignore_ascii_case(&zone.room))
@@ -927,6 +1003,8 @@ pub(crate) fn load_area_play(
             lamps: here,
             environment: z_env,
             color_cube: z_lut,
+            cloud_texture: z_cloud,
+            cloud_mask_texture: z_cloud_mask,
         });
     }
     if !lamps.is_empty() {
@@ -959,6 +1037,81 @@ pub(crate) fn load_area_play(
         "perf: load_area_play({id}) took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
+    // Pack unique `.lit` gobo (`lightIlluminationMap`), falloff
+    // (`lightFalloffMap`), and per-light ramp (`rampLightMap`) DDS textures
+    // into the shared GPU atlases in `SwtorLocalLightsResource`.
+    if let Some(ref mut local_res) = local_lights_res {
+        let mut seen_gobo = std::collections::HashSet::new();
+        let mut seen_falloff = std::collections::HashSet::new();
+        let mut seen_ramp = std::collections::HashSet::new();
+        let mut gobo_list = Vec::new();
+        let mut falloff_list = Vec::new();
+        let mut ramp_list = Vec::new();
+        for lamp in &lamps {
+            if let Some(name) = lamp.lens.as_deref() {
+                let key = name.to_ascii_lowercase();
+                if seen_gobo.insert(key)
+                    && let Ok((w, h, rgba)) = swtor_world::lighting::light_texture_rgba(&*install, name)
+                {
+                    gobo_list.push((name.to_string(), w, h, rgba));
+                }
+            }
+            if let Some(name) = lamp.falloff.as_deref() {
+                let key = name.to_ascii_lowercase();
+                if seen_falloff.insert(key)
+                    && let Ok(curve) = swtor_world::lighting::falloff_1d(&*install, name)
+                {
+                    falloff_list.push((name.to_string(), curve));
+                }
+            }
+            if let Some(name) = lamp.profile.as_deref() {
+                let key = name.to_ascii_lowercase();
+                if seen_ramp.insert(key)
+                    && let Some([shadow, lit]) = load_ramp(name, &mut game, false)
+                {
+                    ramp_list.push((name.to_string(), shadow, lit));
+                }
+            }
+        }
+        let (gobo_img, gobo_rects) = viewer::swtor_lights::pack_gobo_atlas(&gobo_list);
+        if let Some(mut dst) = images.get_mut(&local_res.gobo_atlas) {
+            *dst = gobo_img;
+        }
+        let (fr_img, falloff_rows, ramp_rows, fr_height) =
+            viewer::swtor_lights::pack_falloff_ramp_atlas(&falloff_list, &ramp_list);
+        if let Some(mut dst) = images.get_mut(&local_res.falloff_ramp_atlas) {
+            *dst = fr_img;
+        }
+        local_res.gobo_rects = gobo_rects;
+        local_res.falloff_rows = falloff_rows;
+        local_res.ramp_rows = ramp_rows;
+        local_res.falloff_ramp_height = fr_height;
+    }
+    // Only pre-multiply `lamp.colour` by its profile ramp's peak lit texel as a
+    // fallback for lamps that do not have a loaded per-light `rampLightMap` row.
+    // Lamps with `HAS_RAMP` sample `rampLightMap` directly in `swtor_uber_local_light`.
+    {
+        let loaded_ramps = local_lights_res.as_ref().map(|r| &r.ramp_rows);
+        let mut lamp_ramp_peak: std::collections::HashMap<String, [f32; 3]> = Default::default();
+        for lamp in &mut lamps {
+            if let Some(profile_name) = lamp.profile.as_deref() {
+                let key = profile_name.to_ascii_lowercase();
+                if loaded_ramps.is_some_and(|rows| rows.contains_key(&key)) {
+                    continue;
+                }
+                let peak = *lamp_ramp_peak.entry(key).or_insert_with(|| {
+                    swtor_world::lighting::ramp(&*install, profile_name)
+                        .ok()
+                        .and_then(|r| r.last().copied())
+                        .unwrap_or([1.0, 1.0, 1.0])
+                });
+                lamp.colour[0] *= peak[0];
+                lamp.colour[1] *= peak[1];
+                lamp.colour[2] *= peak[2];
+            }
+        }
+    }
+
     let portals = swtor_world::lighting::room_portals_from(&parsed);
     let fx_lights = swtor_world::lighting::area_fx_lights_from(&install, &parsed);
     commands.insert_resource(ParsedAreaCache(parsed));
@@ -973,11 +1126,14 @@ pub(crate) fn load_area_play(
             environment,
             color_cube,
             identity_lut,
+            cloud_texture,
+            cloud_mask_texture,
             zones,
             portals,
             sky_anchors,
         };
-        let room_ramps = viewer_lighting::build_room_ramps(&area_lighting, &mut images);
+        let room_ramps =
+            viewer_lighting::build_room_ramps(&area_lighting, &mut images, &mut buffers);
         commands.insert_resource(room_ramps);
         commands.insert_resource(area_lighting);
     }
@@ -1578,7 +1734,10 @@ pub(crate) fn show_area(
     mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
     spawner_walk: Option<Res<SpawnerWalk>>,
     mut look_prefetch: Option<ResMut<LookPrefetch>>,
-    room_ramps: Res<viewer::uber::SwtorRoomRamps>,
+    (room_ramps, global_ramp): (
+        Res<viewer::uber::SwtorRoomRamps>,
+        Res<viewer::uber::SwtorRampTexture>,
+    ),
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -1900,6 +2059,7 @@ pub(crate) fn show_area(
                             &mut images,
                             &splat_base,
                             tile_ramp.clone(),
+                            &global_ramp,
                         )
                     });
                     let mut entity = commands.spawn(Mesh3d(fine.clone()));
@@ -3453,6 +3613,8 @@ pub(crate) fn stream_area_npcs(
     mut game: ResMut<Game>,
     walk: Option<Res<Walk>>,
     camera: Query<&Transform, With<MainCamera>>,
+    area_lighting: Option<Res<AreaLighting>>,
+    room_ramps: Option<Res<viewer::uber::SwtorRoomRamps>>,
     mut pending: Option<ResMut<PendingAreaNpcs>>,
     mut pending_enemies: Option<ResMut<crate::armory::PendingAreaEnemies>>,
     mut speaker_aliases: Option<ResMut<SpeakerAliases>>,
@@ -3641,6 +3803,17 @@ pub(crate) fn stream_area_npcs(
             }
         };
         if let Some(entity) = spawned_entity {
+            if let Some(ramps) = room_ramps.as_deref() {
+                let handle = viewer_lighting::resolve_npc_room_handle(
+                    None,
+                    Vec3::from(spawner.position),
+                    area_lighting.as_deref(),
+                    ramps,
+                );
+                commands
+                    .entity(entity)
+                    .insert(viewer::uber::RoomLighting(handle));
+            }
             if let Some(enemies) = pending_enemies.as_deref_mut() {
                 enemies.queue.push((entity, spawner.clone()));
             } else {
@@ -3658,6 +3831,120 @@ pub(crate) fn stream_area_npcs(
     to_remove.sort_unstable_by(|a, b| b.cmp(a));
     for idx in to_remove {
         list.swap_remove(idx);
+    }
+}
+
+/// Assigns per-room [`viewer::uber::RoomLighting`] handles to any newly spawned
+/// [`AreaNpc`] that does not already carry one (such as conversation cast NPCs
+/// dressed by `viewer_talk`), so every NPC shades with its owning room's ramp
+/// and fog instead of sharing the player's global ramp.
+pub(crate) fn assign_npc_room_lighting(
+    mut commands: Commands,
+    npcs: Query<(Entity, &Transform), (Added<AreaNpc>, Without<viewer::uber::RoomLighting>)>,
+    area_lighting: Option<Res<AreaLighting>>,
+    room_ramps: Option<Res<viewer::uber::SwtorRoomRamps>>,
+) {
+    let Some(ramps) = room_ramps.as_deref() else {
+        return;
+    };
+    for (entity, tf) in &npcs {
+        let handle = viewer_lighting::resolve_npc_room_handle(
+            None,
+            tf.translation,
+            area_lighting.as_deref(),
+            ramps,
+        );
+        commands
+            .entity(entity)
+            .insert(viewer::uber::RoomLighting(handle));
+    }
+}
+
+/// The room zone an [`AreaNpc`] is lit by, kept by [`track_npc_rooms`].
+#[derive(Component, Clone, Copy)]
+pub(crate) struct NpcRoomZone(usize);
+
+/// Moves each [`AreaNpc`] to the lighting of the room it stands in.
+///
+/// The game draws every object with the scheme of the room it is in, so an
+/// NPC that walks through a doorway takes the next room's lighting at once.
+/// Four times a second this picks each NPC's room with the same doorway rule
+/// as the player's ([`swtor_world::lighting::zone_at_sticky`]). When the
+/// room's lighting differs, it swaps the NPC's [`viewer::uber::RoomLighting`],
+/// puts each mesh's source material back and marks the mesh for a rebuild, so
+/// the material upgrades build the NPC's materials again with the new room's
+/// ramp, fog and lights.
+/// An NPC in hologram, Force ghost or stealth rendering is left until that
+/// effect ends, because those effects keep their own copy of the materials.
+#[allow(clippy::type_complexity)]
+pub(crate) fn track_npc_rooms(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut since: Local<f32>,
+    npcs: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &viewer::uber::RoomLighting,
+            Option<&NpcRoomZone>,
+            Has<viewer::hologram::HologramActor>,
+            Has<viewer::force_ghost::ForceGhostActor>,
+            Has<viewer::force_ghost::StealthActor>,
+        ),
+        With<AreaNpc>,
+    >,
+    children: Query<&Children>,
+    sources: Query<&viewer::upgrades::SourceMaterial>,
+    area_lighting: Option<Res<AreaLighting>>,
+    room_ramps: Option<Res<viewer::uber::SwtorRoomRamps>>,
+) {
+    *since += time.delta_secs();
+    if *since < 0.25 {
+        return;
+    }
+    *since = 0.0;
+    let (Some(al), Some(ramps)) = (area_lighting.as_deref(), room_ramps.as_deref()) else {
+        return;
+    };
+    if al.zones.is_empty() {
+        return;
+    }
+    for (entity, tf, lighting, zone, holo, ghost, stealth) in &npcs {
+        let current = zone.map(|z| z.0).filter(|&z| z < al.zones.len());
+        let Some(idx) = swtor_world::lighting::zone_at_sticky(
+            al.zones.iter().map(|z| &z.zone),
+            tf.translation().to_array(),
+            current,
+        ) else {
+            continue;
+        };
+        if current == Some(idx) {
+            continue;
+        }
+        let handle = ramps.for_room(&al.zones[idx].zone.room);
+        if handle.lighting.id() == lighting.0.lighting.id() {
+            commands.entity(entity).insert(NpcRoomZone(idx));
+            continue;
+        }
+        if holo || ghost || stealth {
+            continue;
+        }
+        commands
+            .entity(entity)
+            .insert((NpcRoomZone(idx), viewer::uber::RoomLighting(handle)));
+        for child in children.iter_descendants(entity) {
+            if let Ok(source) = sources.get(child) {
+                // Re-adding the rebuild marker makes the character material
+                // upgrades run again on this mesh, with the new room's lighting.
+                commands
+                    .entity(child)
+                    .remove::<viewer::upgrades::RebuildMaterial>()
+                    .insert((
+                        MeshMaterial3d(source.0.clone()),
+                        viewer::upgrades::RebuildMaterial,
+                    ));
+            }
+        }
     }
 }
 

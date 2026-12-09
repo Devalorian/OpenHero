@@ -78,7 +78,6 @@ use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
-use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -92,6 +91,8 @@ use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
 mod cast;
+#[cfg(test)]
+mod character_shader_tests;
 #[cfg(unix)]
 mod control;
 mod creator;
@@ -273,6 +274,10 @@ fn main() {
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
+    .add_plugins(viewer::garment_scrolling::GarmentScrollingPlugin)
+    .add_plugins(viewer::creature::CreaturePlugin)
+    .add_plugins(viewer::uber_hueable::UberHueablePlugin)
+    .add_plugins(viewer::atlas_char::AtlasCharPlugin)
     .add_plugins(viewer::glass::GlassPlugin)
     .add_plugins(viewer::ice::IcePlugin)
     .add_plugins(viewer::skydome::SkydomePlugin)
@@ -320,7 +325,7 @@ fn main() {
     // 1024 px keeps the whole array under 64 MB while keeping crisp shadows.
     .insert_resource(bevy::light::DirectionalLightShadowMap { size: 2048 })
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
-    .insert_resource(ClearColor(Color::srgb(0.03, 0.05, 0.09)))
+    .insert_resource(ClearColor(Color::srgba(0.03, 0.05, 0.09, 0.0)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
@@ -328,8 +333,6 @@ fn main() {
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
     .init_resource::<StartupClock>()
-    .init_resource::<scene_setup::CinematicDepthOfField>()
-    .init_resource::<scene_setup::CinematicLightData>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
@@ -338,8 +341,6 @@ fn main() {
         Update,
         (
             story_start_progress,
-            scene_setup::sync_cinematic_dof,
-            scene_setup::sync_cinematic_light_data,
             scene_setup::sync_shadow_distance,
         ),
     )
@@ -439,6 +440,8 @@ fn main() {
             animate_water,
             move_on_paths,
             stream_area_npcs,
+            assign_npc_room_lighting,
+            track_npc_rooms.after(assign_npc_room_lighting),
             armory::arm_area_enemies,
         )
             .after(sync)

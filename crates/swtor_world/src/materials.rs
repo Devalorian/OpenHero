@@ -131,90 +131,6 @@ fn to_srgb_exact(linear: f32) -> u8 {
     (srgb * 255.0).round() as u8
 }
 
-/// Recolours an `Eye` diffuse texture using its palette mask and `(iris, sclera)` dye.
-///
-/// SWTOR eye palette maps (`_h.dds`) put the unmasked pupil at `(0.5, 0.5)` with
-/// full saturation, which breaks generic palette-offset tinting and desaturates
-/// the iris to grey. The raw eye diffuse (`_d.dds`) also paints the sclera dark
-/// reddish-brown, which turns bloodshot orange-red in linear PBR. This helper
-/// tints the masked iris in linear light to preserve its radial fibre shading
-/// and lifts the unmasked sclera to `dye.1` while keeping the black pupil dark.
-fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
-    let mut out = diffuse.clone();
-    let (width, height) = (diffuse.width, diffuse.height);
-    let texels = (width as usize) * (height as usize);
-    if width == 0
-        || height == 0
-        || diffuse.rgba.len() < texels * 4
-        || mask.width == 0
-        || mask.height == 0
-    {
-        return out;
-    }
-    let Dye(iris_rgb, sclera_rgb, _) = dye;
-    let iris_lin = [
-        to_linear(iris_rgb[0]),
-        to_linear(iris_rgb[1]),
-        to_linear(iris_rgb[2]),
-    ];
-    let iris_max = iris_lin[0].max(iris_lin[1]).max(iris_lin[2]);
-    let iris_scale = 1.0 / iris_max.max(0.30);
-    let iris_tint = [
-        iris_lin[0] * iris_scale,
-        iris_lin[1] * iris_scale,
-        iris_lin[2] * iris_scale,
-    ];
-    for y in 0..height {
-        let my =
-            ((y as u64 * mask.height as u64) / height as u64).min(mask.height as u64 - 1) as usize;
-        for x in 0..width {
-            let mx =
-                ((x as u64 * mask.width as u64) / width as u64).min(mask.width as u64 - 1) as usize;
-            let at = ((y * width + x) * 4) as usize;
-            let mat = (my * mask.width as usize + mx) * 4;
-            let amount = if mat < mask.rgba.len() {
-                f32::from(mask.rgba[mat]) / 255.0
-            } else {
-                0.0
-            };
-            let r = diffuse.rgba[at];
-            let g = diffuse.rgba[at + 1];
-            let b = diffuse.rgba[at + 2];
-
-            // Sclera and pupil: lift dark reddish-brown sclera to clean white
-            // while keeping the black pupil dark.
-            let v = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
-            let lifted = if v > 0.02 {
-                (v / 0.36).min(1.0).powf(0.85)
-            } else {
-                v
-            };
-            let sr = f32::from(sclera_rgb[0]) * lifted;
-            let sg = f32::from(sclera_rgb[1]) * lifted;
-            let sb = f32::from(sclera_rgb[2]) * lifted;
-
-            // Iris: preserve radial fibre luminance in linear light, tinted by
-            // the character's eye colour.
-            let lum = 0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
-            let iris_lum = lum * 1.6;
-            let ir = f32::from(to_srgb(iris_lum * iris_tint[0]));
-            let ig = f32::from(to_srgb(iris_lum * iris_tint[1]));
-            let ib = f32::from(to_srgb(iris_lum * iris_tint[2]));
-
-            out.rgba[at] = (sr * (1.0 - amount) + ir * amount)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            out.rgba[at + 1] = (sg * (1.0 - amount) + ig * amount)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            out.rgba[at + 2] = (sb * (1.0 - amount) + ib * amount)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
-}
-
 /// A skin material's palette map and mask, with the palettes its `.mat`
 /// carries: what the game paints a character's skin colour through.
 #[derive(Debug, Clone)]
@@ -230,17 +146,20 @@ impl SkinPalette {
     /// and occlusion, moved by palette numbers worked out so the map's
     /// average comes out `colour`, laid over the diffuse where the mask says.
     /// What the mask leaves out (teeth, gums, the inside of the mouth)
-    /// keeps the colours it was painted in. The game's skin colours keep
-    /// only a representative colour in the install, not their numbers, and
-    /// that colour is what the numbers are worked out from.
+    /// keeps the colours it was painted in.
     pub fn painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
-        let palettes = Library::dyed_palettes(
-            &self.palettes,
-            &self.map,
-            &self.mask,
-            Dye::colours(colour, colour),
-        );
-        palette::recolour(
+        let means = palette::mean_texels(&self.map, &self.mask);
+        let fallback = means[0].or(means[1]).unwrap_or([1.0, 0.55, 0.45, 0.6]);
+        let mut palettes = self.palettes;
+        for (palette, mean) in palettes.iter_mut().zip(means) {
+            let (hue, saturation, brightness, contrast) =
+                palette::numbers_for_skin(mean.unwrap_or(fallback), colour);
+            palette.hue = hue;
+            palette.saturation = saturation;
+            palette.brightness = brightness;
+            palette.contrast = contrast;
+        }
+        palette::recolour_skin(
             diffuse,
             &Recolour {
                 palettes,
@@ -249,29 +168,82 @@ impl SkinPalette {
             },
         )
     }
-}
 
-impl Resolved {
-    /// Its colour map in a character's skin colour: through its palette when
-    /// it has one, else tinted ([`tinted_skin`]).
-    pub fn skin_painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
-        match &self.skin_palette {
-            Some(skin) => skin.painted(diffuse, colour),
-            None => tinted_skin(diffuse, colour),
-        }
+    /// `diffuse` with its skin painted using an authored `SkinB` [`SurfacePalette`]
+    /// loaded from the install's GOM prototype or palette XML override.
+    pub fn painted_with_palette(&self, diffuse: &Decoded, palette: SurfacePalette) -> Decoded {
+        palette::recolour_skin(
+            diffuse,
+            &Recolour {
+                palettes: [palette, palette],
+                palette_map: Some(&self.map),
+                mask: &self.mask,
+            },
+        )
+    }
+
+    /// Tints the skin material's `_s.dds` gloss map with its palette specular
+    /// and metallic-specular colours.
+    pub fn recolour_gloss(&self, gloss: &Decoded) -> Decoded {
+        palette::recolour_gloss(
+            gloss,
+            &Recolour {
+                palettes: self.palettes,
+                palette_map: None,
+                mask: &self.mask,
+            },
+            false,
+        )
+    }
+
+    /// Tints the skin material's raw `_s.dds` gloss map using an authored
+    /// character skin palette's `specular` and `metallic_specular` colours.
+    pub fn recolour_gloss_with_palette(&self, gloss: &Decoded, palette: SurfacePalette) -> Decoded {
+        palette::recolour_gloss(
+            gloss,
+            &Recolour {
+                palettes: [palette, palette],
+                palette_map: None,
+                mask: &self.mask,
+            },
+            false,
+        )
     }
 }
 
-/// A colour map painted in `colour`: the skin a record's colour slot names,
-/// over the neutral map the art ships. Each texel keeps its own lightness
-/// against the map's average (shading, creases, lips stay where they were)
-/// and its own small step of colour away from that average, but the colour
-/// it steps from is the skin's. The game's palettes turn a map's hue to the
-/// chosen one rather than scaling each channel, and scaling did not: a teal
-/// Twi'lek's blue channel was multiplied fourfold, so the lighter lekku part
-/// of the map went pale blue-white while the face stayed green. All of it is
-/// in linear light, so the map's contrast survives the way it does in the
-/// game. [verify] how much of the map the game counts as skin.
+impl Resolved {
+    /// Its colour map in a character's skin colour through its `SkinB`
+    /// palette when it has one, or unchanged when the `.mat` carries no
+    /// palette map and mask.
+    pub fn skin_painted(&self, diffuse: &Decoded, colour: [u8; 3]) -> Decoded {
+        match &self.skin_palette {
+            Some(skin) => skin.painted(diffuse, colour),
+            None => diffuse.clone(),
+        }
+    }
+
+    /// Its colour map painted with an authored `skincolor` [`SurfacePalette`]
+    /// through its `SkinB` palette map and mask, or unchanged when none exists.
+    pub fn skin_painted_palette(&self, diffuse: &Decoded, palette: SurfacePalette) -> Decoded {
+        match &self.skin_palette {
+            Some(skin) => skin.painted_with_palette(diffuse, palette),
+            None => diffuse.clone(),
+        }
+    }
+
+    /// Its raw `_s.dds` gloss map tinted with an authored `skincolor`
+    /// [`SurfacePalette`]'s `specular` and `metallic_specular` colours.
+    pub fn skin_gloss_palette(&self, palette: SurfacePalette) -> Option<Decoded> {
+        let skin = self.skin_palette.as_ref()?;
+        let raw_gloss = self.skin_raw_gloss.as_deref()?;
+        Some(skin.recolour_gloss_with_palette(raw_gloss, palette))
+    }
+}
+
+/// Legacy Rec. 709 skin tinting fallback retained only for `looktool`.
+/// `SkinB` character rendering uses [`SkinPalette::painted`] and never invokes
+/// this heuristic.
+#[deprecated(note = "legacy Rec. 709 fallback unused by SkinB")]
 pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
     // Rec. 709 luminance weights, for linear light.
     const WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -323,35 +295,26 @@ pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
         width: map.width,
         height: map.height,
         rgba,
+        mips: Vec::new(),
     }
 }
 
-/// A skin map with a face's paint layers laid over it, the way the game's
-/// skin shader does. Both layers are painted in the head's own texture
-/// layout, so a texel of the face reads the layers at the same place.
+/// A skin map with a face's paint layers laid over it, matching `SkinB`'s
+/// gamma-space compositing equations:
 ///
-/// - The complexion map multiplies the skin. It is white where it changes
-///   nothing, and holds the eyebrows, the blush on the cheeks and nose, the
-///   shading round the lids and the lips' colour.
-/// - The scar map (the `age` slot) shades the skin with its blue channel,
-///   which is white where there is no scar and darker in the scar's grooves.
-///   Its other channels are a normal map; see [`scarred_normal`].
-/// - The facepaint map is makeup. Its colour replaces the skin by its alpha,
-///   which is 0 where there is no makeup.
-///
-/// The blends are in linear light, the way the game's shader works. Doing
-/// them on sRGB bytes left the eyebrows and the makeup almost invisible.
-///
-/// [verify] The order (complexion, then scar, then makeup) and the blends
-/// are read from how the maps are painted, not yet from the game's own
-/// shader. The scar's blue channel as shading is read from 3 scar maps:
-/// red is 0 everywhere, green and alpha average 0.5 like a packed normal
-/// map, and blue averages 0.99 and darkens only inside the scar.
+/// 1. Multiply by `complexion.rgb` in gamma space.
+/// 2. Multiply by `flush_mod = lerp(flush_tone, 1.0, age_map.b)` in gamma space
+///    before makeup and facepaint so scars shade the skin without darkening
+///    paint on top.
+/// 3. Alpha-blend `cosmetics` in gamma space (`lerp(colour, cosmetics.rgb, cosmetics.a)`).
+/// 4. Alpha-blend `facepaint` in gamma space (`lerp(colour, facepaint.rgb, facepaint.a)`).
 pub fn painted_face(
     skin: &Decoded,
     complexion: Option<&Decoded>,
+    cosmetics: Option<&Decoded>,
     scar: Option<&Decoded>,
     facepaint: Option<&Decoded>,
+    flush_tone: [f32; 3],
 ) -> Decoded {
     let (width, height) = (skin.width, skin.height);
     let texels = (width as usize) * (height as usize);
@@ -359,8 +322,6 @@ pub fn painted_face(
     if texels == 0 || rgba.len() < texels * 4 {
         return skin.clone();
     }
-    // Rows are independent: split them over the cores (a 1024 x 1024 face
-    // took 80 ms on one).
     let row_bytes = width as usize * 4;
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -377,8 +338,10 @@ pub fn painted_face(
                         width,
                         height,
                         complexion,
+                        cosmetics,
                         scar,
                         facepaint,
+                        flush_tone,
                     );
                 }
             });
@@ -388,67 +351,70 @@ pub fn painted_face(
         width,
         height,
         rgba,
+        mips: Vec::new(),
     }
 }
 
-/// One row of [`painted_face`].
+/// One row of [`painted_face`] in gamma space.
+#[allow(clippy::too_many_arguments)]
 fn paint_row(
     row: &mut [u8],
     y: u32,
     width: u32,
     height: u32,
     complexion: Option<&Decoded>,
+    cosmetics: Option<&Decoded>,
     scar: Option<&Decoded>,
     facepaint: Option<&Decoded>,
+    flush_tone: [f32; 3],
 ) {
-    let rgba = row;
-    {
-        let v = (y as f32 + 0.5) / height as f32;
-        for x in 0..width {
-            let u = (x as f32 + 0.5) / width as f32;
-            let at = (x * 4) as usize;
-            let mut colour = [
-                to_linear(rgba[at]),
-                to_linear(rgba[at + 1]),
-                to_linear(rgba[at + 2]),
-            ];
-            if let Some(map) = complexion {
-                let c = bilinear(map, u, v);
-                for axis in 0..3 {
-                    colour[axis] *= c[axis];
-                }
-            }
-            if let Some(map) = scar {
-                let shade = bilinear(map, u, v)[2];
-                for value in &mut colour {
-                    *value *= shade;
-                }
-            }
-            if let Some(map) = facepaint {
-                let f = bilinear(map, u, v);
-                for axis in 0..3 {
-                    colour[axis] += (f[axis] - colour[axis]) * f[3];
-                }
-            }
+    let v = (y as f32 + 0.5) / height as f32;
+    for x in 0..width {
+        let u = (x as f32 + 0.5) / width as f32;
+        let at = (x * 4) as usize;
+        let mut colour = [
+            f32::from(row[at]) / 255.0,
+            f32::from(row[at + 1]) / 255.0,
+            f32::from(row[at + 2]) / 255.0,
+        ];
+        if let Some(map) = complexion {
+            let c = bilinear_gamma(map, u, v);
             for axis in 0..3 {
-                rgba[at + axis] = to_srgb(colour[axis]);
+                colour[axis] *= c[axis];
             }
+        }
+        if let Some(map) = scar {
+            let age_b = bilinear_gamma(map, u, v)[2];
+            for axis in 0..3 {
+                let flush_mod = flush_tone[axis] + (1.0 - flush_tone[axis]) * age_b;
+                colour[axis] *= flush_mod;
+            }
+        }
+        if let Some(map) = cosmetics {
+            let c = bilinear_gamma(map, u, v);
+            for axis in 0..3 {
+                colour[axis] += (c[axis] - colour[axis]) * c[3];
+            }
+        }
+        if let Some(map) = facepaint {
+            let f = bilinear_gamma(map, u, v);
+            for axis in 0..3 {
+                colour[axis] += (f[axis] - colour[axis]) * f[3];
+            }
+        }
+        for axis in 0..3 {
+            row[at + axis] = (colour[axis].clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 }
 
-/// A head's normal map with a scar's bumps added. `normal` is an unpacked
-/// tangent-space map (x, y and z in red, green and blue, as
-/// [`fmt_swtor::dds::unpacked_normal`] makes them). `scar` is the packed
-/// `age` map, read the same way as the game's other packed normal maps: x
-/// in alpha and y in green, with y flipped. The two are added with a
-/// "whiteout" blend: their x and y are summed, their z multiplied, and the
-/// result normalised. A flat scar texel leaves the head's normal as it was.
-/// The scar is sampled at the same place in the head's texture layout, so
-/// the two maps need not be the same size.
-///
-/// [verify] The scar's channel layout is taken from the head's own packed
-/// normal maps, not yet from the game's shader.
+/// A head's normal map with a scar's bumps added in tangent space, matching
+/// `SkinB`'s `normalize(vec3(base.xy + age.xy, base.z))` equation.
+/// `normal` is an unpacked tangent-space map (Bevy green-up, as produced by
+/// [`fmt_swtor::dds::unpacked_normal`]), and `scar` is the packed `age` map
+/// (x in alpha, D3D9 green-down y in green). Flipping `age.y` to Bevy green-up
+/// before adding to `base.xy` and preserving `base.z` is algebraically
+/// identical to summing in D3D9 tangent space and flipping Y afterwards.
 pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
     let (width, height) = (normal.width, normal.height);
     let texels = (width as usize) * (height as usize);
@@ -456,8 +422,6 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
     if texels == 0 || rgba.len() < texels * 4 {
         return normal.clone();
     }
-    // Rows are independent: split them over the cores, as `painted_face`
-    // does (a 1024 x 1024 head took ~80 ms on one).
     let row_bytes = width as usize * 4;
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -477,6 +441,7 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
         width,
         height,
         rgba,
+        mips: Vec::new(),
     }
 }
 
@@ -490,11 +455,10 @@ fn scar_row(row: &mut [u8], y: u32, width: u32, height: u32, scar: &Decoded) {
         let s = bilinear_raw(scar, u, v);
         let sx = unit(s[3]);
         let sy = -unit(s[1]);
-        let sz = (1.0 - sx * sx - sy * sy).max(0.0).sqrt();
         let bx = unit(f32::from(row[at]));
         let by = unit(f32::from(row[at + 1]));
         let bz = unit(f32::from(row[at + 2]));
-        let (nx, ny, nz) = (bx + sx, by + sy, bz * sz);
+        let (nx, ny, nz) = (bx + sx, by + sy, bz);
         let length = (nx * nx + ny * ny + nz * nz).sqrt();
         if length <= f32::EPSILON {
             continue;
@@ -508,12 +472,17 @@ fn scar_row(row: &mut [u8], y: u32, width: u32, height: u32, scar: &Decoded) {
 fn maps_of<'a>(made: impl Iterator<Item = &'a Option<Arc<Resolved>>>) -> Vec<(Arc<Decoded>, bool)> {
     let mut out = vec![];
     for resolved in made.flatten() {
+        let diffuse_linear = resolved.shader.is_character();
         for (map, linear) in [
-            (&resolved.diffuse, false),
+            (&resolved.diffuse, diffuse_linear),
             (&resolved.roughness, true),
+            (&resolved.gloss, true),
             (&resolved.normal, true),
+            (&resolved.raw_rotation, true),
+            (&resolved.palette_mask, true),
             (&resolved.emissive, false),
             (&resolved.direction, true),
+            (&resolved.animated_texture1, true),
         ] {
             if let Some(map) = map {
                 out.push((map.clone(), linear));
@@ -547,10 +516,10 @@ fn bilinear_raw(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-/// A map's colour (in linear light) and alpha at `u`/`v` (0 to 1), blended
-/// from the four nearest texels. A map with no texels reads as white with no
-/// alpha, which changes nothing.
-fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
+/// A map's four channels at `u`/`v` (0 to 1) in gamma-encoded `0.0..=1.0`,
+/// blended from the four nearest texels. A map with no texels reads as white
+/// with zero alpha, which changes nothing.
+fn bilinear_gamma(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     let (w, h) = (map.width as usize, map.height as usize);
     if w == 0 || h == 0 || map.rgba.len() < w * h * 4 {
         return [1.0, 1.0, 1.0, 0.0];
@@ -560,16 +529,7 @@ fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-    // Alpha is not a colour, so it is blended as it is; the channels are
-    // turned into linear light first.
-    let texel = |x: usize, y: usize, c: usize| {
-        let byte = map.rgba[(y * w + x) * 4 + c];
-        if c == 3 {
-            byte as f32 / 255.0
-        } else {
-            to_linear(byte)
-        }
-    };
+    let texel = |x: usize, y: usize, c: usize| f32::from(map.rgba[(y * w + x) * 4 + c]) / 255.0;
     let mut out = [0.0; 4];
     for (c, slot) in out.iter_mut().enumerate() {
         let top = texel(x0, y0, c) * (1.0 - tx) + texel(x1, y0, c) * tx;
@@ -577,66 +537,6 @@ fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
         *slot = top * (1.0 - ty) + bottom * ty;
     }
     out
-}
-
-/// Linear body scale applied to the deepened hair tint. `haircolor/index.xml`
-/// stores bright UI picker swatches (`RepresentativeColor`), whereas the game's
-/// `HairC` shader darkens hair through a low-lightness `_h` palette map and
-/// baked ambient occlusion.
-const HAIR_BODY: f32 = 0.40;
-
-/// Contrast exponent applied to the linear swatch colour before scaling. A flat
-/// linear multiplier keeps a bright swatch's washed-out channel ratios (turning
-/// auburn red into muddy orange), while raising linear channels to this power
-/// restores the deeper saturation and dark roots seen in game.
-const HAIR_TONE_GAMMA: f32 = 1.8;
-
-/// A hair colour map painted over by the character's hair colour. The art's
-/// own map is a dark brown shading pattern (a texel near 30 of 255), and the
-/// game's hair shader takes its albedo from the chosen colour, keeping the
-/// map only for the strands' light and dark. Each texel's brightness against
-/// the map's average scales the colour, within a range that keeps the
-/// highlights from clipping and the roots from going black.
-pub fn tinted_hair(map: &Decoded, colour: [u8; 3]) -> Decoded {
-    let texels = (map.width as usize) * (map.height as usize);
-    let mut rgba = map.rgba.clone();
-    if texels > 0 && rgba.len() >= texels * 4 {
-        // Rec. 709 weights, in linear light, as the shader works.
-        let luma = |p: &[u8]| {
-            0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2])
-        };
-        // A hair map is usually cut out by its rotation map instead of its
-        // own alpha, so its alpha is zero everywhere. Counting only opaque
-        // texels then finds none and every strand would come out one flat
-        // colour, so a map with no opaque texel averages all of them.
-        let mut sum = 0.0f64;
-        let mut count = 0u64;
-        for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
-            if pixel[3] > 8 {
-                sum += luma(pixel) as f64;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
-                sum += luma(pixel) as f64;
-                count += 1;
-            }
-        }
-        let mean = ((sum / count.max(1) as f64) as f32).max(0.0001);
-        let tint = colour.map(|c| to_linear(c).powf(HAIR_TONE_GAMMA));
-        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
-            let gain = (luma(pixel) / mean).clamp(0.22, 1.65) * HAIR_BODY;
-            for axis in 0..3 {
-                pixel[axis] = to_srgb(tint[axis] * gain);
-            }
-        }
-    }
-    Decoded {
-        width: map.width,
-        height: map.height,
-        rgba,
-    }
 }
 
 /// The largest side a prop's texture is decoded at. The game's art goes up
@@ -731,12 +631,39 @@ pub enum ShaderKind {
     Hair,
     Skin,
     Eye,
+    Garment,
+    GarmentScrolling,
+    Creature,
+    UberHueable,
+    AtlasBody,
+    AtlasHead,
+    HighQualityCharacter,
     Vegetation,
     Glass,
     Ice,
     Skydome,
     #[default]
     Other,
+}
+
+impl ShaderKind {
+    /// Returns true for character-family shaders whose diffuse maps upload as
+    /// linear `Rgba8Unorm` and retain raw `_s.dds` gloss maps.
+    pub fn is_character(self) -> bool {
+        matches!(
+            self,
+            ShaderKind::Skin
+                | ShaderKind::Hair
+                | ShaderKind::Eye
+                | ShaderKind::Garment
+                | ShaderKind::GarmentScrolling
+                | ShaderKind::Creature
+                | ShaderKind::UberHueable
+                | ShaderKind::AtlasBody
+                | ShaderKind::AtlasHead
+                | ShaderKind::HighQualityCharacter
+        )
+    }
 }
 
 /// Shader parameters read from `SkinB` and `HairC` `.mat` files.
@@ -790,8 +717,23 @@ pub struct Resolved {
     /// Its gloss, as the inverse a renderer reads as roughness (green) and
     /// reflection-driven metallic strength (blue).
     pub roughness: Option<Arc<Decoded>>,
+    /// Raw RGBA `_s.dds` gloss map (`rgb` = specular colour, `a` = specular
+    /// exponent) tinted by the material's palette specular and metallic
+    /// specular colours, retained for character shaders (`SkinB`, `HairC`,
+    /// `Eye`, `Garment`).
+    pub gloss: Option<Arc<Decoded>>,
+    /// Un-tinted raw `_s.dds` gloss map retained for `SkinB` materials so a
+    /// character's authored `skincolor` palette can tint specular without
+    /// double-multiplying the `.mat`'s default palette specular.
+    pub skin_raw_gloss: Option<Arc<Decoded>>,
     /// Its packed rotation map, unpacked to tangent-space RGB.
     pub normal: Option<Arc<Decoded>>,
+    /// Raw packed `_n.dds` rotation map retained for `Eye` dual-normal and
+    /// iris-mask evaluation.
+    pub raw_rotation: Option<Arc<Decoded>>,
+    /// Raw `_m.dds` palette mask map (`r` = palette 1, `g` = palette 2,
+    /// `b` = metallic / anisotropic channel) retained for character shaders.
+    pub palette_mask: Option<Arc<Decoded>>,
     /// Self-illuminating colour map (from `EmissiveMap` or `DiffuseMap` masked
     /// by `RotationMap1.b` when `UsesEmissive` is set).
     pub emissive: Option<Arc<Decoded>>,
@@ -811,10 +753,28 @@ pub struct Resolved {
     pub wrinkle_mult1: [f32; 4],
     /// `SkinB` `animatedWrinkleMult2` negative expression channel weights.
     pub wrinkle_mult2: [f32; 4],
+    /// Whether the `.mat` enables `#usesFur` (`UsesFur`).
+    pub uses_fur: bool,
+    /// `AtlasHead` `skinDetailSmoothing` normal smoothing scalar.
+    pub skin_detail_smoothing: f32,
+    /// `UberHueable` primary hue tint (`hue1`).
+    pub hue1: [f32; 4],
+    /// `UberHueable` secondary hue tint (`hue2`).
+    pub hue2: [f32; 4],
+    /// `GarmentScrolling` / `AtlasBody` scrolling overlay texture (`AnimatedTexture1`).
+    pub animated_texture1: Option<Arc<Decoded>>,
+    /// `GarmentScrolling` / `AtlasBody` UV scroll speed.
+    pub scrolling_uv_speed: [f32; 2],
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
     pub metallic: bool,
+    /// Whether the `.mat` enables `#envmap` cubemap reflections (`UsesReflection`).
+    pub uses_reflection: bool,
+    /// `ReflectionIntensity` scalar from `.mat` (`0.0` when absent).
+    pub reflection_intensity: f32,
     /// `ReflectionBlurIntensity` scalar from `.mat` (0 = sharp, higher = softer).
     pub reflection_blur: f32,
+    /// `ReflectionContrast` scalar from `.mat` (`0.0` = neutral, `1.0` = suppressed).
+    pub reflection_contrast: f32,
     /// `ReflectionSpecInfluence` scalar from `.mat` (1.0 default).
     pub reflection_spec: f32,
     /// An `AnimatedUV` effect's other layers, when it has them.
@@ -824,6 +784,9 @@ pub struct Resolved {
     pub tint: [f32; 4],
     /// UV scroll speed in cycles per second for `AnimatedUV` materials.
     pub uv_scroll: Option<[f32; 2]>,
+    /// `vegetationParams2` from the `.mat`: `z` scales the backlight of
+    /// leaves seen against the light. The game's default is `(1, 1, 1, 1)`.
+    pub vegetation_params2: [f32; 4],
     /// UV rotation speed (radians/sec) and pivot for `AnimatedUV` materials.
     pub uv_rotation: Option<(f32, [f32; 2])>,
     /// Authored UV tiling scale (`UvScaling` / `UVScaling`), when non-unit.
@@ -923,14 +886,19 @@ impl Default for Library {
 }
 
 /// One recolour request: what to paint, the material's own palette settings,
-/// its path, the size cap, the dye and whether this is an eye.
+/// its path, the size cap, and the dye.
 struct RecolourRequest<'a> {
     diffuse: &'a Arc<Decoded>,
     settings: &'a SurfaceRecolour,
     diffuse_path: &'a str,
     max_side: u32,
     dye: Option<Dye>,
-    is_eye: bool,
+}
+
+struct RecolourOutput {
+    diffuse: Arc<Decoded>,
+    palettes: [SurfacePalette; 2],
+    mask: Arc<Decoded>,
 }
 
 impl Library {
@@ -1014,16 +982,32 @@ impl Library {
         maps: Maps,
         dye: Option<Dye>,
     ) -> Option<Arc<Resolved>> {
+        self.capped_maps_dyed_hair(files, path, max_side, maps, dye, None)
+    }
+
+    /// Like [`capped_maps_dyed`], with an optional `hair_dye` applied only
+    /// when the `.mat` uses the `HairC` shader (preventing hair-slot skin
+    /// attachments or garment headbands from inheriting hair dye).
+    pub fn capped_maps_dyed_hair(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+        maps: Maps,
+        dye: Option<Dye>,
+        hair_dye: Option<Dye>,
+    ) -> Option<Arc<Resolved>> {
         let key = format!(
-            "{:?}:{max_side}:{}:{:?}",
+            "{:?}:{max_side}:{}:{:?}:{:?}",
             maps,
             path.to_ascii_lowercase(),
-            dye
+            dye,
+            hair_dye
         );
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
-        let made = self.read(files, path, max_side, maps, dye);
+        let made = self.read(files, path, max_side, maps, dye, hair_dye);
         self.materials.insert(key, made.clone());
         made
     }
@@ -1045,6 +1029,7 @@ impl Library {
         max_side: u32,
         maps: Maps,
         dye: Option<Dye>,
+        hair_dye: Option<Dye>,
     ) -> Option<Arc<Resolved>> {
         let bytes = match files.read(path) {
             None => {
@@ -1098,6 +1083,20 @@ impl Library {
             ShaderKind::Skin
         } else if material.is(&["Eye"]) {
             ShaderKind::Eye
+        } else if material.is(&["GarmentScrolling"]) {
+            ShaderKind::GarmentScrolling
+        } else if material.is(&["Garment"]) {
+            ShaderKind::Garment
+        } else if material.is(&["Creature"]) {
+            ShaderKind::Creature
+        } else if material.is(&["UberHueable"]) {
+            ShaderKind::UberHueable
+        } else if material.is(&["AtlasBody"]) {
+            ShaderKind::AtlasBody
+        } else if material.is(&["AtlasHead"]) {
+            ShaderKind::AtlasHead
+        } else if material.is(&["HighQualityCharacter"]) {
+            ShaderKind::HighQualityCharacter
         } else if material.is(&["Vegetation", "VegetationHighQuality", "Grass"]) {
             ShaderKind::Vegetation
         } else if material.is(&["Glass"]) {
@@ -1109,6 +1108,18 @@ impl Library {
         } else {
             ShaderKind::Other
         };
+        let raw_rotation = (all
+            && matches!(
+                shader,
+                ShaderKind::Eye
+                    | ShaderKind::AtlasBody
+                    | ShaderKind::AtlasHead
+                    | ShaderKind::HighQualityCharacter
+            ))
+            .then(|| {
+                rotation.and_then(|packed| self.raw(files, &mat::full_path(packed), max_side))
+            })
+            .flatten();
         let opacity_path = (look.cut.is_some() || look.blended)
             .then(|| rotation.map(mat::full_path))
             .flatten();
@@ -1120,10 +1131,7 @@ impl Library {
             || recolour.is_some()
             || opacity_path.is_some()
             || needs_emissive_mask
-            || matches!(
-                shader,
-                ShaderKind::Skin | ShaderKind::Hair | ShaderKind::Eye
-            );
+            || shader.is_character();
         let diffuse_gpu = if self.prefer_gpu_textures && !needs_cpu_diffuse {
             material
                 .diffuse()
@@ -1148,8 +1156,12 @@ impl Library {
         let reflection_blur = material.reflection_blur_intensity();
         let reflection_contrast = material.reflection_contrast();
         let reflection_spec = material.reflection_spec_influence();
-        let effective_reflection = reflection_intensity * reflection_contrast.clamp(0.25, 2.5);
-        let roughness = all
+        let vegetation_params2 = material
+            .vector::<4>("vegetationParams2", 1.0)
+            .unwrap_or([1.0; 4]);
+        let effective_reflection =
+            reflection_intensity * (1.0 - reflection_contrast.clamp(0.0, 1.0) * 0.5);
+        let mut roughness = all
             .then(|| {
                 material.texture("GlossMap").and_then(|gloss| {
                     self.roughness(
@@ -1162,7 +1174,20 @@ impl Library {
                 })
             })
             .flatten();
+        let mut gloss = all
+            .then(|| {
+                material
+                    .texture("GlossMap")
+                    .and_then(|g| self.raw(files, &mat::full_path(g), max_side))
+            })
+            .flatten();
         let mut recoloured = false;
+        let mut palette_mask: Option<Arc<Decoded>> = None;
+        let effective_dye = if shader == ShaderKind::Hair {
+            dye.or(hair_dye)
+        } else {
+            dye
+        };
         // Read the palette against the diffuse before it is replaced, so a
         // material whose maps are missing keeps the texture's own colours.
         let palette = match (&diffuse, recolour.as_ref(), material.diffuse()) {
@@ -1176,16 +1201,37 @@ impl Library {
                         settings,
                         diffuse_path: &diffuse_path,
                         max_side,
-                        dye,
-                        is_eye: shader == ShaderKind::Eye,
+                        dye: effective_dye,
                     },
                 )
             }
             _ => None,
         };
-        if palette.is_some() {
-            diffuse = palette;
+        let mut garment_metallic_active = false;
+        if let Some(recoloured_out) = palette {
+            diffuse = Some(recoloured_out.diffuse);
             recoloured = true;
+            if let Some(raw_gloss) = gloss.as_ref() {
+                let tinted_gloss = Arc::new(palette::recolour_gloss(
+                    raw_gloss,
+                    &Recolour {
+                        palettes: recoloured_out.palettes,
+                        palette_map: None,
+                        mask: &recoloured_out.mask,
+                    },
+                    matches!(shader, ShaderKind::Garment | ShaderKind::GarmentScrolling),
+                ));
+                if matches!(shader, ShaderKind::Garment | ShaderKind::GarmentScrolling) {
+                    roughness = Some(Arc::new(palette::garment_metallic_roughness(
+                        &tinted_gloss,
+                        &recoloured_out.mask,
+                        &recoloured_out.palettes,
+                    )));
+                    garment_metallic_active = true;
+                }
+                gloss = Some(tinted_gloss);
+            }
+            palette_mask = Some(recoloured_out.mask);
         }
         let mut emissive_gpu = None;
         let emissive = if all {
@@ -1249,13 +1295,46 @@ impl Library {
             rim_width: material.float("RimWidth").unwrap_or(1.5),
             rim_strength: material.float("RimStrength").unwrap_or(0.5),
         };
-        let direction = if shader == ShaderKind::Hair {
+        let direction = if matches!(
+            shader,
+            ShaderKind::Hair
+                | ShaderKind::Creature
+                | ShaderKind::AtlasBody
+                | ShaderKind::AtlasHead
+                | ShaderKind::HighQualityCharacter
+        ) {
             material
                 .texture("DirectionMap")
                 .and_then(|name| self.raw(files, &mat::full_path(name), max_side))
         } else {
             None
         };
+        if palette_mask.is_none()
+            && matches!(
+                shader,
+                ShaderKind::Creature
+                    | ShaderKind::UberHueable
+                    | ShaderKind::HighQualityCharacter
+            )
+        {
+            palette_mask = material
+                .texture("PaletteMaskMap")
+                .and_then(|name| self.raw(files, &mat::full_path(name), max_side));
+        }
+        let animated_texture1 = if all
+            && matches!(shader, ShaderKind::GarmentScrolling | ShaderKind::AtlasBody)
+        {
+            material
+                .animated_texture1()
+                .and_then(|name| self.raw(files, &mat::full_path(name), max_side))
+        } else {
+            None
+        };
+        let scrolling_uv_speed = material.scrolling_uv_speed();
+        let uses_fur = material.uses_fur();
+        let skin_detail_smoothing = material.skin_detail_smoothing();
+        let hue1 = material.hue1().unwrap_or([0.0; 4]);
+        let hue2 = material.hue2().unwrap_or([0.0; 4]);
         // An effect that draws more than its diffuse (a light's fog, a god
         // ray) blends its layers in its own shader, which scrolls each.
         let layers = material.anim_layers().map(|params| Layers {
@@ -1282,7 +1361,7 @@ impl Library {
         } else {
             None
         };
-        let wrinkles = if shader == ShaderKind::Skin {
+        let wrinkles = if matches!(shader, ShaderKind::Skin | ShaderKind::HighQualityCharacter) {
             material.wrinkles()
         } else {
             None
@@ -1312,6 +1391,14 @@ impl Library {
             }
             _ => None,
         };
+        let mut skin_raw_gloss = None;
+        if let Some(skin_pal) = skin_palette.as_ref() {
+            if let Some(raw_gloss) = gloss.as_ref() {
+                skin_raw_gloss = Some(Arc::clone(raw_gloss));
+                gloss = Some(Arc::new(skin_pal.recolour_gloss(raw_gloss)));
+            }
+            palette_mask = Some(Arc::clone(&skin_pal.mask));
+        }
         Some(Arc::new(Resolved {
             layers,
             takes_skin,
@@ -1323,7 +1410,11 @@ impl Library {
             diffuse,
             diffuse_gpu,
             roughness,
+            gloss,
+            skin_raw_gloss,
             normal,
+            raw_rotation,
+            palette_mask,
             emissive,
             emissive_gpu,
             direction,
@@ -1333,11 +1424,21 @@ impl Library {
             wrinkle_intensity,
             wrinkle_mult1,
             wrinkle_mult2,
-            metallic: uses_reflection,
+            uses_fur,
+            skin_detail_smoothing,
+            hue1,
+            hue2,
+            animated_texture1,
+            scrolling_uv_speed,
+            metallic: uses_reflection || garment_metallic_active,
+            uses_reflection,
+            reflection_intensity,
             reflection_blur,
+            reflection_contrast,
             reflection_spec,
             tint,
             uv_scroll,
+            vegetation_params2,
             uv_rotation,
             uv_scale,
             hdr_gain,
@@ -1458,19 +1559,19 @@ impl Library {
     /// The diffuse with its material's palette applied, or `None` when one
     /// of the palette's maps is not in the install: a recolouring that
     /// cannot be done is named, never approximated from a missing map.
-    fn recoloured(&mut self, files: &dyn Files, request: &RecolourRequest) -> Option<Arc<Decoded>> {
+    fn recoloured(
+        &mut self,
+        files: &dyn Files,
+        request: &RecolourRequest,
+    ) -> Option<RecolourOutput> {
         let RecolourRequest {
             diffuse,
             settings,
             diffuse_path,
             max_side,
             dye,
-            is_eye,
         } = *request;
-        let key = format!("recolour:{max_side}:{is_eye}:{:?}:{diffuse_path}", dye);
-        if let Some(cached) = self.textures.get(&key) {
-            return cached.clone();
-        }
+        let key = format!("recolour:{max_side}:{:?}:{diffuse_path}", dye);
         let mut found = [None, None];
         for (slot, name) in found
             .iter_mut()
@@ -1491,50 +1592,38 @@ impl Library {
             self.textures.insert(key, None);
             return None;
         };
-        let palette_map = self.raw(files, &palette_map, max_side);
-        let mask = self.raw(files, &mask, max_side);
-        let made = match (palette_map, mask) {
-            (palette_map, Some(mask)) => {
-                let recoloured = if is_eye {
-                    if let Some(dye) = dye {
-                        recolour_eye(diffuse, &mask, dye)
-                    } else {
-                        palette::recolour(
-                            diffuse,
-                            &Recolour {
-                                palettes: settings.palettes,
-                                palette_map: palette_map.as_deref(),
-                                mask: &mask,
-                            },
-                        )
-                    }
-                } else {
-                    let palettes = match (dye, palette_map.as_deref()) {
-                        (Some(dye), Some(map)) => {
-                            Self::dyed_palettes(&settings.palettes, map, &mask, dye)
-                        }
-                        _ => settings.palettes,
-                    };
-                    palette::recolour(
-                        diffuse,
-                        &Recolour {
-                            palettes,
-                            palette_map: palette_map.as_deref(),
-                            mask: &mask,
-                        },
-                    )
-                };
-                self.recoloured += 1;
-                Some(Arc::new(recoloured))
-            }
-            (_, None) => None,
+        let palette_map = self.raw_mip(files, &palette_map, 1, max_side);
+        let mask = self.raw(files, &mask, max_side)?;
+        let palettes = match (dye, palette_map.as_deref()) {
+            (Some(dye), Some(map)) => Self::dyed_palettes(&settings.palettes, map, &mask, dye),
+            _ => settings.palettes,
         };
-        self.textures.insert(key, made.clone());
-        made
+        if let Some(Some(cached)) = self.textures.get(&key) {
+            return Some(RecolourOutput {
+                diffuse: Arc::clone(cached),
+                palettes,
+                mask,
+            });
+        }
+        let recoloured = Arc::new(palette::recolour(
+            diffuse,
+            &Recolour {
+                palettes,
+                palette_map: palette_map.as_deref(),
+                mask: &mask,
+            },
+        ));
+        self.recoloured += 1;
+        self.textures.insert(key, Some(Arc::clone(&recoloured)));
+        Some(RecolourOutput {
+            diffuse: recoloured,
+            palettes,
+            mask,
+        })
     }
 
-    /// A skin material's palette map and mask, found beside its diffuse as a
-    /// garment's are. `None` when the install lacks either.
+    /// A skin material's palette map (at mip 1) and mask, found beside its
+    /// diffuse as a garment's are. `None` when the install lacks either.
     fn skin_palette(
         &mut self,
         files: &dyn Files,
@@ -1542,19 +1631,14 @@ impl Library {
         diffuse_path: &str,
         max_side: u32,
     ) -> Option<SkinPalette> {
-        let mut found = [None, None];
-        for (slot, name) in found
-            .iter_mut()
-            .zip([&settings.palette_map, &settings.mask_map])
-        {
-            let path = recolour_candidates(diffuse_path, name)
-                .into_iter()
-                .find(|path| files.exists(path))?;
-            *slot = self.raw(files, &path, max_side);
-        }
-        let [Some(map), Some(mask)] = found else {
-            return None;
-        };
+        let palette_path = recolour_candidates(diffuse_path, &settings.palette_map)
+            .into_iter()
+            .find(|path| files.exists(path))?;
+        let mask_path = recolour_candidates(diffuse_path, &settings.mask_map)
+            .into_iter()
+            .find(|path| files.exists(path))?;
+        let map = self.raw_mip(files, &palette_path, 1, max_side)?;
+        let mask = self.raw(files, &mask_path, max_side)?;
         // A mask that leaves everything out paints nothing.
         palette::mean_texels(&map, &mask)[0].as_ref()?;
         Some(SkinPalette {
@@ -1632,16 +1716,36 @@ impl Library {
     }
 
     fn raw(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
-        let key = format!("raw:{max_side}:{path}");
+        self.raw_mip(files, path, 0, max_side)
+    }
+
+    fn raw_mip(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        min_mip: u32,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
+        let key = if min_mip == 0 {
+            format!("raw:{max_side}:{path}")
+        } else {
+            format!("raw_mip{min_mip}:{max_side}:{path}")
+        };
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
-        let made = self.decode(files, path, max_side).map(Arc::new);
+        let made = self.decode_mip(files, path, min_mip, max_side).map(Arc::new);
         self.textures.insert(key, made.clone());
         made
     }
 
-    fn decode(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Decoded> {
+    fn decode_mip(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        min_mip: u32,
+        max_side: u32,
+    ) -> Option<Decoded> {
         let bytes = match files.read(path) {
             None => {
                 self.missing.insert(path.to_string());
@@ -1653,7 +1757,7 @@ impl Library {
             }
             Some(Ok(bytes)) => bytes,
         };
-        match dds::read_capped(&bytes, max_side) {
+        match dds::read_mip_capped(&bytes, min_mip, max_side) {
             Ok(decoded) => {
                 let decoded = self.fit(decoded);
                 self.textures_read += 1;
@@ -2070,6 +2174,7 @@ pub fn upscale_2x_deposterize(map: &Decoded) -> Decoded {
         width: out_w,
         height: out_h,
         rgba,
+        mips: Vec::new(),
     }
 }
 
@@ -2082,6 +2187,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba,
+            mips: Vec::new(),
         };
         assert!(!super::carries_opacity(&map(vec![
             0, 120, 0, 110, 0, 90, 0, 100
@@ -2111,32 +2217,42 @@ mod tests {
             width: 1,
             height: 1,
             rgba: rgba.to_vec(),
+            mips: Vec::new(),
         };
         let skin = one([200, 160, 140, 255]);
-        // A complexion texel at half grey halves the skin's linear light, not
-        // its sRGB byte. sRGB would leave it at (100, 80, 70), far too light,
-        // and that is what made a face's brows and eye shading disappear.
+        let flush = [0.8, 0.4, 0.2];
+        // Complexion multiplies in gamma space (128/255 ~= 0.502).
         let brow = one([128, 128, 128, 255]);
-        let out = painted_face(&skin, Some(&brow), None, None);
-        assert_eq!(&out.rgba[..3], &[99, 78, 67]);
-        // Makeup at alpha 0 changes nothing, and at full alpha replaces it.
+        let out = painted_face(&skin, Some(&brow), None, None, None, flush);
+        assert_eq!(&out.rgba[..3], &[100, 80, 70]);
+        // Cosmetics alpha-blends in gamma space.
+        let lipstick = one([200, 40, 60, 128]);
+        let out_cos = painted_face(&skin, None, Some(&lipstick), None, None, flush);
+        assert_eq!(out_cos.rgba[0], 200);
+        assert!(out_cos.rgba[1] < 110 && out_cos.rgba[1] > 90);
+        // Facepaint at alpha 0 changes nothing, and at full alpha replaces skin.
         let none = one([10, 20, 30, 0]);
-        assert_eq!(painted_face(&skin, None, None, Some(&none)).rgba, skin.rgba);
+        assert_eq!(
+            painted_face(&skin, None, None, None, Some(&none), flush).rgba,
+            skin.rgba
+        );
         let full = one([10, 20, 30, 255]);
         assert_eq!(
-            &painted_face(&skin, None, None, Some(&full)).rgba[..3],
+            &painted_face(&skin, None, None, None, Some(&full), flush).rgba[..3],
             &[10, 20, 30]
         );
-        // A scar's blue channel shades the skin the way a complexion does,
-        // and a scar texel with white blue changes nothing.
-        let groove = one([0, 128, 128, 128]);
-        assert_eq!(
-            &painted_face(&skin, None, Some(&groove), None).rgba[..3],
-            &[99, 78, 67]
-        );
+        // Scar applies flush_mod = lerp(flush_tone, 1.0, age_b) before facepaint:
+        // at age_b = 0, skin is multiplied by flush_tone; full-alpha facepaint on
+        // top is not darkened by the scar.
+        let groove = one([0, 128, 0, 128]);
+        let scarred = painted_face(&skin, None, None, Some(&groove), None, flush);
+        assert_eq!(&scarred.rgba[..3], &[160, 64, 28]);
+        let scarred_with_paint =
+            painted_face(&skin, None, None, Some(&groove), Some(&full), flush);
+        assert_eq!(&scarred_with_paint.rgba[..3], &[10, 20, 30]);
         let clear = one([0, 128, 255, 128]);
         assert_eq!(
-            painted_face(&skin, None, Some(&clear), None).rgba,
+            painted_face(&skin, None, None, Some(&clear), None, flush).rgba,
             skin.rgba
         );
     }
@@ -2147,6 +2263,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: rgba.to_vec(),
+            mips: Vec::new(),
         };
         // An unpacked normal map that leans right, and a packed scar that is
         // flat (x and y at the middle, 128).
@@ -2161,52 +2278,12 @@ mod tests {
                 base.rgba
             );
         }
-        // A scar that leans left (packed x in alpha) cancels the lean.
+        // A scar that leans left (packed x in alpha) cancels the lean and
+        // preserves base_z before normalization.
         let left = one([0, 128, 255, 89]);
         let out = scarred_normal(&base, &left);
         assert!((i32::from(out.rgba[0]) - 128).abs() <= 3, "{:?}", out.rgba);
         assert!(out.rgba[2] > 250, "{:?}", out.rgba);
-    }
-
-    #[test]
-    fn hair_keeps_its_strands_when_its_map_has_no_alpha() {
-        // A hair map is cut out by its rotation map, so its own alpha is zero.
-        // The strands must still differ, and the map's mean must land on the
-        // colour at the body value.
-        let pixels = Decoded {
-            width: 2,
-            height: 1,
-            rgba: vec![8, 8, 8, 0, 40, 40, 40, 0],
-        };
-        let out = tinted_hair(&pixels, [230, 123, 54]);
-        let (dark, light) = (out.rgba[0], out.rgba[4]);
-        assert!(light > dark * 2, "strands {dark} and {light} are too alike");
-        // Every texel is the hair colour times its own share of the mean.
-        assert!(out.rgba[1] < out.rgba[0] && out.rgba[2] < out.rgba[1]);
-    }
-
-    #[test]
-    fn hair_tint_deepens_bright_picker_swatches() {
-        let uniform = Decoded {
-            width: 1,
-            height: 1,
-            rgba: vec![38, 28, 18, 255],
-        };
-        // Kira's auburn swatch ([229, 124, 54]) deepens into auburn rather than
-        // staying bright orange, and black hair's grey swatch ([75, 70, 63])
-        // deepens into near-black.
-        let auburn = tinted_hair(&uniform, [229, 124, 54]);
-        assert!(
-            (120..=145).contains(&auburn.rgba[0]) && auburn.rgba[1] <= 45,
-            "auburn {:?}",
-            &auburn.rgba[..3]
-        );
-        let black = tinted_hair(&uniform, [75, 70, 63]);
-        assert!(
-            black.rgba[0] <= 20 && black.rgba[1] <= 20 && black.rgba[2] <= 20,
-            "black {:?}",
-            &black.rgba[..3]
-        );
     }
 
     use super::*;
@@ -2620,6 +2697,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn a_skin_tint_paints_a_maps_average_the_chosen_colour() {
         // A head's map painted in one neutral tone with a dark detail on it:
         // the tint moves the tone and keeps the detail's contrast.
@@ -2627,6 +2705,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
+            mips: Vec::new(),
         };
         let tinted = tinted_skin(&map, [136, 115, 108]);
         let light = |at: usize| {
@@ -2644,6 +2723,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![190, 160, 90, 255],
+            mips: Vec::new(),
         };
         let painted = tinted_skin(&flat, [63, 106, 109]);
         for (got, want) in painted.rgba[..3].iter().zip([63u8, 106, 109]) {
@@ -2652,6 +2732,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn a_lighter_part_of_a_skin_map_keeps_the_skins_hue() {
         // A Twi'lek's map: the face in a warm tone, the lekku lighter and a
         // little paler. Painted teal, the lekku must come out a lighter teal,
@@ -2660,6 +2741,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![190, 150, 70, 255, 230, 215, 150, 255],
+            mips: Vec::new(),
         };
         let tinted = tinted_skin(&map, [63, 106, 109]);
         let [r, g, b] = [tinted.rgba[4], tinted.rgba[5], tinted.rgba[6]];
@@ -2724,6 +2806,7 @@ mod tests {
             width: 4,
             height: 4,
             rgba: vec![120; 4 * 4 * 4],
+            mips: Vec::new(),
         };
         let up = upscale_2x_deposterize(&small);
         assert_eq!((up.width, up.height), (8, 8));
@@ -2733,8 +2816,248 @@ mod tests {
             width: UPSCALE_MAX_SIDE,
             height: 4,
             rgba: vec![90; (UPSCALE_MAX_SIDE as usize) * 4 * 4],
+            mips: Vec::new(),
         };
         let same = upscale_2x_deposterize(&large);
         assert_eq!((same.width, same.height), (UPSCALE_MAX_SIDE, 4));
+    }
+
+    #[test]
+    fn traces_real_character_materials_end_to_end() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = crate::catalog::PrototypeCatalog::new(&install);
+        let appearance = crate::appearance::appearance_for_record(
+            &install,
+            &catalog,
+            "npp.companion.jedi_knight.kira_carsen",
+        )
+        .expect("resolve Kira Carsen appearance");
+        let outfit = crate::appearance::outfit_for_appearance(&install, &appearance);
+        let dyes = crate::appearance::look_dyes(&install, &appearance);
+        let skin_rgb = crate::appearance::skin_colour(&install, &appearance).expect("skin colour");
+        let face = crate::appearance::face_layers(&install, &appearance);
+
+        let mut lib = Library::default();
+        let mut saw_skin = false;
+        let mut saw_eye = false;
+        let mut saw_hair = false;
+        let mut saw_garment = false;
+
+        for part in &outfit.parts {
+            let is_hair_slot = part.slot == "hair" || part.slot == "facehair";
+            let hair_dye = is_hair_slot.then(|| dyes.get("hair").copied()).flatten();
+            let part_dye = if is_hair_slot {
+                None
+            } else {
+                dyes.get(&part.slot).copied()
+            };
+            if let Some(mat_path) = part.material.as_deref()
+                && let Some(res) = lib.capped_maps_dyed_hair(
+                    &install,
+                    mat_path,
+                    HEAD_MAX_SIDE,
+                    Maps::All,
+                    part_dye,
+                    hair_dye,
+                )
+            {
+                match res.shader {
+                    ShaderKind::Skin => {
+                        saw_skin = true;
+                        let pal = res.skin_palette.as_ref().expect("SkinB has skin_palette");
+                        let diff = res.diffuse.as_ref().expect("SkinB has diffuse");
+                        assert!(
+                            pal.map.width <= diff.width / 2 || pal.map.width == diff.width,
+                            "SkinB paletteMap decoded at mip 1: pal={}x{} diff={}x{}",
+                            pal.map.width,
+                            pal.map.height,
+                            diff.width,
+                            diff.height
+                        );
+                        let painted = res.skin_painted(diff, skin_rgb);
+                        assert_eq!((painted.width, painted.height), (diff.width, diff.height));
+                        let complexion = face
+                            .complexion
+                            .as_deref()
+                            .and_then(|p| lib.texture(&install, p, HEAD_MAX_SIDE));
+                        let cosmetics = face
+                            .cosmetics
+                            .as_deref()
+                            .and_then(|p| lib.texture(&install, p, HEAD_MAX_SIDE));
+                        let scar = face
+                            .scar
+                            .as_deref()
+                            .and_then(|p| lib.texture(&install, p, HEAD_MAX_SIDE));
+                        let facepaint = face
+                            .facepaint
+                            .as_deref()
+                            .and_then(|p| lib.texture(&install, p, HEAD_MAX_SIDE));
+                        let composited = painted_face(
+                            &painted,
+                            complexion.as_deref(),
+                            cosmetics.as_deref(),
+                            scar.as_deref(),
+                            facepaint.as_deref(),
+                            res.character.flush_tone,
+                        );
+                        assert_eq!(composited.rgba.len(), diff.rgba.len());
+                        assert!(res.gloss.is_some(), "SkinB has tinted gloss");
+                        assert!(res.palette_mask.is_some(), "SkinB retains palette_mask");
+                        eprintln!(
+                            "TRACE SkinB ({}): diff={}x{} pal_mip1={}x{} flush={:?} gloss={}",
+                            mat_path,
+                            diff.width,
+                            diff.height,
+                            pal.map.width,
+                            pal.map.height,
+                            res.character.flush_tone,
+                            res.gloss.is_some()
+                        );
+                    }
+                    ShaderKind::Hair => {
+                        saw_hair = true;
+                        assert!(res.recolour, "HairC routed through palette::recolour");
+                        assert!(res.gloss.is_some(), "HairC has tinted gloss");
+                        assert!(res.palette_mask.is_some(), "HairC retains palette_mask");
+                        let diff = res.diffuse.as_ref().expect("HairC has diffuse");
+                        eprintln!(
+                            "TRACE HairC ({}): diff={}x{} recolour={} gloss={} dir={} mask={}",
+                            mat_path,
+                            diff.width,
+                            diff.height,
+                            res.recolour,
+                            res.gloss.is_some(),
+                            res.direction.is_some(),
+                            res.palette_mask.is_some()
+                        );
+                    }
+                    ShaderKind::Garment => {
+                        saw_garment = true;
+                        assert!(res.gloss.is_some(), "Garment has tinted gloss");
+                        let diff = res.diffuse.as_ref().expect("Garment has diffuse");
+                        eprintln!(
+                            "TRACE Garment ({}): diff={}x{} recolour={} gloss={} mask={} metallic={}",
+                            mat_path,
+                            diff.width,
+                            diff.height,
+                            res.recolour,
+                            res.gloss.is_some(),
+                            res.palette_mask.is_some(),
+                            res.metallic
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for (_, ov_path) in &part.overrides {
+                let eye_dye = dyes.get("eyes").copied();
+                if let Some(res) = lib.capped_maps_dyed(
+                    &install,
+                    ov_path,
+                    HEAD_MAX_SIDE,
+                    Maps::All,
+                    eye_dye,
+                ) && res.shader == ShaderKind::Eye
+                {
+                    saw_eye = true;
+                    assert!(res.recolour, "Eye routed through palette::recolour");
+                    assert!(res.gloss.is_some(), "Eye has tinted gloss");
+                    assert!(res.raw_rotation.is_some(), "Eye retains raw_rotation");
+                    assert!(res.palette_mask.is_some(), "Eye retains palette_mask");
+                    let diff = res.diffuse.as_ref().expect("Eye has diffuse");
+                    eprintln!(
+                        "TRACE Eye ({}): diff={}x{} recolour={} gloss={} raw_rot={} mask={}",
+                        ov_path,
+                        diff.width,
+                        diff.height,
+                        res.recolour,
+                        res.gloss.is_some(),
+                        res.raw_rotation.is_some(),
+                        res.palette_mask.is_some()
+                    );
+                }
+            }
+        }
+        assert!(saw_skin, "expected SkinB material on Kira Carsen");
+        assert!(saw_eye, "expected Eye material on Kira Carsen");
+        assert!(saw_hair, "expected HairC material on Kira Carsen");
+        assert!(saw_garment, "expected Garment material on Kira Carsen");
+    }
+
+    #[test]
+    fn live_gom_palettes_match_xml_and_resolve_character_skin_hair_eyes() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = crate::catalog::PrototypeCatalog::new(&install);
+
+        // 1. Verify GOM decoding matches loose garmenthue XML bit-for-bit.
+        let xml_bytes = install
+            .read("resources/art/dynamic/garmenthue/garmenthue_bh_h01_p.xml")
+            .expect("garmenthue_bh_h01_p.xml exists")
+            .expect("read xml");
+        let xml_pal =
+            fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&xml_bytes))
+                .expect("parse xml palette");
+        let gom_fields = catalog
+            .fields_by_name(&install, "dynamic.garmenthue.garmenthue_bh_h01_p")
+            .expect("decode GOM prototype");
+        let gom_pal = fmt_swtor::gom::known::surface_palette_from_fields(&gom_fields)
+            .expect("decode GOM surface palette");
+        assert!((gom_pal.hue - xml_pal.hue).abs() < 1e-4);
+        assert!((gom_pal.saturation - xml_pal.saturation).abs() < 1e-4);
+        assert!((gom_pal.brightness - xml_pal.brightness).abs() < 1e-4);
+        assert!((gom_pal.contrast - xml_pal.contrast).abs() < 1e-4);
+        for c in 0..3 {
+            assert!((gom_pal.specular[c] - xml_pal.specular[c]).abs() < 1e-4);
+            assert!((gom_pal.metallic_specular[c] - xml_pal.metallic_specular[c]).abs() < 1e-4);
+        }
+
+        // 2. Verify Kira Carsen resolves authored GOM palettes for skin, hair, and eyes,
+        // and that recoloured hair diffuse has no stale DDS mipmaps.
+        let appearance = crate::appearance::appearance_for_record(
+            &install,
+            &catalog,
+            "npp.companion.jedi_knight.kira_carsen",
+        )
+        .expect("resolve Kira Carsen");
+        let skin_pal = crate::appearance::skin_palette_with_catalog(&install, &catalog, &appearance)
+            .expect("Kira Carsen authored GOM skincolor palette");
+        assert!(skin_pal.contrast > 0.0, "authored skin palette has positive contrast");
+        let dyes = crate::appearance::look_dyes_with_catalog(&install, &catalog, &appearance);
+        assert!(
+            dyes.get("hair").and_then(|d| d.2).is_some(),
+            "Kira Carsen hair resolves authored GOM haircolor palette"
+        );
+        assert!(
+            dyes.get("eyes").and_then(|d| d.2).is_some(),
+            "Kira Carsen eyes resolve authored GOM eyecolor palette"
+        );
+
+        let outfit = crate::appearance::outfit_for_appearance(&install, &appearance);
+        let mut lib = Library::default();
+        for part in &outfit.parts {
+            if part.slot == "hair"
+                && let Some(mat_path) = part.material.as_deref()
+                && let Some(res) = lib.capped_maps_dyed_hair(
+                    &install,
+                    mat_path,
+                    HEAD_MAX_SIDE,
+                    Maps::All,
+                    None,
+                    dyes.get("hair").copied(),
+                )
+            {
+                let diff = res.diffuse.as_ref().expect("hair diffuse");
+                assert!(
+                    diff.mips.is_empty(),
+                    "recoloured hair diffuse must not retain stale DDS mipmaps"
+                );
+            }
+        }
     }
 }

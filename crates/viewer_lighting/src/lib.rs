@@ -16,6 +16,7 @@
 
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode};
 use bevy::prelude::*;
+use bevy::render::storage::ShaderBuffer;
 use viewer::MainCamera;
 use viewer::tune::{Lighting, Tunable, Tuned};
 
@@ -39,6 +40,210 @@ pub struct StudioLighting {
     pub css: Option<Vec3>,
 }
 
+/// Maximum sine of the vertical elevation angle (`sin(40 deg) = 0.64278`) used
+/// for character primary light direction out of cutscenes, preventing steep
+/// overhead room lights from casting harsh downward facial shadows.
+pub const CHARACTER_LIGHT_MAX_SIN_ELEVATION: f32 = 0.64278;
+
+/// Cinematic shadow override flags and screen-space PCF dither multiplier
+/// (`shadowDitherCinematicMutiplier`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CinematicShadowFlags {
+    pub force_off: bool,
+    pub force_defaults: bool,
+    pub force_ambient_off: bool,
+    pub force_use_directional_off: bool,
+    pub force_in_game_lighting: bool,
+    pub dither_cinematic_multiplier: f32,
+}
+
+impl Default for CinematicShadowFlags {
+    fn default() -> Self {
+        Self {
+            force_off: false,
+            force_defaults: false,
+            force_ambient_off: false,
+            force_use_directional_off: false,
+            force_in_game_lighting: false,
+            dither_cinematic_multiplier: 0.35,
+        }
+    }
+}
+
+/// Camera-relative cinematic lighting rig active during conversations and
+/// cutscenes, matching SWTOR's character lighting state.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct CinematicLighting {
+    pub active: bool,
+    /// Camera-relative horizontal angle for cutscene `lightDirModifier` (`-30.0`).
+    pub cine_light_horizontal_deg: f32,
+    /// Camera-relative vertical angle for cutscene `lightDirModifier` (`40.0`).
+    pub cine_light_vertical_deg: f32,
+    /// Horizontal offset in degrees for `cssKeyLightDirection` (`50.0`).
+    pub key_horizontal_deg: f32,
+    /// Vertical elevation in degrees for `cssKeyLightDirection` (`45.0`).
+    pub key_vertical_deg: f32,
+    /// `cssKeyLightColor` RGB (defaults to `[0.0, 0.0, 0.0]` in conversations;
+    /// non-zero only when explicitly overridden, e.g. on Character Select).
+    pub key_color: [f32; 3],
+    /// Base room ramp multiplier written to `cssAmbientColor.w` (default `1.0`).
+    pub directional_intensity: f32,
+    /// Ambient fill horizontal offset in degrees (default `-30.0`).
+    pub ambient_horizontal_deg: f32,
+    /// Ambient fill vertical offset in degrees (default `-15.0`).
+    pub ambient_vertical_deg: f32,
+    /// Ambient fill RGB color (default `[0.19, 0.19, 0.22]`).
+    pub ambient_color: [f32; 3],
+    /// Shadow override mode during cutscenes. Defaults to `RoomDefault` so
+    /// outdoor daytime cutscenes keep directional shadows.
+    pub shadow_override: viewer::uber::SwtorShadowOverride,
+    /// Cinematic shadow override flags and `shadowDitherCinematicMutiplier`.
+    pub shadow_flags: CinematicShadowFlags,
+}
+
+impl Default for CinematicLighting {
+    fn default() -> Self {
+        Self {
+            active: false,
+            cine_light_horizontal_deg: -30.0,
+            cine_light_vertical_deg: 40.0,
+            key_horizontal_deg: 50.0,
+            key_vertical_deg: 45.0,
+            key_color: [0.0, 0.0, 0.0],
+            directional_intensity: 1.0,
+            ambient_horizontal_deg: -30.0,
+            ambient_vertical_deg: -15.0,
+            ambient_color: [0.19, 0.19, 0.22],
+            shadow_override: viewer::uber::SwtorShadowOverride::RoomDefault,
+            shadow_flags: CinematicShadowFlags::default(),
+        }
+    }
+}
+
+/// Per-shot cinematic light override (`SetCinematicLightData`).
+///
+/// When `enabled` is true, overrides the default cutscene camera-relative fill
+/// and key parameters inside [`sync_swtor_ramp`] with full `f32` precision
+/// (including `key_intensity > 1.0`) and an optional per-shot shadow override.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct CinematicLightData {
+    pub enabled: bool,
+    /// Unit direction pointing toward the per-shot key light in Bevy world space.
+    pub key_direction: Vec3,
+    /// Display RGB color of the per-shot key light.
+    pub key_color: [f32; 3],
+    /// Base directional intensity multiplier (`cssAmbientColor.w`, supports `> 1.0`).
+    pub key_intensity: f32,
+    /// Display RGB color of the per-shot ambient fill.
+    pub ambient_color: [f32; 3],
+    /// Shadow override mode for this shot (`RoomDefault` preserves outdoor shadows).
+    pub shadow_override: viewer::uber::SwtorShadowOverride,
+    /// Per-shot cinematic shadow override flags and dither multiplier.
+    pub shadow_flags: CinematicShadowFlags,
+}
+
+impl Default for CinematicLightData {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_direction: Vec3::new(0.4, 0.7, 0.5).normalize(),
+            key_color: [1.0, 0.96, 0.90],
+            key_intensity: 1.0,
+            ambient_color: [0.19, 0.19, 0.22],
+            shadow_override: viewer::uber::SwtorShadowOverride::RoomDefault,
+            shadow_flags: CinematicShadowFlags::default(),
+        }
+    }
+}
+
+/// Builds the CSS warm key light and cool ambient fill parameters for Character
+/// Select and the standalone character creator (`studio.active == true`).
+pub fn studio_cinematic_params(studio: &StudioLighting) -> viewer::uber::SwtorCinematicLightParams {
+    if let Some(forward) = studio.css {
+        let back = -forward.normalize_or(Vec3::NEG_Z);
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let key_dir = (back * 0.70 - right * 0.45 + Vec3::Y * 0.55).normalize_or(Vec3::Y);
+        let amb_dir = (back * 0.55 + right * 0.60 - Vec3::Y * 0.20).normalize_or(Vec3::Y);
+        viewer::uber::SwtorCinematicLightParams {
+            enabled: true,
+            key_dir: key_dir.to_array(),
+            // Warm key tint matching `Color::srgb(1.0, 0.95, 0.88)` in `update_room_lighting`.
+            key_color: [0.85, 0.8075, 0.748],
+            ambient_dir: amb_dir.to_array(),
+            // Cool blue ambient fill matching `Color::srgb(0.62, 0.72, 0.95)`.
+            ambient_color: [0.186, 0.216, 0.285],
+            base_weight: 0.55,
+            char_light_dir: key_dir.to_array(),
+            use_char_light_dir: true,
+            shadow_override: viewer::uber::SwtorShadowOverride::RoomDefault,
+            shadow_dither_mult: 0.35,
+            ..Default::default()
+        }
+    } else {
+        let turn = Quat::from_rotation_y(-studio.facing + std::f32::consts::PI);
+        let key_dir = (turn * Vec3::new(0.45, 0.55, 0.70)).normalize_or(Vec3::Y);
+        let amb_dir = (turn * Vec3::new(-0.55, -0.15, 0.60)).normalize_or(Vec3::Y);
+        viewer::uber::SwtorCinematicLightParams {
+            enabled: true,
+            key_dir: key_dir.to_array(),
+            // Warm neutral studio key (`Color::srgb(1.0, 0.96, 0.92)`).
+            key_color: [0.75, 0.72, 0.69],
+            ambient_dir: amb_dir.to_array(),
+            // Cool neutral studio ambient (`Color::srgb(0.84, 0.87, 0.94)`).
+            ambient_color: [0.21, 0.2175, 0.235],
+            base_weight: 0.55,
+            char_light_dir: key_dir.to_array(),
+            use_char_light_dir: true,
+            shadow_override: viewer::uber::SwtorShadowOverride::RoomDefault,
+            shadow_dither_mult: 0.35,
+            ..Default::default()
+        }
+    }
+}
+
+/// Clamps a character's primary light direction to at most 40 degrees vertical
+/// elevation (`sin(40 deg) = 0.64278`) while preserving azimuth.
+pub fn clamp_character_light_elevation(dir: Vec3) -> Vec3 {
+    let d = dir.normalize_or(Vec3::Y);
+    if d.y.abs() <= CHARACTER_LIGHT_MAX_SIN_ELEVATION {
+        return d;
+    }
+    let clamped_y = CHARACTER_LIGHT_MAX_SIN_ELEVATION * d.y.signum();
+    let horiz_target = (1.0 - clamped_y * clamped_y).max(0.0).sqrt();
+    let xz = Vec2::new(d.x, d.z);
+    let xz_len = xz.length();
+    let (nx, nz) = if xz_len > 1e-4 {
+        (xz.x / xz_len * horiz_target, xz.y / xz_len * horiz_target)
+    } else {
+        (horiz_target, 0.0)
+    };
+    Vec3::new(nx, clamped_y, nz).normalize_or(Vec3::Y)
+}
+
+/// Computes the world-space unit vector pointing toward a camera-relative
+/// cinematic light at `(horizontal_deg, vertical_deg)`. When `flip_side` is
+/// true (`dot(cam_right, room_light_dir) > 0`), mirrors the horizontal angle
+/// so the cinematic fill aligns with the room's dominant light side.
+pub fn cinematic_light_direction(
+    cam_tf: &GlobalTransform,
+    horizontal_deg: f32,
+    vertical_deg: f32,
+    flip_side: bool,
+) -> Vec3 {
+    let back = -cam_tf.forward().as_vec3();
+    let right = cam_tf.right().as_vec3();
+    let up = cam_tf.up().as_vec3();
+    let signed_h = if flip_side {
+        -horizontal_deg
+    } else {
+        horizontal_deg
+    };
+    let h = signed_h.to_radians();
+    let v = vertical_deg.to_radians();
+    let horiz = back * h.cos() - right * h.sin();
+    (horiz * v.cos() + up * v.sin()).normalize_or(Vec3::Y)
+}
+
 /// The lighting systems that follow the camera. They run in the lighting
 /// stage, after the world stage has moved the camera and the player.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,6 +257,8 @@ impl Plugin for LightingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LightFocus>()
             .init_resource::<StudioLighting>()
+            .init_resource::<CinematicLighting>()
+            .init_resource::<CinematicLightData>()
             .add_systems(
                 Update,
                 (
@@ -59,6 +266,7 @@ impl Plugin for LightingPlugin {
                     update_room_lighting,
                     sync_swtor_ramp,
                     shadow_near_lamps,
+                    sync_swtor_local_lights,
                     sync_skyscene,
                 )
                     .chain()
@@ -74,13 +282,110 @@ impl Plugin for LightingPlugin {
     }
 }
 
-/// Packs a single room's lighting profile and 2D ramp samples into the 64x4
-/// RGBA8 buffer consumed by `swtor_lighting.wgsl`.
+/// Builds the floating-point [`viewer::uber::SwtorLightingUniform`] for a
+/// single room's lighting profile, retaining full `f32` precision for fog,
+/// room directional light, shadow flags, and character light elevation clamping.
+pub fn build_zone_lighting_uniform(
+    lighting: &swtor_world::lighting::Lighting,
+) -> viewer::uber::SwtorLightingUniform {
+    // The game hands its shaders `rimlight_intensity * 1.15` as the rim
+    // light target and `skyspec_intensity` as the sky reflection scale, with
+    // no other factor.
+    let rim = (lighting.rim * 1.15).max(0.0);
+    let sky_refl = lighting.skyspec_intensity.max(0.0);
+    // The game sets the world's diffuse light colour to plain white for a
+    // ramp-lit room; the ramp texture alone sets the brightness. For a
+    // three-point room the strength still scales the light, which has not
+    // been checked against the game.
+    let intensity = if lighting.three_point() {
+        lighting.intensity.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let fog_enabled =
+        (lighting.fog_max > 0.005 || lighting.fog_min > 0.005) && lighting.fog_ramp > 0.01;
+    let fog = viewer::uber::SwtorFogParams {
+        enabled: fog_enabled,
+        is_two_color: lighting.is_two_color_fog,
+        near: lighting.fog_colour_near,
+        far: lighting.fog_colour_far,
+        sky: lighting.fog_colour_sky,
+        sky_boost: lighting.fog_sky_boost.max(0.0),
+        start_m: (lighting.fog_start * 10.0).max(1.0),
+        ramp_m: (lighting.fog_ramp * 10.0).max(1.0),
+        min: lighting.fog_min.clamp(0.0, 1.0),
+        max: lighting.fog_max.clamp(0.0, 1.0),
+        colors_start_m: (lighting.fog_colors_start * 10.0).max(0.0),
+        colors_end_m: (lighting.fog_colors_end * 10.0).max(0.0),
+    };
+    let (light_dir, sample_shadows) = primary_light_dir_and_shadows(lighting);
+    let mut uniform = viewer::uber::SwtorLightingUniform::from_room(
+        [1.0, 1.0, 1.0],
+        intensity,
+        rim,
+        sky_refl,
+        fog,
+        viewer::uber::SwtorRoomLightParams {
+            light_dir: light_dir.to_array(),
+            use_room_dir: true,
+            sample_shadows,
+        },
+        true,
+    );
+    // Out-of-cutscene character light elevation clamp (40 degrees) for NPCs
+    // bound directly to this room's lighting buffer.
+    uniform.apply_cinematic(viewer::uber::SwtorCinematicLightParams {
+        char_light_dir: clamp_character_light_elevation(light_dir).to_array(),
+        use_char_light_dir: true,
+        ..Default::default()
+    });
+    uniform.apply_cloud(cloud_params_for(&lighting.scrolling, None));
+    uniform.apply_bloom(
+        lighting.emissive_bloom,
+        lighting.bloom_cutoff,
+        lighting.specular_bloom,
+    );
+    uniform
+}
+
+/// The cloud-shadow settings of one scheme, with its current scroll
+/// offsets. A scheme with no running scroll yet uses zero offsets.
+pub fn cloud_params_for(
+    scrolling: &swtor_world::lighting::ScrollingLight,
+    scroll: Option<&swtor_world::lighting::CloudScroll>,
+) -> viewer::uber::SwtorCloudParams {
+    let offset = scroll.map_or([0.0; 4], |c| c.offset);
+    viewer::uber::SwtorCloudParams {
+        enabled: scrolling.enabled,
+        offset_u: offset[0],
+        offset_v: offset[1],
+        mask_offset_u: offset[2],
+        mask_offset_v: offset[3],
+        tile_rate: scrolling.tile_rate,
+        mask_tile_rate: scrolling.mask_tile_rate,
+        contrast: scrolling.final_contrast,
+        brightness: scrolling.final_brightness,
+    }
+}
+
+/// Packs a single room's 2D ramp samples into the 64x4 RGBA8 ramp curve buffer
+/// consumed by `swtor_lighting.wgsl`.
 pub fn build_zone_ramp_pixels(
     lighting: &swtor_world::lighting::Lighting,
     shadow_samples: Option<&[[f32; 3]]>,
     lit_samples: Option<&[[f32; 3]]>,
 ) -> Vec<u8> {
+    let mut pixels = viewer::uber::build_ramp_curve_pixels(
+        shadow_samples,
+        lit_samples,
+        lighting.front,
+        lighting.side,
+        lighting.back,
+    );
+    // The world shaders read their room parameters, diffuse tint and fog from
+    // row 3 of this ramp, so it is packed with the same values and scaling the
+    // git branch used. Characters read the full-precision copies in
+    // `SwtorLightingUniform` instead.
     let rim = (lighting.rim * 0.65).clamp(0.0, 2.0);
     let sky_refl = (lighting.skyspec_intensity * 0.45).clamp(0.0, 2.0);
     let intensity = lighting.intensity.clamp(0.5, 2.0);
@@ -100,70 +405,250 @@ pub fn build_zone_ramp_pixels(
         colors_start_m: (lighting.fog_colors_start * 10.0).clamp(0.0, 512.0),
         colors_end_m: (lighting.fog_colors_end * 10.0).clamp(1.0, 1024.0),
     };
-    viewer::uber::build_ramp_pixels(
-        shadow_samples,
-        lit_samples,
-        lighting.front,
-        lighting.side,
-        lighting.back,
+    viewer::uber::pack_world_row3(
+        &mut pixels,
         [1.0, 1.0, 1.0],
         intensity,
         rim,
         sky_refl,
         fog,
         true,
-    )
+    );
+    pixels
 }
 
-/// Builds per-room 64x4 ramp + fog textures for every lighting zone in
-/// `area_lighting`, plus the outdoor fallback texture used by terrain, grass,
-/// water, and outdoor props.
+/// Builds per-room 64x4 ramp textures and floating-point [`SwtorLightingUniform`]
+/// buffers for every lighting zone in `area_lighting`, plus the outdoor fallback
+/// used by terrain, grass, water, and outdoor props.
 pub fn build_room_ramps(
     area_lighting: &AreaLighting,
     images: &mut Assets<Image>,
+    buffers: &mut Assets<ShaderBuffer>,
 ) -> viewer::uber::SwtorRoomRamps {
+    let default_cloud = images.add(viewer::uber::default_cloud_image());
     let mut by_room = std::collections::HashMap::with_capacity(area_lighting.zones.len());
+    let mut by_room_uniform = std::collections::HashMap::with_capacity(area_lighting.zones.len());
     let mut outdoor_handle = None;
+    let mut outdoor_uniform = None;
     for zone in &area_lighting.zones {
         let pixels = build_zone_ramp_pixels(
             &zone.zone.lighting,
             zone.ramp_shadow.as_deref(),
             zone.ramp.as_deref(),
         );
-        let handle = images.add(viewer::uber::make_ramp_image(pixels));
+        let uniform = build_zone_lighting_uniform(&zone.zone.lighting);
+        let handle = viewer::uber::SwtorRoomHandle {
+            ramp: images.add(viewer::uber::make_ramp_image(pixels)),
+            lighting: buffers.add(uniform.to_shader_buffer()),
+            cloud_texture: zone
+                .cloud_texture
+                .clone()
+                .unwrap_or_else(|| default_cloud.clone()),
+            cloud_mask_texture: zone
+                .cloud_mask_texture
+                .clone()
+                .unwrap_or_else(|| default_cloud.clone()),
+        };
         let key = zone.zone.room.to_ascii_lowercase();
         if outdoor_handle.is_none() && (has_outdoor_sun(&zone.zone.lighting) || key == "area") {
             outdoor_handle = Some(handle.clone());
+            outdoor_uniform = Some(uniform);
         }
-        by_room.insert(key, handle);
+        by_room.insert(key.clone(), handle);
+        by_room_uniform.insert(key, uniform);
     }
-    let outdoor = outdoor_handle.unwrap_or_else(|| {
-        let pixels = build_zone_ramp_pixels(
-            &area_lighting.lighting,
-            area_lighting.ramp_shadow.as_deref(),
-            area_lighting.ramp.as_deref(),
-        );
-        images.add(viewer::uber::make_ramp_image(pixels))
-    });
-    viewer::uber::SwtorRoomRamps { outdoor, by_room }
+    let (outdoor, outdoor_uniform) = match (outdoor_handle, outdoor_uniform) {
+        (Some(h), Some(u)) => (h, u),
+        _ => {
+            let pixels = build_zone_ramp_pixels(
+                &area_lighting.lighting,
+                area_lighting.ramp_shadow.as_deref(),
+                area_lighting.ramp.as_deref(),
+            );
+            let u = build_zone_lighting_uniform(&area_lighting.lighting);
+            let h = viewer::uber::SwtorRoomHandle {
+                ramp: images.add(viewer::uber::make_ramp_image(pixels)),
+                lighting: buffers.add(u.to_shader_buffer()),
+                cloud_texture: area_lighting
+                    .cloud_texture
+                    .clone()
+                    .unwrap_or_else(|| default_cloud.clone()),
+                cloud_mask_texture: area_lighting
+                    .cloud_mask_texture
+                    .clone()
+                    .unwrap_or_else(|| default_cloud.clone()),
+            };
+            (h, u)
+        }
+    };
+    viewer::uber::SwtorRoomRamps {
+        outdoor,
+        by_room,
+        outdoor_uniform,
+        by_room_uniform,
+    }
 }
 
-/// Keeps the shared [`viewer::uber::SwtorRampTexture`] smoothly blended toward
-/// the active room's `EnviroScheme` ramp (or studio lighting while the
-/// character creator is open) for the player character and dynamic entities.
+/// Resolves the per-room [`viewer::uber::SwtorRoomHandle`] for an NPC entity
+/// from an optional room name hint or its Bevy world position, falling back to
+/// `room_ramps.outdoor` when no room zone matches.
+pub fn resolve_npc_room_handle(
+    room_hint: Option<&str>,
+    world_pos: Vec3,
+    area_lighting: Option<&AreaLighting>,
+    room_ramps: &viewer::uber::SwtorRoomRamps,
+) -> viewer::uber::SwtorRoomHandle {
+    if let Some(room) = room_hint
+        && !room.is_empty()
+        && room_ramps.by_room.contains_key(&room.to_ascii_lowercase())
+    {
+        return room_ramps.for_room(room);
+    }
+    if let Some(al) = area_lighting
+        && let Some(idx) = swtor_world::lighting::zone_at_iter(
+            al.zones.iter().map(|z| &z.zone),
+            world_pos.to_array(),
+        )
+        && let Some(zone) = al.zones.get(idx)
+    {
+        return room_ramps.for_room(&zone.zone.room);
+    }
+    room_ramps.outdoor.clone()
+}
+
+/// Resolves the active CSS/cinematic lighting parameters from studio mode,
+/// per-shot [`CinematicLightData`] overrides, [`CinematicLighting`], camera
+/// transform, and the active room's primary light direction.
+pub fn resolve_cinematic_params(
+    studio: Option<&StudioLighting>,
+    cine_override: Option<&CinematicLightData>,
+    cinematic: Option<&CinematicLighting>,
+    cam_tf: Option<&GlobalTransform>,
+    active_room_light_dir: Vec3,
+) -> viewer::uber::SwtorCinematicLightParams {
+    if let Some(studio) = studio
+        && studio.active
+    {
+        return studio_cinematic_params(studio);
+    }
+    if let Some(ov) = cine_override
+        && ov.enabled
+    {
+        let key_dir = ov.key_direction.normalize_or(Vec3::Y);
+        let amb_dir = if let Some(tf) = cam_tf {
+            let flip = tf.right().as_vec3().dot(key_dir) > 0.0;
+            cinematic_light_direction(tf, -30.0, -15.0, flip)
+        } else {
+            Vec3::new(-key_dir.x, -0.25, -key_dir.z).normalize_or(Vec3::Y)
+        };
+        let effective_shadow = if ov.shadow_flags.force_off {
+            viewer::uber::SwtorShadowOverride::ForceOff
+        } else if ov.shadow_flags.force_defaults {
+            viewer::uber::SwtorShadowOverride::RoomDefault
+        } else {
+            ov.shadow_override
+        };
+        return viewer::uber::SwtorCinematicLightParams {
+            enabled: !ov.shadow_flags.force_in_game_lighting,
+            key_dir: key_dir.to_array(),
+            key_color: ov.key_color,
+            ambient_dir: amb_dir.to_array(),
+            ambient_color: ov.ambient_color,
+            base_weight: ov.key_intensity.max(0.0),
+            char_light_dir: key_dir.to_array(),
+            use_char_light_dir: !ov.shadow_flags.force_use_directional_off,
+            shadow_override: effective_shadow,
+            force_ambient_off: ov.shadow_flags.force_ambient_off,
+            force_use_directional_off: ov.shadow_flags.force_use_directional_off,
+            force_in_game_lighting: ov.shadow_flags.force_in_game_lighting,
+            shadow_dither_mult: ov.shadow_flags.dither_cinematic_multiplier,
+            ..Default::default()
+        };
+    }
+    if let Some(cine) = cinematic
+        && cine.active
+        && let Some(cam_tf) = cam_tf
+    {
+        let flip_side = cam_tf.right().as_vec3().dot(active_room_light_dir) > 0.0;
+        let char_light_dir = cinematic_light_direction(
+            cam_tf,
+            cine.cine_light_horizontal_deg,
+            cine.cine_light_vertical_deg,
+            false,
+        );
+        let key_dir = cinematic_light_direction(
+            cam_tf,
+            cine.key_horizontal_deg,
+            cine.key_vertical_deg,
+            flip_side,
+        );
+        let amb_dir = cinematic_light_direction(
+            cam_tf,
+            cine.ambient_horizontal_deg,
+            cine.ambient_vertical_deg,
+            flip_side,
+        );
+        let effective_shadow = if cine.shadow_flags.force_off {
+            viewer::uber::SwtorShadowOverride::ForceOff
+        } else if cine.shadow_flags.force_defaults {
+            viewer::uber::SwtorShadowOverride::RoomDefault
+        } else {
+            cine.shadow_override
+        };
+        return viewer::uber::SwtorCinematicLightParams {
+            enabled: !cine.shadow_flags.force_in_game_lighting,
+            key_dir: key_dir.to_array(),
+            key_color: cine.key_color,
+            ambient_dir: amb_dir.to_array(),
+            ambient_color: cine.ambient_color,
+            base_weight: cine.directional_intensity.max(0.0),
+            char_light_dir: char_light_dir.to_array(),
+            use_char_light_dir: !cine.shadow_flags.force_use_directional_off,
+            shadow_override: effective_shadow,
+            force_ambient_off: cine.shadow_flags.force_ambient_off,
+            force_use_directional_off: cine.shadow_flags.force_use_directional_off,
+            force_in_game_lighting: cine.shadow_flags.force_in_game_lighting,
+            shadow_dither_mult: cine.shadow_flags.dither_cinematic_multiplier,
+            ..Default::default()
+        };
+    }
+    viewer::uber::SwtorCinematicLightParams {
+        char_light_dir: clamp_character_light_elevation(active_room_light_dir).to_array(),
+        use_char_light_dir: true,
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+pub struct RampSyncState {
+    last_state: Option<(bool, Option<usize>)>,
+    target_pixels: Vec<u8>,
+    target_uniform: viewer::uber::SwtorLightingUniform,
+    settled: bool,
+    last_cine_params: Option<viewer::uber::SwtorCinematicLightParams>,
+    /// The running cloud scroll of each scheme with scrolling clouds, by
+    /// lower-case room name. The area-wide scheme uses the empty name.
+    clouds: std::collections::HashMap<String, swtor_world::lighting::CloudScroll>,
+}
+
+/// Keeps the shared [`viewer::uber::SwtorRampTexture`] and floating-point
+/// [`viewer::uber::SwtorLightingUniform`] smoothly blended toward the active
+/// room's `EnviroScheme` ramp (or studio lighting while the character creator
+/// or Character Select is open) for the player character and dynamic entities.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_swtor_ramp(
     time: Res<Time>,
-    tune: Res<Tuned<Lighting>>,
     studio: Option<Res<StudioLighting>>,
+    cinematic: Option<Res<CinematicLighting>>,
+    cine_override: Option<Res<CinematicLightData>>,
+    camera: Query<&GlobalTransform, With<MainCamera>>,
     area_lighting: Option<Res<AreaLighting>>,
     transition: Option<Res<RoomTransition>>,
     ramp_tex: Option<Res<viewer::uber::SwtorRampTexture>>,
+    room_ramps: Option<Res<viewer::uber::SwtorRoomRamps>>,
     mut images: ResMut<Assets<Image>>,
-    mut last_state: Local<Option<(bool, Option<usize>)>>,
-    mut current_pixels: Local<Vec<f32>>,
-    mut target_pixels: Local<Vec<u8>>,
-    mut settled: Local<bool>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut sync_state: Local<RampSyncState>,
 ) {
     let Some(ramp_tex) = ramp_tex else {
         return;
@@ -172,94 +657,221 @@ pub fn sync_swtor_ramp(
     let active_zone = transition.as_deref().and_then(|t| t.active_zone);
     let area_changed = area_lighting.as_ref().is_some_and(|al| al.is_changed());
     if !in_studio && area_lighting.is_none() {
-        *last_state = None;
-        *settled = true;
+        sync_state.last_state = None;
+        sync_state.settled = true;
         return;
     }
     let state = (in_studio, active_zone);
-    let snap = area_changed || last_state.is_none() || last_state.is_some_and(|(s, _)| s != in_studio);
-    if area_changed || *last_state != Some(state) {
-        *target_pixels = if in_studio {
-            viewer::uber::build_ramp_pixels(
+    // The game switches to the next room's scheme at once, with no blend, so
+    // any change of room (or of studio lighting) replaces the ramp and the
+    // lighting buffer in one frame.
+    let snap = area_changed || sync_state.last_state != Some(state);
+    let active_scrolling = if in_studio {
+        None
+    } else {
+        area_lighting.as_deref().map(|al| {
+            active_zone
+                .and_then(|idx| al.zones.get(idx))
+                .map(|z| (&z.zone.lighting.scrolling, &z.cloud_texture, &z.cloud_mask_texture))
+                .unwrap_or((&al.lighting.scrolling, &al.cloud_texture, &al.cloud_mask_texture))
+        })
+    };
+    // Step the cloud scroll of every scheme that has scrolling clouds, once
+    // a frame. A scheme starts its scroll from the clock time on the first
+    // frame it is seen, as the game does when a scheme becomes active.
+    if area_changed || area_lighting.is_none() {
+        sync_state.clouds.clear();
+    }
+    let mut any_scrolling = false;
+    if let Some(al) = area_lighting.as_deref() {
+        let now = time.elapsed_secs_f64();
+        let dt = time.delta_secs_f64();
+        let schemes = std::iter::once((String::new(), &al.lighting.scrolling)).chain(
+            al.zones
+                .iter()
+                .map(|z| (z.zone.room.to_ascii_lowercase(), &z.zone.lighting.scrolling)),
+        );
+        let mut stepped = std::collections::HashSet::new();
+        for (key, scrolling) in schemes {
+            // A room listed twice is stepped once.
+            if scrolling.enabled && stepped.insert(key.clone()) {
+                any_scrolling = true;
+                sync_state
+                    .clouds
+                    .entry(key)
+                    .or_default()
+                    .advance(scrolling, now, dt);
+            }
+        }
+    }
+    let clouds = sync_state.clouds.clone();
+    let scroll_of = |room: &str| clouds.get(&room.to_ascii_lowercase());
+    let active_key = if in_studio {
+        String::new()
+    } else {
+        active_zone
+            .and_then(|idx| area_lighting.as_deref()?.zones.get(idx))
+            .map(|z| z.zone.room.clone())
+            .unwrap_or_default()
+    };
+
+    if area_changed || sync_state.last_state != Some(state) {
+        if in_studio {
+            let mut studio_pixels = viewer::uber::build_ramp_curve_pixels(
                 None,
                 None,
                 [1.0, 0.96, 0.92],
                 [0.48, 0.50, 0.54],
                 [0.24, 0.27, 0.33],
+            );
+            viewer::uber::pack_world_row3(
+                &mut studio_pixels,
+                [1.0, 1.0, 1.0],
+                1.0,
+                0.55,
+                0.30,
+                viewer::uber::SwtorFogParams::default(),
+                false,
+            );
+            sync_state.target_pixels = studio_pixels;
+            sync_state.target_uniform = viewer::uber::SwtorLightingUniform::from_room(
                 [1.0, 1.0, 1.0],
                 1.0,
                 0.45,
                 0.25,
                 viewer::uber::SwtorFogParams::default(),
+                viewer::uber::SwtorRoomLightParams::default(),
                 true,
-            )
+            );
         } else {
             let Some(area_lighting) = area_lighting.as_deref() else {
                 return;
             };
-            let (lighting, shadow_samples, lit_samples) = if let Some(idx) = active_zone
+            let (lighting, shadow_samples, lit_samples, cloud_h, mask_h) = if let Some(idx) =
+                active_zone
                 && let Some(zone) = area_lighting.zones.get(idx)
             {
                 (
                     &zone.zone.lighting,
                     zone.ramp_shadow.as_deref(),
                     zone.ramp.as_deref(),
+                    zone.cloud_texture.as_ref(),
+                    zone.cloud_mask_texture.as_ref(),
                 )
             } else {
                 (
                     &area_lighting.lighting,
                     area_lighting.ramp_shadow.as_deref(),
                     area_lighting.ramp.as_deref(),
+                    area_lighting.cloud_texture.as_ref(),
+                    area_lighting.cloud_mask_texture.as_ref(),
                 )
             };
-            build_zone_ramp_pixels(lighting, shadow_samples, lit_samples)
-        };
-        *last_state = Some(state);
-        *settled = false;
+            sync_state.target_pixels = build_zone_ramp_pixels(lighting, shadow_samples, lit_samples);
+            sync_state.target_uniform = build_zone_lighting_uniform(lighting);
+            // Copy the active room's cloud and cloud-mask textures into the
+            // shared `SwtorRampTexture` images used by player/dynamic meshes.
+            let cloud_src = cloud_h
+                .and_then(|h| images.get(h))
+                .cloned()
+                .unwrap_or_else(viewer::uber::default_cloud_image);
+            if let Some(mut dst) = images.get_mut(&ramp_tex.cloud_texture) {
+                *dst = cloud_src;
+            }
+            let mask_src = mask_h
+                .and_then(|h| images.get(h))
+                .cloned()
+                .unwrap_or_else(viewer::uber::default_cloud_image);
+            if let Some(mut dst) = images.get_mut(&ramp_tex.cloud_mask_texture) {
+                *dst = mask_src;
+            }
+        }
+        sync_state.last_state = Some(state);
+        sync_state.settled = false;
     }
 
-    if *settled || target_pixels.is_empty() {
+    let active_room_light_dir = area_lighting
+        .as_deref()
+        .map(|al| {
+            let lighting = active_zone
+                .and_then(|idx| al.zones.get(idx))
+                .map(|z| &z.zone.lighting)
+                .unwrap_or(&al.lighting);
+            primary_light_dir_and_shadows(lighting).0
+        })
+        .unwrap_or(Vec3::Y);
+    let cam_tf = camera.single().ok();
+    let cine_params = resolve_cinematic_params(
+        studio.as_deref(),
+        cine_override.as_deref(),
+        cinematic.as_deref(),
+        cam_tf,
+        active_room_light_dir,
+    );
+
+    let cine_changed = sync_state.last_cine_params != Some(cine_params);
+    if sync_state.target_pixels.is_empty()
+        || (sync_state.settled && !cine_changed && !any_scrolling)
+    {
         return;
     }
+    sync_state.last_cine_params = Some(cine_params);
 
-    if snap || current_pixels.len() != target_pixels.len() {
-        *current_pixels = target_pixels.iter().map(|&b| f32::from(b)).collect();
+    // Sync active cutscene/CSS lighting and scrolling cloud offsets into
+    // per-room buffers so world geometry and NPCs bound to their owning room's
+    // ramp receive live scrolling cloud shadows and cutscene fill.
+    if (cine_changed || any_scrolling)
+        && let Some(ramps) = room_ramps.as_deref()
+    {
+        for (room_key, handle) in &ramps.by_room {
+            if let Some(base_u) = ramps.by_room_uniform.get(room_key)
+                && let Some(mut buf) = buffers.get_mut(&handle.lighting)
+            {
+                let mut u = *base_u;
+                if let Some(al) = area_lighting.as_deref()
+                    && let Some(zone) = al
+                        .zones
+                        .iter()
+                        .find(|z| z.zone.room.eq_ignore_ascii_case(room_key))
+                {
+                    u.apply_cloud(cloud_params_for(
+                        &zone.zone.lighting.scrolling,
+                        scroll_of(&zone.zone.room),
+                    ));
+                }
+                if cine_params.enabled {
+                    u.apply_cinematic(cine_params);
+                }
+                buf.set_data(u);
+            }
+        }
+        if let Some(mut buf) = buffers.get_mut(&ramps.outdoor.lighting) {
+            let mut u = ramps.outdoor_uniform;
+            if let Some(al) = area_lighting.as_deref() {
+                u.apply_cloud(cloud_params_for(&al.lighting.scrolling, scroll_of("")));
+            }
+            if cine_params.enabled {
+                u.apply_cinematic(cine_params);
+            }
+            buf.set_data(u);
+        }
+    }
+
+    let active_cloud = active_scrolling
+        .map(|(s, _, _)| cloud_params_for(s, scroll_of(&active_key)))
+        .unwrap_or_default();
+
+    if snap {
         if let Some(mut image) = images.get_mut(&ramp_tex.handle) {
-            image.data = Some(target_pixels.clone());
+            image.data = Some(sync_state.target_pixels.clone());
         }
-        *settled = true;
-        return;
+        sync_state.settled = true;
     }
-
-    let dt = time.delta_secs().min(0.1);
-    let alpha = 1.0 - (-dt * tune.room_blend_rate).exp();
-    let mut max_diff = 0.0f32;
-    let mut out = vec![0u8; target_pixels.len()];
-    // Blend all ramp texels smoothly, while keeping boolean flag bytes in row 3
-    // snapped to the target so fog mode switches do not produce invalid states.
-    let row3_start = 3 * viewer::uber::RAMP_WIDTH * 4;
-    for (i, (&tgt, cur)) in target_pixels.iter().zip(current_pixels.iter_mut()).enumerate() {
-        let is_flag = i == row3_start + 3
-            || i == row3_start + 2 * 4 + 3
-            || i == row3_start + 6 * 4 + 1;
-        if is_flag {
-            *cur = f32::from(tgt);
-        } else {
-            let diff = f32::from(tgt) - *cur;
-            max_diff = max_diff.max(diff.abs());
-            *cur += diff * alpha;
-        }
-        out[i] = cur.clamp(0.0, 255.0).round() as u8;
-    }
-    if max_diff < 0.5 {
-        for (&tgt, cur) in target_pixels.iter().zip(current_pixels.iter_mut()) {
-            *cur = f32::from(tgt);
-        }
-        out.copy_from_slice(&target_pixels);
-        *settled = true;
-    }
-    if let Some(mut image) = images.get_mut(&ramp_tex.handle) {
-        image.data = Some(out);
+    let mut final_u = sync_state.target_uniform;
+    final_u.apply_cloud(active_cloud);
+    final_u.apply_cinematic(cine_params);
+    if let Some(mut buf) = buffers.get_mut(&ramp_tex.lighting) {
+        buf.set_data(final_u);
     }
 }
 
@@ -347,6 +959,10 @@ pub struct LoadedZone {
     pub lamps: Vec<swtor_world::lighting::Lamp>,
     pub environment: Option<(Handle<Image>, f32)>,
     pub color_cube: Option<Handle<Image>>,
+    /// Scrolling cloud shadow texture (`texture_scrolling_map`), when enabled.
+    pub cloud_texture: Option<Handle<Image>>,
+    /// Scrolling cloud mask texture (`mask_scrolling_map`), when enabled.
+    pub cloud_mask_texture: Option<Handle<Image>>,
 }
 
 /// The area's own lighting, read from its files before the scene is built:
@@ -366,6 +982,9 @@ pub struct AreaLighting {
     pub color_cube: Option<Handle<Image>>,
     /// Identity 3D LUT fallback when a room names no colour cube.
     pub identity_lut: Handle<Image>,
+    /// Fallback scrolling cloud and cloud-mask textures for the arrival/outdoor zone.
+    pub cloud_texture: Option<Handle<Image>>,
+    pub cloud_mask_texture: Option<Handle<Image>>,
     /// All room zones with matched profiles for dynamic room transitions.
     pub zones: Vec<LoadedZone>,
     /// Bidirectional room-to-room portal adjacency from `\engine\portal.p`.
@@ -417,6 +1036,13 @@ pub fn lighting_line(lighting: &swtor_world::lighting::Lighting) -> String {
     if let Some(map) = &lighting.environment_map {
         line.push_str(&format!(", environment map {map}"));
     }
+    line.push_str(&format!(
+        ", bloom {:.2} (cutoff {:.2}), sky bloom {:.2} (cutoff {:.2})",
+        lighting.bloom_intensity,
+        lighting.bloom_cutoff,
+        lighting.sky_bloom_intensity,
+        lighting.sky_bloom_cutoff
+    ));
     line
 }
 
@@ -475,9 +1101,8 @@ pub fn retune_lights(
     if !tune.is_changed() || tune.is_added() {
         return;
     }
-    let post_saturation = tune.saturation.clamp(0.0, 2.0);
     for mut grading in &mut gradings {
-        grading.global.post_saturation = post_saturation;
+        grading.global.post_saturation = 1.0;
     }
     for (lamp, spot, point) in &mut lamps {
         let intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
@@ -989,6 +1614,74 @@ pub fn shadow_near_lamps(
     }
 }
 
+/// Uploads every active SWTOR-native local light (`SwtorLocalLightSource` and
+/// `FxAreaLamp`) into `SwtorLocalLightsResource.buffer` (`@binding(125)`) with
+/// direct SWTOR color, intensity, range, `Projected` basis, gobo/falloff/ramp
+/// atlas coords, `ShadowAngle`, `ShadowDeadZone`, and per-light flags.
+pub fn sync_swtor_local_lights(
+    local_res: Option<Res<viewer::swtor_lights::SwtorLocalLightsResource>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut sources: Query<(
+        &GlobalTransform,
+        Option<&RoomLamp>,
+        Option<&FxAreaLamp>,
+        Option<&SpotLight>,
+        Option<&PointLight>,
+        &mut viewer::swtor_lights::SwtorLocalLightSource,
+    )>,
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    mut warned_overflow: Local<bool>,
+) {
+    let Some(local_res) = local_res else {
+        return;
+    };
+    let intensity_scale = lamp_light();
+    let height = local_res.falloff_ramp_height.max(1);
+    let mut gpu_lights = Vec::new();
+
+    for (tf, room_lamp, fx_lamp, spot, point, mut src) in &mut sources {
+        let fade = if let Some(rl) = room_lamp {
+            rl.fade
+        } else if let Some(fx) = fx_lamp {
+            fx.fade
+        } else {
+            src.fade
+        };
+        src.fade = fade;
+        if fade <= 0.004 {
+            continue;
+        }
+        let active_shadow = spot.is_some_and(|s| s.shadow_maps_enabled)
+            || point.is_some_and(|p| p.shadow_maps_enabled);
+        gpu_lights.push(src.to_gpu(tf.translation(), intensity_scale, active_shadow, height));
+    }
+
+    // The list has a fixed size, so past that size only the lights nearest
+    // the camera are kept.
+    if gpu_lights.len() > viewer::swtor_lights::MAX_LOCAL_LIGHTS {
+        let eye = camera
+            .single()
+            .map(|tf| tf.translation())
+            .unwrap_or(Vec3::ZERO);
+        gpu_lights.sort_by(|a, b| {
+            let da = a.pos_range.truncate().distance_squared(eye);
+            let db = b.pos_range.truncate().distance_squared(eye);
+            da.total_cmp(&db)
+        });
+        if !*warned_overflow {
+            *warned_overflow = true;
+            warn!(
+                "{} local lights are lit, more than the {} the light list holds; the farthest are left out",
+                gpu_lights.len(),
+                viewer::swtor_lights::MAX_LOCAL_LIGHTS
+            );
+        }
+    }
+    if let Some(mut buf) = buffers.get_mut(&local_res.buffer) {
+        buf.set_data(viewer::swtor_lights::GpuSwtorLocalLights::padded(gpu_lights));
+    }
+}
+
 /// Tracks which room zone the player stands in and smoothly blends ambient
 /// fill, directional lights, bloom, fog, environment cubemap, 3D colour cube,
 /// and active skyscene room as the player walks between rooms.
@@ -996,7 +1689,6 @@ pub fn shadow_near_lamps(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_room_lighting(
     mut commands: Commands,
-    time: Res<Time>,
     focus: Res<LightFocus>,
     studio: Option<Res<StudioLighting>>,
     tune: Res<Tuned<Lighting>>,
@@ -1027,7 +1719,7 @@ pub fn update_room_lighting(
             // Force a clean room-resource reapply when the creator closes.
             transition.active_zone = None;
         }
-        clear_color.0 = Color::srgb(0.03, 0.04, 0.07);
+        clear_color.0 = Color::srgba(0.03, 0.04, 0.07, 0.0);
         if let Ok((cam_entity, mut ambient, bloom, _cube, cube_params)) = camera.single_mut() {
             ambient.color = Color::srgb(0.84, 0.87, 0.94);
             ambient.brightness = 140.0;
@@ -1053,7 +1745,7 @@ pub fn update_room_lighting(
                 ambient.color = Color::srgb(0.62, 0.72, 0.95);
                 ambient.brightness = 260.0;
             }
-            clear_color.0 = Color::srgb(0.01, 0.015, 0.03);
+            clear_color.0 = Color::srgba(0.01, 0.015, 0.03, 0.0);
             for (slot, mut light, mut transform) in &mut dir_lights {
                 if slot.0 == 0 {
                     light.color = Color::srgb(1.0, 0.95, 0.88);
@@ -1100,19 +1792,20 @@ pub fn update_room_lighting(
         transition.active_zone = None;
     }
     let area_lighting = &*area_lighting;
-    let Some((pos, snap_cutscene_cut)) = focus.0 else {
+    let Some((pos, _)) = focus.0 else {
         return;
     };
-    // Pick the best room zone containing or nearest to the camera, by the same
-    // rule the lighting tests pin down: the nearest room, then indoors before
-    // outdoors, then the smaller room.
-    let Some(target_idx) = swtor_world::lighting::zone_at_iter(
+    // Pick the room zone containing or nearest to the focus point, by the
+    // same rule the lighting tests pin down: the nearest room, then indoors
+    // before outdoors, then the smaller room. The current room is kept until
+    // the focus is clearly in another one, so a doorway does not flicker.
+    let Some(target_idx) = swtor_world::lighting::zone_at_sticky(
         area_lighting.zones.iter().map(|z| &z.zone),
         pos.to_array(),
+        transition.active_zone,
     ) else {
         return;
     };
-    let dt = time.delta_secs().min(0.1);
     let target = &area_lighting.zones[target_idx];
     let Ok((cam_entity, mut ambient, bloom, cube, cube_params)) = camera.single_mut() else {
         return;
@@ -1127,12 +1820,12 @@ pub fn update_room_lighting(
     }
 
     // Detect room change for discrete resources (cubemap, LUT crossfade, sky).
+    // The game lights everything with one room's scheme and switches to the
+    // next room's scheme at once, with no blend. Every light, the bloom, the
+    // colour cube and the clear colour are therefore set to the active room's
+    // values outright.
     let room_changed = transition.active_zone != Some(target_idx);
-    let alpha = if snap_cutscene_cut && room_changed {
-        1.0
-    } else {
-        1.0 - (-dt * tune.room_blend_rate).exp()
-    };
+    let alpha = 1.0;
     if room_changed {
         if room_log_enabled() {
             eprintln!(
@@ -1173,13 +1866,13 @@ pub fn update_room_lighting(
             if cc.lut_b.id() != next_lut.id() {
                 cc.lut_a = cc.lut_b.clone();
                 cc.lut_b = next_lut;
-                transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
+                // The game's colour grading reads one table and has no blend.
+                transition.lut_blend = 1.0;
             }
         }
     }
 
-    // Smoothly advance 3D colour cube crossfade.
-    transition.lut_blend = (transition.lut_blend + dt * tune.colour_cube_blend_rate).min(1.0);
+    // The colour cube switches with the room (set above), with no crossfade.
     transition.active_rim += (target.zone.lighting.rim - transition.active_rim) * alpha;
     if let Some(mut params) = cube_params {
         params.blend = transition.lut_blend;
@@ -1224,22 +1917,9 @@ pub fn update_room_lighting(
 
     // Smoothly blend directional room lights and sync shadow-casting state so
     // moving between outdoor and indoor zones toggles sun cascades properly.
-    // When `enable_scrolling_light_textures` is enabled on an outdoor room,
-    // apply gentle drifting cloud-shadow modulation to the primary sun.
-    let cloud_mod = if outdoor_sun && target.zone.lighting.scrolling.enabled {
-        let sc = &target.zone.lighting.scrolling;
-        let speed = (sc.u_speed.hypot(sc.v_speed)).max(0.05);
-        let phase = time.elapsed_secs() * speed * 0.65;
-        let drift = 0.5 + 0.5 * (phase.sin() * 0.6 + (phase * 0.43 + 1.3).cos() * 0.4);
-        let contrast = sc.final_contrast.clamp(0.5, 3.0) * 0.04;
-        1.0 - contrast * (1.0 - drift)
-    } else {
-        1.0
-    };
-    // When an outdoor area has a daylight sun, keep the primary directional sun
-    // direction and shadow cascades active even while standing inside an
-    // interior room so outdoor terrain, grass, and buildings visible through
-    // open doorways keep their daylight angle and shadows.
+    // Scrolling cloud shadows are evaluated per-fragment in `swtor_lighting.wgsl`
+    // via `SwtorLightingUniform` + cloud/mask textures rather than scaling
+    // `DirectionalLight.illuminance`.
     let area_outdoor_sun = if !outdoor_sun {
         area_lighting
             .zones
@@ -1256,11 +1936,7 @@ pub fn update_room_lighting(
             target.room.lights.get(slot.0)
         };
         if let Some(tgt) = effective_tgt {
-            let desired_illum = if slot.0 == 0 {
-                tgt.illuminance * cloud_mod
-            } else {
-                tgt.illuminance
-            };
+            let desired_illum = tgt.illuminance;
             if (light.illuminance - desired_illum).abs() > 0.1 {
                 light.illuminance += (desired_illum - light.illuminance) * alpha;
             }
@@ -1296,11 +1972,12 @@ pub fn update_room_lighting(
             }
         }
     }
-
     // Smoothly blend SWTOR 3-tier bloom parameters (`bloom_intensity`, cutoff,
     // and per-tier layer weights). Two-color sky-elevation fog is synced into
     // `SwtorRampTexture` by `sync_swtor_ramp`.
     if let Some(mut bloom) = bloom {
+        // The game's composite weights are `bloom_intensity` times 0.2, 0.6
+        // and 0.7 for the three tiers.
         let target_bloom = (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
             .clamp(0.0, tune.bloom_max);
         if (bloom.intensity - target_bloom).abs() > 0.001 {
@@ -1331,10 +2008,12 @@ pub fn update_room_lighting(
         + (cc.blue - tgt_clear[2]).abs()
         > 0.002
     {
-        clear_color.0 = Color::srgb(
+        // Alpha stays 0 so the empty background never blooms.
+        clear_color.0 = Color::srgba(
             cc.red + (tgt_clear[0] - cc.red) * alpha,
             cc.green + (tgt_clear[1] - cc.green) * alpha,
             cc.blue + (tgt_clear[2] - cc.blue) * alpha,
+            0.0,
         );
     }
 }
@@ -1418,6 +2097,33 @@ pub fn light_transform(toward: Vec3) -> Transform {
     Transform::from_translation(toward * 10.0).looking_at(Vec3::ZERO, up)
 }
 
+/// Computes a room's primary directional light direction (pointing toward the
+/// light in Bevy space) and whether that room receives directional shadows.
+/// Shared by [`room_light`] and [`build_zone_ramp_pixels`] so per-room ramp
+/// shaders and Bevy's directional lights always agree.
+pub fn primary_light_dir_and_shadows(lighting: &swtor_world::lighting::Lighting) -> (Vec3, bool) {
+    let toward = viewer::dir_to_bevy(lighting.toward());
+    if lighting.three_point() {
+        let key = if toward.y < 0.08 {
+            Vec3::new(toward.x, 0.08, toward.z).normalize_or(Vec3::Y)
+        } else {
+            toward.normalize_or(Vec3::Y)
+        };
+        (key, lighting.shadows)
+    } else if has_outdoor_sun(lighting) {
+        let toward = if toward.y < 0.0 { -toward } else { toward };
+        let sun_dir = if toward.y < 0.35 {
+            Vec3::new(toward.x, 0.55, toward.z)
+                .normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
+        } else {
+            toward.normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
+        };
+        (sun_dir, lighting.shadows)
+    } else {
+        (Vec3::new(0.25, 0.94, 0.22).normalize(), false)
+    }
+}
+
 /// Turns a room's profile into the lights the viewer spawns.
 ///
 /// A `three_point` room gets its key light along `light_azimuth`/
@@ -1453,56 +2159,29 @@ pub fn room_light(
     let scale = light_scale();
     let tune = Lighting::current();
     let mut lights = Vec::new();
-    let toward = viewer::dir_to_bevy(lighting.toward());
+    let (primary_dir, primary_shadows) = primary_light_dir_and_shadows(lighting);
     if lighting.three_point() {
-        // A polar past the horizon puts the light below the room, which the
-        // game uses to say there is none; hold it just above instead. Front,
-        // side, and back colours are baked into `SwtorRampTexture`, so only
-        // the single primary directional light is needed.
-        let key = if toward.y < 0.08 {
-            Vec3::new(toward.x, 0.08, toward.z).normalize_or(Vec3::Y)
-        } else {
-            toward.normalize_or(Vec3::Y)
-        };
         lights.push(OneLight {
             colour: colour(lighting.front),
             illuminance: tune.key_light * lighting.intensity * luma(lighting.front),
-            toward: key,
-            shadows: lighting.shadows,
+            toward: primary_dir,
+            shadows: primary_shadows,
         });
     } else if has_outdoor_sun(lighting) {
-        // Outdoor planets (such as Tython) use `static_light_model = textured`
-        // with a daytime light ramp (`tyt_exterior_lightramp`) and a real sun
-        // direction (`light_azimuth`/`light_polar`). Use the ramp's bright end
-        // as a daylight directional sun and its dark end as sky/bounce fill so
-        // outdoor terrain and ruins are sunlit instead of lit like an indoor
-        // ship corridor.
         let (_low, high) = ramp_ends(ramp, lighting.front);
-        // Outdoor profiles give the sun past the horizon (Tython's polar is
-        // 139 degrees): read as the way the light travels, the sun stands
-        // the other way round, 49 degrees up, which lights the faces the
-        // game's own screenshots show lit (the Jedi Temple's front).
-        let toward = if toward.y < 0.0 { -toward } else { toward };
-        let sun_dir = if toward.y < 0.35 {
-            Vec3::new(toward.x, 0.55, toward.z).normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
-        } else {
-            toward.normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
-        };
         lights.push(OneLight {
             colour: colour(high),
             illuminance: tune.outdoor_sun * lighting.intensity,
-            toward: sun_dir,
-            shadows: lighting.shadows,
+            toward: primary_dir,
+            shadows: primary_shadows,
         });
     } else {
-        // Interior `textured` rooms shade from their 2D ramp and placed `.lit`
-        // lamps; keep a single upper directional light for the ramp lookup.
         let (_low, high) = ramp_ends(ramp, lighting.front);
         lights.push(OneLight {
             colour: colour(high),
             illuminance: tune.ramp_high_light * lighting.intensity * ramp_light(),
-            toward: Vec3::new(0.25, 0.94, 0.22).normalize(),
-            shadows: false,
+            toward: primary_dir,
+            shadows: primary_shadows,
         });
     }
     let _ = lamps;
@@ -1550,6 +2229,324 @@ mod tests {
         assert!(
             !chosen.contains(&lamp(100 + tune.lamp_shadows_near as u64)),
             "one lamp past the cap is left without a shadow"
+        );
+    }
+
+    #[test]
+    fn cinematic_key_light_sits_upper_camera_left_and_ambient_lower_right() {
+        // Camera at origin looking toward -Z: forward = -Z, back = +Z, right = +X, up = +Y.
+        let cam = GlobalTransform::from(Transform::IDENTITY);
+        let cine = CinematicLighting::default();
+        let key = cinematic_light_direction(
+            &cam,
+            cine.key_horizontal_deg,
+            cine.key_vertical_deg,
+            false,
+        );
+        assert!(key.z > 0.0, "key should shine from the camera's side");
+        assert!(key.x < 0.0, "positive horizontal angle should sit camera-left");
+        assert!(key.y > 0.5, "positive vertical angle should sit above");
+
+        let flipped = cinematic_light_direction(
+            &cam,
+            cine.key_horizontal_deg,
+            cine.key_vertical_deg,
+            true,
+        );
+        assert!(
+            flipped.x > 0.0,
+            "flip_side should mirror horizontal angle to camera-right"
+        );
+
+        let amb = cinematic_light_direction(
+            &cam,
+            cine.ambient_horizontal_deg,
+            cine.ambient_vertical_deg,
+            false,
+        );
+        assert!(amb.z > 0.0, "ambient fill should shine from the camera's side");
+        assert!(amb.x > 0.0, "negative horizontal angle should sit camera-right");
+        assert!(amb.y < 0.0, "negative vertical angle should sit slightly below");
+
+        let clamped = clamp_character_light_elevation(Vec3::new(0.1, 0.99, 0.1).normalize());
+        assert!(
+            (clamped.y - CHARACTER_LIGHT_MAX_SIN_ELEVATION).abs() < 1e-4,
+            "steep overhead room light should clamp to sin(40 deg)"
+        );
+    }
+
+    #[test]
+    fn indoor_zone_uniform_disables_directional_shadows_while_outdoor_keeps_them() {
+        let profile = swtor_world::lighting::Profile::read(
+            "interiorScheme",
+            "~0|4|10|is_outdoor|5|false|24|cast_directional_shadows|5|false|18|static_light_model|8|textured|11|light_polar|3|179|",
+        )
+        .expect("valid profile");
+        let mut indoor = swtor_world::lighting::Lighting::of(&profile);
+        let indoor_u = build_zone_lighting_uniform(&indoor);
+        assert_eq!(
+            indoor_u.flags_and_sky_boost.x, 1.0,
+            "use_room_dir flag should be set"
+        );
+        assert_eq!(
+            indoor_u.room_light.w, 0.0,
+            "indoor room should disable shadow sampling"
+        );
+
+        indoor.outdoor = true;
+        indoor.shadows = true;
+        indoor.polar = 139.0;
+        let outdoor_u = build_zone_lighting_uniform(&indoor);
+        assert_eq!(outdoor_u.flags_and_sky_boost.x, 1.0);
+        assert_eq!(
+            outdoor_u.room_light.w, 1.0,
+            "outdoor sun room should enable shadow sampling"
+        );
+        assert_eq!(
+            outdoor_u.shadow_override.x, 0.0,
+            "default shadow override should respect per-room sample_shadows"
+        );
+    }
+
+    #[test]
+    fn studio_css_lighting_populates_warm_key_and_cool_ambient() {
+        let css_studio = StudioLighting {
+            active: true,
+            facing: 0.0,
+            css: Some(Vec3::NEG_Z),
+        };
+        let params = resolve_cinematic_params(Some(&css_studio), None, None, None, Vec3::Y);
+        assert!(params.enabled, "Character Select CSS lighting must be enabled");
+        assert!(
+            params.key_color[0] > params.key_color[2] && params.key_color[0] > 0.5,
+            "Character Select key color should be warm"
+        );
+        assert!(
+            params.ambient_color[2] > params.ambient_color[0] && params.ambient_color[2] > 0.2,
+            "Character Select ambient fill should be cool blue"
+        );
+        assert!(params.use_char_light_dir);
+
+        let mut uniform = viewer::uber::SwtorLightingUniform::from_room(
+            [1.0, 1.0, 1.0],
+            1.0,
+            0.45,
+            0.25,
+            viewer::uber::SwtorFogParams::default(),
+            viewer::uber::SwtorRoomLightParams::default(),
+            true,
+        );
+        uniform.apply_cinematic(params);
+        assert_eq!(uniform.css_key_dir.w, 1.0);
+        assert!((uniform.css_key_color.x - params.key_color[0]).abs() < 1e-6);
+        assert!((uniform.css_ambient_color.z - params.ambient_color[2]).abs() < 1e-6);
+
+        let creator_studio = StudioLighting {
+            active: true,
+            facing: 0.4,
+            css: None,
+        };
+        let creator_params =
+            resolve_cinematic_params(Some(&creator_studio), None, None, None, Vec3::Y);
+        assert!(creator_params.enabled);
+        assert!(creator_params.key_color[0] > creator_params.key_color[2]);
+        assert!(creator_params.ambient_color[2] > creator_params.ambient_color[0]);
+    }
+
+    #[test]
+    fn cinematic_override_and_base_weight_above_one_retain_f32_precision() {
+        let cam = GlobalTransform::from(Transform::IDENTITY);
+        let cine = CinematicLighting {
+            active: true,
+            directional_intensity: 1.45,
+            key_color: [0.625, 0.5125, 0.4125],
+            ambient_color: [0.193, 0.211, 0.247],
+            shadow_override: viewer::uber::SwtorShadowOverride::RoomDefault,
+            ..Default::default()
+        };
+        let cine_params = resolve_cinematic_params(None, None, Some(&cine), Some(&cam), Vec3::Y);
+        assert!(cine_params.enabled);
+        assert!((cine_params.base_weight - 1.45).abs() < 1e-6);
+        assert_eq!(
+            cine_params.shadow_override,
+            viewer::uber::SwtorShadowOverride::RoomDefault
+        );
+
+        let mut uniform = viewer::uber::SwtorLightingUniform::default();
+        uniform.apply_cinematic(cine_params);
+        assert!(
+            (uniform.css_ambient_color.w - 1.45).abs() < 1e-6,
+            "base_weight > 1.0 must not be clamped to 1.0"
+        );
+        assert!((uniform.css_key_color.x - 0.625).abs() < 1e-6);
+        assert!((uniform.css_ambient_color.z - 0.247).abs() < 1e-6);
+        assert_eq!(
+            uniform.shadow_override.x, 0.0,
+            "outdoor daytime cutscene should keep room shadow flag"
+        );
+
+        let ov = CinematicLightData {
+            enabled: true,
+            key_direction: Vec3::new(0.2, 0.8, 0.5).normalize(),
+            key_color: [1.35, 1.15, 0.95],
+            key_intensity: 1.75,
+            ambient_color: [0.22, 0.26, 0.34],
+            shadow_override: viewer::uber::SwtorShadowOverride::ForceOff,
+            shadow_flags: CinematicShadowFlags {
+                force_off: true,
+                force_ambient_off: true,
+                dither_cinematic_multiplier: 0.4,
+                ..Default::default()
+            },
+        };
+        let ov_params =
+            resolve_cinematic_params(None, Some(&ov), Some(&cine), Some(&cam), Vec3::Y);
+        assert!((ov_params.base_weight - 1.75).abs() < 1e-6);
+        assert_eq!(ov_params.key_color, [1.35, 1.15, 0.95]);
+        assert_eq!(
+            ov_params.shadow_override,
+            viewer::uber::SwtorShadowOverride::ForceOff
+        );
+        assert!(ov_params.force_ambient_off);
+        assert!((ov_params.shadow_dither_mult - 0.4).abs() < 1e-6);
+        uniform.apply_cinematic(ov_params);
+        assert!((uniform.css_ambient_color.w - 1.75).abs() < 1e-6);
+        assert_eq!(uniform.shadow_override.x, -1.0);
+        assert_eq!(uniform.shadow_override.y, 1.0);
+        assert!((uniform.cloud_flags.y - 0.4).abs() < 1e-6);
+
+        let scrolling = swtor_world::lighting::ScrollingLight {
+            enabled: true,
+            tile_rate: 20.0,
+            u_speed: 0.5,
+            v_speed: -0.25,
+            mask_tile_rate: 40.0,
+            mask_u_speed: 0.1,
+            mask_v_speed: 0.2,
+            final_brightness: 0.6,
+            final_contrast: 1.2,
+            ..Default::default()
+        };
+        // The first step starts from the clock time (4 s), so the texture
+        // offset is (2, -1) game units and the mask offset is (0.4, 0.8).
+        let mut scroll = swtor_world::lighting::CloudScroll::default();
+        scroll.advance(&scrolling, 4.0, 0.016);
+        uniform.apply_cloud(cloud_params_for(&scrolling, Some(&scroll)));
+        assert_eq!(uniform.cloud_flags.x, 1.0);
+        assert!((uniform.cloud_offset.x - 2.0 / 20.0).abs() < 1e-6);
+        assert!((uniform.cloud_offset.y + 1.0 / 20.0).abs() < 1e-6);
+        assert!((uniform.cloud_offset.z - 0.4 / 40.0).abs() < 1e-6);
+        assert!((uniform.cloud_offset.w - 0.8 / 40.0).abs() < 1e-6);
+        assert!((uniform.cloud_params.x - 0.005).abs() < 1e-6);
+        assert!((uniform.cloud_params.z - 1.2).abs() < 1e-6);
+        assert!((uniform.cloud_params.w - 0.6).abs() < 1e-6);
+        // Later steps add speed times the frame time.
+        scroll.advance(&scrolling, 4.5, 0.5);
+        assert!((scroll.offset[0] - 2.25).abs() < 1e-5);
+        assert!((scroll.offset[1] + 1.125).abs() < 1e-5);
+    }
+
+    #[test]
+    fn per_room_npc_ramp_assignment_uses_owning_room_instead_of_global_ramp() {
+        let mut images = Assets::<Image>::default();
+        let mut buffers = Assets::<ShaderBuffer>::default();
+
+        let outdoor_profile = swtor_world::lighting::Profile::read(
+            "outdoorScheme",
+            "~0|4|10|is_outdoor|4|true|24|cast_directional_shadows|4|true|18|static_light_model|8|textured|11|light_polar|3|135|",
+        )
+        .expect("outdoor profile");
+        let indoor_profile = swtor_world::lighting::Profile::read(
+            "indoorScheme",
+            "~0|4|10|is_outdoor|5|false|24|cast_directional_shadows|5|false|18|static_light_model|8|textured|11|light_polar|3|175|",
+        )
+        .expect("indoor profile");
+
+        let outdoor_lighting = swtor_world::lighting::Lighting::of(&outdoor_profile);
+        let indoor_lighting = swtor_world::lighting::Lighting::of(&indoor_profile);
+
+        let area_lighting = AreaLighting {
+            lighting: outdoor_lighting.clone(),
+            lamps: Vec::new(),
+            fx_lights: Vec::new(),
+            ramp: None,
+            ramp_shadow: None,
+            environment: None,
+            color_cube: None,
+            identity_lut: Handle::default(),
+            cloud_texture: None,
+            cloud_mask_texture: None,
+            zones: vec![
+                LoadedZone {
+                    zone: swtor_world::lighting::RoomZone {
+                        room: "outdoor_plaza".to_string(),
+                        min: [-50.0, -10.0, -50.0],
+                        max: [50.0, 40.0, 50.0],
+                        lighting: outdoor_lighting.clone(),
+                    },
+                    room: room_light(&outdoor_lighting, None, &[]),
+                    ramp: None,
+                    ramp_shadow: None,
+                    lamps: Vec::new(),
+                    environment: None,
+                    color_cube: None,
+                    cloud_texture: None,
+                    cloud_mask_texture: None,
+                },
+                LoadedZone {
+                    zone: swtor_world::lighting::RoomZone {
+                        room: "cantina_interior".to_string(),
+                        min: [10.0, 0.0, 10.0],
+                        max: [25.0, 12.0, 25.0],
+                        lighting: indoor_lighting.clone(),
+                    },
+                    room: room_light(&indoor_lighting, None, &[]),
+                    ramp: None,
+                    ramp_shadow: None,
+                    lamps: Vec::new(),
+                    environment: None,
+                    color_cube: None,
+                    cloud_texture: None,
+                    cloud_mask_texture: None,
+                },
+            ],
+            portals: std::collections::HashMap::new(),
+            sky_anchors: std::collections::HashMap::new(),
+        };
+
+        let room_ramps = build_room_ramps(&area_lighting, &mut images, &mut buffers);
+        let indoor_npc = resolve_npc_room_handle(
+            None,
+            Vec3::new(15.0, 2.0, 15.0),
+            Some(&area_lighting),
+            &room_ramps,
+        );
+        let outdoor_npc = resolve_npc_room_handle(
+            None,
+            Vec3::new(-20.0, 2.0, -20.0),
+            Some(&area_lighting),
+            &room_ramps,
+        );
+
+        assert_eq!(
+            indoor_npc.ramp.id(),
+            room_ramps.for_room("cantina_interior").ramp.id(),
+            "NPC inside cantina should receive cantina ramp handle"
+        );
+        assert_eq!(
+            indoor_npc.lighting.id(),
+            room_ramps.for_room("cantina_interior").lighting.id(),
+            "NPC inside cantina should receive cantina lighting buffer"
+        );
+        assert_eq!(
+            outdoor_npc.ramp.id(),
+            room_ramps.for_room("outdoor_plaza").ramp.id(),
+            "NPC in plaza should receive outdoor plaza ramp handle"
+        );
+        assert_ne!(
+            indoor_npc.ramp.id(),
+            outdoor_npc.ramp.id(),
+            "NPCs in different rooms must not share the same ramp handle"
         );
     }
 }

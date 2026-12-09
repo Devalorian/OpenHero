@@ -298,7 +298,14 @@ pub struct Lighting {
     pub emissive_bloom: f32,
     pub specular_bloom: f32,
     pub bloom_cutoff: f32,
+    /// `bloom_layer0_intensity` through `bloom_layer2_intensity`: the per-tier
+    /// weights of the three-tier bloom composite.
     pub bloom_layers: [f32; 3],
+    /// `skybox_bloom_cutoff` and `skybox_bloom_intensity`: how bright the sky
+    /// must be before it blooms, and how strongly it then blooms. The game's
+    /// defaults are 0.5 and 1.
+    pub sky_bloom_cutoff: f32,
+    pub sky_bloom_intensity: f32,
     /// Sky specular intensity and view clip distance from the room profile.
     pub skyspec_intensity: f32,
     pub clip_distance: f32,
@@ -320,22 +327,135 @@ pub struct ScrollingLight {
     pub mask_v_speed: f32,
     pub final_brightness: f32,
     pub final_contrast: f32,
+    /// Length in seconds of one swing of the texture's back-and-forth
+    /// scroll. Zero or less turns the swing off.
+    pub ping_pong_time: f32,
+    /// Extra U and V speed of the texture's swing.
+    pub ping_pong_speed: [f32; 2],
+    /// Length in seconds of one swing of the mask's back-and-forth scroll.
+    pub mask_ping_pong_time: f32,
+    /// Extra U and V speed of the mask's swing.
+    pub mask_ping_pong_speed: [f32; 2],
 }
 
+/// The game's own values for a scheme that leaves a scrolling-light
+/// setting out.
 impl Default for ScrollingLight {
     fn default() -> Self {
         Self {
             enabled: false,
             texture_map: None,
-            tile_rate: 17.0,
-            u_speed: 0.0,
+            tile_rate: 7.0,
+            u_speed: 0.5,
             v_speed: 0.0,
             mask_map: None,
-            mask_tile_rate: 27.0,
-            mask_u_speed: 0.0,
-            mask_v_speed: 0.0,
-            final_brightness: 0.5,
+            mask_tile_rate: 5.0,
+            mask_u_speed: 0.1,
+            mask_v_speed: -0.2,
+            final_brightness: 0.0,
             final_contrast: 1.0,
+            ping_pong_time: 0.0,
+            ping_pong_speed: [0.0; 2],
+            mask_ping_pong_time: 0.0,
+            mask_ping_pong_speed: [0.0; 2],
+        }
+    }
+}
+
+/// The running scroll of one scheme's cloud texture and mask.
+///
+/// The offsets are in game units (10 metres) and are added to the world
+/// position before it is divided by the tile rate. The game starts a scheme's
+/// scroll from the clock time when the scheme becomes active, then adds each
+/// frame's speed times the frame time. An offset that passes 16 tiles in
+/// either direction jumps back by 32 tiles, which is a whole number of
+/// texture repeats and so cannot be seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CloudScroll {
+    /// Texture U, texture V, mask U and mask V offsets, in game units.
+    pub offset: [f32; 4],
+    texture_phase: f64,
+    texture_sign: f64,
+    mask_phase: f64,
+    mask_sign: f64,
+    started: bool,
+}
+
+impl CloudScroll {
+    /// Moves the scroll forward. `now` is the clock time in seconds and `dt`
+    /// is the frame time in seconds. The first call starts the scroll from
+    /// `now`; later calls step it by `dt`.
+    pub fn advance(&mut self, s: &ScrollingLight, now: f64, dt: f64) {
+        let tex_t = f64::from(s.ping_pong_time);
+        let mask_t = f64::from(s.mask_ping_pong_time);
+        let step = if self.started {
+            // The game steps the mask's swing by dt / T squared, not dt / T.
+            // This is copied as it is, so the mask swings slower than its
+            // authored time says.
+            if tex_t > 0.0 {
+                self.texture_phase += dt / tex_t;
+            }
+            if mask_t > 0.0 {
+                self.mask_phase += dt / (mask_t * mask_t);
+            }
+            dt
+        } else {
+            *self = CloudScroll {
+                started: true,
+                texture_sign: 1.0,
+                mask_sign: 1.0,
+                ..CloudScroll::default()
+            };
+            // The texture's starting phase is the time left over in the
+            // swing, in seconds, and is not divided by the swing length.
+            // The mask's starting phase is divided. Both are the game's own.
+            if tex_t > 0.0 {
+                self.texture_phase = now % tex_t;
+            }
+            if mask_t > 0.0 {
+                self.mask_phase = (now % mask_t) / mask_t;
+            }
+            now
+        };
+        if tex_t <= 0.0 {
+            self.texture_phase = 0.0;
+            self.texture_sign = 1.0;
+        } else if self.texture_phase > 1.0 {
+            self.texture_phase -= 2.0;
+            self.texture_sign = -self.texture_sign;
+        }
+        if mask_t <= 0.0 {
+            self.mask_phase = 0.0;
+            self.mask_sign = 1.0;
+        } else if self.mask_phase > 1.0 {
+            self.mask_phase -= 2.0;
+            self.mask_sign = -self.mask_sign;
+        }
+        let swing = |t: f64, speed: f32, sign: f64, phase: f64| {
+            if t > 0.0 {
+                f64::from(speed) * sign * (1.0 - phase * phase)
+            } else {
+                0.0
+            }
+        };
+        let speeds = [
+            f64::from(s.u_speed) + swing(tex_t, s.ping_pong_speed[0], self.texture_sign, self.texture_phase),
+            f64::from(s.v_speed) + swing(tex_t, s.ping_pong_speed[1], self.texture_sign, self.texture_phase),
+            f64::from(s.mask_u_speed)
+                + swing(mask_t, s.mask_ping_pong_speed[0], self.mask_sign, self.mask_phase),
+            f64::from(s.mask_v_speed)
+                + swing(mask_t, s.mask_ping_pong_speed[1], self.mask_sign, self.mask_phase),
+        ];
+        let tiles = [s.tile_rate, s.tile_rate, s.mask_tile_rate, s.mask_tile_rate];
+        for i in 0..4 {
+            let mut o = self.offset[i] + (speeds[i] * step) as f32;
+            let half = 16.0 * tiles[i];
+            if o > half {
+                o -= 2.0 * half;
+            } else if o < -half {
+                o += 2.0 * half;
+            }
+            self.offset[i] = o;
         }
     }
 }
@@ -355,7 +475,8 @@ impl Lighting {
             side: profile.colour("static_light_side").unwrap_or([0.5; 3]),
             back: profile.colour("static_light_back").unwrap_or([0.0; 3]),
             intensity: profile.number("static_light_intensity").unwrap_or(1.0),
-            rim: profile.number("rimlight_intensity").unwrap_or(1.0),
+            // The game's own default when a scheme leaves it out is 2.
+            rim: profile.number("rimlight_intensity").unwrap_or(2.0),
             azimuth: profile.number("light_azimuth").unwrap_or(0.0),
             polar: profile.number("light_polar").unwrap_or(90.0),
             shadows: profile.flag("cast_directional_shadows").unwrap_or(false),
@@ -428,6 +549,8 @@ impl Lighting {
                 profile.number("bloom_layer1_intensity").unwrap_or(0.7),
                 profile.number("bloom_layer2_intensity").unwrap_or(1.0),
             ],
+            sky_bloom_cutoff: profile.number("skybox_bloom_cutoff").unwrap_or(0.5),
+            sky_bloom_intensity: profile.number("skybox_bloom_intensity").unwrap_or(1.0),
             skyspec_intensity: profile.number("skyspec_intensity").unwrap_or(1.0),
             clip_distance: profile.number("static_clip_distance").unwrap_or(100.0),
             scrolling: ScrollingLight {
@@ -435,15 +558,25 @@ impl Lighting {
                     .flag("enable_scrolling_light_textures")
                     .unwrap_or(false),
                 texture_map: non_empty(profile.text("texture_scrolling_map")),
-                tile_rate: profile.number("texture_tile_rate").unwrap_or(17.0),
-                u_speed: profile.number("texture_u_scroll_speed").unwrap_or(0.0),
+                tile_rate: profile.number("texture_tile_rate").unwrap_or(7.0),
+                u_speed: profile.number("texture_u_scroll_speed").unwrap_or(0.5),
                 v_speed: profile.number("texture_v_scroll_speed").unwrap_or(0.0),
                 mask_map: non_empty(profile.text("mask_scrolling_map")),
-                mask_tile_rate: profile.number("mask_tile_rate").unwrap_or(27.0),
-                mask_u_speed: profile.number("mask_u_scroll_speed").unwrap_or(0.0),
-                mask_v_speed: profile.number("mask_v_scroll_speed").unwrap_or(0.0),
-                final_brightness: profile.number("final_brightness").unwrap_or(0.5),
+                mask_tile_rate: profile.number("mask_tile_rate").unwrap_or(5.0),
+                mask_u_speed: profile.number("mask_u_scroll_speed").unwrap_or(0.1),
+                mask_v_speed: profile.number("mask_v_scroll_speed").unwrap_or(-0.2),
+                final_brightness: profile.number("final_brightness").unwrap_or(0.0),
                 final_contrast: profile.number("final_contrast").unwrap_or(1.0),
+                ping_pong_time: profile.number("texture_ping_pong_time").unwrap_or(0.0),
+                ping_pong_speed: [
+                    profile.number("texture_ping_pong_u_speed").unwrap_or(0.0),
+                    profile.number("texture_ping_pong_v_speed").unwrap_or(0.0),
+                ],
+                mask_ping_pong_time: profile.number("mask_ping_pong_time").unwrap_or(0.0),
+                mask_ping_pong_speed: [
+                    profile.number("mask_ping_pong_u_speed").unwrap_or(0.0),
+                    profile.number("mask_ping_pong_v_speed").unwrap_or(0.0),
+                ],
             },
         }
     }
@@ -560,9 +693,11 @@ pub struct Lamp {
     /// Metres, in the game's axes (x right, y forward, z up): the same scale
     /// the placed models use.
     pub position: [f32; 3],
-    /// Reach of the light volume in metres, taken from the instance's scale
-    /// (in 10-metre game units) when present.
+    /// Reach of the light volume in metres (the largest per-axis half-extent).
     pub range: f32,
+    /// Per-axis half-extents `(x, y, z)` of the light volume in metres
+    /// (`|scale[axis]| * range * 10.0`).
+    pub half_extents: [f32; 3],
     /// The instance's own colour, or white when it names none.
     pub colour: [f32; 3],
     /// The lamp's strength, a plain multiplier written as text.
@@ -639,21 +774,36 @@ impl Lamp {
             return None;
         }
         let position = instance.position()?.map(|value| value * GR2_TO_METRES);
-        let prop_range = f32_prop(instance, LAMP_RANGE)
-            .filter(|r| r.is_finite() && *r > 0.01)
-            .map(|r| (r * GR2_TO_METRES).clamp(2.0, 90.0));
-        let range = prop_range
-            .or_else(|| {
-                instance
-                    .scale()
-                    .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) * GR2_TO_METRES)
-                    .filter(|r| r.is_finite() && *r > 0.01)
-                    .map(|r| r.clamp(2.0, 90.0))
-            })
-            .unwrap_or(DEFAULT_LAMP_RANGE);
+        let range_he = f32_prop(instance, LAMP_RANGE)
+            .filter(|r| r.is_finite() && *r > 0.01);
+        let scale = instance
+            .scale()
+            .filter(|s| s.iter().all(|v| v.is_finite()) && s.iter().any(|v| v.abs() > 0.001));
+        let half_extents = match (scale, range_he) {
+            (Some(s), Some(r)) => [
+                (s[0].abs() * r * GR2_TO_METRES).clamp(0.1, 200.0),
+                (s[1].abs() * r * GR2_TO_METRES).clamp(0.1, 200.0),
+                (s[2].abs() * r * GR2_TO_METRES).clamp(0.1, 200.0),
+            ],
+            (Some(s), None) => [
+                (s[0].abs() * GR2_TO_METRES).clamp(0.1, 200.0),
+                (s[1].abs() * GR2_TO_METRES).clamp(0.1, 200.0),
+                (s[2].abs() * GR2_TO_METRES).clamp(0.1, 200.0),
+            ],
+            (None, Some(r)) => {
+                let ext = (r * GR2_TO_METRES).clamp(0.1, 200.0);
+                [ext; 3]
+            }
+            (None, None) => [DEFAULT_LAMP_RANGE; 3],
+        };
+        let range = half_extents[0]
+            .max(half_extents[1])
+            .max(half_extents[2])
+            .clamp(0.1, 200.0);
         let light_type = match prop(instance, LAMP_LIGHT_TYPE) {
             Some(area::Prop::Str(text)) => LightType::from_str_name(text),
             Some(area::Prop::Int(v)) => LightType::from_u32(*v as u32),
+            Some(area::Prop::Group(v)) => LightType::from_u32(*v),
             Some(area::Prop::Long(v)) => LightType::from_u32(*v as u32),
             Some(area::Prop::Word(bytes)) => LightType::from_u32(u32::from_le_bytes(*bytes)),
             _ => LightType::Undefined,
@@ -669,6 +819,7 @@ impl Lamp {
             room: room.to_string(),
             position,
             range,
+            half_extents,
             colour,
             intensity: f32_prop(instance, LAMP_INTENSITY).unwrap_or(1.0),
             profile: text_prop(instance, LAMP_PROFILE),
@@ -872,13 +1023,70 @@ pub fn ramp_2d(files: &dyn Files, name: &str) -> Result<[Vec<[f32; 3]>; 2], Stri
             })
             .collect()
     };
-    let shadow_row = height / 4;
-    let lit_row = if height > 1 {
-        (height * 3 / 4).min(height - 1)
-    } else {
-        0
+    // The game's shaders read the shadowed colours at v = 0.25 and the lit
+    // colours at v = 0.75, with linear filtering. On a two-row ramp those are
+    // the two row centres; on a taller one they fall between rows.
+    let read_at = |v: f32| -> Vec<[f32; 3]> {
+        let last = height.saturating_sub(1) as f32;
+        let pos = (v * height as f32 - 0.5).clamp(0.0, last);
+        let lo = pos.floor() as usize;
+        let t = pos - lo as f32;
+        let a = read_row(lo);
+        if t <= 0.0 {
+            return a;
+        }
+        let b = read_row(lo + 1);
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| {
+                [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ]
+            })
+            .collect()
     };
-    Ok([read_row(shadow_row), read_row(lit_row)])
+    Ok([read_at(0.25), read_at(0.75)])
+}
+
+/// Decodes a 2D lighting texture (scrolling cloud map, cloud mask, or
+/// `lightIlluminationMap` gobo) into `(width, height, rgba8)` pixels.
+pub fn light_texture_rgba(
+    files: &dyn Files,
+    name: &str,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let path = art_texture(name);
+    let bytes = files
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))??;
+    let image = fmt_swtor::dds::read(&bytes)?;
+    Ok((image.width, image.height, image.rgba))
+}
+
+/// Decodes a 1D `lightFalloffMap` DDS texture along its middle row (`v = 0.5`)
+/// into normalized RGB samples matching SWTOR's local-light falloff lookup.
+pub fn falloff_1d(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
+    let (w, h, rgba) = light_texture_rgba(files, name)?;
+    let width = w as usize;
+    let height = h as usize;
+    if width == 0 || height == 0 {
+        return Err(format!("{name}: empty falloff texture"));
+    }
+    let row = (height / 2).min(height - 1);
+    let pixels = rgba.as_chunks::<4>().0;
+    Ok(pixels
+        .iter()
+        .skip(row * width)
+        .take(width)
+        .map(|p| {
+            [
+                f32::from(p[0]) / 255.0,
+                f32::from(p[1]) / 255.0,
+                f32::from(p[2]) / 255.0,
+            ]
+        })
+        .collect())
 }
 
 /// The six faces of the cubemap a room's `environment_map` names, its first
@@ -943,6 +1151,14 @@ impl RoomZone {
         distance_to(point, (self.min, self.max))
     }
 
+    /// How far `point` is inside this room's bounds, in metres: the distance
+    /// to the nearest face. It is zero or negative when the point is outside.
+    pub fn depth(&self, point: [f32; 3]) -> f32 {
+        (0..3)
+            .map(|axis| (point[axis] - self.min[axis]).min(self.max[axis] - point[axis]))
+            .fold(f32::INFINITY, f32::min)
+    }
+
     /// Rough volume of the room's bounding box, used to prefer a smaller
     /// enclosed room over an outer hull when bounding boxes overlap.
     pub fn volume(&self) -> f32 {
@@ -963,10 +1179,25 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
     let profiles = profiles_of(&parsed.area_bytes)?;
     let mapped =
         rooms_to_profiles_with_schemes(&profiles, &parsed.area.rooms, &parsed.room_schemes);
+    // Rooms whose section-2 `EnviroScheme` is missing from the area's settings
+    // fall back to `"Area"`, matching the game's room-scheme lookup, while still
+    // keeping their own room zone so portal-scoped `.lit` lamps work.
+    let area_fallback = profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("Area"));
     let mut zones = Vec::new();
     let mut backdrop_zones = Vec::new();
     for ((room, instances), slot) in parsed.rooms.iter().zip(&mapped) {
-        let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
+        let profile = slot.and_then(|slot| profiles.get(slot)).or_else(|| {
+            if is_backdrop_room(room)
+                || room.eq_ignore_ascii_case("Default")
+                || room.eq_ignore_ascii_case("_everywhere_")
+            {
+                return None;
+            }
+            area_fallback
+        });
+        let Some(profile) = profile else {
             continue;
         };
         let Some(Ok(instances)) = instances else {
@@ -1159,12 +1390,6 @@ pub fn zone_at_iter<'a>(
     zones: impl IntoIterator<Item = &'a RoomZone>,
     point: [f32; 3],
 ) -> Option<usize> {
-    // `props_box` trims 5% off each side of a room's placed props, so a
-    // doorway or stairwell between two interior rooms can sit a few metres
-    // outside both trimmed boxes while still inside an enclosing outdoor hull
-    // box. Give indoor rooms a doorway margin against outdoor fallback zones
-    // while still ranking indoor rooms against each other by true distance.
-    const INDOOR_DOORWAY_MARGIN_M: f32 = 4.5;
     let rank = |zone: &RoomZone| {
         let d = zone.distance(point);
         let effective = if !zone.lighting.outdoor && d <= INDOOR_DOORWAY_MARGIN_M {
@@ -1184,6 +1409,54 @@ pub fn zone_at_iter<'a>(
         .enumerate()
         .min_by_key(|(_, zone)| rank(zone))
         .map(|(index, _)| index)
+}
+
+/// How far in metres an indoor room's doorway reaches past its box.
+///
+/// `props_box` trims 5% off each side of a room's placed props, so a doorway
+/// or stairwell between two interior rooms can sit a few metres outside both
+/// trimmed boxes while still inside an enclosing outdoor hull box. Indoor
+/// rooms win against outdoor fallback zones within this margin, while indoor
+/// rooms are still ranked against each other by true distance.
+pub const INDOOR_DOORWAY_MARGIN_M: f32 = 4.5;
+
+/// How far in metres a point must be inside a new room's box, or beyond the
+/// current room's reach, before [`zone_at_sticky`] changes room.
+pub const ROOM_SWITCH_MARGIN_M: f32 = 0.5;
+
+/// Picks the room zone for `point` like [`zone_at_iter`], but keeps
+/// `current` until the point is clearly in another room.
+///
+/// The game lights everything with exactly one room's scheme and switches
+/// at once, so a room choice that flips back and forth in a doorway would
+/// flicker. The room changes only when the point is at least
+/// [`ROOM_SWITCH_MARGIN_M`] inside the new room's box, or at least that far
+/// beyond the current room's reach. An outdoor room's reach is its box; an
+/// indoor room's reach also covers [`INDOOR_DOORWAY_MARGIN_M`] around it.
+pub fn zone_at_sticky<'a, I>(zones: I, point: [f32; 3], current: Option<usize>) -> Option<usize>
+where
+    I: Iterator<Item = &'a RoomZone> + Clone,
+{
+    let best = zone_at_iter(zones.clone(), point)?;
+    let Some(cur) = current.filter(|&cur| cur != best) else {
+        return Some(best);
+    };
+    let (Some(cur_zone), Some(best_zone)) = (zones.clone().nth(cur), zones.clone().nth(best))
+    else {
+        return Some(best);
+    };
+    let reach = if cur_zone.lighting.outdoor {
+        0.0
+    } else {
+        INDOOR_DOORWAY_MARGIN_M
+    };
+    if best_zone.depth(point) >= ROOM_SWITCH_MARGIN_M
+        || cur_zone.distance(point) > reach + ROOM_SWITCH_MARGIN_M
+    {
+        Some(best)
+    } else {
+        Some(cur)
+    }
 }
 
 pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
@@ -1991,6 +2264,36 @@ mod tests {
         assert_eq!(zone_at(&ship, [0.0, 8.6, -28.6]), Some(1));
     }
 
+    #[test]
+    fn sticky_room_choice_needs_a_clear_step_into_the_next_room() {
+        let lighting = Lighting::of(&Profile::read("room", SHIP).unwrap());
+        // Two indoor rooms side by side along x, with a 2 m doorway gap.
+        let a = RoomZone {
+            room: "a".into(),
+            min: [-10.0, 0.0, -5.0],
+            max: [-1.0, 4.0, 5.0],
+            lighting: lighting.clone(),
+        };
+        let b = RoomZone {
+            room: "b".into(),
+            min: [1.0, 0.0, -5.0],
+            max: [10.0, 4.0, 5.0],
+            lighting,
+        };
+        let zones = [a, b];
+        let at = |x: f32, cur| zone_at_sticky(zones.iter(), [x, 2.0, 0.0], cur);
+        // With no current room, the nearest room wins.
+        assert_eq!(at(0.9, None), Some(1));
+        // From room a, the doorway and the first 0.5 m of room b stay a.
+        assert_eq!(at(0.9, Some(0)), Some(0));
+        assert_eq!(at(1.3, Some(0)), Some(0));
+        // At 0.5 m inside room b, the room changes.
+        assert_eq!(at(1.5, Some(0)), Some(1));
+        // Stepping back into the doorway keeps room b.
+        assert_eq!(at(-0.9, Some(1)), Some(1));
+        assert_eq!(at(-1.6, Some(1)), Some(0));
+    }
+
     /// An `area.dat` with the given strings in section 3 and nothing else a
     /// lighting read needs: no rooms, no assets, no paths.
     fn area_bytes(settings: &[&str]) -> Vec<u8> {
@@ -2041,6 +2344,7 @@ mod tests {
         let arrival = of_area_from(&parsed, None, None)?;
         assert_eq!(arrival.profile, "Area");
         assert!(arrival.outdoor);
+        assert!(arrival.shadows);
         for (name, pt) in [
             ("gnarls_spawn", [-597.0, -69.0, -1261.0]),
             ("temple_taxi", [-135.0, -80.0, -451.0]),
@@ -2052,7 +2356,90 @@ mod tests {
                 zones[idx].room, zones[idx].lighting.profile
             );
             assert!(zones[idx].lighting.outdoor);
+            assert!(zones[idx].lighting.shadows);
         }
+        let retreat_idx =
+            zone_at(&zones, [-587.6, -69.1, -1336.3]).ok_or("no zone at gnarls_retreat_int_a")?;
+        assert_eq!(zones[retreat_idx].room, "gnarls_retreat_int_a");
+        assert_eq!(zones[retreat_idx].lighting.profile, "Area");
+        let retreat_lamps: Vec<_> = lamps_from(&parsed)
+            .into_iter()
+            .filter(|l| l.room.eq_ignore_ascii_case("gnarls_retreat_int_a"))
+            .collect();
+        assert!(
+            !retreat_lamps.is_empty(),
+            "gnarls_retreat_int_a should have placed lamps"
+        );
+        assert!(
+            retreat_lamps
+                .iter()
+                .any(|l| l.light_type == LightType::Omni),
+            "gnarls_retreat_int_a lamps should decode Prop::Group(2) as LightType::Omni"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn cloud_scroll_wraps_at_sixteen_tiles() {
+        let s = ScrollingLight {
+            enabled: true,
+            tile_rate: 2.0,
+            u_speed: 1.0,
+            v_speed: -1.0,
+            mask_tile_rate: 1.0,
+            mask_u_speed: 0.0,
+            mask_v_speed: 0.0,
+            ..ScrollingLight::default()
+        };
+        let mut c = CloudScroll::default();
+        c.advance(&s, 31.0, 0.0);
+        assert!((c.offset[0] - 31.0).abs() < 1e-5);
+        c.advance(&s, 33.0, 2.0);
+        // 33 passes 16 * 2 = 32, so it jumps back by 64.
+        assert!((c.offset[0] + 31.0).abs() < 1e-5);
+        assert!((c.offset[1] - 31.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cloud_scroll_ping_pong_swings_and_flips() {
+        let s = ScrollingLight {
+            enabled: true,
+            u_speed: 0.0,
+            v_speed: 0.0,
+            mask_u_speed: 0.0,
+            mask_v_speed: 0.0,
+            ping_pong_time: 2.0,
+            ping_pong_speed: [1.0, 0.0],
+            ..ScrollingLight::default()
+        };
+        let mut c = CloudScroll::default();
+        // Start at clock 0: phase 0, sign 1, speed 1 * (1 - 0) = 1, step 0.
+        c.advance(&s, 0.0, 0.0);
+        assert_eq!(c.offset[0], 0.0);
+        // Phase 0.5: speed 1 * (1 - 0.25) = 0.75 over 1 s.
+        c.advance(&s, 1.0, 1.0);
+        assert!((c.offset[0] - 0.75).abs() < 1e-6);
+        // Phase 1.5 passes 1, becomes -0.5 and the sign flips:
+        // speed -1 * (1 - 0.25) = -0.75 over 2 s.
+        c.advance(&s, 3.0, 2.0);
+        assert!((c.offset[0] - (0.75 - 1.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scrolling_light_reads_ping_pong_and_game_defaults() {
+        let p = Profile::read(
+            "clouds",
+            "~0|3|31|enable_scrolling_light_textures|4|true|22|texture_ping_pong_time|1|3|25|texture_ping_pong_u_speed|3|0.2|",
+        )
+        .expect("profile");
+        let s = Lighting::of(&p).scrolling;
+        assert!(s.enabled);
+        assert_eq!(s.ping_pong_time, 3.0);
+        assert_eq!(s.ping_pong_speed, [0.2, 0.0]);
+        assert_eq!(s.tile_rate, 7.0);
+        assert_eq!(s.u_speed, 0.5);
+        assert_eq!(s.mask_tile_rate, 5.0);
+        assert_eq!(s.mask_v_speed, -0.2);
+        assert_eq!(s.final_brightness, 0.0);
     }
 }

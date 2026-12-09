@@ -458,6 +458,7 @@ pub fn outfit_assets(
     outfit: &viewer::appearance::Outfit,
     set: &AnimationSet,
     skin: Option<[u8; 3]>,
+    skin_palette: Option<fmt_swtor::mat::SurfacePalette>,
     dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
     face: &viewer::materials::FaceLayers,
     library: &mut viewer::materials::Library,
@@ -467,7 +468,18 @@ pub fn outfit_assets(
 ) -> OutfitAssets {
     let mut cache = OutfitMeshCache::default();
     outfit_assets_cached(
-        install, outfit, set, skin, dyes, face, library, &mut cache, meshes, materials, images,
+        install,
+        outfit,
+        set,
+        skin,
+        skin_palette,
+        dyes,
+        face,
+        library,
+        &mut cache,
+        meshes,
+        materials,
+        images,
     )
 }
 
@@ -479,6 +491,7 @@ pub fn outfit_assets_cached(
     outfit: &viewer::appearance::Outfit,
     set: &AnimationSet,
     skin: Option<[u8; 3]>,
+    skin_palette: Option<fmt_swtor::mat::SurfacePalette>,
     dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
     face: &viewer::materials::FaceLayers,
     library: &mut viewer::materials::Library,
@@ -608,11 +621,10 @@ pub fn outfit_assets_cached(
             dyes.get(&part.slot).copied()
         };
         let eye_dye = dyes.get("eyes").copied();
-        let part_hair = is_hair_slot
-            .then(|| dyes.get("hair").map(|dye| dye.0))
-            .flatten();
-        let part_skin =
-            skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()) || part.slot == "hair");
+        let part_hair = is_hair_slot.then(|| dyes.get("hair").copied()).flatten();
+        let takes_slot_skin = SKIN_SLOTS.contains(&part.slot.as_str()) || part.slot == "hair";
+        let part_skin = skin.filter(|_| takes_slot_skin);
+        let part_skin_palette = skin_palette.filter(|_| takes_slot_skin);
         let mut pieces = Vec::with_capacity(shapes.len());
         for shape in shapes {
             // A model's groups do not all draw alike: a head's eyeballs are
@@ -624,11 +636,9 @@ pub fn outfit_assets_cached(
             );
             // The skin paints the character's own skin map, not a material
             // the index swaps in: a head's eyes keep their eye texture.
-            let skin_here = if path == part.material.as_deref() {
-                part_skin
-            } else {
-                None
-            };
+            let is_part_skin = path == part.material.as_deref();
+            let skin_here = is_part_skin.then_some(part_skin).flatten();
+            let skin_palette_here = is_part_skin.then_some(part_skin_palette).flatten();
             // A head's eyeball group takes the record's eye colour.
             let is_eye = part.slot == "head" && path != part.material.as_deref();
             let dye = if is_eye { eye_dye } else { part_dye };
@@ -636,13 +646,16 @@ pub fn outfit_assets_cached(
             let material = path
                 .and_then(|path| {
                     // Only the head's own skin wears the face's paint.
-                    let face_here = (part.slot == "head" && skin_here.is_some()).then_some(face);
+                    let face_here =
+                        (part.slot == "head" && (skin_here.is_some() || skin_palette_here.is_some()))
+                            .then_some(face);
                     library.at_dressed(
                         install,
                         path,
                         viewer::materials::Dress {
                             dye,
                             skin: skin_here,
+                            skin_palette: skin_palette_here,
                             hair: part_hair,
                             face: face_here,
                             skin_by_shader: part.slot == "hair",
@@ -1003,18 +1016,32 @@ pub fn attach_outfit(
                     piece.transform,
                 ))
                 .id();
-            if piece.is_eye || matches!(piece.shader, Some(viewer::materials::CharacterShader::Eye))
+            if let Some(viewer::materials::CharacterShader::Eye {
+                gloss_map,
+                rotation_map,
+                palette_mask: _,
+                reflection_params,
+            }) = piece.shader
             {
-                commands.entity(drawn).insert(viewer::eye::EyeMesh);
+                commands.entity(drawn).insert(viewer::eye::EyeMesh {
+                    rotation_map,
+                    gloss_map,
+                    reflection_params,
+                });
+            } else if piece.is_eye {
+                commands.entity(drawn).insert(viewer::eye::EyeMesh::default());
             } else if let Some(viewer::materials::CharacterShader::Skin {
                 flush_tone,
                 flesh_brightness,
                 age_map,
                 wrinkle_map,
                 wrinkle_mask,
+                gloss_map,
+                palette_mask: _,
                 wrinkle_intensity,
                 wrinkle_mult1,
                 wrinkle_mult2,
+                uses_fur,
             }) = piece.shader
             {
                 commands.entity(drawn).insert(viewer::skin::SkinMesh {
@@ -1023,26 +1050,142 @@ pub fn attach_outfit(
                     age_map,
                     wrinkle_map,
                     wrinkle_mask,
+                    gloss_map,
                     wrinkle_intensity,
                     wrinkle_mult1,
                     wrinkle_mult2,
+                    uses_fur,
                 });
             } else if let Some(viewer::materials::CharacterShader::Hair {
                 rim_width,
                 rim_strength,
                 direction_map,
+                gloss_map,
+                palette_mask,
+                uses_fur,
+                reflection_params,
             }) = piece.shader
             {
                 commands.entity(drawn).insert(viewer::hair::HairMesh {
                     rim_width,
                     rim_strength,
                     direction_map,
+                    gloss_map,
+                    palette_mask,
+                    uses_fur,
+                    reflection_params,
                 });
-            } else if matches!(
-                piece.shader,
-                Some(viewer::materials::CharacterShader::Garment)
-            ) {
-                commands.entity(drawn).insert(viewer::garment::GarmentMesh);
+            } else if let Some(viewer::materials::CharacterShader::Garment {
+                gloss_map,
+                palette_mask: _,
+                uses_fur,
+                reflection_params,
+            }) = piece.shader
+            {
+                commands
+                    .entity(drawn)
+                    .insert(viewer::garment::GarmentMesh {
+                        gloss_map,
+                        uses_fur,
+                        reflection_params,
+                    });
+            } else if let Some(viewer::materials::CharacterShader::GarmentScrolling {
+                gloss_map,
+                animated_tex,
+                scroll_speed,
+                uses_fur,
+                reflection_params,
+            }) = piece.shader
+            {
+                commands
+                    .entity(drawn)
+                    .insert(viewer::garment_scrolling::GarmentScrollingMesh {
+                        gloss_map,
+                        animated_tex,
+                        scroll_speed,
+                        uses_fur,
+                        reflection_params,
+                    });
+            } else if let Some(viewer::materials::CharacterShader::Creature {
+                flush_tone,
+                flesh_brightness,
+                gloss_map,
+                palette_mask,
+                direction_map,
+                uses_fur,
+            }) = piece.shader
+            {
+                commands
+                    .entity(drawn)
+                    .insert(viewer::creature::CreatureMesh {
+                        flush_tone,
+                        flesh_brightness,
+                        gloss_map,
+                        palette_mask,
+                        direction_map,
+                        uses_fur,
+                    });
+            } else if let Some(viewer::materials::CharacterShader::UberHueable {
+                hue1,
+                hue2,
+                gloss_map,
+                palette_mask,
+                uses_fur,
+            }) = piece.shader
+            {
+                commands
+                    .entity(drawn)
+                    .insert(viewer::uber_hueable::UberHueableMesh {
+                        hue1,
+                        hue2,
+                        gloss_map,
+                        palette_mask,
+                        uses_fur,
+                    });
+            } else if let Some(viewer::materials::CharacterShader::AtlasChar {
+                mode,
+                flush_tone,
+                flesh_brightness,
+                skin_detail_smoothing,
+                alpha_ref,
+                uses_fur,
+                rotation_map,
+                gloss_map,
+                direction_map,
+                palette_mask,
+                wrinkle_map,
+                wrinkle_mask,
+                wrinkle_intensity,
+                wrinkle_mult1,
+                wrinkle_mult2,
+                animated_tex,
+                scroll_speed,
+                reflection_params,
+            }) = piece.shader
+            {
+                commands
+                    .entity(drawn)
+                    .insert(viewer::atlas_char::AtlasCharMesh {
+                        mode,
+                        flush_tone,
+                        flesh_brightness,
+                        skin_detail_smoothing,
+                        region_param: 0.0,
+                        alpha_ref,
+                        uses_fur,
+                        rotation_map,
+                        gloss_map,
+                        direction_map,
+                        palette_mask,
+                        wrinkle_map,
+                        wrinkle_mask,
+                        wrinkle_intensity,
+                        wrinkle_mult1,
+                        wrinkle_mult2,
+                        animated_tex,
+                        scroll_speed,
+                        reflection_params,
+                    });
             }
             if let Some((hilt, axis, color)) = piece.blade {
                 commands.entity(drawn).insert((
@@ -1171,6 +1314,7 @@ pub fn attach_outfit(
 pub struct AreaLook {
     pub outfit: viewer::appearance::Outfit,
     pub skin: Option<[u8; 3]>,
+    pub skin_palette: Option<fmt_swtor::mat::SurfacePalette>,
     pub dyes: std::collections::HashMap<String, viewer::materials::Dye>,
     pub face: viewer::appearance::FaceLayers,
     /// The weapons the record carries, and each weapon model's material:
@@ -1246,9 +1390,9 @@ pub fn prepare_look_skins(
     install: &tor_vfs::Install,
     look: &AreaLook,
 ) -> Vec<viewer::materials::PreparedSkin> {
-    let Some(skin) = look.skin else {
+    if look.skin.is_none() && look.skin_palette.is_none() {
         return vec![];
-    };
+    }
     let mut inner =
         swtor_world::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET * 4);
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1265,7 +1409,8 @@ pub fn prepare_look_skins(
         }
         let dress = viewer::materials::Dress {
             dye: look.dyes.get(&part.slot).copied(),
-            skin: Some(skin),
+            skin: look.skin,
+            skin_palette: look.skin_palette,
             hair: None,
             face: (part.slot == "head").then_some(&look.face),
             skin_by_shader: false,
@@ -1328,6 +1473,7 @@ pub fn placeable_look(
             player: false,
         },
         skin: None,
+        skin_palette: None,
         dyes: Default::default(),
         face: Default::default(),
         weapons: Default::default(),
@@ -1355,7 +1501,8 @@ pub fn read_area_look(
     // its garment slots carry. A missing table leaves the art's own colours.
     Ok(AreaLook {
         skin: viewer::appearance::skin_colour(install, &appearance),
-        dyes: viewer::appearance::look_dyes(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
         face: viewer::appearance::face_layers(install, &appearance),
         weapon_materials: weapon_material_paths(install, &weapons),
         weapons,
@@ -1510,10 +1657,11 @@ pub fn dress_area_npc_cached(
     // A look the area already read is used as it is; otherwise its record is
     // read here, which is what a caller that did not prefetch gets.
     let late;
-    let (outfit, skin, dyes, face, weapons) = match read {
+    let (outfit, skin, skin_palette, dyes, face, weapons) = match read {
         Some(read) => (
             &read.outfit,
             read.skin,
+            read.skin_palette,
             &read.dyes,
             &read.face,
             &read.weapons,
@@ -1536,7 +1684,12 @@ pub fn dress_area_npc_cached(
             );
             late = AreaLook {
                 skin: viewer::appearance::skin_colour(install, &appearance),
-                dyes: viewer::appearance::look_dyes(install, &appearance),
+                skin_palette: viewer::appearance::skin_palette_with_catalog(
+                    install,
+                    catalog,
+                    &appearance,
+                ),
+                dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
                 face: viewer::appearance::face_layers(install, &appearance),
                 weapon_materials: vec![],
                 weapons,
@@ -1547,6 +1700,7 @@ pub fn dress_area_npc_cached(
             (
                 &late.outfit,
                 late.skin,
+                late.skin_palette,
                 &late.dyes,
                 &late.face,
                 &late.weapons,
@@ -1593,7 +1747,18 @@ pub fn dress_area_npc_cached(
     };
     let built_at = std::time::Instant::now();
     let mut assets = outfit_assets_cached(
-        install, outfit, &set, skin, dyes, face, library, mesh_cache, meshes, materials, images,
+        install,
+        outfit,
+        &set,
+        skin,
+        skin_palette,
+        dyes,
+        face,
+        library,
+        mesh_cache,
+        meshes,
+        materials,
+        images,
     );
     let build_ms = built_at.elapsed().as_secs_f64() * 1000.0;
     // Read with the look, on a worker when the area prefetched it.
@@ -1862,11 +2027,22 @@ pub fn dress_cutscene_actor(
         viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let skin = viewer::appearance::skin_colour(install, &appearance);
-    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
+    let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
     let assets = outfit_assets(
-        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+        install,
+        &outfit,
+        &set,
+        skin,
+        skin_palette,
+        &dyes,
+        &face,
+        library,
+        meshes,
+        materials,
+        images,
     );
     if assets.parts.is_empty() {
         return None;
@@ -1922,11 +2098,22 @@ pub fn dress_unit(
     let mut outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     outfit.player = id == PLAYER;
     let skin = viewer::appearance::skin_colour(install, &appearance);
-    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
+    let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
     let mut assets = outfit_assets(
-        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+        install,
+        &outfit,
+        &set,
+        skin,
+        skin_palette,
+        &dyes,
+        &face,
+        library,
+        meshes,
+        materials,
+        images,
     );
     // The player carries the loadout's weapon, not the worn record's.
     let weapon_record = match (&game.player_weapons, id == PLAYER) {
@@ -4935,7 +5122,8 @@ pub fn dressed_standin(
     };
     let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
     let skin = viewer::appearance::skin_colour(&install, &worn);
-    let dyes = viewer::appearance::look_dyes(&install, &worn);
+    let skin_palette = viewer::appearance::skin_palette_with_catalog(&install, &catalog, &worn);
+    let dyes = viewer::appearance::look_dyes_with_catalog(&install, &catalog, &worn);
     let face = viewer::appearance::face_layers(&install, &worn);
     load_face_line(commands, game, &install, &outfit.body_type);
     let source = match look {
@@ -4968,6 +5156,7 @@ pub fn dressed_standin(
         &outfit,
         set,
         skin,
+        skin_palette,
         &dyes,
         &face,
         &mut library,

@@ -3468,4 +3468,160 @@ mod combat_movement_tests {
         });
         assert_eq!(npc.faction, Some(imp_id));
     }
+
+    #[test]
+    fn reads_dynamic_surface_palette_with_omitted_zero_fields() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 13,
+            fields: vec![
+                fl(PALETTE_CONTRAST, Value::Float(0.4494)),
+                fl(PALETTE_BRIGHTNESS, Value::Float(-0.0822)),
+                fl(PALETTE_HUE, Value::Float(0.2802)),
+                // Saturation omitted -> 0.0 (GOM omits zero-valued float fields).
+                fl(
+                    PALETTE_SPECULAR,
+                    Value::Object(vec![
+                        fl(RGBA_R, Value::Float(1.0)),
+                        fl(RGBA_G, Value::Float(0.91)),
+                        fl(RGBA_A, Value::Float(1.0)),
+                    ]),
+                ),
+                fl(
+                    PALETTE_ENV_MAP_ADJUST,
+                    Value::List(vec![
+                        Value::Float(0.0),
+                        Value::Float(1.0),
+                        Value::Float(0.0),
+                        Value::Float(0.333),
+                    ]),
+                ),
+            ],
+        };
+        let pal = surface_palette_from_fields(&fields).expect("palette");
+        assert!((pal.saturation - 0.0).abs() < 1e-6);
+        assert!((pal.contrast - 0.4494).abs() < 1e-6);
+        assert!((pal.brightness - -0.0822).abs() < 1e-6);
+        assert!((pal.hue - 0.2802).abs() < 1e-6);
+        assert_eq!(pal.specular, [1.0, 0.91, 0.0]);
+        assert_eq!(pal.metallic_specular, [1.0, 1.0, 1.0]);
+        assert!((pal.env_map_adjust[3] - 0.333).abs() < 1e-6);
+
+        let empty = Fields {
+            header_ids: vec![],
+            class: 13,
+            fields: vec![],
+        };
+        assert!(surface_palette_from_fields(&empty).is_none());
+    }
+}
+
+/// GOM field ids for dynamic palette prototypes (`dynamic.skincolor.*`,
+/// `dynamic.haircolor.*`, `dynamic.eyecolor.*`, `dynamic.garmenthue.*`).
+const PALETTE_SATURATION: u64 = 0x4000_0002_a88c_00c0;
+const PALETTE_CONTRAST: u64 = 0x4000_0002_a88c_00c1;
+const PALETTE_BRIGHTNESS: u64 = 0x4000_0002_a88c_00c2;
+const PALETTE_HUE: u64 = 0x4000_0002_a88c_00c3;
+const PALETTE_SPECULAR: u64 = 0x4000_0002_bf01_83b0;
+const PALETTE_METALLIC_SPECULAR: u64 = 0x4000_0003_16c1_811e;
+const PALETTE_CAR_PAINT_COLOR: u64 = 0x4000_0045_3c1a_3da0;
+const PALETTE_ENV_MAP_ADJUST: u64 = 0x4000_0045_3c1a_3da7;
+const PALETTE_METALLIC_ADJUST: u64 = 0x4000_0045_3c1a_3da9;
+
+/// Subfield ids inside an embedded RGBA colour object.
+const RGBA_R: u64 = 0x0000_0000_e101_edda;
+const RGBA_G: u64 = 0x0000_0000_e101_eddb;
+const RGBA_B: u64 = 0x0000_0000_e101_eddc;
+const RGBA_A: u64 = 0x0000_0000_e101_eddd;
+
+fn rgba_from_object(fields: &[Field]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for field in fields {
+        if let Value::Float(v) = field.value {
+            match field.id {
+                RGBA_R => out[0] = v,
+                RGBA_G => out[1] = v,
+                RGBA_B => out[2] = v,
+                RGBA_A => out[3] = v,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn vec4_from_list(items: &[Value], default: [f32; 4]) -> [f32; 4] {
+    let mut out = default;
+    for (slot, item) in out.iter_mut().zip(items) {
+        if let Value::Float(v) = item {
+            *slot = *v;
+        }
+    }
+    out
+}
+
+/// Decodes an authored [`crate::mat::SurfacePalette`] from a `dynamic.skincolor.*`,
+/// `dynamic.haircolor.*`, `dynamic.eyecolor.*`, or `dynamic.garmenthue.*` GOM
+/// prototype record.
+///
+/// GOM omits float fields whose value is `0.0`, so omitted HSbc scalars and
+/// omitted channels inside an embedded RGBA colour object default to `0.0`.
+/// Returns `None` when the prototype carries no palette fields at all.
+pub fn surface_palette_from_fields(fields: &Fields) -> Option<crate::mat::SurfacePalette> {
+    let mut has_any = false;
+    let mut out = crate::mat::SurfacePalette {
+        hue: 0.0,
+        saturation: 0.0,
+        brightness: 0.0,
+        contrast: 0.0,
+        specular: [1.0, 1.0, 1.0],
+        metallic_specular: [1.0, 1.0, 1.0],
+        car_paint: [0.0; 4],
+        metallic_adjust: [0.0, 1.0, 0.0, 1.0],
+        env_map_adjust: [0.0, 1.0, 0.0, 1.0],
+    };
+    for field in &fields.fields {
+        match (field.id, &field.value) {
+            (PALETTE_SATURATION, Value::Float(v)) => {
+                out.saturation = *v;
+                has_any = true;
+            }
+            (PALETTE_CONTRAST, Value::Float(v)) => {
+                out.contrast = *v;
+                has_any = true;
+            }
+            (PALETTE_BRIGHTNESS, Value::Float(v)) => {
+                out.brightness = *v;
+                has_any = true;
+            }
+            (PALETTE_HUE, Value::Float(v)) => {
+                out.hue = *v;
+                has_any = true;
+            }
+            (PALETTE_SPECULAR, Value::Object(inner)) => {
+                let c = rgba_from_object(inner);
+                out.specular = [c[0], c[1], c[2]];
+                has_any = true;
+            }
+            (PALETTE_METALLIC_SPECULAR, Value::Object(inner)) => {
+                let c = rgba_from_object(inner);
+                out.metallic_specular = [c[0], c[1], c[2]];
+                has_any = true;
+            }
+            (PALETTE_CAR_PAINT_COLOR, Value::Object(inner)) => {
+                out.car_paint = rgba_from_object(inner);
+                has_any = true;
+            }
+            (PALETTE_ENV_MAP_ADJUST, Value::List(items)) => {
+                out.env_map_adjust = vec4_from_list(items, out.env_map_adjust);
+                has_any = true;
+            }
+            (PALETTE_METALLIC_ADJUST, Value::List(items)) => {
+                out.metallic_adjust = vec4_from_list(items, out.metallic_adjust);
+                has_any = true;
+            }
+            _ => {}
+        }
+    }
+    has_any.then_some(out)
 }

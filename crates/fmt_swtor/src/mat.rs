@@ -502,6 +502,41 @@ impl Material {
         self.flag("UsesEmissive").unwrap_or(false)
     }
 
+    /// Whether the material enables soft grazing fur shading (`UsesFur` / `#usesFur`).
+    pub fn uses_fur(&self) -> bool {
+        self.flag("UsesFur").unwrap_or(false)
+    }
+
+    /// `AtlasHead` normal detail smoothing factor (`skinDetailSmoothing`).
+    pub fn skin_detail_smoothing(&self) -> f32 {
+        self.float("skinDetailSmoothing").unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+
+    /// `UberHueable` primary hue tint (`hue1`).
+    pub fn hue1(&self) -> Option<[f32; 4]> {
+        self.vector::<4>("hue1", 0.0)
+    }
+
+    /// `UberHueable` secondary hue tint (`hue2`).
+    pub fn hue2(&self) -> Option<[f32; 4]> {
+        self.vector::<4>("hue2", 0.0)
+    }
+
+    /// `GarmentScrolling` / `AtlasBody` scrolling overlay texture (`AnimatedTexture1`).
+    pub fn animated_texture1(&self) -> Option<&str> {
+        self.texture("AnimatedTexture1")
+    }
+
+    /// `GarmentScrolling` / `AtlasBody` UV scroll speed for `AnimatedTexture1`.
+    pub fn scrolling_uv_speed(&self) -> [f32; 2] {
+        self.uv_pair("animTexUVScrollSpeed0")
+            .or_else(|| self.uv_pair("animTexUVScrollSpeed1"))
+            .or_else(|| {
+                self.vector::<2>("scrollingOffsetParams", 0.0)
+            })
+            .unwrap_or([0.0, 0.0])
+    }
+
     /// The explicit emissive texture when the material names a real one
     /// (ignoring the default all-black placeholder).
     pub fn emissive_map(&self) -> Option<&str> {
@@ -532,8 +567,9 @@ impl Material {
     }
 
     /// `ReflectionContrast` scalar controlling reflection intensity contrast.
+    /// Zero leaves the sampled environment colour unmodified, while one suppresses it.
     pub fn reflection_contrast(&self) -> f32 {
-        self.float("ReflectionContrast").unwrap_or(1.0).max(0.0)
+        self.float("ReflectionContrast").unwrap_or(0.0).max(0.0)
     }
 
     /// `ReflectionSpecInfluence` scalar weighting specular reflection strength.
@@ -717,6 +753,9 @@ impl Material {
                         p.metallic_specular[1],
                         p.metallic_specular[2],
                     ],
+                    car_paint: p.car_paint,
+                    metallic_adjust: p.metallic_adjust,
+                    env_map_adjust: p.env_map_adjust,
                 };
                 Some(SurfaceRecolour {
                     // The install needs the whole path, not the KJK name: a
@@ -778,6 +817,15 @@ impl Material {
             metallic_specular: self
                 .vector(&format!("palette{n}MetallicSpecular"), 1.0)
                 .unwrap_or([1.0; 4]),
+            car_paint: self
+                .vector(&format!("palette{n}CarPaintColor"), 0.0)
+                .unwrap_or([0.0; 4]),
+            metallic_adjust: self
+                .vector(&format!("palette{n}MetallicAdjust"), 0.0)
+                .unwrap_or([0.0, 1.0, 0.0, 1.0]),
+            env_map_adjust: self
+                .vector(&format!("palette{n}EnvMapAdjust"), 0.0)
+                .unwrap_or([0.0, 1.0, 0.0, 1.0]),
         };
         Some(Recolour {
             palette_map,
@@ -935,7 +983,8 @@ pub struct SurfaceRecolour {
 }
 
 /// A palette, field for field as KJK's `asset_odyssey::model::Palette` has
-/// it.
+/// it, plus garment car-paint, metallic-adjust, and environment-map-adjust
+/// vectors read from `.mat` and `<Palette>` dye files.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfacePalette {
     pub hue: f32,
@@ -944,6 +993,28 @@ pub struct SurfacePalette {
     pub contrast: f32,
     pub specular: [f32; 3],
     pub metallic_specular: [f32; 3],
+    /// `palette{1,2}CarPaintColor` RGBA (alpha gates the blend; default 0).
+    pub car_paint: [f32; 4],
+    /// `palette{1,2}MetallicAdjust` `[rgb_offset, rgb_scale, a_offset, a_scale]`.
+    pub metallic_adjust: [f32; 4],
+    /// `palette{1,2}EnvMapAdjust` `[unused_x, unused_y, metal_offset, metal_scale]`.
+    pub env_map_adjust: [f32; 4],
+}
+
+impl Default for SurfacePalette {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            saturation: 0.5,
+            brightness: 0.0,
+            contrast: 1.0,
+            specular: [1.0; 3],
+            metallic_specular: [1.0; 3],
+            car_paint: [0.0; 4],
+            metallic_adjust: [0.0, 1.0, 0.0, 1.0],
+            env_map_adjust: [0.0, 1.0, 0.0, 1.0],
+        }
+    }
 }
 
 /// The layers of an `AnimatedUV` effect ([`Material::anim_layers`]).
@@ -1086,6 +1157,9 @@ pub struct Palette {
     pub hsbc: [f32; 4],
     pub specular: [f32; 4],
     pub metallic_specular: [f32; 4],
+    pub car_paint: [f32; 4],
+    pub metallic_adjust: [f32; 4],
+    pub env_map_adjust: [f32; 4],
 }
 
 /// A recolourable material's maps and default palettes.

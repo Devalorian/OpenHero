@@ -20,8 +20,8 @@ pub struct PaletteDef {
     pub specular: Option<[f32; 4]>,
     pub metallic_specular: Option<[f32; 4]>,
     pub car_paint_color: Option<[f32; 4]>,
-    pub metallic_adjust: Option<f32>,
-    pub env_map_adjust: Option<f32>,
+    pub metallic_adjust: Option<[f32; 4]>,
+    pub env_map_adjust: Option<[f32; 4]>,
     pub precedence: Option<i32>,
     pub color_sort_order: Option<i32>,
     pub representative_color: Option<[f32; 4]>,
@@ -75,9 +75,9 @@ impl PaletteDef {
             } else if child.name.eq_ignore_ascii_case("CarPaintColor") {
                 p.car_paint_color = parse_vec4(val);
             } else if child.name.eq_ignore_ascii_case("MetallicAdjust") {
-                p.metallic_adjust = val.parse().ok();
+                p.metallic_adjust = parse_vec4(val);
             } else if child.name.eq_ignore_ascii_case("EnvMapAdjust") {
-                p.env_map_adjust = val.parse().ok();
+                p.env_map_adjust = parse_vec4(val);
             } else if child.name.eq_ignore_ascii_case("Precedence") {
                 p.precedence = val.parse().ok();
             } else if child.name.eq_ignore_ascii_case("ColorSortOrder") {

@@ -71,8 +71,8 @@ pub struct GrassField {
     centres: Vec<(ChunkKey, Vec2)>,
     loaded: HashMap<ChunkKey, Vec<Entity>>,
     pending: HashMap<ChunkKey, Task<ChunkMeshes>>,
-    /// Outdoor lighting ramp + fog texture bound to every spawned grass chunk.
-    ramp: Handle<Image>,
+    /// Outdoor room lighting bound to every spawned grass chunk.
+    ramp: viewer::uber::SwtorRoomHandle,
     /// Chunks that turned out to hold no grass at all.
     empty: HashSet<ChunkKey>,
 }
@@ -86,7 +86,7 @@ pub fn setup(
     install: &tor_vfs::Install,
     area_bytes: &[u8],
     tiles: &[PlacedTile],
-    outdoor_ramp: Handle<Image>,
+    outdoor_ramp: viewer::uber::SwtorRoomHandle,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     mut load_texture: impl FnMut(&str, &mut Assets<Image>) -> Option<Handle<Image>>,

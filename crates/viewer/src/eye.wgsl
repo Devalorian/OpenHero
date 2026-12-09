@@ -1,9 +1,10 @@
 // SWTOR `Eye` character eyeball shader for OpenHero.
 //
-// Implements the exact decompiled `Eye#firstPass` math: ramp lighting with
-// `+0.3` diffuse and `+0.2` specular floor lift, `pow(9.0)` iris inner
-// highlight, and `pow(25.0)` corneal wet glint with `L_cornea = normalize(V * 0.6 + L * vec3(0.4, 0.2, 0.4))`,
-// combined with subtle corneal parallax refraction.
+// Implements dual-normal unpacking from raw `rotationMap1` (`N_fwd` and
+// inverted-XY `N_inv`), `iris_mask = clamp((abs(nx) + abs(ny)) * 10.0, 0.0, 1.0)`,
+// 35% half-Lambert wrap, `+0.3` diffuse and `+0.2` specular floor lift,
+// `pow(9.0)` iris highlight via `reflect(-N_fwd, N_inv) * gloss.rgb`, and
+// `pow(25.0)` corneal wet glint with `0.0` sclera floor.
 
 #import bevy_pbr::{
     mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
@@ -26,24 +27,35 @@
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
-#import viewer::swtor_lighting::{
+#import viewer::swtor_char_lighting::{
+    GpuSwtorLocalLights,
     SWTOR_MIN_RETURN_COLOR,
-    swtor_fetch_directional_shadow,
+    SwtorLightingUniform,
+    swtor_fetch_directional_shadow_ex,
+    swtor_sample_cloud_shadow,
     swtor_linear_to_srgb,
     swtor_srgb_to_linear,
     swtor_sample_ramp,
     swtor_read_room_params,
     swtor_read_diffuse_tint,
+    swtor_resolve_character_light,
+    swtor_eval_css_lighting,
+    swtor_eval_eye_local_light_one,
     swtor_primary_dir_light_index,
-    swtor_apply_fog,
+    swtor_apply_character_fog,
+    swtor_output_bloom_alpha,
+    swtor_spec_bloom,
+    swtor_player_dissolve_should_discard,
+    swtor_sample_envmap_reflection,
 }
 #endif
 
 struct EyeMaterialUniform {
-    parallax_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    flags: u32,
+    dissolve_factor: f32,
+    _pad0: u32,
+    _pad1: u32,
+    reflection_params: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100)
@@ -52,6 +64,30 @@ var<uniform> eye_ext: EyeMaterialUniform;
 var ramp_texture: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102)
 var ramp_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+var rotation_map_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104)
+var rotation_map_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105)
+var gloss_map_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(106)
+var gloss_map_sampler: sampler;
+#ifndef PREPASS_PIPELINE
+@group(#{MATERIAL_BIND_GROUP}) @binding(120)
+var<storage, read> swtor_lighting: SwtorLightingUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(121)
+var swtor_cloud_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(122)
+var swtor_cloud_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(123)
+var swtor_cloud_mask_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(125)
+var<storage, read> swtor_local_lights: GpuSwtorLocalLights;
+@group(#{MATERIAL_BIND_GROUP}) @binding(126)
+var swtor_gobo_atlas_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(127)
+var swtor_falloff_ramp_texture: texture_2d<f32>;
+#endif
 
 fn cotangent_frame(N: vec3<f32>, p: vec3<f32>, uv: vec2<f32>) -> mat3x3<f32> {
     let dp1 = dpdx(p);
@@ -73,35 +109,8 @@ fn fragment(
     vertex_output: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
-    var in = vertex_output;
-
-    let is_ortho = view_bindings::view.clip_from_view[3].w == 1.0;
-    let V = pbr_functions::calculate_view(in.world_position, is_ortho);
-    let smooth_N = normalize(pbr_functions::prepare_world_normal(in.world_normal, false, is_front));
-
-#ifdef VERTEX_UVS
-    let base_uv = in.uv;
-    let offset = base_uv - vec2<f32>(0.5, 0.5);
-    let r = length(offset);
-    let iris_alpha = 1.0 - smoothstep(0.155, 0.185, r);
-    let iris_depth = (1.0 - smoothstep(0.05, 0.175, r)) * iris_alpha;
-
-    let ndotv = clamp(dot(smooth_N, V), 0.0, 1.0);
-    let fresnel = clamp(pow(1.0 - ndotv + 0.32, 7.0), 0.0, 1.0) + 1.0;
-    let TBN = cotangent_frame(smooth_N, in.world_position.xyz, base_uv);
-    let view_tangent = normalize(vec3<f32>(
-        dot(V, TBN[0]),
-        dot(V, TBN[1]),
-        dot(V, TBN[2]),
-    ));
-    let parallax_ofs = view_tangent.xy / (max(view_tangent.z, 0.25) * fresnel) * iris_depth * eye_ext.parallax_scale;
-    in.uv = mix(base_uv, clamp(base_uv - parallax_ofs, vec2<f32>(0.0), vec2<f32>(1.0)), iris_alpha);
-#else
-    let iris_alpha = 0.0;
-    let offset = vec2<f32>(0.0);
-    let r = 1.0;
-    let TBN = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), smooth_N);
-#endif
+    let in = vertex_output;
+    let geom_N = normalize(pbr_functions::prepare_world_normal(in.world_normal, false, is_front));
 
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
@@ -109,19 +118,56 @@ fn fragment(
 #ifdef PREPASS_PIPELINE
     return deferred_output(in, pbr_input);
 #else
+    if swtor_player_dissolve_should_discard(pbr_input.frag_coord.xy, eye_ext.dissolve_factor) {
+        discard;
+    }
+
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
-        out.color = pbr_input.material.base_color;
+        out.color = vec4<f32>(
+            swtor_srgb_to_linear(pbr_input.material.base_color.rgb),
+            pbr_input.material.base_color.a,
+        );
         out.color = main_pass_post_lighting_processing(pbr_input, out.color);
         return out;
     }
 
-    let radial = select(vec2<f32>(0.0), offset / max(r, 1e-4), r > 1e-4);
-    let bowl_tilt = -radial * smoothstep(0.04, 0.17, r) * 0.55;
-    let iris_N = normalize(mix(smooth_N, normalize(smooth_N + TBN[0] * bowl_tilt.x + TBN[1] * bowl_tilt.y), iris_alpha * 0.7));
-    let diffuse_srgb = swtor_linear_to_srgb(pbr_input.material.base_color.rgb);
+    let V = normalize(pbr_input.V);
+    // Character diffuse maps upload as `Rgba8Unorm`, so GPU bilinear filtering
+    // runs directly in gamma space without sRGB-to-linear round-tripping.
+    let diffuse_srgb = pbr_input.material.base_color.rgb;
 
-    let room_params = swtor_read_room_params(ramp_texture);
+    var N_fwd = geom_N;
+    var N_inv = geom_N;
+    var iris_mask: f32 = 0.0;
+    var gloss = vec4<f32>(0.35, 0.35, 0.35, 0.65);
+#ifdef VERTEX_UVS
+    if (eye_ext.flags & 1u) != 0u {
+        let rot = textureSample(rotation_map_texture, rotation_map_sampler, in.uv);
+        let nx = rot.a * 2.0 - 1.0;
+        let ny = -(rot.g * 2.0 - 1.0);
+        let nz = sqrt(max(0.0, 1.0 - nx * nx - ny * ny));
+        iris_mask = clamp((abs(nx) + abs(ny)) * 10.0, 0.0, 1.0);
+#ifdef VERTEX_TANGENTS
+        let T = normalize(in.world_tangent.xyz);
+        let B = cross(geom_N, T) * in.world_tangent.w;
+#else
+        let TBN = cotangent_frame(geom_N, in.world_position.xyz, in.uv);
+        let T = TBN[0];
+        let B = TBN[1];
+#endif
+        N_fwd = normalize(nx * T + ny * B + nz * geom_N);
+        N_inv = normalize(-nx * T - ny * B + nz * geom_N);
+    }
+    if (eye_ext.flags & 2u) != 0u {
+        gloss = textureSample(gloss_map_texture, gloss_map_sampler, in.uv);
+    }
+#endif
+    let gloss_rgb = gloss.rgb;
+    // The game's `Eye` shader has no ambient-occlusion variant.
+    let ao = 1.0;
+
+    let room_params = swtor_read_room_params(swtor_lighting);
     let view_z = dot(vec4<f32>(
         view_bindings::view.view_from_world[0].z,
         view_bindings::view.view_from_world[1].z,
@@ -132,51 +178,114 @@ fn fragment(
     let n_dir = view_bindings::lights.n_directional_lights;
     var L = normalize(vec3<f32>(0.25, 0.65, 0.72));
     var shadow_vis: f32 = 1.0;
+    let disable_self = (eye_ext.flags & (1u << 16u)) != 0u;
+    let shadow_id = (eye_ext.flags >> 17u) & 0x7fffu;
     var key_col = vec3<f32>(1.0);
     if n_dir > 0u {
         let key_idx = swtor_primary_dir_light_index(n_dir);
         let key = &view_bindings::lights.directional_lights[key_idx];
-        L = normalize((*key).direction_to_light);
-        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-            shadow_vis = swtor_fetch_directional_shadow(key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy);
+        let global_shadows = ((*key).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u;
+        let resolved = swtor_resolve_character_light(swtor_lighting, normalize((*key).direction_to_light), global_shadows);
+        L = resolved.xyz;
+        if (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && resolved.w > 0.5 {
+            shadow_vis = swtor_fetch_directional_shadow_ex(
+                key_idx, pbr_input.world_position, pbr_input.world_normal, view_z, pbr_input.frag_coord.xy,
+                swtor_lighting, disable_self, shadow_id,
+            );
         }
         key_col = select(
             clamp(swtor_linear_to_srgb((*key).color.rgb * 0.00025), vec3<f32>(0.05), vec3<f32>(2.0)),
-            swtor_read_diffuse_tint(ramp_texture) * max(room_params.z, 0.25),
+            swtor_read_diffuse_tint(swtor_lighting) * max(room_params.z, 0.25),
             room_params.w > 0.5,
         );
     }
 
-    let ndotl = dot(smooth_N, L);
-    let term = clamp((ndotl + 0.1) * 6.0, 0.0, 1.0);
-    let shadow_term = shadow_vis * term;
-    let ramp_col = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl, shadow_term);
+    // 35% half-Lambert wrap on both forward and inverted normals.
+    let ndotl_fwd_raw = dot(N_fwd, L);
+    let ndotl_inv_raw = dot(N_inv, L);
+    let ndotl_fwd_half = ndotl_fwd_raw * 0.5 + 0.5;
+    let ndotl_fwd = mix(ndotl_fwd_raw, ndotl_fwd_half, 0.35);
+    let ndotl_inv = mix(ndotl_inv_raw, ndotl_inv_raw * 0.5 + 0.5, 0.35);
+    let term = clamp((ndotl_inv + 0.1) * 6.0, 0.0, 1.0);
+    let cloud_shadow = swtor_sample_cloud_shadow(
+        swtor_lighting, pbr_input.world_position.xyz,
+        swtor_cloud_texture, swtor_cloud_sampler, swtor_cloud_mask_texture,
+    );
+    let shadow_term = shadow_vis * term * cloud_shadow * ao;
+
+    let ramp_col = swtor_sample_ramp(ramp_texture, ramp_sampler, ndotl_inv, shadow_term);
     let base_light = ramp_col * key_col;
+    // `Eye` omits `cssKeyLight` and includes `cssAmbient` in both diffuse and specular light.
+    let css = swtor_eval_css_lighting(swtor_lighting, N_fwd, false);
+    let eff_eye_light = base_light * css.base_weight + css.amb_rgb * ao;
 
-    // `Eye#firstPass`: +0.3 diffuse lift, +0.2 specular lift.
-    let diff_light = base_light + vec3<f32>(0.3);
-    let spec_light = base_light + vec3<f32>(0.2);
+    // +0.3 diffuse lift and +0.2 specular lift.
+    let diff_light = eff_eye_light + vec3<f32>(0.3);
+    let spec_light = eff_eye_light + vec3<f32>(0.2);
 
-    // Iris inner highlight (`pow(9.0)`).
-    let iris_mask = clamp(iris_alpha, 0.0, 1.0);
-    let R_iris = reflect(-L, iris_N);
-    let iris_spec = diffuse_srgb * 0.35 * 1.2 * (iris_mask * 2.5 + 0.5)
+    // `#envmap` cubemap reflection on the eyeball surface (only when `UsesReflection` is set).
+    let env_sample = swtor_sample_envmap_reflection(
+        N_fwd,
+        V,
+        gloss,
+        pbr_input.material.base_color.a,
+        eye_ext.reflection_params,
+    );
+    let env_diffuse = diffuse_srgb * env_sample.w;
+
+    // Iris inner highlight (`pow(9.0)` via `reflect(-N_fwd, N_inv) * gloss.rgb`).
+    let R_iris = reflect(-N_fwd, N_inv);
+    let iris_spec = diffuse_srgb * (gloss_rgb * ao) * 1.2 * (iris_mask * 2.5 + 0.5)
         * pow(clamp(dot(R_iris, V), 0.0, 1.0), 9.0)
-        * clamp(dot(iris_N, L) * 6.0, 0.0, 1.0);
+        * clamp(ndotl_fwd * 6.0, 0.0, 1.0);
 
-    // Corneal wet glint (`pow(25.0)` with `L_cornea = normalize(V * 0.6 + L * vec3(0.4, 0.2, 0.4))`).
+    // Corneal wet glint (`pow(25.0)` with `0.0` sclera floor).
     let L_cornea = normalize(V * 0.6 + L * vec3<f32>(0.4, 0.2, 0.4));
-    let R_cornea = reflect(-L_cornea, smooth_N);
+    let R_cornea = reflect(-L_cornea, N_fwd);
+    let cornea_gate = clamp(mix(ndotl_fwd, ndotl_fwd_half, 0.5) * 6.0, 0.0, 1.0);
     let cornea_glint = pow(clamp(dot(R_cornea, V), 0.0, 1.0), 25.0)
-        * (iris_mask * 1.1 + 0.25)
-        * clamp(mix(ndotl, dot(smooth_N, L_cornea), 0.5) * 6.0, 0.0, 1.0);
+        * (iris_mask * 1.1)
+        * cornea_gate
+        * ao;
 
-    let lit_srgb = diffuse_srgb * diff_light + spec_light * (iris_spec + vec3<f32>(cornea_glint));
-    let fogged = swtor_apply_fog(lit_srgb, pbr_input.world_position.xyz, ramp_texture);
-    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0));
+    // `Eye#firstPass#envmap` adds the clamped environment reflection directly.
+    var lit_srgb = env_diffuse * diff_light
+        + spec_light * (iris_spec + vec3<f32>(cornea_glint))
+        + env_sample.rgb;
+    for (var li: u32 = 0u; li < swtor_local_lights.count; li = li + 1u) {
+        lit_srgb = lit_srgb + swtor_eval_eye_local_light_one(
+            pbr_input, N_fwd, N_inv, geom_N, V, diffuse_srgb, gloss_rgb, iris_mask, view_z,
+            swtor_local_lights.lights[li], swtor_gobo_atlas_texture, swtor_falloff_ramp_texture, ramp_sampler,
+        );
+    }
+    let emissive_srgb = pbr_input.material.emissive.rgb;
+    let diff_max = max(diffuse_srgb.r, max(diffuse_srgb.g, diffuse_srgb.b));
+    let emis_max = max(emissive_srgb.r, max(emissive_srgb.g, emissive_srgb.b));
+    let emissive_mask = select(0.0, clamp(emis_max / max(diff_max, 0.001), 0.0, 1.0), emis_max > 0.0001);
+    lit_srgb = lit_srgb * (1.0 - emissive_mask);
 
-    out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb), pbr_input.material.base_color.a);
+    let fogged = swtor_apply_character_fog(lit_srgb, pbr_input.world_position.xyz, swtor_lighting);
+    let emissive_atten = clamp(1.4 - fogged.w, 0.0, 1.0);
+    let final_srgb = clamp(fogged.rgb + SWTOR_MIN_RETURN_COLOR, vec3<f32>(0.0), vec3<f32>(1.0))
+        + emissive_srgb * emissive_atten;
+    let spec_bloom = swtor_spec_bloom(
+        spec_light,
+        gloss_rgb,
+        shadow_term,
+        clamp(cornea_glint, 0.0, 1.0),
+        swtor_lighting.bloom_params.zw,
+    );
+    let out_alpha = swtor_output_bloom_alpha(
+        pbr_input.material.flags,
+        pbr_input.material.base_color.a,
+        spec_bloom,
+        emissive_mask * emissive_atten,
+        swtor_lighting,
+        vec2<f32>(1.0, 0.0),
+        1.0,
+    );
+
+    out.color = vec4<f32>(swtor_srgb_to_linear(final_srgb), out_alpha);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 #endif
