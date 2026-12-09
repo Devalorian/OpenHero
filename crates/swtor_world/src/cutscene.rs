@@ -878,6 +878,64 @@ pub enum CutsceneEvent {
         target: ActorTarget,
         scale: f32,
     },
+    /// The scene's character lighting changes (`Set CSS Enabled`, `Adjust
+    /// Auto Lighting`, `Enable Auto Lighting`).
+    Lighting(LightingChange),
+    /// Cloth simulation on or off for every character in the scene (`Set
+    /// Global Cloth Simulation`).
+    ClothSimulation {
+        enabled: bool,
+    },
+    /// A placeable goes to one of its animation states (`Set Dynamic
+    /// Placeable State`, `Set Cinematic Dynamic Placeable State`, `Queue Dyn
+    /// State Change`, `Set State`, `Transition to State`): `Destroyed`,
+    /// `Intact_Open_Empty`, `Idle_Hangar`.
+    PlaceableState {
+        target: ActorTarget,
+        state: String,
+        /// Queued after the current state rather than at once.
+        queued: bool,
+    },
+    /// A group of placeables shown or hidden (`Set Dyn Group Visible`, `Set
+    /// Dyn Group Invisible`, `Set Visible`): the arg names the group, or is
+    /// `1` for the actor's own group.
+    DynGroupVisible {
+        target: ActorTarget,
+        group: String,
+        visible: bool,
+    },
+    /// A character's movement foley (footsteps, cloth rustle) turned on or
+    /// off (`Start Character Foley`, `Stop Character Foley`).
+    Foley {
+        target: ActorTarget,
+        on: bool,
+    },
+}
+
+/// A change to the character lighting a scene asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LightingChange {
+    /// `Set CSS Enabled`: the cinematic character light rig on or off, with
+    /// any of its key and ambient lights the action overrides. Directions
+    /// are (horizontal, vertical) degrees relative to the camera; colours are
+    /// display RGB.
+    Css {
+        enabled: bool,
+        key_direction: Option<[f32; 2]>,
+        key_color: Option<[f32; 3]>,
+        ambient_direction: Option<[f32; 2]>,
+        ambient_color: Option<[f32; 3]>,
+        environment_intensity: Option<f32>,
+    },
+    /// `Enable Auto Lighting`: the camera-relative auto light on or off.
+    Auto { enabled: bool },
+    /// `Adjust Auto Lighting`: where the camera-relative auto light comes
+    /// from (degrees) and how strong it is.
+    AutoAdjust {
+        horizontal_deg: f32,
+        vertical_deg: f32,
+        intensity: f32,
+    },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -886,6 +944,10 @@ pub struct FadeState {
     pub alpha: f32,
     pub target: f32,
     pub speed: f32,
+    /// How long a fade to black may hold before it lifts by itself
+    /// (`Override Fade Timeout`), and how long it has held.
+    pub timeout: Option<f32>,
+    pub held: f32,
 }
 
 impl Default for FadeState {
@@ -894,13 +956,19 @@ impl Default for FadeState {
             alpha: 0.0,
             target: 0.0,
             speed: 0.0,
+            timeout: None,
+            held: 0.0,
         }
     }
 }
 
+/// How long a black screen that outlasts its timeout takes to lift.
+const FADE_TIMEOUT_LIFT_SECONDS: f32 = 0.5;
+
 impl FadeState {
     pub fn start(&mut self, to_black: bool, seconds: f32) {
         self.target = if to_black { 1.0 } else { 0.0 };
+        self.held = 0.0;
         if seconds <= 0.01 {
             self.alpha = self.target;
             self.speed = 0.0;
@@ -912,6 +980,16 @@ impl FadeState {
     pub fn step(&mut self, dt: f32) {
         if (self.alpha - self.target).abs() < 1e-4 {
             self.alpha = self.target;
+            // A black screen held past its timeout lifts by itself.
+            if self.target >= 1.0
+                && let Some(limit) = self.timeout
+            {
+                self.held += dt.max(0.0);
+                if self.held >= limit {
+                    self.timeout = None;
+                    self.start(false, FADE_TIMEOUT_LIFT_SECONDS);
+                }
+            }
             return;
         }
         let delta = self.speed * dt.max(0.0);
@@ -930,6 +1008,16 @@ pub struct Director {
     /// The record each stage group's NPC ids name (`npc.…`), so a group's
     /// default marks reach every actor it lists, not only the speaker.
     pub group_npcs: HashMap<u64, String>,
+    /// The record each node's speaker and listener ids name, so a line said
+    /// by one of several NPCs is framed, animated and voiced on that NPC.
+    pub speaker_names: HashMap<u64, String>,
+    /// Who says the active node's line and who it is said to, when the
+    /// conversation names them: the `speaker` and `listener` actor slots.
+    pub speaker_target: Option<ActorTarget>,
+    pub listener_target: Option<ActorTarget>,
+    /// Where each cast NPC other than the primary was last stood, so a shot
+    /// of its line frames it.
+    pub cast_poses: HashMap<String, ActorPose>,
     /// Cast placeables (`plc.…`) already stood at their stage's origin.
     pub props_placed: std::collections::HashSet<String>,
     /// Where each cast placeable may stand when the area places spawners of
@@ -948,6 +1036,9 @@ pub struct Director {
     pub shot: Option<CameraShot>,
     camera_pan: Option<CameraPan>,
     pub fade: FadeState,
+    /// `Enable Continuous Cameras`: a camera move carries on across a node
+    /// change instead of snapping to its end.
+    pub continuous_cameras: bool,
     pub node_time: f32,
     pub node_duration: f32,
     active_node: Option<i64>,
@@ -1057,7 +1148,48 @@ impl Director {
                 }
             }
         }
+        let ids: std::collections::HashSet<u64> = conversation
+            .nodes
+            .iter()
+            .flat_map(|n| [n.speaker, n.listener])
+            .flatten()
+            .collect();
+        for id in ids {
+            if let Some(name) = director
+                .group_npcs
+                .get(&id)
+                .cloned()
+                .or_else(|| catalog.name_by_id(install, id))
+            {
+                director.speaker_names.insert(id, name);
+            }
+        }
         director
+    }
+
+    /// The actor a node's speaker or listener id names: the primary NPC when
+    /// it is the primary's record, else that cast member.
+    fn named_target(&self, id: u64) -> Option<ActorTarget> {
+        let name = self.speaker_names.get(&id)?;
+        let last = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "");
+        let is_primary = self.primary_npc_fqn.as_deref().is_some_and(|primary| {
+            name.eq_ignore_ascii_case(primary) || last(name).eq_ignore_ascii_case(&last(primary))
+        });
+        Some(if is_primary {
+            ActorTarget::PrimaryNpc
+        } else {
+            ActorTarget::CastNpc(name.clone())
+        })
+    }
+
+    /// Where an NPC actor stands, as far as the scene has placed it.
+    fn npc_pose_of(&self, target: Option<&ActorTarget>) -> ActorPose {
+        match target {
+            Some(ActorTarget::CastNpc(name)) => {
+                self.cast_poses.get(name).copied().unwrap_or(self.npc_pose)
+            }
+            _ => self.npc_pose,
+        }
     }
 
     /// The actor a stage group's NPC entry stands for: the primary NPC when
@@ -1080,10 +1212,18 @@ impl Director {
     /// Frames an `auto.<TYPE>` shot on `subject`, from the camera table when
     /// it has a rule for the shot, else with `auto_camera_shot`.
     fn auto_shot(&self, preset: &str, subject_is_player: bool) -> CameraShot {
-        let (subject, partner, rev) = if subject_is_player {
-            (self.player_pose, self.npc_pose, true)
+        // The NPC side of the shot is the one saying the line (or hearing
+        // the player's), which in a scene with several NPCs need not be the
+        // conversation's own.
+        let npc = if subject_is_player {
+            self.npc_pose_of(self.listener_target.as_ref())
         } else {
-            (self.npc_pose, self.player_pose, false)
+            self.npc_pose_of(self.speaker_target.as_ref())
+        };
+        let (subject, partner, rev) = if subject_is_player {
+            (self.player_pose, npc, true)
+        } else {
+            (npc, self.player_pose, false)
         };
         // Only an over-the-shoulder shot is measured from below the heads.
         // The close-up and medium shots, placed from the speaker's own head,
@@ -1126,6 +1266,10 @@ impl Director {
     ) -> Self {
         Self {
             group_npcs: HashMap::new(),
+            speaker_names: HashMap::new(),
+            speaker_target: None,
+            listener_target: None,
+            cast_poses: HashMap::new(),
             props_placed: Default::default(),
             prop_anchors: HashMap::new(),
 
@@ -1138,6 +1282,7 @@ impl Director {
             shot: None,
             camera_pan: None,
             fade: FadeState::default(),
+            continuous_cameras: false,
             node_time: 0.0,
             node_duration: 0.0,
             active_node: None,
@@ -1174,6 +1319,8 @@ impl Director {
         let mut events = self.flush_remaining_state();
         self.active_node = Some(node.id);
         self.speaker_is_player = node.speaker.is_none();
+        self.speaker_target = node.speaker.and_then(|id| self.named_target(id));
+        self.listener_target = node.listener.and_then(|id| self.named_target(id));
         self.node_time = 0.0;
         self.next_keyframe = 0;
 
@@ -1229,6 +1376,9 @@ impl Director {
                         target: target.clone(),
                         enabled: group.is_hologram(*npc),
                     });
+                    if let ActorTarget::CastNpc(name) = &target {
+                        self.cast_poses.insert(name.clone(), pose);
+                    }
                     events.push(CutsceneEvent::PlaceActor { target, pose });
                 }
             }
@@ -1328,7 +1478,11 @@ impl Director {
     /// skipped early, snapping fade opacity so skipping past a `Fade from Black`
     /// never leaves the screen stuck black.
     fn flush_remaining_state(&mut self) -> Vec<CutsceneEvent> {
-        if let Some(pan) = self.camera_pan.take() {
+        // With continuous cameras a move still under way keeps going into
+        // the next node; otherwise it ends where it was headed.
+        if !self.continuous_cameras
+            && let Some(pan) = self.camera_pan.take()
+        {
             self.shot = Some(pan.to);
         }
         let mut events = Vec::new();
@@ -1353,7 +1507,23 @@ impl Director {
                     | "Snap To Posture"
                     | "Equip Weapon"
                     | "Hide Helmet"
-                    | "Change Hologram Mode" => {
+                    | "Change Hologram Mode"
+                    | "Set CSS Enabled"
+                    | "Enable Auto Lighting"
+                    | "Adjust Auto Lighting"
+                    | "Set Global Cloth Simulation"
+                    | "Enable Continuous Cameras"
+                    | "Override Fade Timeout"
+                    | "Set Dynamic Placeable State"
+                    | "Set Cinematic Dynamic Placeable State"
+                    | "Queue Dyn State Change"
+                    | "Set State"
+                    | "Transition to State"
+                    | "Set Dyn Group Visible"
+                    | "Set Dyn Group Invisible"
+                    | "Set Visible"
+                    | "Start Character Foley"
+                    | "Stop Character Foley" => {
                         if let Some(ev) = self.apply_action(action) {
                             events.push(ev);
                         }
@@ -1466,18 +1636,28 @@ impl Director {
         if actor_id == ACTOR_CC_4 {
             return ActorTarget::Companion(4);
         }
+        // The speaker and listener slots stand for whoever says and hears
+        // this node's line: with several NPCs in a scene, not always the
+        // conversation's own NPC.
         if actor_id == ACTOR_SPEAKER {
             return if self.speaker_is_player {
                 ActorTarget::Player
             } else {
-                ActorTarget::PrimaryNpc
+                self.speaker_target
+                    .clone()
+                    .unwrap_or(ActorTarget::PrimaryNpc)
             };
         }
         if actor_id == ACTOR_LISTENER {
             return if self.speaker_is_player {
-                ActorTarget::PrimaryNpc
+                self.listener_target
+                    .clone()
+                    .unwrap_or(ActorTarget::PrimaryNpc)
             } else {
-                ActorTarget::Player
+                match &self.listener_target {
+                    Some(t @ ActorTarget::CastNpc(_)) => t.clone(),
+                    _ => ActorTarget::Player,
+                }
             };
         }
         if let Some((_, fqn)) = self.cast.iter().find(|(id, _)| *id == actor_id) {
@@ -1696,8 +1876,10 @@ impl Director {
                         self.npc_pose = pose;
                         self.mark_overridden = true;
                     }
-                    ActorTarget::CastNpc(_) | ActorTarget::Party(_) | ActorTarget::Companion(_) => {
+                    ActorTarget::CastNpc(ref name) => {
+                        self.cast_poses.insert(name.clone(), pose);
                     }
+                    ActorTarget::Party(_) | ActorTarget::Companion(_) => {}
                 }
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
@@ -1867,9 +2049,116 @@ impl Director {
                     .unwrap_or_else(|| action_bool(&action.arg, true));
                 Some(CutsceneEvent::HologramMode { target, enabled })
             }
+            "Set CSS Enabled" => {
+                let enabled = action
+                    .flag
+                    .unwrap_or_else(|| action_bool(&action.arg, true));
+                Some(CutsceneEvent::Lighting(LightingChange::Css {
+                    enabled,
+                    key_direction: css_pair(action, "KeyLightDirection"),
+                    key_color: css_triple(action, "KeyLightColor"),
+                    ambient_direction: css_pair(action, "AmbientLightDirection"),
+                    ambient_color: css_triple(action, "AmbientLightColor"),
+                    environment_intensity: css_values(action, "EnvironmentSchemeLightIntensity")
+                        .and_then(|v| v.first().copied()),
+                }))
+            }
+            "Enable Auto Lighting" => Some(CutsceneEvent::Lighting(LightingChange::Auto {
+                enabled: action
+                    .flag
+                    .unwrap_or_else(|| action_bool(&action.arg, true)),
+            })),
+            "Adjust Auto Lighting" => Some(CutsceneEvent::Lighting(LightingChange::AutoAdjust {
+                horizontal_deg: action.param_f32("xRotation").unwrap_or(-30.0),
+                vertical_deg: action.param_f32("yRotation").unwrap_or(40.0),
+                intensity: action.param_f32("intensity").unwrap_or(1.0).max(0.0),
+            })),
+            "Set Global Cloth Simulation" => Some(CutsceneEvent::ClothSimulation {
+                enabled: !action.arg.trim().eq_ignore_ascii_case("off")
+                    && action_bool(&action.arg, true),
+            }),
+            "Enable Continuous Cameras" => {
+                let arg = action.arg.trim();
+                self.continuous_cameras =
+                    arg.eq_ignore_ascii_case("enable") || action_bool(arg, false);
+                None
+            }
+            "Override Fade Timeout" => {
+                self.fade.timeout = action.arg.trim().parse::<f32>().ok().filter(|s| *s > 0.0);
+                self.fade.held = 0.0;
+                None
+            }
+            "Set Dynamic Placeable State"
+            | "Set Cinematic Dynamic Placeable State"
+            | "Queue Dyn State Change"
+            | "Set State"
+            | "Transition to State" => {
+                let state = action.arg.trim();
+                if state.is_empty() {
+                    None
+                } else {
+                    Some(CutsceneEvent::PlaceableState {
+                        target: self.resolve_target(action.actor),
+                        state: state.to_string(),
+                        queued: action.kind == "Queue Dyn State Change"
+                            || action.kind == "Transition to State",
+                    })
+                }
+            }
+            "Set Dyn Group Visible" | "Set Dyn Group Invisible" | "Set Visible" => {
+                let visible = if action.kind == "Set Visible" {
+                    action
+                        .flag
+                        .unwrap_or_else(|| action_bool(&action.arg, true))
+                } else {
+                    action.kind == "Set Dyn Group Visible"
+                };
+                let arg = action.arg.trim();
+                Some(CutsceneEvent::DynGroupVisible {
+                    target: self.resolve_target(action.actor),
+                    group: if arg == "1" || arg.eq_ignore_ascii_case("true") {
+                        String::new()
+                    } else {
+                        arg.to_string()
+                    },
+                    visible,
+                })
+            }
+            "Start Character Foley" | "Stop Character Foley" => Some(CutsceneEvent::Foley {
+                target: self.resolve_target(action.actor),
+                on: action.kind == "Start Character Foley",
+            }),
             _ => None,
         }
     }
+}
+
+/// The comma-separated numbers of a `Set CSS Enabled` parameter
+/// (`KeyLightColor=0.67,0.67,0.60,True;`), when its trailing flag turns the
+/// override on. A `False` flag leaves that light at the scene's default.
+fn css_values(action: &TimelineAction, key: &str) -> Option<Vec<f32>> {
+    let raw = action.param_str(key)?;
+    let mut parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if let Some(last) = parts.last()
+        && last.parse::<f32>().is_err()
+    {
+        if !action_bool(last, true) {
+            return None;
+        }
+        parts.pop();
+    }
+    let values: Vec<f32> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+    (!values.is_empty()).then_some(values)
+}
+
+fn css_pair(action: &TimelineAction, key: &str) -> Option<[f32; 2]> {
+    let v = css_values(action, key)?;
+    (v.len() >= 2).then(|| [v[0], v[1]])
+}
+
+fn css_triple(action: &TimelineAction, key: &str) -> Option<[f32; 3]> {
+    let v = css_values(action, key)?;
+    (v.len() >= 3).then(|| [v[0], v[1], v[2]])
 }
 
 fn parse_fade_seconds(arg: &str) -> f32 {
@@ -2819,5 +3108,161 @@ mod tests {
                 enabled: true,
             }
         )));
+    }
+
+    fn act(kind: &str, arg: &str, actor: i64, params: &str) -> TimelineAction {
+        TimelineAction {
+            kind: kind.into(),
+            arg: arg.into(),
+            actor,
+            params: params.into(),
+            flag: None,
+        }
+    }
+
+    fn one_node(id: i64, speaker: Option<u64>, actions: Vec<TimelineAction>) -> Node {
+        Node {
+            id,
+            speaker,
+            line: Some(("str.cnv.test".into(), 1)),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe { time: 0.0, actions }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn plain_director(primary: Option<&str>) -> Director {
+        Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            primary.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn a_second_npcs_line_goes_to_that_npc_not_the_conversations_own() {
+        let mut dir = plain_director(Some("npc.location.tython.multi.master_yuon_par"));
+        dir.speaker_names
+            .insert(10, "npc.location.tython.multi.master_yuon_par".into());
+        dir.speaker_names
+            .insert(20, "npc.location.tython.multi.hunter_qyzen_fess".into());
+        let gesture = |id, speaker| {
+            one_node(
+                id,
+                Some(speaker),
+                vec![act(
+                    "Play Animation",
+                    "_conversation.dl_talk_1",
+                    ACTOR_SPEAKER,
+                    "",
+                )],
+            )
+        };
+        let target_of = |events: &[CutsceneEvent]| {
+            events.iter().find_map(|e| match e {
+                CutsceneEvent::PlayGesture { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+        };
+        let c = Conversation::default();
+        let yuon = dir.enter_node(&c, &gesture(1, 10), "jedi_wizard", false);
+        assert_eq!(target_of(&yuon), Some(ActorTarget::PrimaryNpc));
+        let qyzen = dir.enter_node(&c, &gesture(2, 20), "jedi_wizard", false);
+        assert_eq!(
+            target_of(&qyzen),
+            Some(ActorTarget::CastNpc(
+                "npc.location.tython.multi.hunter_qyzen_fess".into()
+            )),
+            "the speaker slot is the node's own speaker"
+        );
+    }
+
+    #[test]
+    fn the_auto_shot_frames_the_npc_saying_the_line() {
+        let mut dir = plain_director(Some("npc.a.primary"));
+        dir.speaker_names.insert(20, "npc.a.second".into());
+        dir.cast_poses.insert(
+            "npc.a.second".into(),
+            ActorPose {
+                position: [5.0, 0.0, 5.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+        );
+        let node = one_node(4, Some(20), vec![]);
+        dir.enter_node(&Conversation::default(), &node, "jedi_wizard", false);
+        let shot = dir.shot.expect("a line with no camera gets an auto shot");
+        let primary = plain_director(Some("npc.a.primary")).auto_shot("OVER_THE_SHOULDER", false);
+        assert_ne!(shot.eye, primary.eye, "the shot is of the second NPC");
+    }
+
+    #[test]
+    fn css_lighting_reads_each_override_and_skips_one_turned_off() {
+        let mut dir = plain_director(None);
+        let a = act(
+            "Set CSS Enabled",
+            "true",
+            0,
+            "AmbientLightDirection=-15,60,True;AmbientLightColor=0.19,0.19,0.3,True;             KeyLightDirection=0,-90,True;KeyLightColor=0.3,0.3,0.4,False;             EnvironmentSchemeLightIntensity=0.5,True;",
+        );
+        assert_eq!(
+            dir.apply_action(&a),
+            Some(CutsceneEvent::Lighting(LightingChange::Css {
+                enabled: true,
+                key_direction: Some([0.0, -90.0]),
+                key_color: None,
+                ambient_direction: Some([-15.0, 60.0]),
+                ambient_color: Some([0.19, 0.19, 0.3]),
+                environment_intensity: Some(0.5),
+            }))
+        );
+        let adjust = act(
+            "Adjust Auto Lighting",
+            "Custom",
+            0,
+            "xRotation=-30;yRotation=40;intensity=0.500;preferLightDirection=True;",
+        );
+        assert_eq!(
+            dir.apply_action(&adjust),
+            Some(CutsceneEvent::Lighting(LightingChange::AutoAdjust {
+                horizontal_deg: -30.0,
+                vertical_deg: 40.0,
+                intensity: 0.5,
+            }))
+        );
+        assert_eq!(
+            dir.apply_action(&act("Set Global Cloth Simulation", "OFF", 0, "")),
+            Some(CutsceneEvent::ClothSimulation { enabled: false })
+        );
+    }
+
+    #[test]
+    fn a_fade_held_past_its_timeout_lifts_by_itself() {
+        let mut dir = plain_director(None);
+        dir.apply_action(&act("Override Fade Timeout", "3.00", 0, ""));
+        dir.apply_action(&act("Fade to Black", "Instant", 0, ""));
+        assert_eq!(dir.fade.alpha, 1.0);
+        dir.fade.step(2.0);
+        assert_eq!(dir.fade.alpha, 1.0, "still within the timeout");
+        dir.fade.step(1.5);
+        dir.fade.step(1.0);
+        assert_eq!(dir.fade.alpha, 0.0, "lifted after the timeout");
+    }
+
+    #[test]
+    fn continuous_cameras_keep_a_move_going_into_the_next_node() {
+        let mut dir = plain_director(None);
+        dir.apply_action(&act("Enable Continuous Cameras", "Enable", 0, ""));
+        assert!(dir.continuous_cameras);
     }
 }

@@ -304,6 +304,37 @@ pub struct CutsceneState {
     /// (such as Bengel Morr) that are not placed in the area; despawned when
     /// the conversation ends.
     pub spawned_cast: Vec<(String, Entity)>,
+    /// The scene's character lighting as its actions set it (`Set CSS
+    /// Enabled`, `Adjust Auto Lighting`, `Enable Auto Lighting`), applied by
+    /// the lighting each frame while the scene lasts.
+    pub lighting: SceneLighting,
+    /// `Set Global Cloth Simulation OFF`: cloth holds still for the scene.
+    pub cloth_off: bool,
+    /// Placeable animation states the scene set, by actor (`Destroyed`,
+    /// `Intact_Open_Empty`), newest last.
+    pub placeable_states: Vec<(String, String)>,
+    /// Placeable groups the scene hid (`Set Dyn Group Invisible`).
+    pub hidden_dyn_groups: Vec<String>,
+    /// Characters whose movement foley the scene turned off.
+    pub foley_off: Vec<String>,
+}
+
+/// A scene's own character lighting on top of the cutscene default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneLighting {
+    /// `Set CSS Enabled true`: the scene's key and ambient override is on.
+    pub css: bool,
+    /// Key light direction (horizontal, vertical degrees, camera-relative).
+    pub key_direction: Option<[f32; 2]>,
+    pub key_color: Option<[f32; 3]>,
+    pub ambient_direction: Option<[f32; 2]>,
+    pub ambient_color: Option<[f32; 3]>,
+    /// `EnvironmentSchemeLightIntensity`: how much of the room's light stays.
+    pub environment_intensity: Option<f32>,
+    /// `Enable Auto Lighting false`: the camera-relative auto light is off.
+    pub auto_off: bool,
+    /// `Adjust Auto Lighting`: the auto light's direction (degrees) and strength.
+    pub auto_adjust: Option<([f32; 2], f32)>,
 }
 
 /// What the voice player knows about the line being played.
