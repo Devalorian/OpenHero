@@ -391,6 +391,36 @@ fn set_variable(missions: &Missions, log: &mut Log, quest: u64, variable: u64) -
             }
             events
         }
+        // A variable no task owns, while the quest is at a step only a
+        // conversation or a script can finish (nothing to kill or use): the
+        // quest's script would move on when it sees the variable, so the
+        // step is done. Otherwise it is only kept.
+        None if log.step(quest).is_some_and(|step| {
+            let tasks = m.tasks_at(step);
+            !tasks.is_empty()
+                && tasks
+                    .iter()
+                    .all(|t| t.kills.is_empty() && t.talks.is_empty())
+        }) =>
+        {
+            let step = log.step(quest).unwrap_or_default();
+            for t in m.tasks_at(step) {
+                let had = log.task_count(quest, t.key);
+                log.add_task(quest, t.key, (t.count - had).max(0));
+            }
+            let mut events = vec![Event::Set {
+                quest,
+                variable: name(),
+            }];
+            for change in missions.advance(log, index) {
+                events.push(match change {
+                    Change::Advanced { from, to, .. } => Event::Advanced { quest, from, to },
+                    Change::Completed { .. } => Event::Completed { quest },
+                    Change::Tick { .. } => continue,
+                });
+            }
+            events
+        }
         _ => vec![Event::Set {
             quest,
             variable: name(),
@@ -761,16 +791,21 @@ mod tests {
                 },
             ]
         );
-        // A script variable is reported, not acted on.
+        // A script variable no task owns, set while the quest is at a step
+        // only a conversation can finish (the last one here), finishes it.
         act.action = Some((1, vec![(1 << 16) | 0x99, 1, 11]));
         assert_eq!(
             apply_node(&missions, &mut log, &act),
-            vec![Event::Set {
-                quest: 1,
-                variable: "go_somewhere".into()
-            }]
+            vec![
+                Event::Set {
+                    quest: 1,
+                    variable: "go_somewhere".into()
+                },
+                Event::Completed { quest: 1 }
+            ]
         );
-        assert_eq!(log.step(1), Some(3));
+        assert_eq!(log.progress(1), Some(Progress::Done));
+        assert_eq!(log.variable(1, (1 << 16) | 0x99), Some(1), "and is kept");
     }
 
     #[test]
