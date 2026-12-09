@@ -68,10 +68,16 @@ pub(crate) struct FlytextRoot;
 pub(crate) struct FlytextSlot(usize);
 
 /// Spawn the flytext overlay root and its fixed pool of hidden text nodes.
-pub(crate) fn setup_flytext(mut commands: Commands, ui_font: Res<GameUiFont>) {
-    let font = ui_font
+pub(crate) fn setup_flytext(
+    mut commands: Commands,
+    ui_font: Res<GameUiFont>,
+    bold_font: Res<super::render::GameUiFontBold>,
+) {
+    // Combat numbers are drawn in the bold face, as SWTOR's are.
+    let font = bold_font
         .0
         .clone()
+        .or_else(|| ui_font.0.clone())
         .map(bevy::text::FontSource::Handle)
         .unwrap_or_default();
     commands

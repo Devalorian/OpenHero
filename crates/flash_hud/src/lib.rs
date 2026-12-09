@@ -389,7 +389,7 @@ impl FlashHud {
             }))
             .with_movie(movie)
             .with_viewport_dimensions(width, height, 1.0)
-            .with_quality(ruffle_render::quality::StageQuality::Low)
+            .with_quality(hud_quality())
             .with_scale_mode(StageScaleMode::NoScale, true)
             .with_align(StageAlign::TOP | StageAlign::LEFT, true)
             .with_autoplay(true)
@@ -1480,4 +1480,23 @@ fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
         return Err("a flash HUD already runs in this process".into());
     }
     Ok(())
+}
+
+/// The HUD's Flash quality: how smoothly its text and shapes are drawn.
+/// High anti-aliases glyph edges as Scaleform's glyph cache does (at Low,
+/// "Sith" reads as "6ith" at 12 px) for about the same drawn-frame cost on
+/// the HUD's own thread. `OPENHERO_HUD_QUALITY` (low, medium, high, best)
+/// overrides it.
+fn hud_quality() -> ruffle_render::quality::StageQuality {
+    use ruffle_render::quality::StageQuality;
+    match std::env::var("OPENHERO_HUD_QUALITY")
+        .map(|q| q.to_ascii_lowercase())
+        .as_deref()
+    {
+        Ok("low") => StageQuality::Low,
+        Ok("medium") => StageQuality::Medium,
+        Ok("high") => StageQuality::High,
+        Ok("best") => StageQuality::Best,
+        _ => StageQuality::High,
+    }
 }

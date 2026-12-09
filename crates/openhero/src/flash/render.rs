@@ -23,6 +23,10 @@ pub(super) struct NameplateOverlayNode;
 #[derive(Resource, Default)]
 pub(super) struct GameUiFont(pub(super) Option<Handle<Font>>);
 
+/// SWTOREuro Bold, the face SWTOR's headers and combat numbers use.
+#[derive(Resource, Default)]
+pub(crate) struct GameUiFontBold(pub(crate) Option<Handle<Font>>);
+
 #[derive(Resource, Default)]
 pub(super) struct FontLibrarySwf(pub(super) Option<Vec<u8>>);
 
@@ -128,6 +132,7 @@ pub(super) fn swap_hud_gpu_texture(
 pub(super) fn load_game_ui_font(
     shared: Option<Res<viewer::SharedInstall>>,
     mut ui_font: ResMut<GameUiFont>,
+    mut bold_font: ResMut<GameUiFontBold>,
     mut font_swf: ResMut<FontLibrarySwf>,
     mut fonts: ResMut<Assets<Font>>,
 ) {
@@ -151,6 +156,10 @@ pub(super) fn load_game_ui_font(
             info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
         }
         Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
+    }
+    match flash_hud::load_game_ttf(install, "SWTOREuro", true, false) {
+        Ok(bytes) => bold_font.0 = Some(fonts.add(Font::from_bytes(bytes))),
+        Err(error) => warn!("could not extract SWTOREuro Bold for UI text: {error}"),
     }
 }
 

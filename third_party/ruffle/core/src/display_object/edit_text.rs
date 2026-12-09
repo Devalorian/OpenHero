@@ -42,6 +42,7 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
@@ -187,6 +188,20 @@ pub struct EditTextData<'gc> {
     /// 2 the bottom (a nameplate's name grows up from its health bar).
     vertical_anchor: Cell<u8>,
 
+    /// OpenHero patch: Scaleform's text shadow (`shadowColor`, `shadowBlurX`
+    /// and the rest), drawn as one glow or drop-shadow filter after the
+    /// filters ActionScript sets.
+    scaleform_shadow: Cell<ScaleformShadow>,
+
+    /// OpenHero patch: Scaleform's `verticalAlign`, where the text sits in a
+    /// box taller than it: 0 the top (Flash's own way), 1 the centre, 2 the
+    /// bottom.
+    vertical_align: Cell<u8>,
+
+    /// OpenHero patch: Scaleform's `textAutoSize = "shrink"`: text too big
+    /// for the box is laid out at a smaller size until it fits.
+    shrink_to_fit: Cell<bool>,
+
     /// Indicates if the text is scrollable using the mouse wheel.
     mouse_wheel_enabled: Cell<bool>,
 
@@ -220,6 +235,22 @@ impl EditTextData<'_> {
         } else {
             Twips::ZERO
         }
+    }
+
+    /// OpenHero patch: how far Scaleform's `verticalAlign` moves the text
+    /// down inside a box taller than it.
+    fn vertical_align_offset(&self) -> Twips {
+        let align = self.vertical_align.get();
+        if align == 0 || self.scroll.get() > 1 {
+            return Twips::ZERO;
+        }
+        let room = self.bounds.get().height()
+            - EditText::GUTTER * 2
+            - self.layout.borrow().text_size().height();
+        if room <= Twips::ZERO {
+            return Twips::ZERO;
+        }
+        if align == 1 { room / 2 } else { room }
     }
 
     fn font_type(&self) -> FontType {
@@ -347,6 +378,9 @@ impl<'gc> EditText<'gc> {
                 autosize_lazy_bounds: Cell::new(None),
                 autosize: Cell::new(autosize),
                 vertical_anchor: Cell::new(0),
+                scaleform_shadow: Cell::new(ScaleformShadow::default()),
+                vertical_align: Cell::new(0),
+                shrink_to_fit: Cell::new(false),
                 variable: Lock::new(variable),
                 bound_display_object: Lock::new(None),
                 class: Lock::new(None),
@@ -641,6 +675,65 @@ impl<'gc> EditText<'gc> {
         self.relayout(context);
     }
 
+    /// OpenHero patch: Scaleform's `verticalAlign` (0 top, 1 centre,
+    /// 2 bottom).
+    pub fn set_vertical_align(self, align: u8) {
+        self.0.vertical_align.set(align.min(2));
+        self.invalidate_cached_bitmap();
+    }
+
+    pub fn vertical_align(self) -> u8 {
+        self.0.vertical_align.get()
+    }
+
+    /// OpenHero patch: Scaleform's `textAutoSize = "shrink"`.
+    pub fn set_shrink_to_fit(self, shrink: bool, context: &mut UpdateContext<'gc>) {
+        if self.0.shrink_to_fit.replace(shrink) != shrink {
+            self.relayout(context);
+        }
+    }
+
+    pub fn shrink_to_fit(self) -> bool {
+        self.0.shrink_to_fit.get()
+    }
+
+    /// OpenHero patch: Scaleform's text shadow settings.
+    pub fn scaleform_shadow(self) -> ScaleformShadow {
+        self.0.scaleform_shadow.get()
+    }
+
+    /// OpenHero patch: changes Scaleform's text shadow, replacing the filter
+    /// it drew with the new one and keeping ActionScript's own filters.
+    pub fn set_scaleform_shadow(self, shadow: ScaleformShadow) {
+        let old = self.0.scaleform_shadow.replace(shadow).filter();
+        let mut filters: Vec<Filter> = self
+            .filters()
+            .iter()
+            .filter(|f| old.as_ref() != Some(*f))
+            .cloned()
+            .collect();
+        filters.extend(shadow.filter());
+        self.set_filters(filters.into_boxed_slice());
+    }
+
+    /// OpenHero patch: ActionScript's own filters, without the one drawing
+    /// Scaleform's text shadow.
+    pub fn script_filters(self) -> Vec<Filter> {
+        let shadow = self.0.scaleform_shadow.get().filter();
+        self.filters()
+            .iter()
+            .filter(|f| shadow.as_ref() != Some(*f))
+            .cloned()
+            .collect()
+    }
+
+    /// OpenHero patch: sets ActionScript's own filters and keeps Scaleform's
+    /// text shadow after them.
+    pub fn set_script_filters(self, mut filters: Vec<Filter>) {
+        filters.extend(self.0.scaleform_shadow.get().filter());
+        self.set_filters(filters.into_boxed_slice());
+    }
+
     pub fn has_background(self) -> bool {
         self.contains_flag(EditTextFlag::HAS_BACKGROUND)
     }
@@ -820,7 +913,8 @@ impl<'gc> EditText<'gc> {
         let bounds = self.0.bounds.get();
         let matrix = Matrix::translate(
             bounds.x_min + Self::GUTTER - Twips::from_pixels(self.0.hscroll.get()),
-            bounds.y_min + Self::GUTTER - self.0.vertical_scroll_offset(),
+            bounds.y_min + Self::GUTTER - self.0.vertical_scroll_offset()
+                + self.0.vertical_align_offset(),
         );
 
         if self.font_type() == FontType::Device {
@@ -935,8 +1029,32 @@ impl<'gc> EditText<'gc> {
             is_word_wrap,
             font_type: self.0.font_type(),
         };
-        let new_layout =
-            html::lower_from_text_spans(&text_spans, context, layout_params, content_width);
+        let mut new_layout =
+            html::lower_from_text_spans(&text_spans, context, layout_params.clone(), content_width);
+        // OpenHero patch: Scaleform's `textAutoSize = "shrink"` lays text that
+        // overflows a fixed box out again at a smaller size, down to half.
+        if self.0.shrink_to_fit.get() && autosize == AutoSizeMode::None {
+            let room_width = content_width.unwrap_or(Twips::ZERO);
+            let room_height = self.0.bounds.get().height() - padding;
+            let mut factor = 1.0;
+            for _ in 0..12 {
+                let size = new_layout.text_size();
+                let fits_width = is_word_wrap
+                    || room_width <= Twips::ZERO
+                    || self.layout_width_to_local_width(size.width()) <= room_width;
+                let fits_height = room_height <= Twips::ZERO || size.height() <= room_height;
+                if (fits_width && fits_height) || factor <= 0.5 {
+                    break;
+                }
+                factor = (factor * 0.93f64).max(0.5);
+                new_layout = html::lower_from_text_spans(
+                    &text_spans.scaled(factor),
+                    context,
+                    layout_params.clone(),
+                    content_width,
+                );
+            }
+        }
         drop(text_spans);
 
         unlock!(Gc::write(context.gc(), self.0), EditTextData, layout).replace(new_layout);
@@ -2525,7 +2643,8 @@ impl<'gc> EditText<'gc> {
             return false;
         };
         position.x += Self::GUTTER + Twips::from_pixels(self.0.hscroll.get());
-        position.y += Self::GUTTER + self.0.vertical_scroll_offset();
+        position.y +=
+            Self::GUTTER + self.0.vertical_scroll_offset() - self.0.vertical_align_offset();
 
         self.0.layout.borrow().boxes_iter().any(|layout| {
             layout.is_link()
@@ -3615,6 +3734,90 @@ impl EditTextRestrict {
             }
         }
         filtered
+    }
+}
+
+/// OpenHero patch: Scaleform's text shadow, the `shadow*` properties its
+/// TextField adds. SWTOR's Textbox gives almost every label a black one
+/// (blur 1.5, strength 600) for a hard dark edge. Strength works as a Flash
+/// glow's (clamped to 255) and quality is a switch, under 2 low and
+/// otherwise high; with no distance it is a glow, otherwise a drop shadow
+/// at `angle` degrees. Setting any of the properties turns it on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaleformShadow {
+    /// Whether ActionScript set any of the properties yet.
+    pub active: bool,
+    pub color: u32,
+    pub alpha: f64,
+    pub blur_x: f64,
+    pub blur_y: f64,
+    pub strength: f64,
+    pub quality: i32,
+    pub angle: f64,
+    pub distance: f64,
+    pub knockout: bool,
+}
+
+impl Default for ScaleformShadow {
+    fn default() -> Self {
+        Self {
+            active: false,
+            color: 0,
+            alpha: 1.0,
+            blur_x: 2.0,
+            blur_y: 2.0,
+            strength: 1.0,
+            quality: 1,
+            angle: 45.0,
+            distance: 0.0,
+            knockout: false,
+        }
+    }
+}
+
+impl ScaleformShadow {
+    /// The filter that draws it, `None` until a property is set.
+    pub fn filter(&self) -> Option<Filter> {
+        if !self.active {
+            return None;
+        }
+        let alpha = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color = Color::from_rgb(self.color, alpha);
+        let blur_x = swf::Fixed16::from_f64(self.blur_x.clamp(0.0, 255.0));
+        let blur_y = swf::Fixed16::from_f64(self.blur_y.clamp(0.0, 255.0));
+        let strength = swf::Fixed8::from_f64(self.strength.clamp(0.0, 255.0));
+        // Scaleform's quality is a switch: under 2 low (one blur pass),
+        // otherwise high (three, as Flash's high quality).
+        let passes = if self.quality >= 2 { 3 } else { 1 };
+        if self.distance == 0.0 {
+            let mut flags =
+                swf::GlowFilterFlags::from_passes(passes) | swf::GlowFilterFlags::COMPOSITE_SOURCE;
+            if self.knockout {
+                flags |= swf::GlowFilterFlags::KNOCKOUT;
+            }
+            Some(Filter::GlowFilter(swf::GlowFilter {
+                color,
+                blur_x,
+                blur_y,
+                strength,
+                flags,
+            }))
+        } else {
+            let mut flags = swf::DropShadowFilterFlags::from_passes(passes)
+                | swf::DropShadowFilterFlags::COMPOSITE_SOURCE;
+            if self.knockout {
+                flags |= swf::DropShadowFilterFlags::KNOCKOUT;
+            }
+            Some(Filter::DropShadowFilter(swf::DropShadowFilter {
+                color,
+                blur_x,
+                blur_y,
+                angle: swf::Fixed16::from_f64(self.angle.to_radians()),
+                distance: swf::Fixed16::from_f64(self.distance),
+                strength,
+                flags,
+            }))
+        }
     }
 }
 
