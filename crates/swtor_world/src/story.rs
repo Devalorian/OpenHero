@@ -269,10 +269,52 @@ pub enum Event {
     },
 }
 
+/// Light or dark side points for each size of side reward a node names
+/// (`cnv::FORCE_REWARD_SIZE`), smallest (most common) first. The node gives
+/// the size as an id, not a number, so the points are estimates in SWTOR's
+/// 50-point steps, ranked by how often each size occurs.
+pub const SIDE_POINTS_BY_SIZE: [(u64, i64); 4] = [
+    (0x2914_07cd_ef51_d9ac, 50),  // on 1,744 nodes
+    (0x082e_fc89_ea77_a7b6, 100), // 1,034
+    (0xdd64_7002_f793_a2f4, 150), // 325
+    (0x5050_34aa_6092_4b6e, 200), // 70
+];
+
+/// Points for a side choice that names no size (12 nodes): the smallest.
+pub const SIDE_POINTS_UNSIZED: i64 = 50;
+
+/// The light or dark side points a node with a side gives.
+pub fn side_points(node: &Node) -> i64 {
+    node.force_reward_size
+        .and_then(|size| SIDE_POINTS_BY_SIZE.iter().find(|(id, _)| *id == size))
+        .map_or(SIDE_POINTS_UNSIZED, |(_, points)| *points)
+}
+
+/// Whether playing `node` changes anything kept in the log.
+pub fn node_matters(node: &Node) -> bool {
+    !node.grants.is_empty()
+        || !node.ends.is_empty()
+        || node.action.is_some()
+        || node.force_reward != fmt_swtor::cnv::ForceReward::None
+        || node.has_transaction()
+}
+
 /// Apply what `node` does as it plays: its grants, then its action, then
-/// its ends.
+/// its ends. The choice's light or dark side points and companion
+/// influence are kept in the log too.
 pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event> {
     let mut events = vec![];
+    match node.force_reward {
+        fmt_swtor::cnv::ForceReward::LightSide => log.add_alignment(true, side_points(node)),
+        fmt_swtor::cnv::ForceReward::DarkSide => log.add_alignment(false, side_points(node)),
+        fmt_swtor::cnv::ForceReward::None => {}
+    }
+    for (companion, points) in node.transaction_reward.iter().flat_map(|t| &t.influence) {
+        log.add_influence(*companion, *points);
+    }
+    for (companion, points) in node.transaction_cost.iter().flat_map(|t| &t.influence) {
+        log.add_influence(*companion, -*points);
+    }
     for q in &node.grants {
         if log.progress(*q).is_some() {
             continue;
@@ -291,6 +333,8 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
     if let Some((q, expression)) = &node.action
         && let Some(variable) = expression.first().copied()
     {
+        // Kept whether or not a task owns it: it is the choice's memory.
+        log.set_variable(*q, variable, 1);
         events.extend(set_variable(missions, log, *q, variable));
     }
     for q in &node.ends {
@@ -338,6 +382,36 @@ fn set_variable(missions: &Missions, log: &mut Log, quest: u64, variable: u64) -
             let had = log.task_count(quest, key);
             log.add_task(quest, key, (count - had).max(0));
             let mut events = vec![Event::TaskDone { quest, step, key }];
+            for change in missions.advance(log, index) {
+                events.push(match change {
+                    Change::Advanced { from, to, .. } => Event::Advanced { quest, from, to },
+                    Change::Completed { .. } => Event::Completed { quest },
+                    Change::Tick { .. } => continue,
+                });
+            }
+            events
+        }
+        // A variable no task owns, while the quest is at a step only a
+        // conversation or a script can finish (nothing to kill or use): the
+        // quest's script would move on when it sees the variable, so the
+        // step is done. Otherwise it is only kept.
+        None if log.step(quest).is_some_and(|step| {
+            let tasks = m.tasks_at(step);
+            !tasks.is_empty()
+                && tasks
+                    .iter()
+                    .all(|t| t.kills.is_empty() && t.talks.is_empty())
+        }) =>
+        {
+            let step = log.step(quest).unwrap_or_default();
+            for t in m.tasks_at(step) {
+                let had = log.task_count(quest, t.key);
+                log.add_task(quest, t.key, (t.count - had).max(0));
+            }
+            let mut events = vec![Event::Set {
+                quest,
+                variable: name(),
+            }];
             for change in missions.advance(log, index) {
                 events.push(match change {
                     Change::Advanced { from, to, .. } => Event::Advanced { quest, from, to },
@@ -669,6 +743,31 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_keeps_its_side_points_influence_and_variable() {
+        let (missions, _) = fixture();
+        let mut log = Log::default();
+        let mut light = node(1, &[]);
+        light.force_reward = fmt_swtor::cnv::ForceReward::LightSide;
+        light.force_reward_size = Some(SIDE_POINTS_BY_SIZE[1].0);
+        light.transaction_reward = Some(fmt_swtor::cnv::Transaction {
+            influence: vec![(0xe000_0000_0000_0007, 300)],
+            ..Default::default()
+        });
+        light.action = Some((0xe000_0000_0000_0099, vec![0x0000_0000_0099_0003]));
+        apply_node(&missions, &mut log, &light);
+        let mut dark = node(2, &[]);
+        dark.force_reward = fmt_swtor::cnv::ForceReward::DarkSide;
+        apply_node(&missions, &mut log, &dark);
+        assert_eq!(log.alignment(), (100, SIDE_POINTS_UNSIZED));
+        assert_eq!(log.influence(0xe000_0000_0000_0007), 300);
+        assert_eq!(
+            log.variable(0xe000_0000_0000_0099, 0x0000_0000_0099_0003),
+            Some(1),
+            "a variable no task owns is still kept"
+        );
+    }
+
+    #[test]
     fn setting_a_tasks_variable_does_it_and_moves_the_mission_on() {
         let (missions, _) = fixture();
         let mut log = Log::default();
@@ -692,16 +791,21 @@ mod tests {
                 },
             ]
         );
-        // A script variable is reported, not acted on.
+        // A script variable no task owns, set while the quest is at a step
+        // only a conversation can finish (the last one here), finishes it.
         act.action = Some((1, vec![(1 << 16) | 0x99, 1, 11]));
         assert_eq!(
             apply_node(&missions, &mut log, &act),
-            vec![Event::Set {
-                quest: 1,
-                variable: "go_somewhere".into()
-            }]
+            vec![
+                Event::Set {
+                    quest: 1,
+                    variable: "go_somewhere".into()
+                },
+                Event::Completed { quest: 1 }
+            ]
         );
-        assert_eq!(log.step(1), Some(3));
+        assert_eq!(log.progress(1), Some(Progress::Done));
+        assert_eq!(log.variable(1, (1 << 16) | 0x99), Some(1), "and is kept");
     }
 
     #[test]

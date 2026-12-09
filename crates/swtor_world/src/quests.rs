@@ -102,6 +102,39 @@ impl Mission {
     }
 }
 
+/// A record name without its last spawner-variant suffix: a placement word
+/// (`_wanderer`, `_patrol`, `_ambient`, `_static`, `_idle`) or a number
+/// (`_02`). None when it has none.
+fn strip_variant(record: &str) -> Option<&str> {
+    const WORDS: [&str; 8] = [
+        "wanderer",
+        "wander",
+        "patrol",
+        "patroller",
+        "ambient",
+        "static",
+        "idle",
+        "roamer",
+    ];
+    let (head, last) = record.rsplit_once('_')?;
+    let leaf_start = record.rfind('.').map_or(0, |i| i + 1);
+    let variant =
+        WORDS.contains(&last) || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()));
+    (variant && head.len() > leaf_start).then_some(head)
+}
+
+/// The number a step goes by in the log. Each branch numbers its steps from
+/// 1, so a step of another branch than the first is told apart by its
+/// branch in the thousands (branch 3, step 2 is 3002). The first branch's
+/// steps keep their own numbers, as saved logs and settings name them.
+pub fn step_number(branch: i64, step: i64) -> i64 {
+    if branch <= 1 {
+        step
+    } else {
+        branch * 1000 + step
+    }
+}
+
 /// One thing a kill or an interaction does to a mission's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -244,9 +277,20 @@ impl Missions {
             .collect()
     }
 
-    /// The objectives a record's death ticks.
+    /// The objectives a record's death ticks. A spawner's variant of a
+    /// record (`..._wanderer`, `..._patrol`, `..._02`) counts as the record
+    /// a task names when the variant itself is named by none.
     pub fn kills(&self, record: &str) -> &[Objective] {
-        self.kills_by_name.get(record).map_or(&[], Vec::as_slice)
+        let mut name = record;
+        loop {
+            if let Some(found) = self.kills_by_name.get(name) {
+                return found;
+            }
+            match strip_variant(name) {
+                Some(shorter) => name = shorter,
+                None => return &[],
+            }
+        }
     }
 
     /// The objectives a record's death ticks, by record id.
@@ -365,14 +409,20 @@ impl Missions {
         }
     }
 
-    /// Whether every task of `step` has its count. A step with no tasks is
-    /// not done by this test; nothing would ever tick it.
+    /// Whether every task of `step` has its count. Tasks that share one
+    /// state value are alternatives: any one of them done does for all. A
+    /// step with no tasks is not done by this test; nothing would tick it.
     fn step_done(&self, log: &Log, mission: &Mission, step: i64) -> bool {
         let tasks = mission.tasks_at(step);
+        let done = |t: &MissionTask| log.task_count(mission.id, t.key) >= t.count;
         !tasks.is_empty()
-            && tasks
-                .iter()
-                .all(|t| log.task_count(mission.id, t.key) >= t.count)
+            && tasks.iter().all(|t| {
+                done(t)
+                    || t.state.is_some()
+                        && tasks
+                            .iter()
+                            .any(|other| other.state == t.state && done(other))
+            })
     }
 
     /// Every mission in the install, read from the catalog's one walk.
@@ -434,7 +484,7 @@ impl Missions {
             let journal_text = (!journal_lines.is_empty()).then(|| journal_lines.join("\n\n"));
             steps.push(MissionStep {
                 branch: branch.number,
-                number: step.number,
+                number: step_number(branch.number, step.number),
                 tasks,
                 journal_text,
             });
@@ -633,6 +683,57 @@ mod tests {
         );
         assert_eq!(log.progress(Q), Some(sim::quests::Progress::Done));
         assert!(missions.record_kill_by_id(&mut log, K).is_empty(), "done");
+    }
+
+    #[test]
+    fn tasks_sharing_a_state_are_either_one() {
+        let other = 0xe000_0000_0000_0022;
+        let third = 0xe000_0000_0000_0033;
+        let mut m = mission(
+            Q,
+            "qst.test",
+            &[
+                (1, &[(1, 1, &[K]), (2, 1, &[other])]),
+                (2, &[(1, 1, &[third])]),
+            ],
+        );
+        for t in &mut m.steps[0].tasks {
+            t.state = Some(7);
+        }
+        let missions = catalog_with(vec![m]);
+        let mut log = Log::default();
+        log.take(Q);
+        let changes = missions.record_kill_by_id(&mut log, other);
+        assert!(changes.contains(&Change::Advanced {
+            mission: 0,
+            from: 1,
+            to: 2
+        }));
+    }
+
+    #[test]
+    fn a_spawner_variant_counts_as_its_record() {
+        assert_eq!(
+            strip_variant("npc.tython.flesh_raider_wanderer"),
+            Some("npc.tython.flesh_raider")
+        );
+        assert_eq!(
+            strip_variant("npc.tython.flesh_raider_02"),
+            Some("npc.tython.flesh_raider")
+        );
+        assert_eq!(strip_variant("npc.tython.flesh_raider"), None);
+        assert_eq!(
+            strip_variant("npc.tython.patrol"),
+            None,
+            "a leaf is never emptied"
+        );
+    }
+
+    #[test]
+    fn steps_of_other_branches_get_their_own_numbers() {
+        assert_eq!(step_number(1, 2), 2, "the first branch keeps its numbers");
+        assert_eq!(step_number(3, 2), 3002);
+        assert_ne!(step_number(2, 1), step_number(3, 1));
     }
 
     #[test]
