@@ -635,6 +635,17 @@ pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
         }
     };
     let lower = stem.to_ascii_lowercase();
+    // `holocall.talk_loop`, which a holocom stage's PC1 plays, is the
+    // humanoid folders' `as_holocom_talk_loop` (the holocom action state).
+    let group = action
+        .trim()
+        .rsplit('.')
+        .nth(1)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if group == "holocall" || group == "holocom" {
+        push(format!("as_holocom_{lower}"));
+    }
     push(lower.clone());
     // `_conversation._standing.movement.enters.enter` and `….exits.exit`
     // name the network's plain walk in and out, which every humanoid folder
@@ -1083,6 +1094,10 @@ pub struct PersonalHolocall {
     pub caller_scale: f32,
 }
 
+/// The effect conversations play on someone holding a lit holocom (Derrin
+/// Weller taking Benor Unaw's call in the Knight intro).
+pub const HOLOCOM_IN_HAND: &str = "abilities/all/all_holocom_loop_small";
+
 /// The personal holocom stage the client uses for a player of body type
 /// `body` (`bms`, `bfa`, ...): `cnvHolocomStageTablePrototype` maps each
 /// body type to `stg.location.all.holo.personal_holo_<body>`, and the plain
@@ -1515,6 +1530,15 @@ impl Director {
                     events.push(CutsceneEvent::PlaceActor {
                         target: ActorTarget::Player,
                         pose,
+                    });
+                }
+                // The hand-held holocom itself, the effect the conversations
+                // put on whoever holds one (`all_holocom_loop_small`).
+                if !h.placed {
+                    events.push(CutsceneEvent::Effect {
+                        target: ActorTarget::Player,
+                        fx: HOLOCOM_IN_HAND.to_string(),
+                        stop: false,
                     });
                 }
                 if let Some(action) = pc_action.filter(|_| !h.placed) {
@@ -2592,6 +2616,10 @@ mod tests {
         assert!(
             gesture_clip_candidates("_conversation._standing.head.look_right")
                 .contains(&"dl_look_right".to_string())
+        );
+        assert_eq!(
+            gesture_clip_candidates("holocall.talk_loop").first().map(String::as_str),
+            Some("as_holocom_talk_loop")
         );
     }
 
