@@ -1057,6 +1057,46 @@ pub fn film(
                     ],
                     facing: [-player_pose.facing[0], 0.0, -player_pose.facing[2]],
                 });
+            // Spoken to in person, the player and the NPC turn to face each
+            // other as the conversation opens, as SWTOR's do, and the scene's
+            // own cameras and auto cameras frame that pair. Facing whichever
+            // way they stood, an over-the-shoulder shot taken behind the
+            // player could stand behind or inside the NPC instead.
+            let (player_pose, npc_pose) = match primary_npc.filter(|_| !holocall) {
+                Some(npc) => {
+                    let dx = npc_pose.position[0] - player_pose.position[0];
+                    let dz = npc_pose.position[2] - player_pose.position[2];
+                    let len = (dx * dx + dz * dz).sqrt();
+                    if len > 0.3 {
+                        let to_npc = [dx / len, 0.0, dz / len];
+                        let player_pose = swtor_world::cutscene::ActorPose {
+                            facing: to_npc,
+                            ..player_pose
+                        };
+                        let npc_pose = swtor_world::cutscene::ActorPose {
+                            facing: [-to_npc[0], 0.0, -to_npc[2]],
+                            ..npc_pose
+                        };
+                        if cutscene.saved_player.is_none()
+                            && let Some(u) = g.world.unit(PLAYER)
+                        {
+                            cutscene.saved_player = Some((u.position, g.facing));
+                        }
+                        g.facing = player_pose.sim_facing();
+                        if let Ok((_, body, _, mut tr, vis)) = actors.get_mut(npc) {
+                            cutscene.saved_npcs.entry(npc).or_insert((*tr, *vis));
+                            // As a placement turns it: the visual's own turn
+                            // on top of the facing.
+                            tr.rotation = Quat::from_rotation_y(npc_pose.model_yaw())
+                                * body.placement.rotation;
+                        }
+                        (player_pose, npc_pose)
+                    } else {
+                        (player_pose, npc_pose)
+                    }
+                }
+                None => (player_pose, npc_pose),
+            };
             let primary_fqn = t
                 .walk
                 .conversation
