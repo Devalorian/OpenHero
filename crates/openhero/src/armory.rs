@@ -985,6 +985,8 @@ pub(crate) struct AreaGeometry {
     )>,
     /// The area's placed cutscene stages, read.
     pub(crate) stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
+    /// The terrain tiles' meshes and splat weights, made.
+    pub(crate) terrain_built: Option<Vec<crate::area_stream::BuiltTile>>,
 }
 
 /// What `swtor_world::terrain::area_tiles_from` reads.
@@ -1022,6 +1024,14 @@ fn build_area_geometry(
             )
         });
     let stages = swtor_world::cutscene::area_stages(install, &parsed.area_id);
+    // Half the cores, as the rest of this worker (the loading screen's own
+    // frames slowed with all of them).
+    let terrain_built = terrain.as_ref().ok().map(|(_, tiles, _)| {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
+        crate::area_stream::build_terrain_tiles(tiles, (workers / 2).max(1))
+    });
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
         .as_ref()
@@ -1078,6 +1088,7 @@ fn build_area_geometry(
         terrain: Some(terrain),
         terrain_pixels,
         stages: Some(stages),
+        terrain_built,
     }
 
 }

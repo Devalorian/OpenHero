@@ -700,11 +700,85 @@ fn resample_layer(d: &fmt_swtor::dds::Decoded, side: u32) -> Vec<u8> {
     rgba
 }
 
+/// A terrain tile's splat weights as the material samples them.
+fn tile_weights(f: &fmt_swtor::hms::Field) -> Image {
+    viewer::terrain_splat::weight_array(
+        f.weight_width() as u32,
+        f.weight_depth() as u32,
+        f.layers.len(),
+        &f.weights,
+    )
+}
+
+/// One terrain tile made ready to place: its index among the area's tiles,
+/// bounds, fine mesh and its triangle count, coarse mesh and splat weights.
+pub(crate) struct BuiltTile {
+    pub(crate) index: usize,
+    pub(crate) bounds: Box3,
+    pub(crate) fine: Mesh,
+    pub(crate) triangles: usize,
+    pub(crate) coarse: Option<Mesh>,
+    pub(crate) weights: Option<Image>,
+}
+
+/// Every tile's meshes and weights, on `workers` threads. The loading
+/// screen's worker does this ahead of `show_area` (~0.15-0.2 s of the
+/// arrival's frame).
+pub(crate) fn build_terrain_tiles(
+    tiles: &[swtor_world::terrain::PlacedTile],
+    workers: usize,
+) -> Vec<BuiltTile> {
+    let build = |i: usize| -> Option<BuiltTile> {
+        let t = &tiles[i];
+        let (low, high) = t.bounds()?;
+        let fine = t.to_mesh_lod(0);
+        let coarse = (!t.tile.lod_triangles.is_empty())
+            .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+        Some(BuiltTile {
+            index: i,
+            bounds: Box3::new(low.to_array(), high.to_array()),
+            triangles: fine.indices.len() / 3,
+            fine: viewer::terrain::terrain_bevy_mesh(&fine),
+            coarse: coarse.map(|tm| viewer::terrain::terrain_bevy_mesh(&tm)),
+            weights: t.tile.field.as_ref().map(tile_weights),
+        })
+    };
+    let workers = workers.clamp(1, tiles.len().max(1));
+    if workers <= 1 || tiles.len() <= 4 {
+        return (0..tiles.len()).filter_map(build).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut built: Vec<BuiltTile> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= tiles.len() {
+                            break;
+                        }
+                        out.extend(build(i));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    built.sort_by_key(|t| t.index);
+    built
+}
+
 /// A tile's own terrain material: its layer slots mapped into the area's
 /// array, and its weights as a texture. `None` when the tile has no field.
 pub(crate) fn terrain_splat_material(
     tile: &swtor_world::terrain::PlacedTile,
     layers: &TerrainLayers,
+    weights: Option<Image>,
     images: &mut Assets<Image>,
     base: &StandardMaterial,
     room_handle: viewer::uber::SwtorRoomHandle,
@@ -731,12 +805,7 @@ pub(crate) fn terrain_splat_material(
             uniform.scale[k / 4][k % 4] = scale;
         }
     }
-    let weights = images.add(viewer::terrain_splat::weight_array(
-        f.weight_width() as u32,
-        f.weight_depth() as u32,
-        f.layers.len(),
-        &f.weights,
-    ));
+    let weights = images.add(weights.unwrap_or_else(|| tile_weights(f)));
     Some(viewer::terrain_splat::TerrainSplatMaterial {
         base: base.clone(),
         extension: TerrainSplatExt {
@@ -2139,68 +2208,32 @@ pub(crate) fn show_area(
                         m
                     })
                     .unwrap_or_default();
-                let n_tiles = terrain_tiles.len();
-                let t_workers = std::thread::available_parallelism()
-                    .map(|p| p.get())
-                    .unwrap_or(4)
-                    .min(n_tiles.max(1));
-                let built_tiles: Vec<(
-                    usize,
-                    Box3,
-                    swtor_world::terrain::TerrainMesh,
-                    Option<swtor_world::terrain::TerrainMesh>,
-                )> = if t_workers <= 1 || n_tiles <= 4 {
-                    terrain_tiles
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| {
-                            let (low, high) = t.bounds()?;
-                            let bounds = Box3::new(low.to_array(), high.to_array());
-                            let fine = t.to_mesh_lod(0);
-                            let coarse = (!t.tile.lod_triangles.is_empty())
-                                .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                            Some((i, bounds, fine, coarse))
-                        })
-                        .collect()
-                } else {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(t_workers);
-                        for _ in 0..t_workers {
-                            handles.push(scope.spawn(|| {
-                                let mut out = Vec::new();
-                                loop {
-                                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if i >= n_tiles {
-                                        break;
-                                    }
-                                    let t = &terrain_tiles[i];
-                                    if let Some((low, high)) = t.bounds() {
-                                        let bounds = Box3::new(low.to_array(), high.to_array());
-                                        let fine = t.to_mesh_lod(0);
-                                        let coarse = (!t.tile.lod_triangles.is_empty())
-                                            .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                                        out.push((i, bounds, fine, coarse));
-                                    }
-                                }
-                                out
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .flat_map(|h| h.join().unwrap_or_default())
-                            .collect()
-                    })
+                // Made on the loading screen's worker when it got there.
+                let built_tiles = match prepared.as_mut().and_then(|g| g.terrain_built.take()) {
+                    Some(built) => built,
+                    None => {
+                        let workers = std::thread::available_parallelism()
+                            .map(|p| p.get())
+                            .unwrap_or(4);
+                        build_terrain_tiles(&terrain_tiles, workers)
+                    }
                 };
                 marks.mark("terrain tiles built");
                 let mut terrain_tris = 0usize;
                 let spawned_tiles = built_tiles.len();
                 let mut painted = 0usize;
-                for (ti, bounds, fine_tm, coarse_tm) in built_tiles {
-                    terrain_tris += fine_tm.indices.len() / 3;
-                    let fine = meshes.add(viewer::terrain::terrain_bevy_mesh(&fine_tm));
-                    let coarse =
-                        coarse_tm.map(|tm| meshes.add(viewer::terrain::terrain_bevy_mesh(&tm)));
+                for tile in built_tiles {
+                    let BuiltTile {
+                        index: ti,
+                        bounds,
+                        fine,
+                        triangles,
+                        coarse,
+                        weights,
+                    } = tile;
+                    terrain_tris += triangles;
+                    let fine = meshes.add(fine);
+                    let coarse = coarse.map(|m| meshes.add(m));
                     let aabb = bevy::camera::primitives::Aabb::from_min_max(
                         Vec3::from(bounds.min),
                         Vec3::from(bounds.max),
@@ -2210,6 +2243,7 @@ pub(crate) fn show_area(
                         terrain_splat_material(
                             &terrain_tiles[ti],
                             layers,
+                            weights,
                             &mut images,
                             &splat_base,
                             tile_ramp.clone(),
