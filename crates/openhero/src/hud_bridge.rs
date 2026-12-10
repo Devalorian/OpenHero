@@ -254,7 +254,9 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             let npc = g.npcs.get(idx)?;
             Some(flash::Unit {
                 sim_id: NPC_TARGET_ID_BASE + idx as u64,
-                name: npc.name.clone(),
+                // The name its nameplate shows, as SWTOR's target frame
+                // does; the spawner's own name only when the install has none.
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: 1,
                 hp: 100.0,
                 max_hp: 100.0,
@@ -733,7 +735,7 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
         .or_else(|| {
             let npc = g.picked_npc.and_then(|i| g.npcs.get(i))?;
             Some(hud::Target {
-                name: npc.name.clone(),
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: None,
                 hp_percent: 100,
                 hp_text: "100%".into(),

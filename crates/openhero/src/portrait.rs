@@ -5,12 +5,14 @@
 //! the character's head joint, looking at it, and draws into a 192-texel image
 //! that the HUD shows clipped to the round disc of its frame.
 //!
-//! A portrait camera sees only [`PORTRAIT_LAYER`], which every body's pieces
-//! are given beside layer 0, so the main camera keeps drawing them. Its far
+//! The player's portrait camera sees only [`PORTRAIT_LAYER`], which the
+//! player's pieces are given beside layer 0, so the main camera keeps
+//! drawing them; the target's sees only [`TARGET_LAYER`], every other
+//! character's (a vendor or taxi droid as much as a foe). Its far
 //! plane is short, so a character standing behind the one a portrait is for
 //! cannot show through, and its near plane is just short of the face, so one
 //! standing between the camera and the face is clipped. Its lights are on
-//! that same layer, and stand where they do from whichever of these cameras
+//! both layers, and stand where they do from whichever of these cameras
 //! is drawing, so a face is lit from in front however its owner is turned.
 //!
 //! Nothing here reads the game's files: the face is the geometry the viewer
@@ -30,9 +32,16 @@ use viewer_hud as hud;
 
 use crate::Game;
 
-/// The layer the portrait cameras draw. Every body's pieces are also on layer
-/// 0, so the main camera keeps drawing them.
+/// The layer the player's portrait and the character sheet's 3D view draw:
+/// the player's pieces, which are also on layer 0, so the main camera keeps
+/// drawing them.
 pub const PORTRAIT_LAYER: usize = 1;
+
+/// The layer the target's portrait draws: every other character's pieces.
+/// Kept apart from [`PORTRAIT_LAYER`] so the player standing next to the
+/// target never shows in its disc, and no one else shows in the player's
+/// disc or behind them on the sheet.
+pub const TARGET_LAYER: usize = 4;
 
 /// Texels a side. The disc is 72 pixels, and a large window scales the UI up.
 const SIZE: u32 = 192;
@@ -288,7 +297,10 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
             ..default()
         }),
         Transform::default(),
-        RenderLayers::layer(PORTRAIT_LAYER),
+        RenderLayers::layer(match kind {
+            Portrait::Player => PORTRAIT_LAYER,
+            Portrait::Target => TARGET_LAYER,
+        }),
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
         bevy::render::view::ColorGrading::default(),
@@ -350,20 +362,22 @@ fn start(
                 ..default()
             },
             Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y),
-            RenderLayers::layer(PORTRAIT_LAYER),
+            RenderLayers::from_layers(&[PORTRAIT_LAYER, TARGET_LAYER]),
             PortraitLight(from),
         ));
     }
 }
 
-/// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
-/// on the portrait layer as well as layer 0, and re-arms the portrait snapshot
-/// whenever new meshes finish attaching to the player or target body.
+/// Puts every mesh under a character (head, hair, eyes, horns, armor,
+/// weapons) on the portrait layer as well as layer 0, and re-arms the
+/// portrait snapshot whenever new meshes finish attaching to the player or
+/// target body. Characters without a unit (a vendor, a taxi droid) count
+/// too: one of them can be the target.
 fn mark_pieces(
     mut commands: Commands,
     mut snap: ResMut<SnapshotState>,
     mut vr: ResMut<VirtualRoomState>,
-    bodies: Query<(Entity, &Body)>,
+    bodies: Query<(Entity, Option<&Body>), Or<(With<Body>, With<SkinnedBody>)>>,
     children: Query<&Children>,
     meshes: Query<
         Entity,
@@ -377,9 +391,15 @@ fn mark_pieces(
     if meshes.is_empty() {
         return;
     }
-    let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let player_layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let other_layers = RenderLayers::from_layers(&[0, 2, TARGET_LAYER]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
+        let layers = if body.is_some_and(|b| b.0 == viewer::PLAYER) {
+            &player_layers
+        } else {
+            &other_layers
+        };
         let mut added = false;
         stack.clear();
         stack.push(root);
@@ -395,7 +415,7 @@ fn mark_pieces(
             }
         }
         if added {
-            if body.0 == viewer::PLAYER {
+            if body.is_some_and(|b| b.0 == viewer::PLAYER) {
                 snap.player_frames_left = snap.player_frames_left.max(12);
                 vr.request_refresh();
             } else if snap.target_entity == Some(root) {
