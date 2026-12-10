@@ -3613,16 +3613,19 @@ pub fn lip_sync(
         let cast_body = match &speaker {
             Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) => {
                 let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
-                (!short.is_empty())
-                    .then(|| {
-                        bodies.iter().find(|(_, body, _, vis)| {
-                            !matches!(**vis, Visibility::Hidden)
-                                && body
-                                    .spawner
-                                    .as_deref()
-                                    .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                        })
+                // The body of exactly that name first, as the scene places
+                // it (`corso_riggs`, not `corso_riggs_nc` elsewhere).
+                let named = |exact: bool| {
+                    bodies.iter().find(|(_, body, _, vis)| {
+                        !matches!(**vis, Visibility::Hidden)
+                            && body.spawner.as_deref().is_some_and(|s| {
+                                let s = norm(s);
+                                if exact { s == short } else { s.contains(&short) }
+                            })
                     })
+                };
+                (!short.is_empty())
+                    .then(|| named(true).or_else(|| named(false)))
                     .flatten()
                     .or_else(|| {
                         cutscene
@@ -3634,6 +3637,15 @@ pub fn lip_sync(
             }
             _ => None,
         };
+        // Another cast member's line is never put on the conversation's
+        // NPC (Corso Riggs's lines on Skavak): with no body for that
+        // speaker, no face moves.
+        if cast_body.is_none()
+            && let Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) = &speaker
+        {
+            println!("face: no body for {fqn} (node {node_id})");
+            return;
+        }
         let found = cast_body
             .or_else(|| cutscene.primary_npc.and_then(|e| bodies.get(e).ok()))
             .or_else(|| {

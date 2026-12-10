@@ -307,6 +307,10 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Actors the scene itself hid (`Hide Actor`). Any other actor the scene
+    /// places is shown, even one the player's missions keep out of the area
+    /// (the Smuggler intro's Corso Riggs): a conversation brings its own cast.
+    pub scene_hidden: std::collections::HashSet<Entity>,
     /// Director events for cast members not dressed yet (a conversation's
     /// own cast is dressed as it opens), with the scene time each came at:
     /// applied once they are, a clip started as far in as it would be by then.

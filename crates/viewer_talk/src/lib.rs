@@ -718,6 +718,7 @@ pub fn restore_cutscene(
         despawned.insert(entity);
         commands.entity(entity).try_despawn();
     }
+    cutscene.scene_hidden.clear();
     for (entity, (saved_transform, saved_vis)) in cutscene.saved_npcs.drain() {
         if despawned.contains(&entity) {
             continue;
@@ -1705,7 +1706,7 @@ pub fn film(
                                 .with_rotation(Quat::from_rotation_y(pose.model_yaw())),
                         );
                     } else if let Some(entity) = entity
-                        && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
+                        && let Ok((_, body, _, mut transform, mut vis)) = actors.get_mut(entity)
                     {
                         let who = body.spawner.as_deref().unwrap_or("npc").to_string();
                         println!(
@@ -1719,6 +1720,15 @@ pub fn film(
                             .saved_npcs
                             .entry(entity)
                             .or_insert((*transform, *vis));
+                        // A conversation brings its own cast: one the
+                        // player's missions keep out of the area (hidden by
+                        // phasing) is shown while the scene uses it, unless
+                        // the scene hid it itself. Closing the conversation
+                        // puts its saved visibility back.
+                        if *vis == Visibility::Hidden && !cutscene.scene_hidden.contains(&entity) {
+                            println!("cutscene show: {who} (placed by the scene)");
+                            *vis = Visibility::Inherited;
+                        }
                         placed_now.push((Some(entity), Vec3::from(pose.position)));
                         transform.translation = Vec3::from(pose.position);
                         transform.rotation = Quat::from_rotation_y(pose.model_yaw());
@@ -2024,6 +2034,13 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
                 let entity = find_target(&target, cutscene.primary_npc, &actors);
+                if let Some(entity) = entity {
+                    if hidden {
+                        cutscene.scene_hidden.insert(entity);
+                    } else {
+                        cutscene.scene_hidden.remove(&entity);
+                    }
+                }
                 if let Some(entity) = entity
                     && actors.get(entity).is_err()
                 {
