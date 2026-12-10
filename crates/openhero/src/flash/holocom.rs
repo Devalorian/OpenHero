@@ -31,6 +31,9 @@ const CNVTYPE_COMLINK: f64 = 4.0;
 /// The HUD's panels finish loading a little after its first frame; the
 /// calls are told to it once it has had this long.
 const SETTLE_SECS: f32 = 3.0;
+/// The caller's kind for a call from an NPC (the speaker enum's NPC value,
+/// as the lgdolman/swtor-dx12-emu notes record for the Guardian's calls).
+const CALLER_NPC: f64 = 2.0;
 
 /// What a caller's call needs: the conversation their NPC record names, and
 /// its type as the HUD numbers it.
@@ -77,7 +80,7 @@ fn call_args(calls: &[(usize, String, f64)]) -> Vec<Value> {
             [
                 Value::Number(*mission as f64),
                 Value::String(name.clone()),
-                Value::Number(0.0),
+                Value::Number(CALLER_NPC),
                 Value::Number(*kind),
             ]
         })
@@ -240,7 +243,7 @@ mod tests {
             vec![
                 Value::Number(7.0),
                 Value::String("Derrin Weller".into()),
-                Value::Number(0.0),
+                Value::Number(2.0),
                 Value::Number(2.0),
             ]
         );
