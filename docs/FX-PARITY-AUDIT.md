@@ -227,7 +227,8 @@ So the effects that cannot end themselves last exactly as long as the appearance
 
 **Still not known.**
 
-- Which event ends an ability's appearance in normal play, such as the end of the cast, the end of the channel, or the projectile's impact. The client decides which effects of an appearance to end from a flag on each of its entries, and that flag was not traced.
+- Which event ends an ability's appearance in normal play. Partly observed: the client checks every live appearance on a timer. It ends an appearance when an end has been requested for it, or when the current time passes an end time stored on it. Each holder of an appearance keeps it alive, and the appearance ends in the usual way when the last holder lets go. Where the end time comes from, and which game events request an end, were not found.
+- At the end, the client sweeps only the steps of the appearance that actually ran. This is inferred from how the steps are marked.
 - Whether particles that are already alive keep drawing after their effect is removed.
 - Effects played by other callers, such as cutscenes, placeables and weapons, were not traced. That all 13,897 effects that cannot end themselves are played through appearances is inferred.
 - Whether an emitter, model, projector, light or lightning node ever stops itself, for example an emitter after its last particle. These node classes were not read.
