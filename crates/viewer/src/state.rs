@@ -149,6 +149,13 @@ pub struct Game {
     /// The saved character whose level and experience these are, once read
     /// from their file: only then are they written back to it.
     pub progress_toon: Option<u32>,
+    /// An object the player has used to the end this frame (an
+    /// interactable's id), for its missions to see.
+    pub used_object: Option<u64>,
+    /// The objects the player destroyed in this area, and where they stood
+    /// (metres): out of use and out of the scene.
+    pub destroyed_objects: std::collections::HashSet<u64>,
+    pub destroyed_spots: Vec<[f32; 3]>,
     /// The level the player's combat numbers were last set for: the practice
     /// arena's own level there, 0 before the first arming.
     pub stats_level: u8,

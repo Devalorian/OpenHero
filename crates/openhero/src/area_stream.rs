@@ -60,6 +60,10 @@ pub(crate) fn path_pose(points: &[([f32; 3], [f32; 3])], t: f32) -> (Vec3, Quat)
     (at, a.slerp(b, f))
 }
 
+/// How far a destroyable placeable's model parts may stand from its
+/// spawner and still be its own (a `dyn.` record's visuals sit about it).
+const DESTROYABLE_REACH_M: f32 = 2.5;
+
 /// Moves every [`PathMover`] to where its loop has it now.
 pub(crate) fn move_on_paths(time: Res<Time>, mut movers: Query<(&PathMover, &mut Transform)>) {
     let t = time.elapsed_secs();
@@ -2261,6 +2265,11 @@ pub(crate) fn show_area(
                 usize,
                 std::sync::Arc<swtor_world::placeables::PathLoop>,
             > = std::collections::HashMap::new();
+            // Placeables using destroys (a mission's remote control
+            // stations), by their place: drawn on their own, so the use can
+            // take them out of the scene.
+            let mut destroyable_spots: Vec<Vec3> = vec![];
+            let mut first_placeable = usize::MAX;
             // The medical centers a defeated player can return to: each
             // planet's `spn.location.<planet>.medcenter.med_*` spawners, not
             // their medic droids.
@@ -2308,6 +2317,11 @@ pub(crate) fn show_area(
                     Some(infos) => infos,
                     None => swtor_world::placeables::placeable_infos(&source, spawners),
                 };
+                destroyable_spots = infos
+                    .iter()
+                    .filter(|i| i.destroys)
+                    .map(|i| Vec3::from(i.position))
+                    .collect();
                 game.interactables = infos
                     .into_iter()
                     .enumerate()
@@ -2347,11 +2361,17 @@ pub(crate) fn show_area(
                             kind,
                             position: info.position,
                             reach_m: play::interact::DEFAULT_INTERACT_REACH_M,
-                            channel_ms: if kind == play::interact::InteractableKind::Terminal {
-                                1_500
-                            } else {
-                                0
-                            },
+                            // The interact ability's own casting time, the
+                            // bar the player fills; a terminal with none
+                            // takes 1.5 s.
+                            channel_ms: info.use_ms.unwrap_or(
+                                if kind == play::interact::InteractableKind::Terminal {
+                                    1_500
+                                } else {
+                                    0
+                                },
+                            ),
+                            destroys: info.destroys,
                             restricted: false,
                             closed: info.is_door,
                             collider_index: None,
@@ -2404,6 +2424,7 @@ pub(crate) fn show_area(
                 for problem in missing {
                     game.log.push(format!("placeable {problem}"));
                 }
+                first_placeable = placed.len();
                 placed.extend(models);
             }
             let sky_anchors = area_lighting
@@ -2710,6 +2731,29 @@ pub(crate) fn show_area(
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
+                // A placeable the player can destroy is drawn on its own, so
+                // its use takes it out of the scene.
+                if part.placement >= first_placeable
+                    && let Some(spot) = destroyable_spots
+                        .iter()
+                        .find(|s| s.distance(Vec3::from(placement.position)) < DESTROYABLE_REACH_M)
+                {
+                    let material = part
+                        .material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone());
+                    let mut ent = commands.spawn((
+                        Mesh3d(mesh_handle.clone()),
+                        MeshMaterial3d(material),
+                        transform,
+                        crate::combat_input::DestroyablePart(*spot),
+                    ));
+                    if let Some(aabb) = *mesh_aabb {
+                        ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                    }
+                    continue;
+                }
                 // A placeable on a looping path is drawn on its own, outside
                 // the prop budget and streaming, which assume a fixed place.
                 if let Some(path_loop) = movers.get(&part.placement) {

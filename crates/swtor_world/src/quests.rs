@@ -458,6 +458,15 @@ impl Missions {
         })
     }
 
+    /// Whether a held mission's current step has the player use `record`
+    /// (by name) and that task isn't done yet.
+    pub fn current_use_target(&self, log: &Log, record: &str) -> bool {
+        self.talks(record).iter().any(|o| {
+            let quest = self.missions[o.mission].id;
+            log.step(quest) == Some(o.step) && log.task_count(quest, o.key) < o.count
+        })
+    }
+
     /// The objectives a record's death ticks, by record id.
     pub fn kills_by_id(&self, id: u64) -> &[Objective] {
         self.kills_by_id.get(&id).map_or(&[], Vec::as_slice)

@@ -1273,7 +1273,9 @@ pub(super) fn sync_panels(
             .area_map
             .as_ref()
             .map_or(&[][..], |c| c.notes.as_slice());
-        let foes: Vec<(String, Vec3)> = game
+        // Living foes, and the objects still to destroy: a "Destroy the …"
+        // task's area spans its objects as a hunt's spans its foes.
+        let mut foes: Vec<(String, Vec3)> = game
             .foe_records
             .iter()
             .filter_map(|(id, record)| {
@@ -1286,6 +1288,12 @@ pub(super) fn sync_panels(
                 Some((record.clone(), at))
             })
             .collect();
+        foes.extend(
+            game.interactables
+                .iter()
+                .filter(|i| i.destroys && !game.destroyed_objects.contains(&i.id))
+                .map(|i| (i.record.clone(), Vec3::from(i.position))),
+        );
         let knows_taxi = |id: u64| taxis.as_deref().is_none_or(|t| t.knows(id));
         let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
         let offers = |npc: &viewer::Npc| {

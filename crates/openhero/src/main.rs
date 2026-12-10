@@ -499,6 +499,8 @@ fn main() {
             track_npc_rooms.after(assign_npc_room_lighting),
             armory::wake_mission_targets,
             armory::arm_area_enemies,
+            combat_input::mission_objects_usable,
+            combat_input::hide_destroyed,
         )
             .after(sync)
             .in_set(Stage::World),
