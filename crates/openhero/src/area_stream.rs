@@ -2178,11 +2178,9 @@ pub(crate) fn show_area(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
     mut geometry: Option<ResMut<crate::armory::AreaGeometry>>,
-    (room_ramps, global_ramp, mut staged): (
+    (room_ramps, mut staged): (
         Res<viewer::uber::SwtorRoomRamps>,
-        Res<viewer::uber::SwtorRampTexture>,
         ResMut<crate::uploads::StagedUploads>,
     ),
 ) {
@@ -2441,156 +2439,22 @@ pub(crate) fn show_area(
             } else {
                 swtor_world::terrain::area_tiles(&install, &id)
             };
-            if let Ok((_, terrain_tiles, terrain_problems)) = terrain_result
+            if let Ok((_, terrain_tiles, _)) = &terrain_result
                 && !terrain_tiles.is_empty()
+                && !terrain_collided
             {
-                let terrain_started = std::time::Instant::now();
-                if !terrain_collided {
-                    walk.collision.add_terrain_tiles(&terrain_tiles);
-                }
-                marks.mark("terrain colliders");
-                // Decoded on the loading screen's worker when it got there.
-                let pixels = prepared.as_mut().and_then(|g| g.terrain_pixels.take());
-                let (terrain_mat, terrain_hms, terrain_layers) = match pixels {
-                    Some((material, layers)) => {
-                        let (mat, hms) =
-                            finish_terrain_material(material, &mut materials, &mut images);
-                        (mat, hms, layers.map(|l| finish_terrain_layers(l, &mut images)))
-                    }
-                    None => {
-                        let (mat, hms) =
-                            build_terrain_material(&install, &id, &mut materials, &mut images);
-                        // The game's own painting: the area's palette, and
-                        // each tile's layers and weights (`terrain_splat`).
-                        (mat, hms, build_terrain_layers(&install, &id, &mut images))
-                    }
-                };
-                marks.mark("terrain materials");
-                let splat_base = materials
-                    .get(&terrain_mat)
-                    .cloned()
-                    .map(|mut m| {
-                        m.base_color = Color::WHITE;
-                        m.base_color_texture = None;
-                        m.normal_map_texture = None;
-                        m.uv_transform = bevy::math::Affine2::IDENTITY;
-                        m
-                    })
-                    .unwrap_or_default();
-                // Made on the loading screen's worker when it got there.
-                let built_tiles = match prepared.as_mut().and_then(|g| g.terrain_built.take()) {
-                    Some(built) => built,
-                    None => {
-                        let workers = std::thread::available_parallelism()
-                            .map(|p| p.get())
-                            .unwrap_or(4);
-                        build_terrain_tiles(&terrain_tiles, workers)
-                    }
-                };
-                marks.mark("terrain tiles built");
-                let mut terrain_tris = 0usize;
-                let spawned_tiles = built_tiles.len();
-                let mut painted = 0usize;
-                for tile in built_tiles {
-                    let BuiltTile {
-                        index: ti,
-                        bounds,
-                        fine,
-                        triangles,
-                        coarse,
-                        weights,
-                    } = tile;
-                    terrain_tris += triangles;
-                    let fine = meshes.add(fine);
-                    let coarse = coarse.map(|m| meshes.add(m));
-                    let aabb = bevy::camera::primitives::Aabb::from_min_max(
-                        Vec3::from(bounds.min),
-                        Vec3::from(bounds.max),
-                    );
-                    let tile_ramp = room_ramps.for_room(&terrain_tiles[ti].room);
-                    let splat = terrain_layers.as_ref().and_then(|layers| {
-                        terrain_splat_material(
-                            &terrain_tiles[ti],
-                            layers,
-                            weights,
-                            &mut images,
-                            &splat_base,
-                            tile_ramp.clone(),
-                            &global_ramp,
-                        )
-                    });
-                    let mut entity = commands.spawn(Mesh3d(fine.clone()));
-                    match splat {
-                        Some(m) => {
-                            painted += 1;
-                            entity.insert(MeshMaterial3d(splats.add(m)));
-                        }
-                        None => {
-                            entity.insert((
-                                MeshMaterial3d(terrain_mat.clone()),
-                                terrain_hms.clone(),
-                                viewer::uber::RoomLighting(tile_ramp),
-                            ));
-                        }
-                    }
-                    entity.insert((
-                        Transform::IDENTITY,
-                        aabb,
-                        bevy::camera::visibility::NoAutoAabb,
-                        TerrainTile {
-                            bounds,
-                            fine,
-                            coarse,
-                            using_coarse: false,
-                        },
-                        // Terrain receives shadows from buildings and
-                        // characters but does not cast 2.4M triangles into
-                        // every directional shadow cascade.
-                        bevy::light::NotShadowCaster,
-                    ));
-                }
-                if let Some(parsed) = parsed_area.as_deref().filter(|p| p.0.area_id == id)
-                    && let Some(line) = grass::setup(
-                        &mut commands,
-                        &install,
-                        &parsed.0.area_bytes,
-                        &terrain_tiles,
-                        room_ramps.outdoor.clone(),
-                        &mut materials,
-                        &mut images,
-                        |path, images| load_terrain_image(&install, path, true, false, images),
-                    )
-                {
-                    println!("{line}");
-                    game.log.push(line);
-                }
-                let line = format!(
-                    "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
-                    terrain_problems.len(),
-                    terrain_started.elapsed().as_secs_f64() * 1000.0
-                );
-                println!("{line}");
-                game.log.push(line);
+                walk.collision.add_terrain_tiles(terrain_tiles);
             }
-            {
-                let line = spawn_area_water(
-                    &mut commands,
-                    &install,
-                    parsed_area
-                        .as_deref()
-                        .map(|p| &*p.0)
-                        .filter(|p| p.area_id == id),
-                    &id,
-                    room_ramps.outdoor.clone(),
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                );
-                if let Some(line) = line {
-                    println!("{line}");
-                    game.log.push(line);
-                }
-            }
+            marks.mark("terrain colliders");
+            // The terrain's tiles, grass and water are made in the next
+            // frame ([`spawn_area_ground`]).
+            commands.insert_resource(AreaGround(Some(Box::new(GroundWork {
+                id: id.clone(),
+                install: install.clone(),
+                terrain: terrain_result,
+                pixels: prepared.as_mut().and_then(|g| g.terrain_pixels.take()),
+                built: prepared.as_mut().and_then(|g| g.terrain_built.take()),
+            }))));
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             marks.mark("terrain meshes and splats");
             let mut arrival_at = None;
@@ -2730,11 +2594,23 @@ pub(crate) fn show_area(
             let mut large_prop_chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>> =
                 Default::default();
             let mut total_streamed_props = 0usize;
-            for part in &parts {
+            // Each room's lower-case name, skybox anchor and lighting, found
+            // once a room rather than once a part (36,486 at Tython).
+            let mut rooms: std::collections::HashMap<
+                &str,
+                (String, Option<Vec3>, viewer::uber::SwtorRoomHandle),
+            > = Default::default();
+            for part in parts {
                 let placement = &placed[part.placement];
                 let hs = &handles_by_model[model_index[&std::sync::Arc::as_ptr(&placement.model)]];
-                let room_lower = placement.room.to_ascii_lowercase();
-                if let Some(&anchor) = sky_anchors.get(&room_lower) {
+                let (room_lower, sky_anchor, room_ramp) =
+                    rooms.entry(placement.room.as_str()).or_insert_with(|| {
+                        let lower = placement.room.to_ascii_lowercase();
+                        let anchor = sky_anchors.get(&lower).copied();
+                        (lower, anchor, room_ramps.for_room(&placement.room))
+                    });
+                if let Some(anchor) = *sky_anchor {
+                    let room_lower = room_lower.clone();
                     // Skip skybox parts whose material could not be loaded:
                     // falling back to an opaque grey material draws a giant
                     // grey wall right in front of the camera.
@@ -2858,7 +2734,7 @@ pub(crate) fn show_area(
                 let dz = (b.max[2] - b.min[2]).max(0.0);
                 let diag_sq = dx * dx + dy * dy + dz * dz;
                 let no_shadow_caster = diag_sq < 2.5 * 2.5;
-                let prop_ramp = room_ramps.for_room(&placement.room);
+                let prop_ramp = room_ramp.clone();
                 if use_prop_chunks && diag_sq < LANDMARK_PROP_DIAG * LANDMARK_PROP_DIAG {
                     let bp = PropBlueprint {
                         mesh: mesh_handle.clone(),
@@ -2866,7 +2742,7 @@ pub(crate) fn show_area(
                         transform,
                         bounds: part.bounds,
                         occluder: part.occluder,
-                        material_name: part.material.clone(),
+                        material_name: part.material,
                         no_shadow_caster,
                         lod_range: lod_range.clone(),
                         room_ramp: prop_ramp,
@@ -2981,6 +2857,186 @@ pub(crate) fn show_area(
     crate::uploads::stage_new(before, &mut meshes, &mut images, &mut staged);
 }
 
+/// The terrain, grass and water [`show_area`] leaves for the next frame.
+#[derive(Resource)]
+pub(crate) struct AreaGround(Option<Box<GroundWork>>);
+
+pub(crate) struct GroundWork {
+    id: String,
+    install: std::sync::Arc<tor_vfs::Install>,
+    terrain: crate::armory::TerrainTiles,
+    pixels: Option<(TerrainMaterialPixels, Option<TerrainLayerPixels>)>,
+    built: Option<Vec<BuiltTile>>,
+}
+
+/// The second frame of an area build: the terrain's tiles with their
+/// materials, its grass, and the area's water.
+#[allow(clippy::too_many_arguments)]
+fn spawn_area_ground(
+    ground: GroundWork,
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    splats: &mut Assets<viewer::terrain_splat::TerrainSplatMaterial>,
+    room_ramps: &viewer::uber::SwtorRoomRamps,
+    global_ramp: &viewer::uber::SwtorRampTexture,
+    parsed_area: Option<&ParsedAreaCache>,
+) {
+    let GroundWork {
+        id,
+        install,
+        terrain,
+        pixels,
+        built,
+    } = ground;
+    let id = id.as_str();
+    if let Ok((_, terrain_tiles, terrain_problems)) = terrain
+        && !terrain_tiles.is_empty()
+    {
+        let terrain_started = std::time::Instant::now();
+        // Decoded on the loading screen's worker when it got there.
+        let (terrain_mat, terrain_hms, terrain_layers) = match pixels {
+            Some((material, layers)) => {
+                let (mat, hms) =
+                    finish_terrain_material(material, materials, images);
+                (mat, hms, layers.map(|l| finish_terrain_layers(l, images)))
+            }
+            None => {
+                let (mat, hms) =
+                    build_terrain_material(&install, &id, materials, images);
+                // The game's own painting: the area's palette, and
+                // each tile's layers and weights (`terrain_splat`).
+                (mat, hms, build_terrain_layers(&install, &id, images))
+            }
+        };
+        let splat_base = materials
+            .get(&terrain_mat)
+            .cloned()
+            .map(|mut m| {
+                m.base_color = Color::WHITE;
+                m.base_color_texture = None;
+                m.normal_map_texture = None;
+                m.uv_transform = bevy::math::Affine2::IDENTITY;
+                m
+            })
+            .unwrap_or_default();
+        // Made on the loading screen's worker when it got there.
+        let built_tiles = match built {
+            Some(built) => built,
+            None => {
+                let workers = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4);
+                build_terrain_tiles(&terrain_tiles, workers)
+            }
+        };
+        let mut terrain_tris = 0usize;
+        let spawned_tiles = built_tiles.len();
+        let mut painted = 0usize;
+        for tile in built_tiles {
+            let BuiltTile {
+                index: ti,
+                bounds,
+                fine,
+                triangles,
+                coarse,
+                weights,
+            } = tile;
+            terrain_tris += triangles;
+            let fine = meshes.add(fine);
+            let coarse = coarse.map(|m| meshes.add(m));
+            let aabb = bevy::camera::primitives::Aabb::from_min_max(
+                Vec3::from(bounds.min),
+                Vec3::from(bounds.max),
+            );
+            let tile_ramp = room_ramps.for_room(&terrain_tiles[ti].room);
+            let splat = terrain_layers.as_ref().and_then(|layers| {
+                terrain_splat_material(
+                    &terrain_tiles[ti],
+                    layers,
+                    weights,
+                    images,
+                    &splat_base,
+                    tile_ramp.clone(),
+                    global_ramp,
+                )
+            });
+            let mut entity = commands.spawn(Mesh3d(fine.clone()));
+            match splat {
+                Some(m) => {
+                    painted += 1;
+                    entity.insert(MeshMaterial3d(splats.add(m)));
+                }
+                None => {
+                    entity.insert((
+                        MeshMaterial3d(terrain_mat.clone()),
+                        terrain_hms.clone(),
+                        viewer::uber::RoomLighting(tile_ramp),
+                    ));
+                }
+            }
+            entity.insert((
+                Transform::IDENTITY,
+                aabb,
+                bevy::camera::visibility::NoAutoAabb,
+                TerrainTile {
+                    bounds,
+                    fine,
+                    coarse,
+                    using_coarse: false,
+                },
+                // Terrain receives shadows from buildings and
+                // characters but does not cast 2.4M triangles into
+                // every directional shadow cascade.
+                bevy::light::NotShadowCaster,
+            ));
+        }
+        if let Some(parsed) = parsed_area.filter(|p| p.0.area_id == id)
+            && let Some(line) = grass::setup(
+                commands,
+                &install,
+                &parsed.0.area_bytes,
+                &terrain_tiles,
+                room_ramps.outdoor.clone(),
+                materials,
+                images,
+                |path, images| load_terrain_image(&install, path, true, false, images),
+            )
+        {
+            println!("{line}");
+            game.log.push(line);
+        }
+        let line = format!(
+            "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
+            terrain_problems.len(),
+            terrain_started.elapsed().as_secs_f64() * 1000.0
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    {
+        let line = spawn_area_water(
+            commands,
+            &install,
+            parsed_area
+                .as_deref()
+                .map(|p| &*p.0)
+                .filter(|p| p.area_id == id),
+            &id,
+            room_ramps.outdoor.clone(),
+            meshes,
+            materials,
+            images,
+        );
+        if let Some(line) = line {
+            println!("{line}");
+            game.log.push(line);
+        }
+    }
+}
+
 /// What [`show_area`] hands to [`show_area_people`] for the next frame;
 /// `None` when it placed nothing and only the loading screen is to end.
 #[derive(Resource)]
@@ -3027,7 +3083,42 @@ pub(crate) fn show_area_people(
     (spawner_walk, mut look_prefetch): (Option<Res<SpawnerWalk>>, Option<ResMut<LookPrefetch>>),
     mut staged: ResMut<crate::uploads::StagedUploads>,
     drawn: Res<viewer::drawn::DrawnFrames>,
+    (ground, mut splats, parsed_area, room_ramps, global_ramp): (
+        Option<ResMut<AreaGround>>,
+        ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
+        Option<Res<ParsedAreaCache>>,
+        Res<viewer::uber::SwtorRoomRamps>,
+        Res<viewer::uber::SwtorRampTexture>,
+    ),
 ) {
+    // The terrain first, in a frame of its own; the people next frame.
+    if let Some(mut ground) = ground {
+        commands.remove_resource::<AreaGround>();
+        let Some(work) = ground.0.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let before = crate::uploads::Snapshot::take(&meshes, &images);
+        let id = work.id.clone();
+        spawn_area_ground(
+            *work,
+            &mut commands,
+            &mut game,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &mut splats,
+            &room_ramps,
+            &global_ramp,
+            parsed_area.as_deref(),
+        );
+        crate::uploads::stage_new(before, &mut meshes, &mut images, &mut staged);
+        info!(
+            "perf: show_area({id}) frame 2 (terrain, grass, water) took {:.0} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        return;
+    }
     let work = people.0.take();
     commands.remove_resource::<AreaPeople>();
     commands.remove_resource::<PendingAreaBuild>();
@@ -3670,9 +3761,9 @@ pub(crate) fn show_area_people(
         Err(e) => game.log.push(format!("area {id}: stages: {e}")),
     }
     marks.mark("stages");
-    info!("{}", marks.line(&format!("show_area({id}) frame 2")));
+    info!("{}", marks.line(&format!("show_area({id}) frame 3")));
     info!(
-        "perf: show_area({id}) total {:.1} ms over two frames (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
+        "perf: show_area({id}) total {:.1} ms over frames 1 and 3 (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
         frame1_ms + show_started.elapsed().as_secs_f64() * 1000.0,
         models_ms,
         coll_ms,

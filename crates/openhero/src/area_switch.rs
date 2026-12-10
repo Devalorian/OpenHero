@@ -185,6 +185,7 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         crate::area_stream::PendingAreaBuild,
         crate::area_stream::RevealArea,
         crate::area_stream::AreaPeople,
+        crate::area_stream::AreaGround,
         crate::area_stream::AreaChoice,
         crate::grass::GrassField,
     );
