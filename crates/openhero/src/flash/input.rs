@@ -53,14 +53,33 @@ pub(super) fn pointer(
             overlay.last_options = Some(opts);
         }
     }
-    // A cutscene's full-screen overlays go to the HUD's overlay window, as the
-    // game turns them on and off: `onOverlayWindowEnabled(type, priority,
-    // cinematic, fade time, movie)` loads `bwaui_overlay_<movie>` and fades
-    // it in; `onOverlayWindowDisabled(type, fade time, callback)` fades it out.
-    // The window loads a cinematic overlay only once it has heard
-    // `onConversationStart`, which it listens for from its own creation on;
-    // here it is created by its first overlay, mid-conversation, so every
-    // overlay goes as a gameplay one: the same movie, fade and priority.
+    let talk_active = game.talk.is_some();
+    if talk_active || overlay.last_dialog_active {
+        let dialog = build_dialog(&game);
+        if overlay.last_dialog != dialog {
+            overlay.thread.set_dialog(dialog.clone());
+            overlay.last_dialog = dialog;
+        }
+        overlay.last_dialog_active = talk_active;
+    }
+    // A conversation's overlays load as it begins: once the HUD has heard
+    // `onConversationStart`, the overlay window is told every overlay the
+    // conversation can fade to, `initializeOverlayWindow(count, types...,
+    // count, movies...)`, and loads them one after another, so the first
+    // `Fade to Overlay` finds its movie ready.
+    let preload = std::mem::take(&mut game.overlay_preload);
+    if !preload.is_empty() {
+        let count = Value::Number(preload.len() as f64);
+        let mut args = vec![count.clone()];
+        args.extend(preload.iter().map(|o| Value::Number(o.kind as f64)));
+        args.push(count);
+        args.extend(preload.iter().map(|o| Value::String(o.swf.clone())));
+        overlay.thread.invoke("initializeOverlayWindow", args);
+    }
+    // Each `Fade to Overlay` then turns its overlay on, `onOverlayWindowEnabled
+    // (type, priority, cinematic, fade time, movie)`, with the screen's own
+    // priority and cinematic flag; `Fade from Overlay` turns it off,
+    // `onOverlayWindowDisabled(type, fade time, callback)`.
     for request in std::mem::take(&mut game.overlay_requests) {
         let o = &request.overlay;
         if request.on {
@@ -68,8 +87,8 @@ pub(super) fn pointer(
                 "onOverlayWindowEnabled",
                 vec![
                     Value::Number(o.kind as f64),
-                    Value::Number(o.priority.max(1) as f64),
-                    Value::Bool(false),
+                    Value::Number(o.priority as f64),
+                    Value::Bool(o.cinematic),
                     Value::Number(f64::from(request.seconds)),
                     Value::String(o.swf.clone()),
                 ],
@@ -84,15 +103,6 @@ pub(super) fn pointer(
                 ],
             );
         }
-    }
-    let talk_active = game.talk.is_some();
-    if talk_active || overlay.last_dialog_active {
-        let dialog = build_dialog(&game);
-        if overlay.last_dialog != dialog {
-            overlay.thread.set_dialog(dialog.clone());
-            overlay.last_dialog = dialog;
-        }
-        overlay.last_dialog_active = talk_active;
     }
     if overlay.hotkeys_dirty || game.flash_prefs_open || game.menu.open {
         overlay.hotkeys_dirty = false;
