@@ -787,8 +787,12 @@ pub fn film(
     joints: Query<&GlobalTransform>,
 ) {
     let now = time.elapsed_secs();
-    let dt = time.delta_secs().min(0.1);
+    // The same step the actors' cutscene clips take, so they keep time.
+    let dt = time.delta_secs().min(viewer_bodies::CUTSCENE_MAX_STEP);
     let g = &mut *game;
+    if g.talk.is_some() {
+        cutscene.clock += dt;
+    }
     if g.talk.is_none() {
         if cutscene.active {
             restore_cutscene(&mut commands, g, &mut cutscene, &mut music, &mut actors);
@@ -1248,21 +1252,36 @@ pub fn film(
                 if short.is_empty() || fqn.starts_with("unknown:") {
                     return None;
                 }
-                if let Some(ent) = actors
+                // The actor of exactly that name first: by a name that only
+                // contains it, the Knight intro's `rep_dropship` was as often
+                // `repdropship_hidden` (whichever the query met first), and
+                // the flying ship froze or vanished once the hidden one was
+                // dressed. A name that contains it is the fallback (a stage's
+                // own variant, `overseer_harkun_intro` for `overseer_harkun`).
+                let spawner_of = |body: &SkinnedBody| body.spawner.as_deref().map(norm);
+                let exact = actors
                     .iter()
-                    .find(|(_, body, _, _, _)| {
-                        body.spawner
-                            .as_deref()
-                            .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                    })
+                    .find(|(_, body, _, _, _)| spawner_of(body).is_some_and(|s| s == short))
                     .map(|(e, _, _, _, _)| e)
-                {
-                    return Some(ent);
+                    .or_else(|| {
+                        spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s.rsplit('.').next().unwrap_or(s)) == short)
+                            .map(|(_, e)| *e)
+                    });
+                if exact.is_some() {
+                    return exact;
                 }
-                spawned_cast
+                actors
                     .iter()
-                    .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
-                    .map(|(_, e)| *e)
+                    .find(|(_, body, _, _, _)| spawner_of(body).is_some_and(|s| s.contains(&short)))
+                    .map(|(e, _, _, _, _)| e)
+                    .or_else(|| {
+                        spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s).contains(&short))
+                            .map(|(_, e)| *e)
+                    })
             }
         }
     };
@@ -1318,12 +1337,13 @@ pub fn film(
 
     // Events for a cast member that was not dressed yet go first, now that
     // it may be; those still without one wait again.
-    let mut events = {
+    let mut events: Vec<(swtor_world::cutscene::CutsceneEvent, f32)> = {
+        let now = cutscene.clock;
         let mut all = std::mem::take(&mut cutscene.waiting);
-        all.extend(events);
+        all.extend(events.into_iter().map(|e| (e, now)));
         all
     };
-    events.retain(|event| {
+    events.retain(|(event, came)| {
         use swtor_world::cutscene::{ActorTarget, CutsceneEvent};
         let target = match event {
             CutsceneEvent::PlaceActor { target, .. }
@@ -1338,10 +1358,26 @@ pub fn film(
             return true;
         }
         if cutscene.waiting.len() < 128 {
-            cutscene.waiting.push(event.clone());
+            cutscene.waiting.push((event.clone(), *came));
         }
         false
     });
+    // A clip for a cast member dressed after its action came starts as far
+    // in as it would be by now, so a late dropship joins its flight where
+    // the scene is (and lands on the pad) instead of flying it all again,
+    // or sitting still if it came later than the clip.
+    let clock = cutscene.clock;
+    let events: Vec<swtor_world::cutscene::CutsceneEvent> = events
+        .into_iter()
+        .map(|(mut event, came)| {
+            if let swtor_world::cutscene::CutsceneEvent::PlayGesture { play, .. }
+            | swtor_world::cutscene::CutsceneEvent::SetPosture { play, .. } = &mut event
+            {
+                start_late(play, clock - came);
+            }
+            event
+        })
+        .collect();
     // Where each actor was set this frame, the last mark winning: a stage
     // group's default and a timeline's own mark can both come in one frame.
     let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
@@ -2132,4 +2168,64 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
         }
     }
     closed
+}
+
+/// Moves a clip's start on by `late` seconds of the scene, at its own
+/// speed, for an action applied after it came (its actor was dressed late):
+/// the clip then shows where the scene would have it by now. A held frame
+/// stays put; a clip running backwards goes back, not below its start.
+fn start_late(play: &mut swtor_world::cutscene::Playback, late: f32) {
+    if late <= 0.05 || play.freeze {
+        return;
+    }
+    let into = late * play.speed;
+    play.start = if play.backwards {
+        (play.start - into).max(0.0)
+    } else {
+        play.start + into
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::start_late;
+    use swtor_world::cutscene::Playback;
+
+    #[test]
+    fn a_late_clip_starts_as_far_in_as_the_scene_is() {
+        let mut play = Playback {
+            start: 7.0,
+            speed: 0.5,
+            ..Playback::default()
+        };
+        start_late(&mut play, 4.0);
+        assert_eq!(play.start, 9.0, "4 s late at half speed is 2 s further in");
+    }
+
+    #[test]
+    fn on_time_held_and_backwards_clips() {
+        let mut on_time = Playback {
+            start: 1.0,
+            ..Playback::default()
+        };
+        start_late(&mut on_time, 0.0);
+        assert_eq!(on_time.start, 1.0);
+
+        let mut held = Playback {
+            start: 2.0,
+            freeze: true,
+            ..Playback::default()
+        };
+        start_late(&mut held, 5.0);
+        assert_eq!(held.start, 2.0, "a frozen frame is not moved");
+
+        let mut back = Playback {
+            start: 3.0,
+            speed: 1.0,
+            backwards: true,
+            ..Playback::default()
+        };
+        start_late(&mut back, 5.0);
+        assert_eq!(back.start, 0.0, "backwards stops at the clip's start");
+    }
 }
