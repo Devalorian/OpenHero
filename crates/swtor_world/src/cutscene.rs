@@ -1039,6 +1039,10 @@ impl Default for FadeState {
 /// How long a black screen that outlasts its timeout takes to lift.
 const FADE_TIMEOUT_LIFT_SECONDS: f32 = 0.5;
 
+/// How near a hologram's new mark must be to where it stands for a `Set
+/// Mark` to count as re-seating it on its projector (facing kept).
+const HOLOGRAM_RESEAT_METRES: f32 = 0.25;
+
 impl FadeState {
     pub fn start(&mut self, to_black: bool, seconds: f32) {
         self.target = if to_black { 1.0 } else { 0.0 };
@@ -2242,8 +2246,23 @@ impl Director {
             }
             "Set Mark" => {
                 let (stage_name, mark_name) = action.arg.split_once(':')?;
-                let pose = self.stage(stage_name)?.actor_pose(mark_name)?;
+                let mut pose = self.stage(stage_name)?.actor_pose(mark_name)?;
                 let target = self.resolve_target(action.actor);
+                // A hologram set on the projector it already stands on keeps
+                // facing whom it addresses: the mark is the projector's (the
+                // Poison Pit console's `NPC2` faces the console's way, away
+                // from the agent kneeling at it), while Keeper's own mark
+                // (`keeper_start:NPC1`) faces the agent.
+                if self.holograms.contains(&target)
+                    && matches!(target, ActorTarget::PrimaryNpc | ActorTarget::CastNpc(_))
+                {
+                    let before = self.npc_pose_of(Some(&target));
+                    let dx = before.position[0] - pose.position[0];
+                    let dz = before.position[2] - pose.position[2];
+                    if dx * dx + dz * dz < HOLOGRAM_RESEAT_METRES * HOLOGRAM_RESEAT_METRES {
+                        pose.facing = before.facing;
+                    }
+                }
                 match target {
                     ActorTarget::Player => {
                         self.player_pose = pose;
@@ -3839,6 +3858,79 @@ mod tests {
         let shot = dir.shot.expect("a line with no camera gets an auto shot");
         let primary = plain_director(Some("npc.a.primary")).auto_shot("OVER_THE_SHOULDER", false);
         assert_ne!(shot.eye, primary.eye, "the shot is of the second NPC");
+    }
+
+    /// Keeper's reveal in the Agent intro: `Set Mark poison_pit_interior:NPC2`
+    /// re-seats him on the console he already stands on; the console's mark
+    /// faces away from the agent, so the hologram keeps its own facing.
+    #[test]
+    fn a_hologram_re_seated_on_its_projector_keeps_its_facing() {
+        let stage = Stage {
+            marks: vec![
+                // On the primary NPC's spot ([0, 0, 2] m), turned the other way.
+                mark(
+                    "PAD",
+                    Kind::Actor,
+                    [0.0, 0.0, 0.205],
+                    Some([0.0, 270.0, 0.0]),
+                    None,
+                ),
+                mark(
+                    "FAR",
+                    Kind::Actor,
+                    [0.5, 0.0, 0.0],
+                    Some([0.0, 270.0, 0.0]),
+                    None,
+                ),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut dir = plain_director(Some("npc.a.primary"));
+        dir.stages.insert(
+            "stg.pp".into(),
+            WorldStage {
+                fqn: "stg.pp".into(),
+                origin: [0.0; 3],
+                rotation: Quat::IDENTITY,
+                stage,
+            },
+        );
+        let facing_after = |dir: &mut Director, arg: &str| match dir.apply_action(&act(
+            "Set Mark",
+            arg,
+            ACTOR_SPEAKER,
+            "",
+        )) {
+            Some(CutsceneEvent::PlaceActor { pose, .. }) => pose.facing,
+            other => panic!("expected a placement, got {other:?}"),
+        };
+        let mark_facing = dir
+            .stage("stg.pp")
+            .unwrap()
+            .actor_pose("PAD")
+            .unwrap()
+            .facing;
+        assert!(
+            mark_facing[2] > 0.9,
+            "the pad's mark faces +Z: {mark_facing:?}"
+        );
+
+        // Not a hologram: the mark's facing.
+        let solid = facing_after(&mut dir, "stg.pp:PAD");
+        assert!(solid[2] > 0.9);
+
+        dir.npc_pose.facing = [0.0, 0.0, -1.0];
+        dir.set_hologram(&ActorTarget::PrimaryNpc, true);
+        let kept = facing_after(&mut dir, "stg.pp:PAD");
+        assert!(
+            kept[2] < -0.9,
+            "re-seated hologram keeps facing -Z: {kept:?}"
+        );
+
+        // Moved elsewhere, it takes the mark's facing.
+        let moved = facing_after(&mut dir, "stg.pp:FAR");
+        assert!(moved[2] > 0.9);
     }
 
     #[test]
