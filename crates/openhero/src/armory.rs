@@ -1297,16 +1297,14 @@ pub(crate) fn prepare_arm(
         attitudes: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
-    // any options screen is opened.
-    let armed = armory.player_kit(&install, class, &discipline, armory.practice.level);
+    // any options screen is opened. An area arms the player at the
+    // character's own level (`arm`), so that kit is the one read when the
+    // loading screen says the level: read there, it was 0.7-1 s of the
+    // loading screen's frame.
+    let level = player_level.unwrap_or(armory.practice.level);
+    let armed = armory.player_kit(&install, class, &discipline, level);
     marks.mark("player kit");
-    // The kit at the character's own level, which an area arms the player
-    // with (`arm`): built there, it was 0.7-1 s of the loading screen's
-    // frame.
-    if let Some(level) = player_level.filter(|level| *level != armory.practice.level) {
-        let _ = armory.player_kit(&install, class, &discipline, level);
-    }
-    marks.mark("player kit at the character's level");
+
     // Each ability's sounds, from its effect scripts. Reading the sound files
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
