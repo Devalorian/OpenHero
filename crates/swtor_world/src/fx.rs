@@ -1052,9 +1052,7 @@ impl ResolvedFx {
                 "@fxtintcolor"
                 | "@tintcolor"
                 | "@color"
-                | "color"
                 | "@fxcolor"
-                | "weaponcolor"
                 | "@weaponcolor"
                 | "@fxdiffusecolorfloor"
                 | "@fxdiffusecolorwall" => {
@@ -1369,13 +1367,17 @@ impl ResolvedFx {
                         }
                     }
                 }
-                ImplicitVar::PrimaryMeleeData
-                | ImplicitVar::SecondaryMeleeData
-                | ImplicitVar::PrimaryRangedData
-                | ImplicitVar::SecondaryRangedData => {
-                    if let Some(col) = weapon_color {
-                        resolved_params.push((name.clone(), col.to_string()));
-                    }
+                // The weapon's color name, in the upper case the effects
+                // test (`WEAPONCOLOR=RED`). Effects also hold a variant for a
+                // weapon with no color, which tests for an empty value, so a
+                // value is always passed. OpenHero knows only the lightsaber
+                // blade's color, so a ranged weapon passes the empty value.
+                ImplicitVar::PrimaryMeleeData | ImplicitVar::SecondaryMeleeData => {
+                    let col = weapon_color.map(str::to_ascii_uppercase).unwrap_or_default();
+                    resolved_params.push((name.clone(), col));
+                }
+                ImplicitVar::PrimaryRangedData | ImplicitVar::SecondaryRangedData => {
+                    resolved_params.push((name.clone(), String::new()));
                 }
                 ImplicitVar::ResultNumber => {
                     if let Some(rn) = result_number {

@@ -30,7 +30,27 @@ fn main() {
     }
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
-    let Some(base) = swtor_world::fx::resolve(&install, &name, false) else {
+    // A path to a loose `.fxspec` file on disk is read from there; the files
+    // it names are still read from the install.
+    let disk = std::path::Path::new(&name)
+        .is_file()
+        .then(|| std::fs::read(&name).ok())
+        .flatten();
+    let resolved = match &disk {
+        Some(bytes) => swtor_world::fx::resolve_with_default(
+            "loose/effect",
+            swtor_world::fx::AttachTarget::Caster,
+            |path| {
+                if path.ends_with("loose/effect.fxspec") {
+                    Some(bytes.clone())
+                } else {
+                    install.read(path).and_then(Result::ok).map(|c| c.into_owned())
+                }
+            },
+        ),
+        None => swtor_world::fx::resolve(&install, &name, false),
+    };
+    let Some(base) = resolved else {
         let path = fmt_swtor::fxspec::normalize_fx_path(
             &format!("{}.fxspec", name.trim_end_matches(".fxspec")),
             "/resources/art/fx/fxspec",

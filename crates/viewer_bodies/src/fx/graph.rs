@@ -779,6 +779,66 @@ pub fn step_fx_instances(
                 });
             }
         }
+        if !inst.implicit_applied && !inst.spec.implicit_bindings.is_empty() {
+            inst.implicit_applied = true;
+            let live_dist = {
+                let c_pos = bodies
+                    .iter()
+                    .find(|(_, b, _, _)| b.0 == inst.caster)
+                    .map(|(_, _, _, xf)| xf.translation());
+                let t_pos = inst.target.and_then(|tid| {
+                    bodies
+                        .iter()
+                        .find(|(_, b, _, _)| b.0 == tid)
+                        .map(|(_, _, _, xf)| xf.translation())
+                });
+                match (c_pos, t_pos) {
+                    (Some(a), Some(b)) => Some(a.distance(b)),
+                    _ => None,
+                }
+            };
+            let live_travel = inst
+                .spec
+                .dynamic_travel_speed
+                .filter(|&spd| spd > 0.01)
+                .and_then(|spd| live_dist.map(|d| (d / spd).clamp(0.08, 2.0)))
+                .or(inst.spec.fallback_travel_time);
+            let live_range_he = live_dist.map(|d| d / 10.0);
+            let live_color = bodies
+                .iter()
+                .find(|(_, b, _, _)| b.0 == inst.owner_caster)
+                .and_then(|(body_ent, _, _, _)| {
+                    children
+                        .iter_descendants(body_ent)
+                        .find_map(|c| blades.get(c).ok().map(|sb| classify_weapon_color(sb.color)))
+                });
+            let bindings = inst.spec.implicit_bindings.clone();
+            let prev_delay = inst.spec.instance_start_delay;
+            let prev_timeout = inst.spec.master_timeout;
+            Arc::make_mut(&mut inst.spec).apply_implicit_bindings(
+                &bindings,
+                live_travel,
+                live_range_he,
+                live_color,
+            );
+            let new_delay = inst.spec.instance_start_delay.max(0.0);
+            if (new_delay - prev_delay).abs() > 1e-4 {
+                inst.start_delay = new_delay;
+                if new_delay > inst.age {
+                    inst.started = false;
+                    inst.events.clear();
+                }
+            }
+            if (inst.spec.master_timeout - prev_timeout).abs() > 1e-4
+                && inst.spec.master_timeout > 0.0
+            {
+                let mut new_max = inst.start_delay + inst.spec.master_timeout.clamp(0.5, 6.0);
+                if let Some(stop_after) = inst.spec.stop_after {
+                    new_max = new_max.min(stop_after.max(inst.start_delay + 0.05));
+                }
+                inst.max_age = new_max;
+            }
+        }
         if !inst.sounds_fired && !inst.spec.sounds.is_empty() {
             inst.sounds_fired = true;
             for snd in &inst.spec.sounds {
@@ -853,66 +913,6 @@ pub fn step_fx_instances(
             if sound_queue.0.len() > 64 {
                 let drain_n = sound_queue.0.len() - 64;
                 sound_queue.0.drain(0..drain_n);
-            }
-        }
-        if !inst.implicit_applied && !inst.spec.implicit_bindings.is_empty() {
-            inst.implicit_applied = true;
-            let live_dist = {
-                let c_pos = bodies
-                    .iter()
-                    .find(|(_, b, _, _)| b.0 == inst.caster)
-                    .map(|(_, _, _, xf)| xf.translation());
-                let t_pos = inst.target.and_then(|tid| {
-                    bodies
-                        .iter()
-                        .find(|(_, b, _, _)| b.0 == tid)
-                        .map(|(_, _, _, xf)| xf.translation())
-                });
-                match (c_pos, t_pos) {
-                    (Some(a), Some(b)) => Some(a.distance(b)),
-                    _ => None,
-                }
-            };
-            let live_travel = inst
-                .spec
-                .dynamic_travel_speed
-                .filter(|&spd| spd > 0.01)
-                .and_then(|spd| live_dist.map(|d| (d / spd).clamp(0.08, 2.0)))
-                .or(inst.spec.fallback_travel_time);
-            let live_range_he = live_dist.map(|d| d / 10.0);
-            let live_color = bodies
-                .iter()
-                .find(|(_, b, _, _)| b.0 == inst.owner_caster)
-                .and_then(|(body_ent, _, _, _)| {
-                    children
-                        .iter_descendants(body_ent)
-                        .find_map(|c| blades.get(c).ok().map(|sb| classify_weapon_color(sb.color)))
-                });
-            let bindings = inst.spec.implicit_bindings.clone();
-            let prev_delay = inst.spec.instance_start_delay;
-            let prev_timeout = inst.spec.master_timeout;
-            Arc::make_mut(&mut inst.spec).apply_implicit_bindings(
-                &bindings,
-                live_travel,
-                live_range_he,
-                live_color,
-            );
-            let new_delay = inst.spec.instance_start_delay.max(0.0);
-            if (new_delay - prev_delay).abs() > 1e-4 {
-                inst.start_delay = new_delay;
-                if new_delay > inst.age {
-                    inst.started = false;
-                    inst.events.clear();
-                }
-            }
-            if (inst.spec.master_timeout - prev_timeout).abs() > 1e-4
-                && inst.spec.master_timeout > 0.0
-            {
-                let mut new_max = inst.start_delay + inst.spec.master_timeout.clamp(0.5, 6.0);
-                if let Some(stop_after) = inst.spec.stop_after {
-                    new_max = new_max.min(stop_after.max(inst.start_delay + 0.05));
-                }
-                inst.max_age = new_max;
             }
         }
         if !inst.started {
