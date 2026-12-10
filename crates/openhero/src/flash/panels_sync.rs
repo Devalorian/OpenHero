@@ -420,9 +420,13 @@ pub(super) fn sync_panels(
     taxis: Option<Res<crate::taxi::Taxis>>,
     givers: Option<Res<crate::map_givers::MissionGivers>>,
     mut icons_task: Local<Option<bevy::tasks::Task<inventory_ui::GearIcons>>>,
+    mut npc_icons: Local<(Option<u64>, Vec<super::panel_data::MapMarker>)>,
 ) {
+
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
+    // Which part of a slow sync took the time (`OPENHERO_HITCHES=1`).
+    let mut marks = SyncMarks(crate::armory::Marks::new());
     // Seed the starter gear as soon as the install and catalog can answer, so
     // the first panel that opens already finds its data. This runs while the
     // HUD is still loading; the gear icons are resolved once, on a worker
@@ -498,6 +502,7 @@ pub(super) fn sync_panels(
         overlay.inventory_init_sent = true;
     }
 
+    marks.0.mark("seed and init");
     // 2. Mission Tracker & Mission Log from real `g.world.quests` + `QuestIndex`.
     let missions_hash = {
         use std::hash::{Hash, Hasher};
@@ -632,6 +637,7 @@ pub(super) fn sync_panels(
         }
     }
 
+    marks.0.mark("missions");
     // 3. World Map & Minimap: area metadata, player coordinates, and radar bitmap.
     let (wanted_area_name, wanted_area_id) = match area.as_deref() {
         Some(a) => (a.area.name.as_str(), a.id.as_str()),
@@ -845,6 +851,7 @@ pub(super) fn sync_panels(
         }
     }
 
+    marks.0.mark("map");
     // The HUD's minimap (`Map`, `img://rtt_minimap`): the engine draws the
     // map around the player at the HUD's zoom, north up, and tells the HUD
     // the world rectangle it drew, so the HUD's arrow and icons sit on it.
@@ -899,6 +906,7 @@ pub(super) fn sync_panels(
         );
     }
 
+    marks.0.mark("minimap");
     // 4. Character Sheet summary tooltips from live sim stats & equipped gear.
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
@@ -1075,6 +1083,7 @@ pub(super) fn sync_panels(
         }
     }
 
+    marks.0.mark("sheet and replay");
     // 6. Disciplines, Abilities tab data, and Codex data backed by the install's records.
     if overlay.last_discipline_loadout != Some(game.menu.gameplay.loadout) {
         overlay.last_discipline_loadout = Some(game.menu.gameplay.loadout);
@@ -1100,6 +1109,7 @@ pub(super) fn sync_panels(
         overlay.thread.invoke("onCodexLoaded", Vec::new());
     }
 
+    marks.0.mark("disciplines and codex");
     // 7. The area map's and minimap's icons: the area's notes on the page
     // the player is on, the held missions' notes and the NPCs they send
     // the player to (`map_markers`).
@@ -1153,7 +1163,26 @@ pub(super) fn sync_panels(
             knows_taxi: &knows_taxi,
             class: origin.as_deref().map(swtor_world::map_notes::class_folder),
         };
-        let (world, mini) = map_markers::collect(&live);
+        // The NPCs' icons, worked out again only when what decides them
+        // changed: the mission log (`missions_hash`), what NPCs offer, who
+        // is phased out, and the level.
+        let npc_key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            missions_hash.hash(&mut h);
+            level.hash(&mut h);
+            givers.as_deref().map(|g| g.generation()).hash(&mut h);
+            live.missions.is_some().hash(&mut h);
+            game.npcs.len().hash(&mut h);
+            for npc in &game.npcs {
+                npc.phased_out.hash(&mut h);
+            }
+            h.finish()
+        };
+        if npc_icons.0 != Some(npc_key) {
+            npc_icons.1 = map_markers::npc_markers(&live);
+            npc_icons.0 = Some(npc_key);
+        }
+        let (world, mini) = map_markers::collect_with_npcs(&live, &npc_icons.1);
         // Each note's label (`getsMapNoteText`): a taxi pad's terminal name,
         // else the note's own text (an area label's name).
         let note_labels: Vec<(u32, String)> = notes
@@ -1211,5 +1240,17 @@ pub(super) fn sync_panels(
     // The panel events waited for their data. They go out in the same batch
     // the HUD drains before it ticks, so the window's first drawn frame
     // already holds it.
+    marks.0.mark("map markers");
     overlay.flush_panel_events();
+}
+
+/// `sync_panels`' section timings, said when a sync was slow.
+struct SyncMarks(crate::armory::Marks);
+
+impl Drop for SyncMarks {
+    fn drop(&mut self) {
+        if viewer_bodies::hitch_log() && self.0.started.elapsed().as_secs_f64() > 0.012 {
+            eprintln!("{}", self.0.line("flash::sync_panels"));
+        }
+    }
 }
