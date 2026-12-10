@@ -476,6 +476,8 @@ fn main() {
             .in_set(Stage::World),
     )
     .add_systems(Last, log_hitches.run_if(viewer_bodies::hitch_log))
+    .add_systems(Last, perf::record_frame_times.run_if(perf::frame_log_path_set))
+    .add_systems(Last, perf::log_shadow_casters.run_if(fps_log_enabled))
     .add_systems(First, stage_mark_start.run_if(fps_log_enabled))
     .add_systems(
         Update,
