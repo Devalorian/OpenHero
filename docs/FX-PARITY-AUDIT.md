@@ -240,9 +240,25 @@ So the effects that cannot end themselves last exactly as long as the appearance
 - Which four caster events end an appearance's effects at once. Interruption, death, stuns and knockbacks are likely, but this is inferred.
 - What two special trigger kinds do, which end their appearance right after it runs.
 - At the end, the client sweeps only the steps of the appearance that actually ran. This is inferred from how the steps are marked.
-- Whether particles that are already alive keep drawing after their effect is removed.
 - Effects played by other callers, such as cutscenes, placeables and weapons, were not traced. That all 13,897 effects that cannot end themselves are played through appearances is inferred.
-- Whether an emitter, model, projector, light or lightning node ever stops itself, for example an emitter after its last particle. These node classes were not read.
+- Whether removing an effect really removes its live particles on the next frame. The removal was followed to the scene's removal step, and no wait for live particles was seen there. That step was not read to its end.
+
+**Stopping an emitter (observed).** An emitter's `_fxHowToStop` field takes one of three values, `NORMAL`, `FADEOUT` or `HIDE`. The default is `NORMAL`.
+
+- With `NORMAL` or `FADEOUT`, stopping the emitter pauses it. A paused emitter spawns no new particles, and its live particles live out their lifespans. The client treats `FADEOUT` the same way as `NORMAL` here.
+- With `HIDE`, stopping the emitter also removes its particles at once.
+
+**Removing an effect (observed, with one inference).** When an effect is removed, each of its nodes hands its scene object to a removal list. The client empties that list once per frame and removes every object on it. So the live particles of a removed effect disappear on the next frame. This last step is inferred, because the scene's removal step was not read to its end.
+
+**Nodes that stop themselves (observed).** The client was searched for every place that raises a node event.
+
+- A transformer node stops itself when its transform finishes.
+- A transform arc node and a model fader node raise their stop event when their arc or their fade finishes. They do not run their stop step, so only the listeners of that event react.
+- A model node with `FadeOutOnFxStop` fades out when it stops. It does not stop itself.
+- Emitter, model, light, projector, lightning, sound, 3D sound, follower, attacher and event nodes never stop themselves. They stop only through their stop triggers, or when the effect is removed.
+- Group and master timeouts raise the timeout event, and fire rates raise the tick event, as described above.
+
+The numbers of the transform and model fader events are inferred from the order of the client's trigger names. The start, stop, timeout and tick event numbers are observed.
 
 ### Unknown 6
 

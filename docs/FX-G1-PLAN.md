@@ -2,12 +2,14 @@
 
 Item G1 replaces OpenHero's guessed effect and node lifetimes with the rules the client follows. The rules are recorded in `FX-PARITY-AUDIT.md`, under unknown 5. This plan lists what changes, in what order, and what must be checked before the change is handed over.
 
-## 1. Two questions to answer first
+## 1. The two questions, now answered
 
-The change cannot be finished safely until these two questions are answered. Both are about the client, so both are research in the client binary.
+Both questions were answered in the client. The answers are recorded in the audit.
 
-1. **Do live particles keep drawing after their effect is removed?** The client removes most effects at the moment their appearance ends. A hit appearance usually has no caster animation and no projectile, so its effects are removed as soon as its steps have run. If live particles vanished with the effect, hit sparks would never be seen. So the client probably lets live particles finish, but this is inferred. The answer decides what OpenHero does when it removes an effect.
-2. **Does any node class stop itself?** OpenHero currently ends models, emitters, projectors and lights after their authored duration, or after their particle lifespan for emitters. Whether the client does the same for any of them was not read. Lightning nodes are also unread. Each node class must be checked, because removing a real rule would leave nodes running forever.
+1. **Live particles after a removal.** Removing an effect removes its particles on the next frame. This is inferred, because one step of the removal was not read to its end. Stopping an emitter is different. A `NORMAL` or `FADEOUT` emitter stops spawning, and its live particles finish their lifespans. A `HIDE` emitter loses its particles at once.
+2. **Nodes that stop themselves.** Only the transformer stops itself, when its transform finishes. The transform arc and the model fader raise their stop event when they finish, without stopping. Every other node class stops only through its stop trigger.
+
+The first answer raises a new check. A hit appearance usually has no caster animation and no projectile, so its effects end as soon as its steps run. A hit effect without a master timeout would then be removed, with its particles, right after it starts. Before step 2 is built, a census must count how many hit effects have no master timeout. If many do, something keeps them alive that this research has not found, and that must be found first.
 
 ## 2. The rules to implement
 
@@ -15,7 +17,10 @@ These rules come from the audit. Each one is observed in the client unless it is
 
 **Nodes.**
 
-- A node stops only through its stop trigger (`_fxWhenToStop`, `_fxStopFxName` and `_fxStopDelay`), unless question 2 finds a class that stops itself.
+- A node stops only through its stop trigger (`_fxWhenToStop`, `_fxStopFxName` and `_fxStopDelay`). The one exception is the transformer, which also stops itself when its transform finishes.
+- A transform arc and a model fader raise their stop event when they finish, without stopping.
+- Stopping a `NORMAL` or `FADEOUT` emitter stops its spawning, and its live particles finish their lifespans. Stopping a `HIDE` emitter removes its particles at once.
+- Removing an effect removes all its nodes and their particles on the next frame. The particle part is inferred.
 - Starting and stopping use the same delay rule. A delay above zero waits that long. Otherwise the action happens at once.
 
 **Groups.**
@@ -54,7 +59,7 @@ Each step builds and runs on its own, so a mistake can be found at the step that
    - the end of a cast or channel, with its success or failure;
    - the arrival of each projectile, with the 1-second wait after it.
 4. **Master and group rules.** The effect graph follows the master and group rules in section 2. A group timeout no longer stops the group. A stopped master is destroyed after 5 seconds instead of 1.5 seconds.
-5. **Node rules.** The guessed node lifetimes are removed, by the answer to question 2.
+5. **Node rules.** The guessed node lifetimes are removed. The transformer's self-stop and the finish events of the transform arc and the model fader are kept or added. `FADEOUT` emitters are stopped like `NORMAL` emitters.
 6. **`StopFX`.** The script's `StopFX` command removes the effect stored under its handle at once, at the time of its step. It replaces the current timed stop.
 7. **Sound guard.** The guard that keeps guessed lifetimes from cutting looping sounds is removed, because no guessed lifetime remains.
 
