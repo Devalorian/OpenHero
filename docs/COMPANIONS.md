@@ -374,7 +374,7 @@ One ability's numbers show the scale. `abl.companion.weapon_set.sniper_rifle.dps
 
 The three stat package fields hold one value each across all 180 rows. The tank field holds `7574066a18e88a66`. The damage field and the heal field both hold `0c110bf7d7500853`.
 
-Neither id is in the install's name index, and neither opens through `tor gom --show`, so the catalog cannot read the records they point at. They are not the standard combat tables, because `cbtStandardDamageInfo` and `cbtStandardHealingInfo` are prototypes with ids of their own.
+Neither id opens through `tor gom --show`, and neither appears among the named companion or combat records, so the catalog cannot read the records they point at. They are not the standard combat tables, because `cbtStandardDamageInfo` and `cbtStandardHealingInfo` are prototypes with ids of their own.
 
 What the ids say structurally is that the numbers are global. Every companion shares one tank stat package, and both the damage and heal roles share one package. The rest of the companion row varies per companion, and these three fields do not.
 
