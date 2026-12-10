@@ -971,7 +971,23 @@ pub(crate) struct AreaGeometry {
     pub(crate) placeables: Option<(Vec<viewer::model::Placed>, Vec<String>)>,
     /// Each unique model's meshes, by the model's address.
     pub(crate) submeshes: std::collections::HashMap<usize, Vec<viewer::model::ModelMesh>>,
+    /// The area's spawners and its placeables' records, read here so the
+    /// arrival's frame does not read them again.
+    pub(crate) spawners: Option<Vec<viewer::model::Spawner>>,
+    pub(crate) infos: Option<Vec<swtor_world::placeables::PlaceableInfo>>,
+    /// The area's `.hms` terrain tiles, decoded.
+    pub(crate) terrain: Option<TerrainTiles>,
 }
+
+/// What `swtor_world::terrain::area_tiles_from` reads.
+pub(crate) type TerrainTiles = Result<
+    (
+        fmt_swtor::area::Area,
+        Vec<swtor_world::terrain::PlacedTile>,
+        Vec<String>,
+    ),
+    String,
+>;
 
 #[derive(Resource)]
 pub(crate) struct AreaGeometryBuild(pub(crate) bevy::tasks::Task<AreaGeometry>);
@@ -986,6 +1002,8 @@ fn build_area_geometry(
     let spawners = swtor_world::spawners::area_spawners_from(parsed).1;
     let source = swtor_world::catalog::InstallSource { catalog, install };
     let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
+    let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
+    let terrain = swtor_world::terrain::area_tiles_from(parsed);
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
         .as_ref()
@@ -1037,6 +1055,9 @@ fn build_area_geometry(
         models: Some(models),
         placeables: Some(placeables),
         submeshes,
+        spawners: Some(spawners),
+        infos: Some(infos),
+        terrain: Some(terrain),
     }
 }
 
