@@ -9,7 +9,17 @@ Both questions were answered in the client. The answers are recorded in the audi
 1. **Live particles after a removal.** Removing an effect removes its particles on the next frame. This is inferred, because one step of the removal was not read to its end. Stopping an emitter is different. A `NORMAL` or `FADEOUT` emitter stops spawning, and its live particles finish their lifespans. A `HIDE` emitter loses its particles at once.
 2. **Nodes that stop themselves.** Only the transformer stops itself, when its transform finishes. The transform arc and the model fader raise their stop event when they finish, without stopping. Every other node class stops only through its stop trigger.
 
-The first answer raised a check, and a census ran. 11,660 of the 20,655 appearance scripts wait on neither a caster animation nor a projectile. These scripts play 6,753 effects without a master timeout, and 4,236 of those effects loop. Most of the scripts are buffs, debuffs, loops, ticks, passives, stuns and shields. The client keeps them alive through a third holder: a lasting effect holds its `OnApply` appearance until the effect is removed. One count is still missing. The census does not know which trigger each ability gives each script, so it cannot yet say how many untimed effects sit in appearances that nothing holds. That count comes before step 2.
+The first answer raised a check, and a census ran. 11,660 of the 20,655 appearance scripts wait on neither a caster animation nor a projectile. These scripts play 6,753 effects without a master timeout, and 4,236 of those effects loop. Most of the scripts are buffs, debuffs, loops, ticks, passives, stuns and shields. The client keeps them alive through a third holder: a lasting effect holds its `OnApply` appearance until the effect is removed. A second census pass read the trigger above each script in all 144,065 ability records and 108,717 effect records. It sorted the untimed effects in scripts that wait on nothing by the strongest holder their script has:
+
+| Where the script is named | Looping | Not looping |
+| --- | --- | --- |
+| An effect's appearance list, with the `OnApply` flag (held by a buff or debuff) | 3,127 | 1,469 |
+| Only an ability's activation | 206 | 198 |
+| Only a sub-effect trigger, or an appearance list without the `OnApply` flag | 135 | 279 |
+| Only an effect record, outside any trigger | 14 | 18 |
+| No ability or effect names it | 687 | 472 |
+
+So the buff hold explains about 70% of these effects. 404 effects sit in appearances that only an ability's activation plays, and nothing found so far holds them. 1,159 effects sit in scripts that no ability or effect names; other callers, such as NPC, cutscene and placeable scripts, may play them. The table covers 6,605 of the 6,753 effects; the other 148 did not match a row of the tool's output and were not traced.
 
 ## 2. The rules to implement
 
@@ -53,7 +63,7 @@ These rules come from the audit. Each one is observed in the client unless it is
 
 Each step builds and runs on its own, so a mistake can be found at the step that made it.
 
-1. **Appearance data.** The ability script mapper records, for each appearance script, whether it plays a caster animation and whether it launches a projectile. The armory stores this with the ability's resolved effects for its use and its hit.
+1. **Appearance data.** The ability script mapper records, for each appearance script, whether it plays a caster animation and whether it launches a projectile. The armory stores this with the ability's resolved effects for its use and its hit. The ability reader now also records where each script is named: the ability's activation, a sub-effect and its triggers, or an effect's appearance list with its `OnApply` flag (done).
 2. **Appearance runtime.** A new appearance record is kept for each effect cue. It holds the caster, the ability, the effects it started, and what it waits on. The effect graph removes an effect when its appearance ends, by the rules in section 2.
 3. **Appearance end signals.** OpenHero's game already raises events for a broken cast, an interruption and a death. The plan adds these signals:
    - the end of the caster's ability animation, from the body animation player;
