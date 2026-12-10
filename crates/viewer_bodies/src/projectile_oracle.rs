@@ -64,6 +64,8 @@ pub struct ProjectileOracle {
     pub pending_events: Vec<ProjectileTriggerEvent>,
     /// Impact (`Collide` or `Timeout`) events queued for UI/combat-text consumers.
     pub recent_impacts: Vec<ProjectileTriggerEvent>,
+    /// The same events, kept for the appearance script runner.
+    pub script_events: Vec<ProjectileTriggerEvent>,
 }
 
 impl ProjectileOracle {
@@ -214,7 +216,13 @@ impl ProjectileOracle {
 
     /// Drains all lifecycle events produced since the last call.
     pub fn drain_events(&mut self) -> Vec<ProjectileTriggerEvent> {
+        self.script_events.extend(self.pending_events.iter().cloned());
         std::mem::take(&mut self.pending_events)
+    }
+
+    /// Drains the events the appearance script runner has not seen yet.
+    pub fn drain_script_events(&mut self) -> Vec<ProjectileTriggerEvent> {
+        std::mem::take(&mut self.script_events)
     }
 
     /// Drains all projectile impact (`Collide` / `Timeout`) events for UI consumers.

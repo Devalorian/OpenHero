@@ -44,8 +44,15 @@ fn main() {
     let name = std::env::args().nth(1).expect("usage: gom_dump <name>");
     let root = tor_vfs::Install::find().expect("no install");
     let install = tor_vfs::Install::open(&root).expect("open install");
-    let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
-    let fields = catalog.fields_by_name(&install, &name).expect("record");
+    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+    // A name, or a record id in hex (`0x…`).
+    let fields = match name.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()) {
+        Some(id) => {
+            let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+            catalog.fields_and_name_by_id(&install, id).expect("record").1
+        }
+        None => catalog.fields_by_name(&install, &name).expect("record"),
+    };
     let mut out = String::new();
     for f in &fields.fields {
         out.push_str(&format!("{:#x} = ", f.id));

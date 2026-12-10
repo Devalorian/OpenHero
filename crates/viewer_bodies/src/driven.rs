@@ -25,6 +25,13 @@ use super::AnimationSet;
 /// new one, in seconds.
 const STANCE_FADE: f32 = 0.3;
 
+/// The built-in animation note at the start of a clip.
+pub const NOTE_BEGIN: u32 = 0;
+/// The built-in animation note at the end of a clip.
+pub const NOTE_END: u32 = 1;
+/// The built-in animation note when a clip blends out.
+pub const NOTE_BLEND_OUT: u32 = 2;
+
 /// A clip loaded for one skeleton, with the joint each of its bones drives.
 pub struct Loaded {
     pub clip: Jba,
@@ -1258,20 +1265,42 @@ impl Driven {
             self.prev_upper_event = None;
             return out;
         };
+        // Besides the clip's own events, a layer reports the built-in notes:
+        // 0 when a clip starts, and 1 (end) and 2 (blend-out) when a clip
+        // that does not loop reaches its end or is replaced before it. The
+        // time of the blend-out note is not known, so it comes with the end
+        // (inferred). A slot whose time is infinite has reported its end.
         let mut check = |play: Option<&swtor_world::driver::Play>,
                          prev_slot: &mut Option<(String, f32)>| {
             let Some(play) = play else {
+                if prev_slot.as_ref().is_some_and(|(_, t)| t.is_finite()) {
+                    out.extend([NOTE_END, NOTE_BLEND_OUT]);
+                }
                 *prev_slot = None;
                 return;
             };
             let prev_t = match prev_slot {
                 Some((prev_clip, t)) if prev_clip == &play.clip => *t,
-                _ => -0.001,
+                _ => {
+                    if prev_slot.as_ref().is_some_and(|(_, t)| t.is_finite()) {
+                        out.extend([NOTE_END, NOTE_BLEND_OUT]);
+                    }
+                    out.push(NOTE_BEGIN);
+                    -0.001
+                }
             };
+            let mut ended = !prev_t.is_finite();
             if let Some(loaded) = bank.clip(install, &set.folder, &set.skeleton, &play.clip) {
-                out.extend(loaded.events_between(prev_t, play.time, play.looped));
+                if prev_t.is_finite() {
+                    out.extend(loaded.events_between(prev_t, play.time, play.looped));
+                }
+                if !play.looped && !ended && play.time >= loaded.clip.length - 1e-3 {
+                    out.extend([NOTE_END, NOTE_BLEND_OUT]);
+                    ended = true;
+                }
             }
-            *prev_slot = Some((play.clip.clone(), play.time));
+            let t = if ended { f32::INFINITY } else { play.time };
+            *prev_slot = Some((play.clip.clone(), t));
         };
         check(pose.full.as_ref(), &mut self.prev_full_event);
         check(pose.upper.as_ref(), &mut self.prev_upper_event);

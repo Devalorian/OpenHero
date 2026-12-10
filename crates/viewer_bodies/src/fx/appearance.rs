@@ -76,7 +76,7 @@ pub fn caster_action_playing(caster: EntityId) -> bool {
         .is_some_and(|m| m.contains_key(&caster))
 }
 
-fn caster_action(caster: EntityId) -> Option<AbilityId> {
+pub(super) fn caster_action(caster: EntityId) -> Option<AbilityId> {
     PLAYING
         .lock()
         .unwrap()
@@ -119,6 +119,11 @@ pub(super) struct Appearance {
 pub struct FxAppearances {
     next: u64,
     pub(super) map: HashMap<u64, Appearance>,
+    /// Appearances that ended since the script runner last looked, with
+    /// whether they ended at once.
+    pub(super) just_ended: Vec<(u64, bool)>,
+    /// Appearances begun this frame by the script runner.
+    pub(super) fresh: Vec<u64>,
 }
 
 impl FxAppearances {
@@ -171,6 +176,26 @@ impl FxAppearances {
                 ended: false,
             },
         );
+        key
+    }
+
+    /// Starts the appearance of one script run. A run launches its own
+    /// projectiles, so its projectile hold waits for their arrival whether
+    /// the run started on a use or on a hit.
+    pub(super) fn begin_script(
+        &mut self,
+        now: f32,
+        cue: &FxCue,
+        hold: AppearanceHold,
+        debuff: Option<AbilityId>,
+    ) -> u64 {
+        let key = self.begin(now, cue, hold, debuff);
+        if hold.projectile
+            && let Some(a) = self.map.get_mut(&key)
+        {
+            a.projectile = Hold::Until(now + PROJECTILE_FALLBACK);
+            a.on_hit = false;
+        }
         key
     }
 
@@ -305,12 +330,16 @@ pub fn end_appearances(
             appearances.arrived(now, key);
         }
     }
-    let unstarted: std::collections::HashSet<u64> = instances
+    let mut unstarted: std::collections::HashSet<u64> = instances
         .iter()
         .filter(|(_, i)| !i.started)
         .filter_map(|(_, i)| i.appearance)
         .collect();
+    // An appearance whose script was started this frame has not had a chance
+    // to spawn its effects yet.
+    unstarted.extend(appearances.fresh.drain(..));
     let ended = appearances.update(now, game.as_deref(), &unstarted);
+    appearances.just_ended.extend(ended.iter().copied());
     if !ended.is_empty() {
         let ended: HashMap<u64, bool> = ended.into_iter().collect();
         for (ent, mut inst) in &mut instances {
@@ -381,6 +410,7 @@ mod tests {
             ability: AbilityId(9001),
             on_hit,
             ground_pos: None,
+            result: None,
         }
     }
 

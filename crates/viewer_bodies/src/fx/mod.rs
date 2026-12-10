@@ -12,6 +12,7 @@ mod materials;
 mod particles;
 mod projectors_lights;
 mod registry;
+mod script;
 mod spawn_nodes;
 mod step;
 
@@ -36,14 +37,15 @@ pub use particles::{
 };
 pub use registry::{
     ActiveShake, AttenuatedSoundEvent, FxAreaWind, FxCameraShake, FxCue, FxCues, FxSoundQueue,
-    FxStops, apply_camera_shake, set_ability_buff_duration, set_ability_cast, set_ability_channel,
-    set_ability_fx,
+    FxStops, apply_camera_shake, push_body_notes, set_ability_buff_duration, set_ability_cast,
+    set_ability_channel, set_ability_fx, set_ability_scripts,
 };
+pub use script::{FxScripts, step_scripts};
 pub use step::step_fx;
 
 // Internal cross-submodule re-exports (not part of the public crate API).
 use attach::*;
-use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_sub_fx_instance};
+use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_cue_effect, spawn_sub_fx_instance};
 use lightning::{spawn_lightning_node, step_lightning_node};
 use materials::{
     BillboardMat, curve_to_four_hue_stops, curve_to_three_hue_stops, flipbook_uv,
@@ -54,5 +56,8 @@ use particles::{
     step_particle_batches,
 };
 use projectors_lights::{spawn_light_node, spawn_projector_node};
-use registry::{CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx};
+use registry::{
+    CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx, ability_scripts,
+    take_body_notes,
+};
 use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner};

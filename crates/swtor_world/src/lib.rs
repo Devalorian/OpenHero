@@ -6,6 +6,7 @@
 pub mod abilities;
 pub mod actions;
 pub mod appearance;
+pub mod appearance_script;
 pub mod arealist;
 pub mod areas;
 pub mod arsenal;

@@ -428,7 +428,11 @@ pub fn spawn_fx(
     mut commands: Commands,
     mut cues: ResMut<FxCues>,
     mut stops: ResMut<FxStops>,
-    (time, mut appearances): (Res<Time>, ResMut<super::FxAppearances>),
+    (time, mut appearances, mut scripts): (
+        Res<Time>,
+        ResMut<super::FxAppearances>,
+        ResMut<super::FxScripts>,
+    ),
     mut shake: ResMut<FxCameraShake>,
     mut sound_queue: ResMut<FxSoundQueue>,
     game: Option<Res<Game>>,
@@ -495,6 +499,25 @@ pub fn spawn_fx(
         return;
     }
     for cue in cues.0.drain(..) {
+        // An ability with scripts plays through the script runner.
+        let plans = ability_scripts(cue.ability);
+        if !plans.is_empty() {
+            scripts.cue(
+                &mut commands,
+                now_secs,
+                &cue,
+                &plans,
+                &mut appearances,
+                &mut shake,
+                game.as_deref(),
+                &mut instances,
+            );
+            continue;
+        }
+        // The older lists know only plain hits.
+        if cue.result.is_some_and(|r| r != 1 && r != 32) {
+            continue;
+        }
         let specs = ability_fx(cue.ability, cue.on_hit);
         if specs.is_empty() {
             continue;
@@ -539,153 +562,182 @@ pub fn spawn_fx(
                         appearances.begin(now_secs, &cue, spec.appearance_hold, debuff)
                     })
             });
-            let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
-            // bone per cast so multi-hit/barrage abilities distribute impacts.
-            let target_bone_override = if !spec.rolled_target_bones.is_empty() {
-                let total_w: i64 = spec
-                    .rolled_target_bones
-                    .iter()
-                    .map(|(_, w)| (*w).max(1))
-                    .sum();
-                let pick_w = (seed as i64) % total_w.max(1);
-                let mut acc = 0i64;
-                let mut chosen = spec.rolled_target_bones[0].0.as_str();
-                for (bone, w) in &spec.rolled_target_bones {
-                    acc += (*w).max(1);
-                    if pick_w < acc {
-                        chosen = bone.as_str();
-                        break;
-                    }
-                }
-                Some(chosen.to_string())
-            } else {
-                None
-            };
-            let player_id = game
-                .as_deref()
-                .and_then(|g| g.world.units.first().map(|u| u.id));
-            for &(mag, dur, actor) in &spec.camera_shakes {
-                // Scope shake by `epp` `Actor`: `2 = Global` (always), `3 = Caster`, `4 = Target`.
-                let allowed = match actor {
-                    3 => player_id.is_none_or(|p| p == cue.caster),
-                    4 => player_id.is_none_or(|p| cue.target == Some(p)),
-                    _ => true,
-                };
-                if allowed {
-                    shake
-                        .active
-                        .push(ActiveShake::new(mag, dur, 0.0, actor, seed));
-                }
-            }
-            let start_delay = spec.instance_start_delay.max(0.0);
-            let run_time = if let Some((chan_dur, chan_int)) = channel {
-                if cue.on_hit {
-                    chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
-                } else if spec.master_timeout <= 0.0 {
-                    chan_dur.clamp(0.5, 16.0)
-                } else {
-                    spec.master_timeout.clamp(0.5, 6.0)
-                }
-            } else if !cue.on_hit
-                && let Some(cd) = cast_dur
-                && spec.master_timeout <= 0.0
-            {
-                cd.clamp(0.3, 6.0)
-            } else if let Some(bd) = buff_dur
-                && spec.master_timeout <= 0.0
-            {
-                bd.clamp(0.5, 12.0)
-            } else if spec.master_timeout > 0.0 {
-                spec.master_timeout.clamp(0.5, 6.0)
-            } else if spec.is_looping {
-                spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
-            } else {
-                4.0
-            };
-            // An authored master timeout ends the effect by the client's
-            // rule (see the master timeout check in the step), so the
-            // guessed run time does not cut it short. A timeout OpenHero's
-            // projectile code made up keeps the guessed path.
-            let authored_timeout = spec.master_timeout_authored > 0.0
-                && spec.master_timeout == spec.master_timeout_authored;
-            let mut max_age = if authored_timeout || appearance.is_some() {
-                f32::INFINITY
-            } else {
-                start_delay + run_time
-            };
-            if let Some(stop_after) = spec.stop_after {
-                max_age = max_age.min(stop_after.max(start_delay + 0.05));
-            }
-            let debris_picks = build_debris_picks(&spec, seed);
-            let mut initial_events = Vec::new();
-            let started = start_delay <= 0.0;
-            if started {
-                initial_events.push(FxEvent::FxStart);
-                if !spec.master_name.is_empty() {
-                    initial_events.push(FxEvent::Started(spec.master_name.clone()));
-                }
-            }
-            let fx_caster = match spec.caster_override {
-                Some(AttachTarget::Target) => cue.target.unwrap_or(cue.caster),
-                _ => cue.caster,
-            };
-            let fx_target = match spec.target_override {
-                Some(AttachTarget::Caster) => Some(cue.caster),
-                Some(AttachTarget::Target) => cue.target,
-                None => cue.target,
-            };
-            let group_names = build_group_names(&spec);
-            commands.spawn(FxInstance {
+            spawn_cue_effect(
+                &mut commands,
                 spec,
-                owner_caster: cue.caster,
-                caster: fx_caster,
-                target: fx_target,
-                ability: cue.ability,
-                on_hit: cue.on_hit,
-                channel: cancellable_channel,
+                &cue,
                 appearance,
-                saw_arrival: false,
-                anchor_override: None,
-                ground_pos: cue.ground_pos,
-                age: 0.0,
-                tick_accum: 0.0,
-                tick_count: 0,
-                oneshot_fired: false,
-                sounds_started: HashSet::new(),
-                guessed_ends: HashSet::new(),
-                start_delay,
-                started,
-                implicit_applied: false,
-                lost_target_fired: false,
-                stopping: false,
-                max_age,
-                target_bone_override,
-                nodes: HashMap::new(),
-                node_world: HashMap::new(),
-                node_materials: HashMap::new(),
-                fired: HashSet::new(),
-                group_names,
-                events: initial_events,
-                group_timeouts: Vec::new(),
-                group_fire: Vec::new(),
-                groups_stopped: HashSet::new(),
-                master_stop_fired: false,
-                master_stopped: false,
-                master_destroy_at: None,
-                master_timed_out: false,
-                node_timeouts: Vec::new(),
-                pending: Vec::new(),
-                movers: Vec::new(),
-                facing_dummies: Vec::new(),
-                transformers: Vec::new(),
-                arcs: Vec::new(),
-                faders: Vec::new(),
-                owned: Vec::new(),
-                debris_picks,
-            });
+                &mut shake,
+                game.as_deref(),
+                (channel, cast_dur, buff_dur, cancellable_channel),
+            );
         }
     }
+}
+
+/// Spawns one effect for a cue, under `appearance` when it has one. The
+/// channel, cast and buff durations give the older guessed lifetime of an
+/// effect without an appearance.
+#[allow(clippy::type_complexity)]
+pub(super) fn spawn_cue_effect(
+    commands: &mut Commands,
+    spec: Arc<ResolvedFx>,
+    cue: &FxCue,
+    appearance: Option<u64>,
+    shake: &mut FxCameraShake,
+    game: Option<&Game>,
+    (channel, cast_dur, buff_dur, cancellable_channel): (
+        Option<(f32, f32)>,
+        Option<f32>,
+        Option<f32>,
+        Option<(f32, f32)>,
+    ),
+) -> Entity {
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
+    // bone per cast so multi-hit/barrage abilities distribute impacts.
+    let target_bone_override = if !spec.rolled_target_bones.is_empty() {
+        let total_w: i64 = spec
+            .rolled_target_bones
+            .iter()
+            .map(|(_, w)| (*w).max(1))
+            .sum();
+        let pick_w = (seed as i64) % total_w.max(1);
+        let mut acc = 0i64;
+        let mut chosen = spec.rolled_target_bones[0].0.as_str();
+        for (bone, w) in &spec.rolled_target_bones {
+            acc += (*w).max(1);
+            if pick_w < acc {
+                chosen = bone.as_str();
+                break;
+            }
+        }
+        Some(chosen.to_string())
+    } else {
+        None
+    };
+    let player_id = game.and_then(|g| g.world.units.first().map(|u| u.id));
+    for &(mag, dur, actor) in &spec.camera_shakes {
+        // Scope shake by `epp` `Actor`: `2 = Global` (always), `3 = Caster`, `4 = Target`.
+        let allowed = match actor {
+            3 => player_id.is_none_or(|p| p == cue.caster),
+            4 => player_id.is_none_or(|p| cue.target == Some(p)),
+            _ => true,
+        };
+        if allowed {
+            shake
+                .active
+                .push(ActiveShake::new(mag, dur, 0.0, actor, seed));
+        }
+    }
+    let start_delay = spec.instance_start_delay.max(0.0);
+    let run_time = if let Some((chan_dur, chan_int)) = channel {
+        if cue.on_hit {
+            chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
+        } else if spec.master_timeout <= 0.0 {
+            chan_dur.clamp(0.5, 16.0)
+        } else {
+            spec.master_timeout.clamp(0.5, 6.0)
+        }
+    } else if !cue.on_hit
+        && let Some(cd) = cast_dur
+        && spec.master_timeout <= 0.0
+    {
+        cd.clamp(0.3, 6.0)
+    } else if let Some(bd) = buff_dur
+        && spec.master_timeout <= 0.0
+    {
+        bd.clamp(0.5, 12.0)
+    } else if spec.master_timeout > 0.0 {
+        spec.master_timeout.clamp(0.5, 6.0)
+    } else if spec.is_looping {
+        spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
+    } else {
+        4.0
+    };
+    // An authored master timeout ends the effect by the client's
+    // rule (see the master timeout check in the step), so the
+    // guessed run time does not cut it short. A timeout OpenHero's
+    // projectile code made up keeps the guessed path.
+    let authored_timeout = spec.master_timeout_authored > 0.0
+        && spec.master_timeout == spec.master_timeout_authored;
+    let mut max_age = if authored_timeout || appearance.is_some() {
+        f32::INFINITY
+    } else {
+        start_delay + run_time
+    };
+    if let Some(stop_after) = spec.stop_after {
+        max_age = max_age.min(stop_after.max(start_delay + 0.05));
+    }
+    let debris_picks = build_debris_picks(&spec, seed);
+    let mut initial_events = Vec::new();
+    let started = start_delay <= 0.0;
+    if started {
+        initial_events.push(FxEvent::FxStart);
+        if !spec.master_name.is_empty() {
+            initial_events.push(FxEvent::Started(spec.master_name.clone()));
+        }
+    }
+    let fx_caster = match spec.caster_override {
+        Some(AttachTarget::Target) => cue.target.unwrap_or(cue.caster),
+        _ => cue.caster,
+    };
+    let fx_target = match spec.target_override {
+        Some(AttachTarget::Caster) => Some(cue.caster),
+        Some(AttachTarget::Target) => cue.target,
+        None => cue.target,
+    };
+    let group_names = build_group_names(&spec);
+    commands
+        .spawn(FxInstance {
+        spec,
+        owner_caster: cue.caster,
+        caster: fx_caster,
+        target: fx_target,
+        ability: cue.ability,
+        on_hit: cue.on_hit,
+        channel: cancellable_channel,
+        appearance,
+        saw_arrival: false,
+        anchor_override: None,
+        ground_pos: cue.ground_pos,
+        age: 0.0,
+        tick_accum: 0.0,
+        tick_count: 0,
+        oneshot_fired: false,
+        sounds_started: HashSet::new(),
+        guessed_ends: HashSet::new(),
+        start_delay,
+        started,
+        implicit_applied: false,
+        lost_target_fired: false,
+        stopping: false,
+        max_age,
+        target_bone_override,
+        nodes: HashMap::new(),
+        node_world: HashMap::new(),
+        node_materials: HashMap::new(),
+        fired: HashSet::new(),
+        group_names,
+        events: initial_events,
+        group_timeouts: Vec::new(),
+        group_fire: Vec::new(),
+        groups_stopped: HashSet::new(),
+        master_stop_fired: false,
+        master_stopped: false,
+        master_destroy_at: None,
+        master_timed_out: false,
+        node_timeouts: Vec::new(),
+        pending: Vec::new(),
+        movers: Vec::new(),
+        facing_dummies: Vec::new(),
+        transformers: Vec::new(),
+        arcs: Vec::new(),
+        faders: Vec::new(),
+        owned: Vec::new(),
+        debris_picks,
+    })
+    .id()
 }
 
 pub(super) fn is_stop_or_timeout(t: FxTrigger) -> bool {

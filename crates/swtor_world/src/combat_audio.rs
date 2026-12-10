@@ -183,6 +183,9 @@ mod tests {
             values: Vec::new(),
             int_values,
             float_values: Vec::new(),
+            ints: Vec::new(),
+            int_lists: Vec::new(),
+            bools: Vec::new(),
         }
     }
 
