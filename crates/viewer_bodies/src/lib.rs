@@ -1335,8 +1335,8 @@ impl AreaLook {
     /// [`prefetch_look_materials`] can read before the look is built. A
     /// material's groups can wear different maps (a head's eyes are its
     /// second group), so each group's choice is named.
-    pub fn material_jobs(&self) -> Vec<(String, Option<viewer::materials::Dye>)> {
-        let mut jobs: Vec<(String, Option<viewer::materials::Dye>)> = Vec::new();
+    pub fn material_jobs(&self) -> Vec<MaterialJob> {
+        let mut jobs: Vec<MaterialJob> = Vec::new();
         for part in &self.outfit.parts {
             let is_hair_slot = part.slot == "hair"
                 || (part.slot == "facehair"
@@ -1353,6 +1353,11 @@ impl AreaLook {
                 self.dyes.get(&part.slot).copied()
             };
             let eye_dye = self.dyes.get("eyes").copied();
+            // The hair dye a hair slot's pieces are dressed with, as
+            // `outfit_assets` asks for them.
+            let hair = is_hair_slot
+                .then(|| self.dyes.get("hair").copied())
+                .flatten();
             for group in [None, Some(0), Some(1), Some(2), Some(3)] {
                 let Some(path) = viewer::appearance::chosen_material(
                     group,
@@ -1366,17 +1371,20 @@ impl AreaLook {
                 } else {
                     part_dye
                 };
-                if !jobs.iter().any(|(other, had)| other == path && *had == dye) {
-                    jobs.push((path.to_string(), dye));
+                if !jobs
+                    .iter()
+                    .any(|(other, had, had_hair)| other == path && *had == dye && *had_hair == hair)
+                {
+                    jobs.push((path.to_string(), dye, hair));
                 }
             }
         }
         for path in &self.weapon_materials {
             if !jobs
                 .iter()
-                .any(|(other, had)| other == path && had.is_none())
+                .any(|(other, had, hair)| other == path && had.is_none() && hair.is_none())
             {
-                jobs.push((path.clone(), None));
+                jobs.push((path.clone(), None, None));
             }
         }
         jobs
@@ -1519,7 +1527,7 @@ pub fn read_area_look(
 /// look is eight parts.
 pub fn prefetch_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
     library: &mut viewer::materials::Library,
 ) -> usize {
     let mut read = 0;
@@ -1530,12 +1538,20 @@ pub fn prefetch_look_materials(
     read
 }
 
+/// A material a look's dressing will ask for: its install path, the dye
+/// over it, and the hair dye a hair slot's pieces wear.
+pub type MaterialJob = (
+    String,
+    Option<viewer::materials::Dye>,
+    Option<viewer::materials::Dye>,
+);
+
 /// The decoding half of [`prefetch_look_materials`]: each worker thread's
 /// library of decoded maps and how many it read, for a library to absorb.
 /// No Bevy assets are touched, so it can run off the main thread.
 pub fn decode_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
 ) -> Vec<(swtor_world::materials::Library, usize)> {
     if jobs.is_empty() {
         return Vec::new();
@@ -1555,16 +1571,17 @@ pub fn decode_look_materials(
                 let mut read = 0;
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((path, dye)) = jobs.get(i) else {
+                    let Some((path, dye, hair)) = jobs.get(i) else {
                         break;
                     };
                     if mine
-                        .capped_maps_dyed(
+                        .capped_maps_dyed_hair(
                             install,
                             path,
                             viewer::materials::HEAD_MAX_SIDE,
                             swtor_world::materials::Maps::All,
                             *dye,
+                            *hair,
                         )
                         .is_some()
                     {

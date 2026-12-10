@@ -1094,7 +1094,7 @@ mod tests {
             position: [0.0; 3],
             scale: [1.0; 3],
             rotation: [0.0; 3],
-            model: std::rc::Rc::new(fmt_swtor::gr2::Model {
+            model: std::sync::Arc::new(fmt_swtor::gr2::Model {
                 kind: fmt_swtor::gr2::Kind::Model,
                 bounds: Default::default(),
                 meshes: vec![],

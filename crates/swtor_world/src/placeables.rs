@@ -11,7 +11,7 @@
 //! state are drawn.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gr2;
@@ -265,7 +265,7 @@ pub fn placeable_models(
     source: &dyn PrototypeSource,
     spawners: &[Spawner],
 ) -> (Vec<Placed>, Vec<String>) {
-    let mut cache: HashMap<String, Result<Rc<gr2::Model>, String>> = HashMap::new();
+    let mut cache: HashMap<String, Result<Arc<gr2::Model>, String>> = HashMap::new();
     let (mut placed, mut problems) = (vec![], vec![]);
     for spawner in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
         let records = match spawned_records_from(source, spawner) {

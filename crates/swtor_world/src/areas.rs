@@ -3,7 +3,7 @@
 //! window, so the viewer's assembly and a report share one walk.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use fmt_swtor::area::{self, Area};
 use fmt_swtor::gr2;
@@ -25,7 +25,7 @@ pub struct Placed {
     /// (pitch about x, yaw about y, roll about z); see
     /// `viewer::model::placement_rotation`.
     pub rotation: [f32; 3],
-    pub model: Rc<gr2::Model>,
+    pub model: Arc<gr2::Model>,
     /// An effect's own colour ([`placed_tint`]): a light's fog is drawn in
     /// the colour its placement gives it. `None` for white and for models
     /// that are not effects.
@@ -226,7 +226,7 @@ pub fn area_models_from(
             }
         }
     }
-    let mut cache: std::collections::HashMap<u64, Result<Rc<gr2::Model>, String>> =
+    let mut cache: std::collections::HashMap<u64, Result<Arc<gr2::Model>, String>> =
         std::collections::HashMap::with_capacity(unique_assets.len());
     let workers = std::thread::available_parallelism()
         .map(|p| p.get())
@@ -270,7 +270,7 @@ pub fn area_models_from(
                 .collect::<Vec<_>>()
         });
         for (id, res) in decoded {
-            cache.insert(id, res.map(Rc::new));
+            cache.insert(id, res.map(Arc::new));
         }
     }
     // Every instance by id: a model may be placed relative to a parent
@@ -295,7 +295,7 @@ pub fn area_models_from(
                 continue;
             }
             let model = match cache.get(&inst.asset) {
-                Some(Ok(model)) => Rc::clone(model),
+                Some(Ok(model)) => Arc::clone(model),
                 Some(Err(problem)) => {
                     problems.push(problem.clone());
                     continue;
@@ -343,7 +343,7 @@ pub fn area_folder(area_id: &str) -> String {
     }
 }
 
-pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Model>, String> {
+pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Arc<gr2::Model>, String> {
     let file = format!(
         "/resources/{}",
         path.replace('\\', "/").trim_start_matches('/')
@@ -352,7 +352,7 @@ pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Mode
         None => Err(format!("not in the install: {path}")),
         Some(Err(error)) => Err(format!("{path}: {error}")),
         Some(Ok(bytes)) => gr2::read(&bytes)
-            .map(Rc::new)
+            .map(Arc::new)
             .map_err(|error| format!("{path}: could not be read ({error})")),
     }
 }
@@ -408,7 +408,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
     let mut solid: HashMap<String, bool> = Default::default();
     // A model placed many times splits its meshes and bounds its parts once:
     // an area places a few hundred models tens of thousands of times.
-    let mut by_model: HashMap<*const gr2::Model, Rc<Vec<ModelPart>>> = Default::default();
+    let mut by_model: HashMap<*const gr2::Model, Arc<Vec<ModelPart>>> = Default::default();
     let mut out = Vec::new();
     // A debugging aid: `OPENHERO_HIDE_MODELS=fog_box,skies` leaves out every
     // model whose path holds one of the words.
@@ -432,7 +432,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
         }
         let turn = placement_turn(p.rotation);
         let parts = by_model
-            .entry(Rc::as_ptr(&p.model))
+            .entry(Arc::as_ptr(&p.model))
             .or_insert_with(|| {
                 let mut parts = Vec::new();
                 for mesh in &p.model.meshes {
@@ -455,7 +455,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
                         });
                     }
                 }
-                Rc::new(parts)
+                Arc::new(parts)
             })
             .clone();
         for (index, part) in parts.iter().enumerate() {
@@ -824,7 +824,7 @@ mod tests {
             position: [0.0; 3],
             scale: [1.0; 3],
             rotation: [0.0; 3],
-            model: Rc::new(model),
+            model: Arc::new(model),
             tint: None,
         }
     }

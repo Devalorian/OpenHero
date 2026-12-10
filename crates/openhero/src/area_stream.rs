@@ -1209,12 +1209,14 @@ pub(crate) fn area_build_ready(
     pending: Option<Res<PendingAreaBuild>>,
     walk: Option<Res<SpawnerWalkBuild>>,
     looks: Option<Res<LookPrefetchBuild>>,
+    geometry: Option<Res<crate::armory::AreaGeometryBuild>>,
 ) -> bool {
     // The workers (spawner walk, NPC looks, the arrival's animation sets)
     // are done first; the loading screen draws meanwhile.
     pending.is_some_and(|p| p.wait_frames == 0)
         && walk.is_none()
         && looks.is_none()
+        && geometry.is_none()
         && !viewer_bodies::body_sets_building()
 }
 
@@ -1743,8 +1745,11 @@ pub(crate) fn show_area(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
-    spawner_walk: Option<Res<SpawnerWalk>>,
-    mut look_prefetch: Option<ResMut<LookPrefetch>>,
+    (spawner_walk, mut look_prefetch, mut geometry): (
+        Option<Res<SpawnerWalk>>,
+        Option<ResMut<LookPrefetch>>,
+        Option<ResMut<crate::armory::AreaGeometry>>,
+    ),
     (room_ramps, global_ramp): (
         Res<viewer::uber::SwtorRoomRamps>,
         Res<viewer::uber::SwtorRampTexture>,
@@ -1762,7 +1767,17 @@ pub(crate) fn show_area(
         return;
     };
     let models_started = std::time::Instant::now();
-    let area_models_result = if let Some(parsed) = parsed_area.as_deref()
+    // The models and meshes the loading screen's worker read and built.
+    let mut prepared = geometry
+        .as_deref_mut()
+        .filter(|g| g.area_id == id)
+        .map(std::mem::take);
+    if prepared.is_some() {
+        commands.remove_resource::<crate::armory::AreaGeometry>();
+    }
+    let area_models_result = if let Some(models) = prepared.as_mut().and_then(|g| g.models.take()) {
+        models
+    } else if let Some(parsed) = parsed_area.as_deref()
         && parsed.0.area_id == id
     {
         swtor_world::areas::area_models_from(&install, &parsed.0)
@@ -1827,8 +1842,13 @@ pub(crate) fn show_area(
                     catalog: &catalog,
                     install: &install,
                 };
-                let (mut models, missing) =
-                    swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let (mut models, missing) = match prepared
+                    .as_mut()
+                    .and_then(|g| g.placeables.take())
+                {
+                    Some(made) => made,
+                    None => swtor_world::placeables::placeable_models(&install, &source, spawners),
+                };
                 let infos = swtor_world::placeables::placeable_infos(&source, spawners);
                 game.interactables = infos
                     .into_iter()
@@ -1938,6 +1958,7 @@ pub(crate) fn show_area(
             // barriers) and should not block walking.
             let parts_started = std::time::Instant::now();
             let parts = viewer::model::placed_parts(&*install, &placed);
+            marks.mark("area models and parts");
             let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0;
             let mut has_any_part = vec![false; placed.len()];
             let mut has_solid_part = vec![false; placed.len()];
@@ -1984,6 +2005,7 @@ pub(crate) fn show_area(
                 collision: viewer::collision::Collision::from_placed_refs(&walkable),
                 ..Default::default()
             };
+            marks.mark("collision");
             // Decode and spawn `.hms` terrain tiles (for outdoor planets such
             // as Tython) and add them as O(1) heightfield colliders.
             let terrain_result = if let Some(parsed) = parsed_area.as_deref()
@@ -1998,11 +2020,13 @@ pub(crate) fn show_area(
             {
                 let terrain_started = std::time::Instant::now();
                 walk.collision.add_terrain_tiles(&terrain_tiles);
+                marks.mark("terrain colliders");
                 let (terrain_mat, terrain_hms) =
                     build_terrain_material(&install, &id, &mut materials, &mut images);
                 // The game's own painting: the area's palette, and each
                 // tile's layers and weights (`terrain_splat`).
                 let terrain_layers = build_terrain_layers(&install, &id, &mut images);
+                marks.mark("terrain materials");
                 let splat_base = materials
                     .get(&terrain_mat)
                     .cloned()
@@ -2067,6 +2091,7 @@ pub(crate) fn show_area(
                             .collect()
                     })
                 };
+                marks.mark("terrain tiles built");
                 let mut terrain_tris = 0usize;
                 let spawned_tiles = built_tiles.len();
                 let mut painted = 0usize;
@@ -2163,6 +2188,7 @@ pub(crate) fn show_area(
                 }
             }
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
+            marks.mark("terrain meshes and splats");
             let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let placed = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
@@ -2201,13 +2227,14 @@ pub(crate) fn show_area(
             let defer_materials = occlusion || (manage_props && total > 2000);
             // Build Bevy submeshes (including MikkTSpace tangents) in parallel
             // across unique `.gr2` models before inserting into `Assets<Mesh>`.
+            marks.mark("arrival and texture library");
             let mesh_started = std::time::Instant::now();
             let mut unique_models: Vec<&fmt_swtor::gr2::Model> = Vec::new();
             let mut model_index: std::collections::HashMap<*const fmt_swtor::gr2::Model, usize> =
                 Default::default();
             for part in &parts {
                 let model = &placed[part.placement].model;
-                let ptr = std::rc::Rc::as_ptr(model);
+                let ptr = std::sync::Arc::as_ptr(model);
                 model_index.entry(ptr).or_insert_with(|| {
                     let idx = unique_models.len();
                     unique_models.push(&**model);
@@ -2219,8 +2246,24 @@ pub(crate) fn show_area(
                 .map(|p| p.get())
                 .unwrap_or(4)
                 .min(n_models.max(1));
+            // The meshes the loading screen's worker built, when it built
+            // every one this area draws; none are built again here then.
+            let key = |m: &&fmt_swtor::gr2::Model| *m as *const fmt_swtor::gr2::Model as usize;
+            let prebuilt: Option<Vec<Vec<viewer::model::ModelMesh>>> = prepared
+                .as_mut()
+                .map(|g| &mut g.submeshes)
+                .filter(|made| unique_models.iter().all(|m| made.contains_key(&key(m))))
+                .map(|made| {
+                    unique_models
+                        .iter()
+                        .map(|m| made.remove(&key(m)).unwrap_or_default())
+                        .collect()
+                });
+            let n_models = if prebuilt.is_some() { 0 } else { n_models };
             let built_submeshes: Vec<Vec<viewer::model::ModelMesh>> =
-                if workers <= 1 || n_models <= 4 {
+                if let Some(prebuilt) = prebuilt {
+                    prebuilt
+                } else if workers <= 1 || n_models <= 4 {
                     unique_models
                         .iter()
                         .map(|m| viewer::model::submeshes(m))
@@ -2276,6 +2319,7 @@ pub(crate) fn show_area(
                 })
                 .collect();
             let mesh_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
+            marks.mark("model meshes");
             let use_prop_chunks = manage_props && total > PROP_STREAM_THRESHOLD;
             let mut prop_chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>> =
                 Default::default();
@@ -2284,7 +2328,7 @@ pub(crate) fn show_area(
             let mut total_streamed_props = 0usize;
             for part in &parts {
                 let placement = &placed[part.placement];
-                let hs = &handles_by_model[model_index[&std::rc::Rc::as_ptr(&placement.model)]];
+                let hs = &handles_by_model[model_index[&std::sync::Arc::as_ptr(&placement.model)]];
                 let room_lower = placement.room.to_ascii_lowercase();
                 if let Some(&anchor) = sky_anchors.get(&room_lower) {
                     // Skip skybox parts whose material could not be loaded:
