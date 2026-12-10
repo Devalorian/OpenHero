@@ -94,13 +94,14 @@ fn fragment(
     let lum = dot(gamma, vec3<f32>(0.299, 0.587, 0.114));
     // Spread over the ramp: character textures sit mostly in the upper half,
     // which would all land on the bright stop and read as a flat cutout.
-    let lum_c = clamp((lum - 0.12) / 0.7, 0.0, 1.0);
-    // Shaded through the light ramp by the projector's light, falling on the
-    // surface from in front of the viewer and a little above: folds, faces
-    // and limbs turn away from it and darken toward the dark stops.
-    let L = normalize(V + vec3<f32>(0.0, 0.6, 0.0));
+    let lum_c = pow(clamp((lum - 0.15) / 0.6, 0.0, 1.0), 1.4);
+    // Shaded through the light ramp by the projector's light, falling from
+    // above and a little in front: brows, chins, folds and the undersides of
+    // sleeves turn away from it and drop toward the dark stops (the ramp is
+    // black for its first ten texels), so the figure keeps its shape.
+    let L = normalize(vec3<f32>(0.0, 0.8, 0.0) + 0.6 * V);
     let shade = light_ramp(0.5 + 0.5 * dot(N, L));
-    let t = clamp((0.1 + 0.9 * lum_c) * (0.25 + 0.85 * shade) * (0.75 + 0.5 * holo_ext.core_intensity), 0.0, 1.0);
+    let t = clamp(lum_c * (0.1 + 0.9 * shade) * (0.8 + 0.2 * holo_ext.core_intensity), 0.0, 1.0);
     var rgb = hue_ramp(t) * holo_ext.tint.rgb;
 
     // The silhouette edge glows a little, toward the bright stop.
@@ -117,12 +118,12 @@ fn fragment(
 
     // A slight overall flicker.
     let flicker = 1.0 - holo_ext.flicker_amount * (0.5 + 0.5 * sin(time * 37.0) * sin(time * 11.0));
-    rgb = rgb * flicker * (1.0 + holo_ext.intensity * 0.15);
+    rgb = rgb * flicker * (1.0 + holo_ext.intensity * 0.05);
 
     // Brighter parts of the projection are more solid, so detail reads and
     // the dark ends fade into the room; one rule over every piece (a
     // texture's alpha only cuts out, above).
-    let alpha = clamp((0.35 + 0.55 * t + 0.2 * rim) * flicker, 0.0, 1.0);
+    let alpha = clamp((0.2 + 0.7 * t + 0.3 * rim) * flicker, 0.0, 1.0);
 
     var out: FragmentOutput;
     out.color = vec4<f32>(srgb_to_linear(rgb), alpha);
