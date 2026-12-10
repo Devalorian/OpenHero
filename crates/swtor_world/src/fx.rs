@@ -922,6 +922,14 @@ pub struct ResolvedSound {
     /// The node whose start or stop event this sound waits on (`_fxStartFxName`).
     pub start_fx_name: String,
     pub start_delay: f32,
+    /// `_fxWhenToStop`: the event that ends the sound by posting its stop
+    /// event. A sound with no stop event plays to its own end whatever this
+    /// says.
+    pub when_to_stop: FxTrigger,
+    /// The node whose event `when_to_stop` waits on (`_fxStopFxName`).
+    pub stop_fx_name: String,
+    /// `_fxStopDelay`, in seconds after the stop trigger fires.
+    pub stop_delay: f32,
     pub volume: f32,
     pub is_3d: bool,
     pub sound_size: String,
@@ -1126,7 +1134,7 @@ impl ResolvedFx {
             set += delays(&z.gate, &mut z.start_delay, &mut z.stop_delay);
         }
         for s in &mut self.sounds {
-            set += start_only(&s.gate, &mut s.start_delay);
+            set += delays(&s.gate, &mut s.start_delay, &mut s.stop_delay);
         }
         for d in &mut self.dummies {
             set += delays(&d.gate, &mut d.start_delay, &mut d.stop_delay);
@@ -4495,6 +4503,16 @@ where
             when_to_start,
             start_fx_name: s.start_fx_name.clone(),
             start_delay: s.start_delay,
+            // `parse_trigger` reads an empty value as `ONFXSTART`, which would
+            // end the sound as it begins. Every sound in the game files names
+            // its stop trigger, so an empty one is taken to mean none.
+            when_to_stop: if s.when_to_stop.trim().is_empty() {
+                FxTrigger::Never
+            } else {
+                parse_trigger(&s.when_to_stop)
+            },
+            stop_fx_name: s.stop_fx_name.clone(),
+            stop_delay: s.stop_delay.max(0.0),
             volume: s.volume.clamp(0.0, 20.0),
             is_3d: s.is_3d,
             sound_size: s.sound_size.clone(),
@@ -4647,7 +4665,7 @@ mod tests {
     fn sound_keeps_its_own_trigger_name_and_delay() {
         let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
             <f name='_fx3DSoundList'>
-                <e><f name='_fxName'>sfx_on</f><f name='_fxResourceName'>Play_a,Stop_a</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>g_On</f><f name='_fxStartDelay'>0:00:00.250</f></e>
+                <e><f name='_fxName'>sfx_on</f><f name='_fxResourceName'>Play_a,Stop_a</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>g_On</f><f name='_fxStartDelay'>0:00:00.250</f><f name='_fxWhenToStop'>ONFXSTART</f><f name='_fxStopFxName'>g_Off</f><f name='_fxStopDelay'>0:00:03.000</f></e>
                 <e><f name='_fxName'>sfx_hit</f><f name='_fxResourceName'>Play_b</f><f name='_fxWhenToStart'>ONTARGETINGCOMPLETE</f><f name='_fxStartFxName'>d_Proj</f></e>
                 <e><f name='_fxName'>sfx_never</f><f name='_fxResourceName'>Play_c</f><f name='_fxWhenToStart'>NEVER</f></e>
             </f>
@@ -4665,6 +4683,11 @@ mod tests {
         assert!((resolved.sounds[0].start_delay - 0.25).abs() < 1e-4);
         assert_eq!(resolved.sounds[0].audio_start_event, "Play_a");
         assert_eq!(resolved.sounds[0].audio_stop_event, "Stop_a");
+        assert_eq!(resolved.sounds[0].when_to_stop, FxTrigger::OnFxStart);
+        assert_eq!(resolved.sounds[0].stop_fx_name, "g_Off");
+        assert!((resolved.sounds[0].stop_delay - 3.0).abs() < 1e-4);
+        // A sound with no stop trigger is never stopped by one.
+        assert_eq!(resolved.sounds[1].when_to_stop, FxTrigger::Never);
         assert_eq!(
             resolved.sounds[1].when_to_start,
             FxTrigger::OnTargetComplete

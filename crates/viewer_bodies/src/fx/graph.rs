@@ -47,6 +47,8 @@ pub(super) enum ActionKind {
     StartArc(usize),
     StartModelFader(usize),
     StartSound(usize),
+    /// Posts a started sound's stop event when its own stop trigger fires.
+    StopSound(usize),
     StopGroup(String),
     StopNode(String),
 }
@@ -68,7 +70,9 @@ impl ActionKind {
             ActionKind::StartArc(i) => &spec.arcs.get(i)?.gate,
             ActionKind::StartModelFader(i) => &spec.model_faders.get(i)?.gate,
             ActionKind::StartSound(i) => &spec.sounds.get(i)?.gate,
-            ActionKind::StopGroup(_) | ActionKind::StopNode(_) => return None,
+            ActionKind::StopSound(_) | ActionKind::StopGroup(_) | ActionKind::StopNode(_) => {
+                return None;
+            }
         })
     }
 
@@ -89,6 +93,7 @@ impl ActionKind {
             ActionKind::StartSound(_) => 4,
             ActionKind::StopGroup(_) => 11,
             ActionKind::StopNode(_) => 12,
+            ActionKind::StopSound(_) => 13,
         }
     }
 }
@@ -190,6 +195,10 @@ pub struct FxInstance {
     /// Indices of the sounds this instance has actually started, so ending
     /// the effect stops those and only those.
     pub(super) sounds_started: HashSet<u16>,
+    /// Nodes, in lower case, whose stop event came from a lifetime OpenHero
+    /// guesses (audit item G1) rather than from the effect file. A sound does
+    /// not stop on these, so a guessed lifetime cannot cut a loop short.
+    pub(super) guessed_ends: HashSet<String>,
     pub(super) start_delay: f32,
     pub(super) started: bool,
     pub(super) implicit_applied: bool,
@@ -569,6 +578,7 @@ pub fn spawn_fx(
                 tick_count: 0,
                 oneshot_fired: false,
                 sounds_started: HashSet::new(),
+                guessed_ends: HashSet::new(),
                 start_delay,
                 started,
                 implicit_applied: false,
@@ -950,6 +960,7 @@ pub fn step_fx_instances(
             }
         });
         for n in nodes_ended {
+            inst.guessed_ends.insert(n.to_ascii_lowercase());
             inst.events.push(FxEvent::TimedOut(n.clone()));
             inst.events.push(FxEvent::Expired(n.clone()));
             inst.events.push(FxEvent::Stopped(n));
@@ -1632,6 +1643,33 @@ pub fn step_fx_instances(
                             kind: ActionKind::StartSound(i),
                         });
                     }
+                    // A sound ends on its own stop trigger, the same check the
+                    // client makes for every node. The stop is not marked as
+                    // fired: one that arrives before the sound has started does
+                    // nothing, and a later match can still end it.
+                    let guessed = match ev {
+                        FxEvent::Stopped(n) | FxEvent::TimedOut(n) | FxEvent::Expired(n) => {
+                            inst_ref.guessed_ends.contains(&n.to_ascii_lowercase())
+                        }
+                        _ => false,
+                    };
+                    if s.when_to_stop != FxTrigger::Never
+                        && !guessed
+                        && trigger_matches(
+                            s.when_to_stop,
+                            &s.stop_fx_name,
+                            &s.owner_name,
+                            ev,
+                            master_name,
+                            group_names,
+                            0,
+                        )
+                    {
+                        inst_ref.pending.push(PendingAction {
+                            fire_at: now + s.stop_delay,
+                            kind: ActionKind::StopSound(i),
+                        });
+                    }
                 }
             }
 
@@ -2139,6 +2177,19 @@ pub fn step_fx_instances(
                             sound_queue.0.drain(0..drain_n);
                         }
                     }
+                    ActionKind::StopSound(i) => {
+                        // Only a sound this instance started is stopped, and
+                        // only once. One with no stop event plays to its end.
+                        if inst.sounds_started.remove(&(i as u16))
+                            && let Some(snd) = spec.sounds.get(i)
+                            && !snd.audio_stop_event.is_empty()
+                        {
+                            sound_queue.0.push(AttenuatedSoundEvent::stop_only(
+                                snd.audio_stop_event.clone(),
+                                snd.fade_out_length,
+                            ));
+                        }
+                    }
                     ActionKind::StopGroup(name) => {
                         if !name.is_empty() {
                             inst.events.push(FxEvent::Stopped(name));
@@ -2357,6 +2408,7 @@ fn spawn_fx_instance(
             tick_count: 0,
             oneshot_fired: false,
             sounds_started: HashSet::new(),
+            guessed_ends: HashSet::new(),
             start_delay: 0.0,
             started: true,
             implicit_applied: true,

@@ -235,7 +235,34 @@ Counted over the 22,595 effect files: 19,000 sound entries in 9,174 files. 18,56
 
 18,401 `_fxStartFxName` values name a node that exists in the same effect. The other 599, in 433 files, name no node, so those sounds never start. The client can only fire a trigger from a node that starts, so it has the same result.
 
-Stop triggers are not implemented yet. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. A sound keeps playing until the effect ends, whichever stop trigger it carries.
+A sound now also stops on its own stop trigger. When the event that `_fxWhenToStop` names fires for the node that `_fxStopFxName` names, the graph waits the sound's `_fxStopDelay` and then posts the sound's stop event. The client makes the same start and stop check for every node class, so a sound follows the same rule as any other node. A stop only ends a sound this effect has started, and it ends it once. A stop that arrives before the sound has started does nothing. A sound with no stop event is a one-shot sound, and it plays to its own end whatever its stop trigger says.
+
+Counted again over the 22,595 effect files with `crates/cli/examples/sound_stop_census.rs`, 18,729 sounds can start. Of those, 14,030 stop on `ONFXSTOP`, 940 on `ONFXSTART`, 107 on `ONFXTIMEOUT`, 8 on `ONTARGETACHIEVED`, 2 on `ONTARGETINGCOMPLETE` and 2 on `ONFXTICK`. 3,640 say `NEVER`. No sound that can start leaves `_fxWhenToStop` empty. OpenHero still reads an empty value as `NEVER` for a sound, because the shared trigger reader would read it as `ONFXSTART` and end the sound as it begins.
+
+Only 9,005 of these sounds have a stop event and a stop trigger, so only they can be cut short. Their stop triggers name these kinds of node:
+
+| Stop trigger | Node kind | Sounds |
+| --- | --- | --- |
+| `ONFXSTOP` | The master node | 3,179 |
+| `ONFXSTOP` | A group | 1,520 |
+| `ONFXSTOP` | A model | 749 |
+| `ONFXSTOP` | An emitter | 527 |
+| `ONFXSTOP` | A projector, light or lightning node | 82 |
+| `ONFXSTOP` | A transformer or transform arc | 61 |
+| `ONFXSTOP` | A name that matches no node | 124 |
+| `ONFXSTART` | A group | 683 |
+| `ONFXSTART` | An emitter | 48 |
+| `ONFXSTART` | The master node | 48 |
+| `ONFXSTART` | A transformer or transform arc | 46 |
+| `ONFXSTART` | A model | 14 |
+| `ONFXSTART` | A projector, light or lightning node | 6 |
+| `ONFXSTART` | A name that matches no node | 25 |
+| `ONFXTIMEOUT` | A group | 25 |
+| `ONFXTIMEOUT` | The master node | 9 |
+| `ONTARGETACHIEVED` | An emitter | 6 |
+| `ONTARGETINGCOMPLETE` | An emitter | 2 |
+
+OpenHero still makes up how long models, emitters, projectors, lights and lightning nodes live (item G1). An emitter ends after one particle lifespan, and a model ends after a guessed 0.8 to 4 seconds. If those guessed ends stopped sounds, 1,358 looping sounds would be cut short. A sound therefore ignores a stop, timeout or expiry event that a guessed lifetime raised. It still stops on events from groups, the master node, transformers, transform arcs and stop triggers. This guard should be removed when item G1 is fixed.
 
 ### L4. `build_debris_picks` picks one random model
 

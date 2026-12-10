@@ -141,6 +141,15 @@ fn main() {
                 n.start_fx_name,
                 n.start_delay
             );
+            println!(
+                "          events {:?} / {:?}, stops {:?} <- {:?} delay {:.2}s{}",
+                n.audio_start_event,
+                n.audio_stop_event,
+                n.when_to_stop,
+                n.stop_fx_name,
+                n.stop_delay,
+                if n.audio_stop_event.is_empty() { " (no stop event, plays to its end)" } else { "" }
+            );
             row("sound", &n.name, &n.gate, &fx, &params);
         }
         println!("  {started} of {total} nodes start\n");

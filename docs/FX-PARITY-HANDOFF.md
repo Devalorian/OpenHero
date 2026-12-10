@@ -121,7 +121,7 @@ Counted over the 22,595 effect files, there are 19,000 sound entries in 9,174 fi
 
 2,857 sounds start later than their trigger, and the longest delay is 120 seconds. 18,401 `_fxStartFxName` values name a node in the same effect. The other 599, in 433 files, name no node, so those sounds never start; the client can only fire a trigger from a node that starts, so it has the same result.
 
-Sound stop triggers are still not implemented. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. Until they are, a sound plays until its effect ends.
+Sound stop triggers are now implemented too. They are described in the section below.
 
 The sound nodes' own tables also carry play-time bindings: 2,418 sound nodes read dynamic data, and their tables test `WEAPONHAND` (1,078 for `RIGHT`, 1,044 for `LEFT`) or bind `@audio`, `@audiostartdelay`, `@audiostopdelay` and `@fxVolume`. The `@audio` keys are written into `_fxResourceName` before parsing, so they already worked; the rest reach the fields their tables name.
 
@@ -133,6 +133,54 @@ Traced with `fx_gate_trace`:
 - The five effects traced for the binding rewrite (`all_dynamic_saber_crit_trail_01`, `all_dynamic_saber_crit_trail_fade_01`, `si_lightningdrain_bodyarcs`, `dynamic_standard_blaster_bolt`, `tr_full_auto_dynamic_muzzle_flash`) keep their node counts.
 
 The tool now prints a line for every sound with its trigger, source node and delay.
+
+## The sound stop triggers (finished)
+
+A sound now also stops on its own stop trigger. When the event that `_fxWhenToStop` names fires for the node that `_fxStopFxName` names, the graph waits the sound's `_fxStopDelay` and then posts the sound's stop event. The client makes the same start and stop check for every node class, so a sound follows the same rule as any other node. A stop only ends a sound this effect has started, and it ends it once. A stop that arrives before the sound has started does nothing. A sound with no stop event is a one-shot sound, and it plays to its own end whatever its stop trigger says.
+
+Counted again over the 22,595 effect files with the new census tool `sound_stop_census`, 18,729 sounds can start. Of those, 14,030 stop on `ONFXSTOP`, 940 on `ONFXSTART`, 107 on `ONFXTIMEOUT`, 8 on `ONTARGETACHIEVED`, 2 on `ONTARGETINGCOMPLETE` and 2 on `ONFXTICK`. 3,640 say `NEVER`. No sound that can start leaves `_fxWhenToStop` empty. OpenHero still reads an empty value as `NEVER` for a sound, because the shared trigger reader would read it as `ONFXSTART` and end the sound as it begins.
+
+Only 9,005 of these sounds have a stop event and a stop trigger, so only they can be cut short. Their stop triggers name these kinds of node:
+
+| Stop trigger | Node kind | Sounds |
+| --- | --- | --- |
+| `ONFXSTOP` | The master node | 3,179 |
+| `ONFXSTOP` | A group | 1,520 |
+| `ONFXSTOP` | A model | 749 |
+| `ONFXSTOP` | An emitter | 527 |
+| `ONFXSTOP` | A projector, light or lightning node | 82 |
+| `ONFXSTOP` | A transformer or transform arc | 61 |
+| `ONFXSTOP` | A name that matches no node | 124 |
+| `ONFXSTART` | A group | 683 |
+| `ONFXSTART` | An emitter | 48 |
+| `ONFXSTART` | The master node | 48 |
+| `ONFXSTART` | A transformer or transform arc | 46 |
+| `ONFXSTART` | A model | 14 |
+| `ONFXSTART` | A projector, light or lightning node | 6 |
+| `ONFXSTART` | A name that matches no node | 25 |
+| `ONFXTIMEOUT` | A group | 25 |
+| `ONFXTIMEOUT` | The master node | 9 |
+| `ONTARGETACHIEVED` | An emitter | 6 |
+| `ONTARGETINGCOMPLETE` | An emitter | 2 |
+
+OpenHero still makes up how long models, emitters, projectors, lights and lightning nodes live (item G1). An emitter ends after one particle lifespan, and a model ends after a guessed 0.8 to 4 seconds. If those guessed ends stopped sounds, 1,358 looping sounds would be cut short. A sound therefore ignores a stop, timeout or expiry event that a guessed lifetime raised. It still stops on events from groups, the master node, transformers, transform arcs and stop triggers. This guard should be removed when item G1 is fixed.
+
+### Traced effects
+
+`fx_gate_trace` now prints each sound's start and stop events and its stop trigger, source node and delay. It was run on four real effects that have looping sounds:
+
+- `sfx_ability_general_probe1_hoverloop` and `sfx_ability_general_probe1_chatterloop`, in a spy probe effect, start when `probe - fly in` starts. They stop when `probe - fly out` starts. The probe's fly-in and fly-away sounds have no stop event, so they play to their end.
+- The three missile trail loops of the bounty hunter's heat-seeking missiles each stop when their own missile group (`Left`, `Mid` or `Right`) stops.
+- In a lightsaber weapon effect, `sfx_weapon_tyth_fire` and the two active hum loops stop when `lightsaber_loop` stops. The activate and deactivate sounds have no stop event. The hand-specific sounds start only when `WEAPONHAND` matches.
+- `sfx_ability_sithinquisitor_shock_aftershock` and `sfx_ability_iokathdroid_telemetry_transfer_loop` stop when the `NewFxGroup` group times out.
+
+These traces use the engine's own resolver. The live graph run was not traced here, because the user checks the running build personally.
+
+### Inferences to confirm
+
+- A stop that arrives before its sound has started does nothing, and the sound then starts and plays until a later stop or the end of the effect. The client's stop routine on a node that has not started was not read.
+- When a start and a stop fall on the same frame, the start runs first. This follows the order of the client's shared check, which tests the start trigger and then the stop trigger. 44 sounds, such as an armor flourish loop, start and stop on the same event with no delay. They are cut off at once, as the data says.
+- A sound's stop posts its stop event with the sound's fade-out length. What the client's stop routine does for a sound node was not read.
 
 ## The duplicate sound path (finished)
 
@@ -149,7 +197,7 @@ A sound the graph starts is read on its first use, as before: `play_fx_sounds` d
 These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 - L1 and L2 are replaced by the binding rewrite above. The remaining guessed parts of L2 are the melee and ranged socket fallbacks, and the empty weapon color passed for a ranged weapon.
-- L3 is done: a sound starts on its own trigger, source node and delay, as described above. Sound stop triggers remain unimplemented.
+- L3 is done. A sound starts on its own trigger, source node and delay, and it stops on its own stop trigger, as described above. A stop that a guessed node lifetime raises is ignored until item G1 is fixed.
 - L4: `build_debris_picks` picks one random model when four or more share an attach point.
 - L5: the made-up durations and limits.
 - L6: the lightsaber color texture choice.
@@ -161,6 +209,7 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 - `crates/cli/examples/fx_dump.rs` writes every effect and particle file to a folder.
 - `crates/cli/examples/epp_params_census.rs` lists every key that appearance scripts pass.
 - `crates/cli/examples/scpt_strings.rs` searches compiled client scripts.
+- `crates/cli/examples/sound_stop_census.rs` counts how the sounds in a folder of effect files stop, and which kind of node each stop trigger names.
 - `crates/cli/examples/fx_gate_trace.rs` resolves an effect by name, or from a loose file, and shows which nodes start for given values.
 - The emulator's script decompiler is built in the scratch folder. Run it on a folder that holds only `swtor_main_global_1.tor`, with a `0x` script id. The decompiled weapon scripts are in the scratch folder `weapon_scripts`.
 
@@ -172,4 +221,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Implement the sound stop triggers: 14,201 sounds name `ONFXSTOP` in `_fxWhenToStop`, so a sound should end when the node its `_fxStopFxName` names stops, instead of only when the whole effect ends. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Research unknown 5, which is how a node's life ends when no stop trigger fires and how group timeouts apply, in the client binaries and the private simulation notes. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
