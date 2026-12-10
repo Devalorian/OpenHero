@@ -176,6 +176,25 @@ A companion's `npc.` record is an ordinary template with companion-specific pack
 
 A companion therefore brings its own movement package, its own cover package and its own ability package. The `_combat` copy exists so the companion can appear at a fight-appropriate level without changing the story record.
 
+### The package strings name nothing the client holds
+
+The movement and cover packages are labels rather than records. The census finds 4 movement values across 54,313 NPCs and 3 cover values, so every companion shares one movement label and one cover label.
+
+| field | values |
+| --- | --- |
+| `npcMovementPackage` | `pkg.movement.npc.regular`, `pkg.movement.companion`, `pkg.movement.npc.slow`, and a fourth value not seen |
+| `npcCoverPackage` | `pkg.cover.npc.regular`, `pkg.cover.none`, `pkg.cover.companion` |
+
+Three checks show that nothing in the client consumes the label.
+
+- No game object begins `pkg.movement` or `pkg.cover`. The 33 `pkg.*` objects are space-combat and profession-trainer packages, and none of them is a movement or cover package.
+- Neither client executable contains the text `pkg.` at all, in ASCII or in UTF-16. The client cannot be resolving these names to code of its own.
+- A record that did resolve would carry numbers. These labels carry none.
+
+This is an inference, stated as one: the label is authored for the server, travels in the client's copy of the NPC template, and the client draws nothing from it. That reading matches the emulator, which had to measure aggro radii in retail play because no file holds them. **Emulator only** for the server side.
+
+The result for an engine is that follow distance and cover behaviour cannot be read from the client data. They must be chosen, or measured in retail.
+
 Two flags outside the NPC record mark companion behaviour. `npcIsTemporaryCompanion` (`40000042bd8893d0`) is true on 222 records, which are the companions a mission lends the player for one scene. `hydTriggerInstigatedByCompanion` (`40000002bb835990`) is true on 686 Hydra records, and it lets a script check that a companion caused the event.
 
 ## 8. Script conditions that read companion state
@@ -237,12 +256,49 @@ The emulator's model agrees. It keeps companions in a world-level contact list w
 
 The practical conclusion is that the client tells an engine what a companion is and what it can do, and the engine must supply when it follows, when it fights and how it is summoned.
 
-## 12. Open questions
+## 12. Companion combat kits
+
+The three kit fields do not point at ability records. Each one points at an ability package named for a weapon family and a role.
+
+| field | package it names on the dumped row |
+| --- | --- |
+| `_TankSpec` | `apc.companion.weapon_set.sniper_rifle.tank` |
+| `_DpsSpec` | `apc.companion.weapon_set.sniper_rifle.dps` |
+| `_HealSpec` | `apc.companion.weapon_set.sniper_rifle.healer` |
+
+The naming explains the counts in section 4. There is one kit per weapon family per role, not one per companion, so 180 rows share 47, 46 and 45 distinct kits.
+
+The weapon family comes from the weapon the companion holds, which the row names in `_WeaponSpec`. A companion that changes to another weapon family changes its whole kit.
+
+### What each sniper rifle kit holds
+
+The ability names below are the install's own, and the list is in the package's order.
+
+**Tank, 10 abilities.** `abl.companion.tank_threat_booster`, `abl.player.proficiency.weapon.sniper`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_attack`, `abl.player.proficiency.weapon.rifle`, `abl.player.proficiency.armor.shield`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.tank.single_target_taunt`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_pull_mk2`, `abl.companion.weapon_set.sniper_rifle.tank.single_target_attack`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_taunt`.
+
+**Damage, 8 abilities.** `abl.companion.weapon_set.sniper_rifle.dps.execution_attack`, `abl.player.proficiency.weapon.sniper`, `abl.companion.weapon_set.sniper_rifle.dps.single_stun`, `abl.player.proficiency.weapon.rifle`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.dps.single_target_dot`, `abl.companion.weapon_set.sniper_rifle.dps.single_target_attack`, `abl.companion.weapon_set.sniper_rifle.dps.aoe_attack`.
+
+**Healer, 12 abilities.** `abl.player.proficiency.weapon.sniper`, `abl.companion.trait.healer.ardent_protector.passive`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_mez`, `abl.companion.trait.healer.ardent_protector.blaster`, `abl.player.proficiency.weapon.rifle`, `abl.companion.weapon_set.sniper_rifle.healer.channel_heal`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_heal`, `abl.companion.weapon_set.sniper_rifle.healer.kolto_shell`, `abl.companion.trait.healer.threat_reduction`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_hot`, `abl.companion.trait.healer.healers_mark`.
+
+The kits read as roles rather than as a list of attacks. The tank kit holds two taunts, an area pull and a passive threat booster. The damage kit holds one burst attack, a stun, a damage over time and two area attacks. The healer kit holds a heal, a channel heal, a heal over time, an absorb and a mez.
+
+Every kit also carries the same three shared abilities: the weapon proficiency for the companion's own weapon, the rifle proficiency, and `abl.companion.buff_controller_new`.
+
+### The entry format is the standard one
+
+Each kit is an ordinary ability package. `ablPackageAbilitiesList` (`40000009f4787f5b`) maps an ability id to an entry, and the entry holds the fields `docs/ABILITY-PACKAGES.md` already names. On these entries the AI chance is 1 or 100, the health threshold is unset at −1, and the required level is 1, which suits a kit the player never levels.
+
+One ability's numbers show the scale. `abl.companion.weapon_set.sniper_rifle.dps.execution_attack` has a 20 second cooldown, a 1 second cast, a maximum range of 3.0 in the 10-metre unit, a single-target rule, the animation `rifleshot` and the effect visual `epp.agent.snipe.snipe_cast`.
+
+One name does not fit its kit. The healer kit carries three `abl.companion.trait.healer.ardent_protector.*` abilities, and `ardent_protector` is a Guardian discipline name rather than a sniper rifle one. Why a sniper rifle kit reuses it is not known.
+
+## 13. Open questions
 
 1. `cntContactCategory` has 16 values and `cntFollowerCategory` has 18. Neither set has been named, so the contact list's sections are unknown.
 2. The 189 info rows hold 141 names. Which specs share a name, and why, is not known.
-3. The damage and heal stat packages are the same reference on the dumped row while the tank package differs. Whether that holds on every row is not checked.
-4. The kits are shared across companions, 47 tank kits for 180 rows. How a kit is chosen for a companion, and what a kit contains, is not traced.
-5. The `pkg.movement.companion` and `pkg.cover.companion` packages are named but their numbers are unread, so follow distance and cover behaviour are still guesses.
-6. Nothing here has been compared with retail play. Every behavioural rule in section 11 comes from the emulator or from inference.
-7. `chrCompanionTable_Prototype` has 8 rows and 3 were dumped. The other five classes are unchecked.
+3. Only the sniper rifle kits were read. The other weapon families account for the other 44 to 46 kit references and are untraced.
+4. The damage and heal stat packages are the same reference on the dumped row while the tank package differs. Whether that holds on every row is not checked.
+5. The two stat package references resolve to no named object, so what they point at is unknown.
+6. Why the healer kit carries `ardent_protector` traits is not explained.
+7. Nothing here has been compared with retail play. Every behavioural rule comes from the emulator or from inference.
+8. `chrCompanionTable_Prototype` has 8 rows and 3 were dumped. The other five classes are unchecked.

@@ -111,7 +111,7 @@ Goal: the companion uses its own kit and its own role.
 
 Work:
 
-1. Read the row's `_TankSpec`, `_DpsSpec` and `_HealSpec` references and resolve what they point at. This is the first thing to trace, because the plan assumes they name ability packages like `apn.companion.*`.
+1. Read the row's kit reference for the chosen role. The three references name `apc.companion.weapon_set.<weapon>.<role>` packages, which is the same package format `swtor_world::loadout` already reads, so this step is a lookup rather than a decoder. The sniper rifle kits are traced in `docs/COMPANIONS.md` section 12.
 2. Read `TankStatPkg`, `DpsStatPkg` and `HealStatPkg` and use them as the companion's stat source.
 3. Give the companion the ability list from the resolved kit, in the order its package gives, with the same priority and health-threshold rules `Brain` already uses.
 4. Healer role: scan party health first and heal below the threshold before attacking.
@@ -124,7 +124,7 @@ Acceptance:
 - The companion's abilities come from the install, not a hand-written list.
 - Influence rank changes the companion's health and damage in a measurable way.
 
-Risk: the kit references may point at a table that is not an ability package. If they do, the phase still works by falling back to `apn.companion.<name>`, but the role split needs another source.
+The kit belongs to a weapon family rather than to a companion, so the phase must pick the kit from the weapon the companion actually holds in `_WeaponSpec`. A companion that changes weapon family changes its whole kit. Only the sniper rifle kits have been read, so the other families are unverified.
 
 ## 7. Phase 4: gear and looks
 
@@ -244,9 +244,9 @@ Nothing in this plan counts as working because it compiles. Each phase ends with
 
 ## 14. Open questions that block phases
 
-1. What the tank, damage and heal kit references point at. Phase 3 assumes ability packages and needs one traced record to confirm.
+1. Which weapon families exist, and whether every companion's `_WeaponSpec` resolves to one with a full kit. Only the sniper rifle kits are traced.
 2. What the 16 contact categories and 18 follower categories are. Phase 8 needs them named.
-3. Whether the movement and cover packages carry a follow distance. Phase 2 uses a tuned constant until they are read.
+3. The movement and cover packages carry no numbers in the client, so phase 2 must set follow distance and cover behaviour as tuned constants, or measure them in retail.
 4. Which specs share the 141 names. Phase 0 needs the answer only where two companions would show the same name.
 
 None of these blocks phase 0 or phase 1.
