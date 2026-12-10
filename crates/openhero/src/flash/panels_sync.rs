@@ -642,7 +642,7 @@ pub(super) fn sync_panels(
                 continue;
             }
             let (image, rewards) = match (meta, quest_index.as_deref(), &install, &catalog) {
-                (Some(m), Some(qi), Some(install), Some(catalog)) => match qi.missions.as_ref() {
+                (Some(m), Some(qi), Some(_), Some(_)) => match qi.missions.as_ref() {
                     Some(ms) => {
                         let tables = &ms.rewards;
                         let level = m.level.unwrap_or(1).max(1);

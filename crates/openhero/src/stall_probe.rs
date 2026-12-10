@@ -79,6 +79,7 @@ mod imp {
 
     type Handle = isize;
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct ThreadEntry32 {
         size: u32,
@@ -90,6 +91,7 @@ mod imp {
         flags: u32,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     #[derive(Default)]
     struct MemCounters {
@@ -98,6 +100,7 @@ mod imp {
         rest: [usize; 8],
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     #[derive(Default)]
     struct ThreadBasic {
@@ -213,10 +216,13 @@ mod imp {
     }
 
     pub fn frame(start: Instant, end: Instant) {
-        let limit = std::env::var("OPENHERO_STALL_MS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(60.0);
+        static LIMIT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            std::env::var("OPENHERO_STALL_MS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(60.0)
+        });
         if (end - start).as_secs_f64() * 1000.0 >= limit {
             SHARED.lock().unwrap().frames.push((start, end));
         }

@@ -1928,6 +1928,13 @@ pub fn cached_clip_names(install: &tor_vfs::Install) -> &'static str {
     NAMES.get_or_init(|| swtor_world::clips::game_clip_names(install))
 }
 
+/// [`cached_clip_names`] in lower case (ASCII only, so every byte stays
+/// where it was), for [`swtor_world::clips::choose_in`].
+pub fn cached_clip_names_lower(install: &tor_vfs::Install) -> &'static str {
+    static LOWER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOWER.get_or_init(|| cached_clip_names(install).to_ascii_lowercase())
+}
+
 /// One body type's animation set ([`body_type_set`]), built once for the
 /// run and shared by every area after it: the set only depends on the
 /// install. A loading screen's worker can build it ahead
@@ -5898,6 +5905,7 @@ pub fn load_gesture_clip(
     // index for one, ~0.7 s on the frame a scene opened.
     let _ = clip_names;
     let names_list = cached_clip_names(install);
+    let names_lower = cached_clip_names_lower(install);
 
     let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
     let mut loaded = None;
@@ -5911,7 +5919,8 @@ pub fn load_gesture_clip(
         .unwrap_or_default();
     for stem in candidates {
         let query = format!("{folder}/{stem}");
-        let listed = swtor_world::clips::choose(names_list.lines(), &query).map(str::to_string);
+        let listed = swtor_world::clips::choose_in(names_list, names_lower, &query)
+            .map(str::to_string);
         let from_library = || {
             let lib = library.as_deref()?;
             library_names
