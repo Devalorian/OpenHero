@@ -275,7 +275,7 @@ impl Plugin for LightingPlugin {
             .configure_sets(Update, LightingSet.in_set(viewer::Stage::Lighting))
             .add_systems(
                 Update,
-                report_environment
+                (report_environment, settle_environment_map)
                     .in_set(viewer::Stage::Lighting)
                     .after(LightingSet),
             );
@@ -891,6 +891,58 @@ pub fn report_environment(
         );
         println!("{line}");
         *said = true;
+    }
+}
+
+/// How many complete frames the renderer draws with a room's cubemap being
+/// filtered before the filtered maps are kept as they are.
+const ENVIRONMENT_SETTLE_FRAMES: u32 = 5;
+
+/// A room's cubemap is filtered once, not every frame. The game's room
+/// cubemaps do not change while a room is shown, but Bevy's probe pass
+/// filters a [`bevy::light::GeneratedEnvironmentMapLight`] again each frame
+/// (about 1 ms of the render thread, plus its GPU passes). Once the renderer
+/// has drawn a few complete frames with the filter running, the generator is
+/// taken off the camera and the [`bevy::light::EnvironmentMapLight`] it
+/// filtered into stays. A new cubemap (a room change, a new area) puts a
+/// generator back on and is settled again the same way.
+#[allow(clippy::type_complexity)]
+pub fn settle_environment_map(
+    mut commands: Commands,
+    camera: Query<
+        (
+            Entity,
+            Ref<bevy::light::GeneratedEnvironmentMapLight>,
+            Option<&bevy::light::EnvironmentMapLight>,
+        ),
+        With<MainCamera>,
+    >,
+    images: Res<Assets<Image>>,
+    drawn: Option<Res<viewer::drawn::DrawnFrames>>,
+    mut since: Local<Option<u32>>,
+) {
+    let Some(drawn) = drawn else {
+        return;
+    };
+    let Ok((entity, generated, light)) = camera.single() else {
+        *since = None;
+        return;
+    };
+    // Every image the filter reads and writes is in `Assets`, so it reaches
+    // the renderer this frame; drawn frames are counted from then on.
+    let ready = light.is_some_and(|light| {
+        images.contains(&light.diffuse_map) && images.contains(&light.specular_map)
+    }) && images.contains(&generated.environment_map);
+    if !ready || generated.is_changed() {
+        *since = None;
+        return;
+    }
+    let start = *since.get_or_insert(drawn.count());
+    if drawn.count().saturating_sub(start) >= ENVIRONMENT_SETTLE_FRAMES {
+        commands
+            .entity(entity)
+            .remove::<bevy::light::GeneratedEnvironmentMapLight>();
+        *since = None;
     }
 }
 
