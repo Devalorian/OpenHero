@@ -881,6 +881,7 @@ fn use_near_object(g: &mut Game) {
             at,
         ));
         g.log.push(format!("activating {}...", item.name));
+        info!("interact: using {} for {} ms", item.name, item.channel_ms);
     } else {
         g.used_object = Some(item.id);
     }
@@ -1211,6 +1212,7 @@ pub(crate) fn click_target(
                                 player_pos,
                             ));
                             g.log.push(format!("activating {}...", item.name));
+                            info!("interact: using {} for {} ms", item.name, item.channel_ms);
                         } else if item.kind == play::interact::InteractableKind::Door {
                             item.closed = !item.closed;
                             if let Some(col_idx) = item.collider_index {
@@ -2201,24 +2203,17 @@ pub(crate) fn step(
             g.destroyed_objects.insert(id);
             g.destroyed_spots.push(at);
         }
+        // A destroyed object counts once: as its death where a task has it
+        // destroyed (such a task also names it to use), else as its use.
+        let as_death = destroys && index.loaded().is_some_and(|m| !m.kills(&record).is_empty());
         tick_missions(
             g,
             &record,
-            true,
+            !as_death,
             &mut index,
             shared_install.as_deref().map(|s| &s.0),
             shared_catalog.as_deref().map(|c| &c.0),
         );
-        if destroys {
-            tick_missions(
-                g,
-                &record,
-                false,
-                &mut index,
-                shared_install.as_deref().map(|s| &s.0),
-                shared_catalog.as_deref().map(|c| &c.0),
-            );
-        }
     }
     // Each placed foe's step goes through its own capsule, so it walks on the
     // floor and around walls instead of through them.
