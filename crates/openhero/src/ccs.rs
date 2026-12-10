@@ -2548,8 +2548,8 @@ pub(crate) fn preview(
                     }
                 }
                 // A sound-only effect: the sounds its effect file lists.
-                None if fx.fx.rsplit('/').next().unwrap_or("").starts_with("audio_") => {
-                    for event in swtor_world::sfx::fxspec_sounds(install, &fx.fx) {
+                None if swtor_world::sfx::is_sound_dummy(&fx.fx) => {
+                    for event in swtor_world::sfx::sound_dummy_events(install, &fx.fx) {
                         showing.events.push((t, Cue::Sound(event)));
                     }
                 }
