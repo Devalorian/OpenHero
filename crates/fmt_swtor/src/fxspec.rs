@@ -1065,6 +1065,8 @@ pub fn normalize_fx_path(raw: &str, default_dir: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxEmitter {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub resource: String,
     pub attach_to: String,
@@ -1112,6 +1114,8 @@ pub struct FxEmitter {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxLight {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub attach_to: String,
     pub attach_bone: String,
@@ -1154,6 +1158,8 @@ pub struct FxLight {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxLightning {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub attach_to: String,
     pub attach_bone: String,
@@ -1217,6 +1223,8 @@ pub struct FxLightning {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxModel {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub resource: String,
     pub attach_to: String,
@@ -1288,6 +1296,8 @@ pub struct FxProjectorLayer {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxProjector {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub texture: String,
     pub attach_to: String,
@@ -1344,6 +1354,8 @@ pub struct FxProjector {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxTransformer {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: String,
@@ -1391,6 +1403,8 @@ pub struct FxTransformer {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxTransformArc {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: String,
@@ -1411,6 +1425,8 @@ pub struct FxTransformArc {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxAttacher {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub attach_this: String,
     pub attach_to: String,
@@ -1428,6 +1444,8 @@ pub struct FxAttacher {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxModelFader {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: String,
@@ -1448,6 +1466,8 @@ pub struct FxModelFader {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxGroup {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub resource: String,
     pub critical: bool,
@@ -1466,7 +1486,6 @@ pub struct FxGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
-    pub start_if: String,
     pub start_anim_note: String,
     pub start_if_note_interrupted: bool,
     pub stop_anim_note: String,
@@ -1483,6 +1502,8 @@ pub struct FxGroup {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxSound {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub resource: String,
     pub audio_start_event: String,
@@ -1511,6 +1532,8 @@ pub struct FxSound {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxFollower {
     pub name: String,
+    /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
+    pub gate: StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub attach_to: String,
@@ -1582,6 +1605,75 @@ pub struct FxSpecXml {
     pub zaps: Vec<FxGroup>,
 }
 
+/// A node's start conditions and play-time bindings, from its `_fxStartIF`
+/// table (`<k>` key, `<e>` value pairs) and its `_fxCheckDynData` flag.
+///
+/// When an effect plays, the caller passes key and value pairs. A key that
+/// starts with `@` is a binding: its value is written into the node field
+/// that the table names for that key. Every other key is a condition value,
+/// stored once for the whole effect, and the first value given for a key is
+/// kept. A node with `check_dyn_data` set starts only when every one of its
+/// conditions has a stored value that matches exactly, letter case included.
+/// A node without the flag ignores both its conditions and its bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StartGate {
+    /// `_fxCheckDynData`.
+    pub check_dyn_data: bool,
+    /// Entries whose key does not start with `@`, as key and required value.
+    pub conditions: Vec<(String, String)>,
+    /// Entries whose key starts with `@`, as key and the node field it sets.
+    pub bindings: Vec<(String, String)>,
+}
+
+impl StartGate {
+    /// Reads the table and the flag from a node element.
+    pub fn read(node: &crate::mat::Element) -> Self {
+        let mut out = Self::default();
+        for f in &node.children {
+            if !f.name.eq_ignore_ascii_case("f") {
+                continue;
+            }
+            match f.attribute("name") {
+                Some("_fxCheckDynData") => {
+                    out.check_dyn_data = f.text.trim().eq_ignore_ascii_case("true");
+                }
+                Some("_fxStartIF") => {
+                    let mut key: Option<String> = None;
+                    for kv in &f.children {
+                        if kv.name.eq_ignore_ascii_case("k") {
+                            key = Some(kv.text.trim().to_string());
+                        } else if kv.name.eq_ignore_ascii_case("e")
+                            && let Some(k) = key.take()
+                        {
+                            let v = kv.text.trim().to_string();
+                            if k.starts_with('@') {
+                                out.bindings.push((k, v));
+                            } else {
+                                out.conditions.push((k, v));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// True when the node may start, given the effect's condition values.
+    pub fn passes(&self, values: &[(String, String)]) -> bool {
+        if !self.check_dyn_data {
+            return true;
+        }
+        self.conditions.iter().all(|(k, want)| {
+            values
+                .iter()
+                .find(|(vk, _)| vk == k)
+                .is_some_and(|(_, v)| v == want)
+        })
+    }
+}
+
 fn field_map(el: &crate::mat::Element) -> BTreeMap<&str, &str> {
     let mut map = BTreeMap::new();
     for child in &el.children {
@@ -1621,6 +1713,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.emitters.push(FxEmitter {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         resource: str_field(&m, "_fxResourceName"),
@@ -1751,6 +1844,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.lights.push(FxLight {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         attach_to: str_field(&m, "_fxAttachTo"),
@@ -1836,6 +1930,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.lightning.push(FxLightning {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         attach_to: str_field(&m, "_fxAttachTo"),
@@ -2021,6 +2116,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.models.push(FxModel {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         resource: str_field(&m, "_fxResourceName"),
@@ -2177,6 +2273,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         .get("_fxProjectorUseHueing")
                         .is_some_and(|s| s.eq_ignore_ascii_case("true"));
                     out.projectors.push(FxProjector {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         texture,
@@ -2403,6 +2500,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.transformers.push(FxTransformer {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         asset_name: str_field(&m, "_fxAssetName"),
@@ -2539,6 +2637,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.arcs.push(FxTransformArc {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         asset_name: str_field(&m, "_fxAssetName"),
@@ -2578,6 +2677,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.attachers.push(FxAttacher {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         attach_this: str_field(&m, "_fxAttachThis"),
@@ -2628,6 +2728,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         .and_then(|s| s.parse::<f32>().ok())
                         .unwrap_or(0.0);
                     out.followers.push(FxFollower {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         asset_name: str_field(&m, "_fxAssetName"),
@@ -2778,6 +2879,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.model_faders.push(FxModelFader {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         asset_name: str_field(&m, "_fxAssetName"),
@@ -2829,6 +2931,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     target_vec.push(FxGroup {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         resource: str_field(&m, "_fxResourceName"),
@@ -2873,7 +2976,6 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .get("_fxTimeOut")
                             .and_then(|s| parse_duration(s))
                             .unwrap_or(0.0),
-                        start_if: str_field(&m, "_fxStartIF"),
                         start_anim_note: str_field(&m, "_fxStartAnimNote"),
                         start_if_note_interrupted: m
                             .get("_fxStartIfNoteInterrupted")
@@ -2919,6 +3021,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 for e in &field.children {
                     let m = field_map(e);
                     out.sounds.push(FxSound {
+                        gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
                         resource: str_field(&m, "_fxResourceName"),
@@ -2986,6 +3089,43 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
 
 #[cfg(test)]
 mod tests {
+    /// The weapon rig's node tables, as the game writes them: a condition
+    /// list with `ON`, `TRAILS` and `WEAPONHAND`, plus one binding.
+    #[test]
+    fn start_gate_reads_pairs_and_matches_exactly() {
+        let xml = "<e><f name='_fxCheckDynData'>true</f>\
+            <f name='_fxStartIF'><k>ON</k><e>TRUE</e><k>TRAILS</k><e>TRUE</e>\
+            <k>WEAPONHAND</k><e>RIGHT</e><k>@Color</k><e>_fxDiffuseColor</e></f></e>";
+        let el = crate::mat::read_xml(xml).unwrap();
+        let g = StartGate::read(&el);
+        assert!(g.check_dyn_data);
+        assert_eq!(
+            g.conditions,
+            vec![
+                ("ON".to_string(), "TRUE".to_string()),
+                ("TRAILS".to_string(), "TRUE".to_string()),
+                ("WEAPONHAND".to_string(), "RIGHT".to_string()),
+            ]
+        );
+        assert_eq!(g.bindings, vec![("@Color".to_string(), "_fxDiffuseColor".to_string())]);
+        let v = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+            p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        // Weapon active, right hand: every condition matches.
+        assert!(g.passes(&v(&[("ON", "TRUE"), ("TRAILS", "TRUE"), ("WEAPONHAND", "RIGHT")])));
+        // Inactive weapon: `ON` is missing.
+        assert!(!g.passes(&v(&[("OFF", "TRUE"), ("WEAPONHAND", "RIGHT")])));
+        // Offhand weapon.
+        assert!(!g.passes(&v(&[("ON", "TRUE"), ("TRAILS", "TRUE"), ("WEAPONHAND", "LEFT")])));
+        // Letter case must match.
+        assert!(!g.passes(&v(&[("ON", "true"), ("TRAILS", "TRUE"), ("WEAPONHAND", "RIGHT")])));
+        // No values at all.
+        assert!(!g.passes(&[]));
+        // Without `_fxCheckDynData` the node ignores its conditions.
+        let off = StartGate { check_dyn_data: false, ..g };
+        assert!(off.passes(&[]));
+    }
+
     use super::*;
 
     const SAMPLE: &str = "\

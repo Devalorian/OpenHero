@@ -176,7 +176,16 @@ This section records what has been learned about the unknowns so far. Each state
 - The way a gradient becomes the four particle hue shader colors has not been traced yet. (Inferred that the gradient's keys feed those four colors.)
 - Other game data fields can also choose a hue, including a hue override on effects, an area-effect color, the item appearance's effect and default color, a weapon color, and a mount's hue source (default, none, or the captain's or occupant's color crystal). How these combine has not been traced yet.
 
-### Unknowns 4, 5 and 6
+### Unknown 4. Particle size
+
+- A particle's size comes from `Size2D`, evaluated at the particle's age over its lifespan. A particle file without `Size2D` uses a size of 0.01. (Observed.)
+- A size below 0.00001 becomes 0. A size above 1000 becomes 1. (Observed.)
+- `Size2D` is evaluated again every frame when `ResizeEachUpdate` is on, which is the default. Otherwise it is evaluated once, at birth. (Observed.)
+- `XScale2D` and `YScale2D` scale the size along the two quad axes. They are re-evaluated every frame when `ScaleEachUpdate` is on, which is the default. Otherwise they are evaluated once, at birth. (Observed.)
+- The scales apply only when the file sets both of them. A file that sets only one has a scale of 1 on both axes. (Observed.)
+- The quad's width is `Size2D` times `XScale2D`, and its height is `Size2D` times `YScale2D`. (Inferred from the bounding radius, which is the larger scale times the size.)
+
+### Unknowns 5 and 6
 
 These have not been researched in this pass. The existing simulation notes already cover part of them: particle size scales are drawn once at birth unless the particle is set to scale each update, ranges are drawn from a Gaussian, and child emitters are linked and spawned at death or on collision.
 
@@ -184,6 +193,8 @@ These have not been researched in this pass. The existing simulation notes alrea
 
 1. Research the six unknowns above.
 2. Parse `_fxStartIF` as a table on every node type. Apply its conditions, and bind dynamic data to the named fields. Remove `apply_params` name guessing and the whole-effect recolor.
+   - Done for conditions. Every node type now reads its `_fxStartIF` table and its `_fxCheckDynData` flag. The condition values an effect is played with are stored once per effect, with the first value for a key kept. A node starts only when its conditions match exactly. The old expression evaluator is removed. `crates/cli/examples/fx_gate_trace.rs` prints which nodes start for a given set of values.
+   - Still to do: bindings are parsed but not yet applied, so `apply_params` still guesses field names and still recolors the whole effect.
 3. Run the appearance script live for every cast with `EppRuntimeInstance`, fed by real animation notes, projectile events and combat results. Remove the hand-written ability and script rules from `armory.rs`.
 4. End nodes through their stop triggers, and remove the made-up durations.
 5. Parse two-stage curves and ranges inside keyframes, draw ranges for each particle, and keep curves animated through to the runtime. Remove the made-up limits that the client does not have.

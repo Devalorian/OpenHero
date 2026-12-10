@@ -212,6 +212,8 @@ fn parse_transform_curve(raw: &str) -> TransformCurve {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedGroup {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub when_to_start: FxTrigger,
     pub start_fx_name: String,
@@ -222,7 +224,6 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
-    pub start_if: String,
 }
 
 /// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
@@ -249,6 +250,8 @@ fn parse_follow_axis_mode(raw: &str) -> FollowAxisMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDummy {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
@@ -290,6 +293,8 @@ pub struct ResolvedDummy {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAttacher {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub attach_this: String,
     pub attach_to: String,
@@ -306,6 +311,8 @@ pub struct ResolvedAttacher {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModelFader {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: FxTrigger,
@@ -326,6 +333,8 @@ pub struct ResolvedModelFader {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSubFxSpawner {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
@@ -347,6 +356,8 @@ pub struct ResolvedSubFxSpawner {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedEmitter {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
@@ -527,6 +538,8 @@ pub struct ResolvedEmitter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTransformer {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: FxTrigger,
@@ -568,6 +581,8 @@ pub struct ResolvedTransformer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedArc {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub asset_name: String,
     pub when_to_start: FxTrigger,
@@ -610,6 +625,8 @@ impl Default for ResolvedModelMaterial {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub resource: String,
     pub diffuse_texture: Option<String>,
@@ -696,6 +713,8 @@ pub struct ResolvedProjectorLayer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedProjector {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
@@ -746,6 +765,8 @@ pub struct ResolvedProjector {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLight {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
@@ -786,6 +807,8 @@ pub struct ResolvedLight {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLightning {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub source_node: Option<String>,
     pub source_target: AttachTarget,
@@ -856,6 +879,8 @@ pub enum FxTimerType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSound {
     pub name: String,
+    /// The node's start conditions, checked when it starts.
+    pub gate: fxspec::StartGate,
     pub owner_name: String,
     pub audio_start_event: String,
     pub audio_stop_event: String,
@@ -880,6 +905,10 @@ pub struct ResolvedSound {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedFx {
     pub name: String,
+    /// Condition values passed when the effect plays: every dynamic-data
+    /// pair whose key does not start with `@`. The first value given for a
+    /// key is kept. Nodes check these through their [`fxspec::StartGate`].
+    pub condition_values: Vec<(String, String)>,
     pub display_name: String,
     pub master_name: String,
     pub master_timeout: f32,
@@ -943,6 +972,15 @@ impl ResolvedFx {
     /// `@fxParticleLifeSpanModifier`, and `@fxScale`).
     pub fn apply_params(&mut self, params: &[(String, String)]) {
         for (k, v) in params {
+            let key = k.trim();
+            if !key.is_empty()
+                && !key.starts_with('@')
+                && !self.condition_values.iter().any(|(ck, _)| ck == key)
+            {
+                self.condition_values.push((key.to_string(), v.trim().to_string()));
+            }
+        }
+        for (k, v) in params {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if val.is_empty() {
@@ -964,6 +1002,7 @@ impl ResolvedFx {
                     if !start_ev.is_empty() {
                         if self.sounds.is_empty() {
                             self.sounds.push(ResolvedSound {
+                                gate: fxspec::StartGate::default(),
                                 name: "epp_audio".to_string(),
                                 owner_name: self.master_name.clone(),
                                 audio_start_event: start_ev,
@@ -1502,6 +1541,7 @@ pub fn resolve_projectile_fallback(
         ..Default::default()
     };
     out.dummies.push(ResolvedDummy {
+        gate: fxspec::StartGate::default(),
         name: "epp_proj".to_string(),
         owner_name: "epp_proj_master".to_string(),
         attach_target: AttachTarget::Caster,
@@ -1541,6 +1581,7 @@ pub fn resolve_projectile_fallback(
     });
     if arc > 0.01 {
         out.arcs.push(ResolvedArc {
+            gate: fxspec::StartGate::default(),
             name: "epp_proj_arc".to_string(),
             owner_name: "epp_proj_master".to_string(),
             asset_name: "epp_proj".to_string(),
@@ -1557,6 +1598,7 @@ pub fn resolve_projectile_fallback(
         });
     }
     out.emitters.push(ResolvedEmitter {
+        gate: fxspec::StartGate::default(),
         name: "epp_proj_glow".to_string(),
         owner_name: "epp_proj_master".to_string(),
         attach_target: AttachTarget::Caster,
@@ -1833,6 +1875,7 @@ impl ResolvedFx {
         self.dummies.insert(
             0,
             ResolvedDummy {
+                gate: fxspec::StartGate::default(),
                 name: "epp_proj".to_string(),
                 owner_name: master.clone(),
                 attach_target: AttachTarget::Caster,
@@ -1873,6 +1916,7 @@ impl ResolvedFx {
         );
         if arc > 0.01 {
             self.arcs.push(ResolvedArc {
+                gate: fxspec::StartGate::default(),
                 name: "epp_proj_arc".to_string(),
                 owner_name: master.clone(),
                 asset_name: "epp_proj".to_string(),
@@ -2186,6 +2230,7 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         (None, None, None)
     };
     ResolvedTransformer {
+        gate: tr.gate.clone(),
         name: tr.name.clone(),
         owner_name: tr.owner_name.clone(),
         asset_name: tr.asset_name.clone(),
@@ -2506,6 +2551,7 @@ where
 
     for g in &xml.groups {
         out.groups.push(ResolvedGroup {
+            gate: g.gate.clone(),
             name: g.name.clone(),
             owner_name: g.owner_name.clone(),
             when_to_start: parse_trigger(&g.when_to_start),
@@ -2517,7 +2563,6 @@ where
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
-            start_if: g.start_if.clone(),
         });
     }
 
@@ -2535,6 +2580,7 @@ where
             AttachTarget::Target
         };
         ResolvedArc {
+            gate: a.gate.clone(),
             name: a.name.clone(),
             owner_name: a.owner_name.clone(),
             asset_name: a.asset_name.clone(),
@@ -2562,6 +2608,7 @@ where
         let trig = parse_trigger(&att.when_to_start);
         if trig != FxTrigger::Never && !att.attach_this.is_empty() {
             out.attachers.push(ResolvedAttacher {
+                gate: att.gate.clone(),
                 name: att.name.clone(),
                 owner_name: att.owner_name.clone(),
                 attach_this: att.attach_this.clone(),
@@ -2581,6 +2628,7 @@ where
         let trig = parse_trigger(&mf.when_to_start);
         if trig != FxTrigger::Never && !mf.asset_name.is_empty() {
             out.model_faders.push(ResolvedModelFader {
+                gate: mf.gate.clone(),
                 name: mf.name.clone(),
                 owner_name: mf.owner_name.clone(),
                 asset_name: mf.asset_name.clone(),
@@ -2674,6 +2722,7 @@ where
                         raw_local_pos
                     };
                 out.dummies.push(ResolvedDummy {
+                    gate: e.gate.clone(),
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
                     attach_target,
@@ -2740,6 +2789,7 @@ where
                     .copied()
                     .unwrap_or(xml.master_timeout);
                 out.sub_spawners.push(ResolvedSubFxSpawner {
+                    gate: e.gate.clone(),
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
                     attach_target: sub_target,
@@ -2873,6 +2923,7 @@ where
                     .map(|r| r.midpoint().clamp(0.0, 10.0))
                     .unwrap_or(0.0);
                 out.models.push(ResolvedModel {
+                    gate: e.gate.clone(),
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
                     resource: norm,
@@ -3603,6 +3654,7 @@ where
             e.scale
         };
         out.emitters.push(ResolvedEmitter {
+            gate: e.gate.clone(),
             name: e.name.clone(),
             owner_name: e.owner_name.clone(),
             attach_target,
@@ -3836,6 +3888,7 @@ where
             .get(m.name.as_str())
             .map(|a| resolve_arc_entry(a));
         out.models.push(ResolvedModel {
+            gate: m.gate.clone(),
             name: m.name.clone(),
             owner_name: m.owner_name.clone(),
             resource,
@@ -3947,6 +4000,7 @@ where
             .clamp(0.1, 8.0);
         let transformer = find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
+            gate: p.gate.clone(),
             name: p.name.clone(),
             owner_name: p.owner_name.clone(),
             texture,
@@ -4153,6 +4207,7 @@ where
             0.35
         };
         out.lights.push(ResolvedLight {
+            gate: l.gate.clone(),
             name: l.name.clone(),
             owner_name: l.owner_name.clone(),
             attach_target,
@@ -4237,6 +4292,7 @@ where
             1.2
         };
         out.lightning.push(ResolvedLightning {
+            gate: zap.gate.clone(),
             name: zap.name.clone(),
             owner_name: zap.owner_name.clone(),
             source_node: internal_attach_node(&zap.attach_to)
@@ -4375,6 +4431,7 @@ where
             f.name.clone()
         };
         out.dummies.push(ResolvedDummy {
+            gate: f.gate.clone(),
             name: dummy_name,
             owner_name: f.owner_name.clone(),
             attach_target,
@@ -4490,6 +4547,7 @@ where
             continue;
         }
         out.sounds.push(ResolvedSound {
+            gate: s.gate.clone(),
             name: s.name.clone(),
             owner_name: s.owner_name.clone(),
             audio_start_event: start_event,

@@ -32,36 +32,6 @@ pub(super) enum FxEvent {
     Tick(u32),
 }
 
-/// Evaluates HeroEngine's native `_fxStartIF` condition expression against
-/// the current FX instance state (supporting `!`, `==`, `!=`, `true`/`false`,
-/// and dynamic-data key lookups).
-pub(super) fn eval_start_if(expr: &str, inst: &FxInstance) -> bool {
-    let s = expr.trim();
-    if s.is_empty() {
-        return true;
-    }
-    if let Some(inner) = s.strip_prefix('!') {
-        return !eval_start_if(inner, inst);
-    }
-    if s.eq_ignore_ascii_case("true") || s == "1" {
-        return true;
-    }
-    if s.eq_ignore_ascii_case("false") || s == "0" {
-        return false;
-    }
-    if let Some((lhs, rhs)) = s.split_once("!=") {
-        return !lhs.trim().eq_ignore_ascii_case(rhs.trim());
-    }
-    if let Some((lhs, rhs)) = s.split_once("==") {
-        return lhs.trim().eq_ignore_ascii_case(rhs.trim());
-    }
-    // Check if named node/target is present on this instance.
-    if s.eq_ignore_ascii_case("HASTARGET") || s.eq_ignore_ascii_case("TARGET") {
-        return inst.target.is_some();
-    }
-    true
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum ActionKind {
     StartGroup(usize),
@@ -81,6 +51,25 @@ pub(super) enum ActionKind {
 }
 
 impl ActionKind {
+    /// The start conditions of the node this action starts, if it starts one.
+    pub(super) fn gate<'a>(&self, spec: &'a ResolvedFx) -> Option<&'a fmt_swtor::fxspec::StartGate> {
+        Some(match *self {
+            ActionKind::StartGroup(i) => &spec.groups.get(i)?.gate,
+            ActionKind::StartDummy(i) => &spec.dummies.get(i)?.gate,
+            ActionKind::StartModel(i) => &spec.models.get(i)?.gate,
+            ActionKind::StartProjector(i) => &spec.projectors.get(i)?.gate,
+            ActionKind::StartEmitter(i) => &spec.emitters.get(i)?.gate,
+            ActionKind::StartSubFxSpawner(i) => &spec.sub_spawners.get(i)?.gate,
+            ActionKind::StartLight(i) => &spec.lights.get(i)?.gate,
+            ActionKind::StartLightning(i) => &spec.lightning.get(i)?.gate,
+            ActionKind::StartAttacher(i) => &spec.attachers.get(i)?.gate,
+            ActionKind::StartTransformer(i) => &spec.transformers.get(i)?.gate,
+            ActionKind::StartArc(i) => &spec.arcs.get(i)?.gate,
+            ActionKind::StartModelFader(i) => &spec.model_faders.get(i)?.gate,
+            ActionKind::StopGroup(_) | ActionKind::StopNode(_) => return None,
+        })
+    }
+
     pub(super) fn priority(&self) -> u8 {
         match self {
             ActionKind::StartGroup(_) => 0,
@@ -413,7 +402,9 @@ pub fn spawn_fx(
                 {
                     if inst.sounds_fired {
                         for snd in &inst.spec.sounds {
-                            if !snd.audio_stop_event.is_empty() {
+                            if !snd.audio_stop_event.is_empty()
+                                && snd.gate.passes(&inst.spec.condition_values)
+                            {
                                 sound_queue.0.push(AttenuatedSoundEvent::stop_only(
                                     snd.audio_stop_event.clone(),
                                     snd.fade_out_length,
@@ -791,6 +782,9 @@ pub fn step_fx_instances(
         if !inst.sounds_fired && !inst.spec.sounds.is_empty() {
             inst.sounds_fired = true;
             for snd in &inst.spec.sounds {
+                if !snd.gate.passes(&inst.spec.condition_values) {
+                    continue;
+                }
                 let src_id = match snd.attach_target {
                     AttachTarget::Target => inst.target.unwrap_or(inst.caster),
                     AttachTarget::Caster => inst.caster,
@@ -951,7 +945,9 @@ pub fn step_fx_instances(
             } else {
                 if inst.sounds_fired {
                     for snd in &inst.spec.sounds {
-                        if !snd.audio_stop_event.is_empty() {
+                        if !snd.audio_stop_event.is_empty()
+                            && snd.gate.passes(&inst.spec.condition_values)
+                        {
                             sound_queue.0.push(AttenuatedSoundEvent::stop_only(
                                 snd.audio_stop_event.clone(),
                                 snd.fade_out_length,
@@ -1723,12 +1719,17 @@ pub fn step_fx_instances(
             due.sort_by_key(ActionKind::priority);
 
             for action in due {
+                // A node whose `_fxStartIF` conditions fail does not start,
+                // and the nodes waiting on its start event never hear it.
+                if action
+                    .gate(&spec)
+                    .is_some_and(|g| !g.passes(&spec.condition_values))
+                {
+                    continue;
+                }
                 match action {
                     ActionKind::StartGroup(i) => {
                         let g = &spec.groups[i];
-                        if !eval_start_if(&g.start_if, &inst) {
-                            continue;
-                        }
                         if !g.name.is_empty() {
                             inst.events.push(FxEvent::Started(g.name.clone()));
                             if g.time_out > 0.0 {
