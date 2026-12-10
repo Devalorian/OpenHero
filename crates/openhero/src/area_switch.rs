@@ -184,10 +184,12 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         crate::armory::PendingAreaEnemies,
         crate::area_stream::PendingAreaBuild,
         crate::area_stream::RevealArea,
+        crate::area_stream::AreaPeople,
         crate::area_stream::AreaChoice,
         crate::grass::GrassField,
     );
     world.insert_resource(viewer::Walk::default());
+    world.insert_resource(crate::uploads::StagedUploads::default());
     // Resources every run keeps that the area filled: emptied, not taken.
     world.insert_resource(viewer::AreaStages(Vec::new()));
     // What the area added to the main camera (its fog, sky, depth of
