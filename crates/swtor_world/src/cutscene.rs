@@ -1955,6 +1955,14 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
+                if let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor)
+                    && fqn.starts_with("plc.")
+                {
+                    println!(
+                        "cutscene prop action: t={:.2} {fqn}: {} '{}' {}",
+                        self.node_time, action.kind, action.arg, action.params
+                    );
+                }
                 if let Some(ev) = self.place_prop(action) {
                     events.push(ev);
                 }
