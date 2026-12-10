@@ -330,8 +330,16 @@ pub fn open_conversation_with(
         }
     }
     let checked = viewer::talk::quests_checked(&c);
+    // The defaults' `quest_step` only starts a mission the log doesn't hold
+    // yet: put on held ones it moved the player's own mission back to step 1
+    // whenever its conversation opened (answering Derrin Weller's holocom
+    // call at step 5). Set in the run's environment, it still forces each.
+    let forced = viewer::run_env::var(viewer::run_env::QUEST_STEP_FROM_DEFAULTS).is_err();
     if let Some(step) = quest_step_override() {
         for q in &checked {
+            if !forced && game.world.quests.progress(*q).is_some() {
+                continue;
+            }
             game.world.quests.take(*q);
             game.world.quests.set_step(*q, step);
         }
