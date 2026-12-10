@@ -140,6 +140,10 @@ mod target_ring;
 mod window_brand;
 #[cfg(feature = "flash_hud")]
 mod taxi;
+mod uploads;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub(crate) use area_stream::*;
 pub(crate) use armory::*;
@@ -256,7 +260,18 @@ fn main() {
     );
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    // The loading screen's workers run on the async compute pool below the
+    // frame's own threads: at the same priority they took the cores from the
+    // render and frame systems, and loading-screen frames ran 100-400 ms.
+    let task_pools = {
+        let mut options = bevy::app::TaskPoolOptions::default();
+        options.async_compute.on_thread_spawn =
+            Some(std::sync::Arc::new(tor_vfs::priority::background));
+        bevy::app::TaskPoolPlugin {
+            task_pool_options: options,
+        }
+    };
+    app.add_plugins(DefaultPlugins.set(task_pools).set(WindowPlugin {
         primary_window: Some(Window {
             title: window_brand::title().into(),
             // The shape the occlusion pass judges from as well: `ASPECT`
@@ -391,6 +406,14 @@ fn main() {
             .in_set(Stage::Loading)
             .after(tick_loading_screen),
     )
+    .init_resource::<uploads::StagedUploads>()
+    .add_systems(
+        Update,
+        uploads::drain_staged
+            .in_set(Stage::Loading)
+            .after(tick_loading_screen)
+            .before(reveal_area),
+    )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (finish_catalog_build, finish_clips_build, start_arm_build, finish_arm_build).chain().in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, area_stream::start_lighting_prefetch.in_set(Stage::Loading).before(run_area_startup))
@@ -399,7 +422,8 @@ fn main() {
     .add_systems(
         Update,
         (
-            (show_area, show_conversation, finish_loading_screen)
+            show_area_people.run_if(resource_exists::<AreaPeople>),
+            (show_area, show_conversation)
                 .chain()
                 .run_if(area_build_ready),
             tick_loading_screen,

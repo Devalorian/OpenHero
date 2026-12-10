@@ -235,6 +235,20 @@ pub(crate) struct PendingAreaNpcs {
     /// before any other: by distance alone they waited behind every nearer
     /// NPC of a freshly loaded area and missed the scene.
     pub(crate) first: std::collections::HashSet<String>,
+    /// The arrival's NPCs the build left to the streamer: the loading
+    /// screen stays until each is dressed.
+    pub(crate) arrival: std::collections::HashSet<String>,
+}
+
+/// How long the arrival's build dresses NPCs in its own frame before
+/// leaving the rest to the streamer (`OPENHERO_ARRIVAL_DRESS_MS`, 15 ms).
+fn arrival_dress_budget() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        viewer::run_env::var("OPENHERO_ARRIVAL_DRESS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(15),
+    )
 }
 
 /// One NPC's look, read on a worker, with its materials' decoded maps.
@@ -748,10 +762,12 @@ pub(crate) fn build_terrain_tiles(
         return (0..tiles.len()).filter_map(build).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     let mut built: Vec<BuiltTile> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -839,6 +855,7 @@ enum LightDecode {
     Lut(Result<(u32, Vec<u8>), String>),
     Ramp(Result<[Vec<[f32; 3]>; 2], String>),
     Cloud(Result<(u32, u32, Vec<u8>), String>),
+    Falloff(Result<Vec<[f32; 3]>, String>),
 }
 
 /// What [`start_lighting_prefetch`]'s worker read for an area: the area
@@ -848,10 +865,28 @@ struct LightingPrefetch {
     area_id: String,
     parsed: Option<std::sync::Arc<swtor_world::areas::ParsedArea>>,
     decoded: std::collections::HashMap<(u8, String), LightDecode>,
+    /// The area's effect lights, read.
+    fx_lights: Option<Vec<swtor_world::lighting::FxAreaLight>>,
+    /// Its rooms' lighting zones, read.
+    zones: Option<Result<Vec<swtor_world::lighting::RoomZone>, String>>,
 }
 
 static LIGHTING_PREFETCH: std::sync::Mutex<Option<LightingPrefetch>> =
     std::sync::Mutex::new(None);
+
+/// The area's effect lights, when the worker read them for `id`, taken.
+fn prefetched_fx_lights(id: &str) -> Option<Vec<swtor_world::lighting::FxAreaLight>> {
+    let mut held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_mut().filter(|p| p.area_id == id)?;
+    held.fx_lights.take()
+}
+
+/// The area's room lighting zones, when the worker read them for `id`, taken.
+fn prefetched_zones(id: &str) -> Option<Result<Vec<swtor_world::lighting::RoomZone>, String>> {
+    let mut held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_mut().filter(|p| p.area_id == id)?;
+    held.zones.take()
+}
 
 /// The area's parse, when the worker made it for `id`.
 fn prefetched_parse(id: &str) -> Option<std::sync::Arc<swtor_world::areas::ParsedArea>> {
@@ -901,13 +936,11 @@ pub(crate) fn start_lighting_prefetch(
                 swtor_world::lighting::of_area_from(&parsed, profile.as_deref(), None)
                     .into_iter()
                     .collect();
-            if profile.is_none() {
-                wanted.extend(
-                    swtor_world::lighting::room_zones_from(&parsed)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|zone| zone.lighting),
-                );
+            let zones = profile
+                .is_none()
+                .then(|| swtor_world::lighting::room_zones_from(&parsed));
+            if let Some(Ok(read)) = &zones {
+                wanted.extend(read.iter().map(|zone| zone.lighting.clone()));
             }
             let mut decoded = std::collections::HashMap::new();
             for l in &wanted {
@@ -948,6 +981,33 @@ pub(crate) fn start_lighting_prefetch(
                     decoded.insert(key, value);
                 }
             }
+            // The lamps' lens (gobo) maps, falloff curves and profile
+            // ramps, and the area's effect lights (~0.1 s of the start-up
+            // frame otherwise).
+            let files: &dyn swtor_world::materials::Files = &*install;
+            for lamp in swtor_world::lighting::lamps_from(&parsed) {
+                let named: [(u8, Option<&str>); 3] = [
+                    (4, lamp.lens.as_deref()),
+                    (5, lamp.falloff.as_deref()),
+                    (2, lamp.profile.as_deref()),
+                ];
+                for (kind, name) in named {
+                    let Some(name) = name else { continue };
+                    let key = (kind, name.to_ascii_lowercase());
+                    if decoded.contains_key(&key) {
+                        continue;
+                    }
+                    let value = match kind {
+                        4 => LightDecode::Cloud(swtor_world::lighting::light_texture_rgba(
+                            files, name,
+                        )),
+                        5 => LightDecode::Falloff(swtor_world::lighting::falloff_1d(files, name)),
+                        _ => LightDecode::Ramp(swtor_world::lighting::ramp_2d(files, name)),
+                    };
+                    decoded.insert(key, value);
+                }
+            }
+            let fx_lights = Some(swtor_world::lighting::area_fx_lights_from(&install, &parsed));
             info!(
                 "perf: area {id} parsed and {} lighting textures decoded in {:.0} ms on a worker",
                 decoded.len(),
@@ -958,6 +1018,8 @@ pub(crate) fn start_lighting_prefetch(
                     area_id: id,
                     parsed: Some(parsed),
                     decoded,
+                    fx_lights,
+                    zones,
                 });
             }
         })
@@ -1033,6 +1095,7 @@ pub(crate) fn load_area_play(
     game.log.push(viewer::area_play_report(&area));
     // The room's own light rig, from the settings text beside its rooms. A
     // room can be tried on its own with `OPENHERO_LIGHT_PROFILE`.
+    let mut marks = Marks::new();
     let profile = std::env::var("OPENHERO_LIGHT_PROFILE").ok();
     let override_arrival = area
         .arrival()
@@ -1057,7 +1120,9 @@ pub(crate) fn load_area_play(
         };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
+    marks.mark("lighting");
     let mut lamps = swtor_world::lighting::lamps_from(&parsed);
+    marks.mark("lamps");
     // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
     // walking between rooms transitions lighting smoothly without hitching.
     let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
@@ -1227,12 +1292,16 @@ pub(crate) fn load_area_play(
         .and_then(|l| l.scrolling.mask_map.as_deref())
         .and_then(|n| load_cloud(n, &mut images));
 
+    marks.mark("area textures");
     // Build per-room lighting zones when no single profile was forced by env.
     let raw_zones = if profile.is_some() {
         vec![]
     } else {
-        swtor_world::lighting::room_zones_from(&parsed).unwrap_or_default()
+        prefetched_zones(&id)
+            .unwrap_or_else(|| swtor_world::lighting::room_zones_from(&parsed))
+            .unwrap_or_default()
     };
+    marks.mark("zones read");
     let mut sky_anchors: std::collections::HashMap<String, Vec3> = Default::default();
     let mut register_sky = |name: &str| {
         let lower = name.to_ascii_lowercase();
@@ -1345,6 +1414,8 @@ pub(crate) fn load_area_play(
         println!("{line}");
         game.log.push(line);
     }
+    marks.mark("zones built");
+    info!("{}", marks.line(&format!("load_area_play({id}) lighting")));
     info!(
         "perf: load_area_play({id}) took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
@@ -1363,7 +1434,10 @@ pub(crate) fn load_area_play(
             if let Some(name) = lamp.lens.as_deref() {
                 let key = name.to_ascii_lowercase();
                 if seen_gobo.insert(key)
-                    && let Ok((w, h, rgba)) = swtor_world::lighting::light_texture_rgba(&*install, name)
+                    && let Ok((w, h, rgba)) = match prefetched_light(&id, 4, name) {
+                        Some(LightDecode::Cloud(read)) => read,
+                        _ => swtor_world::lighting::light_texture_rgba(&*install, name),
+                    }
                 {
                     gobo_list.push((name.to_string(), w, h, rgba));
                 }
@@ -1371,7 +1445,10 @@ pub(crate) fn load_area_play(
             if let Some(name) = lamp.falloff.as_deref() {
                 let key = name.to_ascii_lowercase();
                 if seen_falloff.insert(key)
-                    && let Ok(curve) = swtor_world::lighting::falloff_1d(&*install, name)
+                    && let Ok(curve) = match prefetched_light(&id, 5, name) {
+                        Some(LightDecode::Falloff(read)) => read,
+                        _ => swtor_world::lighting::falloff_1d(&*install, name),
+                    }
                 {
                     falloff_list.push((name.to_string(), curve));
                 }
@@ -1425,7 +1502,8 @@ pub(crate) fn load_area_play(
     }
 
     let portals = swtor_world::lighting::room_portals_from(&parsed);
-    let fx_lights = swtor_world::lighting::area_fx_lights_from(&install, &parsed);
+    let fx_lights = prefetched_fx_lights(&id)
+        .unwrap_or_else(|| swtor_world::lighting::area_fx_lights_from(&install, &parsed));
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
@@ -1514,6 +1592,7 @@ pub(crate) fn area_build_ready(
     walk: Option<Res<SpawnerWalkBuild>>,
     looks: Option<Res<LookPrefetchBuild>>,
     geometry: Option<Res<crate::armory::AreaGeometryBuild>>,
+    people: Option<Res<AreaPeople>>,
 ) -> bool {
     // The workers (spawner walk, NPC looks, the arrival's animation sets)
     // are done first; the loading screen draws meanwhile.
@@ -1521,6 +1600,7 @@ pub(crate) fn area_build_ready(
         && walk.is_none()
         && looks.is_none()
         && geometry.is_none()
+        && people.is_none()
         && !viewer_bodies::body_sets_building()
 }
 
@@ -1864,7 +1944,7 @@ pub(crate) fn run_area_startup(world: &mut bevy::ecs::world::World) {
 }
 
 /// The full-window loading screen, drawn over everything else until
-/// [`finish_loading_screen`] removes it.
+/// [`reveal_area`] removes it.
 pub(crate) fn spawn_loading_screen(
     commands: &mut Commands,
     camera: Entity,
@@ -1982,32 +2062,51 @@ pub(crate) fn story_start_progress(
     }
 }
 
-/// Ends the area build. The loading screen stays up until [`reveal_area`]
-/// sees the area's camera drawing.
-pub(crate) fn finish_loading_screen(
-    mut commands: Commands,
-    drawn: Res<viewer::drawn::DrawnFrames>,
-) {
-    commands.remove_resource::<PendingAreaBuild>();
-    commands.insert_resource(RevealArea {
-        drawn: drawn.count(),
-        since: std::time::Instant::now(),
-    });
-}
+/// How long the loading screen waits at most for a class story's intro to
+/// open (its cast is usually dressed in a few seconds).
+pub(crate) const STORY_REVEAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Takes the loading screen and its camera away once the renderer has drawn
-/// two complete frames since the area was built, or after ten seconds if it
-/// never reports one.
+/// Takes the loading screen and its camera away once every staged mesh and
+/// image is back, a class story's intro has opened, and the renderer has
+/// drawn two complete frames since, or after ten seconds if it never
+/// reports one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reveal_area(
     mut commands: Commands,
-    reveal: Option<Res<RevealArea>>,
+    reveal: Option<ResMut<RevealArea>>,
     drawn: Res<viewer::drawn::DrawnFrames>,
     screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
+    staged: Res<crate::uploads::StagedUploads>,
+    npcs: Option<Res<PendingAreaNpcs>>,
+    story: Option<Res<crate::story::StoryRun>>,
+    mut story_wait: Local<Option<std::time::Instant>>,
 ) {
     let _slow = SlowSystem::new("reveal_area");
-    let Some(reveal) = reveal else {
+    let Some(mut reveal) = reveal else {
+        *story_wait = None;
         return;
     };
+    // The area's meshes and images are still being handed over, or the
+    // arrival's NPCs are still being dressed.
+    let npcs_left = npcs.as_deref().is_some_and(|n| !n.arrival.is_empty())
+        && reveal.since.elapsed() < LOADING_SCREEN_LIMIT;
+    if !staged.is_empty() || npcs_left {
+        if npcs_left {
+            reveal.drawn = drawn.count();
+        }
+        return;
+    }
+    // A class story's intro opens straight from the loading screen, as the
+    // game's does: its cast is dressed and its scene opened behind it. The
+    // screen counts its drawn frames from when the intro has opened.
+    if story.is_some() {
+        let since = *story_wait.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < STORY_REVEAL_LIMIT {
+            reveal.drawn = drawn.count();
+            reveal.since = std::time::Instant::now();
+            return;
+        }
+    }
     let shown = drawn.count().saturating_sub(reveal.drawn) >= LOADING_SCREEN_FRAMES;
     if !shown && reveal.since.elapsed() < LOADING_SCREEN_LIMIT {
         return;
@@ -2032,6 +2131,56 @@ pub(crate) fn reveal_area(
     }
 }
 
+/// What the area's placements and parts let the player walk on: every
+/// placement but skybox rooms (`is_sky` takes a lower-case room name),
+/// non-blocking placeables, design helpers, phase barriers, and purely
+/// translucent meshes.
+pub(crate) fn walk_collision(
+    placed: &[viewer::model::Placed],
+    parts: &[swtor_world::areas::PlacedPart],
+    is_sky: &dyn Fn(&str) -> bool,
+) -> viewer::collision::Collision {
+    let mut has_any_part = vec![false; placed.len()];
+    let mut has_solid_part = vec![false; placed.len()];
+    for part in parts {
+        has_any_part[part.placement] = true;
+        if part.occluder.is_some() {
+            has_solid_part[part.placement] = true;
+        }
+    }
+    let walkable: Vec<&viewer::model::Placed> = placed
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !is_sky(&p.room.to_ascii_lowercase()))
+        .filter(|(_, p)| swtor_world::placeables::blocks_walking(p))
+        .filter(|(idx, p)| {
+            // Exclude level-designer blocking volumes (such as story
+            // phase doorway blockers under `art/static/designblockout`)
+            // and phase/barrier meshes so the player can freely explore
+            // out of instanced spawn rooms.
+            if swtor_world::areas::design_helper(&p.path)
+                || swtor_world::areas::fade_portal(&p.path)
+            {
+                return false;
+            }
+            let lower = p.path.to_ascii_lowercase();
+            if lower.contains("phase")
+                || lower.contains("barrier")
+                || lower.contains("forcefield")
+                || lower.contains("blocker")
+                || lower.contains("story_gate")
+            {
+                return false;
+            }
+            // Let players walk through purely translucent meshes such
+            // as energy curtains and phase walls.
+            !has_any_part[*idx] || has_solid_part[*idx]
+        })
+        .map(|(_, p)| p)
+        .collect();
+    viewer::collision::Collision::from_placed_refs(&walkable)
+}
+
 /// and placed as the game places them, with each placement's rotation.
 // Bevy system parameters are resources, not one argument list.
 #[allow(clippy::too_many_arguments)]
@@ -2043,23 +2192,21 @@ pub(crate) fn show_area(
     mut game: ResMut<Game>,
     area_play: Option<Res<AreaPlay>>,
     area_lighting: Option<Res<AreaLighting>>,
-    animation: Option<Res<AnimationSet>>,
-    mut music: ResMut<MusicPlayer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
-    (spawner_walk, mut look_prefetch, mut geometry): (
-        Option<Res<SpawnerWalk>>,
-        Option<ResMut<LookPrefetch>>,
-        Option<ResMut<crate::armory::AreaGeometry>>,
-    ),
-    (room_ramps, global_ramp): (
+    mut geometry: Option<ResMut<crate::armory::AreaGeometry>>,
+    (room_ramps, mut staged): (
         Res<viewer::uber::SwtorRoomRamps>,
-        Res<viewer::uber::SwtorRampTexture>,
+        ResMut<crate::uploads::StagedUploads>,
     ),
 ) {
     let show_started = std::time::Instant::now();
+    // [`show_area_people`] ends the build next frame, also when this one
+    // finds nothing to place.
+    commands.insert_resource(AreaPeople(None));
+    // What this build adds to `Assets` reaches the renderer a slice a frame.
+    let before = crate::uploads::Snapshot::take(&meshes, &images);
     let mut marks = Marks::new();
     let Some(area_play) = area_play else {
         return;
@@ -2269,54 +2416,30 @@ pub(crate) fn show_area(
                 .map(str::to_ascii_lowercase);
             // Compute drawable parts first so we know which placed models are
             // purely translucent (such as phase-gate forcefields and energy
-            // barriers) and should not block walking.
+            // barriers) and should not block walking. The loading screen's
+            // worker made both when it read the same placements.
             let parts_started = std::time::Instant::now();
-            let parts = viewer::model::placed_parts(&*install, &placed);
+            let worker_walk = prepared.as_mut().and_then(|g| g.walk.take()).filter(|w| {
+                w.placed == placed.len()
+                    && w.sky.len() == sky_anchors.len()
+                    && w.sky.iter().all(|room| sky_anchors.contains_key(room))
+            });
+            let (parts, made_collision) = match worker_walk {
+                Some(made) => (made.parts, Some((made.collision, made.with_terrain))),
+                None => (viewer::model::placed_parts(&*install, &placed), None),
+            };
             marks.mark("area models and parts");
             let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0;
-            let mut has_any_part = vec![false; placed.len()];
-            let mut has_solid_part = vec![false; placed.len()];
-            for part in &parts {
-                has_any_part[part.placement] = true;
-                if part.occluder.is_some() {
-                    has_solid_part[part.placement] = true;
-                }
-            }
             let coll_started = std::time::Instant::now();
-            // Exclude skybox rooms, non-blocking placeables, phase barriers,
-            // and purely translucent meshes from walkable collision geometry.
-            let walkable: Vec<&viewer::model::Placed> = placed
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
-                .filter(|(_, p)| swtor_world::placeables::blocks_walking(p))
-                .filter(|(idx, p)| {
-                    // Exclude level-designer blocking volumes (such as story
-                    // phase doorway blockers under `art/static/designblockout`)
-                    // and phase/barrier meshes so the player can freely explore
-                    // out of instanced spawn rooms.
-                    if swtor_world::areas::design_helper(&p.path)
-                        || swtor_world::areas::fade_portal(&p.path)
-                    {
-                        return false;
-                    }
-                    let lower = p.path.to_ascii_lowercase();
-                    if lower.contains("phase")
-                        || lower.contains("barrier")
-                        || lower.contains("forcefield")
-                        || lower.contains("blocker")
-                        || lower.contains("story_gate")
-                    {
-                        return false;
-                    }
-                    // Let players walk through purely translucent meshes such
-                    // as energy curtains and phase walls.
-                    !has_any_part[*idx] || has_solid_part[*idx]
-                })
-                .map(|(_, p)| p)
-                .collect();
+            let (collision, terrain_collided) = match made_collision {
+                Some(made) => made,
+                None => (
+                    walk_collision(&placed, &parts, &|room| sky_anchors.contains_key(room)),
+                    false,
+                ),
+            };
             let mut walk = Walk {
-                collision: viewer::collision::Collision::from_placed_refs(&walkable),
+                collision,
                 ..Default::default()
             };
             marks.mark("collision");
@@ -2333,154 +2456,22 @@ pub(crate) fn show_area(
             } else {
                 swtor_world::terrain::area_tiles(&install, &id)
             };
-            if let Ok((_, terrain_tiles, terrain_problems)) = terrain_result
+            if let Ok((_, terrain_tiles, _)) = &terrain_result
                 && !terrain_tiles.is_empty()
+                && !terrain_collided
             {
-                let terrain_started = std::time::Instant::now();
-                walk.collision.add_terrain_tiles(&terrain_tiles);
-                marks.mark("terrain colliders");
-                // Decoded on the loading screen's worker when it got there.
-                let pixels = prepared.as_mut().and_then(|g| g.terrain_pixels.take());
-                let (terrain_mat, terrain_hms, terrain_layers) = match pixels {
-                    Some((material, layers)) => {
-                        let (mat, hms) =
-                            finish_terrain_material(material, &mut materials, &mut images);
-                        (mat, hms, layers.map(|l| finish_terrain_layers(l, &mut images)))
-                    }
-                    None => {
-                        let (mat, hms) =
-                            build_terrain_material(&install, &id, &mut materials, &mut images);
-                        // The game's own painting: the area's palette, and
-                        // each tile's layers and weights (`terrain_splat`).
-                        (mat, hms, build_terrain_layers(&install, &id, &mut images))
-                    }
-                };
-                marks.mark("terrain materials");
-                let splat_base = materials
-                    .get(&terrain_mat)
-                    .cloned()
-                    .map(|mut m| {
-                        m.base_color = Color::WHITE;
-                        m.base_color_texture = None;
-                        m.normal_map_texture = None;
-                        m.uv_transform = bevy::math::Affine2::IDENTITY;
-                        m
-                    })
-                    .unwrap_or_default();
-                // Made on the loading screen's worker when it got there.
-                let built_tiles = match prepared.as_mut().and_then(|g| g.terrain_built.take()) {
-                    Some(built) => built,
-                    None => {
-                        let workers = std::thread::available_parallelism()
-                            .map(|p| p.get())
-                            .unwrap_or(4);
-                        build_terrain_tiles(&terrain_tiles, workers)
-                    }
-                };
-                marks.mark("terrain tiles built");
-                let mut terrain_tris = 0usize;
-                let spawned_tiles = built_tiles.len();
-                let mut painted = 0usize;
-                for tile in built_tiles {
-                    let BuiltTile {
-                        index: ti,
-                        bounds,
-                        fine,
-                        triangles,
-                        coarse,
-                        weights,
-                    } = tile;
-                    terrain_tris += triangles;
-                    let fine = meshes.add(fine);
-                    let coarse = coarse.map(|m| meshes.add(m));
-                    let aabb = bevy::camera::primitives::Aabb::from_min_max(
-                        Vec3::from(bounds.min),
-                        Vec3::from(bounds.max),
-                    );
-                    let tile_ramp = room_ramps.for_room(&terrain_tiles[ti].room);
-                    let splat = terrain_layers.as_ref().and_then(|layers| {
-                        terrain_splat_material(
-                            &terrain_tiles[ti],
-                            layers,
-                            weights,
-                            &mut images,
-                            &splat_base,
-                            tile_ramp.clone(),
-                            &global_ramp,
-                        )
-                    });
-                    let mut entity = commands.spawn(Mesh3d(fine.clone()));
-                    match splat {
-                        Some(m) => {
-                            painted += 1;
-                            entity.insert(MeshMaterial3d(splats.add(m)));
-                        }
-                        None => {
-                            entity.insert((
-                                MeshMaterial3d(terrain_mat.clone()),
-                                terrain_hms.clone(),
-                                viewer::uber::RoomLighting(tile_ramp),
-                            ));
-                        }
-                    }
-                    entity.insert((
-                        Transform::IDENTITY,
-                        aabb,
-                        bevy::camera::visibility::NoAutoAabb,
-                        TerrainTile {
-                            bounds,
-                            fine,
-                            coarse,
-                            using_coarse: false,
-                        },
-                        // Terrain receives shadows from buildings and
-                        // characters but does not cast 2.4M triangles into
-                        // every directional shadow cascade.
-                        bevy::light::NotShadowCaster,
-                    ));
-                }
-                if let Some(parsed) = parsed_area.as_deref().filter(|p| p.0.area_id == id)
-                    && let Some(line) = grass::setup(
-                        &mut commands,
-                        &install,
-                        &parsed.0.area_bytes,
-                        &terrain_tiles,
-                        room_ramps.outdoor.clone(),
-                        &mut materials,
-                        &mut images,
-                        |path, images| load_terrain_image(&install, path, true, false, images),
-                    )
-                {
-                    println!("{line}");
-                    game.log.push(line);
-                }
-                let line = format!(
-                    "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
-                    terrain_problems.len(),
-                    terrain_started.elapsed().as_secs_f64() * 1000.0
-                );
-                println!("{line}");
-                game.log.push(line);
+                walk.collision.add_terrain_tiles(terrain_tiles);
             }
-            {
-                let line = spawn_area_water(
-                    &mut commands,
-                    &install,
-                    parsed_area
-                        .as_deref()
-                        .map(|p| &*p.0)
-                        .filter(|p| p.area_id == id),
-                    &id,
-                    room_ramps.outdoor.clone(),
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                );
-                if let Some(line) = line {
-                    println!("{line}");
-                    game.log.push(line);
-                }
-            }
+            marks.mark("terrain colliders");
+            // The terrain's tiles, grass and water are made in the next
+            // frame ([`spawn_area_ground`]).
+            commands.insert_resource(AreaGround(Some(Box::new(GroundWork {
+                id: id.clone(),
+                install: install.clone(),
+                terrain: terrain_result,
+                pixels: prepared.as_mut().and_then(|g| g.terrain_pixels.take()),
+                built: prepared.as_mut().and_then(|g| g.terrain_built.take()),
+            }))));
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             marks.mark("terrain meshes and splats");
             let mut arrival_at = None;
@@ -2601,12 +2592,19 @@ pub(crate) fn show_area(
                 .into_iter()
                 .map(|sub| {
                     sub.into_iter()
-                        .map(|drawn| {
+                        .map(|mut drawn| {
                             let aabb =
                                 bevy::camera::primitives::MeshAabb::compute_aabb(&drawn.mesh);
                             let range = drawn
                                 .lod
                                 .map(|(level, coarsest)| lod_range(level, coarsest));
+                            // Its box is set on every part that draws it, so
+                            // nothing reads the mesh again: the main world
+                            // keeps no copy once the renderer has it.
+                            if aabb.is_some() {
+                                drawn.mesh.asset_usage =
+                                    bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                            }
                             (meshes.add(drawn.mesh), aabb, range)
                         })
                         .collect()
@@ -2620,11 +2618,23 @@ pub(crate) fn show_area(
             let mut large_prop_chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>> =
                 Default::default();
             let mut total_streamed_props = 0usize;
-            for part in &parts {
+            // Each room's lower-case name, skybox anchor and lighting, found
+            // once a room rather than once a part (36,486 at Tython).
+            let mut rooms: std::collections::HashMap<
+                &str,
+                (String, Option<Vec3>, viewer::uber::SwtorRoomHandle),
+            > = Default::default();
+            for part in parts {
                 let placement = &placed[part.placement];
                 let hs = &handles_by_model[model_index[&std::sync::Arc::as_ptr(&placement.model)]];
-                let room_lower = placement.room.to_ascii_lowercase();
-                if let Some(&anchor) = sky_anchors.get(&room_lower) {
+                let (room_lower, sky_anchor, room_ramp) =
+                    rooms.entry(placement.room.as_str()).or_insert_with(|| {
+                        let lower = placement.room.to_ascii_lowercase();
+                        let anchor = sky_anchors.get(&lower).copied();
+                        (lower, anchor, room_ramps.for_room(&placement.room))
+                    });
+                if let Some(anchor) = *sky_anchor {
+                    let room_lower = room_lower.clone();
                     // Skip skybox parts whose material could not be loaded:
                     // falling back to an opaque grey material draws a giant
                     // grey wall right in front of the camera.
@@ -2748,7 +2758,7 @@ pub(crate) fn show_area(
                 let dz = (b.max[2] - b.min[2]).max(0.0);
                 let diag_sq = dx * dx + dy * dy + dz * dz;
                 let no_shadow_caster = diag_sq < 2.5 * 2.5;
-                let prop_ramp = room_ramps.for_room(&placement.room);
+                let prop_ramp = room_ramp.clone();
                 if use_prop_chunks && diag_sq < LANDMARK_PROP_DIAG * LANDMARK_PROP_DIAG {
                     let bp = PropBlueprint {
                         mesh: mesh_handle.clone(),
@@ -2756,7 +2766,7 @@ pub(crate) fn show_area(
                         transform,
                         bounds: part.bounds,
                         occluder: part.occluder,
-                        material_name: part.material.clone(),
+                        material_name: part.material,
                         no_shadow_caster,
                         lod_range: lod_range.clone(),
                         room_ramp: prop_ramp,
@@ -2838,619 +2848,977 @@ pub(crate) fn show_area(
             } else {
                 commands.remove_resource::<PropChunks>();
             }
-            // The practice foes wait away from the arrival point, so the
-            // player walks to the fight: around the spawner
-            // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
-            // Jedi ship's cargo hold, where Treek stands. Without one they
-            // stand near the arrival point.
-            if let Some(arrival) = arrival_at {
-                let wanted =
-                    std::env::var("OPENHERO_FOE_ANCHOR").unwrap_or_else(|_| "treek".into());
-                let anchor = spawner_list.as_ref().ok().and_then(|list| {
-                    list.iter()
-                        .find(|s| {
-                            s.name
-                                .to_ascii_lowercase()
-                                .contains(&wanted.to_ascii_lowercase())
-                        })
-                        .map(|s| (s.name.clone(), Vec3::from(s.position)))
-                });
-                let middle = spawner_list
-                    .as_ref()
-                    .ok()
-                    .and_then(|list| swtor_world::areas::warzone_middle(list));
-                // `OPENHERO_FOES_AT_START=1` puts them by the player instead,
-                // for a quick test.
-                let middle = middle.filter(|_| std::env::var("OPENHERO_FOES_AT_START").is_err());
-                let (label, centre) = match (&anchor, middle) {
-                    (Some((name, at)), _) => (format!("around spawner {name}"), *at),
-                    (None, Some(at)) => {
-                        ("in the middle of the warzone".to_string(), Vec3::from(at))
-                    }
-                    (None, None) => ("near the arrival point".to_string(), arrival),
-                };
-                // The area starts free of enemies; the options screen's
-                // spawner places them. `OPENHERO_PRACTICE_FOES=1` (or
-                // `OPENHERO_FOES_AT_START=1`) brings back the old practice
-                // foes for a quick test.
-                let practice = std::env::var("OPENHERO_PRACTICE_FOES").is_ok_and(|v| v == "1")
-                    || std::env::var("OPENHERO_FOES_AT_START").is_ok();
-                let placed = if !practice || std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0")
-                {
-                    game.world.units.retain(|u| !u.hostile);
-                    vec![]
-                } else {
-                    place_foes(&mut game, &mut walk, centre)
-                };
-                let line = format!(
-                    "area {}: {} practice foe(s) placed {label}",
-                    area_play.area.name,
-                    placed.len()
-                );
-                println!("{line}");
-                game.log.push(line);
+            marks.mark("props placed");
+            // The NPCs, the player's look, music and stages are made in the
+            // next frame ([`show_area_people`]), so neither frame is as long
+            // as the two together.
+            let stages = prepared.as_mut().and_then(|g| g.stages.take());
+            info!("{}", marks.line(&format!("show_area({id}) frame 1")));
+            commands.insert_resource(AreaPeople(Some(Box::new(PeopleWork {
+                id: id.clone(),
+                install: install.clone(),
+                catalog,
+                spawner_list,
+                arrival_at,
+                walk,
+                library,
+                area_name: area.name.clone(),
+                rooms: area.rooms.len(),
+                placed_count: placed.len(),
+                problems_count: problems.len(),
+                total,
+                solids,
+                occlusion,
+                draw_distance,
+                prop_budget,
+                decode_budget,
+                stages,
+                frame1_ms: show_started.elapsed().as_secs_f64() * 1000.0,
+                perf: (models_ms, coll_ms, parts_ms, mesh_ms, n_models),
+            }))));
+        }
+    }
+    crate::uploads::stage_new(before, &mut meshes, &mut images, &mut staged);
+}
+
+/// The terrain, grass and water [`show_area`] leaves for the next frame.
+#[derive(Resource)]
+pub(crate) struct AreaGround(Option<Box<GroundWork>>);
+
+pub(crate) struct GroundWork {
+    id: String,
+    install: std::sync::Arc<tor_vfs::Install>,
+    terrain: crate::armory::TerrainTiles,
+    pixels: Option<(TerrainMaterialPixels, Option<TerrainLayerPixels>)>,
+    built: Option<Vec<BuiltTile>>,
+}
+
+/// The second frame of an area build: the terrain's tiles with their
+/// materials, its grass, and the area's water.
+#[allow(clippy::too_many_arguments)]
+fn spawn_area_ground(
+    ground: GroundWork,
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    splats: &mut Assets<viewer::terrain_splat::TerrainSplatMaterial>,
+    room_ramps: &viewer::uber::SwtorRoomRamps,
+    global_ramp: &viewer::uber::SwtorRampTexture,
+    parsed_area: Option<&ParsedAreaCache>,
+) {
+    let GroundWork {
+        id,
+        install,
+        terrain,
+        pixels,
+        built,
+    } = ground;
+    let id = id.as_str();
+    if let Ok((_, terrain_tiles, terrain_problems)) = terrain
+        && !terrain_tiles.is_empty()
+    {
+        let terrain_started = std::time::Instant::now();
+        // Decoded on the loading screen's worker when it got there.
+        let (terrain_mat, terrain_hms, terrain_layers) = match pixels {
+            Some((material, layers)) => {
+                let (mat, hms) =
+                    finish_terrain_material(material, materials, images);
+                (mat, hms, layers.map(|l| finish_terrain_layers(l, images)))
             }
-            match spawner_list {
-                Ok(spawners) => {
-                    let mut linked = 0;
-                    let mut creatures = 0;
-                    let mut placeables = 0;
-                    let mut npcs = vec![];
-                    // The worker's walk, when it was of this area and list.
-                    let walked = spawner_walk
-                        .as_deref()
-                        .filter(|w| w.area_id == id && w.conversations.len() == spawners.len());
-                    // Read here when the worker's walk is not of this area.
-                    let screen_names = match walked {
-                        Some(w) if w.screen_names.len() == spawners.len() => w.screen_names.clone(),
-                        _ => crate::armory::screen_names(&catalog, &install, &spawners),
-                    };
-                    for (at, spawner) in spawners.iter().enumerate() {
-                        let conversation = match walked {
-                            Some(w) => w.conversations[at].clone(),
-                            None => catalog
-                                .conversation_spec_for_spawner(&install, spawner)
-                                .ok(),
-                        };
-                        linked += usize::from(conversation.is_some());
-                        if spawner.kind == viewer::model::SpawnerKind::Creature {
-                            creatures += 1;
-                        } else if conversation.is_some() {
-                            placeables += 1;
-                        }
-                        if spawner.kind == viewer::model::SpawnerKind::Creature
-                            || conversation.is_some()
-                        {
-                            let placeable = spawner.kind == viewer::model::SpawnerKind::Placeable;
-                            if placeable && conversation.is_some() {
-                                spawn_placeable_marker(
-                                    &mut commands,
-                                    &mut meshes,
-                                    &mut materials,
-                                    spawner,
-                                );
-                            }
-                            npcs.push(Npc {
-                                name: spawner.name.clone(),
-                                record: spawner.fqn.clone(),
-                                position: viewer::from_bevy(Vec3::from(spawner.position))
-                                    .map(|x| x.round() as i32),
-                                conversation,
-                                screen_name: screen_names[at].clone(),
-                                phased_out: false,
-                            });
-                        }
+            None => {
+                let (mat, hms) =
+                    build_terrain_material(&install, &id, materials, images);
+                // The game's own painting: the area's palette, and
+                // each tile's layers and weights (`terrain_splat`).
+                (mat, hms, build_terrain_layers(&install, &id, images))
+            }
+        };
+        let splat_base = materials
+            .get(&terrain_mat)
+            .cloned()
+            .map(|mut m| {
+                m.base_color = Color::WHITE;
+                m.base_color_texture = None;
+                m.normal_map_texture = None;
+                m.uv_transform = bevy::math::Affine2::IDENTITY;
+                m
+            })
+            .unwrap_or_default();
+        // Made on the loading screen's worker when it got there.
+        let built_tiles = match built {
+            Some(built) => built,
+            None => {
+                let workers = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4);
+                build_terrain_tiles(&terrain_tiles, workers)
+            }
+        };
+        let mut terrain_tris = 0usize;
+        let spawned_tiles = built_tiles.len();
+        let mut painted = 0usize;
+        for tile in built_tiles {
+            let BuiltTile {
+                index: ti,
+                bounds,
+                fine,
+                triangles,
+                coarse,
+                weights,
+            } = tile;
+            terrain_tris += triangles;
+            // Its box is set below, so the main world keeps no copy of
+            // either mesh once the renderer has them.
+            let mut fine = fine;
+            fine.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            let fine = meshes.add(fine);
+            let coarse = coarse.map(|mut m| {
+                m.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                meshes.add(m)
+            });
+            let aabb = bevy::camera::primitives::Aabb::from_min_max(
+                Vec3::from(bounds.min),
+                Vec3::from(bounds.max),
+            );
+            let tile_ramp = room_ramps.for_room(&terrain_tiles[ti].room);
+            let splat = terrain_layers.as_ref().and_then(|layers| {
+                terrain_splat_material(
+                    &terrain_tiles[ti],
+                    layers,
+                    weights,
+                    images,
+                    &splat_base,
+                    tile_ramp.clone(),
+                    global_ramp,
+                )
+            });
+            let mut entity = commands.spawn(Mesh3d(fine.clone()));
+            match splat {
+                Some(m) => {
+                    painted += 1;
+                    entity.insert(MeshMaterial3d(splats.add(m)));
+                }
+                None => {
+                    entity.insert((
+                        MeshMaterial3d(terrain_mat.clone()),
+                        terrain_hms.clone(),
+                        viewer::uber::RoomLighting(tile_ramp),
+                    ));
+                }
+            }
+            entity.insert((
+                Transform::IDENTITY,
+                aabb,
+                bevy::camera::visibility::NoAutoAabb,
+                TerrainTile {
+                    bounds,
+                    fine,
+                    coarse,
+                    using_coarse: false,
+                },
+                // Terrain receives shadows from buildings and
+                // characters but does not cast 2.4M triangles into
+                // every directional shadow cascade.
+                bevy::light::NotShadowCaster,
+            ));
+        }
+        if let Some(parsed) = parsed_area.filter(|p| p.0.area_id == id)
+            && let Some(line) = grass::setup(
+                commands,
+                &install,
+                &parsed.0.area_bytes,
+                &terrain_tiles,
+                room_ramps.outdoor.clone(),
+                materials,
+                images,
+                |path, images| load_terrain_image(&install, path, true, false, images),
+            )
+        {
+            println!("{line}");
+            game.log.push(line);
+        }
+        let line = format!(
+            "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
+            terrain_problems.len(),
+            terrain_started.elapsed().as_secs_f64() * 1000.0
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    {
+        let line = spawn_area_water(
+            commands,
+            &install,
+            parsed_area
+                .as_deref()
+                .map(|p| &*p.0)
+                .filter(|p| p.area_id == id),
+            &id,
+            room_ramps.outdoor.clone(),
+            meshes,
+            materials,
+            images,
+        );
+        if let Some(line) = line {
+            println!("{line}");
+            game.log.push(line);
+        }
+    }
+}
+
+/// What [`show_area`] hands to [`show_area_people`] for the next frame;
+/// `None` when it placed nothing and only the loading screen is to end.
+#[derive(Resource)]
+pub(crate) struct AreaPeople(pub(crate) Option<Box<PeopleWork>>);
+
+/// The area build's state between its two frames.
+pub(crate) struct PeopleWork {
+    id: String,
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    spawner_list: Result<Vec<viewer::model::Spawner>, String>,
+    arrival_at: Option<Vec3>,
+    walk: Walk,
+    library: viewer::materials::Library,
+    area_name: String,
+    rooms: usize,
+    placed_count: usize,
+    problems_count: usize,
+    total: usize,
+    solids: usize,
+    occlusion: bool,
+    draw_distance: f32,
+    prop_budget: usize,
+    decode_budget: usize,
+    stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
+    /// How long the first frame took.
+    frame1_ms: f64,
+    perf: (f64, f64, f64, f64, usize),
+}
+
+/// The second frame of an area build: the spawners and NPCs, the player's
+/// look, music and stages. Then the build is done, and the loading screen
+/// lifts once the renderer has drawn the area ([`reveal_area`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_area_people(
+    mut commands: Commands,
+    mut people: ResMut<AreaPeople>,
+    mut game: ResMut<Game>,
+    animation: Option<Res<AnimationSet>>,
+    mut music: ResMut<MusicPlayer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    (spawner_walk, mut look_prefetch): (Option<Res<SpawnerWalk>>, Option<ResMut<LookPrefetch>>),
+    mut staged: ResMut<crate::uploads::StagedUploads>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+    (ground, mut splats, parsed_area, room_ramps, global_ramp): (
+        Option<ResMut<AreaGround>>,
+        ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
+        Option<Res<ParsedAreaCache>>,
+        Res<viewer::uber::SwtorRoomRamps>,
+        Res<viewer::uber::SwtorRampTexture>,
+    ),
+) {
+    // The terrain first, in a frame of its own; the people next frame.
+    if let Some(mut ground) = ground {
+        commands.remove_resource::<AreaGround>();
+        let Some(work) = ground.0.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let before = crate::uploads::Snapshot::take(&meshes, &images);
+        let id = work.id.clone();
+        spawn_area_ground(
+            *work,
+            &mut commands,
+            &mut game,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &mut splats,
+            &room_ramps,
+            &global_ramp,
+            parsed_area.as_deref(),
+        );
+        crate::uploads::stage_new(before, &mut meshes, &mut images, &mut staged);
+        info!(
+            "perf: show_area({id}) frame 2 (terrain, grass, water) took {:.0} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        return;
+    }
+    let work = people.0.take();
+    commands.remove_resource::<AreaPeople>();
+    commands.remove_resource::<PendingAreaBuild>();
+    commands.insert_resource(RevealArea {
+        drawn: drawn.count(),
+        since: std::time::Instant::now(),
+    });
+    let Some(work) = work else {
+        return;
+    };
+    let before = crate::uploads::Snapshot::take(&meshes, &images);
+    let PeopleWork {
+        id,
+        install,
+        catalog,
+        spawner_list,
+        arrival_at,
+        mut walk,
+        mut library,
+        area_name,
+        rooms,
+        placed_count,
+        problems_count,
+        total,
+        solids,
+        occlusion,
+        draw_distance,
+        prop_budget,
+        decode_budget,
+        stages,
+        frame1_ms,
+        perf: (models_ms, coll_ms, parts_ms, mesh_ms, n_models),
+    } = *work;
+    let show_started = std::time::Instant::now();
+    let mut marks = Marks::new();
+    // The practice foes wait away from the arrival point, so the
+    // player walks to the fight: around the spawner
+    // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
+    // Jedi ship's cargo hold, where Treek stands. Without one they
+    // stand near the arrival point.
+    if let Some(arrival) = arrival_at {
+        let wanted = std::env::var("OPENHERO_FOE_ANCHOR").unwrap_or_else(|_| "treek".into());
+        let anchor = spawner_list.as_ref().ok().and_then(|list| {
+            list.iter()
+                .find(|s| {
+                    s.name
+                        .to_ascii_lowercase()
+                        .contains(&wanted.to_ascii_lowercase())
+                })
+                .map(|s| (s.name.clone(), Vec3::from(s.position)))
+        });
+        let middle = spawner_list
+            .as_ref()
+            .ok()
+            .and_then(|list| swtor_world::areas::warzone_middle(list));
+        // `OPENHERO_FOES_AT_START=1` puts them by the player instead,
+        // for a quick test.
+        let middle = middle.filter(|_| std::env::var("OPENHERO_FOES_AT_START").is_err());
+        let (label, centre) = match (&anchor, middle) {
+            (Some((name, at)), _) => (format!("around spawner {name}"), *at),
+            (None, Some(at)) => ("in the middle of the warzone".to_string(), Vec3::from(at)),
+            (None, None) => ("near the arrival point".to_string(), arrival),
+        };
+        // The area starts free of enemies; the options screen's
+        // spawner places them. `OPENHERO_PRACTICE_FOES=1` (or
+        // `OPENHERO_FOES_AT_START=1`) brings back the old practice
+        // foes for a quick test.
+        let practice = std::env::var("OPENHERO_PRACTICE_FOES").is_ok_and(|v| v == "1")
+            || std::env::var("OPENHERO_FOES_AT_START").is_ok();
+        let placed = if !practice || std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+            game.world.units.retain(|u| !u.hostile);
+            vec![]
+        } else {
+            place_foes(&mut game, &mut walk, centre)
+        };
+        let line = format!(
+            "area {}: {} practice foe(s) placed {label}",
+            area_name,
+            placed.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    match spawner_list {
+        Ok(spawners) => {
+            let mut linked = 0;
+            let mut creatures = 0;
+            let mut placeables = 0;
+            let mut npcs = vec![];
+            // The worker's walk, when it was of this area and list.
+            let walked = spawner_walk
+                .as_deref()
+                .filter(|w| w.area_id == id && w.conversations.len() == spawners.len());
+            // Read here when the worker's walk is not of this area.
+            let screen_names = match walked {
+                Some(w) if w.screen_names.len() == spawners.len() => w.screen_names.clone(),
+                _ => crate::armory::screen_names(&catalog, &install, &spawners),
+            };
+            for (at, spawner) in spawners.iter().enumerate() {
+                let conversation = match walked {
+                    Some(w) => w.conversations[at].clone(),
+                    None => catalog
+                        .conversation_spec_for_spawner(&install, spawner)
+                        .ok(),
+                };
+                linked += usize::from(conversation.is_some());
+                if spawner.kind == viewer::model::SpawnerKind::Creature {
+                    creatures += 1;
+                } else if conversation.is_some() {
+                    placeables += 1;
+                }
+                if spawner.kind == viewer::model::SpawnerKind::Creature || conversation.is_some() {
+                    let placeable = spawner.kind == viewer::model::SpawnerKind::Placeable;
+                    if placeable && conversation.is_some() {
+                        spawn_placeable_marker(&mut commands, &mut meshes, &mut materials, spawner);
                     }
-                    game.npcs = npcs;
-                    game.picked_npc = None;
-                    let animation = animation
-                        .as_ref()
-                        .map(|set| std::sync::Arc::new((**set).clone()));
-                    let mut heads = 0;
-                    let head_index = viewer::appearance::head_index(&install);
-                    if let Err(e) = &head_index {
-                        game.log.push(format!("appearance: head index: {e}"));
-                    }
-                    // The same walk `tor coverage` reports: every creature
-                    // spawner tried once, and the ones that reach no head
-                    // named rather than quietly left as a stand-in.
-                    marks.mark("spawner walk");
-                    // Resolved on the worker during the loading screen when
-                    // its walk was of this area; read here otherwise.
-                    let read_here;
-                    let resolved: &viewer::appearance::Heads = match walked {
-                        Some(w) => &w.heads,
-                        None => {
-                            read_here = viewer::appearance::creature_heads(
-                                &install,
-                                &catalog,
-                                head_index.as_ref().ok(),
-                                &spawners,
-                            );
-                            &read_here
-                        }
-                    };
-                    marks.mark("creature heads");
-                    for problem in &resolved.unresolved {
-                        game.log.push(format!("appearance {problem}"));
-                    }
-                    if !resolved.unresolved.is_empty() {
-                        game.log.push(format!(
-                            "spawners with no head: {}",
-                            viewer::appearance::listed(&resolved.unresolved)
-                        ));
-                    }
-                    let by_name: std::collections::HashMap<&str, &viewer::appearance::Head> =
-                        resolved
-                            .resolved
-                            .iter()
-                            .map(|(name, head)| (name.as_str(), head))
-                            .collect();
-                    let mut sets: std::collections::HashMap<
-                        String,
-                        Option<std::sync::Arc<AnimationSet>>,
-                    > = std::collections::HashMap::new();
-                    let mut dressed = 0;
-                    let mut clip_names: Option<String> = None;
-                    let mut placed_looks: Vec<(String, Vec3, String)> = Vec::new();
-                    let mut aliases: std::collections::HashMap<String, String> =
-                        std::collections::HashMap::new();
-                    // The NPCs' looks decode into a budget of their own, the
-                    // same size as the props' one. Sharing the props' left
-                    // the looks shrunk to a texel or two, drawn flat.
-                    let mut look_library = viewer::materials::Library::with_budget(
-                        viewer::materials::TEXEL_BUDGET * 4,
+                    npcs.push(Npc {
+                        name: spawner.name.clone(),
+                        record: spawner.fqn.clone(),
+                        position: viewer::from_bevy(Vec3::from(spawner.position))
+                            .map(|x| x.round() as i32),
+                        conversation,
+                        screen_name: screen_names[at].clone(),
+                        phased_out: false,
+                    });
+                }
+            }
+            game.npcs = npcs;
+            game.picked_npc = None;
+            marks.mark("spawner list");
+            let animation = animation
+                .as_ref()
+                .map(|set| std::sync::Arc::new((**set).clone()));
+            let mut heads = 0;
+            let head_index = viewer::appearance::head_index(&install);
+            if let Err(e) = &head_index {
+                game.log.push(format!("appearance: head index: {e}"));
+            }
+            // The same walk `tor coverage` reports: every creature
+            // spawner tried once, and the ones that reach no head
+            // named rather than quietly left as a stand-in.
+            marks.mark("spawner walk");
+            // Resolved on the worker during the loading screen when
+            // its walk was of this area; read here otherwise.
+            let read_here;
+            let resolved: &viewer::appearance::Heads = match walked {
+                Some(w) => &w.heads,
+                None => {
+                    read_here = viewer::appearance::creature_heads(
+                        &install,
+                        &catalog,
+                        head_index.as_ref().ok(),
+                        &spawners,
                     );
-                    look_library.track_upscale = false;
-                    let player_prefetch = look_prefetch
-                        .as_deref_mut()
-                        .filter(|p| p.area_id == id)
-                        .and_then(|p| p.player.take());
-                    let test_library = dress_env_player(
+                    &read_here
+                }
+            };
+            marks.mark("creature heads");
+            for problem in &resolved.unresolved {
+                game.log.push(format!("appearance {problem}"));
+            }
+            if !resolved.unresolved.is_empty() {
+                game.log.push(format!(
+                    "spawners with no head: {}",
+                    viewer::appearance::listed(&resolved.unresolved)
+                ));
+            }
+            let by_name: std::collections::HashMap<&str, &viewer::appearance::Head> = resolved
+                .resolved
+                .iter()
+                .map(|(name, head)| (name.as_str(), head))
+                .collect();
+            let mut sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>> =
+                std::collections::HashMap::new();
+            let mut dressed = 0;
+            let mut clip_names: Option<String> = None;
+            let mut placed_looks: Vec<(String, Vec3, String)> = Vec::new();
+            let mut aliases: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            // The NPCs' looks decode into a budget of their own, the
+            // same size as the props' one. Sharing the props' left
+            // the looks shrunk to a texel or two, drawn flat.
+            let mut look_library =
+                viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET * 4);
+            look_library.track_upscale = false;
+            let player_prefetch = look_prefetch
+                .as_deref_mut()
+                .filter(|p| p.area_id == id)
+                .and_then(|p| p.player.take());
+            let test_library = dress_env_player(
+                &mut commands,
+                &mut game,
+                &install,
+                &catalog,
+                &mut sets,
+                &mut clip_names,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                player_prefetch,
+            );
+            marks.mark("player look");
+            // The practice foes the area placed wear hostile looks:
+            // melee foes a melee record, ranged foes a ranged one.
+            let foe_ids: Vec<EntityId> = walk.foes.keys().copied().collect();
+            let (mut melee_at, mut ranged_at) = (0, 0);
+            for id in foe_ids {
+                let ranged = game
+                    .world
+                    .unit(id)
+                    .and_then(|u| u.brain.as_ref())
+                    .is_some_and(|b| b.reach > 1_000);
+                // The record the armory gave the foe, so it wears
+                // the look of the character whose abilities it uses.
+                let armed = game.foe_records.get(&id).cloned();
+                let record: &str = match &armed {
+                    Some(record) => record,
+                    None if ranged => {
+                        ranged_at += 1;
+                        FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
+                    }
+                    None => {
+                        melee_at += 1;
+                        FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
+                    }
+                };
+                let dressed =
+                    match viewer::appearance::appearance_for_record(&install, &catalog, record) {
+                        Ok(appearance) => dress_unit(
+                            &mut commands,
+                            &mut game,
+                            &install,
+                            &catalog,
+                            &mut sets,
+                            &mut clip_names,
+                            &mut look_library,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            record,
+                            &appearance,
+                            id,
+                        ),
+                        Err(e) => {
+                            let line = format!("foe #{}: {record}: {e}", id.0);
+                            println!("{line}");
+                            game.log.push(line);
+                            None
+                        }
+                    };
+                if dressed.is_some() {
+                    game.foe_names.insert(id, foe_label(record));
+                } else {
+                    let line = format!("foe #{}: {record} could not be dressed", id.0);
+                    println!("{line}");
+                    game.log.push(line);
+                }
+            }
+            marks.mark("foe looks");
+            look_library.track_upscale = true;
+            // On large hubs and planets with many creature spawners,
+            // dress only the NPCs near the arrival point up front and
+            // stream the rest as the player walks toward them.
+            let stream_radius = npc_stream_radius();
+            let creature_spawners: Vec<&viewer::model::Spawner> = spawners
+                .iter()
+                .filter(|s| s.kind == viewer::model::SpawnerKind::Creature)
+                .collect();
+            let use_streaming =
+                stream_radius > 0.0 && arrival_at.is_some() && !creature_spawners.is_empty();
+            // The NPCs by the arrival point are dressed here, behind
+            // the loading screen, with their materials decoded in
+            // parallel first. `OPENHERO_NPC_STREAM_ALL=1` leaves them
+            // all to the streamer instead: the loading frame is
+            // shorter, but the streamer decodes one NPC's materials
+            // at a time on the main thread, and the first seconds of
+            // play stall for it (2.3 s, 4.3 s, 1.3 s frames on
+            // Tython), so it is off by default.
+            let upfront = !std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "1")
+                || creature_spawners.len() <= NPC_STREAM_THRESHOLD;
+            let stream_r2 = if upfront {
+                stream_radius * stream_radius
+            } else {
+                -1.0
+            };
+            let mut immediate_spawners: Vec<&viewer::model::Spawner> = Vec::new();
+            let mut deferred_spawners: Vec<viewer::model::Spawner> = Vec::new();
+            for spawner in creature_spawners {
+                let near = !use_streaming
+                    || upfront
+                        && arrival_at.is_none_or(|origin| {
+                            Vec3::from(spawner.position).distance_squared(origin) <= stream_r2
+                        });
+                if near {
+                    immediate_spawners.push(spawner);
+                } else {
+                    deferred_spawners.push(spawner.clone());
+                }
+            }
+            let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
+                std::collections::HashMap::new();
+            // The worker's looks and decoded materials, when it read
+            // this area: only the looks it did not read are read here.
+            let mut ahead = look_prefetch
+                .as_deref_mut()
+                .filter(|p| p.area_id == id)
+                .map(|p| {
+                    (
+                        std::mem::take(&mut p.looks),
+                        std::mem::take(&mut p.libraries),
+                        p.jobs,
+                        std::mem::take(&mut p.skins),
+                        std::mem::take(&mut p.images),
+                    )
+                });
+            let mut prefetched = 0;
+            let mut read_here = Vec::new();
+            if let Some((_, libraries, _, skins, images)) = ahead.as_mut() {
+                let made: Vec<_> = libraries
+                    .drain(..)
+                    .map(|(made, count)| {
+                        prefetched += count;
+                        made
+                    })
+                    .collect();
+                look_library.absorb_with_images(made, std::mem::take(images));
+                look_library.add_prepared(std::mem::take(skins));
+            }
+            for spawner in &immediate_spawners {
+                let early = ahead
+                    .as_mut()
+                    .and_then(|(looks, ..)| looks.remove(&spawner.name));
+                let answer = match early {
+                    Some(answer) => answer,
+                    None => {
+                        read_here.push(spawner.name.clone());
+                        viewer_bodies::read_area_look(&install, &catalog, spawner)
+                    }
+                };
+                match answer {
+                    Ok(look) => {
+                        area_looks.insert(spawner.name.clone(), look);
+                    }
+                    Err(e) => game.log.push(format!("look {}: {e}", spawner.name)),
+                }
+            }
+            let jobs: Vec<_> = area_looks
+                .iter()
+                .filter(|(name, _)| ahead.is_none() || read_here.contains(name))
+                .flat_map(|(_, look)| look.material_jobs())
+                .collect();
+            prefetched +=
+                viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
+            marks.mark("look materials");
+            let line = format!(
+                "looks: {} read ({} deferred for streaming), {prefetched} materials of {} decoded ahead of the dressing",
+                area_looks.len(),
+                deferred_spawners.len(),
+                jobs.len()
+            );
+            println!("{line}");
+            game.log.push(line);
+            let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
+            let mut mesh_cache = viewer_bodies::OutfitMeshCache::default();
+            let mut empty_spawners = 0;
+            let mut pending_area_enemies: Vec<(Entity, viewer::model::Spawner)> = Vec::new();
+            // Past the arrival's dressing budget, the NPCs whose looks are
+            // read go to the streamer, which dresses one a frame before any
+            // other; the loading screen waits for them ([`reveal_area`]).
+            let dress_started = std::time::Instant::now();
+            let dress_budget = arrival_dress_budget();
+            let mut leftover: Vec<viewer::model::Spawner> = Vec::new();
+            for spawner in &immediate_spawners {
+                if looks
+                    && use_streaming
+                    && dress_started.elapsed() >= dress_budget
+                    && area_looks.contains_key(&spawner.name)
+                {
+                    leftover.push((*spawner).clone());
+                    continue;
+                }
+                // A humanoid whose head resolves wears its whole
+                // look, skinned to its own body type and playing its
+                // idle. Anything that cannot be dressed falls back to
+                // the stand-in below.
+                if looks {
+                    match viewer_bodies::dress_area_npc_cached(
                         &mut commands,
                         &mut game,
                         &install,
                         &catalog,
+                        spawner,
+                        area_looks.get(&spawner.name),
                         &mut sets,
                         &mut clip_names,
+                        &mut placed_looks,
+                        &mut aliases,
+                        &mut look_library,
+                        &mut mesh_cache,
                         &mut meshes,
                         &mut materials,
                         &mut images,
-                        player_prefetch,
-                    );
-                    marks.mark("player look");
-                    // The practice foes the area placed wear hostile looks:
-                    // melee foes a melee record, ranged foes a ranged one.
-                    let foe_ids: Vec<EntityId> = walk.foes.keys().copied().collect();
-                    let (mut melee_at, mut ranged_at) = (0, 0);
-                    for id in foe_ids {
-                        let ranged = game
-                            .world
-                            .unit(id)
-                            .and_then(|u| u.brain.as_ref())
-                            .is_some_and(|b| b.reach > 1_000);
-                        // The record the armory gave the foe, so it wears
-                        // the look of the character whose abilities it uses.
-                        let armed = game.foe_records.get(&id).cloned();
-                        let record: &str = match &armed {
-                            Some(record) => record,
-                            None if ranged => {
-                                ranged_at += 1;
-                                FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
-                            }
-                            None => {
-                                melee_at += 1;
-                                FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
-                            }
-                        };
-                        let dressed = match viewer::appearance::appearance_for_record(
-                            &install, &catalog, record,
-                        ) {
-                            Ok(appearance) => dress_unit(
-                                &mut commands,
-                                &mut game,
-                                &install,
-                                &catalog,
-                                &mut sets,
-                                &mut clip_names,
-                                &mut look_library,
-                                &mut meshes,
-                                &mut materials,
-                                &mut images,
-                                record,
-                                &appearance,
-                                id,
-                            ),
-                            Err(e) => {
-                                let line = format!("foe #{}: {record}: {e}", id.0);
-                                println!("{line}");
-                                game.log.push(line);
-                                None
-                            }
-                        };
-                        if dressed.is_some() {
-                            game.foe_names.insert(id, foe_label(record));
-                        } else {
-                            let line = format!("foe #{}: {record} could not be dressed", id.0);
-                            println!("{line}");
-                            game.log.push(line);
-                        }
-                    }
-                    marks.mark("foe looks");
-                    look_library.track_upscale = true;
-                    // On large hubs and planets with many creature spawners,
-                    // dress only the NPCs near the arrival point up front and
-                    // stream the rest as the player walks toward them.
-                    let stream_radius = npc_stream_radius();
-                    let creature_spawners: Vec<&viewer::model::Spawner> = spawners
-                        .iter()
-                        .filter(|s| s.kind == viewer::model::SpawnerKind::Creature)
-                        .collect();
-                    let use_streaming = stream_radius > 0.0
-                        && arrival_at.is_some()
-                        && !creature_spawners.is_empty();
-                    // The NPCs by the arrival point are dressed here, behind
-                    // the loading screen, with their materials decoded in
-                    // parallel first. `OPENHERO_NPC_STREAM_ALL=1` leaves them
-                    // all to the streamer instead: the loading frame is
-                    // shorter, but the streamer decodes one NPC's materials
-                    // at a time on the main thread, and the first seconds of
-                    // play stall for it (2.3 s, 4.3 s, 1.3 s frames on
-                    // Tython), so it is off by default.
-                    let upfront = !std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "1")
-                        || creature_spawners.len() <= NPC_STREAM_THRESHOLD;
-                    let stream_r2 = if upfront {
-                        stream_radius * stream_radius
-                    } else {
-                        -1.0
-                    };
-                    let mut immediate_spawners: Vec<&viewer::model::Spawner> = Vec::new();
-                    let mut deferred_spawners: Vec<viewer::model::Spawner> = Vec::new();
-                    for spawner in creature_spawners {
-                        let near = !use_streaming
-                            || upfront
-                                && arrival_at.is_none_or(|origin| {
-                                    Vec3::from(spawner.position).distance_squared(origin)
-                                        <= stream_r2
-                                });
-                        if near {
-                            immediate_spawners.push(spawner);
-                        } else {
-                            deferred_spawners.push(spawner.clone());
-                        }
-                    }
-                    let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
-                        std::collections::HashMap::new();
-                    // The worker's looks and decoded materials, when it read
-                    // this area: only the looks it did not read are read here.
-                    let mut ahead = look_prefetch
-                        .as_deref_mut()
-                        .filter(|p| p.area_id == id)
-                        .map(|p| {
-                            (
-                                std::mem::take(&mut p.looks),
-                                std::mem::take(&mut p.libraries),
-                                p.jobs,
-                                std::mem::take(&mut p.skins),
-                                std::mem::take(&mut p.images),
-                            )
-                        });
-                    let mut prefetched = 0;
-                    let mut read_here = Vec::new();
-                    if let Some((_, libraries, _, skins, images)) = ahead.as_mut() {
-                        let made: Vec<_> = libraries
-                            .drain(..)
-                            .map(|(made, count)| {
-                                prefetched += count;
-                                made
-                            })
-                            .collect();
-                        look_library.absorb_with_images(made, std::mem::take(images));
-                        look_library.add_prepared(std::mem::take(skins));
-                    }
-                    for spawner in &immediate_spawners {
-                        let early = ahead
-                            .as_mut()
-                            .and_then(|(looks, ..)| looks.remove(&spawner.name));
-                        let answer = match early {
-                            Some(answer) => answer,
-                            None => {
-                                read_here.push(spawner.name.clone());
-                                viewer_bodies::read_area_look(&install, &catalog, spawner)
-                            }
-                        };
-                        match answer {
-                            Ok(look) => {
-                                area_looks.insert(spawner.name.clone(), look);
-                            }
-                            Err(e) => game.log.push(format!("look {}: {e}", spawner.name)),
-                        }
-                    }
-                    let jobs: Vec<_> = area_looks
-                        .iter()
-                        .filter(|(name, _)| ahead.is_none() || read_here.contains(name))
-                        .flat_map(|(_, look)| look.material_jobs())
-                        .collect();
-                    prefetched +=
-                        viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
-                    marks.mark("look materials");
-                    let line = format!(
-                        "looks: {} read ({} deferred for streaming), {prefetched} materials of {} decoded ahead of the dressing",
-                        area_looks.len(),
-                        deferred_spawners.len(),
-                        jobs.len()
-                    );
-                    println!("{line}");
-                    game.log.push(line);
-                    let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
-                    let mut mesh_cache = viewer_bodies::OutfitMeshCache::default();
-                    let mut empty_spawners = 0;
-                    let mut pending_area_enemies: Vec<(Entity, viewer::model::Spawner)> =
-                        Vec::new();
-                    for spawner in &immediate_spawners {
-                        // A humanoid whose head resolves wears its whole
-                        // look, skinned to its own body type and playing its
-                        // idle. Anything that cannot be dressed falls back to
-                        // the stand-in below.
-                        if looks {
-                            match viewer_bodies::dress_area_npc_cached(
-                                &mut commands,
-                                &mut game,
-                                &install,
-                                &catalog,
-                                spawner,
-                                area_looks.get(&spawner.name),
-                                &mut sets,
-                                &mut clip_names,
-                                &mut placed_looks,
-                                &mut aliases,
-                                &mut look_library,
-                                &mut mesh_cache,
-                                &mut meshes,
-                                &mut materials,
-                                &mut images,
-                            ) {
-                                viewer_bodies::DressAreaOutcome::Spawned(entity) => {
-                                    dressed += 1;
-                                    heads += 1;
-                                    pending_area_enemies.push((entity, (*spawner).clone()));
-                                    continue;
-                                }
-                                viewer_bodies::DressAreaOutcome::Deduplicated => {
-                                    dressed += 1;
-                                    heads += 1;
-                                    continue;
-                                }
-                                viewer_bodies::DressAreaOutcome::Failed => {}
-                            }
-                        }
-                        // A marker spawner that spawns nothing has no body
-                        // in the game, so it gets no stand-in either.
-                        if catalog.spawns_nothing(&install, spawner) {
-                            empty_spawners += 1;
+                    ) {
+                        viewer_bodies::DressAreaOutcome::Spawned(entity) => {
+                            dressed += 1;
+                            heads += 1;
+                            pending_area_enemies.push((entity, (*spawner).clone()));
                             continue;
                         }
-                        game.log.push(format!(
-                            "stand-in body: {} ({}) could not be dressed",
-                            spawner.name, spawner.fqn
-                        ));
-                        let head = by_name
-                            .get(spawner.name.as_str())
-                            .copied()
-                            .and_then(|head| {
-                                match head_assets(
-                                    &install,
-                                    head,
-                                    &mut library,
-                                    &mut meshes,
-                                    &mut materials,
-                                    &mut images,
-                                ) {
-                                    Ok(assets) => {
-                                        let material = head
-                                            .material
-                                            .as_deref()
-                                            .map(file_name)
-                                            .unwrap_or("no material");
-                                        game.log.push(format!(
-                                            "appearance {}: {} head {} ({material})",
-                                            spawner.name,
-                                            head.body_type,
-                                            file_name(&head.mesh)
-                                        ));
-                                        heads += 1;
-                                        Some(assets)
-                                    }
-                                    Err(e) => {
-                                        game.log.push(format!("appearance {}: {e}", spawner.name));
-                                        None
-                                    }
-                                }
-                            });
-                        let head_body_type = by_name
-                            .get(spawner.name.as_str())
-                            .map(|h| h.body_type.as_str());
-                        let npc_anim = match head_body_type {
-                            Some(bt)
-                                if bt.starts_with("bm")
-                                    && animation
-                                        .as_deref()
-                                        .is_some_and(|a| !a.folder.starts_with("bm")) =>
-                            {
-                                None
-                            }
-                            Some(bt)
-                                if bt.starts_with("bf")
-                                    && animation
-                                        .as_deref()
-                                        .is_some_and(|a| !a.folder.starts_with("bf")) =>
-                            {
-                                None
-                            }
-                            _ => animation.clone(),
-                        };
-                        let entity = spawn_area_npc(
-                            &mut commands,
+                        viewer_bodies::DressAreaOutcome::Deduplicated => {
+                            dressed += 1;
+                            heads += 1;
+                            continue;
+                        }
+                        viewer_bodies::DressAreaOutcome::Failed => {}
+                    }
+                }
+                // A marker spawner that spawns nothing has no body
+                // in the game, so it gets no stand-in either.
+                if catalog.spawns_nothing(&install, spawner) {
+                    empty_spawners += 1;
+                    continue;
+                }
+                game.log.push(format!(
+                    "stand-in body: {} ({}) could not be dressed",
+                    spawner.name, spawner.fqn
+                ));
+                let head = by_name
+                    .get(spawner.name.as_str())
+                    .copied()
+                    .and_then(|head| {
+                        match head_assets(
+                            &install,
+                            head,
+                            &mut library,
                             &mut meshes,
                             &mut materials,
-                            npc_anim,
-                            spawner,
-                            head,
-                        );
-                        pending_area_enemies.push((entity, (*spawner).clone()));
-                    }
-                    commands.insert_resource(crate::armory::PendingAreaEnemies {
-                        queue: pending_area_enemies,
-                        ..Default::default()
-                    });
-                    marks.mark("npc looks");
-                    game.log.push(format!(
-                        "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
-                    ));
-                    println!(
-                        "appearance: {} NPCs wear their whole look, skinned and playing their idle; {} more spawners placed one of them again",
-                        dressed - aliases.len(),
-                        aliases.len()
-                    );
-                    println!(
-                        "appearance: {empty_spawners} marker spawner(s) spawn nothing and are not drawn"
-                    );
-                    commands.insert_resource(SpeakerAliases(aliases));
-                    let mut upscale_pairs = look_library.upscale_pairs.clone();
-                    upscale_pairs.extend(test_library.upscale_pairs.iter().cloned());
-                    commands.insert_resource(CharacterUpscalePairs(upscale_pairs));
-                    if !deferred_spawners.is_empty() {
-                        commands.insert_resource(PendingAreaNpcs {
-                            install: install.clone(),
-                            catalog: catalog.clone(),
-                            pending: deferred_spawners,
-                            stream_radius,
-                            looks_enabled: looks,
-                            sets: sets.clone(),
-                            shared_clip_names: clip_names.clone().map(std::sync::Arc::new),
-                            clip_names: clip_names.clone(),
-                            placed_looks,
-                            look_library,
-                            mesh_cache,
-                            reading: Default::default(),
-                            read: Default::default(),
-                            first: Default::default(),
-                        });
-                    }
-                    if music_enabled() {
-                        match swtor_world::music::MusicBank::load(&install) {
-                            Ok(bank) => {
-                                if let Some(zone) = swtor_world::music::zone_music_for_area(
-                                    &install, &catalog, &area.name, &bank,
-                                ) {
-                                    let msg = format!(
-                                        "music: {} ({}, {} track(s))",
-                                        zone.label,
-                                        zone.event,
-                                        zone.tracks.len()
-                                    );
-                                    println!("{msg}");
-                                    game.log.push(msg);
-                                    music.zone_label = Some(zone.label);
-                                    music.zone_tracks = zone.tracks;
-                                    music.zone_index = 0;
-                                    music.resume_zone = true;
-                                }
-                                music.bank = Some(bank);
+                            &mut images,
+                        ) {
+                            Ok(assets) => {
+                                let material = head
+                                    .material
+                                    .as_deref()
+                                    .map(file_name)
+                                    .unwrap_or("no material");
+                                game.log.push(format!(
+                                    "appearance {}: {} head {} ({material})",
+                                    spawner.name,
+                                    head.body_type,
+                                    file_name(&head.mesh)
+                                ));
+                                heads += 1;
+                                Some(assets)
                             }
                             Err(e) => {
-                                game.log.push(format!("music: {e}"));
+                                game.log.push(format!("appearance {}: {e}", spawner.name));
+                                None
                             }
                         }
-                    }
-                    commands.insert_resource(TestBodyBuilder {
-                        catalog,
-                        sets,
-                        clip_names,
-                        library: test_library,
                     });
-                    game.log.push(format!(
-                        "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
-                        area.name
-                    ));
-                }
-                Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
+                let head_body_type = by_name
+                    .get(spawner.name.as_str())
+                    .map(|h| h.body_type.as_str());
+                let npc_anim = match head_body_type {
+                    Some(bt)
+                        if bt.starts_with("bm")
+                            && animation
+                                .as_deref()
+                                .is_some_and(|a| !a.folder.starts_with("bm")) =>
+                    {
+                        None
+                    }
+                    Some(bt)
+                        if bt.starts_with("bf")
+                            && animation
+                                .as_deref()
+                                .is_some_and(|a| !a.folder.starts_with("bf")) =>
+                    {
+                        None
+                    }
+                    _ => animation.clone(),
+                };
+                let entity = spawn_area_npc(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    npc_anim,
+                    spawner,
+                    head,
+                );
+                pending_area_enemies.push((entity, (*spawner).clone()));
             }
-            if occlusion {
-                game.log.push(format!(
-                    "materials: props decode as they come into view (props at {} px, heads at {} px); tor materials {id} prices the whole area",
-                    viewer::materials::PROP_MAX_SIDE,
-                    viewer::materials::HEAD_MAX_SIDE
-                ));
-                game.log.push(format!(
-                    "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them"
-                ));
-            } else {
-                game.log.push(library.report());
-                game.log.push(
-                    "occlusion: off (OPENHERO_OCCLUSION=1 turns it on); every placed prop draws and is decoded up front"
-                        .into(),
+            commands.insert_resource(crate::armory::PendingAreaEnemies {
+                queue: pending_area_enemies,
+                ..Default::default()
+            });
+            marks.mark("npc looks");
+            game.log.push(format!(
+                "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
+            ));
+            println!(
+                "appearance: {} NPCs wear their whole look, skinned and playing their idle; {} more spawners placed one of them again",
+                dressed - aliases.len(),
+                aliases.len()
+            );
+            println!(
+                "appearance: {empty_spawners} marker spawner(s) spawn nothing and are not drawn"
+            );
+            commands.insert_resource(SpeakerAliases(aliases));
+            let mut upscale_pairs = look_library.upscale_pairs.clone();
+            upscale_pairs.extend(test_library.upscale_pairs.iter().cloned());
+            commands.insert_resource(CharacterUpscalePairs(upscale_pairs));
+            if !leftover.is_empty() {
+                info!(
+                    "arrival: {} NPC(s) dressed in the build, {} left to the streamer behind the loading screen",
+                    dressed,
+                    leftover.len()
                 );
             }
-            game.log.push(format!(
-                "area {}: {} rooms, {} models placed ({total} parts); {} not drawn",
-                area.name,
-                area.rooms.len(),
-                placed.len(),
-                problems.len()
-            ));
-            game.log.push(format!(
-                "area {}: walking on {} triangles, with a capsule",
-                area.name,
-                walk.collision.len()
-            ));
-            marks.mark("props and music");
-            let stages = prepared
-                .as_mut()
-                .and_then(|g| g.stages.take())
-                .unwrap_or_else(|| swtor_world::cutscene::area_stages(&install, &id));
-            match stages {
-                Ok(stages) => {
-                    let msg = format!(
-                        "area {}: {} placed cutscene stage(s)",
-                        area.name,
-                        stages.len()
-                    );
-                    println!("{msg}");
-                    game.log.push(msg);
-                    commands.insert_resource(AreaStages(stages));
-                }
-                Err(e) => game.log.push(format!("area {id}: stages: {e}")),
+            if !deferred_spawners.is_empty() || !leftover.is_empty() {
+                let arrival: std::collections::HashSet<String> =
+                    leftover.iter().map(|s| s.name.clone()).collect();
+                let read = leftover
+                    .iter()
+                    .filter_map(|s| area_looks.remove(&s.name).map(|look| (s.name.clone(), Ok(look))))
+                    .collect();
+                let mut pending = leftover;
+                pending.extend(deferred_spawners);
+                commands.insert_resource(PendingAreaNpcs {
+                    install: install.clone(),
+                    catalog: catalog.clone(),
+                    pending,
+                    stream_radius,
+                    looks_enabled: looks,
+                    sets: sets.clone(),
+                    shared_clip_names: clip_names.clone().map(std::sync::Arc::new),
+                    clip_names: clip_names.clone(),
+                    placed_looks,
+                    look_library,
+                    mesh_cache,
+                    reading: Default::default(),
+                    read,
+                    first: arrival.clone(),
+                    arrival,
+                });
             }
-            marks.mark("stages");
-            info!("{}", marks.line(&format!("show_area({id})")));
-            info!(
-                "perf: show_area({id}) total {:.1} ms (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
-                show_started.elapsed().as_secs_f64() * 1000.0,
-                models_ms,
-                coll_ms,
-                parts_ms,
-                mesh_ms,
-                n_models,
-                total
-            );
-            commands.insert_resource(walk);
-            commands.insert_resource(AreaMaterials {
-                install,
-                library,
-                reported: 0,
-                enabled: occlusion,
-                draw_distance,
-                prop_budget,
-                decode_budget,
-                counts: (0, 0, 0),
-                cost: viewer::PassCost::default(),
-                last_report: std::time::Instant::now(),
-                decoding: Default::default(),
-                decoded: Default::default(),
+            if music_enabled() {
+                // Read on the spawner walk's worker when it read this area.
+                let prefetched = spawner_walk
+                    .as_deref()
+                    .filter(|w| w.area_id == id)
+                    .and_then(|w| w.music.lock().ok()?.take())
+                    .filter(|m| m.area_name == area_name);
+                let (bank, zone) = match prefetched {
+                    Some(m) => (m.bank, m.zone),
+                    None => {
+                        let bank = swtor_world::music::MusicBank::load(&install);
+                        let zone = bank.as_ref().ok().and_then(|bank| {
+                            swtor_world::music::zone_music_for_area(
+                                &install, &catalog, &area_name, bank,
+                            )
+                        });
+                        (bank, zone)
+                    }
+                };
+                match bank {
+                    Ok(bank) => {
+                        if let Some(zone) = zone {
+                            let msg = format!(
+                                "music: {} ({}, {} track(s))",
+                                zone.label,
+                                zone.event,
+                                zone.tracks.len()
+                            );
+                            println!("{msg}");
+                            game.log.push(msg);
+                            music.zone_label = Some(zone.label);
+                            music.zone_tracks = zone.tracks;
+                            music.zone_index = 0;
+                            music.resume_zone = true;
+                        }
+                        music.bank = Some(bank);
+                    }
+                    Err(e) => {
+                        game.log.push(format!("music: {e}"));
+                    }
+                }
+            }
+            commands.insert_resource(TestBodyBuilder {
+                catalog,
+                sets,
+                clip_names,
+                library: test_library,
             });
+            game.log.push(format!(
+                "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
+                area_name
+            ));
         }
+        Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
     }
+    if occlusion {
+        game.log.push(format!(
+            "materials: props decode as they come into view (props at {} px, heads at {} px); tor materials {id} prices the whole area",
+            viewer::materials::PROP_MAX_SIDE,
+            viewer::materials::HEAD_MAX_SIDE
+        ));
+        game.log.push(format!(
+            "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them"
+        ));
+    } else {
+        game.log.push(library.report());
+        game.log.push(
+            "occlusion: off (OPENHERO_OCCLUSION=1 turns it on); every placed prop draws and is decoded up front"
+                .into(),
+        );
+    }
+    game.log.push(format!(
+        "area {}: {} rooms, {} models placed ({total} parts); {} not drawn",
+        area_name, rooms, placed_count, problems_count
+    ));
+    game.log.push(format!(
+        "area {}: walking on {} triangles, with a capsule",
+        area_name,
+        walk.collision.len()
+    ));
+    marks.mark("props and music");
+    let stages = stages.unwrap_or_else(|| swtor_world::cutscene::area_stages(&install, &id));
+    match stages {
+        Ok(stages) => {
+            let msg = format!(
+                "area {}: {} placed cutscene stage(s)",
+                area_name,
+                stages.len()
+            );
+            println!("{msg}");
+            game.log.push(msg);
+            commands.insert_resource(AreaStages(stages));
+        }
+        Err(e) => game.log.push(format!("area {id}: stages: {e}")),
+    }
+    marks.mark("stages");
+    info!("{}", marks.line(&format!("show_area({id}) frame 3")));
+    info!(
+        "perf: show_area({id}) total {:.1} ms over frames 1 and 3 (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
+        frame1_ms + show_started.elapsed().as_secs_f64() * 1000.0,
+        models_ms,
+        coll_ms,
+        parts_ms,
+        mesh_ms,
+        n_models,
+        total
+    );
+    commands.insert_resource(walk);
+    commands.insert_resource(AreaMaterials {
+        install,
+        library,
+        reported: 0,
+        enabled: occlusion,
+        draw_distance,
+        prop_budget,
+        decode_budget,
+        counts: (0, 0, 0),
+        cost: viewer::PassCost::default(),
+        last_report: std::time::Instant::now(),
+        decoding: Default::default(),
+        decoded: Default::default(),
+    });
+    crate::uploads::stage_new(before, &mut meshes, &mut images, &mut staged);
 }
 
 /// `OPENHERO_SYNC_MATERIALS=1`: decode a prop's materials in the frame
@@ -4081,6 +4449,7 @@ pub(crate) fn stream_area_npcs(
         mesh_cache,
         reading,
         read,
+        arrival,
         ..
     } = pending;
     // Finished reads: their materials join the library.
@@ -4238,7 +4607,8 @@ pub(crate) fn stream_area_npcs(
     }
     to_remove.sort_unstable_by(|a, b| b.cmp(a));
     for idx in to_remove {
-        list.swap_remove(idx);
+        let gone = list.swap_remove(idx);
+        arrival.remove(&gone.name);
     }
 }
 

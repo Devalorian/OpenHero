@@ -22,6 +22,7 @@ pub mod myp;
 pub mod overlay;
 pub mod overrides;
 pub mod package;
+pub mod priority;
 
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -410,10 +411,12 @@ impl Install {
                         let next = std::sync::atomic::AtomicUsize::new(0);
                         let mut slots: Vec<Option<(cache::Record, Option<Mmap>)>> =
                             (0..paths.len()).map(|_| None).collect();
+                        let prio = crate::priority::Inherit::here();
                         let per_worker = std::thread::scope(|scope| {
                             let mut handles = Vec::with_capacity(workers);
                             for _ in 0..workers {
                                 handles.push(scope.spawn(|| {
+                                    crate::priority::inherit(prio);
                                     let mut out = Vec::new();
                                     loop {
                                         let i =

@@ -34,6 +34,10 @@ viewer_hud.workspace = true
 flash_hud = { path = "../flash_hud", optional = true }
 # The SWTOR icon on the window and taskbar, read from the install's client.
 png = "0.18"
+# The allocator: keeps freed memory for reuse instead of handing large
+# blocks back to the OS, so the loading workers' allocations do not stall
+# every thread on the OS's address-space lock.
+mimalloc = { version = "0.1.48", default-features = false }
 winit = { version = "0.30", default-features = false }
 
 [features]

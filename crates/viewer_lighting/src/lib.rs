@@ -275,7 +275,7 @@ impl Plugin for LightingPlugin {
             .configure_sets(Update, LightingSet.in_set(viewer::Stage::Lighting))
             .add_systems(
                 Update,
-                report_environment
+                (report_environment, settle_environment_map)
                     .in_set(viewer::Stage::Lighting)
                     .after(LightingSet),
             );
@@ -629,6 +629,12 @@ pub struct RampSyncState {
     /// The running cloud scroll of each scheme with scrolling clouds, by
     /// lower-case room name. The area-wide scheme uses the empty name.
     clouds: std::collections::HashMap<String, swtor_world::lighting::CloudScroll>,
+    /// What each room's lighting buffer was last given, so a room whose
+    /// clouds do not scroll is not sent to the GPU again every frame.
+    room_written: std::collections::HashMap<
+        bevy::asset::AssetId<ShaderBuffer>,
+        viewer::uber::SwtorLightingUniform,
+    >,
 }
 
 /// Keeps the shared [`viewer::uber::SwtorRampTexture`] and floating-point
@@ -681,6 +687,7 @@ pub fn sync_swtor_ramp(
     // frame it is seen, as the game does when a scheme becomes active.
     if area_changed || area_lighting.is_none() {
         sync_state.clouds.clear();
+        sync_state.room_written.clear();
     }
     let mut any_scrolling = false;
     if let Some(al) = area_lighting.as_deref() {
@@ -825,7 +832,7 @@ pub fn sync_swtor_ramp(
     {
         for (room_key, handle) in &ramps.by_room {
             if let Some(base_u) = ramps.by_room_uniform.get(room_key)
-                && let Some(mut buf) = buffers.get_mut(&handle.lighting)
+                && buffers.contains(&handle.lighting)
             {
                 let mut u = *base_u;
                 if let Some(al) = area_lighting.as_deref()
@@ -842,7 +849,13 @@ pub fn sync_swtor_ramp(
                 if cine_params.enabled {
                     u.apply_cinematic(cine_params);
                 }
-                buf.set_data(u);
+                let id = handle.lighting.id();
+                if sync_state.room_written.get(&id) != Some(&u)
+                    && let Some(mut buf) = buffers.get_mut(id)
+                {
+                    buf.set_data(u);
+                    sync_state.room_written.insert(id, u);
+                }
             }
         }
         if let Some(mut buf) = buffers.get_mut(&ramps.outdoor.lighting) {
@@ -891,6 +904,58 @@ pub fn report_environment(
         );
         println!("{line}");
         *said = true;
+    }
+}
+
+/// How many complete frames the renderer draws with a room's cubemap being
+/// filtered before the filtered maps are kept as they are.
+const ENVIRONMENT_SETTLE_FRAMES: u32 = 5;
+
+/// A room's cubemap is filtered once, not every frame. The game's room
+/// cubemaps do not change while a room is shown, but Bevy's probe pass
+/// filters a [`bevy::light::GeneratedEnvironmentMapLight`] again each frame
+/// (about 1 ms of the render thread, plus its GPU passes). Once the renderer
+/// has drawn a few complete frames with the filter running, the generator is
+/// taken off the camera and the [`bevy::light::EnvironmentMapLight`] it
+/// filtered into stays. A new cubemap (a room change, a new area) puts a
+/// generator back on and is settled again the same way.
+#[allow(clippy::type_complexity)]
+pub fn settle_environment_map(
+    mut commands: Commands,
+    camera: Query<
+        (
+            Entity,
+            Ref<bevy::light::GeneratedEnvironmentMapLight>,
+            Option<&bevy::light::EnvironmentMapLight>,
+        ),
+        With<MainCamera>,
+    >,
+    images: Res<Assets<Image>>,
+    drawn: Option<Res<viewer::drawn::DrawnFrames>>,
+    mut since: Local<Option<u32>>,
+) {
+    let Some(drawn) = drawn else {
+        return;
+    };
+    let Ok((entity, generated, light)) = camera.single() else {
+        *since = None;
+        return;
+    };
+    // Every image the filter reads and writes is in `Assets`, so it reaches
+    // the renderer this frame; drawn frames are counted from then on.
+    let ready = light.is_some_and(|light| {
+        images.contains(&light.diffuse_map) && images.contains(&light.specular_map)
+    }) && images.contains(&generated.environment_map);
+    if !ready || generated.is_changed() {
+        *since = None;
+        return;
+    }
+    let start = *since.get_or_insert(drawn.count());
+    if drawn.count().saturating_sub(start) >= ENVIRONMENT_SETTLE_FRAMES {
+        commands
+            .entity(entity)
+            .remove::<bevy::light::GeneratedEnvironmentMapLight>();
+        *since = None;
     }
 }
 

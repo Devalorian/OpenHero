@@ -778,6 +778,16 @@ pub(crate) struct SpawnerWalk {
     pub(crate) screen_names: Vec<Option<String>>,
     /// The creature spawners' heads, resolved on the worker too.
     pub(crate) heads: std::sync::Arc<viewer::appearance::Heads>,
+    /// The music bank and the area's zone music (by the area's name), read
+    /// on the worker too; the build takes them.
+    pub(crate) music: std::sync::Mutex<Option<PrefetchedMusic>>,
+}
+
+/// The music bank and an area's zone music, read on a worker.
+pub(crate) struct PrefetchedMusic {
+    pub(crate) area_name: String,
+    pub(crate) bank: Result<swtor_world::music::MusicBank, String>,
+    pub(crate) zone: Option<swtor_world::music::ZoneMusic>,
 }
 
 /// The on-screen names of the NPCs `spawners` place, in order: each string
@@ -827,10 +837,15 @@ pub(crate) fn start_spawner_walk(
     catalog: Option<Res<viewer::SharedCatalog>>,
     install: Option<Res<viewer::SharedInstall>>,
     area_play: Option<Res<AreaPlay>>,
+    area_lighting: Option<Res<AreaLighting>>,
 ) {
     let (Some(parsed), Some(catalog), Some(install)) = (parsed, catalog, install) else {
         return;
     };
+    let sky: Vec<String> = area_lighting
+        .as_deref()
+        .map(|l| l.sky_anchors.keys().cloned().collect())
+        .unwrap_or_default();
     let (parsed, catalog, install) = (parsed.0.clone(), catalog.0.clone(), install.0.clone());
     // The looks of the NPCs by the arrival point, and their materials,
     // read on a worker too (`LookPrefetch`).
@@ -856,9 +871,13 @@ pub(crate) fn start_spawner_walk(
     {
         let (parsed, catalog, install) = (parsed.clone(), catalog.clone(), install.clone());
         let task = bevy::tasks::AsyncComputeTaskPool::get()
-            .spawn(async move { build_area_geometry(&parsed, &catalog, &install) });
+            .spawn(async move { build_area_geometry(&parsed, &catalog, &install, sky) });
         commands.insert_resource(AreaGeometryBuild(task));
     }
+    let area_name = area_play
+        .as_deref()
+        .map(|play| play.area.name.clone())
+        .filter(|_| viewer_music::music_enabled());
     let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         let started = std::time::Instant::now();
         let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
@@ -879,11 +898,25 @@ pub(crate) fn start_spawner_walk(
             spawners.len(),
             started.elapsed().as_secs_f64() * 1000.0
         );
+        // The bank is read and the zone's music found here (~35 ms of the
+        // arrival's frame otherwise).
+        let music = area_name.map(|area_name| {
+            let bank = swtor_world::music::MusicBank::load(&install);
+            let zone = bank.as_ref().ok().and_then(|bank| {
+                swtor_world::music::zone_music_for_area(&install, &catalog, &area_name, bank)
+            });
+            PrefetchedMusic {
+                area_name,
+                bank,
+                zone,
+            }
+        });
         SpawnerWalk {
             area_id: parsed.area_id.clone(),
             conversations,
             screen_names,
             heads,
+            music: std::sync::Mutex::new(music),
         }
     });
     commands.insert_resource(SpawnerWalkBuild(task));
@@ -1034,6 +1067,22 @@ pub(crate) struct AreaGeometry {
     pub(crate) terrain_built: Option<Vec<crate::area_stream::BuiltTile>>,
     /// The placeables that travel a looping path, by where they stand.
     pub(crate) loops: Option<Vec<([f32; 3], swtor_world::placeables::PathLoop)>>,
+    /// The placements' parts and what the player walks on, made from the
+    /// area's models followed by its placeables', as `show_area` places them.
+    pub(crate) walk: Option<WalkMade>,
+}
+
+/// The parts of an area's placements and its walking collision, made on the
+/// loading screen's worker.
+pub(crate) struct WalkMade {
+    /// How many placements they were made from.
+    pub(crate) placed: usize,
+    /// The skybox rooms left out of the collision (lower case).
+    pub(crate) sky: Vec<String>,
+    pub(crate) parts: Vec<swtor_world::areas::PlacedPart>,
+    pub(crate) collision: viewer::collision::Collision,
+    /// Whether the terrain's tiles are in the collision too.
+    pub(crate) with_terrain: bool,
 }
 
 /// What `swtor_world::terrain::area_tiles_from` reads.
@@ -1053,12 +1102,13 @@ fn build_area_geometry(
     parsed: &swtor_world::areas::ParsedArea,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     install: &tor_vfs::Install,
+    sky: Vec<String>,
 ) -> AreaGeometry {
     let started = std::time::Instant::now();
-    let models = swtor_world::areas::area_models_from(install, parsed);
+    let mut models = swtor_world::areas::area_models_from(install, parsed);
     let spawners = swtor_world::spawners::area_spawners_from(parsed).1;
     let source = swtor_world::catalog::InstallSource { catalog, install };
-    let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
+    let mut placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
     let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
     // Each placeable's record is read to find a looping path (0.1-0.2 s of
     // the arrival's frame on Tython).
@@ -1100,10 +1150,12 @@ fn build_area_geometry(
         .unwrap_or(2)
         .min(unique.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     let submeshes = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1121,6 +1173,34 @@ fn build_area_geometry(
             .into_iter()
             .flat_map(|h| h.join().unwrap_or_default())
             .collect::<std::collections::HashMap<_, _>>()
+    });
+    // The parts and walking collision `show_area` makes from the area's
+    // models and then its placeables' (0.15-0.2 s of the arrival's frame).
+    // The placeables join the area's placements for a moment, in the order
+    // `show_area` puts them, and go back to their own list after.
+    let walk = models.as_mut().ok().map(|(_, all, _)| {
+        let own = all.len();
+        all.append(&mut placeables.0);
+        let parts = viewer::model::placed_parts(install, &all);
+        let mut collision = crate::area_stream::walk_collision(&all, &parts, &|room| {
+            sky.iter().any(|s| s.as_str() == room)
+        });
+        let mut with_terrain = false;
+        if let Ok((_, tiles, _)) = &terrain
+            && !tiles.is_empty()
+        {
+            collision.add_terrain_tiles(tiles);
+            with_terrain = true;
+        }
+        let placed = all.len();
+        placeables.0 = all.split_off(own);
+        WalkMade {
+            placed,
+            sky: sky.clone(),
+            parts,
+            collision,
+            with_terrain,
+        }
     });
     info!(
         "perf: area geometry ({} placeables, {} unique models) read and built in {:.0} ms on a worker",
@@ -1140,6 +1220,7 @@ fn build_area_geometry(
         stages: Some(stages),
         terrain_built,
         loops: Some(loops),
+        walk,
     }
 }
 

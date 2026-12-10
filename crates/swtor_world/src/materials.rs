@@ -327,9 +327,11 @@ pub fn painted_face(
         .map_or(4, |n| n.get())
         .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
             scope.spawn(move || {
+                tor_vfs::priority::inherit(prio);
                 let first = part * rows_each;
                 for (r, row) in block.chunks_mut(row_bytes).enumerate() {
                     paint_row(
@@ -427,9 +429,11 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
         .map_or(4, |n| n.get())
         .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
             scope.spawn(move || {
+                tor_vfs::priority::inherit(prio);
                 let first = part * rows_each;
                 for (r, row) in block.chunks_mut(row_bytes).enumerate() {
                     scar_row(row, (first + r) as u32, width, height, scar);
