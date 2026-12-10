@@ -1523,17 +1523,13 @@ impl Director {
     /// The personal holocom stage's shot for the active line: over the
     /// player's shoulder at the caller's hologram (`CAM1`) while the caller
     /// speaks, over the hologram at the player (`CAM2`) while they answer.
-    fn holocall_shot(&self) -> Option<(CameraShot, String)> {
+    fn holocall_shot(&self, player: bool) -> Option<(CameraShot, String)> {
         let h = self.holocall.as_ref()?;
         let stage = self.stage(&h.stage)?;
         // The stage's camera whose subject (the first mark it frames) is the
         // one speaking: `CAM1` frames PC1 over the caller's shoulder for the
         // player's lines, `CAM10` frames the caller on NPC1 for theirs.
-        let subject = if self.speaker_is_player {
-            "PC1"
-        } else {
-            "NPC1"
-        };
+        let subject = if player { "PC1" } else { "NPC1" };
         let frames_subject = |m: &&stg::Mark| {
             m.frames
                 .first()
@@ -1759,7 +1755,18 @@ impl Director {
 
         // A personal holocom call is filmed with its own stage's cameras.
         if node.line.is_some()
-            && let Some((shot, label)) = self.holocall_shot()
+            && let Some((shot, label)) = self.holocall_shot(self.speaker_is_player)
+        {
+            self.shot = Some(shot);
+            events.push(CutsceneEvent::Camera { shot, label });
+        }
+        // A call that opens on the player's reply (Orgus Din's Enemy Force
+        // call: a silent first node, then "I'm here, Master") waits on the
+        // wheel before any line; the stage's shot of the player films it,
+        // not the game camera. The caller is shown by the reply's own line.
+        if self.shot.is_none()
+            && node.line.is_none()
+            && let Some((shot, label)) = self.holocall_shot(true)
         {
             self.shot = Some(shot);
             events.push(CutsceneEvent::Camera { shot, label });
@@ -3667,6 +3674,22 @@ mod tests {
             }],
             ..Default::default()
         };
+        // A call opening on a silent node (the player's reply comes next on
+        // the wheel) is filmed by the stage's shot of the player.
+        let silent = Node {
+            id: 2,
+            speaker: Some(10),
+            ..Default::default()
+        };
+        let opening = dir.clone().enter_node(&cnv, &silent, "jedi_knight", false);
+        let opening_label = opening.iter().find_map(|e| match e {
+            CutsceneEvent::Camera { label, .. } => Some(label.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            opening_label.as_deref(),
+            Some("stg.location.all.holo.personal_holo:CAM1")
+        );
         let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
         let placed = events.iter().find_map(|e| match e {
             CutsceneEvent::PlaceActor { target, pose } if *target == caller => Some(*pose),
