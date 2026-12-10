@@ -278,6 +278,51 @@ pub struct StepCondition {
     pub int_values: Vec<i64>,
     /// Optional float parameters (e.g. `PercentChance` key `80`).
     pub float_values: Vec<(i64, f32)>,
+    /// Integer parameters by key, such as the actor (key 4), the weapon
+    /// slot (key 60) or a step number (key 58).
+    pub ints: Vec<(i64, i64)>,
+    /// Integer list parameters by key, such as the combat results (key 59),
+    /// the weapon types (key 62) or the body types (key 63).
+    pub int_lists: Vec<(i64, Vec<i64>)>,
+    /// Bool parameters by key, such as "weapon drawn" (key 61).
+    pub bools: Vec<(i64, bool)>,
+}
+
+impl StepCondition {
+    /// The integer parameter `key`.
+    pub fn int(&self, key: i64) -> Option<i64> {
+        self.ints.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    /// The integer list parameter `key`, empty when absent.
+    pub fn int_list(&self, key: i64) -> &[i64] {
+        self.int_lists
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The float parameter `key`.
+    pub fn float(&self, key: i64) -> Option<f32> {
+        self.float_values
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+    }
+
+    /// The bool parameter `key`, false when absent.
+    pub fn flag(&self, key: i64) -> bool {
+        self.bools.iter().any(|(k, v)| *k == key && *v)
+    }
+}
+
+/// A `SetVar` command (`COMMAND_KIND = 21`): sets a script variable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetVarCmd {
+    pub var_name: String,
+    pub value: String,
+    pub step: usize,
 }
 
 /// A camera shake command (`COMMAND_KIND = 2`).
@@ -482,6 +527,11 @@ pub struct Script {
     pub dye_overrides: Vec<DyeOverrideCmd>,
     /// Whether the script contains `REPLAY_APPEARANCE` (`18`).
     pub replays_appearance: bool,
+    /// The result commands, as the step and the command kind:
+    /// `ReplayAppearance` (18), `SkipNextResult` (19) or `GetNextResult` (20).
+    pub result_ops: Vec<(usize, i64)>,
+    /// The `SetVar` commands.
+    pub set_vars: Vec<SetVarCmd>,
     /// Number of `SKIP_NEXT_RESULT` (`19`) / `GET_NEXT_RESULT` (`20`) result-queue steps.
     pub result_queue_ops: u32,
     /// Step conditions indexed by 1-based step number.
@@ -592,21 +642,34 @@ fn read_conditions(step_fields: &[Field]) -> Vec<StepCondition> {
             }
         }
         let mut int_values = Vec::new();
+        let mut int_lists = Vec::new();
         if let Some(Value::Map(entries)) = field(cf, COMMAND_INT_LISTS) {
-            for (_, v) in entries {
+            for (k, v) in entries {
                 if let Value::List(items) = v {
-                    for item in items {
-                        if let Some(n) = key(item) {
-                            int_values.push(n);
-                        }
+                    let list: Vec<i64> = items.iter().filter_map(key).collect();
+                    int_values.extend(list.iter().copied());
+                    if let Some(k) = key(k) {
+                        int_lists.push((k, list));
                     }
                 }
             }
         }
+        let mut ints = Vec::new();
         if let Some(Value::Map(entries)) = field(cf, COMMAND_INTS) {
-            for (_, v) in entries {
+            for (k, v) in entries {
                 if let Some(n) = key(v) {
                     int_values.push(n);
+                    if let Some(k) = key(k) {
+                        ints.push((k, n));
+                    }
+                }
+            }
+        }
+        let mut bools = Vec::new();
+        if let Some(Value::Map(entries)) = field(cf, COMMAND_BOOLS) {
+            for (k, v) in entries {
+                if let (Some(k), Value::Bool(b)) = (key(k), v) {
+                    bools.push((k, *b));
                 }
             }
         }
@@ -624,6 +687,9 @@ fn read_conditions(step_fields: &[Field]) -> Vec<StepCondition> {
             values,
             int_values,
             float_values,
+            ints,
+            int_lists,
+            bools,
         });
     }
     out
@@ -1058,9 +1124,20 @@ pub fn read(fields: &[Field]) -> Script {
                 }
                 Some(REPLAY_APPEARANCE) => {
                     script.replays_appearance = true;
+                    script.result_ops.push((number, REPLAY_APPEARANCE));
                 }
-                Some(SKIP_NEXT_RESULT | GET_NEXT_RESULT) => {
+                Some(op @ (SKIP_NEXT_RESULT | GET_NEXT_RESULT)) => {
                     script.result_queue_ops = script.result_queue_ops.saturating_add(1);
+                    script.result_ops.push((number, op));
+                }
+                Some(SET_VAR) => {
+                    if let (Some(var_name), Some(value)) = (text(KEY_VAR_NAME), text(KEY_VAR_VALUES)) {
+                        script.set_vars.push(SetVarCmd {
+                            var_name,
+                            value,
+                            step: number,
+                        });
+                    }
                 }
                 Some(SET_DYE_OVERRIDE) => {
                     script.dye_overrides.push(DyeOverrideCmd {

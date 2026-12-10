@@ -2144,23 +2144,41 @@ pub(crate) fn step(
             }
             _ => {}
         }
+        // The combat result each hit shows, by the client's numbers: 1 hit,
+        // 32 critical hit, 3 resisted and 31 parried. OpenHero's fight does
+        // not say whether a defended attack was parried, deflected or
+        // dodged, so a defence shows as a parry (inferred).
         let cue = match *e {
             Event::Used { by, ability, .. } => {
                 let target = g.world.unit(by).and_then(|u| u.target);
-                Some((by, target, ability, false))
+                Some((by, target, ability, false, None))
             }
             Event::Hit {
-                by, on, ability, ..
+                by,
+                on,
+                ability,
+                critical,
+                ..
             }
-            | Event::Blocked {
+            | Event::Healed {
+                by,
+                on,
+                ability,
+                critical,
+                ..
+            } => Some((by, Some(on), ability, true, Some(if critical { 32 } else { 1 }))),
+            Event::Blocked {
                 by, on, ability, ..
-            } => Some((by, Some(on), ability, true)),
-            Event::Healed {
+            } => Some((by, Some(on), ability, true, Some(1))),
+            Event::Defended {
                 by, on, ability, ..
-            } => Some((by, Some(on), ability, true)),
+            } => Some((by, Some(on), ability, true, Some(31))),
+            Event::Resisted {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true, Some(3))),
             _ => None,
         };
-        if let Some((caster, target, ability, on_hit)) = cue {
+        if let Some((caster, target, ability, on_hit, result)) = cue {
             let is_ground_aoe = g.world.ability(ability).is_some_and(|def| {
                 matches!(
                     def.target_rule,
@@ -2212,7 +2230,12 @@ pub(crate) fn step(
                 ability,
                 on_hit,
                 ground_pos,
+                result,
             });
+            // A defended or resisted attack plays no hit sound.
+            if result.is_some_and(|r| r == 31 || r == 3) {
+                continue;
+            }
             let unit = if on_hit {
                 target.unwrap_or(caster)
             } else {

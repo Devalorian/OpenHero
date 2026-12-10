@@ -71,6 +71,8 @@ impl Plugin for BodiesPlugin {
             .init_resource::<projectile_oracle::ProjectileOracle>()
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
+            .init_resource::<fx::FxAppearances>()
+            .init_resource::<fx::FxScripts>()
             .init_resource::<fx::FxCameraShake>()
             .init_resource::<fx::FxAreaWind>()
             .init_resource::<fx::FxSoundQueue>()
@@ -90,6 +92,8 @@ impl Plugin for BodiesPlugin {
                     holster_weapons,
                     fly_bolts,
                     fx::spawn_fx,
+                    fx::end_appearances,
+                    fx::step_scripts,
                 )
                     .chain()
                     .in_set(Stage::Animation),
@@ -4598,7 +4602,11 @@ pub fn animate_skinned_bodies(
             let facing = player.then_some(game.body_yaw);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
             // Emit clip-event combat and landing sounds from full/upper layers.
-            for ev_id in d.drain_layer_events(&mut bank, install, &body.set) {
+            let notes = d.drain_layer_events(&mut bank, install, &body.set);
+            if let Some(id) = id {
+                fx::push_body_notes(id, &notes);
+            }
+            for ev_id in notes {
                 if let Some((w_ev, gain)) =
                     swtor_world::combat_audio::clip_event_sound(ev_id, d.driver.weapon)
                 {

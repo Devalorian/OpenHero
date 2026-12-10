@@ -29,7 +29,8 @@ pub(super) enum FxEvent {
     ModelFaderReverse(String),
     LostTarget(String),
     AnimationNote(String),
-    Tick(u32),
+    /// A group's fire-rate tick: the group's name and its tick count.
+    Tick(String, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +48,8 @@ pub(super) enum ActionKind {
     StartArc(usize),
     StartModelFader(usize),
     StartSound(usize),
+    /// Posts a started sound's stop event when its own stop trigger fires.
+    StopSound(usize),
     StopGroup(String),
     StopNode(String),
 }
@@ -68,7 +71,9 @@ impl ActionKind {
             ActionKind::StartArc(i) => &spec.arcs.get(i)?.gate,
             ActionKind::StartModelFader(i) => &spec.model_faders.get(i)?.gate,
             ActionKind::StartSound(i) => &spec.sounds.get(i)?.gate,
-            ActionKind::StopGroup(_) | ActionKind::StopNode(_) => return None,
+            ActionKind::StopSound(_) | ActionKind::StopGroup(_) | ActionKind::StopNode(_) => {
+                return None;
+            }
         })
     }
 
@@ -89,6 +94,7 @@ impl ActionKind {
             ActionKind::StartSound(_) => 4,
             ActionKind::StopGroup(_) => 11,
             ActionKind::StopNode(_) => 12,
+            ActionKind::StopSound(_) => 13,
         }
     }
 }
@@ -181,6 +187,11 @@ pub struct FxInstance {
     pub(super) ability: AbilityId,
     pub(super) on_hit: bool,
     pub(super) channel: Option<(f32, f32)>,
+    /// The appearance that played this effect, when its script is known.
+    /// Its end decides when this effect ends.
+    pub(super) appearance: Option<u64>,
+    /// A projectile mover of this effect arrived this frame.
+    pub(super) saw_arrival: bool,
     pub(super) anchor_override: Option<Vec3>,
     pub(super) ground_pos: Option<Vec3>,
     pub(super) age: f32,
@@ -190,6 +201,10 @@ pub struct FxInstance {
     /// Indices of the sounds this instance has actually started, so ending
     /// the effect stops those and only those.
     pub(super) sounds_started: HashSet<u16>,
+    /// Nodes, in lower case, whose stop event came from a lifetime OpenHero
+    /// guesses (audit item G1) rather than from the effect file. A sound does
+    /// not stop on these, so a guessed lifetime cannot cut a loop short.
+    pub(super) guessed_ends: HashSet<String>,
     pub(super) start_delay: f32,
     pub(super) started: bool,
     pub(super) implicit_applied: bool,
@@ -205,6 +220,19 @@ pub struct FxInstance {
     pub(super) group_names: HashSet<String>,
     pub(super) events: Vec<FxEvent>,
     pub(super) group_timeouts: Vec<(String, f32)>,
+    /// Running group fire-rate timers: name, next fire age, rate, timer type
+    /// and tick count. Stopping a group cancels its timer.
+    pub(super) group_fire: Vec<(String, f32, f32, FxTimerType, u32)>,
+    /// Groups that have stopped. A group stops once.
+    pub(super) groups_stopped: HashSet<String>,
+    /// The master's own stop trigger has fired.
+    pub(super) master_stop_fired: bool,
+    /// The master has stopped. Without a pending timeout, the effect is
+    /// destroyed 5 seconds later (`master_destroy_at`).
+    pub(super) master_stopped: bool,
+    pub(super) master_destroy_at: Option<f32>,
+    /// The authored master timeout has passed.
+    pub(super) master_timed_out: bool,
     pub(super) node_timeouts: Vec<(String, f32)>,
     pub(super) pending: Vec<PendingAction>,
     pub(super) movers: Vec<ActiveMover>,
@@ -355,7 +383,16 @@ pub(super) fn trigger_matches(
                 src.eq_ignore_ascii_case(t)
             }
         }
-        (FxTrigger::OnFxTick, FxEvent::Tick(n)) => want_tick == 0 || *n == want_tick,
+        (FxTrigger::OnFxTick, FxEvent::Tick(src, n)) => {
+            let t = target_name.trim();
+            let name_ok = if t.is_empty() {
+                (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
+                    || (!master_name.is_empty() && src.eq_ignore_ascii_case(master_name))
+            } else {
+                src.eq_ignore_ascii_case(t)
+            };
+            name_ok && (want_tick == 0 || *n == want_tick)
+        }
         _ => false,
     }
 }
@@ -391,6 +428,11 @@ pub fn spawn_fx(
     mut commands: Commands,
     mut cues: ResMut<FxCues>,
     mut stops: ResMut<FxStops>,
+    (time, mut appearances, mut scripts): (
+        Res<Time>,
+        ResMut<super::FxAppearances>,
+        ResMut<super::FxScripts>,
+    ),
     mut shake: ResMut<FxCameraShake>,
     mut sound_queue: ResMut<FxSoundQueue>,
     game: Option<Res<Game>>,
@@ -399,10 +441,15 @@ pub fn spawn_fx(
     cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
     sub_spawners: Query<(Entity, &FxSubSpawner)>,
 ) {
+    let now_secs = time.elapsed_secs();
     if !stops.0.is_empty() {
         for (caster, ability) in stops.0.drain(..) {
+            // An effect with an appearance ends with it: a failed activation
+            // or a death ends the caster's animation holds at once.
+            appearances.cut(caster, ability);
             for (ent, mut inst) in &mut instances {
-                if inst.owner_caster == caster
+                if inst.appearance.is_none()
+                    && inst.owner_caster == caster
                     && (inst.channel.is_some() || ability.is_none())
                     && ability.is_none_or(|a| a == inst.ability)
                 {
@@ -452,6 +499,25 @@ pub fn spawn_fx(
         return;
     }
     for cue in cues.0.drain(..) {
+        // An ability with scripts plays through the script runner.
+        let plans = ability_scripts(cue.ability);
+        if !plans.is_empty() {
+            scripts.cue(
+                &mut commands,
+                now_secs,
+                &cue,
+                &plans,
+                &mut appearances,
+                &mut shake,
+                game.as_deref(),
+                &mut instances,
+            );
+            continue;
+        }
+        // The older lists know only plain hits.
+        if cue.result.is_some_and(|r| r != 1 && r != 32) {
+            continue;
+        }
         let specs = ability_fx(cue.ability, cue.on_hit);
         if specs.is_empty() {
             continue;
@@ -466,135 +532,212 @@ pub fn spawn_fx(
                 None
             }
         });
+        // A hit is the arrival of the use's projectile.
+        if cue.on_hit {
+            appearances.projectile_arrived(now_secs, cue.caster, cue.ability);
+        }
+        let debuff = game
+            .as_deref()
+            .and_then(|g| g.world.ability(cue.ability))
+            .and_then(|d| d.debuff)
+            .map(|(id, _)| id);
+        // One appearance for each script this cue plays.
+        let mut cue_appearances: HashMap<String, u64> = HashMap::new();
         for spec in specs {
-            let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
-            // bone per cast so multi-hit/barrage abilities distribute impacts.
-            let target_bone_override = if !spec.rolled_target_bones.is_empty() {
-                let total_w: i64 = spec
-                    .rolled_target_bones
-                    .iter()
-                    .map(|(_, w)| (*w).max(1))
-                    .sum();
-                let pick_w = (seed as i64) % total_w.max(1);
-                let mut acc = 0i64;
-                let mut chosen = spec.rolled_target_bones[0].0.as_str();
-                for (bone, w) in &spec.rolled_target_bones {
-                    acc += (*w).max(1);
-                    if pick_w < acc {
-                        chosen = bone.as_str();
-                        break;
-                    }
-                }
-                Some(chosen.to_string())
-            } else {
-                None
-            };
-            let player_id = game
-                .as_deref()
-                .and_then(|g| g.world.units.first().map(|u| u.id));
-            for &(mag, dur, actor) in &spec.camera_shakes {
-                // Scope shake by `epp` `Actor`: `2 = Global` (always), `3 = Caster`, `4 = Target`.
-                let allowed = match actor {
-                    3 => player_id.is_none_or(|p| p == cue.caster),
-                    4 => player_id.is_none_or(|p| cue.target == Some(p)),
-                    _ => true,
-                };
-                if allowed {
-                    shake
-                        .active
-                        .push(ActiveShake::new(mag, dur, 0.0, actor, seed));
-                }
-            }
-            let start_delay = spec.instance_start_delay.max(0.0);
-            let run_time = if let Some((chan_dur, chan_int)) = channel {
-                if cue.on_hit {
-                    chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
-                } else if spec.master_timeout <= 0.0 {
-                    chan_dur.clamp(0.5, 16.0)
-                } else {
-                    spec.master_timeout.clamp(0.5, 6.0)
-                }
-            } else if !cue.on_hit
-                && let Some(cd) = cast_dur
-                && spec.master_timeout <= 0.0
-            {
-                cd.clamp(0.3, 6.0)
-            } else if let Some(bd) = buff_dur
-                && spec.master_timeout <= 0.0
-            {
-                bd.clamp(0.5, 12.0)
-            } else if spec.master_timeout > 0.0 {
-                spec.master_timeout.clamp(0.5, 6.0)
-            } else if spec.is_looping {
-                spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
-            } else {
-                4.0
-            };
-            let mut max_age = start_delay + run_time;
-            if let Some(stop_after) = spec.stop_after {
-                max_age = max_age.min(stop_after.max(start_delay + 0.05));
-            }
-            let debris_picks = build_debris_picks(&spec, seed);
-            let mut initial_events = Vec::new();
-            let started = start_delay <= 0.0;
-            if started {
-                initial_events.push(FxEvent::FxStart);
-                if !spec.master_name.is_empty() {
-                    initial_events.push(FxEvent::Started(spec.master_name.clone()));
-                }
-            }
-            let fx_caster = match spec.caster_override {
-                Some(AttachTarget::Target) => cue.target.unwrap_or(cue.caster),
-                _ => cue.caster,
-            };
-            let fx_target = match spec.target_override {
-                Some(AttachTarget::Caster) => Some(cue.caster),
-                Some(AttachTarget::Target) => cue.target,
-                None => cue.target,
-            };
-            let group_names = build_group_names(&spec);
-            commands.spawn(FxInstance {
-                spec,
-                owner_caster: cue.caster,
-                caster: fx_caster,
-                target: fx_target,
-                ability: cue.ability,
-                on_hit: cue.on_hit,
-                channel: cancellable_channel,
-                anchor_override: None,
-                ground_pos: cue.ground_pos,
-                age: 0.0,
-                tick_accum: 0.0,
-                tick_count: 0,
-                oneshot_fired: false,
-                sounds_started: HashSet::new(),
-                start_delay,
-                started,
-                implicit_applied: false,
-                lost_target_fired: false,
-                stopping: false,
-                max_age,
-                target_bone_override,
-                nodes: HashMap::new(),
-                node_world: HashMap::new(),
-                node_materials: HashMap::new(),
-                fired: HashSet::new(),
-                group_names,
-                events: initial_events,
-                group_timeouts: Vec::new(),
-                node_timeouts: Vec::new(),
-                pending: Vec::new(),
-                movers: Vec::new(),
-                facing_dummies: Vec::new(),
-                transformers: Vec::new(),
-                arcs: Vec::new(),
-                faders: Vec::new(),
-                owned: Vec::new(),
-                debris_picks,
+            let appearance = spec.appearance_hold.known.then(|| {
+                *cue_appearances
+                    .entry(spec.appearance_script.to_ascii_lowercase())
+                    .or_insert_with(|| {
+                        if std::env::var("OPENHERO_FX_LOG").is_ok() {
+                            let h = spec.appearance_hold;
+                            println!(
+                                "appearance {} ({}): animation {}, projectile {}, buff {}",
+                                spec.appearance_script,
+                                if cue.on_hit { "hit" } else { "use" },
+                                h.animation,
+                                h.projectile,
+                                h.buff
+                            );
+                        }
+                        appearances.begin(now_secs, &cue, spec.appearance_hold, debuff)
+                    })
             });
+            spawn_cue_effect(
+                &mut commands,
+                spec,
+                &cue,
+                appearance,
+                &mut shake,
+                game.as_deref(),
+                (channel, cast_dur, buff_dur, cancellable_channel),
+            );
         }
     }
+}
+
+/// Spawns one effect for a cue, under `appearance` when it has one. The
+/// channel, cast and buff durations give the older guessed lifetime of an
+/// effect without an appearance.
+#[allow(clippy::type_complexity)]
+pub(super) fn spawn_cue_effect(
+    commands: &mut Commands,
+    spec: Arc<ResolvedFx>,
+    cue: &FxCue,
+    appearance: Option<u64>,
+    shake: &mut FxCameraShake,
+    game: Option<&Game>,
+    (channel, cast_dur, buff_dur, cancellable_channel): (
+        Option<(f32, f32)>,
+        Option<f32>,
+        Option<f32>,
+        Option<(f32, f32)>,
+    ),
+) -> Entity {
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
+    // bone per cast so multi-hit/barrage abilities distribute impacts.
+    let target_bone_override = if !spec.rolled_target_bones.is_empty() {
+        let total_w: i64 = spec
+            .rolled_target_bones
+            .iter()
+            .map(|(_, w)| (*w).max(1))
+            .sum();
+        let pick_w = (seed as i64) % total_w.max(1);
+        let mut acc = 0i64;
+        let mut chosen = spec.rolled_target_bones[0].0.as_str();
+        for (bone, w) in &spec.rolled_target_bones {
+            acc += (*w).max(1);
+            if pick_w < acc {
+                chosen = bone.as_str();
+                break;
+            }
+        }
+        Some(chosen.to_string())
+    } else {
+        None
+    };
+    let player_id = game.and_then(|g| g.world.units.first().map(|u| u.id));
+    for &(mag, dur, actor) in &spec.camera_shakes {
+        // Scope shake by `epp` `Actor`: `2 = Global` (always), `3 = Caster`, `4 = Target`.
+        let allowed = match actor {
+            3 => player_id.is_none_or(|p| p == cue.caster),
+            4 => player_id.is_none_or(|p| cue.target == Some(p)),
+            _ => true,
+        };
+        if allowed {
+            shake
+                .active
+                .push(ActiveShake::new(mag, dur, 0.0, actor, seed));
+        }
+    }
+    let start_delay = spec.instance_start_delay.max(0.0);
+    let run_time = if let Some((chan_dur, chan_int)) = channel {
+        if cue.on_hit {
+            chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
+        } else if spec.master_timeout <= 0.0 {
+            chan_dur.clamp(0.5, 16.0)
+        } else {
+            spec.master_timeout.clamp(0.5, 6.0)
+        }
+    } else if !cue.on_hit
+        && let Some(cd) = cast_dur
+        && spec.master_timeout <= 0.0
+    {
+        cd.clamp(0.3, 6.0)
+    } else if let Some(bd) = buff_dur
+        && spec.master_timeout <= 0.0
+    {
+        bd.clamp(0.5, 12.0)
+    } else if spec.master_timeout > 0.0 {
+        spec.master_timeout.clamp(0.5, 6.0)
+    } else if spec.is_looping {
+        spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
+    } else {
+        4.0
+    };
+    // An authored master timeout ends the effect by the client's
+    // rule (see the master timeout check in the step), so the
+    // guessed run time does not cut it short. A timeout OpenHero's
+    // projectile code made up keeps the guessed path.
+    let authored_timeout = spec.master_timeout_authored > 0.0
+        && spec.master_timeout == spec.master_timeout_authored;
+    let mut max_age = if authored_timeout || appearance.is_some() {
+        f32::INFINITY
+    } else {
+        start_delay + run_time
+    };
+    if let Some(stop_after) = spec.stop_after {
+        max_age = max_age.min(stop_after.max(start_delay + 0.05));
+    }
+    let debris_picks = build_debris_picks(&spec, seed);
+    let mut initial_events = Vec::new();
+    let started = start_delay <= 0.0;
+    if started {
+        initial_events.push(FxEvent::FxStart);
+        if !spec.master_name.is_empty() {
+            initial_events.push(FxEvent::Started(spec.master_name.clone()));
+        }
+    }
+    let fx_caster = match spec.caster_override {
+        Some(AttachTarget::Target) => cue.target.unwrap_or(cue.caster),
+        _ => cue.caster,
+    };
+    let fx_target = match spec.target_override {
+        Some(AttachTarget::Caster) => Some(cue.caster),
+        Some(AttachTarget::Target) => cue.target,
+        None => cue.target,
+    };
+    let group_names = build_group_names(&spec);
+    commands
+        .spawn(FxInstance {
+        spec,
+        owner_caster: cue.caster,
+        caster: fx_caster,
+        target: fx_target,
+        ability: cue.ability,
+        on_hit: cue.on_hit,
+        channel: cancellable_channel,
+        appearance,
+        saw_arrival: false,
+        anchor_override: None,
+        ground_pos: cue.ground_pos,
+        age: 0.0,
+        tick_accum: 0.0,
+        tick_count: 0,
+        oneshot_fired: false,
+        sounds_started: HashSet::new(),
+        guessed_ends: HashSet::new(),
+        start_delay,
+        started,
+        implicit_applied: false,
+        lost_target_fired: false,
+        stopping: false,
+        max_age,
+        target_bone_override,
+        nodes: HashMap::new(),
+        node_world: HashMap::new(),
+        node_materials: HashMap::new(),
+        fired: HashSet::new(),
+        group_names,
+        events: initial_events,
+        group_timeouts: Vec::new(),
+        group_fire: Vec::new(),
+        groups_stopped: HashSet::new(),
+        master_stop_fired: false,
+        master_stopped: false,
+        master_destroy_at: None,
+        master_timed_out: false,
+        node_timeouts: Vec::new(),
+        pending: Vec::new(),
+        movers: Vec::new(),
+        facing_dummies: Vec::new(),
+        transformers: Vec::new(),
+        arcs: Vec::new(),
+        faders: Vec::new(),
+        owned: Vec::new(),
+        debris_picks,
+    })
+    .id()
 }
 
 pub(super) fn is_stop_or_timeout(t: FxTrigger) -> bool {
@@ -850,8 +993,30 @@ pub fn step_fx_instances(
             let master = inst.spec.master_name.clone();
             inst.events.push(FxEvent::LostTarget(master));
         }
-        if inst.age >= inst.max_age {
-            if !inst.stopping && has_unfired_stop_or_timeout(&inst.spec, &inst.fired) {
+        // The client's master rules. When the authored master timeout passes,
+        // the effect raises its timeout event and is destroyed at once. A
+        // stopped master without a pending timeout is destroyed 5 seconds
+        // after it stopped.
+        let mut destroy_now = false;
+        if inst.started
+            && !inst.master_timed_out
+            && inst.spec.master_timeout_authored > 0.0
+            && inst.spec.master_timeout == inst.spec.master_timeout_authored
+            && inst.age >= inst.start_delay + inst.spec.master_timeout_authored
+        {
+            inst.master_timed_out = true;
+            let master = inst.spec.master_name.clone();
+            inst.events.push(FxEvent::TimedOut(master));
+            destroy_now = true;
+        }
+        if inst.master_destroy_at.is_some_and(|at| inst.age >= at) {
+            destroy_now = true;
+        }
+        if destroy_now || inst.age >= inst.max_age {
+            if !destroy_now
+                && !inst.stopping
+                && has_unfired_stop_or_timeout(&inst.spec, &inst.fired)
+            {
                 inst.stopping = true;
                 let master = inst.spec.master_name.clone();
                 inst.events.push(FxEvent::TimedOut(master.clone()));
@@ -889,16 +1054,22 @@ pub fn step_fx_instances(
         } else {
             ctrl_rate
         };
+        let master = inst.spec.master_name.clone();
+        let mut legacy_ticks = false;
         match inst.spec.master_timer_type {
-            FxTimerType::OneShot if inst.channel.is_none() => {
+            // The client: a `ONESHOT` master stops itself when its fire-rate
+            // timer fires. It raises no tick.
+            FxTimerType::OneShot if inst.spec.master_fire_rate > 0.0 => {
                 if !inst.oneshot_fired
-                    && let Some(rate) = authored_rate
-                    && (inst.age - inst.start_delay) >= rate
+                    && inst.started
+                    && (inst.age - inst.start_delay) >= inst.spec.master_fire_rate
                 {
                     inst.oneshot_fired = true;
-                    inst.tick_count = inst.tick_count.saturating_add(1);
-                    let tc = inst.tick_count;
-                    inst.events.push(FxEvent::Tick(tc));
+                    let at = inst.age;
+                    inst.pending.push(PendingAction {
+                        fire_at: at,
+                        kind: ActionKind::StopGroup(master.clone()),
+                    });
                 }
             }
             FxTimerType::Ticker => {
@@ -910,20 +1081,51 @@ pub fn step_fx_instances(
                     inst.tick_accum -= tick_period;
                     inst.tick_count = inst.tick_count.saturating_add(1);
                     let tc = inst.tick_count;
-                    inst.events.push(FxEvent::Tick(tc));
+                    inst.events.push(FxEvent::Tick(master.clone(), tc));
                 }
             }
-            _ => {
-                if let Some(tick_period) =
-                    inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
-                {
-                    inst.tick_accum += dt;
-                    if inst.tick_accum >= tick_period {
-                        inst.tick_accum -= tick_period;
-                        inst.tick_count = inst.tick_count.saturating_add(1);
-                        let tc = inst.tick_count;
-                        inst.events.push(FxEvent::Tick(tc));
+            _ => legacy_ticks = true,
+        }
+        // Legacy: OpenHero's guessed ticks for channels and named control
+        // scripts, on masters that do not tick by their own timer.
+        if legacy_ticks
+            && let Some(tick_period) =
+                inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
+        {
+            inst.tick_accum += dt;
+            if inst.tick_accum >= tick_period {
+                inst.tick_accum -= tick_period;
+                inst.tick_count = inst.tick_count.saturating_add(1);
+                let tc = inst.tick_count;
+                inst.events.push(FxEvent::Tick(master.clone(), tc));
+            }
+        }
+
+        // Group fire-rate timers. A `ONESHOT` group stops itself when its
+        // timer fires; a `TICKER` group raises a tick each time.
+        let now_age = inst.age;
+        let mut fired_groups = Vec::new();
+        for (name, next, rate, kind, count) in inst.group_fire.iter_mut() {
+            if now_age >= *next {
+                match kind {
+                    FxTimerType::Ticker => {
+                        *count = count.saturating_add(1);
+                        *next += *rate;
+                        fired_groups.push((name.clone(), Some(*count)));
                     }
+                    _ => fired_groups.push((name.clone(), None)),
+                }
+            }
+        }
+        for (name, tick) in fired_groups {
+            match tick {
+                Some(n) => inst.events.push(FxEvent::Tick(name, n)),
+                None => {
+                    inst.group_fire.retain(|g| !g.0.eq_ignore_ascii_case(&name));
+                    inst.pending.push(PendingAction {
+                        fire_at: now_age,
+                        kind: ActionKind::StopGroup(name),
+                    });
                 }
             }
         }
@@ -939,9 +1141,10 @@ pub fn step_fx_instances(
                 true
             }
         });
+        // The client: a group's timeout only raises its timeout event. It
+        // does not stop the group.
         for g in timed_out {
-            inst.events.push(FxEvent::TimedOut(g.clone()));
-            inst.events.push(FxEvent::Stopped(g));
+            inst.events.push(FxEvent::TimedOut(g));
         }
 
         // Check timed node expirations so chained `ONFXSTOP` / `ONFXTIMEOUT`
@@ -956,6 +1159,7 @@ pub fn step_fx_instances(
             }
         });
         for n in nodes_ended {
+            inst.guessed_ends.insert(n.to_ascii_lowercase());
             inst.events.push(FxEvent::TimedOut(n.clone()));
             inst.events.push(FxEvent::Expired(n.clone()));
             inst.events.push(FxEvent::Stopped(n));
@@ -1221,6 +1425,28 @@ pub fn step_fx_instances(
             let inst_ref = &mut *inst;
             let group_names = &inst_ref.group_names;
             for ev in &events {
+                if matches!(ev, FxEvent::TargetComplete(_) | FxEvent::ProjectileNear(_)) {
+                    inst_ref.saw_arrival = true;
+                }
+                if let Some(t) = spec.master_when_to_stop
+                    && !inst_ref.master_stop_fired
+                    && !master_name.is_empty()
+                    && trigger_matches(
+                        t,
+                        &spec.master_stop_fx_name,
+                        "",
+                        ev,
+                        master_name,
+                        group_names,
+                        spec.master_stop_tick,
+                    )
+                {
+                    inst_ref.master_stop_fired = true;
+                    inst_ref.pending.push(PendingAction {
+                        fire_at: now + spec.master_stop_delay,
+                        kind: ActionKind::StopGroup(spec.master_name.clone()),
+                    });
+                }
                 for (i, g) in spec.groups.iter().enumerate() {
                     let key = (FIRED_GRP, i as u16);
                     if !inst_ref.fired.contains(&key)
@@ -1638,6 +1864,33 @@ pub fn step_fx_instances(
                             kind: ActionKind::StartSound(i),
                         });
                     }
+                    // A sound ends on its own stop trigger, the same check the
+                    // client makes for every node. The stop is not marked as
+                    // fired: one that arrives before the sound has started does
+                    // nothing, and a later match can still end it.
+                    let guessed = match ev {
+                        FxEvent::Stopped(n) | FxEvent::TimedOut(n) | FxEvent::Expired(n) => {
+                            inst_ref.guessed_ends.contains(&n.to_ascii_lowercase())
+                        }
+                        _ => false,
+                    };
+                    if s.when_to_stop != FxTrigger::Never
+                        && !guessed
+                        && trigger_matches(
+                            s.when_to_stop,
+                            &s.stop_fx_name,
+                            &s.owner_name,
+                            ev,
+                            master_name,
+                            group_names,
+                            0,
+                        )
+                    {
+                        inst_ref.pending.push(PendingAction {
+                            fire_at: now + s.stop_delay,
+                            kind: ActionKind::StopSound(i),
+                        });
+                    }
                 }
             }
 
@@ -1669,6 +1922,21 @@ pub fn step_fx_instances(
                             inst.events.push(FxEvent::Started(g.name.clone()));
                             if g.time_out > 0.0 {
                                 inst.group_timeouts.push((g.name.clone(), now + g.time_out));
+                            }
+                            // `ONESHOT` and `TICKER` groups arm their
+                            // fire-rate timer. A rate of 0 is not armed,
+                            // because what the client does then was not read.
+                            if g.fire_rate > 0.0
+                                && matches!(g.timer_type, FxTimerType::OneShot | FxTimerType::Ticker)
+                            {
+                                inst.group_fire.retain(|f| !f.0.eq_ignore_ascii_case(&g.name));
+                                inst.group_fire.push((
+                                    g.name.clone(),
+                                    now + g.fire_rate,
+                                    g.fire_rate,
+                                    g.timer_type,
+                                    0,
+                                ));
                             }
                         }
                     }
@@ -2161,8 +2429,34 @@ pub fn step_fx_instances(
                             sound_queue.0.drain(0..drain_n);
                         }
                     }
+                    ActionKind::StopSound(i) => {
+                        // Only a sound this instance started is stopped, and
+                        // only once. One with no stop event plays to its end.
+                        if inst.sounds_started.remove(&(i as u16))
+                            && let Some(snd) = spec.sounds.get(i)
+                            && !snd.audio_stop_event.is_empty()
+                        {
+                            sound_queue.0.push(AttenuatedSoundEvent::stop_only(
+                                snd.audio_stop_event.clone(),
+                                snd.fade_out_length,
+                            ));
+                        }
+                    }
                     ActionKind::StopGroup(name) => {
-                        if !name.is_empty() {
+                        // A group stops once. Stopping cancels its fire-rate
+                        // timer, but not its timeout, and does not stop its
+                        // children.
+                        if !name.is_empty() && inst.groups_stopped.insert(name.to_ascii_lowercase()) {
+                            inst.group_fire.retain(|f| !f.0.eq_ignore_ascii_case(&name));
+                            if name.eq_ignore_ascii_case(&inst.spec.master_name) && !inst.master_stopped {
+                                inst.master_stopped = true;
+                                let timeout_pending = inst.spec.master_timeout_authored > 0.0
+                                    && inst.spec.master_timeout == inst.spec.master_timeout_authored
+                                    && !inst.master_timed_out;
+                                if !timeout_pending {
+                                    inst.master_destroy_at = Some(now + 5.0);
+                                }
+                            }
                             inst.events.push(FxEvent::Stopped(name));
                         }
                     }
@@ -2372,6 +2666,8 @@ fn spawn_fx_instance(
             ability,
             on_hit: false,
             channel: None,
+            appearance: None,
+            saw_arrival: false,
             anchor_override: Some(anchor),
             ground_pos: Some(anchor),
             age: 0.0,
@@ -2379,6 +2675,7 @@ fn spawn_fx_instance(
             tick_count: 0,
             oneshot_fired: false,
             sounds_started: HashSet::new(),
+            guessed_ends: HashSet::new(),
             start_delay: 0.0,
             started: true,
             implicit_applied: true,
@@ -2393,6 +2690,12 @@ fn spawn_fx_instance(
             group_names,
             events: initial_events,
             group_timeouts: Vec::new(),
+            group_fire: Vec::new(),
+            groups_stopped: HashSet::new(),
+            master_stop_fired: false,
+            master_stopped: false,
+            master_destroy_at: None,
+            master_timed_out: false,
             node_timeouts: Vec::new(),
             pending: Vec::new(),
             movers: Vec::new(),

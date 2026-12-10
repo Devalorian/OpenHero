@@ -286,4 +286,57 @@ pub struct FxCue {
     pub ability: AbilityId,
     pub on_hit: bool,
     pub ground_pos: Option<Vec3>,
+    /// The combat result a hit cue shows, by the client's own numbers
+    /// (`effResult`: 1 hit, 3 resisted, 31 parried, 32 critical hit and so
+    /// on), or `None` for a use cue.
+    pub result: Option<i64>,
+}
+
+static ABILITY_SCRIPTS: std::sync::Mutex<
+    Option<HashMap<AbilityId, Vec<Arc<swtor_world::appearance_script::ScriptPlan>>>>,
+> = std::sync::Mutex::new(None);
+
+/// Records the appearance scripts an ability plays. An ability with scripts
+/// plays its effects through the script runner, not through its use and hit
+/// lists.
+pub fn set_ability_scripts(id: AbilityId, plans: Vec<swtor_world::appearance_script::ScriptPlan>) {
+    let mut guard = ABILITY_SCRIPTS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if plans.is_empty() {
+        map.remove(&id);
+    } else {
+        map.insert(id, plans.into_iter().map(Arc::new).collect());
+    }
+}
+
+pub(super) fn ability_scripts(
+    id: AbilityId,
+) -> Vec<Arc<swtor_world::appearance_script::ScriptPlan>> {
+    ABILITY_SCRIPTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Animation notes the bodies reached this frame, by body.
+static BODY_NOTES: std::sync::Mutex<Vec<(EntityId, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The body `who` reached these animation notes this frame.
+pub fn push_body_notes(who: EntityId, notes: &[u32]) {
+    if notes.is_empty() {
+        return;
+    }
+    let mut q = BODY_NOTES.lock().unwrap();
+    // A bound, in case the script runner is not running.
+    if q.len() > 4096 {
+        q.clear();
+    }
+    q.extend(notes.iter().map(|&n| (who, n)));
+}
+
+pub(super) fn take_body_notes() -> Vec<(EntityId, u32)> {
+    std::mem::take(&mut *BODY_NOTES.lock().unwrap())
 }

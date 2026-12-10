@@ -204,6 +204,12 @@ pub struct Ability {
     /// The effect scripts (`epp.…`) it runs, in the order its record lists
     /// them. [`crate::actions`] reads what each one plays.
     pub scripts: Vec<String>,
+    /// Where each appearance script comes from: the ability's activation, a
+    /// sub-effect and its triggers, or an effect's appearance list. The
+    /// client ends each kind of appearance differently (see
+    /// `docs/FX-PARITY-AUDIT.md`, unknown 5). A script can appear more than
+    /// once, from different places.
+    pub appearances: Vec<AppearanceSource>,
     /// What it does to its target's ability to act and move.
     pub controls: Controls,
     /// Description placeholder token descriptors from `ablDescriptionTokens`.
@@ -303,6 +309,121 @@ pub fn appearance_scripts(fields: &[fmt_swtor::gom::fields::Field]) -> Vec<Strin
     out
 }
 
+/// Where an appearance script (`epp.…`) is named, which decides what ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppearanceOrigin {
+    /// In the ability's own record: played when the ability activates.
+    Activation,
+    /// In an effect record, outside any sub-effect that lists triggers.
+    Effect,
+    /// In a sub-effect whose actions run on these triggers (`effTriggers`,
+    /// the `effTrigger` numbers: 2 `OnTick`, 7 `OnApply`, 29 `OnRemove`,
+    /// 30 `OnRefresh` and the rest).
+    SubEffect(Vec<i64>),
+    /// In an effect's appearance list (`effSubEffectEppDetails`), under this
+    /// key. With `on_apply` set, the client plays it when the effect is
+    /// applied and holds it until the effect is removed.
+    AppearanceList { key: i64, on_apply: bool },
+}
+
+/// One appearance script and where it is named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppearanceSource {
+    pub script: String,
+    pub origin: AppearanceOrigin,
+}
+
+const EFF_TRIGGERS: u64 = 0x4000_0004_e251_d1c3;
+const EFF_TRIGGER_NAME: u64 = 0x4000_0004_e251_d1ce;
+const EFF_EPP_DETAILS: u64 = 0x4000_0002_f5e6_dc5c;
+const EFF_EPP_SPEC: u64 = 0x4000_0002_f5e6_dc5a;
+const EFF_EPP_ON_APPLY: u64 = 0x4000_0008_9daa_9ff6;
+
+/// Every appearance script named in `fields`, with where it is named.
+/// `top` is the origin of a script outside any sub-effect trigger list or
+/// appearance list.
+pub fn appearance_sources(
+    fields: &[fmt_swtor::gom::fields::Field],
+    top: AppearanceOrigin,
+) -> Vec<AppearanceSource> {
+    let mut out = Vec::new();
+    walk_appearances(fields, &top, &mut out);
+    out
+}
+
+fn walk_appearances(
+    fields: &[fmt_swtor::gom::fields::Field],
+    origin: &AppearanceOrigin,
+    out: &mut Vec<AppearanceSource>,
+) {
+    use fmt_swtor::gom::fields::Value;
+    let mut here = origin.clone();
+    for f in fields {
+        if f.id == EFF_TRIGGERS
+            && let Value::List(list) = &f.value
+        {
+            let triggers: Vec<i64> = list
+                .iter()
+                .filter_map(|t| match t {
+                    Value::Object(o) => o.iter().find_map(|g| match g.value {
+                        Value::Enum(x) | Value::Int(x) if g.id == EFF_TRIGGER_NAME => Some(x),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if !triggers.is_empty() {
+                here = AppearanceOrigin::SubEffect(triggers);
+            }
+        }
+    }
+    fn push(out: &mut Vec<AppearanceSource>, script: &str, origin: AppearanceOrigin) {
+        let src = AppearanceSource { script: script.to_string(), origin };
+        if !out.contains(&src) {
+            out.push(src);
+        }
+    }
+    fn value(v: &Value, origin: &AppearanceOrigin, out: &mut Vec<AppearanceSource>) {
+        match v {
+            Value::Str(s) if s.starts_with("epp.") => push(out, s, origin.clone()),
+            Value::List(l) => l.iter().for_each(|x| value(x, origin, out)),
+            Value::Map(m) => m.iter().for_each(|(k, x)| {
+                value(k, origin, out);
+                value(x, origin, out);
+            }),
+            Value::Object(o) => walk_appearances(o, origin, out),
+            _ => {}
+        }
+    }
+    for f in fields {
+        if f.id == EFF_EPP_DETAILS
+            && let Value::Map(entries) = &f.value
+        {
+            for (k, v) in entries {
+                let key = match k {
+                    Value::Int(x) | Value::Enum(x) => *x,
+                    _ => 0,
+                };
+                if let Value::Object(o) = v {
+                    let on_apply = o
+                        .iter()
+                        .any(|g| g.id == EFF_EPP_ON_APPLY && g.value == Value::Bool(true));
+                    for g in o {
+                        if g.id == EFF_EPP_SPEC
+                            && let Value::Str(s) = &g.value
+                            && s.starts_with("epp.")
+                        {
+                            push(out, s, AppearanceOrigin::AppearanceList { key, on_apply });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        value(&f.value, &here, out);
+    }
+}
+
 impl Ability {
     /// An ability from its record's name and decoded fields.
     pub fn from_record(name: &str, fields: &Fields) -> Ability {
@@ -330,6 +451,7 @@ impl Ability {
                 }
                 scripts
             },
+            appearances: appearance_sources(&fields.fields, AppearanceOrigin::Activation),
             controls: Controls::default(),
             description_tokens: parse_description_tokens(fields),
             effect_records: vec![],
@@ -368,6 +490,11 @@ impl Ability {
             for name in appearance_scripts(&fields.fields) {
                 if !self.scripts.contains(&name) {
                     self.scripts.push(name);
+                }
+            }
+            for src in appearance_sources(&fields.fields, AppearanceOrigin::Effect) {
+                if !self.appearances.contains(&src) {
+                    self.appearances.push(src);
                 }
             }
             // A stun or a slow lasts as long as the effect that carries it.
@@ -716,6 +843,57 @@ fn localized_variant(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod appearance_source_tests {
+    use super::*;
+    use fmt_swtor::gom::fields::{Field, Value};
+
+    fn f(id: u64, value: Value) -> Field {
+        Field { id, kind: 0, value }
+    }
+
+    #[test]
+    fn sources_keep_triggers_and_the_on_apply_flag() {
+        let trigger = |n| Value::Object(vec![f(EFF_TRIGGER_NAME, Value::Enum(n))]);
+        let sub_effect = Value::Object(vec![
+            f(0x4000_0004_e251_d1bb, Value::List(vec![Value::Str("epp.x.tick".into())])),
+            f(EFF_TRIGGERS, Value::List(vec![trigger(2), trigger(30)])),
+        ]);
+        let record = vec![
+            f(0x4000_0004_e251_d1b2, Value::List(vec![sub_effect])),
+            f(
+                EFF_EPP_DETAILS,
+                Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Object(vec![
+                        f(EFF_EPP_SPEC, Value::Str("epp.x.loop".into())),
+                        f(EFF_EPP_ON_APPLY, Value::Bool(true)),
+                    ]),
+                )]),
+            ),
+            f(1, Value::Str("epp.x.other".into())),
+        ];
+        let got = appearance_sources(&record, AppearanceOrigin::Effect);
+        assert_eq!(
+            got,
+            vec![
+                AppearanceSource {
+                    script: "epp.x.tick".into(),
+                    origin: AppearanceOrigin::SubEffect(vec![2, 30]),
+                },
+                AppearanceSource {
+                    script: "epp.x.loop".into(),
+                    origin: AppearanceOrigin::AppearanceList { key: 1, on_apply: true },
+                },
+                AppearanceSource {
+                    script: "epp.x.other".into(),
+                    origin: AppearanceOrigin::Effect,
+                },
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

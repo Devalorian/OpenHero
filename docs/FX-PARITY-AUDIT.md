@@ -185,9 +185,88 @@ This section records what has been learned about the unknowns so far. Each state
 - The scales apply only when the file sets both of them. A file that sets only one has a scale of 1 on both axes. (Observed.)
 - The quad's width is `Size2D` times `XScale2D`, and its height is `Size2D` times `YScale2D`. (Inferred from the bounding radius, which is the larger scale times the size.)
 
-### Unknowns 5 and 6
+### Unknown 5. Node lifetime and effect end
 
-These have not been researched in this pass. The existing simulation notes already cover part of them: particle size scales are drawn once at birth unless the particle is set to scale each update, ranges are drawn from a Gaussian, and child emitters are linked and spawned at death or on collision.
+Researched on 2026-12-10. The counts come from the 22,595 effect files. The node counts were made with `crates/cli/examples/node_stop_census.rs`.
+
+**Start and stop delays (observed).** Every node starts and stops through the same two steps. When the node's start delay is above zero, the client waits that long and then starts the node. Otherwise it starts the node at once. The stop works the same way with the stop delay. The client's effect timers count in milliseconds.
+
+**Group timers (observed).**
+
+- `_fxTimerType` controls only the fire-rate timer. It does not control `_fxTimeOut`.
+- A `NEVERFIRE` group has no fire-rate timer.
+- An `ONESHOT` group stops itself when its `_fxFireRate` period has passed since it started.
+- A `TICKER` group adds one to its tick count every `_fxFireRate` period and raises a tick event with that count.
+- When a group with `_fxTimeOut` above zero starts, a timeout timer starts too, whatever the timer type is.
+- When the timeout passes, the group raises its timeout event and does nothing else. The group does not stop, unless one of its own stop triggers listens for that timeout event.
+- When a group stops, it cancels its fire-rate timer and raises its stop event. It does not stop its child nodes itself. Each child stops only through its own stop trigger. It does not cancel its timeout timer either.
+- An empty `_fxTimerType` means `ONESHOT`. (Observed as the value a new group is given. That this is the default for a group whose file leaves the field out is inferred.)
+
+**How the whole effect ends (observed).** The master node is a group with three extra rules.
+
+- When the master node's `_fxTimeOut` passes, the master raises its timeout event, cancels every group's timers, and the effect is destroyed. The master timeout is therefore the effect's hard lifetime.
+- When the master node stops, it raises its stop event to every node. If no timeout is pending, it then starts a 5-second timeout. When that timeout passes, the effect is destroyed. This gives particles and sounds 5 seconds to finish. If the master's authored timeout is still pending, that timeout is kept instead.
+- An `ONESHOT` master stops itself after its fire-rate period, like any other `ONESHOT` group.
+
+**How nodes are matched by name (inferred).** A node stores the names of the nodes it waits on as a hash of the exact text, with no case folding. That a node's own name is hashed the same way was not read. If it is, a trigger only matches a name with the same letter case. OpenHero currently compares names without case.
+
+**What the data says about stop triggers.** Almost every node ends through a stop trigger. Of the nodes that can start, 155,050 emitters, 43,198 models, 4,957 projectors, 4,458 lightning nodes and 2,013 lights stop on the `ONFXSTOP` event of a group. Another 48,600 emitters, 13,172 models, 2,934 projectors, 1,094 lightning nodes and 705 lights stop on the `ONFXSTOP` event of the master node. 39,936 groups also stop on the master node's stop. The full table is printed by the census tool.
+
+**Effects that cannot end themselves.** 13,897 of the 22,595 effects have no master timeout, no `ONESHOT` fire rate above zero, and no master stop trigger that can fire on its own. In most of them, the master's stop trigger names `Testing FX `, and no node in those files has that name. 37 more effects have no timeout and a master stop trigger that names another node, so they end only if that node raises the event.
+
+**Who ends an effect that cannot end itself (observed).** The client was not seen ending an effect because all its nodes had finished. The caller ends it instead.
+
+- When an appearance script runs `PlayFX`, the client plays the effect and gets an effect id back. The looping flag is not passed to the effect. If the command names a handle, the id is stored under that name.
+- The id is also registered with the appearance that played it.
+- `StopFX` looks up the id stored under its handle and ends that effect at once. Ending an effect at once blocks every further node start and trigger in it, and then removes the effect. (A hold flag can keep a blocked effect in place. What sets that flag was not found.)
+- When an appearance ends, the client ends the effects registered with it, in one of two ways:
+  - In the usual way, an effect that has a master timeout keeps running until that timeout destroys it. An effect without a master timeout is ended at once. Most callers use this way.
+  - In the other way, every registered effect is ended at once. Two callers use this way.
+
+So the effects that cannot end themselves last exactly as long as the appearance that played them. Effects with a master timeout may outlive their appearance, up to that timeout.
+
+**When an appearance ends (observed).** After an ability's event runs its appearance steps, the client ends the appearance at once, unless the appearance is waiting on one of two things.
+
+- If the appearance played a caster animation, the caster holds the appearance. The caster lets go in these cases:
+  - The animation action finishes. The effects end in the usual way.
+  - The caster starts another ability's animation. Every effect of the old appearance ends at once.
+  - The ability's activation ends, for an ability with a cast or channel time. The effects end in the usual way when the ability succeeded, and at once when it failed or was interrupted. That the time checked is the cast or channel time is inferred.
+  - Four other caster events end every effect at once. Which events these are was not found.
+- If the appearance launched a projectile, it waits for the projectile. It ends 1 second after the projectile arrives.
+- Otherwise the appearance ends as soon as its steps have run. Effects without a master timeout end at once, and effects with one run on until it passes.
+
+**Still not known.**
+
+- Which four caster events end an appearance's effects at once. Interruption, death, stuns and knockbacks are likely, but this is inferred.
+- What two special trigger kinds do, which end their appearance right after it runs.
+- At the end, the client sweeps only the steps of the appearance that actually ran. This is inferred from how the steps are marked.
+- Effects played by other callers, such as cutscenes, placeables and weapons, were not traced. That all 13,897 effects that cannot end themselves are played through appearances is inferred.
+- Whether removing an effect really removes its live particles on the next frame. The removal was followed to the scene's removal step, and no wait for live particles was seen there. That step was not read to its end.
+
+**Stopping an emitter (observed).** An emitter's `_fxHowToStop` field takes one of three values, `NORMAL`, `FADEOUT` or `HIDE`. The default is `NORMAL`.
+
+- With `NORMAL` or `FADEOUT`, stopping the emitter pauses it. A paused emitter spawns no new particles, and its live particles live out their lifespans. The client treats `FADEOUT` the same way as `NORMAL` here.
+- With `HIDE`, stopping the emitter also removes its particles at once.
+
+**Appearances held by a lasting effect (observed, with one inference).** A lasting effect on a unit, such as a buff or a debuff, plays its `OnApply` appearance and holds it. When the effect object is reset, it lets the appearance go, and the appearance ends in the usual way. That the reset happens when the buff or debuff is removed is inferred. An `OnRemove` appearance ends as soon as its steps have run.
+
+**Census of appearance ends.** OpenHero's `appearance_end_census` tool sorts all 20,655 appearance scripts by what they wait on. 1,565 wait on a caster animation and a projectile, 6,748 on a caster animation only, 682 on a projectile only, and 11,660 on neither. The scripts that wait on neither play 6,753 effects without a master timeout. 4,236 of those effects loop, and only 80 of them carry a `StopFX` handle. Most of these scripts are buffs, debuffs, loops, ticks, passives, stuns and shields, which the `OnApply` hold explains. Which of them are `OnApply` appearances, and which are not, was not counted. That needs the trigger each ability gives each script.
+
+**Removing an effect (observed, with one inference).** When an effect is removed, each of its nodes hands its scene object to a removal list. The client empties that list once per frame and removes every object on it. So the live particles of a removed effect disappear on the next frame. This last step is inferred, because the scene's removal step was not read to its end.
+
+**Nodes that stop themselves (observed).** The client was searched for every place that raises a node event.
+
+- A transformer node stops itself when its transform finishes.
+- A transform arc node and a model fader node raise their stop event when their arc or their fade finishes. They do not run their stop step, so only the listeners of that event react.
+- A model node with `FadeOutOnFxStop` fades out when it stops. It does not stop itself.
+- Emitter, model, light, projector, lightning, sound, 3D sound, follower, attacher and event nodes never stop themselves. They stop only through their stop triggers, or when the effect is removed.
+- Group and master timeouts raise the timeout event, and fire rates raise the tick event, as described above.
+
+The numbers of the transform and model fader events are inferred from the order of the client's trigger names. The start, stop, timeout and tick event numbers are observed.
+
+### Unknown 6
+
+This has not been researched in this pass. The existing simulation notes already cover part of it: child emitters are linked and spawned at death or on collision.
 
 ## Legacy effect code audit
 
@@ -235,7 +314,34 @@ Counted over the 22,595 effect files: 19,000 sound entries in 9,174 files. 18,56
 
 18,401 `_fxStartFxName` values name a node that exists in the same effect. The other 599, in 433 files, name no node, so those sounds never start. The client can only fire a trigger from a node that starts, so it has the same result.
 
-Stop triggers are not implemented yet. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. A sound keeps playing until the effect ends, whichever stop trigger it carries.
+A sound now also stops on its own stop trigger. When the event that `_fxWhenToStop` names fires for the node that `_fxStopFxName` names, the graph waits the sound's `_fxStopDelay` and then posts the sound's stop event. The client makes the same start and stop check for every node class, so a sound follows the same rule as any other node. A stop only ends a sound this effect has started, and it ends it once. A stop that arrives before the sound has started does nothing. A sound with no stop event is a one-shot sound, and it plays to its own end whatever its stop trigger says.
+
+Counted again over the 22,595 effect files with `crates/cli/examples/sound_stop_census.rs`, 18,729 sounds can start. Of those, 14,030 stop on `ONFXSTOP`, 940 on `ONFXSTART`, 107 on `ONFXTIMEOUT`, 8 on `ONTARGETACHIEVED`, 2 on `ONTARGETINGCOMPLETE` and 2 on `ONFXTICK`. 3,640 say `NEVER`. No sound that can start leaves `_fxWhenToStop` empty. OpenHero still reads an empty value as `NEVER` for a sound, because the shared trigger reader would read it as `ONFXSTART` and end the sound as it begins.
+
+Only 9,005 of these sounds have a stop event and a stop trigger, so only they can be cut short. Their stop triggers name these kinds of node:
+
+| Stop trigger | Node kind | Sounds |
+| --- | --- | --- |
+| `ONFXSTOP` | The master node | 3,179 |
+| `ONFXSTOP` | A group | 1,520 |
+| `ONFXSTOP` | A model | 749 |
+| `ONFXSTOP` | An emitter | 527 |
+| `ONFXSTOP` | A projector, light or lightning node | 82 |
+| `ONFXSTOP` | A transformer or transform arc | 61 |
+| `ONFXSTOP` | A name that matches no node | 124 |
+| `ONFXSTART` | A group | 683 |
+| `ONFXSTART` | An emitter | 48 |
+| `ONFXSTART` | The master node | 48 |
+| `ONFXSTART` | A transformer or transform arc | 46 |
+| `ONFXSTART` | A model | 14 |
+| `ONFXSTART` | A projector, light or lightning node | 6 |
+| `ONFXSTART` | A name that matches no node | 25 |
+| `ONFXTIMEOUT` | A group | 25 |
+| `ONFXTIMEOUT` | The master node | 9 |
+| `ONTARGETACHIEVED` | An emitter | 6 |
+| `ONTARGETINGCOMPLETE` | An emitter | 2 |
+
+OpenHero still makes up how long models, emitters, projectors, lights and lightning nodes live (item G1). An emitter ends after one particle lifespan, and a model ends after a guessed 0.8 to 4 seconds. If those guessed ends stopped sounds, 1,358 looping sounds would be cut short. A sound therefore ignores a stop, timeout or expiry event that a guessed lifetime raised. It still stops on events from groups, the master node, transformers, transform arcs and stop triggers. This guard should be removed when item G1 is fixed.
 
 ### L4. `build_debris_picks` picks one random model
 

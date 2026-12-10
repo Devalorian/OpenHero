@@ -1578,6 +1578,12 @@ pub struct FxSpecXml {
     pub master_critical: bool,
     pub master_check_dyn_data: bool,
     pub master_timeout: f32,
+    /// The master's own stop trigger (`_fxWhenToStop`), the node it waits on
+    /// (`_fxStopFxName`), its delay and its tick.
+    pub master_when_to_stop: String,
+    pub master_stop_fx_name: String,
+    pub master_stop_delay: f32,
+    pub master_stop_tick: u32,
     pub master_timer_type: String,
     pub master_fire_rate: f32,
     pub master_control_script: String,
@@ -2316,6 +2322,16 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                     .get("_fxTimeOut")
                     .and_then(|s| parse_duration(s))
                     .unwrap_or(0.0);
+                out.master_when_to_stop = str_field(&m, "_fxWhenToStop");
+                out.master_stop_fx_name = str_field(&m, "_fxStopFxName");
+                out.master_stop_delay = m
+                    .get("_fxStopDelay")
+                    .and_then(|s| parse_duration(s))
+                    .unwrap_or(0.0);
+                out.master_stop_tick = m
+                    .get("_fxStopTick")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
                 out.master_timer_type = str_field(&m, "_fxTimerType");
                 out.master_fire_rate = m
                     .get("_fxFireRate")

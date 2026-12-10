@@ -1,0 +1,115 @@
+# Plan for item G1: effect and node lifetimes from the client's rules
+
+Item G1 replaces OpenHero's guessed effect and node lifetimes with the rules the client follows. The rules are recorded in `FX-PARITY-AUDIT.md`, under unknown 5. This plan lists what changes, in what order, and what must be checked before the change is handed over.
+
+## 1. The two questions, now answered
+
+Both questions were answered in the client. The answers are recorded in the audit.
+
+1. **Live particles after a removal.** Removing an effect removes its particles on the next frame. This is inferred, because one step of the removal was not read to its end. Stopping an emitter is different. A `NORMAL` or `FADEOUT` emitter stops spawning, and its live particles finish their lifespans. A `HIDE` emitter loses its particles at once.
+2. **Nodes that stop themselves.** Only the transformer stops itself, when its transform finishes. The transform arc and the model fader raise their stop event when they finish, without stopping. Every other node class stops only through its stop trigger.
+
+The first answer raised a check, and a census ran. 11,660 of the 20,655 appearance scripts wait on neither a caster animation nor a projectile. These scripts play 6,753 effects without a master timeout, and 4,236 of those effects loop. Most of the scripts are buffs, debuffs, loops, ticks, passives, stuns and shields. The client keeps them alive through a third holder: a lasting effect holds its `OnApply` appearance until the effect is removed. A second census pass read the trigger above each script in all 144,065 ability records and 108,717 effect records. It sorted the untimed effects in scripts that wait on nothing by the strongest holder their script has:
+
+| Where the script is named | Looping | Not looping |
+| --- | --- | --- |
+| An effect's appearance list, with the `OnApply` flag (held by a buff or debuff) | 3,127 | 1,469 |
+| Only an ability's activation | 206 | 198 |
+| Only a sub-effect trigger, or an appearance list without the `OnApply` flag | 135 | 279 |
+| Only an effect record, outside any trigger | 14 | 18 |
+| No ability or effect names it | 687 | 472 |
+
+So the buff hold explains about 70% of these effects. 404 effects sit in appearances that only an ability's activation plays, and nothing found so far holds them. 1,159 effects sit in scripts that no ability or effect names; other callers, such as NPC, cutscene and placeable scripts, may play them. The table covers 6,605 of the 6,753 effects; the other 148 did not match a row of the tool's output and were not traced.
+
+## 2. The rules to implement
+
+These rules come from the audit. Each one is observed in the client unless it is marked as inferred.
+
+**Nodes.**
+
+- A node stops only through its stop trigger (`_fxWhenToStop`, `_fxStopFxName` and `_fxStopDelay`). The one exception is the transformer, which also stops itself when its transform finishes.
+- A transform arc and a model fader raise their stop event when they finish, without stopping.
+- Stopping a `NORMAL` or `FADEOUT` emitter stops its spawning, and its live particles finish their lifespans. Stopping a `HIDE` emitter removes its particles at once.
+- Removing an effect removes all its nodes and their particles on the next frame. The particle part is inferred.
+- Starting and stopping use the same delay rule. A delay above zero waits that long. Otherwise the action happens at once.
+
+**Groups.**
+
+- A group's timer type decides what its fire rate does. A `NEVERFIRE` group never fires. A `ONESHOT` group stops itself when its fire-rate timer fires. A `TICKER` group raises a tick event each time its fire-rate timer fires.
+- A group's timeout only raises the timeout event. It does not stop the group, and it does not stop the group's children.
+- Stopping a group raises its stop event and cancels its fire-rate timer. It does not stop its children, and it does not cancel its timeout.
+
+**The master group and the whole effect.**
+
+- When the master's timeout passes, the client cancels every node's timers, raises the timeout event and destroys the effect.
+- When the master stops, it raises its stop event. If no timeout is pending, the effect is destroyed 5 seconds later.
+
+**Appearances.** An appearance is one run of an ability's appearance script. In OpenHero, each effect cue (an ability's use, or its hit) stands for one appearance.
+
+- After an appearance's steps have run, the appearance ends at once, unless it is waiting on a caster animation or a projectile.
+- An appearance that played a caster animation ends when one of these happens:
+  - The animation action finishes. Its effects end in the usual way.
+  - The caster starts another ability's animation. Its effects end at once.
+  - The ability's activation ends, for an ability with a cast or channel time. Its effects end in the usual way if the ability succeeded, and at once if it failed or was interrupted. That the time checked is the cast or channel time is inferred.
+  - The caster dies, or is interrupted, stunned or knocked back. Its effects end at once. Which caster events the client uses here was not found, so this list is inferred.
+- An appearance that launched a projectile ends 1 second after the projectile arrives. Its effects end in the usual way.
+- An `OnApply` appearance of a lasting effect, such as a buff or a debuff, is held until the effect is removed. Its effects then end in the usual way. That the hold ends when the effect is removed is inferred.
+- An `OnRemove` appearance ends as soon as its steps have run.
+- Ending effects in the usual way means this: an effect with a master timeout keeps running until the timeout destroys it, and an effect without one is removed at once.
+- Ending effects at once means every effect of the appearance is removed at once.
+- The `StopFX` command removes the effect stored under its handle at once.
+
+## 3. Changes, in order
+
+Each step builds and runs on its own, so a mistake can be found at the step that made it.
+
+1. **Appearance data.** The ability script mapper records, for each appearance script, whether it plays a caster animation and whether it launches a projectile. The armory stores this with the ability's resolved effects for its use and its hit. The ability reader now also records where each script is named: the ability's activation, a sub-effect and its triggers, or an effect's appearance list with its `OnApply` flag (done).
+2. **Appearance runtime.** A new appearance record is kept for each effect cue. It holds the caster, the ability, the effects it started, and what it waits on. The effect graph removes an effect when its appearance ends, by the rules in section 2. (done). Each resolved effect now records its script and what that script waits on: a caster animation, a projectile, or the lasting effect of an `OnApply` appearance list. Each script of an effect cue starts one appearance. An effect whose appearance is known no longer uses the guessed run time. These signals end the holds:
+   - The body driver reports when a caster starts an ability animation, when that animation finishes, and when a death, stun or knockdown cuts it short. Starting another ability's animation ends the previous one at once.
+   - A broken cast, an interruption or a death ends the caster's animation holds at once.
+   - A projectile hold ends 1 second after a projectile mover of the appearance arrives, or 1 second after the ability's hit. Without either, it ends after 5 seconds, which is OpenHero's own bound.
+   - A buff hold lasts while the fight shows the ability, or its debuff, running on the holder. If the fight never shows it within 0.5 seconds, the hold falls back to the recorded buff duration, which is OpenHero's guess.
+   - An appearance does not end before every one of its effects has started.
+   - No hold lasts more than 120 seconds, which is OpenHero's own bound.
+
+   Effects without a known script, such as the projectile fallback and actor effects, still use the guessed run time. Beams, continuous emitters and sub-spawners of channels are still removed by the older stop list.
+3. **Appearance end signals.** OpenHero's game already raises events for a broken cast, an interruption and a death. The plan adds these signals:
+   - the end of the caster's ability animation, from the body animation player;
+   - the start of the caster's next ability animation;
+   - the end of a cast or channel, with its success or failure;
+   - the arrival of each projectile, with the 1-second wait after it.
+   - the application and removal of each buff and debuff, with the trigger of each of its appearances.
+4. **Master and group rules.** The effect graph follows the master and group rules in section 2. A group timeout no longer stops the group. A stopped master is destroyed after 5 seconds instead of 1.5 seconds. (done). The effect graph now also reads the master's own stop trigger, its stop node, delay and tick. A `ONESHOT` group or master stops itself when its fire-rate timer fires, and a `TICKER` group raises ticks that carry its name. An authored master timeout destroys the effect when it passes. An empty stop trigger now never fires, and an empty timer type now reads as `ONESHOT`. Two legacy paths remain. Masters with a timeout that OpenHero's projectile code made up still end by the guessed run time. Masters without their own timer still get OpenHero's guessed ticks for channels and named control scripts. A group with a fire rate of 0 arms no timer, because what the client does in that case was not read.
+5. **Node rules.** The guessed node lifetimes are removed. The transformer's self-stop and the finish events of the transform arc and the model fader are kept or added. `FADEOUT` emitters are stopped like `NORMAL` emitters.
+6. **`StopFX`.** The script's `StopFX` command removes the effect stored under its handle at once, at the time of its step. It replaces the current timed stop.
+7. **Sound guard.** The guard that keeps guessed lifetimes from cutting looping sounds is removed, because no guessed lifetime remains.
+
+## 4. Legacy code that this change replaces
+
+Each of these is removed in the step named. Anything not removed is listed in the handoff.
+
+| Legacy code | What it does now | Step |
+| --- | --- | --- |
+| The run-time table at effect spawn | Guesses each effect's run time from the cast time, the channel time, the buff time, the master timeout, or 4 seconds. Clamps them to between 0.3 and 16 seconds. | 2 |
+| The effect's maximum age and the 1.5-second stop grace | Ends an effect when its guessed run time passes. | 2 and 4 |
+| The effect stop list | Removes only channel effects when a cast is broken or interrupted, and every effect when a unit dies. | 3 |
+| The projectile arrival shortcut | Ends a projectile effect 0.15 seconds after its mover arrives. | 3 |
+| Group timeouts that raise a stop event | Stops a group when its timeout passes. | 4 |
+| Node timeouts from model, projector and light durations and from emitter particle lifespans | Ends a node after a guessed time. | 5 |
+| The timed stop from `StopFX` | Stops an effect at a fixed time after the cast starts. | 6 |
+| The guessed-end guard on sound stops | Keeps guessed lifetimes from stopping sounds. | 7 |
+
+These paths are not changed by G1, and they stay listed as legacy:
+
+- the tick rates guessed from control script names (`LightsaberSparks`, `Hatred` and `effFxControlScript`);
+- the tick rate guessed for channels, between 0.25 and 1 second;
+- the clamp of an authored fire rate to between 0.08 and 5 seconds;
+- the cutscene stop, which ends an effect as a timeout would;
+- the appearance-script runtime in the `openhero` crate, which no code uses yet.
+
+## 5. Checks before handover
+
+- Audit the full diff against the rules in section 2.
+- Trace five real abilities through the compiled engine, from the game event to the removal of each effect. The five abilities should cover an instant melee attack with a caster animation, a blaster or thrown projectile, a channel, a cast-time ability, and a hit appearance with no animation or projectile. For each effect, record when it starts, when its appearance ends, and when it is removed. Also record which sounds start and stop.
+- Count how many of the 22,595 effects change their lifetime, and by how much, for the abilities the game loads.
+- Hand the build to the user for a visual and audio check.
