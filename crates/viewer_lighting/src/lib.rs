@@ -629,6 +629,12 @@ pub struct RampSyncState {
     /// The running cloud scroll of each scheme with scrolling clouds, by
     /// lower-case room name. The area-wide scheme uses the empty name.
     clouds: std::collections::HashMap<String, swtor_world::lighting::CloudScroll>,
+    /// What each room's lighting buffer was last given, so a room whose
+    /// clouds do not scroll is not sent to the GPU again every frame.
+    room_written: std::collections::HashMap<
+        bevy::asset::AssetId<ShaderBuffer>,
+        viewer::uber::SwtorLightingUniform,
+    >,
 }
 
 /// Keeps the shared [`viewer::uber::SwtorRampTexture`] and floating-point
@@ -681,6 +687,7 @@ pub fn sync_swtor_ramp(
     // frame it is seen, as the game does when a scheme becomes active.
     if area_changed || area_lighting.is_none() {
         sync_state.clouds.clear();
+        sync_state.room_written.clear();
     }
     let mut any_scrolling = false;
     if let Some(al) = area_lighting.as_deref() {
@@ -825,7 +832,7 @@ pub fn sync_swtor_ramp(
     {
         for (room_key, handle) in &ramps.by_room {
             if let Some(base_u) = ramps.by_room_uniform.get(room_key)
-                && let Some(mut buf) = buffers.get_mut(&handle.lighting)
+                && buffers.contains(&handle.lighting)
             {
                 let mut u = *base_u;
                 if let Some(al) = area_lighting.as_deref()
@@ -842,7 +849,13 @@ pub fn sync_swtor_ramp(
                 if cine_params.enabled {
                     u.apply_cinematic(cine_params);
                 }
-                buf.set_data(u);
+                let id = handle.lighting.id();
+                if sync_state.room_written.get(&id) != Some(&u)
+                    && let Some(mut buf) = buffers.get_mut(id)
+                {
+                    buf.set_data(u);
+                    sync_state.room_written.insert(id, u);
+                }
             }
         }
         if let Some(mut buf) = buffers.get_mut(&ramps.outdoor.lighting) {
