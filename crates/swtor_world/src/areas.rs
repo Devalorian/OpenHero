@@ -398,7 +398,17 @@ pub struct PlacedPart {
 /// Each material's look is read once per name, and a part whose `.mat` is
 /// missing or unreadable does not hide anything.
 pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
+    /// One drawn, non-empty part of a model: its material, whether the
+    /// material is a hidden helper, and its box in the model's own space.
+    struct ModelPart {
+        material: Option<String>,
+        hidden: bool,
+        local: Box3,
+    }
     let mut solid: HashMap<String, bool> = Default::default();
+    // A model placed many times splits its meshes and bounds its parts once:
+    // an area places a few hundred models tens of thousands of times.
+    let mut by_model: HashMap<*const gr2::Model, Rc<Vec<ModelPart>>> = Default::default();
     let mut out = Vec::new();
     // A debugging aid: `OPENHERO_HIDE_MODELS=fog_box,skies` leaves out every
     // model whose path holds one of the words.
@@ -421,42 +431,55 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
             }
         }
         let turn = placement_turn(p.rotation);
-        let mut index = 0;
-        for mesh in &p.model.meshes {
-            if !crate::models::drawn(mesh) {
+        let parts = by_model
+            .entry(Rc::as_ptr(&p.model))
+            .or_insert_with(|| {
+                let mut parts = Vec::new();
+                for mesh in &p.model.meshes {
+                    if !crate::models::drawn(mesh) {
+                        continue;
+                    }
+                    for part in mesh.submeshes() {
+                        if part.indices.is_empty() {
+                            continue;
+                        }
+                        let material = part
+                            .material
+                            .and_then(|named| p.model.materials.get(named as usize))
+                            .cloned();
+                        let hidden = material.as_deref().is_some_and(hidden_material);
+                        parts.push(ModelPart {
+                            local: part_bounds(mesh, &part.indices),
+                            material,
+                            hidden,
+                        });
+                    }
+                }
+                Rc::new(parts)
+            })
+            .clone();
+        for (index, part) in parts.iter().enumerate() {
+            // A hidden helper is counted, so the next part keeps its own
+            // index, but drawn nowhere.
+            if part.hidden {
                 continue;
             }
-            for part in mesh.submeshes() {
-                if part.indices.is_empty() {
-                    continue;
-                }
-                let material = part
-                    .material
-                    .and_then(|named| p.model.materials.get(named as usize))
-                    .cloned();
-                if material.as_deref().is_some_and(hidden_material) {
-                    // Counted, so the next part keeps its own index.
-                    index += 1;
-                    continue;
-                }
-                // A part hides what stands behind it only when its `.mat` is
-                // opaque and not a hologram, read from the file without
-                // decoding a texture.
-                let holds = material.as_deref().is_some_and(|name| {
-                    *solid.entry(name.to_string()).or_insert_with(|| {
-                        materials::surface(files, name).is_some_and(|surface| surface.solid())
-                    })
-                });
-                let local = part_bounds(mesh, &part.indices);
-                out.push(PlacedPart {
-                    placement: at,
-                    index,
-                    material: material.map(|m| tinted_material(&m, p.tint)),
-                    bounds: Box3::placed(&local, p.position, turn, p.scale),
-                    occluder: holds.then(|| Occluder::placed(&local, p.position, turn, p.scale)),
-                });
-                index += 1;
-            }
+            // A part hides what stands behind it only when its `.mat` is
+            // opaque and not a hologram, read from the file without decoding
+            // a texture.
+            let holds = part.material.as_deref().is_some_and(|name| {
+                *solid.entry(name.to_string()).or_insert_with(|| {
+                    materials::surface(files, name).is_some_and(|surface| surface.solid())
+                })
+            });
+            out.push(PlacedPart {
+                placement: at,
+                index,
+                material: part.material.as_deref().map(|m| tinted_material(m, p.tint)),
+                bounds: Box3::placed(&part.local, p.position, turn, p.scale),
+                occluder: holds
+                    .then(|| Occluder::placed(&part.local, p.position, turn, p.scale)),
+            });
         }
     }
     out
