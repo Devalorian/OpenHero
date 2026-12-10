@@ -992,9 +992,12 @@ fn build_area_geometry(
         .filter(|p| seen.insert(std::sync::Arc::as_ptr(&p.model) as usize))
         .map(|p| p.model.clone())
         .collect();
+    // Half the cores: the spawner walk, the looks and the loading screen
+    // itself run beside it, and taking every core made the loading screen's
+    // own frames slow.
     let workers = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4)
+        .map(|p| (p.get() / 2).max(1))
+        .unwrap_or(2)
         .min(unique.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let submeshes = std::thread::scope(|scope| {
