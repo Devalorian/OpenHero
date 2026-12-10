@@ -125,6 +125,9 @@ pub struct Game {
     /// What each dressed practice foe is called on the target frame, from
     /// the record its look comes from.
     pub foe_names: std::collections::HashMap<EntityId, String>,
+    /// Full-screen interface overlays a cutscene turned on or off this
+    /// frame (`Fade to Overlay` / `Fade from Overlay`), for the HUD.
+    pub overlay_requests: Vec<OverlayRequest>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
     /// Whether each foe placed from an area spawner comes back after it is
@@ -493,4 +496,12 @@ pub struct SoundCue {
     pub ability: play::AbilityId,
     pub on_hit: bool,
     pub at: [i32; 3],
+}
+
+/// A cutscene's request to fade a full-screen interface overlay in or out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRequest {
+    pub overlay: swtor_world::overlays::OverlayScreen,
+    pub on: bool,
+    pub seconds: f32,
 }

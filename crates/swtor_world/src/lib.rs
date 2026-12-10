@@ -40,6 +40,7 @@ pub mod models;
 pub mod music;
 pub mod names;
 pub mod occlusion;
+pub mod overlays;
 pub mod palette;
 pub mod pcs;
 pub mod placeables;
