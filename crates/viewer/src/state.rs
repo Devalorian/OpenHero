@@ -97,6 +97,9 @@ pub struct Game {
     /// The mission whose holocom call is playing (its index in the
     /// install's missions): played to its end, it does the call's task.
     pub holocall: Option<usize>,
+    /// The NPC calling on that holocom (its record name): only it stands in
+    /// the call, projected as a hologram on the player's holocom stage.
+    pub holocall_caller: Option<String>,
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],

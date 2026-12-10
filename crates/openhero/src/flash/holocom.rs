@@ -177,6 +177,7 @@ pub(super) fn sync(
                 );
                 if game.talk.is_some() {
                     game.holocall = Some(call.mission);
+                    game.holocall_caller = Some(call.npc.clone());
                     info!("holocom: answered {} ({spec})", who.name);
                 } else {
                     warn!("holocom: {spec} did not open");

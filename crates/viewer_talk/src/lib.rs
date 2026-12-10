@@ -19,6 +19,10 @@ use viewer::*;
 use viewer_bodies::*;
 use viewer_music::*;
 
+/// How far in front of the player a personal holocall projects its caller,
+/// in metres: where the call's cameras frame the NPC when no stage places it.
+const HOLOCALL_DISTANCE: f32 = 2.0;
+
 /// Adds the resources conversations and cutscenes use, and their systems.
 pub struct TalkPlugin;
 
@@ -885,6 +889,13 @@ pub fn film(
                     .map(|c| c.to_ascii_lowercase())
                     .collect()
             };
+            // A holocom call stands only its caller: the conversation's other
+            // cast belong to the caller's own scenes elsewhere, and the call
+            // shows the caller alone, projected on the player's holocom stage.
+            let caller_short = g
+                .holocall
+                .and(g.holocall_caller.as_deref())
+                .map(|c| norm(c.rsplit('.').next().unwrap_or(c)));
             let mut candidate_fqns: Vec<String> = Vec::new();
             for (_, fqn) in &t.walk.conversation.cast {
                 if !fqn.is_empty() && !candidate_fqns.iter().any(|c| c.eq_ignore_ascii_case(fqn)) {
@@ -896,7 +907,21 @@ pub fn film(
                     candidate_fqns.push(fqn.clone());
                 }
             }
+            if let Some(caller) = caller_short.as_deref() {
+                candidate_fqns.retain(|f| norm(f.rsplit('.').next().unwrap_or(f)) == caller);
+                if candidate_fqns.is_empty()
+                    && let Some(fqn) = g.holocall_caller.clone()
+                {
+                    candidate_fqns.push(fqn);
+                }
+            }
             let fallback_pos = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+            // A holocom caller is projected in front of the player, facing
+            // them (the pose the call's cameras frame below).
+            let caller_yaw = -g.facing + std::f32::consts::PI;
+            let caller_spot = fallback_pos
+                + Vec3::new(caller_yaw.sin(), 0.0, caller_yaw.cos()) * HOLOCALL_DISTANCE;
+            let caller_turn = Quat::from_rotation_y(caller_yaw + std::f32::consts::PI);
             for fqn in candidate_fqns {
                 if fqn.starts_with("unknown:") || !fqn.starts_with("npc.") {
                     continue;
@@ -927,7 +952,9 @@ pub fn film(
                     .npcs
                     .iter()
                     .any(|n| norm(&n.name).contains(&short) && near(n.position));
-                if already_present {
+                // The caller's projection is its own copy, whether or not its
+                // body stands somewhere in the area.
+                if already_present && caller_short.is_none() {
                     continue;
                 }
                 if let Some(ent) = viewer_bodies::dress_cutscene_actor(
@@ -942,11 +969,27 @@ pub fn film(
                     &mut materials,
                     &mut images,
                     &fqn,
-                    fallback_pos,
+                    if caller_short.is_some() {
+                        caller_spot
+                    } else {
+                        fallback_pos
+                    },
                 ) {
                     let msg = format!("cutscene cast: spawned {fqn}");
                     println!("{msg}");
                     g.log.push(msg);
+                    if caller_short.is_some() {
+                        commands
+                            .entity(ent)
+                            .insert(viewer::hologram::HologramActor)
+                            .queue(move |mut e: EntityWorldMut| {
+                                if let Some(mut t) = e.get_mut::<Transform>() {
+                                    t.translation = caller_spot;
+                                    t.rotation = caller_turn;
+                                }
+                            });
+                        println!("cutscene holocall: caller projected at {caller_spot}");
+                    }
                     cutscene.spawned_cast.push((fqn, ent));
                     if cutscene.primary_npc.is_none() {
                         cutscene.primary_npc = Some(ent);
@@ -985,7 +1028,8 @@ pub fn film(
                         facing: [f.x / len, 0.0, f.z / len],
                     }
                 })
-                .or(holocall.then_some(player_pose))
+                // On a personal holocall the caller is projected in front of
+                // the player, facing them: the fallback pose below.
                 .unwrap_or_else(|| swtor_world::cutscene::ActorPose {
                     position: [
                         player_pose.position[0] + player_pose.facing[0] * 2.0,
@@ -1215,6 +1259,8 @@ pub fn film(
 
     // Helper to locate an actor entity for a cutscene target.
     let spawned_cast = cutscene.spawned_cast.clone();
+    // In a holocom call the caller is its projection, not its body elsewhere.
+    let projection_first = g.holocall.is_some();
     let find_target = |target: &swtor_world::cutscene::ActorTarget,
                        primary: Option<Entity>,
                        actors: &Query<(
@@ -1247,6 +1293,15 @@ pub fn film(
                 let short = norm(fqn.rsplit('.').next()?);
                 if short.is_empty() || fqn.starts_with("unknown:") {
                     return None;
+                }
+                let projected = || {
+                    spawned_cast
+                        .iter()
+                        .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
+                        .map(|(_, e)| *e)
+                };
+                if projection_first && let Some(ent) = projected() {
+                    return Some(ent);
                 }
                 if let Some(ent) = actors
                     .iter()
@@ -1543,6 +1598,16 @@ pub fn film(
                     };
                     let folder = body.set.folder.clone();
                     let skeleton = body.set.skeleton.clone();
+                    // A weapon-type role plays the clip of the weapon the
+                    // actor carries.
+                    let action = match action.strip_prefix(swtor_world::cutscene::WEAPON_ROLE) {
+                        Some(role) => swtor_world::cutscene::weapon_role_clip(
+                            role,
+                            body.weapon.unwrap_or(swtor_world::clipset::Weapon::Unarmed),
+                        )
+                        .unwrap_or_default(),
+                        None => action,
+                    };
                     let mut local_names = None;
                     let names_ref = builder
                         .as_deref_mut()
@@ -1845,8 +1910,9 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::Fade { to_black, seconds } => {
                 let kind = if to_black { "to black" } else { "from black" };
-                g.log
-                    .push(format!("cutscene fade: {kind} ({seconds:.2} s)"));
+                let msg = format!("cutscene fade: {kind} ({seconds:.2} s)");
+                println!("{msg}");
+                g.log.push(msg);
             }
             swtor_world::cutscene::CutsceneEvent::PlayMusic { cue } => {
                 music.pending_cue = Some(cue);

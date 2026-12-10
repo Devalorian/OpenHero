@@ -552,10 +552,12 @@ pub(crate) fn follow_conversations(
         if std::mem::take(&mut game.talk_left) {
             *talking_to = None;
             game.holocall = None;
+            game.holocall_caller = None;
             return;
         }
         // A holocom call played to its end does its mission's call task.
         if let Some(mission) = game.holocall.take() {
+            game.holocall_caller = None;
             if index.missions.is_none()
                 && let (Some(install), Some(catalog)) = (install.as_ref(), catalog.as_ref())
             {

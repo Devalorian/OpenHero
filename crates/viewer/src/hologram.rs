@@ -1,12 +1,12 @@
-//! Screen-space post-composite hologram system for holocall actors and props.
+//! Holograms for holocall actors and props.
 //!
 //! Adding [`HologramActor`] to an actor root swaps all descendant meshes to
-//! [`HologramMaterial`] (`AlphaMode::Blend`) on [`HOLOGRAM_RENDER_LAYER`] so an
-//! offscreen capture camera renders them into an RGBA16F overlay texture. A
-//! `Core3d` fullscreen post-composite pass (`hologram_post.wgsl`) then alpha-
-//! blends the overlay onto the scene with horizontal scanline jitter,
-//! silhouette edge detection (`3.0x`), three-stop projector hue mapping, and
-//! screen-space `frag_coord.y` scanlines.
+//! [`HologramMaterial`] (unlit, `AlphaMode::Blend`), which draws them in the
+//! main pass as SWTOR's projected speakers look: the three-stop projector hue
+//! ramp, moving screen-space scanlines, a glowing silhouette edge and a light
+//! flicker (`hologram.wgsl`). An offscreen capture with a screen-space
+//! composite (`hologram_post.wgsl`) is kept below but not scheduled: its
+//! composite never reached the frame.
 
 use bevy::asset::{RenderAssetUsages, embedded_asset, load_embedded_asset};
 use bevy::camera::visibility::RenderLayers;
@@ -323,7 +323,6 @@ impl Plugin for HologramPlugin {
                     apply_hologram_mode,
                     restore_hologram_mode,
                     sync_hologram_settings,
-                    sync_hologram_capture_camera,
                 ),
             )
             .add_systems(PostUpdate, crate::upgrades::prune::<HologramCache>);
@@ -350,23 +349,23 @@ impl Plugin for HologramPlugin {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_hologram_mode(
     mut commands: Commands,
-    added: Query<Entity, Added<HologramActor>>,
+    // Every frame, not only when the marker arrives: a character's skin,
+    // hair and eye materials are put on its meshes after it is dressed, and
+    // each one that lands on a hologram is swapped as it comes.
+    added: Query<Entity, With<HologramActor>>,
     children: Query<&Children>,
-    meshes: Query<
-        (
-            Option<&MeshMaterial3d<StandardMaterial>>,
-            Option<&MeshMaterial3d<SkinMaterial>>,
-            Option<&MeshMaterial3d<HairMaterial>>,
-            Option<&MeshMaterial3d<EyeMaterial>>,
-            Option<&MeshMaterial3d<GarmentMaterial>>,
-            Option<&MeshMaterial3d<GarmentScrollingMaterial>>,
-            Option<&MeshMaterial3d<CreatureMaterial>>,
-            Option<&MeshMaterial3d<UberHueableMaterial>>,
-            Option<&MeshMaterial3d<AtlasCharMaterial>>,
-            Option<&RenderLayers>,
-        ),
-        Without<SavedFromHologram>,
-    >,
+    meshes: Query<(
+        Option<&MeshMaterial3d<StandardMaterial>>,
+        Option<&MeshMaterial3d<SkinMaterial>>,
+        Option<&MeshMaterial3d<HairMaterial>>,
+        Option<&MeshMaterial3d<EyeMaterial>>,
+        Option<&MeshMaterial3d<GarmentMaterial>>,
+        Option<&MeshMaterial3d<GarmentScrollingMaterial>>,
+        Option<&MeshMaterial3d<CreatureMaterial>>,
+        Option<&MeshMaterial3d<UberHueableMaterial>>,
+        Option<&MeshMaterial3d<AtlasCharMaterial>>,
+        Option<&RenderLayers>,
+    )>,
     standard: Res<Assets<StandardMaterial>>,
     skins: Res<Assets<SkinMaterial>>,
     hairs: Res<Assets<HairMaterial>>,
@@ -376,12 +375,42 @@ fn apply_hologram_mode(
     creatures: Res<Assets<CreatureMaterial>>,
     hueables: Res<Assets<UberHueableMaterial>>,
     atlas_mats: Res<Assets<AtlasCharMaterial>>,
-    settings: Res<HologramSettings>,
     mut holograms: ResMut<Assets<HologramMaterial>>,
-    mut cache: ResMut<HologramCache>,
+    (mut cache, settings): (ResMut<HologramCache>, Res<HologramSettings>),
+    // A mesh whose character material (skin, hair, eyes, garment, ...) has
+    // not replaced its plain one yet: swapping it now would keep the undyed
+    // textures (dark hair, pale skin, red eyes), so it waits for the upgrade.
+    (pending, mut waited): (
+        Query<
+            (),
+            (
+                With<MeshMaterial3d<StandardMaterial>>,
+                Or<(
+                    With<crate::skin::SkinMesh>,
+                    With<crate::hair::HairMesh>,
+                    With<crate::eye::EyeMesh>,
+                    With<crate::garment::GarmentMesh>,
+                    With<crate::garment_scrolling::GarmentScrollingMesh>,
+                    With<crate::creature::CreatureMesh>,
+                    With<crate::uber_hueable::UberHueableMesh>,
+                    With<crate::atlas_char::AtlasCharMesh>,
+                )>,
+            ),
+        >,
+        Local<std::collections::HashMap<Entity, u32>>,
+    ),
 ) {
+    waited.retain(|root, _| added.contains(*root));
     for root in &added {
+        // How many frames this hologram has waited for its upgrades; after
+        // about a second a plain material is taken as it is.
+        let frames = waited.entry(root).or_insert(0);
+        *frames += 1;
+        let patient = *frames < 60;
         for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            if patient && pending.contains(entity) {
+                continue;
+            }
             let Ok((
                 std_m,
                 skin_m,
@@ -534,7 +563,6 @@ fn apply_hologram_mode(
                     layers: layers.cloned(),
                 },
                 MeshMaterial3d(holo_handle),
-                RenderLayers::layer(HOLOGRAM_RENDER_LAYER),
             ));
         }
     }
@@ -616,6 +644,9 @@ fn sync_hologram_settings(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+// The offscreen capture and its screen-space composite are kept for a later
+// look, but holograms now draw in the main pass (`hologram.wgsl`).
+#[allow(dead_code)]
 fn sync_hologram_capture_camera(
     mut commands: Commands,
     time: Res<Time>,
@@ -840,22 +871,24 @@ fn apply_hologram_composite(
         )),
     );
 
-    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-        label: Some("openhero_hologram_post_pass"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: target.main_texture_view(),
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Load,
-                store: StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&RenderPassDescriptor {
+            label: Some("openhero_hologram_post_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target.main_texture_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.draw(0..3, 0..1);
