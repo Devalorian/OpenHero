@@ -754,14 +754,21 @@ impl PrototypeCatalog {
         let name = if self.by_name.contains_key(want) || self.bucket_names.contains_key(want) {
             want
         } else {
-            let found = self
-                .by_name
-                .keys()
-                .chain(self.bucket_names.keys())
+            // Only the stages are searched (the names sorted, from `stg.`):
+            // walking every name of the install took ~0.2 s a stage when a
+            // conversation opened.
+            let start = self
+                .sorted_names
+                .partition_point(|(lower, _, _)| lower.as_str() < "stg.");
+            let found = self.sorted_names[start..]
+                .iter()
+                .take_while(|(lower, _, _)| lower.starts_with("stg."))
+                .map(|(_, name, _)| name)
                 .filter(|name| name.starts_with("stg.") && name.contains(want))
                 .min()?;
             found.as_str()
         };
+
         let stage = stg::read(&self.fields_by_name(install, name).ok()?);
         (!stage.is_empty()).then(|| (name.to_string(), stage))
     }

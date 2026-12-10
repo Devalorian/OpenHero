@@ -23,6 +23,33 @@ use swtor_world::quests::{Mission, MissionTask, Missions};
 
 use super::panel_data::MapMarker;
 
+/// Whether `name` is the name of one of `missions`, remembered for the
+/// missions read: `Missions::find` walks every mission for a name it does
+/// not hold, and the map asked again for each of the page's notes every
+/// frame (36-100 ms a frame).
+fn names_mission(missions: &Missions, name: &str) -> bool {
+    type Seen = (usize, usize, HashMap<String, bool>);
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
+        std::sync::LazyLock::new(Default::default);
+    let which = (std::ptr::from_ref(missions) as usize, missions.len());
+    let Ok(mut seen) = SEEN.lock() else {
+        return missions
+            .find(name)
+            .is_some_and(|f| f.name.eq_ignore_ascii_case(name));
+    };
+    if (seen.0, seen.1) != which {
+        *seen = (which.0, which.1, HashMap::new());
+    }
+    if let Some(known) = seen.2.get(name) {
+        return *known;
+    }
+    let known = missions
+        .find(name)
+        .is_some_and(|f| f.name.eq_ignore_ascii_case(name));
+    seen.2.insert(name.to_string(), known);
+    known
+}
+
 /// Ids for markers that are not area notes (NPCs).
 const NPC_MARKER_IDS: u32 = 900_000;
 /// How near a mission's note has to be to a taxi pad to be its breadcrumb.
@@ -156,7 +183,19 @@ fn taxi_frame(known: bool, quest: Option<bool>) -> &'static str {
 }
 
 /// The markers for the map page the player is on, and the minimap's.
+#[cfg(test)]
 pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
+    collect_with_npcs(live, &npc_markers(live))
+}
+
+/// [`collect`] with the NPCs' icons ([`npc_markers`]) already worked out:
+/// they change only with the mission log, what NPCs offer and who is
+/// phased, while weighing them walks every NPC of the area (36-100 ms a
+/// frame on a busy loading screen).
+pub(crate) fn collect_with_npcs(
+    live: &Live<'_>,
+    npcs: &[MapMarker],
+) -> (Vec<MapMarker>, Vec<MapMarker>) {
     let held = live.missions.map(|m| held(m, live.log)).unwrap_or_default();
     let by_name: HashMap<String, &Held<'_>> = held
         .iter()
@@ -176,10 +215,8 @@ pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
 
     // A note is a mission's when its folder is a mission the install has.
     let is_mission = |n: &AreaNote| {
-        n.mission().is_some_and(|m| {
-            live.missions
-                .is_some_and(|ms| ms.find(&m).is_some_and(|f| f.name.eq_ignore_ascii_case(&m)))
-        })
+        n.mission()
+            .is_some_and(|m| live.missions.is_some_and(|ms| names_mission(ms, &m)))
     };
     // A held mission's notes fitting its open tasks, with the task.
     let mut shown: Vec<(&AreaNote, &Held<'_>, &MissionTask)> = Vec::new();
@@ -298,6 +335,16 @@ pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
 
     // NPCs a held mission sends the player to talk to, and those who would
     // offer one.
+    for marker in npcs {
+        push(marker.clone(), true);
+    }
+    (world, mini)
+}
+
+/// The icons of NPCs a held mission sends the player to talk to, and of
+/// those who would offer one.
+pub(crate) fn npc_markers(live: &Live<'_>) -> Vec<MapMarker> {
+    let mut out = Vec::new();
     if let Some(missions) = live.missions {
         let mut next = NPC_MARKER_IDS;
         for npc in live.npcs.iter().filter(|n| !n.phased_out) {
@@ -322,20 +369,17 @@ pub(crate) fn collect(live: &Live<'_>) -> (Vec<MapMarker>, Vec<MapMarker>) {
                 }
             };
             next += 1;
-            push(
-                MapMarker {
-                    id: next,
-                    pos: crate::to_bevy(npc.position),
-                    icon_frame: frame.to_string(),
-                    arrow_if_offscreen: true,
-                    note_type: 0,
-                    hunting_area: 0.0,
-                },
-                true,
-            );
+            out.push(MapMarker {
+                id: next,
+                pos: crate::to_bevy(npc.position),
+                icon_frame: frame.to_string(),
+                arrow_if_offscreen: true,
+                note_type: 0,
+                hunting_area: 0.0,
+            });
         }
     }
-    (world, mini)
+    out
 }
 
 /// A note's id as the HUD keeps it (a number it can hold exactly).

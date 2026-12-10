@@ -791,6 +791,8 @@ pub fn film(
     joints: Query<&GlobalTransform>,
 ) {
     let now = time.elapsed_secs();
+    // Which part of a slow frame took the time, said when it was slow.
+    let mut steps = FilmSteps::new();
     // The same step the actors' cutscene clips take, so they keep time.
     let dt = time.delta_secs().min(viewer_bodies::CUTSCENE_MAX_STEP);
     let g = &mut *game;
@@ -881,6 +883,7 @@ pub fn film(
         };
         cutscene.primary_npc = primary_npc;
 
+        steps.mark("primary NPC");
         // Spawn temporary cutscene-only cast members (such as holocall speakers
         // like Bengel Morr on the ship's data library) that are not physically
         // placed in the area.
@@ -1001,6 +1004,7 @@ pub fn film(
                 }
             }
         }
+        steps.mark("cutscene-only cast");
         let primary_npc = cutscene.primary_npc;
 
         if let (Some(t), Some(area)) = (&mut g.talk, area.as_deref())
@@ -1049,6 +1053,7 @@ pub fn film(
                 .iter()
                 .filter_map(|n| n.speaker)
                 .find_map(|id| t.speaker_fqns.get(&id).cloned());
+            let director_started = std::time::Instant::now();
             let director = if let Some(b) = builder.as_deref() {
                 swtor_world::cutscene::Director::load(
                     &b.catalog,
@@ -1081,6 +1086,13 @@ pub fn film(
                     primary_fqn,
                 )
             };
+            let director_ms = director_started.elapsed().as_secs_f64() * 1000.0;
+            if director_ms > 20.0 {
+                info!(
+                    "perf: cutscene director for {} read in {director_ms:.0} ms",
+                    t.name
+                );
+            }
             let msg = format!(
                 "cutscene {}: {} stage(s) ready, primary NPC {}",
                 t.name,
@@ -1164,6 +1176,7 @@ pub fn film(
         })
         .and_then(|(e, _, _, _, _)| head_height(e));
 
+    steps.mark("scene set up");
     // Step the cutscene director and collect timed events for this frame.
     let mut events = Vec::new();
     let mut fallback_log = None;
@@ -1264,6 +1277,7 @@ pub fn film(
         g.log.push(msg);
     }
 
+    steps.mark("director step");
     // Helper to locate an actor entity for a cutscene target.
     let spawned_cast = cutscene.spawned_cast.clone();
     // In a holocom call the caller is its projection, not its body elsewhere.
@@ -1394,6 +1408,7 @@ pub fn film(
         }
     }
 
+    steps.mark("dialogue idle");
     // Events for a cast member that was not dressed yet go first, now that
     // it may be; those still without one wait again.
     let mut events: Vec<(swtor_world::cutscene::CutsceneEvent, f32)> = {
@@ -1440,8 +1455,10 @@ pub fn film(
     // Where each actor was set this frame, the last mark winning: a stage
     // group's default and a timeline's own mark can both come in one frame.
     let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
+    steps.mark("late cast events");
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
+        let _slow_event = SlowEvent::new(&event);
         match event {
             swtor_world::cutscene::CutsceneEvent::Camera { shot, label } => {
                 let fwd = viewer::model::bevy_turn(shot.rotation) * Vec3::NEG_Z;
@@ -2170,6 +2187,7 @@ pub fn film(
             }
         }
     }
+    steps.mark("events");
     // A held walk lets go when its actor ends the frame on a mark other
     // than the one the walk began from.
     let mut last: Vec<(Option<Entity>, Vec3)> = Vec::new();
@@ -2335,5 +2353,65 @@ mod tests {
         };
         start_late(&mut back, 5.0);
         assert_eq!(back.start, 0.0, "backwards stops at the clip's start");
+    }
+}
+
+/// [`film`]'s steps' times, said in the log when the frame's filming took
+/// more than 50 ms.
+struct FilmSteps {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl FilmSteps {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+            parts: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, what: &'static str) {
+        let now = std::time::Instant::now();
+        self.parts
+            .push((what, now.duration_since(self.last).as_secs_f64() * 1000.0));
+        self.last = now;
+    }
+}
+
+impl Drop for FilmSteps {
+    fn drop(&mut self) {
+        let ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 50.0 {
+            let parts: Vec<String> = self
+                .parts
+                .iter()
+                .map(|(what, ms)| format!("{what} {ms:.0} ms"))
+                .collect();
+            info!("perf: film took {ms:.0} ms ({})", parts.join(", "));
+        }
+    }
+}
+
+/// One cutscene event's handling, said in the log when it took over 20 ms.
+struct SlowEvent(std::time::Instant, String);
+
+impl SlowEvent {
+    fn new(event: &swtor_world::cutscene::CutsceneEvent) -> Self {
+        let mut what = format!("{event:?}");
+        what.truncate(160);
+        Self(std::time::Instant::now(), what)
+    }
+}
+
+impl Drop for SlowEvent {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        if ms > 20.0 {
+            info!("perf: cutscene event took {ms:.0} ms: {}", self.1);
+        }
     }
 }

@@ -409,6 +409,35 @@ pub(crate) fn play_intro(
             {
                 Ok((_, c)) => {
                     let cast = crate::cast::missing_cast(&game, &c, &dressed);
+                    // The cast the scene dresses itself when it opens (one
+                    // whose own body stands far across the area, such as the
+                    // Knight's holocall with `benor_unaw`): their looks are
+                    // made on a worker while the rest of the cast comes.
+                    let me = game.world.unit(viewer::PLAYER).map(|u| u.position);
+                    let near = |p: [i32; 3]| {
+                        me.is_none_or(|m| {
+                            let d = |i: usize| f64::from(p[i] - m[i]);
+                            (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt() < 6_500.0
+                        })
+                    };
+                    let mut skip: Vec<String> = game
+                        .npcs
+                        .iter()
+                        .filter(|n| near(n.position))
+                        .map(|n| crate::cast::norm(&n.name))
+                        .collect();
+                    skip.extend(dressed.iter().map(|d| crate::cast::norm(d)));
+                    skip.extend(cast.iter().map(|(name, _)| crate::cast::norm(name)));
+                    let mut speakers: Vec<u64> = c.nodes.iter().filter_map(|n| n.speaker).collect();
+                    speakers.sort_unstable();
+                    speakers.dedup();
+                    viewer_bodies::prefetch_cast_looks(
+                        install.0.clone(),
+                        catalog.0.clone(),
+                        c.cast.iter().map(|(_, fqn)| fqn.clone()).collect(),
+                        speakers,
+                        skip,
+                    );
                     crate::cast::queue(&mut pending, walk.as_deref(), &cast)
                 }
                 Err(_) => vec![],
@@ -427,7 +456,11 @@ pub(crate) fn play_intro(
             }
             let still_coming =
                 cast_moved.is_some_and(|t| t.elapsed().as_secs_f32() < CAST_WAIT_SECONDS);
-            if !ready && still_coming && since.elapsed().as_secs_f32() < CAST_WAIT_MAX_SECONDS {
+            // The looks the scene will dress itself are waited for too.
+            let looks_coming = viewer_bodies::cast_looks_building();
+            if ((!ready && still_coming) || looks_coming)
+                && since.elapsed().as_secs_f32() < CAST_WAIT_MAX_SECONDS
+            {
                 return;
             }
             let missing: Vec<&String> = names.iter().filter(|n| !dressed.contains(n)).collect();
@@ -449,13 +482,19 @@ pub(crate) fn play_intro(
         conversation: run.start.conversation.clone(),
         node: run.start.node,
     };
+    let opening = std::time::Instant::now();
     open_intro(
         &mut game,
         &intro,
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
+    info!(
+        "perf: story intro opened in {:.0} ms",
+        opening.elapsed().as_secs_f64() * 1000.0
+    );
     if game.talk.is_some()
+
         && let Ok(mut held) = INTRO.lock()
     {
         *held = Some(intro);

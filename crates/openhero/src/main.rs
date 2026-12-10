@@ -273,6 +273,7 @@ fn main() {
     .insert_resource(display_cfg)
     .add_plugins(window_brand::WindowBrandPlugin)
     .add_plugins(viewer::crash::DeviceLostPlugin)
+    .add_plugins(viewer::blit_warmup::BlitWarmupPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
@@ -392,6 +393,7 @@ fn main() {
     )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (finish_catalog_build, finish_clips_build, start_arm_build, finish_arm_build).chain().in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, area_stream::start_lighting_prefetch.in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (start_pending_sounds, finish_sounds_build))
     .add_systems(Update, (finish_spawner_walk, finish_look_prefetch, finish_area_geometry).in_set(Stage::Loading).before(show_area))
     .add_systems(

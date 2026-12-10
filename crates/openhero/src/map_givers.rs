@@ -33,9 +33,17 @@ pub(crate) struct MissionGivers {
     /// Conversation spec -> the quests it offers now.
     offers: HashMap<String, Vec<u64>>,
     since: f32,
+    /// Counts the changes to `offers`, so the map's NPC icons are worked
+    /// out again only when what someone offers changed.
+    generation: u64,
 }
 
 impl MissionGivers {
+    /// Goes up each time what any NPC offers changes.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The missions `npc` would offer now.
     pub(crate) fn offers(&self, npc: &viewer::Npc) -> &[u64] {
         npc.conversation
@@ -164,6 +172,8 @@ pub(crate) fn update_mission_givers(
             who.len(),
             who.join("; ")
         );
+        givers.generation += 1;
     }
+
     givers.offers = offers;
 }
