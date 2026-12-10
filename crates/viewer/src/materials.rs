@@ -797,7 +797,10 @@ impl Library {
                     .wrinkle_mask
                     .as_ref()
                     .map(|m| self.image(m, images, true, None));
-                let gloss_map = if let Some(pal) = skin_palette
+                let gloss_map = if let Some(gloss) = prepared.as_mut().and_then(|p| p.gloss.take()) {
+                    // Recoloured on the worker that painted the skin.
+                    Some(add_image(gloss, images, None))
+                } else if let Some(pal) = skin_palette
                     && let Some(tinted_gloss) = resolved.skin_gloss_palette(pal)
                 {
                     Some(into_image_with_policy(
@@ -1254,6 +1257,9 @@ pub struct PreparedSkin {
     key: String,
     base: Option<Image>,
     scarred: Option<Image>,
+    /// A `SkinB` head's gloss map recoloured with its skin palette (about
+    /// 100 ms a head on the main thread otherwise).
+    gloss: Option<Image>,
 }
 
 /// What [`Library::at_dressed`] paints for `path` in `dress`, done with a
@@ -1320,10 +1326,16 @@ pub fn prepare_skin(
             .map(|scar| swtor_world::materials::scarred_normal(normal, &scar)),
         _ => None,
     };
+    let gloss = dress
+        .skin_palette
+        .filter(|_| is_skin)
+        .and_then(|pal| resolved.skin_gloss_palette(pal))
+        .map(|d| build_image_with_policy(&d, true, MipPolicy::LinearData));
     Some(PreparedSkin {
         key: material_key(path, max_side, &dress),
         base: base.map(|d| build_image_with_policy(&d, true, MipPolicy::CharacterColor)),
         scarred: scarred.map(|d| build_image_with_policy(&d, true, MipPolicy::Normal)),
+        gloss,
     })
 }
 

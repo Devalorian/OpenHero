@@ -1793,7 +1793,11 @@ pub(crate) fn show_area(
             // spawner pass further down uses both again.
             let catalog =
                 build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
-            let spawner_list = if let Some(parsed) = parsed_area.as_deref()
+            let spawner_list = if let Some(spawners) =
+                prepared.as_mut().and_then(|g| g.spawners.take())
+            {
+                Ok(spawners)
+            } else if let Some(parsed) = parsed_area.as_deref()
                 && parsed.0.area_id == id
             {
                 Ok(swtor_world::spawners::area_spawners_from(&parsed.0).1)
@@ -1849,7 +1853,10 @@ pub(crate) fn show_area(
                     Some(made) => made,
                     None => swtor_world::placeables::placeable_models(&install, &source, spawners),
                 };
-                let infos = swtor_world::placeables::placeable_infos(&source, spawners);
+                let infos = match prepared.as_mut().and_then(|g| g.infos.take()) {
+                    Some(infos) => infos,
+                    None => swtor_world::placeables::placeable_infos(&source, spawners),
+                };
                 game.interactables = infos
                     .into_iter()
                     .enumerate()
@@ -2008,7 +2015,11 @@ pub(crate) fn show_area(
             marks.mark("collision");
             // Decode and spawn `.hms` terrain tiles (for outdoor planets such
             // as Tython) and add them as O(1) heightfield colliders.
-            let terrain_result = if let Some(parsed) = parsed_area.as_deref()
+            let terrain_result = if let Some(tiles) =
+                prepared.as_mut().and_then(|g| g.terrain.take())
+            {
+                tiles
+            } else if let Some(parsed) = parsed_area.as_deref()
                 && parsed.0.area_id == id
             {
                 swtor_world::terrain::area_tiles_from(&parsed.0)
@@ -2708,6 +2719,10 @@ pub(crate) fn show_area(
                         viewer::materials::TEXEL_BUDGET * 4,
                     );
                     look_library.track_upscale = false;
+                    let player_prefetch = look_prefetch
+                        .as_deref_mut()
+                        .filter(|p| p.area_id == id)
+                        .and_then(|p| p.player.take());
                     let test_library = dress_env_player(
                         &mut commands,
                         &mut game,
@@ -2718,6 +2733,7 @@ pub(crate) fn show_area(
                         &mut meshes,
                         &mut materials,
                         &mut images,
+                        player_prefetch,
                     );
                     marks.mark("player look");
                     // The practice foes the area placed wear hostile looks:
