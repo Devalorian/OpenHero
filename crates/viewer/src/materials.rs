@@ -196,6 +196,7 @@ pub struct Library {
     glass_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     ice_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     skydome_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
+    opacity_fades: HashMap<AssetId<StandardMaterial>, [f32; 4]>,
     images: HashMap<(usize, bool), Handle<Image>>,
     gpu_images: HashMap<(usize, bool), Handle<Image>>,
     /// A head's normal map with a face's scar worked in, by the normal map
@@ -230,6 +231,7 @@ impl Default for Library {
             glass_materials: std::collections::HashSet::new(),
             ice_materials: std::collections::HashSet::new(),
             skydome_materials: std::collections::HashSet::new(),
+            opacity_fades: HashMap::new(),
             images: HashMap::new(),
             gpu_images: HashMap::new(),
             scarred: HashMap::new(),
@@ -996,6 +998,8 @@ impl Library {
                 || resolved.skydome
             {
                 self.skydome_materials.insert(handle.id());
+            } else if let Some(fade) = resolved.opacity_fade {
+                self.opacity_fades.insert(handle.id(), fade);
             }
             // World shaders (`Uber`, glass, ice and the rest) read the raw
             // `_s` gloss map: colour in RGB and the specular exponent in
@@ -1137,6 +1141,12 @@ impl Library {
     /// Whether `material` was built from an `Ice` `.mat`.
     pub fn is_ice(&self, material: &Handle<StandardMaterial>) -> bool {
         self.ice_materials.contains(&material.id())
+    }
+
+    /// The distance fade of a material built from an `OpacityFade` `.mat`:
+    /// (min distance, max distance, opacity at the min, opacity at the max).
+    pub fn opacity_fade(&self, material: &Handle<StandardMaterial>) -> Option<[f32; 4]> {
+        self.opacity_fades.get(&material.id()).copied()
     }
 
     /// Whether `material` was built from a `Skydome` `.mat`.

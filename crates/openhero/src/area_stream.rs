@@ -4276,6 +4276,10 @@ pub(crate) fn occlude(
                 commands.entity(entity).insert(viewer::ice::IceMesh);
             } else if library.is_skydome(&material) {
                 commands.entity(entity).insert(viewer::skydome::SkydomeMesh);
+            } else if let Some(fade) = library.opacity_fade(&material) {
+                commands
+                    .entity(entity)
+                    .insert(viewer::opacity_fade::OpacityFadeMesh(fade));
             }
             commands.entity(entity).insert(MeshMaterial3d(material));
         }

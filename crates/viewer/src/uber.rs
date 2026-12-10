@@ -26,6 +26,7 @@ use crate::glass::GlassMesh;
 use crate::hair::HairMesh;
 use crate::ice::IceMesh;
 use crate::skin::SkinMesh;
+use crate::opacity_fade::OpacityFadeMesh;
 use crate::skydome::SkydomeMesh;
 use crate::terrain_hms::HmsTerrainMesh;
 use crate::uber_hueable::UberHueableMesh;
@@ -1021,6 +1022,7 @@ fn upgrade_uber_materials(
             Without<GlassMesh>,
             Without<IceMesh>,
             Without<SkydomeMesh>,
+            Without<OpacityFadeMesh>,
             Without<WaterMesh>,
             Without<HmsTerrainMesh>,
             Without<VegetationMesh>,
