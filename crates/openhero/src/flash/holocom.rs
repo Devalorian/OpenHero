@@ -196,6 +196,13 @@ pub(super) fn sync(
     if told.as_ref() == Some(&key) {
         return;
     }
+    // With no call ever waiting the window stays asleep: waking it
+    // (`onChangedRemoteCommunicationEnabled` calls `awake`) loads
+    // `bwaui_holocall`, whose button shows until the manager hides it.
+    if key.is_empty() && told.is_none() {
+        *told = Some(key);
+        return;
+    }
     let listed: Vec<(usize, String, f64)> = calls
         .iter()
         .map(|c| {

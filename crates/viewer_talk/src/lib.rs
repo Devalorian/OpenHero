@@ -829,8 +829,14 @@ pub fn film(
             t.female = body.body_type.starts_with("bf");
         }
 
-        // Resolve the primary NPC entity in the area.
-        let primary_npc = {
+        // Resolve the primary NPC entity in the area. A holocom call's
+        // primary is its caller's projection, spawned below: the caller's
+        // own body in the area (Derrin Weller at the Retreat) is someone
+        // the player meets in person, and the call must not touch it.
+        let holocall_open = g.holocall.is_some();
+        let primary_npc = if holocall_open {
+            None
+        } else {
             let t = g.talk.as_ref().unwrap();
             let resolve_spawner = |name: &str| -> Option<Entity> {
                 let target = aliases
@@ -882,6 +888,15 @@ pub fn film(
             })
         };
         cutscene.primary_npc = primary_npc;
+        // Someone spoken to in person stands there solid; only a stage
+        // group's holocall role or a timeline's hologram action makes them
+        // a projection again.
+        if let Some(npc) = primary_npc {
+            commands
+                .entity(npc)
+                .remove::<viewer::hologram::HologramActor>()
+                .remove::<viewer::force_ghost::ForceGhostActor>();
+        }
 
         steps.mark("primary NPC");
         // Spawn temporary cutscene-only cast members (such as holocall speakers
@@ -982,7 +997,7 @@ pub fn film(
                         fallback_pos
                     },
                 ) {
-                    let msg = format!("cutscene cast: spawned {fqn}");
+                    let msg = format!("cutscene cast: spawned {fqn} as {ent}");
                     println!("{msg}");
                     g.log.push(msg);
                     if caller_short.is_some() {
@@ -1046,6 +1061,46 @@ pub fn film(
                     ],
                     facing: [-player_pose.facing[0], 0.0, -player_pose.facing[2]],
                 });
+            // Spoken to in person, the player and the NPC turn to face each
+            // other as the conversation opens, as SWTOR's do, and the scene's
+            // own cameras and auto cameras frame that pair. Facing whichever
+            // way they stood, an over-the-shoulder shot taken behind the
+            // player could stand behind or inside the NPC instead.
+            let (player_pose, npc_pose) = match primary_npc.filter(|_| !holocall) {
+                Some(npc) => {
+                    let dx = npc_pose.position[0] - player_pose.position[0];
+                    let dz = npc_pose.position[2] - player_pose.position[2];
+                    let len = (dx * dx + dz * dz).sqrt();
+                    if len > 0.3 {
+                        let to_npc = [dx / len, 0.0, dz / len];
+                        let player_pose = swtor_world::cutscene::ActorPose {
+                            facing: to_npc,
+                            ..player_pose
+                        };
+                        let npc_pose = swtor_world::cutscene::ActorPose {
+                            facing: [-to_npc[0], 0.0, -to_npc[2]],
+                            ..npc_pose
+                        };
+                        if cutscene.saved_player.is_none()
+                            && let Some(u) = g.world.unit(PLAYER)
+                        {
+                            cutscene.saved_player = Some((u.position, g.facing));
+                        }
+                        g.facing = player_pose.sim_facing();
+                        if let Ok((_, body, _, mut tr, vis)) = actors.get_mut(npc) {
+                            cutscene.saved_npcs.entry(npc).or_insert((*tr, *vis));
+                            // As a placement turns it: the visual's own turn
+                            // on top of the facing.
+                            tr.rotation = Quat::from_rotation_y(npc_pose.model_yaw())
+                                * body.placement.rotation;
+                        }
+                        (player_pose, npc_pose)
+                    } else {
+                        (player_pose, npc_pose)
+                    }
+                }
+                None => (player_pose, npc_pose),
+            };
             let primary_fqn = t
                 .walk
                 .conversation
@@ -1104,9 +1159,42 @@ pub fn film(
             );
             println!("{msg}");
             g.log.push(msg);
+            let mut director = director;
+            // An answered holocom call plays on the player's personal holocom
+            // stage, the one SWTOR's holocom stage table names for their body
+            // type: they hold the holocom on its `PC1` and the caller is
+            // projected, small, on its `NPC1`.
+            if holocall {
+                let body = actors
+                    .iter()
+                    .find(|(_, _, sim, _, vis)| {
+                        sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+                    })
+                    .map(|(_, b, _, _, _)| b.body_type.clone())
+                    .unwrap_or_default();
+                let want = swtor_world::cutscene::personal_holo_stage(&body);
+                let found = if let Some(b) = builder.as_deref() {
+                    b.catalog.stage(&area.install, &want)
+                } else if let Some(cat) = shared_catalog.as_deref() {
+                    cat.0.stage(&area.install, &want)
+                } else {
+                    viewer::talk::PrototypeCatalog::new(&area.install).stage(&area.install, &want)
+                };
+                let caller = g
+                    .holocall_caller
+                    .clone()
+                    .map(swtor_world::cutscene::ActorTarget::CastNpc)
+                    .unwrap_or(swtor_world::cutscene::ActorTarget::PrimaryNpc);
+                match found {
+                    Some((name, stage)) => {
+                        director.stage_personal_holocall(&name, stage, caller);
+                        g.log.push(format!("cutscene holocall: on {name} ({body})"));
+                    }
+                    None => warn!("holocall: no personal holocom stage {want}"),
+                }
+            }
             // A cast placeable plays from the area's spawner of its name,
             // the one nearest the scene.
-            let mut director = director;
             // The overlays its timeline can fade to are loaded as the
             // conversation begins, as the game asks its overlay window to.
             g.overlay_preload = director.overlays_used(&t.walk.conversation);
@@ -2016,7 +2104,12 @@ pub fn film(
                 cutscene.shakes.push((intensity, duration));
             }
             swtor_world::cutscene::CutsceneEvent::ScaleActor { target, scale } => {
-                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
+                let entity = find_target(&target, cutscene.primary_npc, &actors);
+                println!(
+                    "cutscene scale: {target:?} -> {scale} ({})",
+                    if entity.is_some() { "found" } else { "missing" }
+                );
+                if let Some(entity) = entity
                     && let Ok((_, _, _, mut transform, vis)) = actors.get_mut(entity)
                 {
                     let saved = *cutscene
@@ -2024,6 +2117,21 @@ pub fn film(
                         .entry(entity)
                         .or_insert((*transform, *vis));
                     transform.scale = saved.0.scale * scale;
+                } else if let Some(entity) = entity {
+                    // A cast actor dressed this frame: its transform is not
+                    // there to read yet, so the size goes on once it is, and
+                    // its saved size is its spawned life size (a cast actor is
+                    // despawned at the end, never restored), so later lines
+                    // scale from that rather than from the size set here.
+                    cutscene
+                        .saved_npcs
+                        .entry(entity)
+                        .or_insert((Transform::IDENTITY, Visibility::Inherited));
+                    commands.entity(entity).queue(move |mut e: EntityWorldMut| {
+                        if let Some(mut t) = e.get_mut::<Transform>() {
+                            t.scale = Vec3::splat(scale);
+                        }
+                    });
                 }
             }
             swtor_world::cutscene::CutsceneEvent::Appearance { target, script } => {
@@ -2099,8 +2207,16 @@ pub fn film(
                             .remove::<viewer::force_ghost::ForceGhostActor>();
                     }
                 }
-                g.log
-                    .push(format!("cutscene hologram: {target:?} -> {enabled}"));
+                let msg = format!(
+                    "cutscene hologram: {target:?} -> {enabled} (actor {})",
+                    if find_target(&target, cutscene.primary_npc, &actors).is_some() {
+                        "found"
+                    } else {
+                        "missing"
+                    }
+                );
+                println!("{msg}");
+                g.log.push(msg);
             }
             swtor_world::cutscene::CutsceneEvent::Lighting(change) => {
                 use swtor_world::cutscene::LightingChange;
@@ -2188,6 +2304,30 @@ pub fn film(
         }
     }
     steps.mark("events");
+    // A personal holocom call holds its caller's projection on the stage's
+    // `NPC1`, at the mark's size, every frame: a caller still being dressed
+    // when the call opened is put there once dressed.
+    if let Some(h) = g
+        .talk
+        .as_ref()
+        .and_then(|t| t.director.as_ref())
+        .and_then(|d| d.holocall.as_ref())
+        && let Some(pose) = h.caller_pose
+        && let Some(entity) = find_target(&h.caller, cutscene.primary_npc, &actors)
+        && let Ok((_, _, _, mut transform, _)) = actors.get_mut(entity)
+    {
+        let at = Vec3::from(pose.position);
+        let turn = Quat::from_rotation_y(pose.model_yaw());
+        let size = Vec3::splat(h.caller_scale);
+        if transform.translation.distance(at) > 1e-3
+            || transform.scale.distance(size) > 1e-4
+            || transform.rotation.angle_between(turn) > 1e-3
+        {
+            transform.translation = at;
+            transform.rotation = turn;
+            transform.scale = size;
+        }
+    }
     // A held walk lets go when its actor ends the frame on a mark other
     // than the one the walk began from.
     let mut last: Vec<(Option<Entity>, Vec3)> = Vec::new();
