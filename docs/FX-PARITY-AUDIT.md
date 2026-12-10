@@ -225,9 +225,20 @@ Researched on 2026-12-10. The counts come from the 22,595 effect files. The node
 
 So the effects that cannot end themselves last exactly as long as the appearance that played them. Effects with a master timeout may outlive their appearance, up to that timeout.
 
+**When an appearance ends (observed).** After an ability's event runs its appearance steps, the client ends the appearance at once, unless the appearance is waiting on one of two things.
+
+- If the appearance played a caster animation, the caster holds the appearance. The caster lets go in these cases:
+  - The animation action finishes. The effects end in the usual way.
+  - The caster starts another ability's animation. Every effect of the old appearance ends at once.
+  - The ability's activation ends, for an ability with a cast or channel time. The effects end in the usual way when the ability succeeded, and at once when it failed or was interrupted. That the time checked is the cast or channel time is inferred.
+  - Four other caster events end every effect at once. Which events these are was not found.
+- If the appearance launched a projectile, it waits for the projectile. It ends 1 second after the projectile arrives.
+- Otherwise the appearance ends as soon as its steps have run. Effects without a master timeout end at once, and effects with one run on until it passes.
+
 **Still not known.**
 
-- Which event ends an ability's appearance in normal play. Partly observed: the client checks every live appearance on a timer. It ends an appearance when an end has been requested for it, or when the current time passes an end time stored on it. Each holder of an appearance keeps it alive, and the appearance ends in the usual way when the last holder lets go. The client sets the end time only when the event launches a projectile. The end time is the moment the projectile arrives, plus 1 second. Which game events request an end for other appearances was not found.
+- Which four caster events end an appearance's effects at once. Interruption, death, stuns and knockbacks are likely, but this is inferred.
+- What two special trigger kinds do, which end their appearance right after it runs.
 - At the end, the client sweeps only the steps of the appearance that actually ran. This is inferred from how the steps are marked.
 - Whether particles that are already alive keep drawing after their effect is removed.
 - Effects played by other callers, such as cutscenes, placeables and weapons, were not traced. That all 13,897 effects that cannot end themselves are played through appearances is inferred.

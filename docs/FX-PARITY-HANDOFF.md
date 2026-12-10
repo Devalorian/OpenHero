@@ -64,7 +64,7 @@ The full results are in the audit, under "Unknown 5. Node lifetime and effect en
 
 ### Still not researched
 
-- Which event ends an ability's appearance in normal play.
+- Which four caster events end an appearance's effects at once. The rest of the appearance end rule is in the audit.
 - Whether particles already alive keep drawing after their effect is removed.
 - Effects played outside appearance scripts, such as by cutscenes, placeables and weapons.
 - Whether an emitter, model, projector, light or lightning node ever stops itself.
@@ -237,4 +237,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Unknown 5 is mostly researched, including who ends effects that cannot end themselves. Find which event ends an ability's appearance in normal play, then plan the change for item G1: nodes end only through their stop triggers, groups follow their timer types, the master timeout destroys the effect, a stopped master is destroyed 5 seconds later, and an appearance ends its effects when it ends. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Unknown 5 is researched. Plan the change for item G1. Nodes end only through their stop triggers. Groups follow their timer types. The master timeout destroys the effect, and a stopped master is destroyed 5 seconds later. An appearance ends its effects by the rule in the audit: after its steps run, after its caster animation finishes, or 1 second after its projectile arrives. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
