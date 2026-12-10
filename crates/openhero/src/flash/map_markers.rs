@@ -51,7 +51,6 @@ fn names_mission(missions: &Missions, name: &str) -> bool {
 }
 
 /// Ids for markers that are not area notes (NPCs).
-
 const NPC_MARKER_IDS: u32 = 900_000;
 /// How near a mission's note has to be to a taxi pad to be its breadcrumb.
 const BREADCRUMB_REACH_M: f32 = 3.0;
@@ -348,7 +347,6 @@ pub(crate) fn npc_markers(live: &Live<'_>) -> Vec<MapMarker> {
     let mut out = Vec::new();
     if let Some(missions) = live.missions {
         let mut next = NPC_MARKER_IDS;
-
         for npc in live.npcs.iter().filter(|n| !n.phased_out) {
             let talk = crate::mission_markers::marker_for(
                 missions.talks(&npc.record),

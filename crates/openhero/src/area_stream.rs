@@ -1172,7 +1172,6 @@ pub(crate) fn load_area_play(
         let loaded = ahead
             .unwrap_or_else(|| swtor_world::lighting::light_texture_rgba(&*install, name))
             .ok()
-
             .map(|(w, h, rgba)| {
                 let mut img = Image::new(
                     bevy::render::render_resource::Extent3d {

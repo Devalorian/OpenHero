@@ -425,8 +425,6 @@ pub(super) fn sync_panels(
         Option<bevy::tasks::Task<(flash_hud::game::Image, flash_hud::game::Image)>>,
     >,
 ) {
-
-
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
     // Which part of a slow sync took the time (`OPENHERO_HITCHES=1`).
