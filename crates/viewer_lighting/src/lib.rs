@@ -1489,9 +1489,18 @@ pub fn shadow_near_lamps(
         if count > 0 && reach > 0.0 {
             const SHADOW_HYSTERESIS_M: f32 = 3.0;
             const SHADOW_VIEW_BONUS_M: f32 = 6.0;
+            // SWTOR gives a light node no cube shadows (it refuses the
+            // `CubeShadows` property on lights), so only spot lamps, each one
+            // shadow map, take the shadowed slots; a point lamp lights
+            // without one.
+            let spot_lamps: std::collections::HashSet<Entity> = lights
+                .iter()
+                .filter(|(_, _, spot, _, _, _)| spot.is_some())
+                .map(|(entity, ..)| entity)
+                .collect();
             let mut ranked: Vec<(f32, Entity)> = candidates
                 .iter()
-                .filter(|&&(_, d, _, _, _)| d <= reach)
+                .filter(|&&(_, d, _, _, entity)| d <= reach && spot_lamps.contains(&entity))
                 .map(|&(active_score, d, _, was_caster, entity)| {
                     let view_bonus = (d - active_score).clamp(0.0, VIEW_FORWARD_BONUS_M)
                         * (SHADOW_VIEW_BONUS_M / VIEW_FORWARD_BONUS_M);
