@@ -977,6 +977,14 @@ pub(crate) struct AreaGeometry {
     pub(crate) infos: Option<Vec<swtor_world::placeables::PlaceableInfo>>,
     /// The area's `.hms` terrain tiles, decoded.
     pub(crate) terrain: Option<TerrainTiles>,
+    /// The terrain's material textures and layer arrays, decoded, when the
+    /// area has terrain.
+    pub(crate) terrain_pixels: Option<(
+        crate::area_stream::TerrainMaterialPixels,
+        Option<crate::area_stream::TerrainLayerPixels>,
+    )>,
+    /// The area's placed cutscene stages, read.
+    pub(crate) stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
 }
 
 /// What `swtor_world::terrain::area_tiles_from` reads.
@@ -1004,6 +1012,16 @@ fn build_area_geometry(
     let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
     let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
     let terrain = swtor_world::terrain::area_tiles_from(parsed);
+    let terrain_pixels = terrain
+        .as_ref()
+        .is_ok_and(|(_, tiles, _)| !tiles.is_empty())
+        .then(|| {
+            (
+                crate::area_stream::terrain_material_pixels(install, &parsed.area_id),
+                crate::area_stream::terrain_layer_pixels(install, &parsed.area_id),
+            )
+        });
+    let stages = swtor_world::cutscene::area_stages(install, &parsed.area_id);
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
         .as_ref()
@@ -1058,6 +1076,8 @@ fn build_area_geometry(
         spawners: Some(spawners),
         infos: Some(infos),
         terrain: Some(terrain),
+        terrain_pixels,
+        stages: Some(stages),
     }
 }
 

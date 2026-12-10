@@ -392,6 +392,17 @@ pub(crate) fn load_terrain_image(
     unpack_normal: bool,
     images: &mut Assets<Image>,
 ) -> Option<Handle<Image>> {
+    terrain_image(install, path, srgb, unpack_normal).map(|img| images.add(img))
+}
+
+/// A terrain texture read, decoded and mipmapped, ready for `Assets`: the
+/// part of `load_terrain_image` a worker can do.
+pub(crate) fn terrain_image(
+    install: &tor_vfs::Install,
+    path: &str,
+    srgb: bool,
+    unpack_normal: bool,
+) -> Option<Image> {
     let bytes = install.read(path)?.ok()?;
     let mut decoded = fmt_swtor::dds::read_capped(&bytes, 512).ok()?;
     if unpack_normal {
@@ -425,7 +436,17 @@ pub(crate) fn load_terrain_image(
         mipmap_filter: bevy::image::ImageFilterMode::Linear,
         ..default()
     });
-    Some(images.add(img))
+    Some(img)
+}
+
+/// The terrain's fallback material textures, decoded: base colour and its
+/// normal map, the cliff layer and the accent layer.
+#[derive(Default)]
+pub(crate) struct TerrainMaterialPixels {
+    base: Option<Image>,
+    normal: Option<Image>,
+    cliff: Option<Image>,
+    accent: Option<Image>,
 }
 
 pub(crate) fn build_terrain_material(
@@ -437,6 +458,15 @@ pub(crate) fn build_terrain_material(
     Handle<StandardMaterial>,
     viewer::terrain_hms::HmsTerrainMesh,
 ) {
+    finish_terrain_material(terrain_material_pixels(install, area_id), materials, images)
+}
+
+/// The images `build_terrain_material` uses, read and decoded: the part of
+/// it a worker can do.
+pub(crate) fn terrain_material_pixels(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> TerrainMaterialPixels {
     let (blends, _) = swtor_world::materials::area_environment_blends(install, area_id);
     let usable: Vec<_> = blends
         .into_iter()
@@ -448,11 +478,11 @@ pub(crate) fn build_terrain_material(
     let mut base_idx = None;
     for (idx, blend) in usable.iter().enumerate() {
         if let Some(diff_path) = blend.diffuse_dds.as_deref()
-            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+            && let Some(tex) = terrain_image(install, diff_path, true, false)
         {
             base_color_texture = Some(tex);
             if let Some(norm_path) = blend.normal_dds.as_deref() {
-                normal_map_texture = load_terrain_image(install, norm_path, false, true, images);
+                normal_map_texture = terrain_image(install, norm_path, false, true);
             }
             base_idx = Some(idx);
             break;
@@ -476,7 +506,7 @@ pub(crate) fn build_terrain_material(
                 continue;
             }
             if let Some(diff_path) = blend.diffuse_dds.as_deref()
-                && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+                && let Some(tex) = terrain_image(install, diff_path, true, false)
             {
                 cliff_texture = Some(tex);
                 cliff_idx = Some(idx);
@@ -492,13 +522,35 @@ pub(crate) fn build_terrain_material(
             continue;
         }
         if let Some(diff_path) = blend.diffuse_dds.as_deref()
-            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+            && let Some(tex) = terrain_image(install, diff_path, true, false)
         {
             accent_texture = Some(tex);
             break;
         }
     }
 
+    TerrainMaterialPixels {
+        base: base_color_texture,
+        normal: normal_map_texture,
+        cliff: cliff_texture,
+        accent: accent_texture,
+    }
+}
+
+/// `build_terrain_material`'s main-thread part: the decoded images added,
+/// and the material made from them.
+pub(crate) fn finish_terrain_material(
+    pixels: TerrainMaterialPixels,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> (
+    Handle<StandardMaterial>,
+    viewer::terrain_hms::HmsTerrainMesh,
+) {
+    let base_color_texture = pixels.base.map(|i| images.add(i));
+    let normal_map_texture = pixels.normal.map(|i| images.add(i));
+    let cliff_texture = pixels.cliff.map(|i| images.add(i));
+    let accent_texture = pixels.accent.map(|i| images.add(i));
     let mat = if base_color_texture.is_some() {
         materials.add(StandardMaterial {
             base_color: Color::WHITE,
@@ -549,6 +601,33 @@ pub(crate) fn build_terrain_layers(
     area_id: &str,
     images: &mut Assets<Image>,
 ) -> Option<TerrainLayers> {
+    terrain_layer_pixels(install, area_id).map(|p| finish_terrain_layers(p, images))
+}
+
+/// An area's terrain layers decoded into their two texture arrays, ready
+/// for `Assets`: the part of `build_terrain_layers` a worker can do.
+pub(crate) struct TerrainLayerPixels {
+    array: Image,
+    gloss_array: Image,
+    slot: std::collections::HashMap<u8, (i32, f32)>,
+}
+
+/// `build_terrain_layers`'s main-thread part: the arrays added.
+pub(crate) fn finish_terrain_layers(
+    pixels: TerrainLayerPixels,
+    images: &mut Assets<Image>,
+) -> TerrainLayers {
+    TerrainLayers {
+        array: images.add(pixels.array),
+        gloss_array: images.add(pixels.gloss_array),
+        slot: pixels.slot,
+    }
+}
+
+pub(crate) fn terrain_layer_pixels(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> Option<TerrainLayerPixels> {
     let palette = swtor_world::terrain::area_terrain_materials(install, area_id);
     let side = TERRAIN_LAYER_SIDE;
     let mut layers: Vec<Vec<u8>> = Vec::new();
@@ -595,10 +674,10 @@ pub(crate) fn build_terrain_layers(
         palette.len(),
         layers.len()
     );
-    let array = images.add(viewer::terrain_splat::layer_array(side, &layers, true));
+    let array = viewer::terrain_splat::layer_array(side, &layers, true);
     // Gloss maps hold data, not colour, so they are read without the sRGB curve.
-    let gloss_array = images.add(viewer::terrain_splat::layer_array(side, &gloss_layers, false));
-    Some(TerrainLayers {
+    let gloss_array = viewer::terrain_splat::layer_array(side, &gloss_layers, false);
+    Some(TerrainLayerPixels {
         array,
         gloss_array,
         slot,
@@ -2032,11 +2111,22 @@ pub(crate) fn show_area(
                 let terrain_started = std::time::Instant::now();
                 walk.collision.add_terrain_tiles(&terrain_tiles);
                 marks.mark("terrain colliders");
-                let (terrain_mat, terrain_hms) =
-                    build_terrain_material(&install, &id, &mut materials, &mut images);
-                // The game's own painting: the area's palette, and each
-                // tile's layers and weights (`terrain_splat`).
-                let terrain_layers = build_terrain_layers(&install, &id, &mut images);
+                // Decoded on the loading screen's worker when it got there.
+                let pixels = prepared.as_mut().and_then(|g| g.terrain_pixels.take());
+                let (terrain_mat, terrain_hms, terrain_layers) = match pixels {
+                    Some((material, layers)) => {
+                        let (mat, hms) =
+                            finish_terrain_material(material, &mut materials, &mut images);
+                        (mat, hms, layers.map(|l| finish_terrain_layers(l, &mut images)))
+                    }
+                    None => {
+                        let (mat, hms) =
+                            build_terrain_material(&install, &id, &mut materials, &mut images);
+                        // The game's own painting: the area's palette, and
+                        // each tile's layers and weights (`terrain_splat`).
+                        (mat, hms, build_terrain_layers(&install, &id, &mut images))
+                    }
+                };
                 marks.mark("terrain materials");
                 let splat_base = materials
                     .get(&terrain_mat)
@@ -3122,7 +3212,11 @@ pub(crate) fn show_area(
                 walk.collision.len()
             ));
             marks.mark("props and music");
-            match swtor_world::cutscene::area_stages(&install, &id) {
+            let stages = prepared
+                .as_mut()
+                .and_then(|g| g.stages.take())
+                .unwrap_or_else(|| swtor_world::cutscene::area_stages(&install, &id));
+            match stages {
                 Ok(stages) => {
                     let msg = format!(
                         "area {}: {} placed cutscene stage(s)",

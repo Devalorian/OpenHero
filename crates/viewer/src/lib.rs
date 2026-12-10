@@ -6,6 +6,7 @@ pub mod appearance;
 pub mod atlas_char;
 pub mod blend;
 pub mod chooser;
+pub mod blit_warmup;
 pub mod colorcube;
 pub mod crash;
 pub mod creature;

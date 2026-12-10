@@ -419,22 +419,34 @@ pub(super) fn sync_panels(
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
     taxis: Option<Res<crate::taxi::Taxis>>,
     givers: Option<Res<crate::map_givers::MissionGivers>>,
+    mut icons_task: Local<Option<bevy::tasks::Task<inventory_ui::GearIcons>>>,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
     // Seed the starter gear as soon as the install and catalog can answer, so
     // the first panel that opens already finds its data. This runs while the
-    // HUD is still loading, and the gear icons are resolved once and kept.
-    if let (Some(inst), Some(cat)) = (
-        install.as_deref().map(|i| &*i.0),
-        catalog.as_deref().map(|c| &*c.0),
-    ) {
-        inventory.ensure_seeded(
-            game.menu.gameplay.loadout_name(),
-            overlay.player_level.max(1),
-            Some(inst),
-            Some(cat),
-        );
+    // HUD is still loading; the gear icons are resolved once, on a worker
+    // (200-300 ms that were one frame), and kept.
+    if let (Some(inst), Some(cat)) = (install.as_deref(), catalog.as_deref()) {
+        if inventory.gear_icons.is_none() {
+            let task = icons_task.get_or_insert_with(|| {
+                let (inst, cat) = (inst.0.clone(), cat.0.clone());
+                bevy::tasks::AsyncComputeTaskPool::get()
+                    .spawn(async move { inventory_ui::resolve_gear_icons(&inst, &cat) })
+            });
+            if let Some(icons) = bevy::tasks::block_on(bevy::tasks::poll_once(task)) {
+                inventory.gear_icons = Some(icons);
+                *icons_task = None;
+            }
+        }
+        if inventory.gear_icons.is_some() {
+            inventory.ensure_seeded(
+                game.menu.gameplay.loadout_name(),
+                overlay.player_level.max(1),
+                Some(&inst.0),
+                Some(&cat.0),
+            );
+        }
     }
     if !overlay.shown {
         // Nothing to fill yet, but a panel the player asked for still opens.

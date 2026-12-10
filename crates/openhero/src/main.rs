@@ -273,6 +273,7 @@ fn main() {
     .insert_resource(display_cfg)
     .add_plugins(window_brand::WindowBrandPlugin)
     .add_plugins(viewer::crash::DeviceLostPlugin)
+    .add_plugins(viewer::blit_warmup::BlitWarmupPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
