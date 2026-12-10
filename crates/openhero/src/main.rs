@@ -142,6 +142,9 @@ mod window_brand;
 mod taxi;
 mod uploads;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub(crate) use area_stream::*;
 pub(crate) use armory::*;
 pub(crate) use combat_input::*;
