@@ -1312,6 +1312,7 @@ impl World {
         let now = self.now;
         let mut exited_cover = false;
         let mut broken_id = None;
+        let mut moved = false;
         if let Some(u) = self.unit_mut(who)
             && (dx, dy) != (0, 0)
             && u.alive()
@@ -1320,6 +1321,7 @@ impl World {
         {
             u.position[0] += dx;
             u.position[1] += dy;
+            moved = true;
             if u.in_cover {
                 u.in_cover = false;
                 exited_cover = true;
@@ -1353,6 +1355,15 @@ impl World {
         }
         if let Some(ability) = broken_id {
             self.events.push(Event::CastBroken { by: who, ability });
+        }
+        // What breaks when its wearer moves (`OnMove`).
+        if moved
+            && self
+                .auras
+                .iter()
+                .any(|a| a.target == who && a.def.reactions.iter().any(|r| r.on == aura::On::Moved))
+        {
+            self.react(who, aura::On::Moved, reaction::Ctx::default());
         }
     }
 
@@ -1737,7 +1748,7 @@ impl World {
     }
 
     /// Moves `who`'s recharge of `ability` on by `ms` (`ModifyRechargeTime`):
-    /// the next charge of one with charges, else its cooldown.
+    /// the next charge of one with several, else its cooldown.
     pub fn move_recharge(&mut self, who: EntityId, ability: AbilityId, ms: i64) {
         let Some(idx) = slot(self, ability) else {
             return;

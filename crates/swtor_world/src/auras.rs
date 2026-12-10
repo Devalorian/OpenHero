@@ -474,6 +474,7 @@ fn on_of(trigger: i64) -> Option<On> {
     Some(match trigger {
         8 => On::EffectReceived,
         31 => On::PreDeath,
+        23 => On::Moved,
         10 => On::DamageDealt,
         4 => On::DamageTaken,
         32 => On::HealingDealt,
@@ -561,6 +562,21 @@ impl Build<'_> {
                     who,
                     per_mille: c.per_mille?,
                 }),
+                // HasSpecifiedResourceAmount: Focus, Force or energy.
+                78 => out.push(Check::Resource {
+                    who,
+                    cmp: c.comparison.unwrap_or(6).clamp(0, 255) as u8,
+                    amount: (c.amount? * 100.0).round() as i64,
+                }),
+                // IsTargetCaster, IsPartyMember.
+                74 => out.push(Check::IsSource {
+                    who: whom_of(&s.filters, Whom::Wearer),
+                    negated: c.negated,
+                }),
+                8 => out.push(Check::InGroup {
+                    who: whom_of(&s.filters, Whom::Other),
+                    negated: c.negated,
+                }),
                 COND_IF_TOUGHNESS => out.push(Check::Toughness {
                     who: match c.actor {
                         Some(ACTOR_CASTER) => Whom::Source,
@@ -579,6 +595,29 @@ impl Build<'_> {
 
     /// What a sub-effect's actions do, each with whom it goes to.
     fn deeds(&self, s: &SubEffect, to: Whom, depth: u32, out: &mut Vec<(Whom, Deed)>) {
+        let from = out.len();
+        self.deeds_of(s, to, depth, out);
+        // The records change an ability's cooldown and its recharge by the
+        // same amount side by side (Threatening Focus); the sim keeps one
+        // timer for both, so the pair moves it once.
+        let moved: Vec<(play::AbilityId, i64)> = out[from..]
+            .iter()
+            .filter_map(|(_, d)| match d {
+                Deed::Cooldown(a, Some(ms)) => Some((*a, *ms)),
+                _ => None,
+            })
+            .collect();
+        let mut i = from;
+        while i < out.len() {
+            if matches!(&out[i].1, Deed::Recharge(a, ms) if moved.contains(&(*a, *ms))) {
+                out.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn deeds_of(&self, s: &SubEffect, to: Whom, depth: u32, out: &mut Vec<(Whom, Deed)>) {
         let (key, level) = (
             self.keys.key(self.caster.attacker),
             crate::combat::read_level(self.a, self.caster.level),
@@ -731,6 +770,24 @@ impl Build<'_> {
                 known::ACTION_HEAL => {
                     if let Some(p) = action.float(known::PARAM_MULTIPLIER).filter(|p| *p > 0.0) {
                         out.push((to, Deed::Heal(per_mille(p))));
+                    }
+                }
+                // Cooldown: a named ability's cooldown starts (`TimerSpec`,
+                // `Duration`), on the user.
+                37 => {
+                    let ms = action.int(effect::P_DURATION).unwrap_or(0);
+                    if let Some(id) = action.int(100)
+                        && let Some(ability) = self.spec(id as u64)
+                        && ms > 0
+                    {
+                        out.push((
+                            Whom::Source,
+                            Deed::StartCooldown {
+                                ability,
+                                ms: ms as u64,
+                                paced: !action.flag(177),
+                            },
+                        ));
                     }
                 }
                 // SpendForce, SpendEnergy: resource taken (`Amount`).
@@ -1900,6 +1957,57 @@ mod tests {
                 ms: 0,
                 cm_per_s: 6_000
             })
+        );
+    }
+
+    /// A cooldown and a recharge change of the same amount side by side
+    /// (Threatening Focus) move the sim's one timer once; a recharge change
+    /// alone (Battlefield Command) still moves it.
+    #[test]
+    fn a_paired_recharge_change_moves_the_timer_once() {
+        let mut a = bare("abl.test.focus");
+        let leap = play::rotation::ability("abl.test.leap");
+        a.ability_ids = std::sync::Arc::new([(900u64, leap)].into_iter().collect());
+        let both = EffectRecord {
+            subs: vec![sub(
+                vec![],
+                vec![
+                    action(
+                        112,
+                        vec![(effect::P_ABILITY_SPEC, 900)],
+                        vec![(effect::P_META_AMOUNT, -5.0)],
+                    ),
+                    action(
+                        effect::ACTION_MODIFY_RECHARGE_TIME,
+                        vec![(effect::P_ABILITY_SPEC, 900)],
+                        vec![(effect::P_META_AMOUNT, -5.0)],
+                    ),
+                ],
+            )],
+            ..EffectRecord::default()
+        };
+        let alone = EffectRecord {
+            subs: vec![sub(
+                vec![],
+                vec![action(
+                    effect::ACTION_MODIFY_RECHARGE_TIME,
+                    vec![(effect::P_ABILITY_SPEC, 900)],
+                    vec![(effect::P_META_AMOUNT, -1.0)],
+                )],
+            )],
+            ..EffectRecord::default()
+        };
+        a.effect_records = vec![
+            (1, "abl.test.focus/1/1".into(), both),
+            (2, "abl.test.focus/1/2".into(), alone),
+        ];
+        let d = deeds_on_land(&a, &Tables::default(), &Keys::default(), caster());
+        assert_eq!(
+            d,
+            vec![
+                (Whom::Source, Deed::Cooldown(leap, Some(-5_000))),
+                (Whom::Source, Deed::Recharge(leap, -1_000)),
+            ]
         );
     }
 }

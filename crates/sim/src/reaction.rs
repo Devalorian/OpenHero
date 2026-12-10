@@ -194,6 +194,29 @@ impl World {
                     .is_some_and(|u| {
                         crate::aura::toughness_holds(u.toughness, *cmp, *value) != *negated
                     }),
+                Check::Resource { who, cmp, amount } => self
+                    .whom(a, *who, ctx)
+                    .and_then(|w| self.unit(w))
+                    .is_some_and(|u| match cmp {
+                        2 => u.resource.current < *amount,
+                        3 => u.resource.current > *amount,
+                        4 => u.resource.current == *amount,
+                        5 => u.resource.current <= *amount,
+                        _ => u.resource.current >= *amount,
+                    }),
+                Check::IsSource { who, negated } => {
+                    (self.whom(a, *who, ctx) == Some(a.source)) != *negated
+                }
+                Check::InGroup { who, negated } => {
+                    let party = self.unit(a.target).map_or(0, |u| u.party);
+                    let other = self.whom(a, *who, ctx);
+                    let inside = other == Some(a.target)
+                        || (party != 0
+                            && other
+                                .and_then(|o| self.unit(o))
+                                .is_some_and(|u| u.party == party));
+                    inside != *negated
+                }
                 Check::Received {
                     tags,
                     from_source,
@@ -352,6 +375,15 @@ impl World {
                     }
                 }
                 Deed::Execute(ability) => self.execute(a.source, to, *ability),
+                Deed::StartCooldown { ability, ms, paced } => {
+                    let now = self.now;
+                    if let Some(idx) = self.abilities.iter().position(|d| d.id == *ability)
+                        && let Some(u) = self.unit_mut(to)
+                    {
+                        let pace = if *paced { u.pace } else { 100 };
+                        u.caster.start_cooldown(idx as u32, now, *ms, pace);
+                    }
+                }
                 Deed::SpendHealth { of_current, of_max } => {
                     if let Some(u) = self.unit_mut(to)
                         && u.alive()
@@ -488,6 +520,21 @@ impl World {
         let Some(idx) = self.abilities.iter().position(|d| d.id == ability) else {
             return;
         };
+        // An ability holding several charges cools down by recharging them:
+        // its next charge comes sooner (at once when finished).
+        if self.abilities[idx].charges.is_some_and(|c| c.1 > 1) {
+            let now = self.now;
+            if let Some(u) = self.unit_mut(who)
+                && let Some(e) = u.charges.iter_mut().find(|(a, _, _)| *a as usize == idx)
+                && e.2 > 0
+            {
+                e.2 = match by {
+                    None => now,
+                    Some(ms) => (e.2 as i64 + ms).max(now as i64) as u64,
+                };
+            }
+            return;
+        }
         let now = self.now;
         let Some(u) = self.unit_mut(who) else { return };
         for (a, ready) in &mut u.caster.cooldowns {

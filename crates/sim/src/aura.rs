@@ -256,6 +256,8 @@ pub enum On {
     /// The wearer is about to die (`OnPreDeath`): what its auras do as it
     /// falls (a damage over time spreading, a last proc).
     PreDeath,
+    /// The wearer moved (`OnMove`): what breaks when it moves.
+    Moved,
 }
 
 /// Whom a reaction's check or deed is about.
@@ -327,6 +329,14 @@ pub enum Check {
         from_source: bool,
         refreshes: bool,
     },
+    /// `who`'s resource compares to `amount` (hundredths) as `cmp` says
+    /// (`HasSpecifiedResourceAmount`).
+    Resource { who: Whom, cmp: u8, amount: Centi },
+    /// `who` is the aura's source, or (negated) is not (`IsTargetCaster`).
+    IsSource { who: Whom, negated: bool },
+    /// `who` is in the wearer's group (the wearer itself counts), or
+    /// (negated) is not (`IsPartyMember`).
+    InGroup { who: Whom, negated: bool },
 }
 
 /// What a reaction does (its actions).
@@ -368,8 +378,8 @@ pub enum Deed {
     /// (`ModifyAbilityCharges`); on one that holds a single charge, a
     /// charge given finishes its cooldown.
     AbilityCharges(AbilityId, i32),
-    /// Moves an ability's recharge (its cooldown, or the next charge of an
-    /// ability with charges) on by this many ms (`ModifyRechargeTime`).
+    /// Moves an ability's recharge (the next charge of one holding several,
+    /// else its cooldown) on by this many ms (`ModifyRechargeTime`).
     Recharge(AbilityId, i64),
     /// Lengthens (or shortens) the auras on the target carrying one of
     /// these tags by this many ms (`ModifyActiveDuration`).
@@ -377,6 +387,14 @@ pub enum Deed {
     /// Costs the target health, per mille of what it has and of its
     /// maximum (`SpendHealth`); it never kills.
     SpendHealth { of_current: i32, of_max: i32 },
+    /// Starts an ability's cooldown for this many ms, before alacrity
+    /// unless `paced` is false (`effAction_Cooldown`: stealth's cooldown
+    /// as it breaks).
+    StartCooldown {
+        ability: AbilityId,
+        ms: Ms,
+        paced: bool,
+    },
 }
 
 /// One of an aura's reactions: when it runs, what it checks, whom its

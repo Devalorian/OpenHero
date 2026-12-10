@@ -1021,3 +1021,54 @@ fn a_projectile_lands_when_it_arrives() {
     let end = run(&mut w, 50);
     assert!(end.iter().any(|e| matches!(e, Event::Hit { .. })));
 }
+
+#[test]
+fn moving_breaks_what_moving_breaks_and_resource_group_checks() {
+    let mut damper = AuraDef::new(ability("t.damper"), 20_000);
+    damper.reactions = vec![reaction(
+        On::Moved,
+        vec![],
+        Whom::Wearer,
+        vec![Deed::RemoveSelf],
+    )];
+    let mut w = world(vec![strike("t.hit", 100, vec![])]);
+    w.apply_aura(ME, ME, &damper);
+    w.step(&[]);
+    assert!(w.auras_on(ME).any(|a| a.def.id == ability("t.damper")));
+    w.step(&[(ME, Intent::Move { x: 1.0, y: 0.0 })]);
+    assert!(
+        !w.auras_on(ME).any(|a| a.def.id == ability("t.damper")),
+        "moved: gone"
+    );
+    // A proc that needs 5 Focus on its source, the other side not to be
+    // its source, and the other side in the wearer's group.
+    let mut proc = AuraDef::new(ability("t.proc"), 20_000);
+    proc.reactions = vec![reaction(
+        On::DamageTaken,
+        vec![
+            Check::Resource {
+                who: Whom::Source,
+                cmp: 6,
+                amount: 500,
+            },
+            Check::IsSource {
+                who: Whom::Other,
+                negated: true,
+            },
+            Check::InGroup {
+                who: Whom::Other,
+                negated: true,
+            },
+        ],
+        Whom::Wearer,
+        vec![Deed::Heal(100)],
+    )];
+    w.apply_aura(ME, ME, &proc);
+    w.units[0].hp = 50_000;
+    use_(&mut w, FOE, "t.hit");
+    assert_eq!(hp(&w, ME), 50_000 - 100, "no Focus: no heal");
+    w.units[0].resource.current = 500;
+    run(&mut w, 100);
+    use_(&mut w, FOE, "t.hit");
+    assert_eq!(hp(&w, ME), 50_000 - 200 + 10_000);
+}
