@@ -189,6 +189,58 @@ This section records what has been learned about the unknowns so far. Each state
 
 These have not been researched in this pass. The existing simulation notes already cover part of them: particle size scales are drawn once at birth unless the particle is set to scale each update, ranges are drawn from a Gaussian, and child emitters are linked and spawned at death or on collision.
 
+## Legacy effect code audit
+
+This section lists every older effect code path that is still in place after the start-condition fix, what it does, what the game data and the client do instead, and what has to replace it. The binding targets come from `census/fx-startif-entries.txt`.
+
+### L1. `ResolvedFx::apply_params` guesses what `@` keys do
+
+In the client, a key that starts with `@` changes only the nodes whose `_fxStartIF` table lists that key, and only when the node's `_fxCheckDynData` flag is set. The table names the one field the key sets. Keys are case-sensitive. (Observed.) `apply_params` instead matches lower-cased key names against a hand-written list and changes every node of a kind. The arms are:
+
+| Key or keys in `apply_params` | What `apply_params` does | Fields the game data binds the key to, with node counts |
+| --- | --- | --- |
+| `@fxStartDelay`, `@start_delay`, `@fxStartDelayLT`, `@fxStartDelayRT` | Adds the delay to the whole effect | `@fxStartDelay` sets `_fxStartDelay` on 721 nodes, on each node separately |
+| `@audio` | Replaces the start and stop events of every sound, or adds a sound | `@audio` sets `_fxResourceName` of the sound nodes that list it (268) |
+| `@AudioStartDelay` | Sets every sound's delay | `_fxStartDelay` (80) |
+| `@Stop_Delay`, `@fxStopDelay`, `@fxDuration`, `@duration`, `@timeout`, `@fxTimeOut` | Sets the whole effect's timeout | `@Stop_Delay` sets `_fxStopDelay` (4). `@fxDuration` sets `_fxDuration` (69) or `_fxStartDelay` (26). `@fxTimeOut` sets `_fxTimeOut` (377, plus 183 under other spellings) |
+| `@fxTintColor`, `@TintColor`, `@Color`, `@fxColor`, `@WeaponColor`, `@fxDiffuseColorFloor`, `@fxDiffuseColorWall` | Recolors every emitter, model, projector and lightning node, and accepts seven invented color names | `@Color` sets `_fxDiffuseColor` (189), `_fxTintColor` (43), `_fxProjectionColor` (42) or `_fxColor` (2), depending on the node. `@fxTintColor` sets `_fxTintColor` (109) or `_fxDiffuseColor` (50) |
+| `@fxSpeed`, `@speed` | Sets the speed of every moving dummy | `_fxSpeed` (20) |
+| `@fxAttachBone` and four other spellings | Overrides bones through `apply_bone_overrides` | `_fxAttachBone` (1,591), `_fxStartLocBone` (18) |
+| `@fxAttachPosition` | Adds an offset to every node | Sets, not adds, `_fxAttachPosition` (831) |
+| `@fxAttachRotation` | Adds a rotation to every node | No node binds this key |
+| `@fxFireRate` | Sets the master fire rate | `_fxFireRate` (318) on the nodes that list it |
+| `@trDuration`, `@_trDuration` | Sets every transformer and arc duration | `_trDuration` (347), `_fxStopDelay` (133), `_fxDuration` (71), `_fxTimeOut` (9), `_fxFireRate` (4) |
+| `@ArcHeight` | Sets every arc's size | `_fxArcSize` (3) |
+| `@fxTrailDecayModifier` | Multiplies trail decay and limits it to 0.05 to 1.5 | Sets `_fxTrailDecayModifier` (57) |
+| `@fxParticleLifeSpanModifier` | Multiplies lifespans and limits them to 0.05 to 5 seconds | Sets `_fxParticleLifeSpanModifier` (64) |
+| `@ThisValueX2EqualsTotalAngleValue` | Sets every projector's falloff angle | `_fxAttachRotation` (34) |
+| `@fxScale`, `@scale` and three others | Multiplies the scale of models, emitters and projectors | `_fxScale` (1,588), `_trTargetScale` (5 plus 14 for `@Scale`), `_trStartScale` |
+
+Bindings target 56 different fields in all. Replacing `apply_params` needs a field setter on each resolved node kind that applies the same parsing and unit conversion as the authored field.
+
+### L2. `apply_implicit_bindings_full` changes fields directly
+
+- For `ServerTravelTime` bound to a name containing `trduration`, it sets every transformer and arc duration, instead of the fields the nodes bind. It is the same guess as L1.
+- The live travel time is limited to 0.08 to 2 seconds. The client has no such limit that we know of.
+- A melee socket with no value falls back to `rightweapon`, and a ranged socket falls back to `fx_muzzle`. These are guesses.
+- A ranged weapon's color is passed as an empty value, because OpenHero does not model blaster colors. (Inferred to match a weapon with no color crystal.) Three blaster bolt effects hold only one variant for each color, so they play no bolt with this value.
+
+### L3. Sounds ignore their own start triggers
+
+The sound block in `step_fx_instances` starts every sound of an effect on the first frame. It ignores each sound's `_fxWhenToStart`, `_fxStartFxName` and start delay trigger. The lightsaber effect therefore plays its deactivate sound when the blade turns on. The start conditions are now checked here.
+
+### L4. `build_debris_picks` picks one random model
+
+When four or more models in one group share an attach node, it plays one of them at random. Nothing in the client is known to do this. In the game data, such alternatives are chosen by `_fxStartIF` conditions or by script rolls (S5).
+
+### L5. Made-up durations and limits
+
+These are gaps G1 to G4 and R1 to R13 above. The 335 lines are listed in `census/fx-code-limits.txt`.
+
+### L6. Weapon color textures
+
+`classify_weapon_color` picks the nearest of seven colors for the lightsaber blade, to choose the particle file's `WeaponColor_<Color>` textures. The particle files do name these textures, but the client's rule for choosing one has not been checked yet.
+
 ## Recommended order of work
 
 1. Research the six unknowns above.
