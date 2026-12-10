@@ -1862,7 +1862,12 @@ pub fn film(
                 for fx in &parsed.effects {
                     let mut drawn = false;
                     if let Some(at) = at
-                        && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx.fx, false)
+                        && let Some(spec) = swtor_world::fx::resolve_with_params(
+                            &area.install,
+                            &fx.fx,
+                            false,
+                            &fx.params,
+                        )
                     {
                         let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
                         cutscene
