@@ -125,6 +125,13 @@ pub struct Game {
     /// What each dressed practice foe is called on the target frame, from
     /// the record its look comes from.
     pub foe_names: std::collections::HashMap<EntityId, String>,
+    /// Full-screen interface overlays a cutscene turned on or off this
+    /// frame (`Fade to Overlay` / `Fade from Overlay`), for the HUD.
+    pub overlay_requests: Vec<OverlayRequest>,
+    /// The overlays a conversation that just began can fade to, for the
+    /// HUD's overlay window to load before the first one is asked for
+    /// (`initializeOverlayWindow`); taken once by the HUD.
+    pub overlay_preload: Vec<swtor_world::overlays::OverlayScreen>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
     /// Whether each foe placed from an area spawner comes back after it is
@@ -295,8 +302,12 @@ pub struct CutsceneState {
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
     /// Director events for cast members not dressed yet (a conversation's
-    /// own cast is dressed as it opens): applied once they are.
-    pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
+    /// own cast is dressed as it opens), with the scene time each came at:
+    /// applied once they are, a clip started as far in as it would be by then.
+    pub waiting: Vec<(swtor_world::cutscene::CutsceneEvent, f32)>,
+    /// Seconds of cutscene time: the timeline's own clock, which a long
+    /// frame does not run ahead of.
+    pub clock: f32,
     /// Effects a scene started, by actor and effect name, so its
     /// `Stop Character VFX` or its end removes them.
     pub effects: Vec<(String, Entity)>,
@@ -493,4 +504,12 @@ pub struct SoundCue {
     pub ability: play::AbilityId,
     pub on_hit: bool,
     pub at: [i32; 3],
+}
+
+/// A cutscene's request to fade a full-screen interface overlay in or out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRequest {
+    pub overlay: swtor_world::overlays::OverlayScreen,
+    pub on: bool,
+    pub seconds: f32,
 }

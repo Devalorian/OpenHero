@@ -791,8 +791,12 @@ pub fn film(
     joints: Query<&GlobalTransform>,
 ) {
     let now = time.elapsed_secs();
-    let dt = time.delta_secs().min(0.1);
+    // The same step the actors' cutscene clips take, so they keep time.
+    let dt = time.delta_secs().min(viewer_bodies::CUTSCENE_MAX_STEP);
     let g = &mut *game;
+    if g.talk.is_some() {
+        cutscene.clock += dt;
+    }
     if g.talk.is_none() {
         if cutscene.active {
             restore_cutscene(&mut commands, g, &mut cutscene, &mut music, &mut actors);
@@ -1124,6 +1128,9 @@ pub fn film(
             }
             // A cast placeable plays from the area's spawner of its name,
             // the one nearest the scene.
+            // The overlays its timeline can fade to are loaded as the
+            // conversation begins, as the game asks its overlay window to.
+            g.overlay_preload = director.overlays_used(&t.walk.conversation);
             if let Some(props) = props.as_deref() {
                 for (_, fqn) in &t.walk.conversation.cast {
                     if !fqn.starts_with("plc.") {
@@ -1330,27 +1337,43 @@ pub fn film(
                 let projected = || {
                     spawned_cast
                         .iter()
-                        .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
+                        .find(|(s, _)| norm(s) == short)
+                        .or_else(|| spawned_cast.iter().find(|(s, _)| norm(s).contains(&short)))
                         .map(|(_, e)| *e)
                 };
                 if projection_first && let Some(ent) = projected() {
                     return Some(ent);
                 }
-                if let Some(ent) = actors
+                // The actor of exactly that name first: by a name that only
+                // contains it, the Knight intro's `rep_dropship` was as often
+                // `repdropship_hidden` (whichever the query met first), and
+                // the flying ship froze or vanished once the hidden one was
+                // dressed. A name that contains it is the fallback (a stage's
+                // own variant, `overseer_harkun_intro` for `overseer_harkun`).
+                let spawner_of = |body: &SkinnedBody| body.spawner.as_deref().map(norm);
+                let exact = actors
                     .iter()
-                    .find(|(_, body, _, _, _)| {
-                        body.spawner
-                            .as_deref()
-                            .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                    })
+                    .find(|(_, body, _, _, _)| spawner_of(body).is_some_and(|s| s == short))
                     .map(|(e, _, _, _, _)| e)
-                {
-                    return Some(ent);
+                    .or_else(|| {
+                        spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s.rsplit('.').next().unwrap_or(s)) == short)
+                            .map(|(_, e)| *e)
+                    });
+                if exact.is_some() {
+                    return exact;
                 }
-                spawned_cast
+                actors
                     .iter()
-                    .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
-                    .map(|(_, e)| *e)
+                    .find(|(_, body, _, _, _)| spawner_of(body).is_some_and(|s| s.contains(&short)))
+                    .map(|(e, _, _, _, _)| e)
+                    .or_else(|| {
+                        spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s).contains(&short))
+                            .map(|(_, e)| *e)
+                    })
             }
         }
     };
@@ -1406,12 +1429,13 @@ pub fn film(
 
     // Events for a cast member that was not dressed yet go first, now that
     // it may be; those still without one wait again.
-    let mut events = {
+    let mut events: Vec<(swtor_world::cutscene::CutsceneEvent, f32)> = {
+        let now = cutscene.clock;
         let mut all = std::mem::take(&mut cutscene.waiting);
-        all.extend(events);
+        all.extend(events.into_iter().map(|e| (e, now)));
         all
     };
-    events.retain(|event| {
+    events.retain(|(event, came)| {
         use swtor_world::cutscene::{ActorTarget, CutsceneEvent};
         let target = match event {
             CutsceneEvent::PlaceActor { target, .. }
@@ -1426,10 +1450,26 @@ pub fn film(
             return true;
         }
         if cutscene.waiting.len() < 128 {
-            cutscene.waiting.push(event.clone());
+            cutscene.waiting.push((event.clone(), *came));
         }
         false
     });
+    // A clip for a cast member dressed after its action came starts as far
+    // in as it would be by now, so a late dropship joins its flight where
+    // the scene is (and lands on the pad) instead of flying it all again,
+    // or sitting still if it came later than the clip.
+    let clock = cutscene.clock;
+    let events: Vec<swtor_world::cutscene::CutsceneEvent> = events
+        .into_iter()
+        .map(|(mut event, came)| {
+            if let swtor_world::cutscene::CutsceneEvent::PlayGesture { play, .. }
+            | swtor_world::cutscene::CutsceneEvent::SetPosture { play, .. } = &mut event
+            {
+                start_late(play, clock - came);
+            }
+            event
+        })
+        .collect();
     // Where each actor was set this frame, the last mark winning: a stage
     // group's default and a timeline's own mark can both come in one frame.
     let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
@@ -1514,12 +1554,17 @@ pub fn film(
                     }
                     _ => None,
                 };
-                // Sound dummies (`Cinematics/audio_dummies/…`) carry only a
-                // sound list; the rest draw too.
-                for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
-                    fx_sounds.0.push(scene_sound(&event, false));
+                // An effect that draws starts its own sounds when its nodes
+                // start. One that cannot be built, such as a sound dummy
+                // (`Cinematics/audio_dummies/…`), carries only a sound list,
+                // so its events start here.
+                let spec = swtor_world::fx::resolve(&area.install, &fx, false);
+                if spec.is_none() {
+                    for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
+                        fx_sounds.0.push(scene_sound(&event, false));
+                    }
                 }
-                if let Some(spec) = swtor_world::fx::resolve(&area.install, &fx, false) {
+                if let Some(spec) = spec {
                     let effect = match (on, at) {
                         (Some(id), _) => {
                             println!("cutscene effect: {fx} on {target:?}");
@@ -1947,6 +1992,32 @@ pub fn film(
                 println!("{msg}");
                 g.log.push(msg);
             }
+            swtor_world::cutscene::CutsceneEvent::Overlay {
+                screen,
+                overlay,
+                on,
+                seconds,
+            } => {
+                let msg = format!(
+                    "cutscene overlay: {} {screen} ({seconds:.2} s){}",
+                    if on { "in" } else { "out" },
+                    overlay
+                        .as_ref()
+                        .map_or(" - no such screen".to_string(), |o| format!(
+                            " = bwaui_overlay_{}",
+                            o.swf
+                        ))
+                );
+                println!("{msg}");
+                g.log.push(msg);
+                if let Some(overlay) = overlay {
+                    g.overlay_requests.push(viewer::OverlayRequest {
+                        overlay,
+                        on,
+                        seconds,
+                    });
+                }
+            }
             swtor_world::cutscene::CutsceneEvent::PlayMusic { cue } => {
                 music.pending_cue = Some(cue);
             }
@@ -2005,9 +2076,7 @@ pub fn film(
                         .map(|(_, _, _, tr, _)| tr.translation + Vec3::Y),
                 };
                 for fx in &parsed.effects {
-                    for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
-                        fx_sounds.0.push(scene_sound(&event, false));
-                    }
+                    let mut drawn = false;
                     if let Some(at) = at
                         && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx.fx, false)
                     {
@@ -2015,6 +2084,15 @@ pub fn film(
                         cutscene
                             .effects
                             .push((format!("{target:?}|{script}"), effect));
+                        drawn = true;
+                    }
+                    // An effect that draws starts its own sounds. One that does
+                    // not, such as a sound dummy, has only its event, and that
+                    // starts here.
+                    if !drawn {
+                        for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
+                            fx_sounds.0.push(scene_sound(&event, false));
+                        }
                     }
                 }
                 for shake in &parsed.camera_shakes {
@@ -2279,4 +2357,64 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
         }
     }
     closed
+}
+
+/// Moves a clip's start on by `late` seconds of the scene, at its own
+/// speed, for an action applied after it came (its actor was dressed late):
+/// the clip then shows where the scene would have it by now. A held frame
+/// stays put; a clip running backwards goes back, not below its start.
+fn start_late(play: &mut swtor_world::cutscene::Playback, late: f32) {
+    if late <= 0.05 || play.freeze {
+        return;
+    }
+    let into = late * play.speed;
+    play.start = if play.backwards {
+        (play.start - into).max(0.0)
+    } else {
+        play.start + into
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::start_late;
+    use swtor_world::cutscene::Playback;
+
+    #[test]
+    fn a_late_clip_starts_as_far_in_as_the_scene_is() {
+        let mut play = Playback {
+            start: 7.0,
+            speed: 0.5,
+            ..Playback::default()
+        };
+        start_late(&mut play, 4.0);
+        assert_eq!(play.start, 9.0, "4 s late at half speed is 2 s further in");
+    }
+
+    #[test]
+    fn on_time_held_and_backwards_clips() {
+        let mut on_time = Playback {
+            start: 1.0,
+            ..Playback::default()
+        };
+        start_late(&mut on_time, 0.0);
+        assert_eq!(on_time.start, 1.0);
+
+        let mut held = Playback {
+            start: 2.0,
+            freeze: true,
+            ..Playback::default()
+        };
+        start_late(&mut held, 5.0);
+        assert_eq!(held.start, 2.0, "a frozen frame is not moved");
+
+        let mut back = Playback {
+            start: 3.0,
+            speed: 1.0,
+            backwards: true,
+            ..Playback::default()
+        };
+        start_late(&mut back, 5.0);
+        assert_eq!(back.start, 0.0, "backwards stops at the clip's start");
+    }
 }

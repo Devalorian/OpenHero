@@ -1,0 +1,192 @@
+.AlignToNormal {'word': 17224}
+.AlignToTrajectory {'word': 17331}
+.AlphaFalloff {'scalar': 17347}
+.AlphaRefUsesEmitterLifeSpan {'word': 45}
+.AlphaTestReference {'curve': 41}
+.AlphaThresholdRange {'scalar': 35, 'curve': 3}
+.AmbientColor {'curve': 90, 'color': 36}
+.AnimatedTintColor {'curve': 285, 'color': 42, 'curve2d': 13}
+.AnimationSpeed {'scalar': 16191}
+.AttractorPosition {'vec': 581, 'vec+range': 57, 'curve': 51}
+.AttractorStrength {'scalar': 815, 'curve': 31, 'range': 25}
+.BackFace {'word': 16455}
+.BloomMode {'word': 16642}
+.BlurFactor {'scalar': 16455}
+.BoxSize {'vec': 1688, 'vec+range': 7, 'curve': 1}
+.Buoyancy {'scalar': 15929, 'range': 804, 'curve': 366, 'other': 1}
+.CapsuleRadius {'scalar': 427}
+.ChildrenInheritMomentum {'word': 18567}
+.CollideWithAttractor {'word': 35282}
+.CollisionResponse {'word': 18107}
+.ColumnSize {'scalar': 16191}
+.DeltaRotation2D {'range': 5178, 'scalar': 2036, 'curve': 120, 'func:P': 5, 'other': 2}
+.DeltaRotation3D {'vec': 941, 'vec+range': 393, 'curve': 83}
+.DeltaRotationUseLocalSpace {'word': 35099}
+.DepthBias {'scalar': 16455}
+.DestBlend {'other': 17340}
+.DiffuseColor {'curve': 13024, 'color': 2182, 'curve2d': 1456}
+.DirectionalShadowCastingStyle {'word': 812}
+.DistanceRateAdjustment {'scalar': 16800}
+.DistanceScaleAdjustment {'scalar': 16455}
+.DoChildEmitter {'word': 16923}
+.DoSecondaryTrail {'word': 773}
+.DoTrail {'word': 16457}
+.DomeAmount {'scalar': 141, 'range': 4}
+.Drag {'scalar': 3629, 'curve': 1943, 'range': 199, 'func:P': 1}
+.EllipsoidRadii {'vec': 938, 'curve': 23, 'vec+range': 4}
+.EmitAtDeathSpec {'path': 7}
+.EmitFXSpec {'path': 766}
+.EmitFrequency {'scalar': 16195, 'range': 1557, 'curve': 200, 'other': 46, 'func:P': 2}
+.EmitSpec {'path': 18257}
+.EmitterRadius {'vec': 7795, 'vec+range': 212, 'curve': 44}
+.EmitterShape {'word': 17284}
+.FarAlphaFalloff {'scalar': 16041}
+.Folder {'path': 35865}
+.FrameMoveDirection {'scalar': 16191}
+.GrannyFileName {'path': 890}
+.Height {'scalar': 1607, 'range': 20}
+.IgnoreFog {'word': 13885}
+.InitialParticleVelocity {'scalar': 2840, 'range': 942, 'curve': 26}
+.InitialRotation2D {'range': 8826, 'scalar': 2505, 'curve': 8, 'func:P': 1}
+.InitialRotation3D {'vec': 940, 'vec+range': 372}
+.LieFlat {'word': 17347}
+.LifeSpan {'scalar': 15779, 'range': 6512, 'other': 52, 'curve': 20}
+.LightMultiplier {'scalar': 18}
+.LinkChildren {'word': 35282}
+.LinkToCamera {'word': 35282}
+.LockRotation {'word': 18567}
+.MaxActiveEmissions {'scalar': 21628}
+.MaxDistanceFromCamera {'scalar': 36007, 'other': 24}
+.MinDeltaRotation3D {}
+.MinDistanceFromCamera {'scalar': 35139}
+.MinInitialRotation3D {}
+.MinParticlesPerMeter {'scalar': 17595}
+.Motion {'curve': 715, 'vec': 629, 'vec+range': 114}
+.Name {'path': 36797}
+.NegZRadius {'scalar': 1418, 'range': 23, 'curve': 3}
+.NormalCurvature {'scalar': 16, 'range': 1}
+.NumberToEmit {'scalar': 35282}
+.OmniShadowCastingStyle {'word': 812}
+.OrientationAxis {'word': 18007}
+.ParticleHueColors {'curve': 10325, 'color': 56, 'curve2d': 16}
+.ParticleType {'word': 36797}
+.PosZRadius {'scalar': 1448, 'range': 25, 'curve': 3}
+.Reflect {'word': 632}
+.ResizeEachUpdate {'word': 16025}
+.RespectFog {'word': 2570}
+.RowSize {'scalar': 16191}
+.RunUp {'word': 35282}
+.Scale3D {'vec': 319, 'curve': 218, 'vec+range': 100}
+.ScaleClampDistance {'scalar': 15182}
+.ScaleEachUpdate {'word': 15778}
+.SecondaryTrailVertex1 {'vec': 348, 'vec+range': 93, 'curve': 23}
+.SecondaryTrailVertex2 {'vec': 349, 'vec+range': 92, 'curve': 23}
+.ShellThickness {'scalar': 2746, 'range': 8, 'curve': 3}
+.Size2D {'scalar': 6218, 'range': 5485, 'curve': 4737, 'func:P': 8, 'other': 3}
+.SoftParticle_MaxDepth {'scalar': 197}
+.SoftParticle_Sharpness {'scalar': 194}
+.Sort {'word': 1391}
+.SourceBlend {'other': 17340}
+.SpecifyTexturePerWeaponColor {'word': 4245}
+.SpecifyTrailTexturePerWeaponColor {'word': 202}
+.SprayAngle {'scalar': 773, 'range': 82}
+.StartFrame {'scalar': 16191}
+.SubFrameParticleDistribution {'word': 17599}
+.Texture2Atlassed {'word': 17}
+.TextureName {'path': 16450}
+.TextureName2 {'path': 45}
+.TextureNum_Blue {'scalar': 3}
+.TextureNum_Green {'scalar': 3}
+.TextureNum_Orange {'scalar': 3}
+.TextureNum_Purple {'scalar': 3}
+.TextureNum_Red {'scalar': 3}
+.TextureNum_White {'scalar': 3}
+.TextureNum_Yellow {'scalar': 3}
+.TextureNumber {'scalar': 16455}
+.Texture_Blue {'path': 3}
+.Texture_Green {'path': 3}
+.Texture_Orange {'path': 3}
+.Texture_Purple {'path': 3}
+.Texture_Red {'path': 3}
+.Texture_White {'path': 3}
+.Texture_Yellow {'path': 3}
+.TrailAddRate {'scalar': 1361}
+.TrailColor1 {'color': 882, 'curve': 17, 'curve2d': 5}
+.TrailColor2 {'color': 878, 'curve': 16, 'curve2d': 5}
+.TrailColor3 {'color': 863, 'curve': 24, 'curve2d': 5}
+.TrailColor4 {'color': 863, 'curve': 24, 'curve2d': 5}
+.TrailDecay {'scalar': 863, 'range': 32, 'curve': 22}
+.TrailLengthModifier {'scalar': 462, 'curve': 48, 'range': 6}
+.TrailTexture {'path': 909}
+.TrailTexture_Blue {'path': 2}
+.TrailTexture_Green {'path': 2}
+.TrailTexture_Orange {'path': 2}
+.TrailTexture_Purple {'path': 2}
+.TrailTexture_Red {'path': 2}
+.TrailTexture_White {'path': 2}
+.TrailTexture_Yellow {'path': 2}
+.TrailVertex1 {'vec': 752, 'vec+range': 123, 'curve': 40}
+.TrailVertex2 {'vec': 751, 'vec+range': 121, 'curve': 41}
+.Trajectory {'vec+range': 3597, 'vec': 3024, 'curve': 173}
+.UPivotOffset {'scalar': 1345, 'range': 61, 'curve': 17}
+.UniformScale3D {'scalar': 218, 'range': 206, 'curve': 162}
+.UpdateRate {'word': 18567}
+.UseChaseTarget {'word': 35282}
+.UseLighting {'word': 4918}
+.UseParticleHueing {'word': 15239}
+.UseRandomDeltaRotation3D {'word': 1}
+.UseRandomInitialRotation3D {'word': 1}
+.UseSoftParticles {'word': 1011}
+.UseWeaponColor {'word': 4245}
+.VPivotOffset {'scalar': 3137, 'curve': 101, 'range': 66}
+.WeaponColor_Blue {'color': 21}
+.WeaponColor_Green {'color': 21}
+.WeaponColor_Orange {'color': 21}
+.WeaponColor_Purple {'color': 21}
+.WeaponColor_Red {'color': 21}
+.WeaponColor_White {'color': 9}
+.WeaponColor_Yellow {'color': 21}
+.WindMultiplier {'scalar': 628}
+.WithinRadius {'scalar': 1768, 'range': 28}
+.XScale2D {'scalar': 8533, 'curve': 6573, 'range': 1332, 'func:P': 5}
+.YScale2D {'scalar': 8522, 'curve': 6694, 'range': 1215, 'func:P': 13}
+AreaGUID {'scalar': 36797}
+Skeleton {'path': 7}
+Version {'scalar': 36804}
+
+EXAMPLES of non-trivial shapes
+.AnimatedTintColor           curve2d        2[0:[0:#1,1,1,1:L][1:#1,1,1,1:L]O:L][0.185:[0:#1,1,1,1:L][1:#1,1,1,1:L]O:L][0.235:[0:#0.97,0.617,0.01,1:L][1:#
+.AttractorPosition           vec+range      (<0,0.6,0.3,0.333>,0.6,0)
+.BoxSize                     vec+range      (-0.4,0,<-2,2,100,0>)
+.Buoyancy                    other          ~SINE(min=0.2,max=1.15,off=0,amp=25,frq=8,cyc=1,pha=0)
+.DeltaRotation2D             func:P         P(5)<-10,10,X(0),Y(0),Z(0),2>
+.DeltaRotation2D             other          ~SINE(min=-5,max=5,off=0,amp=15,frq=360,cyc=1,pha=0)
+.DeltaRotation3D             vec+range      (0,0,<-10,10,5,0>)
+.DestBlend                   other          D3DBLEND_ONE
+.DiffuseColor                curve2d        2[0:[0:#1,0.417,0,1:L][1:#1,0.416,0,1:L]O:L][0.133:[0:#1,0.417,0,1:L][1:#1,0.415,0,1:L]O:L][0.146:[0:#1,0.529,
+.Drag                        func:P         P(1)<0,1,X(1),Y(1),Z(1),0>
+.EllipsoidRadii              vec+range      (<0,0.4,0.5,-0.5>,0.1,<0,0.3,0.5,-0.467>)
+.EmitFrequency               func:P         P(3)<0,1,1,0.01>
+.EmitFrequency               other          1e+014
+.EmitterRadius               vec+range      (<-0.25,0.25,0.5,0>,<-0.25,0.25,0.5,0>,<-0.25,0.25,0.5,0>)
+.InitialRotation2D           func:P         P(3)<0,600,1,0.04>
+.InitialRotation3D           vec+range      (0,0,<-180,180,360,0>)
+.LifeSpan                    other          1e+014
+.MaxDistanceFromCamera       other          5e+008
+.Motion                      vec+range      (<-0.6,-0.2,1,0>,<0,0.4,1,0>,0)
+.ParticleHueColors           curve2d        2[0:[0:#0.946,0.608,0.333,1:L][1:#0.752,0.787,0.988,1:L]O:L][1:[0:#0.808,0.405,0.232,1:L][1:#0.807,0.819,0.993
+.Scale3D                     vec+range      (1,<0.5,0.8,0.3,0>,1)
+.SecondaryTrailVertex1       vec+range      (0,<-0.2,0.2,1,0>,0)
+.SecondaryTrailVertex2       vec+range      (0,<-0.2,0.2,1,0>,0)
+.Size2D                      func:P         P(2)<-0.2,1,T(1),Y(1),Z(1),0>
+.Size2D                      other          ~SINE(min=0.8,max=1.2,off=0,amp=1,frq=1,cyc=2,pha=0)
+.SourceBlend                 other          D3DBLEND_ONE
+.TrailColor1                 curve2d        2[0:[0:#1,1,1,1:L][1:#1,0.933,0,1:L]O:L][1:[0:#1,1,1,0:L][1:#1,0.565,0,0:L]O:L]O
+.TrailColor2                 curve2d        2[0:[0:#1,1,1,1:L][1:#1,0.933,0,1:L]O:L][1:[0:#1,1,1,0:L][1:#1,0.565,0,0:L]O:L]O
+.TrailColor3                 curve2d        2[0:[0:#1,1,1,1:L][1:#1,0.933,0,1:L]O:L][1:[0:#1,1,1,0:L][1:#1,0.565,0,0:L]O:L]O
+.TrailColor4                 curve2d        2[0:[0:#1,1,1,1:L][1:#1,0.933,0,1:L]O:L][1:[0:#1,1,1,0:L][1:#1,0.565,0,0:L]O:L]O
+.TrailVertex1                vec+range      (<-0.2,0.2,1,0>,0,0)
+.TrailVertex2                vec+range      (<-0.2,0.2,1,1>,0,0)
+.Trajectory                  vec+range      (<-1,1,0.5,0>,<-2,2,1,0>,<-1,1,0.5,0>)
+.XScale2D                    func:P         P(1)<0.7,1,0.1,0.33>
+.YScale2D                    func:P         P(1)<0.4,1.5,T(1),Y(1),Z(1),0.5>

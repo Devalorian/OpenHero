@@ -33,6 +33,13 @@ use viewer::*;
 /// character creator.
 pub const CREATED_LABEL: &str = "Your character";
 
+/// The longest step a cutscene takes in one frame, in seconds. The
+/// timeline and the actors' cutscene clips both step by it, so a long
+/// frame (an NPC dressed mid-scene) leaves them together: with the clips on
+/// the whole frame and the timeline on this, the Knight's arriving dropship
+/// ran ahead of its camera shots and was out of frame when they cut to it.
+pub const CUTSCENE_MAX_STEP: f32 = 0.1;
+
 /// Adds the resources the body systems read and write, and the systems.
 pub struct BodiesPlugin;
 
@@ -1335,8 +1342,8 @@ impl AreaLook {
     /// [`prefetch_look_materials`] can read before the look is built. A
     /// material's groups can wear different maps (a head's eyes are its
     /// second group), so each group's choice is named.
-    pub fn material_jobs(&self) -> Vec<(String, Option<viewer::materials::Dye>)> {
-        let mut jobs: Vec<(String, Option<viewer::materials::Dye>)> = Vec::new();
+    pub fn material_jobs(&self) -> Vec<MaterialJob> {
+        let mut jobs: Vec<MaterialJob> = Vec::new();
         for part in &self.outfit.parts {
             let is_hair_slot = part.slot == "hair"
                 || (part.slot == "facehair"
@@ -1353,6 +1360,11 @@ impl AreaLook {
                 self.dyes.get(&part.slot).copied()
             };
             let eye_dye = self.dyes.get("eyes").copied();
+            // The hair dye a hair slot's pieces are dressed with, as
+            // `outfit_assets` asks for them.
+            let hair = is_hair_slot
+                .then(|| self.dyes.get("hair").copied())
+                .flatten();
             for group in [None, Some(0), Some(1), Some(2), Some(3)] {
                 let Some(path) = viewer::appearance::chosen_material(
                     group,
@@ -1366,17 +1378,20 @@ impl AreaLook {
                 } else {
                     part_dye
                 };
-                if !jobs.iter().any(|(other, had)| other == path && *had == dye) {
-                    jobs.push((path.to_string(), dye));
+                if !jobs
+                    .iter()
+                    .any(|(other, had, had_hair)| other == path && *had == dye && *had_hair == hair)
+                {
+                    jobs.push((path.to_string(), dye, hair));
                 }
             }
         }
         for path in &self.weapon_materials {
             if !jobs
                 .iter()
-                .any(|(other, had)| other == path && had.is_none())
+                .any(|(other, had, hair)| other == path && had.is_none() && hair.is_none())
             {
-                jobs.push((path.clone(), None));
+                jobs.push((path.clone(), None, None));
             }
         }
         jobs
@@ -1519,7 +1534,7 @@ pub fn read_area_look(
 /// look is eight parts.
 pub fn prefetch_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
     library: &mut viewer::materials::Library,
 ) -> usize {
     let mut read = 0;
@@ -1530,12 +1545,20 @@ pub fn prefetch_look_materials(
     read
 }
 
+/// A material a look's dressing will ask for: its install path, the dye
+/// over it, and the hair dye a hair slot's pieces wear.
+pub type MaterialJob = (
+    String,
+    Option<viewer::materials::Dye>,
+    Option<viewer::materials::Dye>,
+);
+
 /// The decoding half of [`prefetch_look_materials`]: each worker thread's
 /// library of decoded maps and how many it read, for a library to absorb.
 /// No Bevy assets are touched, so it can run off the main thread.
 pub fn decode_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
 ) -> Vec<(swtor_world::materials::Library, usize)> {
     if jobs.is_empty() {
         return Vec::new();
@@ -1555,16 +1578,17 @@ pub fn decode_look_materials(
                 let mut read = 0;
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((path, dye)) = jobs.get(i) else {
+                    let Some((path, dye, hair)) = jobs.get(i) else {
                         break;
                     };
                     if mine
-                        .capped_maps_dyed(
+                        .capped_maps_dyed_hair(
                             install,
                             path,
                             viewer::materials::HEAD_MAX_SIDE,
                             swtor_world::materials::Maps::All,
                             *dye,
+                            *hair,
                         )
                         .is_some()
                     {
@@ -1947,6 +1971,60 @@ pub fn body_sets_building() -> bool {
 
 /// The body type of the look the player wears when it is the saved
 /// character (`character.look`); `None` for any other player choice.
+/// The saved character's look, read off the main thread with the colours
+/// [`dress_unit`] dresses it in, so a worker can decode its materials and
+/// paint its skin before the arrival asks for them.
+pub fn saved_player_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<AreaLook> {
+    let path = character_file().filter(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let appearance = fmt_swtor::appearance::parse(&text)
+        .ok()?
+        .appearance()
+        .ok()?;
+    Some(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: vec![],
+        weapons: Default::default(),
+        outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
+    })
+}
+
+/// A look's materials decoded, skins painted and images built on a worker:
+/// what [`dress_env_player`] takes before it dresses the player.
+#[derive(Default)]
+pub struct PlayerPrefetch {
+    pub libraries: Vec<swtor_world::materials::Library>,
+    pub images: Vec<((usize, bool), Image)>,
+    pub skins: Vec<viewer::materials::PreparedSkin>,
+}
+
+/// [`PlayerPrefetch`] for the saved character, on the calling (worker)
+/// thread; `None` without a saved character.
+pub fn prefetch_saved_player(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<PlayerPrefetch> {
+    let look = saved_player_look(install, catalog)?;
+    let libraries: Vec<_> = decode_look_materials(install, &look.material_jobs())
+        .into_iter()
+        .map(|(lib, _)| lib)
+        .collect();
+    let maps: Vec<_> = libraries.iter().flat_map(|lib| lib.maps()).collect();
+    Some(PlayerPrefetch {
+        images: viewer::materials::prebuild_images(&maps),
+        skins: prepare_look_skins(install, &look),
+        libraries,
+    })
+}
+
 pub fn saved_player_body_type(install: &tor_vfs::Install) -> Option<String> {
     let path = character_file().filter(|path| path.is_file())?;
     let text = std::fs::read_to_string(path).ok()?;
@@ -2400,6 +2478,7 @@ pub fn dress_env_player(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
+    prefetched: Option<PlayerPrefetch>,
 ) -> viewer::materials::Library {
     let from_env = match viewer::run_env::var("OPENHERO_PLAYER") {
         Ok(name) => {
@@ -2444,6 +2523,13 @@ pub fn dress_env_player(
     }
     let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
     library.track_upscale = true;
+    // The saved character's maps, skins and images, made on the loading
+    // screen's worker: dressing the player took about a second of the
+    // arrival's frame otherwise.
+    if let Some(prefetched) = prefetched {
+        library.absorb_with_images(prefetched.libraries, prefetched.images);
+        library.add_prepared(prefetched.skins);
+    }
     let mut active = None;
     if let Some(name) = &from_env
         && let Some(entity) = dress_player(
@@ -3789,7 +3875,18 @@ pub fn attach_drivers(
     if *DRIVER_OFF.get_or_init(|| std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0")) {
         return;
     }
-    for (entity, body, sim) in &bodies {
+    // An area's arrival brings every body at once, and the first body of a
+    // type reads its clips: 1.2 s in one frame on Tython. The bodies are
+    // given drivers over several frames instead, the player first, stopping
+    // once a frame has spent its share.
+    const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    let started = std::time::Instant::now();
+    let mut order: Vec<_> = bodies.iter().collect();
+    order.sort_by_key(|(_, _, sim)| sim.0 != PLAYER);
+    for (entity, body, sim) in order {
+        if started.elapsed() > FRAME_BUDGET {
+            break;
+        }
         // Humanoid folders end in `new` (`bfnnew`). A creature's or droid's
         // folder names its combat clips `cb_ready_<n>` and `cb_attack_<n>`,
         // and it fights with no weapon. Other bodies (the protocol droid,
@@ -4523,8 +4620,9 @@ pub fn animate_skinned_bodies(
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }
-        // Step any active cutscene posture, outgoing crossfade, and gesture.
-        body.cutscene_anim.step(dt);
+        // Step any active cutscene posture, outgoing crossfade, and gesture,
+        // on the cutscene timeline's own clock.
+        body.cutscene_anim.step(dt.min(CUTSCENE_MAX_STEP));
         let weights = body.weights;
         let speaks = keys.is_some()
             && match speaker {

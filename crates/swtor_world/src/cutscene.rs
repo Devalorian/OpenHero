@@ -892,6 +892,16 @@ pub enum CutsceneEvent {
         to_black: bool,
         seconds: f32,
     },
+    /// A full-screen interface overlay fading in or out (`Fade to Overlay`,
+    /// `Fade from Overlay`): `screen` is the name the conversation gives
+    /// (`Security_Cam_Cinematic`), `overlay` what the install's tables make
+    /// of it, `None` when they name no such screen.
+    Overlay {
+        screen: String,
+        overlay: Option<crate::overlays::OverlayScreen>,
+        on: bool,
+        seconds: f32,
+    },
     PlayMusic {
         cue: String,
     },
@@ -1140,6 +1150,8 @@ pub struct Director {
     /// The game's conversation camera table, which frames `auto.<TYPE>`
     /// shots. Without it the hand-tuned `auto_camera_shot` frames them.
     pub camera_table: Option<crate::camera_table::CameraTable>,
+    /// The install's full-screen overlays (`Fade to Overlay`), by screen name.
+    pub overlays: crate::overlays::OverlayTable,
     /// The player's and the primary NPC's head heights above their feet, as
     /// the viewer measures them on the live bodies.
     pub player_head_height: Option<f32>,
@@ -1230,6 +1242,7 @@ impl Director {
             primary_npc_fqn,
         );
         director.camera_table = camera_table;
+        director.overlays = crate::overlays::OverlayTable::load(catalog, install);
         for sg in &conversation.stage_groups {
             for (npc, _) in &sg.npcs {
                 if let Some(name) = catalog.name_by_id(install, *npc) {
@@ -1383,11 +1396,36 @@ impl Director {
             cast,
             primary_npc_fqn,
             camera_table: None,
+            overlays: crate::overlays::OverlayTable::default(),
             player_head_height: None,
             npc_head_height: None,
             camera_anchor_drop: 0.0,
             ots_side_scale: 1.0,
         }
+    }
+
+    /// Every overlay `conversation`'s timelines can fade to (`Fade to
+    /// Overlay`), once each, in the order they first appear: what the HUD's
+    /// overlay window loads as the conversation begins.
+    pub fn overlays_used(
+        &self,
+        conversation: &Conversation,
+    ) -> Vec<crate::overlays::OverlayScreen> {
+        let mut out: Vec<crate::overlays::OverlayScreen> = Vec::new();
+        let actions = conversation
+            .nodes
+            .iter()
+            .flat_map(|n| &n.timelines)
+            .flat_map(|t| &t.keyframes)
+            .flat_map(|k| &k.actions);
+        for action in actions.filter(|a| a.kind == "Fade to Overlay") {
+            if let Some(screen) = self.overlays.screen(&overlay_screen_name(&action.params))
+                && !out.iter().any(|o| o.kind == screen.kind)
+            {
+                out.push(screen.clone());
+            }
+        }
+        out
     }
 
     pub fn stage(&self, fqn: &str) -> Option<&WorldStage> {
@@ -1706,6 +1744,15 @@ impl Director {
                         self.fade.start(to_black, 0.0);
                         events.push(CutsceneEvent::Fade {
                             to_black,
+                            seconds: 0.0,
+                        });
+                    }
+                    "Fade to Overlay" | "Fade from Overlay" => {
+                        let screen = overlay_screen_name(&action.params);
+                        events.push(CutsceneEvent::Overlay {
+                            overlay: self.overlays.screen(&screen).cloned(),
+                            screen,
+                            on: action.kind == "Fade to Overlay",
                             seconds: 0.0,
                         });
                     }
@@ -2247,6 +2294,15 @@ impl Director {
                 intensity: 0.0,
                 duration: 0.0,
             }),
+            "Fade to Overlay" | "Fade from Overlay" => {
+                let screen = overlay_screen_name(&action.params);
+                Some(CutsceneEvent::Overlay {
+                    overlay: self.overlays.screen(&screen).cloned(),
+                    screen,
+                    on: action.kind == "Fade to Overlay",
+                    seconds: parse_fade_seconds(&action.arg),
+                })
+            }
             "Fade to Color" | "Fade from Color" => {
                 let to_black = action.kind == "Fade to Color";
                 let seconds = parse_fade_seconds(&action.arg);
@@ -2395,6 +2451,17 @@ fn css_pair(action: &TimelineAction, key: &str) -> Option<[f32; 2]> {
 fn css_triple(action: &TimelineAction, key: &str) -> Option<[f32; 3]> {
     let v = css_values(action, key)?;
     (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+}
+
+/// The overlay screen a `Fade to Overlay` names: its parameters hold the
+/// bare name (`Valkorion_Cinematic`), with or without a trailing `;`.
+fn overlay_screen_name(params: &str) -> String {
+    params
+        .split(';')
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .map(|p| p.rsplit('=').next().unwrap_or(p).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn parse_fade_seconds(arg: &str) -> f32 {
@@ -3628,6 +3695,84 @@ mod tests {
             Some("mv_pistol_threaten_walk_enter")
         );
         assert_eq!(weapon_role_clip("Test", Weapon::Saber), None);
+    }
+
+    #[test]
+    fn a_conversation_preloads_each_overlay_it_fades_to_once() {
+        let mut dir = plain_director(None);
+        let screen = |kind, swf: &str| crate::overlays::OverlayScreen {
+            kind,
+            swf: swf.into(),
+            cinematic: true,
+            priority: 0,
+        };
+        dir.overlays = crate::overlays::OverlayTable::from_screens([
+            (
+                "Valkorion_Cinematic".to_string(),
+                screen(14, "valkorian_cinematic_weak"),
+            ),
+            (
+                "Security_Cam_Cinematic".to_string(),
+                screen(7, "securitycam"),
+            ),
+        ]);
+        let cnv = Conversation {
+            nodes: vec![
+                one_node(
+                    1,
+                    None,
+                    vec![act("Fade to Overlay", "3.00", 0, "Valkorion_Cinematic")],
+                ),
+                one_node(
+                    2,
+                    None,
+                    vec![act(
+                        "Fade from Overlay",
+                        "Instant",
+                        0,
+                        "Valkorion_Cinematic;",
+                    )],
+                ),
+                one_node(
+                    3,
+                    None,
+                    vec![
+                        act("Fade to Overlay", "1.50", 0, "Valkorion_Cinematic"),
+                        act("Fade to Overlay", "1.00", 0, "Security_Cam_Cinematic;"),
+                        act("Fade to Overlay", "1.00", 0, "No_Such_Screen"),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let kinds: Vec<i64> = dir.overlays_used(&cnv).iter().map(|o| o.kind).collect();
+        assert_eq!(kinds, vec![14, 7]);
+    }
+
+    #[test]
+    fn fade_to_overlay_names_its_screen_and_fade_time() {
+        let mut dir = plain_director(None);
+        let on = dir.apply_action(&act("Fade to Overlay", "3.00", 0, "Valkorion_Cinematic"));
+        assert_eq!(
+            on,
+            Some(CutsceneEvent::Overlay {
+                screen: "Valkorion_Cinematic".into(),
+                overlay: None,
+                on: true,
+                seconds: 3.0,
+            })
+        );
+        let off = dir.apply_action(&act(
+            "Fade from Overlay",
+            "Instant",
+            0,
+            "Valkorion_Cinematic;",
+        ));
+        assert!(matches!(
+            off,
+            Some(CutsceneEvent::Overlay { on: false, seconds, ref screen, .. })
+                if seconds == 0.0 && screen == "Valkorion_Cinematic"
+        ));
     }
 
     #[test]

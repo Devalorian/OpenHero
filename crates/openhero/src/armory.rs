@@ -807,6 +807,13 @@ pub(crate) fn start_spawner_walk(
             Vec3::from(arrival) * viewer::model::GR2_TO_METRES,
         );
     }
+    // The area's models and meshes, on a worker of their own.
+    {
+        let (parsed, catalog, install) = (parsed.clone(), catalog.clone(), install.clone());
+        let task = bevy::tasks::AsyncComputeTaskPool::get()
+            .spawn(async move { build_area_geometry(&parsed, &catalog, &install) });
+        commands.insert_resource(AreaGeometryBuild(task));
+    }
     let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         let started = std::time::Instant::now();
         let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
@@ -850,6 +857,8 @@ pub(crate) struct LookPrefetch {
     pub(crate) skins: Vec<viewer::materials::PreparedSkin>,
     /// The images for the libraries' maps, mips and all.
     pub(crate) images: Vec<((usize, bool), Image)>,
+    /// The saved character's materials, skins and images, for the player.
+    pub(crate) player: Option<viewer_bodies::PlayerPrefetch>,
 }
 
 #[derive(Resource)]
@@ -905,6 +914,7 @@ pub(crate) fn start_look_prefetch(
             .collect();
         let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
         let images = viewer::materials::prebuild_images(&maps);
+        let player = viewer_bodies::prefetch_saved_player(&install, &catalog);
         info!(
             "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
             looks.len(),
@@ -918,6 +928,7 @@ pub(crate) fn start_look_prefetch(
             jobs: jobs.len(),
             skins,
             images,
+            player,
         }
     });
     commands.insert_resource(LookPrefetchBuild(task));
@@ -939,6 +950,125 @@ pub(crate) fn finish_spawner_walk(mut commands: Commands, build: Option<ResMut<S
     if let Some(walk) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
         commands.insert_resource(walk);
         commands.remove_resource::<SpawnerWalkBuild>();
+    }
+}
+
+/// An area's own models: the area, its placements, and the problems met.
+pub(crate) type AreaModels = (
+    fmt_swtor::area::Area,
+    Vec<viewer::model::Placed>,
+    Vec<String>,
+);
+
+/// The area's own models and its placeables' models, read, and every unique
+/// model's meshes built (tangents and all), on a worker during the loading
+/// screen. `show_area` takes them instead of building them in the arrival's
+/// frame, which no frame then waits on.
+#[derive(Resource, Default)]
+pub(crate) struct AreaGeometry {
+    pub(crate) area_id: String,
+    pub(crate) models: Option<Result<AreaModels, String>>,
+    pub(crate) placeables: Option<(Vec<viewer::model::Placed>, Vec<String>)>,
+    /// Each unique model's meshes, by the model's address.
+    pub(crate) submeshes: std::collections::HashMap<usize, Vec<viewer::model::ModelMesh>>,
+    /// The area's spawners and its placeables' records, read here so the
+    /// arrival's frame does not read them again.
+    pub(crate) spawners: Option<Vec<viewer::model::Spawner>>,
+    pub(crate) infos: Option<Vec<swtor_world::placeables::PlaceableInfo>>,
+    /// The area's `.hms` terrain tiles, decoded.
+    pub(crate) terrain: Option<TerrainTiles>,
+}
+
+/// What `swtor_world::terrain::area_tiles_from` reads.
+pub(crate) type TerrainTiles = Result<
+    (
+        fmt_swtor::area::Area,
+        Vec<swtor_world::terrain::PlacedTile>,
+        Vec<String>,
+    ),
+    String,
+>;
+
+#[derive(Resource)]
+pub(crate) struct AreaGeometryBuild(pub(crate) bevy::tasks::Task<AreaGeometry>);
+
+fn build_area_geometry(
+    parsed: &swtor_world::areas::ParsedArea,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+) -> AreaGeometry {
+    let started = std::time::Instant::now();
+    let models = swtor_world::areas::area_models_from(install, parsed);
+    let spawners = swtor_world::spawners::area_spawners_from(parsed).1;
+    let source = swtor_world::catalog::InstallSource { catalog, install };
+    let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
+    let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
+    let terrain = swtor_world::terrain::area_tiles_from(parsed);
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
+        .as_ref()
+        .map(|(_, placed, _)| placed.iter())
+        .into_iter()
+        .flatten()
+        .chain(placeables.0.iter())
+        .filter(|p| seen.insert(std::sync::Arc::as_ptr(&p.model) as usize))
+        .map(|p| p.model.clone())
+        .collect();
+    // Half the cores: the spawner walk, the looks and the loading screen
+    // itself run beside it, and taking every core made the loading screen's
+    // own frames slow.
+    let workers = std::thread::available_parallelism()
+        .map(|p| (p.get() / 2).max(1))
+        .unwrap_or(2)
+        .min(unique.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let submeshes = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(model) = unique.get(i) else { break };
+                        out.push((
+                            std::sync::Arc::as_ptr(model) as usize,
+                            viewer::model::submeshes(model),
+                        ));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    info!(
+        "perf: area geometry ({} placeables, {} unique models) read and built in {:.0} ms on a worker",
+        placeables.0.len(),
+        unique.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    AreaGeometry {
+        area_id: parsed.area_id.clone(),
+        models: Some(models),
+        placeables: Some(placeables),
+        submeshes,
+        spawners: Some(spawners),
+        infos: Some(infos),
+        terrain: Some(terrain),
+    }
+}
+
+pub(crate) fn finish_area_geometry(
+    mut commands: Commands,
+    build: Option<ResMut<AreaGeometryBuild>>,
+) {
+    let Some(mut build) = build else { return };
+    if let Some(done) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(done);
+        commands.remove_resource::<AreaGeometryBuild>();
     }
 }
 
@@ -1675,28 +1805,28 @@ pub(crate) fn ability_clips_and_fx(
             } else {
                 (&mut fx_use, &mut seen_use)
             };
-            let Some(mut resolved) =
-                swtor_world::fx::resolve(install, &fx.fx, on_hit).or_else(|| {
-                    fx.projectile_speed.map(|spd| {
-                        swtor_world::fx::resolve_projectile_fallback(
-                            &fx.fx,
-                            fx.caster_bone
-                                .as_deref()
-                                .or_else(|| role_default_bone(fx.fx_caster_role))
-                                .unwrap_or("fx_muzzle"),
-                            fx.target_bone
-                                .as_deref()
-                                .or_else(|| role_default_bone(fx.fx_target_role))
-                                .unwrap_or("vfx_aim01"),
-                            spd,
-                            fx.projectile_arc.unwrap_or(0.0),
-                        )
-                    })
+            let Some(mut resolved) = swtor_world::fx::resolve_with_params(
+                install, &fx.fx, on_hit, &fx.params,
+            )
+            .or_else(|| {
+                fx.projectile_speed.map(|spd| {
+                    swtor_world::fx::resolve_projectile_fallback(
+                        &fx.fx,
+                        fx.caster_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_caster_role))
+                            .unwrap_or("fx_muzzle"),
+                        fx.target_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_target_role))
+                            .unwrap_or("vfx_aim01"),
+                        spd,
+                        fx.projectile_arc.unwrap_or(0.0),
+                    )
                 })
-            else {
+            }) else {
                 continue;
             };
-            resolved.apply_params(&fx.params);
             resolved.is_looping = fx.is_looping;
             if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01).or_else(|| {
                 (!resolved.arcs.is_empty())

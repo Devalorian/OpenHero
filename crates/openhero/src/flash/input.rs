@@ -62,6 +62,48 @@ pub(super) fn pointer(
         }
         overlay.last_dialog_active = talk_active;
     }
+    // A conversation's overlays load as it begins: once the HUD has heard
+    // `onConversationStart`, the overlay window is told every overlay the
+    // conversation can fade to, `initializeOverlayWindow(count, types...,
+    // count, movies...)`, and loads them one after another, so the first
+    // `Fade to Overlay` finds its movie ready.
+    let preload = std::mem::take(&mut game.overlay_preload);
+    if !preload.is_empty() {
+        let count = Value::Number(preload.len() as f64);
+        let mut args = vec![count.clone()];
+        args.extend(preload.iter().map(|o| Value::Number(o.kind as f64)));
+        args.push(count);
+        args.extend(preload.iter().map(|o| Value::String(o.swf.clone())));
+        overlay.thread.invoke("initializeOverlayWindow", args);
+    }
+    // Each `Fade to Overlay` then turns its overlay on, `onOverlayWindowEnabled
+    // (type, priority, cinematic, fade time, movie)`, with the screen's own
+    // priority and cinematic flag; `Fade from Overlay` turns it off,
+    // `onOverlayWindowDisabled(type, fade time, callback)`.
+    for request in std::mem::take(&mut game.overlay_requests) {
+        let o = &request.overlay;
+        if request.on {
+            overlay.thread.invoke(
+                "onOverlayWindowEnabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(o.priority as f64),
+                    Value::Bool(o.cinematic),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::String(o.swf.clone()),
+                ],
+            );
+        } else {
+            overlay.thread.invoke(
+                "onOverlayWindowDisabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::Bool(false),
+                ],
+            );
+        }
+    }
     if overlay.hotkeys_dirty || game.flash_prefs_open || game.menu.open {
         overlay.hotkeys_dirty = false;
         let hotkeys = build_hotkeys(&game);
