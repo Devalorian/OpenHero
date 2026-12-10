@@ -225,9 +225,17 @@ Bindings target 56 different fields in all. Replacing `apply_params` needs a fie
 - A melee socket with no value falls back to `rightweapon`, and a ranged socket falls back to `fx_muzzle`. These are guesses.
 - A ranged weapon's color is passed as an empty value, because OpenHero does not model blaster colors. (Inferred to match a weapon with no color crystal.) Three blaster bolt effects hold only one variant for each color, so they play no bolt with this value.
 
-### L3. Sounds ignore their own start triggers
+### L3. Sounds start on their own triggers (fixed)
 
-The sound block in `step_fx_instances` starts every sound of an effect on the first frame. It ignores each sound's `_fxWhenToStart`, `_fxStartFxName` and start delay trigger. The lightsaber effect therefore plays its deactivate sound when the blade turns on. The start conditions are now checked here.
+The sound block in `step_fx_instances` used to start every sound of an effect on the first frame. It ignored each sound's `_fxWhenToStart`, `_fxStartFxName` and start delay, so the lightsaber effect played its deactivate sound when the blade turned on.
+
+A sound now goes through the same event queue as every other node. It starts when its own trigger fires for the node named by `_fxStartFxName`, after its own `_fxStartDelay`, and its start conditions are checked first. When the effect ends or is cancelled, it stops only the sounds it actually started.
+
+Counted over the 22,595 effect files: 19,000 sound entries in 9,174 files. 18,560 start on `ONFXSTART`, 131 on `ONFXSTOP`, 20 on `ONTARGETINGCOMPLETE`, 16 on `ONTARGETACHIEVED`, 2 on `ONFXTICK` and 2 on `ONFXTIMEOUT`. 271 say `NEVER` and are dropped when the file is read. 2,857 sounds start later than their trigger, and the longest delay is 120 seconds.
+
+18,401 `_fxStartFxName` values name a node that exists in the same effect. The other 599, in 433 files, name no node, so those sounds never start. The client can only fire a trigger from a node that starts, so it has the same result.
+
+Stop triggers are not implemented yet. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. A sound keeps playing until the effect ends, whichever stop trigger it carries.
 
 ### L4. `build_debris_picks` picks one random model
 

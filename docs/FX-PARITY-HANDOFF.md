@@ -101,12 +101,43 @@ The audit counts more entries per key because it counts every node, including th
 - The weapon color handler still recolors every emitter and model (audit item B4), and the lightsaber texture choice is still a guess (item L6).
 - `apply_bindings` reads node tables only inside the node lists. A master group's own table is not read.
 
+## The sound triggers (finished)
+
+A sound is now a node of the effect graph like any other. It starts when its own `_fxWhenToStart` fires for the node its `_fxStartFxName` names, waits its own `_fxStartDelay`, and checks its own start conditions first. The graph keeps the index of every sound it actually started, and the effect's end or cancellation stops those sounds and no others. Before this, the sound block started every sound of an effect on its first frame and ignored the triggers, so the lightsaber effect played its deactivate sound when the blade turned on.
+
+Counted over the 22,595 effect files, there are 19,000 sound entries in 9,174 files.
+
+| `_fxWhenToStart` | Sounds |
+| --- | --- |
+| `ONFXSTART` | 18,560 |
+| `ONFXSTOP` | 131 |
+| `ONTARGETINGCOMPLETE` | 20 |
+| `ONTARGETACHIEVED` | 16 |
+| `ONFXTICK` | 2 |
+| `ONFXTIMEOUT` | 2 |
+| `NEVER` | 271 (dropped when the file is read) |
+
+2,857 sounds start later than their trigger, and the longest delay is 120 seconds. 18,401 `_fxStartFxName` values name a node in the same effect. The other 599, in 433 files, name no node, so those sounds never start; the client can only fire a trigger from a node that starts, so it has the same result.
+
+Sound stop triggers are still not implemented. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. Until they are, a sound plays until its effect ends.
+
+The sound nodes' own tables also carry play-time bindings: 2,418 sound nodes read dynamic data, and their tables test `WEAPONHAND` (1,078 for `RIGHT`, 1,044 for `LEFT`) or bind `@audio`, `@audiostartdelay`, `@audiostopdelay` and `@fxVolume`. The `@audio` keys are written into `_fxResourceName` before parsing, so they already worked; the rest reach the fields their tables name.
+
+Traced with `fx_gate_trace`:
+
+- `abilities/jedi_consular/jc_forceslam_debris_cast_01`: three sounds on `m_RockChunk`, `g_Wake` and `e_ChunkMetalDebris`. The first starts 0.60 seconds after its trigger.
+- `abilities/spy/sp_explosiveprobe_target`: four sounds, each waiting on `g_FlyOut Trail` or `g_FlyIn Trail`.
+- `abilities/sith_inquisitor/si_lightningdrain_bodyarcs`: one sound on `NewFxGroup`, still through its `@audio` binding.
+- The five effects traced for the binding rewrite (`all_dynamic_saber_crit_trail_01`, `all_dynamic_saber_crit_trail_fade_01`, `si_lightningdrain_bodyarcs`, `dynamic_standard_blaster_bolt`, `tr_full_auto_dynamic_muzzle_flash`) keep their node counts.
+
+The tool now prints a line for every sound with its trigger, source node and delay.
+
 ## Legacy code still in place
 
 These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 - L1 and L2 are replaced by the binding rewrite above. The remaining guessed parts of L2 are the melee and ranged socket fallbacks, and the empty weapon color passed for a ranged weapon.
-- L3: all of an effect's sounds start on the first frame and ignore their own triggers.
+- L3 is done: a sound starts on its own trigger, source node and delay, as described above. Sound stop triggers remain unimplemented.
 - L4: `build_debris_picks` picks one random model when four or more share an attach point.
 - L5: the made-up durations and limits.
 - L6: the lightsaber color texture choice.
@@ -129,4 +160,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Fix the sound start triggers (audit item L3): a sound must start on its own `_fxWhenToStart` trigger, `_fxStartFxName` and start delay, instead of on the effect's first frame. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Check the armory's own sound path (audit item L7, `sfx::effect_sounds`) for double playback now that the effect graph starts each sound on its own trigger. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.

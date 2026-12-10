@@ -919,6 +919,8 @@ pub struct ResolvedSound {
     pub attach_target: AttachTarget,
     pub attach_bone: String,
     pub when_to_start: FxTrigger,
+    /// The node whose start or stop event this sound waits on (`_fxStartFxName`).
+    pub start_fx_name: String,
     pub start_delay: f32,
     pub volume: f32,
     pub is_3d: bool,
@@ -4491,6 +4493,7 @@ where
             attach_target: default_target,
             attach_bone: String::new(),
             when_to_start,
+            start_fx_name: s.start_fx_name.clone(),
             start_delay: s.start_delay,
             volume: s.volume.clamp(0.0, 20.0),
             is_3d: s.is_3d,
@@ -4638,6 +4641,36 @@ mod tests {
 
         // A key no node lists writes nothing.
         assert_eq!(fx.apply_runtime_binding("@fxScale", "2"), 0);
+    }
+
+    #[test]
+    fn sound_keeps_its_own_trigger_name_and_delay() {
+        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='_fx3DSoundList'>
+                <e><f name='_fxName'>sfx_on</f><f name='_fxResourceName'>Play_a,Stop_a</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>g_On</f><f name='_fxStartDelay'>0:00:00.250</f></e>
+                <e><f name='_fxName'>sfx_hit</f><f name='_fxResourceName'>Play_b</f><f name='_fxWhenToStart'>ONTARGETINGCOMPLETE</f><f name='_fxStartFxName'>d_Proj</f></e>
+                <e><f name='_fxName'>sfx_never</f><f name='_fxResourceName'>Play_c</f><f name='_fxWhenToStart'>NEVER</f></e>
+            </f>
+        </node></marshalData></nodeWClasses>"#;
+        let resolved = resolve_with("abilities/test/sound", |path| match path {
+            "/resources/art/fx/fxspec/abilities/test/sound.fxspec" => Some(fxspec_xml.to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        // A `NEVER` sound never starts, so it is dropped.
+        assert_eq!(resolved.sounds.len(), 2);
+        assert_eq!(resolved.sounds[0].when_to_start, FxTrigger::OnFxStart);
+        assert_eq!(resolved.sounds[0].start_fx_name, "g_On");
+        assert!((resolved.sounds[0].start_delay - 0.25).abs() < 1e-4);
+        assert_eq!(resolved.sounds[0].audio_start_event, "Play_a");
+        assert_eq!(resolved.sounds[0].audio_stop_event, "Stop_a");
+        assert_eq!(
+            resolved.sounds[1].when_to_start,
+            FxTrigger::OnTargetComplete
+        );
+        assert_eq!(resolved.sounds[1].start_fx_name, "d_Proj");
+        assert!(resolved.sounds[1].start_delay.abs() < 1e-6);
     }
 
     #[test]

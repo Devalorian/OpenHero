@@ -127,7 +127,22 @@ fn main() {
         nodes!(transformers, "transform");
         nodes!(arcs, "arc");
         nodes!(model_faders, "fader");
-        nodes!(sounds, "sound");
+        for n in &fx.sounds {
+            total += 1;
+            let starts = n.gate.passes(&fx.condition_values);
+            if starts {
+                started += 1;
+            }
+            println!(
+                "    {:5} sound     {:40} {:?} <- {:?} delay {:.2}s",
+                if starts { "START" } else { "skip" },
+                n.name,
+                n.when_to_start,
+                n.start_fx_name,
+                n.start_delay
+            );
+            row("sound", &n.name, &n.gate, &fx, &params);
+        }
         println!("  {started} of {total} nodes start\n");
     }
 }
