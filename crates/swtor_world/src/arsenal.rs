@@ -605,14 +605,50 @@ pub fn player_kit(
         .filter(|t| t.level <= i64::from(level))
         .collect();
     // What the character has at its level, passives and talents too: the
-    // effect records' `HasAbility` conditions switch effects on by it.
-    let known: std::sync::Arc<std::collections::BTreeSet<u64>> = std::sync::Arc::new(
-        read.iter()
-            .filter(|(_, e)| e.level.is_none_or(|l| l <= i64::from(level)))
-            .map(|(_, e)| e.id)
-            .chain(talents.iter().map(|t| t.id))
-            .collect(),
-    );
+    // effect records' `HasAbility` conditions switch effects on by it. Its
+    // discipline (`dis.<advanced>.<discipline>`) goes in too, for
+    // `IsDiscipline`, and the `cnd.*` conditionals it passes, for
+    // `PassesConditional`.
+    let mut known_set: std::collections::BTreeSet<u64> = read
+        .iter()
+        .filter(|(_, e)| e.level.is_none_or(|l| l <= i64::from(level)))
+        .map(|(_, e)| e.id)
+        .chain(talents.iter().map(|t| t.id))
+        .collect();
+    let discipline_id =
+        discipline.and_then(|key| source.id_by_name(&format!("dis.{}.{key}", kit.advanced)));
+    known_set.extend(discipline_id);
+    let conditionals: std::collections::BTreeSet<u64> = read
+        .iter()
+        .flat_map(|(a, _)| a.effect_records.iter())
+        .flat_map(|(_, _, r)| r.subs.iter())
+        .flat_map(|s| s.checks.iter())
+        .filter(|c| c.kind == fmt_swtor::gom::effect::COND_PASSES_CONDITIONAL)
+        .filter_map(|c| c.conditional)
+        .collect();
+    if !conditionals.is_empty() {
+        let ctx = crate::conditions::PlayerContext {
+            discipline_id,
+            level,
+            abilities: known_set.iter().copied().collect(),
+            ..Default::default()
+        };
+        for id in conditionals {
+            let passes = source.fields_by_id(id).ok().is_some_and(|f| {
+                let root = fmt_swtor::gom::known::ConditionRecord::from_fields(&f);
+                crate::conditions::evaluate_record(&root, &ctx, &mut |nested| {
+                    source
+                        .fields_by_id(nested)
+                        .ok()
+                        .map(|f| fmt_swtor::gom::known::ConditionRecord::from_fields(&f))
+                })
+            });
+            if passes {
+                known_set.insert(id);
+            }
+        }
+    }
+    let known: std::sync::Arc<std::collections::BTreeSet<u64>> = std::sync::Arc::new(known_set);
     for (a, _) in &mut read {
         a.known_abilities = known.clone();
     }

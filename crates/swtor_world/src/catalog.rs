@@ -176,6 +176,11 @@ pub trait PrototypeSource {
     fn fields_by_id(&self, id: u64) -> Result<Fields, String> {
         self.fields_and_name_by_id(id).map(|(_, fields)| fields)
     }
+
+    /// A record's id by its name, where the source can tell.
+    fn id_by_name(&self, _name: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The install's records through the catalog, for a reader that takes a
@@ -193,6 +198,10 @@ impl PrototypeSource for InstallSource<'_> {
 
     fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
         self.catalog.fields_and_name_by_id(self.install, id)
+    }
+
+    fn id_by_name(&self, name: &str) -> Option<u64> {
+        self.catalog.id_by_name(self.install, name)
     }
 }
 
