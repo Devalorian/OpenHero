@@ -58,12 +58,23 @@ fn enabled() -> bool {
     !viewer::run_env::var("OPENHERO_UPLOAD_STAGING").is_ok_and(|v| v.trim() == "0")
 }
 
-/// Bytes handed back a frame (`OPENHERO_UPLOAD_MB`, default 24 MB).
+/// Mesh bytes handed back a frame (`OPENHERO_UPLOAD_MB`, default 24 MB).
 fn byte_budget() -> usize {
-    viewer::run_env::var("OPENHERO_UPLOAD_MB")
+    megabytes("OPENHERO_UPLOAD_MB", 24)
+}
+
+/// Image bytes handed back a frame (`OPENHERO_UPLOAD_IMAGE_MB`, default
+/// 8 MB): an image costs the render world more a byte than a mesh (24 MB of
+/// them took 170 ms in one frame).
+fn image_budget() -> usize {
+    megabytes("OPENHERO_UPLOAD_IMAGE_MB", 8)
+}
+
+fn megabytes(var: &str, default: usize) -> usize {
+    viewer::run_env::var(var)
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(24)
+        .unwrap_or(default)
         .max(1)
         * 1024
         * 1024
@@ -159,9 +170,10 @@ pub(crate) fn drain_staged(
     staged.frames += 1;
     let budget = byte_budget();
     let mesh_budget = mesh_budget();
+    let image_budget = image_budget();
     let mut bytes = 0usize;
     // Images first: the materials that use them wait for every texture.
-    while bytes < budget {
+    while bytes < image_budget {
         let Some((id, image, size)) = staged.images.pop_front() else {
             break;
         };

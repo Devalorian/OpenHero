@@ -241,13 +241,13 @@ pub(crate) struct PendingAreaNpcs {
 }
 
 /// How long the arrival's build dresses NPCs in its own frame before
-/// leaving the rest to the streamer (`OPENHERO_ARRIVAL_DRESS_MS`, 30 ms).
+/// leaving the rest to the streamer (`OPENHERO_ARRIVAL_DRESS_MS`, 15 ms).
 fn arrival_dress_budget() -> std::time::Duration {
     std::time::Duration::from_millis(
         viewer::run_env::var("OPENHERO_ARRIVAL_DRESS_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(30),
+            .unwrap_or(15),
     )
 }
 
