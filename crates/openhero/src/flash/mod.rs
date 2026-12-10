@@ -12,6 +12,7 @@
 //! viewer's own.
 
 mod bevy_char_sheet;
+mod char_stats;
 mod commands;
 mod death_window;
 mod docks;
@@ -310,6 +311,8 @@ pub(crate) struct Overlay {
     pub(super) last_missions_hash: Option<u64>,
     /// Zero-alloc scalar key for `CharacterSheetInfo` formatting.
     pub(super) last_char_sheet_key: Option<(u32, String, String, i64, i64, i64, i64, i64, i64)>,
+    /// The origin last given as `getsOriginClassName` outside character select.
+    pub(super) last_origin_answer: Option<String>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     pub(super) drag_source: Option<(u32, u32)>,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.

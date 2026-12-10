@@ -419,6 +419,7 @@ pub(super) fn sync_panels(
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
     taxis: Option<Res<crate::taxi::Taxis>>,
     givers: Option<Res<crate::map_givers::MissionGivers>>,
+    armory: Option<Res<crate::armory::Armory>>,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
@@ -892,6 +893,16 @@ pub(super) fn sync_panels(
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
         let level = overlay.player_level.max(1);
+        // The sheet names the character's origin (a Jedi Knight fighting
+        // with a Sith Warrior kit is a Jedi Knight); the kit is its loadout.
+        let class = crate::charselect::origin_label().unwrap_or(loadout);
+        let name = crate::story::toon_name().unwrap_or_else(|| "Hero".to_string());
+        if !crate::charselect::active()
+            && overlay.last_origin_answer.as_deref() != Some(class)
+        {
+            overlay.last_origin_answer = Some(class.to_string());
+            flash_hud::set_answer("getsOriginClassName", Value::String(class.to_string()));
+        }
         inventory.ensure_seeded(
             loadout,
             level,
@@ -927,29 +938,52 @@ pub(super) fn sync_panels(
                 me.stats.bonus_damage,
                 me.stats.bonus_healing,
             ));
+            // SWTOR's four stat blocks and their tooltips, from the
+            // numbers the fight uses (`char_stats`).
+            let mut inputs = super::char_stats::Inputs::from_unit(me, level);
+            inputs.armour_rating = f64::from(total_armor);
+            if let Some(armory) = armory.as_deref() {
+                use swtor_world::combat::{Attacker, Kind};
+                let key = armory.keys.key(Attacker::Player);
+                let at = i64::from(level.clamp(1, 100));
+                inputs.standard_damage =
+                    armory.tables.at(Kind::Damage, key, at).map(|v| v as f64);
+                inputs.standard_healing =
+                    armory.tables.at(Kind::Healing, key, at).map(|v| v as f64);
+            }
+            let rated = super::char_stats::numbers(&inputs);
+            let [damage_tooltip, survivability_tooltip, support_tooltip, item_rating_tooltip] =
+                super::char_stats::tooltips(&inputs, avg_rating);
             let char_sheet = flash_hud::panels::CharacterSheetInfo {
-                level_tooltip: format!("Level {level} {loadout} ({discipline})"),
-                damage_tooltip: format!("Discipline: {discipline}"),
-                survivability_tooltip: format!(
-                    "Health: {} / {}  Armor: {}",
-                    me.hp / 100,
-                    me.max_hp / 100,
-                    total_armor
-                ),
-                support_tooltip: format!(
-                    "Resource: {} / {}",
-                    me.resource.current / 100,
-                    me.resource.max / 100
-                ),
-                item_rating_tooltip: format!("Class: {loadout}  Avg Item Rating: {avg_rating}"),
-                damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
-                survivability_stat: format!("{}", me.max_hp / 100),
-                support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
+                level_tooltip: format!("Level {level} {class} ({discipline})"),
+                damage_tooltip,
+                survivability_tooltip,
+                support_tooltip,
+                item_rating_tooltip,
+                damage_stat: super::char_stats::grouped(rated.damage),
+                survivability_stat: super::char_stats::grouped(rated.survivability),
+                support_stat: super::char_stats::grouped(rated.support),
                 item_rating_stat: format!("{avg_rating}"),
                 hide_helmet: inventory.hide_helmet,
                 unify_colors: inventory.unify_colors,
                 dark_side_corruption: inventory.dark_side_corruption,
             };
+            // The Details popup's rows: `as.VariablesPlayer`'s fields, then
+            // the invokes that mark its lists stale.
+            for (field, value) in super::char_stats::detail_fields(&inputs) {
+                overlay
+                    .thread
+                    .set_variable("as.VariablesPlayer", &format!("m_{field}"), value);
+                if field != "maxHealth" {
+                    let mut name = String::from("onChangedPlayer");
+                    let mut chars = field.chars();
+                    if let Some(first) = chars.next() {
+                        name.extend(first.to_uppercase());
+                        name.push_str(chars.as_str());
+                    }
+                    overlay.thread.invoke(&name, Vec::new());
+                }
+            }
             if overlay.last_char_sheet != char_sheet {
                 overlay.thread.set_char_sheet(char_sheet.clone());
                 overlay.last_char_sheet = char_sheet;
@@ -959,8 +993,8 @@ pub(super) fn sync_panels(
         if inventory.dirty {
             inventory.sync_character_sheet(
                 &overlay.thread,
-                "Hero",
-                loadout,
+                &name,
+                class,
                 level,
                 &overlay.last_char_sheet,
             );
@@ -1019,8 +1053,8 @@ pub(super) fn sync_panels(
                 .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
             inventory.sync_character_sheet(
                 &overlay.thread,
-                "Hero",
-                loadout,
+                &name,
+                class,
                 level,
                 &overlay.last_char_sheet,
             );
