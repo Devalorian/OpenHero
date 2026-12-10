@@ -66,7 +66,7 @@ pub(crate) struct PlayerInventory {
     seeded_with_catalog: bool,
     /// Starter gear icons resolved from the install, kept so a later re-seed
     /// does not read and parse the catalog again.
-    gear_icons: Option<GearIcons>,
+    pub(crate) gear_icons: Option<GearIcons>,
     /// Set whenever any slot or vanity flag changes so the HUD refreshes.
     pub dirty: bool,
 }
@@ -91,7 +91,7 @@ impl Default for PlayerInventory {
 /// Icon names the starter gear uses, resolved from the install's `itm.*`
 /// records.
 #[derive(Debug, Clone, Default)]
-struct GearIcons {
+pub(crate) struct GearIcons {
     saber: String,
     offhand: String,
     chest: String,
@@ -106,7 +106,7 @@ struct GearIcons {
 /// record, and the lightsaber fallback walks the weapon names until one has an
 /// icon, so the result is kept in `PlayerInventory::gear_icons` and resolved
 /// once per run.
-fn resolve_gear_icons(
+pub(crate) fn resolve_gear_icons(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
 ) -> GearIcons {

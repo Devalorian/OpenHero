@@ -1022,6 +1022,18 @@ pub(crate) struct AreaGeometry {
     pub(crate) infos: Option<Vec<swtor_world::placeables::PlaceableInfo>>,
     /// The area's `.hms` terrain tiles, decoded.
     pub(crate) terrain: Option<TerrainTiles>,
+    /// The terrain's material textures and layer arrays, decoded, when the
+    /// area has terrain.
+    pub(crate) terrain_pixels: Option<(
+        crate::area_stream::TerrainMaterialPixels,
+        Option<crate::area_stream::TerrainLayerPixels>,
+    )>,
+    /// The area's placed cutscene stages, read.
+    pub(crate) stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
+    /// The terrain tiles' meshes and splat weights, made.
+    pub(crate) terrain_built: Option<Vec<crate::area_stream::BuiltTile>>,
+    /// The placeables that travel a looping path, by where they stand.
+    pub(crate) loops: Option<Vec<([f32; 3], swtor_world::placeables::PathLoop)>>,
 }
 
 /// What `swtor_world::terrain::area_tiles_from` reads.
@@ -1048,7 +1060,28 @@ fn build_area_geometry(
     let source = swtor_world::catalog::InstallSource { catalog, install };
     let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
     let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
+    // Each placeable's record is read to find a looping path (0.1-0.2 s of
+    // the arrival's frame on Tython).
+    let loops = swtor_world::placeables::placeable_loops(&source, &spawners, &parsed.area.paths);
     let terrain = swtor_world::terrain::area_tiles_from(parsed);
+    let terrain_pixels = terrain
+        .as_ref()
+        .is_ok_and(|(_, tiles, _)| !tiles.is_empty())
+        .then(|| {
+            (
+                crate::area_stream::terrain_material_pixels(install, &parsed.area_id),
+                crate::area_stream::terrain_layer_pixels(install, &parsed.area_id),
+            )
+        });
+    let stages = swtor_world::cutscene::area_stages(install, &parsed.area_id);
+    // Half the cores, as the rest of this worker (the loading screen's own
+    // frames slowed with all of them).
+    let terrain_built = terrain.as_ref().ok().map(|(_, tiles, _)| {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
+        crate::area_stream::build_terrain_tiles(tiles, (workers / 2).max(1))
+    });
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
         .as_ref()
@@ -1103,6 +1136,10 @@ fn build_area_geometry(
         spawners: Some(spawners),
         infos: Some(infos),
         terrain: Some(terrain),
+        terrain_pixels,
+        stages: Some(stages),
+        terrain_built,
+        loops: Some(loops),
     }
 }
 
@@ -1156,6 +1193,7 @@ pub(crate) fn prepare_arm(
     catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
     loadout: usize,
     discipline: String,
+    player_level: Option<u8>,
 ) -> ArmPrep {
     let started = std::time::Instant::now();
     let mut log: Vec<String> = Vec::new();
@@ -1307,9 +1345,14 @@ pub(crate) fn prepare_arm(
         attitudes: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
-    // any options screen is opened.
-    let armed = armory.player_kit(&install, class, &discipline, armory.practice.level);
+    // any options screen is opened. An area arms the player at the
+    // character's own level (`arm`), so that kit is the one read when the
+    // loading screen says the level: read there, it was 0.7-1 s of the
+    // loading screen's frame.
+    let level = player_level.unwrap_or(armory.practice.level);
+    let armed = armory.player_kit(&install, class, &discipline, level);
     marks.mark("player kit");
+
     // Each ability's sounds, from its effect scripts. Reading the sound files
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
@@ -1400,11 +1443,11 @@ pub(crate) fn start_arm_build(
     let (install, catalog) = (install.0.clone(), catalog.0.clone());
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key().to_string();
+    let level = game.player_level;
     info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
-    commands
-        .insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
-            async move { prepare_arm(install, catalog, loadout, discipline) },
-        )));
+    commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
+        async move { prepare_arm(install, catalog, loadout, discipline, Some(level)) },
+    )));
 }
 
 /// Hands [`ArmBuild`]'s answer to [`arm`].
@@ -1460,7 +1503,7 @@ pub(crate) fn arm(
                 build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
             let loadout = game.menu.gameplay.loadout;
             let discipline = game.menu.gameplay.discipline_key().to_string();
-            prepare_arm(install, catalog, loadout, discipline)
+            prepare_arm(install, catalog, loadout, discipline, None)
         }
     };
     let ArmPrep {
@@ -2786,6 +2829,7 @@ pub(crate) fn spawn_enemy(
         &armory.practice,
     );
     let (level, max_hp, rank) = (fight.level, fight.max_hp, fight.rank);
+    let toughness = fight.toughness;
     let kit = fight.kit;
     if kit.bar.is_empty() {
         g.log.push(format!(
@@ -2977,6 +3021,7 @@ pub(crate) fn spawn_enemy(
     g.foe_records.insert(id, record.clone());
     g.foe_names.insert(id, foe_label(&record));
     g.foe_levels.insert(id, level);
+    g.foe_toughness.insert(id, toughness);
     g.log.push(format!(
         "spawned {} ({:?}, level {level}, {} health, {} abilities)",
         foe_label(&record),
@@ -3149,6 +3194,7 @@ pub(crate) fn arm_area_enemies(
                 g.foe_records.insert(id, record.clone());
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
+                g.foe_toughness.insert(id, spec.fight.toughness);
                 g.foe_respawns.insert(id, respawns);
                 g.foe_spawners.insert(
                     id,
@@ -3508,6 +3554,23 @@ pub(crate) fn arm_player(
     if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
         *i = kit.interrupt;
     }
+    // The passives the character has at this level, for good: the last
+    // kit's come off first.
+    let old: Vec<AbilityId> = g
+        .world
+        .auras_on(PLAYER)
+        .filter(|a| a.def.permanent())
+        .map(|a| a.def.id)
+        .collect();
+    for id in old {
+        g.world.remove_aura(PLAYER, id);
+    }
+    for passive in &kit.passives {
+        g.world.apply_aura(PLAYER, PLAYER, passive);
+    }
+    if let Ok(mut p) = crate::hud_bridge::PROC_ABILITIES.lock() {
+        *p = swtor_world::auras::proc_abilities(&kit);
+    }
     g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
@@ -3655,6 +3718,7 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
         }
         g.foe_records.insert(id, record.to_string());
         g.foe_levels.insert(id, fight.level);
+        g.foe_toughness.insert(id, fight.toughness);
     }
 }
 

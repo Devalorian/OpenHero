@@ -71,6 +71,9 @@ pub struct AuraDef {
     /// The effect record's own id (its name hashed as an ability's is), for
     /// its name and icon on the HUD and in the combat log.
     pub id: AbilityId,
+    /// The ability whose record it is: a `Dispel` or `HasEffect` naming an
+    /// ability means its effects.
+    pub from: AbilityId,
     /// Shown in the buff tray (true) or the debuff tray.
     pub positive: bool,
     /// Kept off the HUD (`SetHidden`): it still works.
@@ -98,6 +101,192 @@ pub struct AuraDef {
     /// Throws the wearer this far from its source, in cm, when applied
     /// (`effAction_BallisticImpulse`: Force Push).
     pub knockback: i32,
+    /// The wearer moves at this percentage of its speed when it is faster
+    /// than 100 (`ModifyMovementSpeed` above 100%: Nimble Master, sprints).
+    pub speed: Option<u32>,
+    /// Charges it starts with and can hold (`SetCharges`): procs that build
+    /// up, or are spent a charge at a time. It comes off at none left,
+    /// unless it keeps at zero (`SetPersistAtZeroCharge`).
+    pub charges: Option<(u32, u32)>,
+    pub persist_at_zero: bool,
+    /// What it shrugs off while it lasts (`GrantImmunity`).
+    pub immune: Immunity,
+    /// What it does when something happens to its wearer (its sub-effects
+    /// with triggers: procs, charges, clean-up when it ends).
+    pub reactions: Vec<Reaction>,
+    /// Abilities whose bar slots glow while it lasts (`SetEffectProcs`),
+    /// each once it holds at least that many charges (0: at once).
+    pub procs: Vec<(AbilityId, u32)>,
+    /// Its tags (`SetTags`, each a tag's hash): what a `Dispel`, a
+    /// `GrantImmunity` or a charge change by tag names.
+    pub tags: Vec<i64>,
+    /// Auras carrying any of these tags cannot go on its wearer while it
+    /// lasts (`GrantImmunity` by tag).
+    pub immune_tags: Vec<i64>,
+    /// Changes to abilities' numbers while it lasts (`ModifyMetaStat`):
+    /// talents and passives.
+    pub meta: Vec<MetaMod>,
+}
+
+/// How long a passive lasts: as long as its wearer has it.
+pub const PERMANENT: Ms = Ms::MAX / 4;
+
+/// What an aura makes its wearer immune to (`effAction_GrantImmunity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Immunity {
+    /// Stuns, roots, slows and knockbacks.
+    pub control: bool,
+    /// All damage.
+    pub damage: bool,
+}
+
+/// When an aura's reaction runs (`effTrigger_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// The wearer's attack or damage over time landed (`OnDamageDealt`).
+    DamageDealt,
+    /// The wearer took damage (`OnDamageTaken`).
+    DamageTaken,
+    /// The wearer avoided an attack: it missed, or was parried, deflected,
+    /// dodged or resisted (`OnDamageTaken` with those results).
+    Avoided,
+    /// The wearer healed someone (`OnHealingDealt`).
+    HealingDealt,
+    /// The wearer was healed (`OnHealingTaken`).
+    HealingTaken,
+    /// The wearer used an ability (`OnAbilityActivate`,
+    /// `OnAbilityPostActivate`).
+    AbilityUsed,
+    /// The aura comes off, however it ends (`OnPreRemove`).
+    Removed,
+    /// The aura ran its whole time (`OnTimerExpired`).
+    Expired,
+    /// The wearer went into, or out of, combat.
+    EnterCombat,
+    ExitCombat,
+    /// The wearer's attack killed something (`OnKill`).
+    Kill,
+    /// The aura gained, or lost, charges (`OnChargesIncreased`,
+    /// `OnChargesDecreased`).
+    ChargesUp,
+    ChargesDown,
+}
+
+/// Whom a reaction's check or deed is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whom {
+    /// The aura's wearer.
+    Wearer,
+    /// Who put the aura on (`effTargetOverride_Caster` of a debuff).
+    Source,
+    /// The other side of what happened: what the wearer hit, who hit it
+    /// (`TriggerTarget`, `TriggerCaster`).
+    Other,
+}
+
+/// A condition a reaction checks when it runs (`effCondition_*`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Check {
+    /// The hit or heal behind it was a critical.
+    Critical,
+    /// A roll under this many per mille (`RandomChance`).
+    Chance(u32),
+    /// `who` carries an aura of this record, or (negated) does not
+    /// (`HasEffect`, `NotHasEffect`).
+    Has {
+        who: Whom,
+        aura: AbilityId,
+        negated: bool,
+    },
+    /// The ability behind it is one of these.
+    Ability(Vec<AbilityId>),
+    /// The ability behind it carries one of these tags.
+    AbilityTag(Vec<i64>),
+    /// `who` carries an aura with one of these tags, or (negated) none.
+    HasTag {
+        who: Whom,
+        tags: Vec<i64>,
+        negated: bool,
+    },
+    /// The aura holds at least this many charges (`IfCharges`).
+    Charges(u32),
+    /// `who`'s health is under this many per mille of its maximum
+    /// (`IfHealth`).
+    HealthUnder { who: Whom, per_mille: i32 },
+    /// The other side is an enemy of the wearer (`IsEnemy`), or (false) a
+    /// friend (`IsFriend`).
+    Enemy(bool),
+}
+
+/// What a reaction does (its actions).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Deed {
+    /// Puts an aura on (`CallEffect` of a lasting record).
+    Apply(Box<AuraDef>),
+    /// Takes this aura itself off (`RemoveEffect`).
+    RemoveSelf,
+    /// Takes every aura of this record off (`Dispel` by ability or effect).
+    Remove(AbilityId),
+    /// Takes every aura with one of these tags off (`Dispel` by tag).
+    RemoveTagged(Vec<i64>),
+    /// Adds (or spends) charges (`ModifyCharges`): on this aura, or (tags
+    /// given) on the auras with one of these tags.
+    Charges { tags: Vec<i64>, n: i32 },
+    /// Moves an ability's cooldown on by this many ms; `None` finishes it
+    /// (`ModifyCooldown`, `ResetTimer`).
+    Cooldown(AbilityId, Option<i64>),
+    /// Restores this many per mille of the maximum health (`Heal`).
+    Heal(i32),
+    /// Restores (or spends) this much resource, in hundredths
+    /// (`RestoreForce`, `RestoreEnergy`, `RestoreActionPoints`).
+    Resource(Centi),
+    /// Strikes for this much (`SpellDamage`, `WeaponDamage` in a proc).
+    Damage(AuraTick),
+}
+
+/// One of an aura's reactions: when it runs, what it checks, whom its
+/// deeds go to and what they are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    pub on: On,
+    /// It fires at most once in this many ms (`effParam_RateLimitInterval`:
+    /// a proc's internal cooldown); 0 for no limit.
+    pub every: Ms,
+    pub checks: Vec<Check>,
+    pub to: Whom,
+    pub deeds: Vec<Deed>,
+}
+
+/// A change to abilities' numbers (`effAction_ModifyMetaStat`): to every
+/// ability, or to the ones listed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetaMod {
+    pub abilities: Vec<AbilityId>,
+    /// Or the abilities carrying one of these tags.
+    pub tags: Vec<i64>,
+    pub stat: MetaStat,
+    /// Per mille for shares, ms for times.
+    pub value: i32,
+}
+
+/// The ability numbers a talent changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaStat {
+    /// Damage it deals, per mille more.
+    Damage,
+    /// Healing it does, per mille more.
+    Healing,
+    /// Chance it criticals, per mille added.
+    Critical,
+    /// Its cooldown, ms (negative shorter).
+    Cooldown,
+    /// Its cost, per mille more (negative cheaper).
+    Cost,
+    /// Its cost, in hundredths of the resource more (negative cheaper): a
+    /// talent's "costs 1 less Focus".
+    CostFlat,
+    /// Its accuracy, per mille added.
+    Accuracy,
 }
 
 impl AuraDef {
@@ -105,6 +294,7 @@ impl AuraDef {
     pub fn new(id: AbilityId, duration: Ms) -> AuraDef {
         AuraDef {
             id,
+            from: id,
             positive: true,
             hidden: false,
             duration,
@@ -119,7 +309,21 @@ impl AuraDef {
             breaks_on_damage: false,
             resolve: false,
             knockback: 0,
+            speed: None,
+            charges: None,
+            persist_at_zero: false,
+            immune: Immunity::default(),
+            reactions: vec![],
+            procs: vec![],
+            tags: vec![],
+            immune_tags: vec![],
+            meta: vec![],
         }
+    }
+
+    /// Whether it lasts as long as its wearer has it (a passive).
+    pub fn permanent(&self) -> bool {
+        self.duration >= PERMANENT
     }
 }
 
@@ -144,6 +348,25 @@ pub struct Aura {
     pub absorb_left: Centi,
     /// Maximum health it added, taken away again when it ends.
     pub health_added: Centi,
+    /// Charges it holds now (`AuraDef::charges`).
+    pub charges: u32,
+    /// Taken off before its time (removed, broken, used up, cancelled),
+    /// rather than run out.
+    pub cut: bool,
+}
+
+impl Aura {
+    /// The number on its tray icon: its charges, or its stacks when it can
+    /// hold more than one; 0 shows none.
+    pub fn quantity(&self) -> u32 {
+        if self.def.charges.is_some() {
+            self.charges
+        } else if self.def.max_stacks > 1 {
+            self.stacks
+        } else {
+            0
+        }
+    }
 }
 
 /// Resolve, as SWTOR's server runs it (no client data; community
@@ -221,11 +444,28 @@ impl World {
         if cc && self.resolve_immune(on) {
             return;
         }
+        // An immunity keeps crowd control from anyone else off.
+        let control = cc || def.slow.is_some() || def.knockback > 0;
+        if control && by != on && self.immune(on).control {
+            return;
+        }
+        if !def.tags.is_empty()
+            && self
+                .auras_on(on)
+                .any(|a| a.def.immune_tags.iter().any(|t| def.tags.contains(t)))
+        {
+            return;
+        }
         // A boss shrugs off a stun, as `World::stun` has it.
         if def.stun && !u.staggerable {
             return;
         }
-        let ends = now + def.duration.max(crate::TICK);
+        let ends = if def.permanent() {
+            PERMANENT
+        } else {
+            now + def.duration.max(crate::TICK)
+        };
+        let initial_charges = def.charges.map_or(0, |(initial, _)| initial);
         let existing = self
             .auras
             .iter_mut()
@@ -238,6 +478,7 @@ impl World {
                 if let Some(ab) = def.absorb {
                     a.absorb_left = ab.amount;
                 }
+                a.charges = a.charges.max(initial_charges);
                 a.stacks
             }
             None => {
@@ -268,6 +509,8 @@ impl World {
                     next_tick: now + def.tick.map_or(Ms::MAX / 2, |t| t.every.max(crate::TICK)),
                     absorb_left: def.absorb.map_or(0, |a| a.amount),
                     health_added,
+                    charges: initial_charges,
+                    cut: false,
                 });
                 1
             }
@@ -333,11 +576,70 @@ impl World {
     pub fn remove_aura(&mut self, who: EntityId, id: AbilityId) {
         let now = self.now;
         for a in &mut self.auras {
-            if a.target == who && a.def.id == id && a.ends > now {
+            if a.target == who && (a.def.id == id || a.def.from == id) && a.ends > now {
                 a.ends = now;
+                a.cut = true;
             }
         }
         self.expire_auras(now);
+    }
+
+    /// The player takes one of their own buffs off (a right-click in the
+    /// buff tray): only a buff that shows, never a debuff or a passive.
+    pub fn cancel_aura(&mut self, who: EntityId, id: AbilityId) {
+        let cancellable = self
+            .auras_on(who)
+            .any(|a| a.def.id == id && a.def.positive && !a.def.hidden && !a.def.permanent());
+        if cancellable {
+            self.remove_aura(who, id);
+        }
+    }
+
+    /// What the auras on `who` make it immune to.
+    pub fn immune(&self, who: EntityId) -> Immunity {
+        let mut out = Immunity::default();
+        for a in self.auras_on(who) {
+            out.control |= a.def.immune.control;
+            out.damage |= a.def.immune.damage;
+        }
+        out
+    }
+
+    /// The sum of a talent's or passive's change to one of `ability`'s
+    /// numbers over the auras on `who` (`MetaMod`).
+    pub fn meta(&self, who: EntityId, ability: AbilityId, stat: MetaStat) -> i32 {
+        let tags: &[i64] = self.ability(ability).map_or(&[], |d| d.tags.as_slice());
+        self.auras_on(who)
+            .flat_map(|a| {
+                a.def
+                    .meta
+                    .iter()
+                    .filter(move |m| {
+                        m.stat == stat
+                            && if m.abilities.is_empty() && m.tags.is_empty() {
+                                true
+                            } else {
+                                m.abilities.contains(&ability)
+                                    || m.tags.iter().any(|t| tags.contains(t))
+                            }
+                    })
+                    .map(move |m| m.value * a.stacks.max(1) as i32)
+            })
+            .sum()
+    }
+
+    /// The abilities whose bar slots glow for `who` now (`SetEffectProcs`),
+    /// each with the aura that lights it.
+    pub fn proc_glows(&self, who: EntityId) -> Vec<(AbilityId, AbilityId)> {
+        let mut out = vec![];
+        for a in self.auras_on(who) {
+            for &(p, charges) in &a.def.procs {
+                if a.charges >= charges {
+                    out.push((a.def.id, p));
+                }
+            }
+        }
+        out
     }
 
     /// Damage and healing over time, then the auras that ran out.
@@ -397,7 +699,12 @@ impl World {
         self.periodics.push(inst);
     }
 
-    fn expire_auras(&mut self, now: Ms) {
+    /// Takes off the auras whose time is up now.
+    pub(crate) fn expire_now(&mut self) {
+        self.expire_auras(self.now);
+    }
+
+    pub(crate) fn expire_auras(&mut self, now: Ms) {
         if !self.auras.iter().any(|a| a.ends <= now) {
             return;
         }
@@ -429,6 +736,15 @@ impl World {
                 who: a.target,
                 aura: a.def.id,
             });
+            // What it does as it goes: its clean-up, or what it leaves when
+            // it runs its time.
+            if !a.def.reactions.is_empty() {
+                let ctx = crate::reaction::Ctx::default();
+                if !a.cut {
+                    self.react_aura(&a, On::Expired, ctx);
+                }
+                self.react_aura(&a, On::Removed, ctx);
+            }
         }
     }
 
@@ -441,6 +757,9 @@ impl World {
         amount: Centi,
         damage_type: DamageType,
     ) -> Centi {
+        if self.immune(on).damage {
+            return 0;
+        }
         let done = i64::from(1_000 + self.aura_stat(by, Stat::DamageDone)).max(0);
         let taken = i64::from(1_000 + self.aura_stat(on, Stat::DamageTaken)).max(0);
         let cut = i64::from(
@@ -478,6 +797,7 @@ impl World {
                 if a.absorb_left <= 0 {
                     spent.push(a.def.id);
                     a.ends = now;
+                    a.cut = true;
                 }
             }
             left -= take;
@@ -496,6 +816,7 @@ impl World {
         for a in &mut self.auras {
             if a.target == on && a.def.breaks_on_damage && a.ends > now {
                 a.ends = now;
+                a.cut = true;
                 any = true;
             }
         }
@@ -539,7 +860,16 @@ impl World {
         if self.rooted(who) {
             return 0;
         }
-        let base = u.speed_at(self.now);
+        let mut base = u.speed_at(self.now);
+        // The fastest speed buff, then the strongest slow.
+        if let Some(p) = self
+            .auras_on(who)
+            .filter_map(|a| a.def.speed)
+            .max()
+            .filter(|p| *p > 100)
+        {
+            base = base * p as i32 / 100;
+        }
         match self.aura_slow(who) {
             Some(p) => base.min(u.speed * p as i32 / 100),
             None => base,

@@ -129,6 +129,27 @@ fn display_amount(centi: i64) -> i64 {
     if centi <= 0 { 0 } else { (centi / 100).max(1) }
 }
 
+/// A hit's flytext: the amount (taken, with a minus), a star on a critical
+/// as SWTOR marks it, then a shield roll and what an absorb took.
+fn hit_label(pts: i64, incoming: bool, critical: bool, shielded: bool, absorbed: i64) -> String {
+    let mut label = if incoming {
+        format!("-{pts}")
+    } else {
+        pts.to_string()
+    };
+    if critical {
+        label.push('*');
+    }
+    if shielded {
+        label.push_str(" (Shielded)");
+    }
+    let absorbed = display_amount(absorbed);
+    if absorbed > 0 {
+        label.push_str(&format!(" ({absorbed} absorbed)"));
+    }
+    label
+}
+
 /// Convert a batch of `sim::Event` combat outcomes into `FlytextQueue` entries.
 pub(crate) fn ingest_combat_events(
     queue: &mut FlytextQueue,
@@ -144,6 +165,7 @@ pub(crate) fn ingest_combat_events(
                 amount,
                 critical,
                 shielded,
+                absorbed,
                 ..
             } => {
                 let pts = display_amount(amount);
@@ -161,17 +183,7 @@ pub(crate) fn ingest_combat_events(
                 } else {
                     FlytextKind::Damage
                 };
-                let mut label = if is_incoming {
-                    format!("-{pts}")
-                } else {
-                    pts.to_string()
-                };
-                if shielded {
-                    label.push_str(" (Shielded)");
-                }
-                if critical {
-                    label.push('!');
-                }
+                let label = hit_label(pts, is_incoming, critical, shielded, absorbed);
                 queue.spawn(label, kind, pos);
             }
             Event::Healed {
@@ -188,7 +200,7 @@ pub(crate) fn ingest_combat_events(
                     continue;
                 };
                 let label = if critical {
-                    format!("+{pts}!")
+                    format!("+{pts}*")
                 } else {
                     format!("+{pts}")
                 };
@@ -196,12 +208,12 @@ pub(crate) fn ingest_combat_events(
             }
             Event::Defended { on, .. } => {
                 if let Some(pos) = unit_pos(on) {
-                    queue.spawn("Deflected", FlytextKind::Mitigated, pos);
+                    queue.spawn("Deflect", FlytextKind::Mitigated, pos);
                 }
             }
             Event::Resisted { on, .. } => {
                 if let Some(pos) = unit_pos(on) {
-                    queue.spawn("Resisted", FlytextKind::Mitigated, pos);
+                    queue.spawn("Resist", FlytextKind::Mitigated, pos);
                 }
             }
             Event::Blocked { on, amount, .. } => {
@@ -334,6 +346,8 @@ pub(crate) fn update_flytext(
                 amount,
                 critical,
                 shielded,
+                absorbed,
+                ..
             } = *ev
                 && oracle
                     .as_ref()
@@ -351,17 +365,7 @@ pub(crate) fn update_flytext(
                     } else {
                         FlytextKind::Damage
                     };
-                    let mut label = if is_incoming {
-                        format!("-{pts}")
-                    } else {
-                        pts.to_string()
-                    };
-                    if shielded {
-                        label.push_str(" (Shielded)");
-                    }
-                    if critical {
-                        label.push('!');
-                    }
+                    let label = hit_label(pts, is_incoming, critical, shielded, absorbed);
                     state.pending_impacts.push(PendingImpactFlytext {
                         caster: by,
                         target: on,
@@ -510,6 +514,7 @@ mod tests {
                 amount: 12_500,
                 critical: false,
                 shielded: false,
+                absorbed: 0,
             },
             Event::Hit {
                 by: player,
@@ -518,6 +523,7 @@ mod tests {
                 amount: 25_000,
                 critical: true,
                 shielded: true,
+                absorbed: 0,
             },
             Event::Hit {
                 by: enemy,
@@ -526,6 +532,7 @@ mod tests {
                 amount: 8_000,
                 critical: false,
                 shielded: false,
+                absorbed: 0,
             },
             Event::Healed {
                 by: player,
@@ -579,11 +586,11 @@ mod tests {
             texts,
             vec![
                 "125",
-                "250 (Shielded)!",
+                "250* (Shielded)",
                 "-80",
-                "+150!",
-                "Deflected",
-                "Resisted",
+                "+150*",
+                "Deflect",
+                "Resist",
                 "30 (Blocked)",
                 "Interrupted!",
                 "Stunned",
@@ -609,6 +616,7 @@ mod tests {
                 amount: 0,
                 critical: false,
                 shielded: false,
+                absorbed: 0,
             },
             Event::Healed {
                 by: player,

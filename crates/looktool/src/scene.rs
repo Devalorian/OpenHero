@@ -478,6 +478,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
+            mips: Vec::new(),
         };
         let tinted = tinted(&map, [136, 115, 108]);
         // The average was (150, 120, 105), so the tint is a little darker; it
@@ -496,6 +497,7 @@ mod tests {
             width: 0,
             height: 0,
             rgba: vec![],
+            mips: Vec::new(),
         };
         assert_eq!(tinted(&map, [136, 115, 108]).rgba, Vec::<u8>::new());
     }

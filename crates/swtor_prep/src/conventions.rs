@@ -883,6 +883,8 @@ mod tests {
                     shot_type: None,
                     frames: vec!["NPC1".into()],
                     frames_refs: vec![],
+                    actor_scale: None,
+                    actor_action: None,
                     numbers: vec![],
                 },
                 fmt_swtor::stg::Mark {
@@ -896,6 +898,8 @@ mod tests {
                     shot_type: None,
                     frames: vec![],
                     frames_refs: vec![],
+                    actor_scale: None,
+                    actor_action: None,
                     numbers: vec![],
                 },
                 fmt_swtor::stg::Mark {
@@ -909,6 +913,8 @@ mod tests {
                     shot_type: None,
                     frames: vec![],
                     frames_refs: vec![],
+                    actor_scale: None,
+                    actor_action: None,
                     numbers: vec![],
                 },
             ],

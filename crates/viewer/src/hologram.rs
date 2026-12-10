@@ -52,10 +52,14 @@ pub type HologramMaterial = ExtendedMaterial<StandardMaterial, HologramMaterialE
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct HologramMaterialUniform {
     pub tint: Vec4,
-    /// Three-stop projector hue ramp (`xyz` = linear RGB, `w` = luminance stop position).
+    /// The `Holo` material's four projector hue stops, bright (`hue0`) to
+    /// dark (`hue3`), as gamma-space colours.
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    /// The scanline colour the bands add (`SetHologramScanlineColor`).
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -72,7 +76,9 @@ pub struct HologramMaterialExt {
     pub tint: Vec4,
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -83,16 +89,18 @@ pub struct HologramMaterialExt {
 
 impl Default for HologramMaterialExt {
     fn default() -> Self {
-        // SWTOR's default holocom palette (`projectorHue0`..`projectorHue3`),
-        // in the gamma-space values its `Holo` pixel shader takes: `hue0` is
-        // the bright end of the ramp, `hue3` the dark end. The post pass
-        // works in gamma space and converts once at the end, so these stay
-        // unconverted.
+        // SWTOR's default hologram colours (the renderer's
+        // `SetDefaultHologramColors`): four projector hue stops, `hue0` the
+        // bright end of the ramp and `hue3` the dark end, and a grey
+        // scanline colour. Gamma-space values, converted once in the shader.
+        // `tint` is the `Holo` material's `projectorColor`, white by default.
         Self {
-            tint: Vec4::new(0.203922, 0.627451, 0.792157, 1.0),
+            tint: Vec4::new(1.0, 1.0, 1.0, 1.0),
             projector_hue0: Vec4::new(0.129412, 0.937255, 0.976471, 1.0),
             projector_hue1: Vec4::new(0.203922, 0.627451, 0.792157, 1.0),
+            projector_hue2: Vec4::new(0.168627, 0.27451, 0.486275, 1.0),
             projector_hue3: Vec4::new(0.011765, 0.023529, 0.047059, 1.0),
+            scanline_color: Vec4::new(0.129412, 0.129412, 0.129412, 1.0),
             scanline_density: 110.0,
             scanline_speed: 6.0,
             rim_power: 2.2,
@@ -109,7 +117,9 @@ impl From<&HologramMaterialExt> for HologramMaterialUniform {
             tint: ext.tint,
             projector_hue0: ext.projector_hue0,
             projector_hue1: ext.projector_hue1,
+            projector_hue2: ext.projector_hue2,
             projector_hue3: ext.projector_hue3,
+            scanline_color: ext.scanline_color,
             scanline_density: ext.scanline_density,
             scanline_speed: ext.scanline_speed,
             rim_power: ext.rim_power,
@@ -129,7 +139,9 @@ pub struct HologramSettings {
     pub tint: Vec4,
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -145,7 +157,9 @@ impl Default for HologramSettings {
             tint: d.tint,
             projector_hue0: d.projector_hue0,
             projector_hue1: d.projector_hue1,
+            projector_hue2: d.projector_hue2,
             projector_hue3: d.projector_hue3,
+            scanline_color: d.scanline_color,
             scanline_density: d.scanline_density,
             scanline_speed: d.scanline_speed,
             rim_power: d.rim_power,
@@ -170,6 +184,7 @@ impl HologramSettings {
             1.0,
         );
         self.projector_hue1 = Vec4::new(c.red, c.green, c.blue, 1.0);
+        self.projector_hue2 = Vec4::new(c.red * 0.5, c.green * 0.5, c.blue * 0.6, 1.0);
         self.projector_hue3 = Vec4::new(c.red * 0.06, c.green * 0.06, c.blue * 0.06, 1.0);
     }
 
@@ -515,7 +530,9 @@ fn apply_hologram_mode(
                             tint: settings.tint,
                             projector_hue0: settings.projector_hue0,
                             projector_hue1: settings.projector_hue1,
+                            projector_hue2: settings.projector_hue2,
                             projector_hue3: settings.projector_hue3,
+                            scanline_color: settings.scanline_color,
                             scanline_density: settings.scanline_density,
                             scanline_speed: settings.scanline_speed,
                             rim_power: settings.rim_power,
@@ -632,7 +649,9 @@ fn sync_hologram_settings(
             mat.extension.tint = settings.tint;
             mat.extension.projector_hue0 = settings.projector_hue0;
             mat.extension.projector_hue1 = settings.projector_hue1;
+            mat.extension.projector_hue2 = settings.projector_hue2;
             mat.extension.projector_hue3 = settings.projector_hue3;
+            mat.extension.scanline_color = settings.scanline_color;
             mat.extension.scanline_density = settings.scanline_density;
             mat.extension.scanline_speed = settings.scanline_speed;
             mat.extension.rim_power = settings.rim_power;

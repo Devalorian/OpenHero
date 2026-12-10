@@ -276,10 +276,23 @@ impl WorldStage {
     /// Anchors an unplaced stage dynamically so its `NPC1` mark (or `PC1` if
     /// it has no `NPC1`) lands on `anchor_pose`.
     pub fn anchored_at(fqn: String, stage: stg::Stage, anchor_pose: ActorPose) -> Self {
-        let anchor_mark = stage
+        let anchor = stage
             .actor("NPC1")
             .or_else(|| stage.actor("PC1"))
-            .or_else(|| stage.actors().next());
+            .or_else(|| stage.actors().next())
+            .map(|m| m.name.clone());
+        Self::anchored_on(fqn, stage, anchor.as_deref(), anchor_pose)
+    }
+
+    /// Anchors an unplaced stage so its actor mark `mark_name` lands on
+    /// `anchor_pose`: a personal holocom stage stood on the player's `PC1`.
+    pub fn anchored_on(
+        fqn: String,
+        stage: stg::Stage,
+        mark_name: Option<&str>,
+        anchor_pose: ActorPose,
+    ) -> Self {
+        let anchor_mark = mark_name.and_then(|name| stage.actor(name));
         let Some(mark) = anchor_mark else {
             return Self {
                 fqn,
@@ -622,6 +635,17 @@ pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
         }
     };
     let lower = stem.to_ascii_lowercase();
+    // `holocall.talk_loop`, which a holocom stage's PC1 plays, is the
+    // humanoid folders' `as_holocom_talk_loop` (the holocom action state).
+    let group = action
+        .trim()
+        .rsplit('.')
+        .nth(1)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if group == "holocall" || group == "holocom" {
+        push(format!("as_holocom_{lower}"));
+    }
     push(lower.clone());
     // `_conversation._standing.movement.enters.enter` and `….exits.exit`
     // name the network's plain walk in and out, which every humanoid folder
@@ -1051,10 +1075,54 @@ impl FadeState {
     }
 }
 
+/// The personal holocom stage of an answered call (`stg.location.all.holo.
+/// personal_holo*`, picked by the player's body type from the holocom stage
+/// table): the player stands on `PC1` holding their holocom, and the caller is
+/// projected on `NPC1` at the mark's scale, a small hologram over the
+/// player's hand.
+#[derive(Debug, Clone)]
+pub struct PersonalHolocall {
+    /// The stage's name, as `stage()` finds it.
+    pub stage: String,
+    /// Who the call projects: the conversation's caller.
+    pub caller: ActorTarget,
+    /// Whether the player and caller have been stood on their marks.
+    pub placed: bool,
+    /// Where the caller is projected (the stage's `NPC1`) and at what size
+    /// (the mark's stand-in scale), held for the whole call.
+    pub caller_pose: Option<ActorPose>,
+    pub caller_scale: f32,
+}
+
+/// The effect conversations play on someone holding a lit holocom (Derrin
+/// Weller taking Benor Unaw's call in the Knight intro).
+pub const HOLOCOM_IN_HAND: &str = "abilities/all/all_holocom_loop_small";
+
+/// The personal holocom stage the client uses for a player of body type
+/// `body` (`bms`, `bfa`, ...): `cnvHolocomStageTablePrototype` maps each
+/// body type to `stg.location.all.holo.personal_holo_<body>`, and the plain
+/// `personal_holo` serves the rest (`bmn`).
+pub fn personal_holo_stage(body: &str) -> String {
+    match body.trim().to_ascii_lowercase().as_str() {
+        b @ ("bfa" | "bfb" | "bfn" | "bfs" | "bma" | "bms") => {
+            format!("stg.location.all.holo.personal_holo_{b}")
+        }
+        _ => "stg.location.all.holo.personal_holo".to_string(),
+    }
+}
+
 /// Runs a conversation's timed cutscene script: stages, actor placements,
 /// camera cuts, auto cameras, gestures, and fades.
 #[derive(Debug, Clone)]
 pub struct Director {
+    /// A personal holocom call's own stage: the player holds their holocom on
+    /// its `PC1` and the caller is projected, small, on its `NPC1`, whatever
+    /// marks the conversation's stage groups name.
+    pub holocall: Option<PersonalHolocall>,
+    /// The actors shown as holograms now: one set on a mark whose stand-in
+    /// is scaled (`bfa,0.1,...`, the small figure over a holocom) takes
+    /// the mark's size.
+    pub holograms: Vec<ActorTarget>,
     /// The record each stage group's NPC ids name (`npc.…`), so a group's
     /// default marks reach every actor it lists, not only the speaker.
     pub group_npcs: HashMap<u64, String>,
@@ -1318,6 +1386,8 @@ impl Director {
         primary_npc_fqn: Option<String>,
     ) -> Self {
         Self {
+            holocall: None,
+            holograms: Vec::new(),
             group_npcs: HashMap::new(),
             speaker_names: HashMap::new(),
             speaker_target: None,
@@ -1382,6 +1452,109 @@ impl Director {
         self.stages.get(&fqn.trim().to_ascii_lowercase())
     }
 
+    /// The scale an actor stands at on `stage`'s mark `mark`, from the
+    /// mark's stand-in spec, when it names one.
+    fn mark_scale(&self, stage: &str, mark: &str) -> Option<f32> {
+        self.stage(stage)?.stage.actor(mark)?.actor_scale
+    }
+
+    /// Records whether `target` is drawn as a hologram now.
+    fn set_hologram(&mut self, target: &ActorTarget, on: bool) {
+        self.holograms.retain(|t| t != target);
+        if on {
+            self.holograms.push(target.clone());
+        }
+    }
+
+    /// A hologram set on a mark whose stand-in is scaled takes the mark's
+    /// size: `Set Mark ...holocall.1_npc_bmn_holocall:NPC2` puts the caller,
+    /// a tenth of life size, over the holocom in the listener's hand.
+    fn hologram_mark_size(
+        &self,
+        action: &TimelineAction,
+        event: &CutsceneEvent,
+    ) -> Option<CutsceneEvent> {
+        if action.kind != "Set Mark" {
+            return None;
+        }
+        let CutsceneEvent::PlaceActor { target, .. } = event else {
+            return None;
+        };
+        if !self.holograms.contains(target) {
+            return None;
+        }
+        let (stage, mark) = action.arg.split_once(':')?;
+        let scale = self.mark_scale(stage, mark)?;
+        ((scale - 1.0).abs() > 1e-3).then(|| CutsceneEvent::ScaleActor {
+            target: target.clone(),
+            scale,
+        })
+    }
+
+    /// Plays an answered holocom call on the player's personal holocom stage:
+    /// the stage stands on the player (its `PC1` on their feet, facing as they
+    /// face) and the caller is projected on its `NPC1`, as SWTOR stages every
+    /// personal call whatever its conversation's own stage groups say.
+    pub fn stage_personal_holocall(&mut self, fqn: &str, stage: stg::Stage, caller: ActorTarget) {
+        let world = WorldStage::anchored_on(fqn.to_string(), stage, Some("PC1"), self.player_pose);
+        let caller_pose = world.actor_pose("NPC1");
+        if let Some(pose) = caller_pose {
+            self.npc_pose = pose;
+        }
+        let caller_scale = world
+            .stage
+            .actor("NPC1")
+            .and_then(|m| m.actor_scale)
+            .unwrap_or(1.0);
+        self.stages.insert(fqn.trim().to_ascii_lowercase(), world);
+        self.holocall = Some(PersonalHolocall {
+            stage: fqn.to_string(),
+            caller,
+            placed: false,
+            caller_pose,
+            caller_scale,
+        });
+    }
+
+    /// The personal holocom stage's shot for the active line: over the
+    /// player's shoulder at the caller's hologram (`CAM1`) while the caller
+    /// speaks, over the hologram at the player (`CAM2`) while they answer.
+    fn holocall_shot(&self) -> Option<(CameraShot, String)> {
+        let h = self.holocall.as_ref()?;
+        let stage = self.stage(&h.stage)?;
+        // The stage's camera whose subject (the first mark it frames) is the
+        // one speaking: `CAM1` frames PC1 over the caller's shoulder for the
+        // player's lines, `CAM10` frames the caller on NPC1 for theirs.
+        let subject = if self.speaker_is_player {
+            "PC1"
+        } else {
+            "NPC1"
+        };
+        let frames_subject = |m: &&stg::Mark| {
+            m.frames
+                .first()
+                .is_some_and(|f| f.eq_ignore_ascii_case(subject))
+        };
+        let cam = stage
+            .stage
+            .cameras()
+            .filter(frames_subject)
+            .min_by_key(|m| {
+                // The plainest shot first: over the shoulder, then by number.
+                let ots = m.shot_type.as_deref() == Some("OVER_THE_SHOULDER");
+                let n: u32 = m
+                    .name
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(u32::MAX);
+                (!ots, n)
+            })
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "CAM1".to_string());
+        let shot = stage.camera_shot(&cam)?;
+        Some((shot, format!("{}:{cam}", h.stage)))
+    }
+
     /// Starts a conversation node's timeline, applies its stage-group actor
     /// placements if changed, and immediately fires keyframes at `t = 0.0`.
     pub fn enter_node(
@@ -1406,7 +1579,80 @@ impl Director {
         // or returning to the group's defaults after an earlier node overrode
         // a mark (for example Node 239 placing the player on PC1 before Node
         // 142 returns to the group's default PC2).
-        if let Some(group_id) = node.stage_group
+        if let Some(h) = self.holocall.clone() {
+            // A personal holocom call: the player and the projected caller
+            // stand on the personal stage's marks for the whole call. The
+            // caller's mark, projection and size go out with every line, so
+            // a caller dressed after the call opened still takes them.
+            if let Some(stage) = self.stage(&h.stage) {
+                let pc = stage.actor_pose("PC1");
+                let npc = stage.actor_pose("NPC1");
+                // The player holds their holocom up while the call lasts.
+                let pc_action = stage
+                    .stage
+                    .actor("PC1")
+                    .and_then(|m| m.actor_action.clone());
+                let scale = stage
+                    .stage
+                    .actor("NPC1")
+                    .and_then(|m| m.actor_scale)
+                    .unwrap_or(1.0);
+                self.active_stage = Some(h.stage.clone());
+                if let Some(pose) = pc
+                    && !h.placed
+                {
+                    self.player_pose = pose;
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: ActorTarget::Player,
+                        pose,
+                    });
+                }
+                // The hand-held holocom itself, the effect the conversations
+                // put on whoever holds one (`all_holocom_loop_small`).
+                if !h.placed {
+                    events.push(CutsceneEvent::Effect {
+                        target: ActorTarget::Player,
+                        fx: HOLOCOM_IN_HAND.to_string(),
+                        stop: false,
+                    });
+                }
+                if let Some(action) = pc_action.filter(|_| !h.placed) {
+                    events.push(CutsceneEvent::PlayGesture {
+                        target: ActorTarget::Player,
+                        looping: clip_loops(&action),
+                        action,
+                        play: Playback::default(),
+                        queued: false,
+                    });
+                }
+                if let Some(pose) = npc {
+                    self.npc_pose = pose;
+                    if let ActorTarget::CastNpc(name) = &h.caller {
+                        self.cast_poses.insert(name.clone(), pose);
+                    }
+                    // Placed first: a placement sets the whole transform, so
+                    // the size goes on after it.
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: h.caller.clone(),
+                        pose,
+                    });
+                    events.push(CutsceneEvent::HologramMode {
+                        target: h.caller.clone(),
+                        enabled: true,
+                        ghost: false,
+                    });
+                    if (scale - 1.0).abs() > 1e-3 {
+                        events.push(CutsceneEvent::ScaleActor {
+                            target: h.caller.clone(),
+                            scale,
+                        });
+                    }
+                }
+                if let Some(h) = self.holocall.as_mut() {
+                    h.placed = true;
+                }
+            }
+        } else if let Some(group_id) = node.stage_group
             && (self.active_stage_group != Some(group_id) || self.mark_overridden)
         {
             self.active_stage_group = Some(group_id);
@@ -1447,9 +1693,6 @@ impl Director {
                         primary_placed = true;
                         self.npc_pose = pose;
                     }
-                    // A caller the group puts on a holocall (`Cell (Personal
-                    // Holocall)`) is seen as a hologram while it lasts; one
-                    // there in person is not.
                     // Its holocall role says how it is seen: in person, as
                     // a projected hologram at the role's size, or as a
                     // Force ghost.
@@ -1460,19 +1703,26 @@ impl Director {
                         enabled: hologram,
                         ghost: role.is_some_and(fmt_swtor::cnv::is_force_ghost_role),
                     });
-                    if hologram {
-                        let scale = role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale);
-                        if (scale - 1.0).abs() > 1e-3 {
-                            events.push(CutsceneEvent::ScaleActor {
-                                target: target.clone(),
-                                scale,
-                            });
-                        }
-                    }
+                    self.set_hologram(&target, hologram);
                     if let ActorTarget::CastNpc(name) = &target {
                         self.cast_poses.insert(name.clone(), pose);
                     }
-                    events.push(CutsceneEvent::PlaceActor { target, pose });
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: target.clone(),
+                        pose,
+                    });
+                    // Sized after the placement, which sets the whole
+                    // transform: the mark's own stand-in scale when it has
+                    // one (a caller on a holocom stage's `NPC2` is a tenth
+                    // of life size), else the role's.
+                    if hologram {
+                        let scale = self.mark_scale(&nm.stage, &nm.mark).unwrap_or_else(|| {
+                            role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale)
+                        });
+                        if (scale - 1.0).abs() > 1e-3 {
+                            events.push(CutsceneEvent::ScaleActor { target, scale });
+                        }
+                    }
                 }
             }
         }
@@ -1502,6 +1752,14 @@ impl Director {
         }
 
         events.extend(self.fire_due_keyframes());
+
+        // A personal holocom call is filmed with its own stage's cameras.
+        if node.line.is_some()
+            && let Some((shot, label)) = self.holocall_shot()
+        {
+            self.shot = Some(shot);
+            events.push(CutsceneEvent::Camera { shot, label });
+        }
 
         // If a spoken line has no camera cut yet, frame the speaker automatically.
         if self.shot.is_none() && node.line.is_some() {
@@ -1649,7 +1907,9 @@ impl Director {
                     events.push(ev);
                 }
                 if let Some(ev) = self.apply_action(action) {
+                    let sized = self.hologram_mark_size(action, &ev);
                     events.push(ev);
+                    events.extend(sized);
                 }
             }
         }
@@ -1836,6 +2096,21 @@ impl Director {
     }
 
     fn apply_action(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
+        // A personal holocom call keeps its own stage's cameras and marks: the
+        // conversation's camera cuts and marks belong to its in-person scenes.
+        if self.holocall.is_some()
+            && matches!(
+                action.kind.as_str(),
+                "Set Camera"
+                    | "Move Camera"
+                    | "Pan Camera"
+                    | "Blend Camera"
+                    | "Move Camera To Mark"
+                    | "Set Mark"
+            )
+        {
+            return None;
+        }
         match action.kind.as_str() {
             "Set Camera"
             | "Move Camera"
@@ -2165,6 +2440,7 @@ impl Director {
                 let enabled = action
                     .flag
                     .unwrap_or_else(|| action_bool(&action.arg, true));
+                self.set_hologram(&target, enabled);
                 Some(CutsceneEvent::HologramMode {
                     target,
                     enabled,
@@ -2329,6 +2605,8 @@ mod tests {
             shot_type: None,
             frames: vec![],
             frames_refs: vec![],
+            actor_scale: None,
+            actor_action: None,
             numbers: vec![],
         }
     }
@@ -2420,6 +2698,12 @@ mod tests {
         assert!(
             gesture_clip_candidates("_conversation._standing.head.look_right")
                 .contains(&"dl_look_right".to_string())
+        );
+        assert_eq!(
+            gesture_clip_candidates("holocall.talk_loop")
+                .first()
+                .map(String::as_str),
+            Some("as_holocom_talk_loop")
         );
     }
 
@@ -3266,6 +3550,223 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_personal_holocall_projects_the_caller_small_on_the_players_holocom() {
+        // `stg.location.all.holo.personal_holo`: PC1 at the origin facing
+        // 90 degrees, NPC1 1.5 m up at a tenth of life size, CAM1 over the
+        // player's shoulder at NPC1.
+        let mut npc1 = mark(
+            "NPC1",
+            Kind::Actor,
+            [0.011, 0.15, -0.0205],
+            Some([0.0, -102.283, 0.0]),
+            None,
+        );
+        npc1.actor_scale = Some(0.1);
+        let mut pc1 = mark(
+            "PC1",
+            Kind::Actor,
+            [-0.0018, 0.0, 0.0084],
+            Some([0.0, 90.098, 0.0]),
+            None,
+        );
+        pc1.actor_action = Some("holocall.talk_loop".into());
+        // CAM1 frames the player over the caller's shoulder; CAM10 frames
+        // the caller.
+        let mut cam1 = mark(
+            "CAM1",
+            Kind::Camera,
+            [-0.0455, 0.1596, -0.0737],
+            Some([1.0, 214.251, 0.0]),
+            Some(35.0),
+        );
+        cam1.frames = vec!["PC1".into(), "NPC1".into()];
+        cam1.shot_type = Some("OVER_THE_SHOULDER".into());
+        let mut cam10 = mark(
+            "CAM10",
+            Kind::Camera,
+            [-0.0179, 0.1577, -0.037],
+            Some([7.0, 232.0, 0.0]),
+            Some(30.0),
+        );
+        cam10.frames = vec!["NPC1".into(), "CC1".into()];
+        let stage = Stage {
+            marks: vec![cam1, cam10, npc1, pc1],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut dir = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [5.0, 0.0, 7.0],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [5.0, 0.0, 9.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let caller = ActorTarget::CastNpc("npc.tython.derrin_weller".into());
+        dir.stage_personal_holocall("stg.location.all.holo.personal_holo", stage, caller.clone());
+        // The conversation's own group and camera name another stage: a
+        // personal call keeps its own.
+        let cnv = Conversation {
+            stage_groups: vec![StageGroup {
+                id: 1,
+                player: Some(StageMarkRef {
+                    stage: "stg.elsewhere".into(),
+                    mark: "PC1".into(),
+                }),
+                npcs: vec![],
+                holocalls: vec![],
+                postures: vec![],
+            }],
+            ..Default::default()
+        };
+        let node = Node {
+            id: 3,
+            speaker: Some(10),
+            stage_group: Some(1),
+            line: Some(("str.cnv.test".into(), 1)),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe {
+                    time: 0.0,
+                    actions: vec![TimelineAction {
+                        kind: "Set Camera".into(),
+                        arg: "stg.elsewhere:CAM3".into(),
+                        actor: ACTOR_SPEAKER,
+                        params: String::new(),
+                        flag: None,
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
+        let placed = events.iter().find_map(|e| match e {
+            CutsceneEvent::PlaceActor { target, pose } if *target == caller => Some(*pose),
+            _ => None,
+        });
+        let pose = placed.expect("the caller stands on NPC1");
+        assert!(
+            (pose.position[1] - 1.5).abs() < 1e-3,
+            "NPC1 is 1.5 m up: {pose:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::HologramMode { target, enabled: true, .. } if *target == caller)));
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::ScaleActor { target, scale } if *target == caller && (*scale - 0.1).abs() < 1e-4)));
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::PlayGesture { target: ActorTarget::Player, action, .. } if action == "holocall.talk_loop")));
+        let label = events.iter().rev().find_map(|e| match e {
+            CutsceneEvent::Camera { label, .. } => Some(label.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            label.as_deref(),
+            Some("stg.location.all.holo.personal_holo:CAM10")
+        );
+        assert_eq!(
+            personal_holo_stage("bfa"),
+            "stg.location.all.holo.personal_holo_bfa"
+        );
+        assert_eq!(
+            personal_holo_stage("bmn"),
+            "stg.location.all.holo.personal_holo"
+        );
+    }
+
+    #[test]
+    fn a_cell_caller_takes_its_holocall_marks_tenth_size() {
+        // `1_npc_bmn_holocall`: the listener holds a holocom on NPC1 and the
+        // caller's `Cell (Personal Holocall)` hologram stands on NPC2, whose
+        // stand-in is `bfa,0.1,...`.
+        let mut npc2 = mark(
+            "NPC2",
+            Kind::Actor,
+            [0.066, 0.152, -0.021],
+            Some([0.0, 0.0, 0.0]),
+            None,
+        );
+        npc2.actor_scale = Some(0.1);
+        let npc1 = mark("NPC1", Kind::Actor, [0.1, 0.0, 0.0], Some([0.0; 3]), None);
+        let stage = Stage {
+            marks: vec![npc1, npc2],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let pose = ActorPose {
+            position: [0.0; 3],
+            facing: [0.0, 0.0, 1.0],
+        };
+        let name = "stg.location.all.single_player.holocall.1_npc_bmn_holocall";
+        let mut stages = HashMap::new();
+        stages.insert(
+            name.to_string(),
+            WorldStage::anchored_at(name.to_string(), stage, pose),
+        );
+        let mut dir = Director::new(stages, vec![], pose, pose, Some("npc.derrin_weller".into()));
+        dir.group_npcs.insert(1, "npc.derrin_weller".into());
+        dir.group_npcs.insert(2, "npc.benor_unaw".into());
+        let at = |m: &str| StageMarkRef {
+            stage: name.into(),
+            mark: m.into(),
+        };
+        let cnv = Conversation {
+            stage_groups: vec![StageGroup {
+                id: 7,
+                player: None,
+                npcs: vec![(1, at("NPC1")), (2, at("NPC2"))],
+                holocalls: vec![
+                    (1, "Non-Holocom".into()),
+                    (2, "Cell (Personal Holocall)".into()),
+                ],
+                postures: vec![],
+            }],
+            ..Default::default()
+        };
+        let node = Node {
+            id: 3,
+            stage_group: Some(7),
+            ..Default::default()
+        };
+        let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
+        let caller = ActorTarget::CastNpc("npc.benor_unaw".into());
+        let place = events.iter().position(
+            |e| matches!(e, CutsceneEvent::PlaceActor { target, .. } if *target == caller),
+        );
+        let size = events.iter().position(|e| {
+            matches!(e, CutsceneEvent::ScaleActor { target, scale }
+                if *target == caller && (*scale - 0.1).abs() < 1e-4)
+        });
+        assert!(
+            place.is_some() && size > place,
+            "placed, then a tenth size: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                CutsceneEvent::ScaleActor {
+                    target: ActorTarget::PrimaryNpc,
+                    ..
+                }
+            )),
+            "the one holding the holocom stays life size"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HologramMode {
+                target: ActorTarget::PrimaryNpc,
+                enabled: false,
+                ..
+            }
+        )));
     }
 
     fn plain_director(primary: Option<&str>) -> Director {
