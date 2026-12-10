@@ -236,7 +236,6 @@ pub fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
     open_npc_conversation_with(game, npc, spec, None, None);
 }
 
-/// Open an NPC conversation reusing an already-opened install and prototype catalog.
 /// The step `OPENHERO_QUEST_STEP` puts every quest a conversation checks at,
 /// for a demo run with no character of its own (talking to C2-N2 on the
 /// ship plays his full introduction). A story run (`OPENHERO_STORY`) or a
@@ -255,6 +254,7 @@ pub fn quest_step_override() -> Option<i64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Open an NPC conversation reusing an already-opened install and prototype catalog.
 pub fn open_npc_conversation_with(
     game: &mut Game,
     npc: &str,
