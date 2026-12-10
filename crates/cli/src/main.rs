@@ -4045,6 +4045,28 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
     for (from, to) in &c.links {
         println!("  {from:>4} => {to} (link)");
     }
+    // `--groups`: each stage group's marks and holocall roles.
+    if std::env::args().any(|a| a == "--groups") {
+        let who = |id: u64| {
+            names.get(&id).map_or_else(
+                || format!("{id:016x}"),
+                |n| n.rsplit('.').next().unwrap_or(n).to_string(),
+            )
+        };
+        for g in &c.stage_groups {
+            println!(
+                "  group {}: player {:?}",
+                g.id,
+                g.player.as_ref().map(|m| format!("{}:{}", m.stage, m.mark))
+            );
+            for (npc, m) in &g.npcs {
+                println!("    npc {} on {}:{}", who(*npc), m.stage, m.mark);
+            }
+            for (npc, role) in &g.holocalls {
+                println!("    holocall {} = {role}", who(*npc));
+            }
+        }
+    }
     // `--step <n>`: every quest the conversation checks is at its step n
     // (`--at <value>`: at a step carrying that state value); without
     // either, the player has none of them.
@@ -4106,6 +4128,12 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         }
         if n.plain_start {
             when += "  [plain start]";
+        }
+        if let Some(g) = n
+            .stage_group
+            .filter(|_| std::env::args().any(|a| a == "--groups"))
+        {
+            when += &format!("  [group {g}]");
         }
         let mut camera = String::new();
         for action in &n.camera {
