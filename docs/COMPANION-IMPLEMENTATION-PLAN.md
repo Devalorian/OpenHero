@@ -8,22 +8,22 @@ The work is ordered so each phase leaves the engine working. No phase needs the 
 
 | piece | where | state |
 | --- | --- | --- |
-| Companion record list | `crates/swtor_world/src/companions.rs` | Reads `npc.companion.*` and derives the class from the name. |
-| Display names | same file, `display_name` | Reads the string table each record points at. Returns nothing for 289 of 290 records. |
+| Companion roster | `crates/swtor_world/src/companions.rs` | Reads `chrCompanionInfo_Prototype` for the rows and `chrCompanionTable_Prototype` for the classes. |
+| Display names | same file, `display_name` | Reads the string table each record points at. Resolves 188 of the 189 rows. |
 | Dressed look | `crates/swtor_world/src/appearance.rs` | Assembles and the viewer draws it. |
-| `tor companions` | `crates/cli/src/main.rs` | Prints the record list. |
+| `tor companions` | `crates/cli/src/main.rs` | Prints the roster, and `--check` reports what did not resolve. |
 | Enemy AI | `crates/sim/src/ai.rs` | Aggro, leash, threat, ability priority and health thresholds. |
 | Cutscene slots | `crates/swtor_world/src/cutscene.rs` | `ActorTarget::Companion(1..4)` is parsed from `CC 1` to `CC 4`. |
 | Cutscene drawing | `crates/viewer_talk/src/lib.rs` | A companion slot draws nothing. |
 | Party frame | `crates/flash_hud/src/bridge.rs` | Three fixed stat rows print `0`. |
 
-The roster reader has three defects that block everything else:
+The old roster reader had three defects that blocked everything else, and phase 0 closed all three:
 
-- It reads 290 records, so it counts `_combat` variants as companions.
-- It takes the class from the record name, which is a convention rather than data.
-- Its name lookup fails on almost every record, because the string reference it reads is not the one the name lives in, or the variant id is wrong.
+- It read 290 records, so it counted `_combat` variants as companions.
+- It took the class from the record name, which is a convention rather than data.
+- Its name lookup failed on almost every record, because it built the string table's file path from the name the reference prints.
 
-The class table and the info table are the data that fixes all three.
+The class table and the info table are the data that fixed them.
 
 ## 2. State the engine must hold
 
@@ -64,6 +64,19 @@ Acceptance:
 - A unit test builds two fake rows and checks that the class comes from the table.
 
 Risks: the name tables may not cover later-expansion companions, so the NPC string reference stays as the fallback. Do not hide an unresolved name by inventing one.
+
+State on 2026-12-10: done. `tor companions` and `tor companions --check` read the retail install, and six unit tests cover the class choice.
+
+What the retail install measured:
+
+- 189 info rows, 189 with an NPC record name, 188 with an on-screen name, 189 with a short name, 176 with a contact record and 48 with an origin class.
+- The name tables hold short keys such as `ashara`, not on-screen names, so step 4 is one path rather than two. The on-screen name always comes from the NPC record's string reference, and the check reports that.
+- The file path bug was the `str.` prefix. A string reference names its table as `str.npc`, and the file is `<lang>/str/npc.stb`, so the prefix has to come off before the path is built.
+- The class table lists 66 entries over 48 companions. Six companions are listed by four classes each, namely C2-N2, 2V-R8, HK-51 and the ewok Treek, so the reader keeps a list of classes per companion and `of_class` tests membership.
+- 36 names sit on more than one row. An alliance copy and a story copy of one companion are separate NPC records with separate info rows, and the KOTET Arcann records differ the same way. The roster keeps both and `--check` names each pair.
+- No `_combat` record has an info row of its own, so keying the roster by spec id removes those copies without a dedupe pass.
+- One row has no on-screen name, `npc.companion.mtx.creature.rancor`, and the check names it.
+- Ten rows have no origin class and no class in their record name. Four are alliance companions such as `npc.alliance.camp.companions.nico_okarr`, and six are story companions the daily areas add.
 
 ## 4. Phase 1: roster state and summoning
 

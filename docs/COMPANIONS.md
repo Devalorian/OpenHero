@@ -35,6 +35,8 @@ This is why a companion can be placed, dressed, animated, voiced and made to fig
 
 The three counts differ on purpose. The 290 NPC records include variants that are not separate companions, such as a `_combat` copy of a story version. The 189 info rows include companions from later expansions that no origin class list names. The 8 class rows are the original eight origin classes.
 
+The reader measures the roster from those two tables on the same install. It holds 189 companion rows. Every row names an NPC record, and 176 rows also name a contact record. The class table lists 48 of the 189 rows and leaves 141 rows with no origin class. Forty-two of the listed companions belong to one class, and six belong to four classes. The six are C2-N2, 2V-R8, HK-51 and the ewok Treek, and HK-51 and Treek hold one record per faction.
+
 Companion contact records come in naming groups, and the group says which expansion added the companion. The groups seen so far are `nco.companions_original.*`, `nco.companions_updated.*` and `nco.companions_kotfe.*`.
 
 ## 3. The contact record (`nco.*`)
@@ -120,13 +122,17 @@ The row also carries the name tables that tie spec ids to names.
 | `40000042652ad019` | `chrCompanionSimpleNameToNumber` | 109 | Name to the companion's small number. |
 | `40000042652ad01a` | `chrCompanionSpecToNumber` | 157 | Spec to the companion's small number. |
 
-The 189 rows and the 141 names do not match, so some specs share a name or have none. That difference has not been traced.
+Every one of the 189 rows has a short name id, and 141 texts cover them, so 48 rows share a text with another row. The texts are short keys such as `ashara`, `rusk` and `guss`, not the names a player reads.
+
+The on-screen name is not in these tables. It comes from the string reference on the companion's own NPC record, and 188 of the 189 rows resolve one.
+
+The string reference names its table as `str.npc`, and the file for that table is `<lang>/str/npc.stb`. A reader that passes the printed name straight into the file path looks in `str/str/npc.stb`, finds nothing, and reports no name for almost every record. That is why the earlier reader named 1 record out of 290.
 
 ## 5. Class ownership (`chrCompanionTable_Prototype`)
 
 This prototype holds `chrCompanionTableRowData` (`40000010520a476a`), a map of 8 rows. Each key is an origin class and each value is that class's companion list.
 
-Three keys have been confirmed by dumping the table: `class.pc.sith_warrior`, `class.pc.smuggler` and `class.pc.trooper`. The other five are the remaining origin classes.
+All eight keys have been read. They are `class.pc.jedi_knight`, `class.pc.jedi_wizard`, `class.pc.trooper`, `class.pc.smuggler`, `class.pc.sith_warrior`, `class.pc.sith_sorcerer`, `class.pc.bounty_hunter` and `class.pc.spy`, and `spy` is the Imperial Agent.
 
 A row holds:
 
@@ -140,7 +146,9 @@ A row holds:
 | `40000034b21f4103` | `chrCompanionTableTrackerGlobal` | The shared tracker record. |
 | `40000041966c0620` | `chrCompanionToClasses` | A map of 48 entries from companion to classes. |
 
-The two dumped rows hold 9 and 8 companions, and both lists agree in length within a row. The tracking missions are named `qst.companion.imperial.sith_warrior.companion_tracker.*` and `qst.companion.republic.smuggler.companion_tracker.*`, so the tracker exists once per faction and class.
+The eight rows hold 66 entries over 48 distinct companions. The Sith Warrior row and the Imperial Agent row hold nine entries each, and the other six rows hold eight. Eighteen entries are repeats, because the six companions above are listed once in each class of their faction.
+
+The tracking missions are named `qst.companion.imperial.sith_warrior.companion_tracker.*` and `qst.companion.republic.smuggler.companion_tracker.*`, so the tracker exists once per faction and class.
 
 This table is the correct source for the class roster. The naming convention `npc.companion.<class>.<name>` agrees with it in the records that were checked, but the table is authored data and the name is a convention.
 
@@ -381,9 +389,9 @@ What the ids say structurally is that the numbers are global. Every companion sh
 ## 13. Open questions
 
 1. `cntContactCategory` has 16 values and `cntFollowerCategory` has 18. Neither set has been named, so the contact list's sections are unknown.
-2. The 189 info rows hold 141 names. Which specs share a name, and why, is not known.
+2. `npc.companion.mtx.creature.rancor` has an info row and a contact but no string name. Where its name comes from, if anywhere, is not known.
 3. The two stat package ids name no record the catalog can open, so their contents are unknown.
 4. Why `techblade_dark` has no `ardent_protector` trait and names its role `heal` is not known.
 5. Why `techstaff.healer` borrows a techblade mez is not known.
 6. Nothing here has been compared with retail play. Every behavioural rule comes from the emulator or from inference.
-7. `chrCompanionTable_Prototype` has 8 rows and 3 were dumped. The other five classes are unchecked.
+7. The Sith Warrior row and the Imperial Agent row hold nine entries while the other six rows hold eight. Which companion makes the difference has not been checked.
