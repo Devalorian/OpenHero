@@ -194,7 +194,7 @@ pub struct SubEffect {
 /// One condition with what it names: the ability `HasAbility` asks for
 /// (`effParam_AbilitySpec`, a record id), and whether it is negated
 /// (`effParam_Negated`), with the numbers the other kinds carry.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Condition {
     pub kind: i64,
     pub ability: Option<u64>,
@@ -214,6 +214,8 @@ pub struct Condition {
     pub tag: Option<i64>,
     /// The `cnd.*` record `PassesConditional` names (`effParam_Conditional`).
     pub conditional: Option<u64>,
+    /// `effParam_ResourceAmount` (`HasSpecifiedResourceAmount`).
+    pub amount: Option<f32>,
     /// The disciplines `IsDiscipline` names (`effParam_Disciplines`: `dis.*`
     /// record ids).
     pub disciplines: Vec<u64>,
@@ -242,7 +244,7 @@ pub struct Trigger {
     /// `OnEffectReceived` counts a refreshed effect too
     /// (`IncludeEffectRefreshes`).
     pub refreshes: bool,
-    /// Its outcome list (`effParam_Results`) names a critical
+    /// Its outcome list (`effParam_Results`) names only a critical
     /// (`effResultCrit`).
     pub on_critical: bool,
     /// Its outcome list names only avoided attacks: a miss, parry, deflect,
@@ -356,6 +358,7 @@ fn condition_names(v: &Value, out: &mut Vec<Condition>) {
                     toughness: int(P_TOUGHNESS),
                     tag: known::tag_set(f).first().copied(),
                     conditional: int(P_CONDITIONAL).map(|x| x as u64),
+                    amount: float_param(f, 255),
                     disciplines: if kind == COND_IS_DISCIPLINE {
                         refs_in(f)
                     } else {
@@ -446,7 +449,9 @@ fn triggers_in(v: &Value, out: &mut Vec<Trigger>) {
                         param(f, BOOL_PARAMS, P_INCLUDE_REFRESHES),
                         Some(Value::Bool(true))
                     ),
-                    on_critical: results.contains(&RESULT_CRIT),
+                    // Narrowed to criticals only: a list that also names
+                    // plain hits (Rebuke's [1, 32, 63, ...]) takes any.
+                    on_critical: !results.is_empty() && results.iter().all(|r| *r == RESULT_CRIT),
                     on_avoided: !results.is_empty()
                         && results.iter().all(|r| RESULTS_AVOIDED.contains(r)),
                 });
@@ -739,5 +744,33 @@ mod tests {
             })
         );
         assert_eq!(number_of("abl.jedi_knight.slash/15/2"), Some(2));
+    }
+
+    /// A trigger narrowed to criticals names only `effResultCrit`; one
+    /// whose outcome list also names hits (Rebuke's) takes any outcome.
+    #[test]
+    fn only_a_crit_only_outcome_list_is_critical() {
+        let trigger = |results: Vec<i64>| {
+            Value::Object(vec![
+                f(
+                    known::EFF_TRIGGER_NAME,
+                    Value::Enum(TRIGGER_ON_DAMAGE_TAKEN),
+                ),
+                f(
+                    0x4000_0000_0000_0000 | RESULT_LISTS,
+                    map(vec![(
+                        1,
+                        Value::List(results.into_iter().map(Value::Int).collect()),
+                    )]),
+                ),
+            ])
+        };
+        let mut out = vec![];
+        triggers_in(&trigger(vec![RESULT_CRIT]), &mut out);
+        triggers_in(&trigger(vec![1, 32, 63, 31, 53, 3]), &mut out);
+        triggers_in(&trigger(vec![31, 53]), &mut out);
+        assert!(out[0].on_critical);
+        assert!(!out[1].on_critical && !out[1].on_avoided);
+        assert!(out[2].on_avoided);
     }
 }
