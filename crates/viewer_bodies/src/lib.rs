@@ -2212,6 +2212,35 @@ pub fn pick_player(list: &str, saved: Option<std::path::PathBuf>) -> String {
     DEFAULT_PLAYER_MODEL.to_string()
 }
 
+/// Whether the character played is a woman, from its saved look's body
+/// (`body bfa`): the run's `OPENHERO_PLAYER` look, else the creator's
+/// `character.look`. `None` when the player is not a saved look (a test
+/// model). Conversations pick the player's voice and gender-gated lines
+/// by it, as the game picks them by the character's body type.
+pub fn player_look_female() -> Option<bool> {
+    let list = viewer::run_env::var("OPENHERO_PLAYER").unwrap_or_else(|_| "character".into());
+    let name = pick_player(&list, character_file());
+    let path = name.strip_prefix(LOOK_PREFIX)?;
+    look_is_female(&std::fs::read_to_string(path).ok()?)
+}
+
+/// A look file's body line (`body bfa`) read as female or not.
+pub fn look_is_female(text: &str) -> Option<bool> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("body "))
+        .map(|b| b.trim().starts_with("bf"))
+}
+
+#[cfg(test)]
+mod look_gender_tests {
+    #[test]
+    fn a_look_s_body_line_gives_its_gender() {
+        assert_eq!(super::look_is_female("key player\nbody bfa\n"), Some(true));
+        assert_eq!(super::look_is_female("body bmn"), Some(false));
+        assert_eq!(super::look_is_female("key player"), None);
+    }
+}
+
 /// What a player record name starts with when it names a saved look file
 /// rather than a record in the install.
 pub const LOOK_PREFIX: &str = "look:";
@@ -3602,8 +3631,12 @@ pub fn lip_sync(
         (entity, body.body_type.clone(), "player".to_string(), female)
     } else {
         // In a scene with several NPCs the line is said by the node's own
-        // speaker, which need not be the conversation's NPC.
-        let speaker = t.director.as_ref().and_then(|d| d.speaker_target.clone());
+        // speaker, which need not be the conversation's NPC. Read from the
+        // node itself: the director may not have entered it yet this frame,
+        // and its speaker would still be the last line's.
+        let speaker = node
+            .speaker
+            .and_then(|id| t.director.as_ref().and_then(|d| d.named_target(id)));
         let norm = |s: &str| -> String {
             s.chars()
                 .filter(|c| c.is_ascii_alphanumeric())
@@ -3613,16 +3646,19 @@ pub fn lip_sync(
         let cast_body = match &speaker {
             Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) => {
                 let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
-                (!short.is_empty())
-                    .then(|| {
-                        bodies.iter().find(|(_, body, _, vis)| {
-                            !matches!(**vis, Visibility::Hidden)
-                                && body
-                                    .spawner
-                                    .as_deref()
-                                    .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
-                        })
+                // The body of exactly that name first, as the scene places
+                // it (`corso_riggs`, not `corso_riggs_nc` elsewhere).
+                let named = |exact: bool| {
+                    bodies.iter().find(|(_, body, _, vis)| {
+                        !matches!(**vis, Visibility::Hidden)
+                            && body.spawner.as_deref().is_some_and(|s| {
+                                let s = norm(s);
+                                if exact { s == short } else { s.contains(&short) }
+                            })
                     })
+                };
+                (!short.is_empty())
+                    .then(|| named(true).or_else(|| named(false)))
                     .flatten()
                     .or_else(|| {
                         cutscene
@@ -3634,6 +3670,15 @@ pub fn lip_sync(
             }
             _ => None,
         };
+        // Another cast member's line is never put on the conversation's
+        // NPC (Corso Riggs's lines on Skavak): with no body for that
+        // speaker, no face moves.
+        if cast_body.is_none()
+            && let Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) = &speaker
+        {
+            println!("face: no body for {fqn} (node {node_id})");
+            return;
+        }
         let found = cast_body
             .or_else(|| cutscene.primary_npc.and_then(|e| bodies.get(e).ok()))
             .or_else(|| {

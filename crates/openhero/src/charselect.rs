@@ -230,6 +230,8 @@ pub(crate) struct Toon {
     pub name: String,
     pub class: String,
     pub level: u32,
+    /// Experience towards their next level.
+    pub xp: u32,
     pub planet: String,
     pub look: Option<PathBuf>,
     pub played: u64,
@@ -282,6 +284,9 @@ impl Toon {
             "name {}\nclass {}\nlevel {}\nplanet {}\nplayed {}\n",
             self.name, self.class, self.level, self.planet, self.played
         );
+        if self.xp > 0 {
+            out.push_str(&format!("xp {}\n", self.xp));
+        }
         if let Some(look) = &self.look {
             out.push_str(&format!("look {}\n", look.display()));
         }
@@ -300,6 +305,7 @@ impl Toon {
             name: String::new(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: String::new(),
             look: None,
             played: 0,
@@ -318,6 +324,7 @@ impl Toon {
                 "name" => toon.name = value.to_string(),
                 "class" => toon.class = value.to_string(),
                 "level" => toon.level = value.parse().unwrap_or(1),
+                "xp" => toon.xp = value.parse().unwrap_or(0),
                 "planet" => toon.planet = value.to_string(),
                 "look" if !value.is_empty() => toon.look = Some(PathBuf::from(value)),
                 "played" => toon.played = value.parse().unwrap_or(0),
@@ -391,6 +398,7 @@ pub(crate) fn roster() -> Vec<Toon> {
             name: "Hero".into(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: "Tython".into(),
             look: Some(look),
             played: now(),
@@ -513,6 +521,7 @@ pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
         name,
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: info.planet.to_string(),
         look: Some(look),
         played: now(),
@@ -588,6 +597,12 @@ fn save_place(
         game.menu.gameplay.loadout,
         game.menu.gameplay.discipline,
     ));
+    // Their level and experience are their own (read back as they start:
+    // `crate::experience::load_toon_progress`).
+    if game.progress_toon == Some(id) {
+        toon.level = u32::from(game.player_level.max(1));
+        toon.xp = game.player_xp;
+    }
     toon.played = now();
     save(&toon);
 }
@@ -1131,6 +1146,7 @@ pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> R
         name: name.to_string(),
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: class_info(class).planet.to_string(),
         look: Some(path.clone()),
         played: now(),
@@ -1367,6 +1383,31 @@ pub(crate) fn script(
     let Some(cmd) = steps.get(*step) else { return };
     *step += 1;
     let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+    // `node:N`: lets a conversation play (each wheel takes its first reply)
+    // until it reaches node N, for a shot of that line in tests; gives up
+    // after 300 s.
+    static NODE_SINCE: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+    if verb == "node"
+        && let Ok(want) = arg.trim().parse::<i64>()
+        && let Ok(mut since) = NODE_SINCE.lock()
+    {
+        let started = *since.get_or_insert(now);
+        let talk = game.as_mut().and_then(|g| g.talk.as_mut());
+        if now - started < 300.0 && talk.as_ref().is_none_or(|t| t.walk.at != Some(want)) {
+            if let Some(t) = talk
+                && t.wheel_visible()
+                && t.walk.pick_for(&t.class, t.female, 0)
+            {
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+                t.stop_voice = true;
+            }
+            *step -= 1;
+            *until = now + 0.05;
+            return;
+        }
+        *since = None;
+    }
     eprintln!("character select script: {cmd}");
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
@@ -1577,6 +1618,32 @@ pub(crate) fn script(
             {
                 t.walk.skip_silent_routing(&t.class, t.female);
                 t.selected = 0;
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
+        // `next`: Space in a conversation: the line playing ends, and a
+        // wheel waiting takes its first reply (stories played through in
+        // tests). Nothing happens outside a conversation.
+        "node" => {}
+        "next" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && !t.walk.ended()
+            {
+                if t.walk.is_choice_for(&t.class, t.female) {
+                    if t.wheel_visible() {
+                        t.walk.pick_for(&t.class, t.female, 0);
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                        t.selected = 0;
+                    } else if let Some(director) = t.director.as_mut() {
+                        let _ = director.skip_to_end();
+                    }
+                } else {
+                    t.walk.pick_for(&t.class, t.female, 0);
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                }
                 t.stop_voice = true;
             }
             *until = now + 0.5;

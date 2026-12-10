@@ -235,6 +235,8 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         game.foe_spawners.clear();
         game.npc_attitudes.clear();
         game.phased_units.clear();
+        game.destroyed_objects.clear();
+        game.destroyed_spots.clear();
         game.foe_died_at.clear();
         game.foe_levels.clear();
         game.foe_toughness.clear();

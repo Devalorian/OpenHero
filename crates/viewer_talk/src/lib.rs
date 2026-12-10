@@ -201,6 +201,15 @@ pub fn show_conversation(mut game: ResMut<Game>) {
     }
 }
 
+/// The player's gender for a conversation's voice and gender-gated lines:
+/// `OPENHERO_FEMALE` when set, else the character's saved look.
+pub fn player_female() -> bool {
+    match std::env::var("OPENHERO_FEMALE") {
+        Ok(v) => v == "1",
+        Err(_) => viewer_bodies::player_look_female().unwrap_or(false),
+    }
+}
+
 pub fn report_conversation(game: &mut Game) {
     // `OPENHERO_TALK_TO=<spawner>` talks to that NPC as the interact key
     // would, wherever the player stands, so a run with no one at it can
@@ -234,6 +243,24 @@ pub fn report_conversation(game: &mut Game) {
 /// panel the environment path uses.
 pub fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
     open_npc_conversation_with(game, npc, spec, None, None);
+}
+
+/// The step `OPENHERO_QUEST_STEP` puts every quest a conversation checks at,
+/// for a demo run with no character of its own (talking to C2-N2 on the
+/// ship plays his full introduction). A story run (`OPENHERO_STORY`) or a
+/// saved character (`OPENHERO_TOON`) keeps its own log: the defaults' step
+/// would hand out every mission a conversation merely asks about (the
+/// Bounty Hunter's Braden grants The Last Flight and Mako Big Chief, both at
+/// their empty first step) and put held ones back to step 1.
+pub fn quest_step_override() -> Option<i64> {
+    if viewer::run_env::var("OPENHERO_STORY").is_ok()
+        || viewer::run_env::var("OPENHERO_TOON").is_ok()
+    {
+        return None;
+    }
+    viewer::run_env::var("OPENHERO_QUEST_STEP")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
 }
 
 /// Open an NPC conversation reusing an already-opened install and prototype catalog.
@@ -303,13 +330,7 @@ pub fn open_conversation_with(
         }
     }
     let checked = viewer::talk::quests_checked(&c);
-    // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
-    // step would put its first mission back to step 1.
-    if let Some(step) = viewer::run_env::var("OPENHERO_QUEST_STEP")
-        .ok()
-        .filter(|_| viewer::run_env::var("OPENHERO_STORY").is_err())
-        .and_then(|v| v.parse().ok())
-    {
+    if let Some(step) = quest_step_override() {
         for q in &checked {
             game.world.quests.take(*q);
             game.world.quests.set_step(*q, step);
@@ -344,7 +365,7 @@ pub fn open_conversation_with(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
-    let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
+    let female = player_female();
     match viewer::talk::start(&c, quests, &game.world.quests, &class, female) {
         Some(id) => {
             let speaker = c
@@ -602,6 +623,12 @@ pub fn speak(
         println!("{msg}");
         return g.log.push(msg);
     };
+    if let Some(name) = wanted
+        .iter()
+        .find(|w| voice_decode.bank_index.contains_key(*w))
+    {
+        println!("voice: node {node_id} plays {name}");
+    }
     let wem = bank[offset..offset + len].to_vec();
     t.voice.playing = true;
     let task = bevy::tasks::AsyncComputeTaskPool::get()
@@ -706,6 +733,7 @@ pub fn restore_cutscene(
         despawned.insert(entity);
         commands.entity(entity).try_despawn();
     }
+    cutscene.scene_hidden.clear();
     for (entity, (saved_transform, saved_vis)) in cutscene.saved_npcs.drain() {
         if despawned.contains(&entity) {
             continue;
@@ -819,8 +847,9 @@ pub fn film(
         }
 
         // Match player gender to the active dressed player body when
-        // `OPENHERO_FEMALE` is not explicitly set.
+        // neither `OPENHERO_FEMALE` nor the character's saved look says.
         if std::env::var("OPENHERO_FEMALE").is_err()
+            && viewer_bodies::player_look_female().is_none()
             && let Some((_, body, _, _, _)) = actors.iter().find(|(_, _, sim, _, vis)| {
                 sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
             })
@@ -1693,7 +1722,7 @@ pub fn film(
                                 .with_rotation(Quat::from_rotation_y(pose.model_yaw())),
                         );
                     } else if let Some(entity) = entity
-                        && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
+                        && let Ok((_, body, _, mut transform, mut vis)) = actors.get_mut(entity)
                     {
                         let who = body.spawner.as_deref().unwrap_or("npc").to_string();
                         println!(
@@ -1707,6 +1736,15 @@ pub fn film(
                             .saved_npcs
                             .entry(entity)
                             .or_insert((*transform, *vis));
+                        // A conversation brings its own cast: one the
+                        // player's missions keep out of the area (hidden by
+                        // phasing) is shown while the scene uses it, unless
+                        // the scene hid it itself. Closing the conversation
+                        // puts its saved visibility back.
+                        if *vis == Visibility::Hidden && !cutscene.scene_hidden.contains(&entity) {
+                            println!("cutscene show: {who} (placed by the scene)");
+                            *vis = Visibility::Inherited;
+                        }
                         placed_now.push((Some(entity), Vec3::from(pose.position)));
                         transform.translation = Vec3::from(pose.position);
                         transform.rotation = Quat::from_rotation_y(pose.model_yaw());
@@ -2012,6 +2050,13 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
                 let entity = find_target(&target, cutscene.primary_npc, &actors);
+                if let Some(entity) = entity {
+                    if hidden {
+                        cutscene.scene_hidden.insert(entity);
+                    } else {
+                        cutscene.scene_hidden.remove(&entity);
+                    }
+                }
                 if let Some(entity) = entity
                     && actors.get(entity).is_err()
                 {

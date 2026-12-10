@@ -67,38 +67,38 @@ pub(super) fn send(
                     Value::String(text.clone()),
                 ],
             );
-            if text.ends_with(" was defeated.") && !text.starts_with("You ") {
-                overlay.player_xp += 150;
-                let needed = overlay.player_level * 1000;
-                if overlay.player_xp >= needed {
-                    overlay.player_xp -= needed;
-                    overlay.player_level += 1;
-                    // The character's combat numbers follow the level
-                    // (`armory::follow_player_level`).
-                    if let Some(g) = game.as_deref_mut() {
-                        g.player_level = u8::try_from(overlay.player_level).unwrap_or(u8::MAX);
-                    }
-                    overlay.thread.invoke_function(
-                        "setPlayerLevel",
-                        vec![Value::Number(f64::from(overlay.player_level))],
-                    );
-                    overlay.thread.invoke(
-                        "setCharacterLevel",
-                        vec![
-                            Value::Number(PLAYER_ID),
-                            Value::Number(f64::from(overlay.player_level)),
-                        ],
-                    );
-                }
-                overlay.thread.invoke_function(
-                    "setPlayerXp",
-                    vec![Value::Number(f64::from(overlay.player_xp))],
-                );
-                overlay.thread.invoke_function(
-                    "setPlayerXpNeeded",
-                    vec![Value::Number(f64::from(overlay.player_level * 1000))],
+        }
+    }
+    // The experience bar and level are the played character's
+    // (`crate::experience`): sent whenever they change, after the HUD has
+    // its player.
+    if let Some(g) = game.as_deref()
+        && overlay.sent.player.is_some()
+    {
+        let level = u32::from(g.player_level.max(1));
+        if overlay.player_level != level
+            || overlay.player_xp != g.player_xp
+            || overlay.player_xp_needed != g.player_xp_needed
+        {
+            if overlay.player_level != level {
+                overlay
+                    .thread
+                    .invoke_function("setPlayerLevel", vec![Value::Number(f64::from(level))]);
+                overlay.thread.invoke(
+                    "setCharacterLevel",
+                    vec![Value::Number(PLAYER_ID), Value::Number(f64::from(level))],
                 );
             }
+            overlay.thread.invoke_function(
+                "setPlayerXpNeeded",
+                vec![Value::Number(f64::from(g.player_xp_needed))],
+            );
+            overlay
+                .thread
+                .invoke_function("setPlayerXp", vec![Value::Number(f64::from(g.player_xp))]);
+            overlay.player_level = level;
+            overlay.player_xp = g.player_xp;
+            overlay.player_xp_needed = g.player_xp_needed;
         }
     }
     if *feed == overlay.sent {
@@ -147,7 +147,7 @@ pub(super) fn send(
             );
             thread.invoke_function(
                 "setPlayerXpNeeded",
-                vec![Value::Number(f64::from(overlay.player_level * 1000))],
+                vec![Value::Number(f64::from(overlay.player_xp_needed))],
             );
             thread.invoke_function("setPlayerRestXp", vec![Value::Number(0.0)]);
         }

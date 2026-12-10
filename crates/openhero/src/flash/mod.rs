@@ -338,10 +338,11 @@ pub(crate) struct Overlay {
     pub(super) drag_source: Option<(u32, u32)>,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.
     pub(super) untracked_quests: std::collections::HashSet<u32>,
-    /// Accumulated player XP from defeated enemies.
+    /// The character's experience, level and bar size as last sent (the
+    /// game's `Game::player_xp` and friends, the played character's own).
     pub(super) player_xp: u32,
-    /// Player level derived from accumulated XP.
     pub(super) player_level: u32,
+    pub(super) player_xp_needed: u32,
     /// Last active missions pushed to `MissionTracker` / `LogWindow`.
     pub(super) last_missions: Vec<flash_hud::panels::MissionEntry>,
     /// What the mission log has shown of each reward item, read once.

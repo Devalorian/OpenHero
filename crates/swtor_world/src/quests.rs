@@ -118,6 +118,29 @@ impl Mission {
         self.step(number).map_or(&[], |s| s.tasks.as_slice())
     }
 
+    /// Whether step `number` only stands for "taken": tasks with no line and
+    /// nothing to kill or use. Every mission's first step is one; a mission
+    /// is handed out past it.
+    pub fn is_placeholder(&self, number: i64) -> bool {
+        let tasks = self.tasks_at(number);
+        !tasks.is_empty()
+            && tasks
+                .iter()
+                .all(|t| t.text.is_none() && t.kills.is_empty() && t.talks.is_empty())
+    }
+
+    /// The step a mission stands at when it is handed out: past its empty
+    /// first step when it has one ([`Self::is_placeholder`]), else 1.
+    pub fn granted_step(&self) -> i64 {
+        if self.is_placeholder(1)
+            && let Some(next) = self.next_step(1)
+        {
+            next
+        } else {
+            1
+        }
+    }
+
     /// The step after `number` in the same branch, if any. A branch holds
     /// one path through the mission, and two branches are alternatives
     /// rather than a sequence, so a step never leads into another branch.
@@ -424,6 +447,26 @@ impl Missions {
         }
     }
 
+    /// Whether a held mission's current step has the player defeat
+    /// `record` (by name) and that task isn't done yet: the moment the
+    /// game's encounter scripts turn a target on the player (Callef, who
+    /// talks first and fights once "Defeat Callef" is the task).
+    pub fn current_kill_target(&self, log: &Log, record: &str) -> bool {
+        self.kills(record).iter().any(|o| {
+            let quest = self.missions[o.mission].id;
+            log.step(quest) == Some(o.step) && log.task_count(quest, o.key) < o.count
+        })
+    }
+
+    /// Whether a held mission's current step has the player use `record`
+    /// (by name) and that task isn't done yet.
+    pub fn current_use_target(&self, log: &Log, record: &str) -> bool {
+        self.talks(record).iter().any(|o| {
+            let quest = self.missions[o.mission].id;
+            log.step(quest) == Some(o.step) && log.task_count(quest, o.key) < o.count
+        })
+    }
+
     /// The objectives a record's death ticks, by record id.
     pub fn kills_by_id(&self, id: u64) -> &[Objective] {
         self.kills_by_id.get(&id).map_or(&[], Vec::as_slice)
@@ -486,6 +529,64 @@ impl Missions {
         }
     }
 
+    /// Mends a log saved while a run's quest-step setting put every mission
+    /// a conversation checked at its empty first step (the tracker showed
+    /// them with no task). A grant never leaves a mission there, so a held
+    /// mission at that step with no task done was never given (The Last
+    /// Flight and Big Chief, which Braden's and Mako's conversations only ask
+    /// about) and is taken out; one with tasks done was put back from further
+    /// on (Attack of the Flesh Raiders) and goes forward again past every
+    /// step its counts finish. A hidden mission (the class's global
+    /// variables) is left alone: an intro's first node grants it at that
+    /// step, and taking it out would make the intro start again. Answers
+    /// what changed: each mission with its new step, `None` for one taken
+    /// out.
+    pub fn settle(&self, log: &mut Log) -> Vec<(u64, Option<i64>)> {
+        let mut changed = vec![];
+        let held: Vec<u64> = log
+            .iter()
+            .filter(|(_, p)| *p == Progress::At(1))
+            .map(|(q, _)| q)
+            .collect();
+        for quest in held {
+            let (Some(m), Some(index)) = (self.get(quest), self.index_of(quest)) else {
+                continue;
+            };
+            if m.hidden || !m.is_placeholder(1) {
+                continue;
+            }
+            if log.tasks_of(quest).all(|(_, count)| count <= 0) {
+                log.abandon(quest);
+                changed.push((quest, None));
+                continue;
+            }
+            let to = m.granted_step();
+            if to == 1 || !log.set_step(quest, to) {
+                continue;
+            }
+            // Steps whose tasks the saved counts already finish.
+            for _ in 0..m.steps.len() {
+                if self.advance(log, index).is_empty() {
+                    break;
+                }
+            }
+            changed.push((quest, log.step(quest)));
+        }
+        changed
+    }
+
+    /// Puts a held mission back to the start (the mission log's Reset): the
+    /// step a grant puts it at, with no task done.
+    pub fn reset(&self, log: &mut Log, quest: u64) {
+        if log.step(quest).is_none() {
+            return;
+        }
+        let to = self.get(quest).map_or(1, Mission::granted_step);
+        log.abandon(quest);
+        log.take(quest);
+        log.set_step(quest, to);
+    }
+
     /// A mission's death ticks `record` counts towards.
     pub fn record_kill(&self, log: &mut Log, record: &str) -> Vec<Change> {
         self.tick(log, self.kills(record))
@@ -537,10 +638,13 @@ impl Missions {
     }
 
     /// A taxi ride has landed at the terminal `terminal` (its `tax.*`
-    /// record's name). A held mission's task with nothing to kill or use
-    /// whose event is taking a transport somewhere
+    /// record's name). A held mission's task with nothing to kill whose
+    /// event is taking a transport somewhere
     /// (`hook_take_a_transport_to_the_gnarls`) is done when every word of
     /// that place is in the terminal's name (`tax.tython.poi_gnarlsoutpost…`).
+    /// The task may also name the pad to leave from as its object (the
+    /// Consular's "Take the Taxi to the Gnarls" names the Jedi Retreat's
+    /// pad 2): the event is still the landing.
     pub fn record_transport(&self, log: &mut Log, terminal: &str) -> Vec<Change> {
         let terminal = terminal.to_ascii_lowercase();
         let goes_there = |hook: &str| {
@@ -564,9 +668,44 @@ impl Missions {
             };
             for t in self.missions[index].tasks_at(step) {
                 if t.kills.is_empty()
-                    && t.talks.is_empty()
                     && t.hook.as_deref().is_some_and(goes_there)
                     && log.task_count(quest, t.key) < t.count
+                {
+                    objectives.push(Objective {
+                        mission: index,
+                        step,
+                        key: t.key,
+                        count: t.count,
+                    });
+                }
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
+    /// A conversation has been played to its end, and its nodes tested the
+    /// missions in `tested` (quest, the task states a node required it at):
+    /// a held mission's "speak to" task on its current step whose state one
+    /// of those nodes required is done. The game's server finishes such a
+    /// task when the conversation ends; the task itself may name only an
+    /// object the client doesn't have ("Talk to Callef" names a placed
+    /// encounter of the server's), while the conversation's opening line
+    /// is gated on exactly that task's state.
+    pub fn record_conversation(&self, log: &mut Log, tested: &[(u64, Vec<i64>)]) -> Vec<Change> {
+        let mut objectives = vec![];
+        for (quest, states) in tested {
+            let (Some(step), Some(&index)) = (log.step(*quest), self.by_id.get(quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.kills.is_empty()
+                    && !t.talks.is_empty()
+                    && !t.holocall
+                    && t.state.is_some_and(|s| states.contains(&s))
+                    && log.task_count(*quest, t.key) < t.count
+                    && !objectives
+                        .iter()
+                        .any(|o: &Objective| o.key == t.key && o.mission == index)
                 {
                     objectives.push(Objective {
                         mission: index,
@@ -1414,6 +1553,180 @@ mod tests {
         );
         missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
         assert_eq!(log.step(9), Some(4));
+    }
+
+    #[test]
+    fn a_conversation_gated_on_a_speak_to_task_does_it() {
+        let speak = |state: i64| MissionStep {
+            branch: 1,
+            number: 7,
+            tasks: vec![MissionTask {
+                number: 1,
+                key: task_key(1, 7, 1),
+                text: Some("Talk to Callef".into()),
+                state: Some(state),
+                count: 1,
+                talks: vec![0xe000_7527],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.afr".into(),
+            steps: vec![
+                speak(77),
+                MissionStep {
+                    branch: 1,
+                    number: 8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 7);
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(9, vec![5])])
+                .is_empty()
+        );
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(8, vec![77])])
+                .is_empty()
+        );
+        missions.record_conversation(&mut log, &[(9, vec![77])]);
+        assert_eq!(log.step(9), Some(8));
+    }
+
+    #[test]
+    fn a_kill_target_is_current_only_at_its_step() {
+        let mut missions = Missions::from_list(vec![class_mission(5)]);
+        missions.kills_by_name.insert(
+            "npc.raider".into(),
+            vec![Objective {
+                mission: 0,
+                step: 3,
+                key: task_key(1, 3, 1),
+                count: 2,
+            }],
+        );
+        let mut log = Log::default();
+        log.take(5);
+        log.set_step(5, 2);
+        assert!(!missions.current_kill_target(&log, "npc.raider"));
+        log.set_step(5, 3);
+        assert!(missions.current_kill_target(&log, "npc.raider"));
+        assert!(!missions.current_kill_target(&log, "npc.other"));
+    }
+
+    #[test]
+    fn a_taxi_task_naming_its_pad_is_done_by_the_landing() {
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.path".into(),
+            steps: vec![
+                MissionStep {
+                    branch: 1,
+                    number: 3,
+                    tasks: vec![MissionTask {
+                        number: 1,
+                        key: task_key(1, 3, 1),
+                        count: 1,
+                        talks: vec![77],
+                        hook: Some("hook_take_the_transport_to_the_gnarls".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                MissionStep {
+                    branch: 1,
+                    number: 4,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 3);
+        missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
+        assert_eq!(log.step(9), Some(4));
+    }
+
+    /// A mission shaped like the class ones: an empty first step, then a
+    /// "speak to", then a fight of `count`, then a last speak-to.
+    fn class_mission(id: u64) -> Mission {
+        let step = |number: i64, text: Option<&str>, kills: Vec<u64>, count: i64| MissionStep {
+            branch: 1,
+            number,
+            tasks: vec![MissionTask {
+                number: 1,
+                key: task_key(1, number, 1),
+                text: text.map(String::from),
+                count,
+                kills,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Mission {
+            id,
+            name: format!("qst.{id}"),
+            steps: vec![
+                step(1, None, vec![], 1),
+                step(2, Some("Speak to Derrin"), vec![], 1),
+                step(3, Some("Defeat Flesh Raiders"), vec![0xaa], 10),
+                step(4, Some("Speak to Derrin"), vec![], 1),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_mission_is_handed_out_past_its_empty_first_step() {
+        let m = class_mission(9);
+        assert!(m.is_placeholder(1) && !m.is_placeholder(2));
+        assert_eq!(m.granted_step(), 2);
+    }
+
+    #[test]
+    fn a_log_left_at_empty_first_steps_is_mended() {
+        // What the quest-step setting left: one mission it handed out
+        // (never given: no task done), one it put back from step 4 (its
+        // counts say steps 1 to 3 were done).
+        let variables = Mission {
+            hidden: true,
+            ..class_mission(3)
+        };
+        let missions = Missions::from_list(vec![class_mission(1), class_mission(2), variables]);
+        let mut log = Log::default();
+        log.take(1);
+        log.take(2);
+        log.take(3);
+        log.add_task(2, task_key(1, 1, 1), 1);
+        log.add_task(2, task_key(1, 2, 1), 1);
+        log.add_task(2, task_key(1, 3, 1), 10);
+        let changed = missions.settle(&mut log);
+        assert_eq!(changed, vec![(1, None), (2, Some(4))]);
+        assert_eq!(log.progress(1), None, "never given: taken out");
+        assert_eq!(log.step(2), Some(4), "back where its counts put it");
+        assert_eq!(log.step(3), Some(1), "a class's variables stay held");
+        assert!(missions.settle(&mut log).is_empty(), "nothing left to mend");
+    }
+
+    #[test]
+    fn a_reset_mission_starts_again_at_its_first_task() {
+        let missions = Missions::from_list(vec![class_mission(1)]);
+        let mut log = Log::default();
+        log.take(1);
+        log.set_step(1, 3);
+        log.add_task(1, task_key(1, 3, 1), 4);
+        missions.reset(&mut log, 1);
+        assert_eq!(log.step(1), Some(2));
+        assert_eq!(log.task_count(1, task_key(1, 3, 1)), 0);
     }
 
     #[test]

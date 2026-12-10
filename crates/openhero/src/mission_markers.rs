@@ -199,6 +199,10 @@ pub(crate) fn sync_mission_markers(
     }
 }
 
+/// How near the player a band a step brings in must stand to come in
+/// fighting (an estimate: the cavern's band stands about 20 m from Callef).
+const ENGAGE_ON_SHOW_CM: i64 = 4000;
+
 /// SWTOR's phasing: the spawners a mission's steps show or hide come and go
 /// with the player's step (Benor Unaw captured, then freed; Derrin Weller
 /// gone once the Gnarls call comes; Callef's band only while you hunt it).
@@ -262,6 +266,32 @@ pub(crate) fn apply_phasing(
         let (stay, back): (Vec<sim::Unit>, Vec<sim::Unit>) = std::mem::take(&mut g.phased_units)
             .into_iter()
             .partition(|u| out(&u.id));
+        // A band a step brings in to be fought near the player comes in
+        // fighting (Callef's raiders as "Defeat Flesh Raider Predators"
+        // starts): the game's encounter scripts set it on the player.
+        let player_at = g.world.unit(crate::PLAYER).map(|u| u.position);
+        let mut back = back;
+        for u in &mut back {
+            let near = player_at.is_some_and(|p| {
+                let d = [0, 1, 2].map(|i| i64::from(u.position[i] - p[i]));
+                d.iter().map(|x| x * x).sum::<i64>() <= ENGAGE_ON_SHOW_CM.pow(2)
+            });
+            let target = g
+                .foe_spawners
+                .get(&u.id)
+                .is_some_and(|(spawner, encounter)| {
+                    missions.current_kill_target(&log, spawner)
+                        || encounter
+                            .as_deref()
+                            .is_some_and(|e| missions.current_kill_target(&log, e))
+                });
+            if near
+                && target
+                && let Some(brain) = u.brain.as_mut()
+            {
+                brain.add_threat(crate::PLAYER, 1);
+            }
+        }
         g.world.units = keep;
         g.world.units.extend(back);
         g.phased_units = stay;

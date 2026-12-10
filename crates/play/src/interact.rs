@@ -90,6 +90,8 @@ pub struct Interactable {
     pub closed: bool,
     /// Optional collider instance index for toggling door collision.
     pub collider_index: Option<usize>,
+    /// Using it destroys it (a mission's "Destroy the …" object).
+    pub destroys: bool,
 }
 
 /// Resolved cursor hover result for one interactive object.
@@ -177,6 +179,7 @@ mod tests {
             restricted: false,
             closed: true,
             collider_index: Some(0),
+            destroys: false,
         }
     }
 

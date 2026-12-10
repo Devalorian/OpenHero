@@ -142,6 +142,20 @@ pub struct Game {
     /// The character's level in an area or story: their health, ability
     /// damage and weapon follow it. Experience raises it.
     pub player_level: u8,
+    /// Experience towards the next level, and what that level takes (0 at
+    /// the cap, or before the tables are read).
+    pub player_xp: u32,
+    pub player_xp_needed: u32,
+    /// The saved character whose level and experience these are, once read
+    /// from their file: only then are they written back to it.
+    pub progress_toon: Option<u32>,
+    /// An object the player has used to the end this frame (an
+    /// interactable's id), for its missions to see.
+    pub used_object: Option<u64>,
+    /// The objects the player destroyed in this area, and where they stood
+    /// (metres): out of use and out of the scene.
+    pub destroyed_objects: std::collections::HashSet<u64>,
+    pub destroyed_spots: Vec<[f32; 3]>,
     /// The level the player's combat numbers were last set for: the practice
     /// arena's own level there, 0 before the first arming.
     pub stats_level: u8,
@@ -307,6 +321,10 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Actors the scene itself hid (`Hide Actor`). Any other actor the scene
+    /// places is shown, even one the player's missions keep out of the area
+    /// (the Smuggler intro's Corso Riggs): a conversation brings its own cast.
+    pub scene_hidden: std::collections::HashSet<Entity>,
     /// Director events for cast members not dressed yet (a conversation's
     /// own cast is dressed as it opens), with the scene time each came at:
     /// applied once they are, a clip started as far in as it would be by then.

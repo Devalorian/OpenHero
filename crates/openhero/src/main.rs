@@ -99,6 +99,7 @@ mod creator;
 mod cursor_art;
 #[allow(dead_code)]
 mod epp_runtime;
+mod experience;
 mod mission_markers;
 mod portrait;
 mod spawner;
@@ -496,7 +497,10 @@ fn main() {
             stream_area_npcs,
             assign_npc_room_lighting,
             track_npc_rooms.after(assign_npc_room_lighting),
+            armory::wake_mission_targets,
             armory::arm_area_enemies,
+            combat_input::mission_objects_usable,
+            combat_input::hide_destroyed,
         )
             .after(sync)
             .in_set(Stage::World),
@@ -581,7 +585,10 @@ fn main() {
     )
     .add_systems(
         Update,
-        follow_player_level.in_set(Stage::World).before(sync),
+        (experience::load_toon_progress, follow_player_level)
+            .chain()
+            .in_set(Stage::World)
+            .before(sync),
     )
     .add_systems(
         Update,

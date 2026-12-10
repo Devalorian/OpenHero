@@ -147,6 +147,10 @@ pub(crate) struct MapMarker {
     pub note_type: u32,
     /// A mission area's radius in metres (`m_huntingArea`), 0 for a point.
     pub hunting_area: f32,
+    /// The missions the note belongs to, by the ids the tracker shows them
+    /// with: hovering one in the tracker lights its notes' areas up
+    /// (`MapContainer.highlightMapNoteByQuestID`).
+    pub quests: Vec<u32>,
 }
 
 /// Pack map markers into the flat 12-field argument list expected by
@@ -166,7 +170,8 @@ pub(crate) fn build_map_notes_args(markers: &[MapMarker]) -> Vec<Value> {
         out.push(Value::Bool(false)); // 8: m_isGhost
         out.push(Value::Number(0.0)); // 9: m_worldRotation
         out.push(Value::Number(f64::from(m.hunting_area))); // 10: m_huntingArea
-        out.push(Value::Number(0.0)); // 11: quest_count (0 quest IDs follow)
+        out.push(Value::Number(m.quests.len() as f64)); // 11: quest_count
+        out.extend(m.quests.iter().map(|q| Value::Number(f64::from(*q))));
     }
     out
 }
@@ -213,6 +218,7 @@ mod tests {
             arrow_if_offscreen: true,
             note_type: 0,
             hunting_area: 25.0,
+            quests: vec![],
         }];
         let args = build_map_notes_args(&markers);
         assert_eq!(args.len(), 12);
