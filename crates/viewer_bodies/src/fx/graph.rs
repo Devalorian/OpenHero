@@ -499,86 +499,25 @@ pub fn spawn_fx(
         return;
     }
     for cue in cues.0.drain(..) {
-        // An ability with scripts plays through the script runner.
+        // Every ability's effects play through the script runner.
         let plans = ability_scripts(cue.ability);
-        if !plans.is_empty() {
-            scripts.cue(
-                &mut commands,
-                now_secs,
-                &cue,
-                &plans,
-                &mut appearances,
-                &mut shake,
-                game.as_deref(),
-                &mut instances,
-            );
+        if plans.is_empty() {
             continue;
         }
-        // The older lists know only plain hits.
-        if cue.result.is_some_and(|r| r != 1 && r != 32) {
-            continue;
-        }
-        let specs = ability_fx(cue.ability, cue.on_hit);
-        if specs.is_empty() {
-            continue;
-        }
-        let channel = ability_channel(cue.ability);
-        let cast_dur = ability_cast(cue.ability);
-        let buff_dur = ability_buff(cue.ability);
-        let cancellable_channel = channel.or_else(|| {
-            if !cue.on_hit {
-                cast_dur.map(|d| (d, d))
-            } else {
-                None
-            }
-        });
-        // A hit is the arrival of the use's projectile.
-        if cue.on_hit {
-            appearances.projectile_arrived(now_secs, cue.caster, cue.ability);
-        }
-        let debuff = game
-            .as_deref()
-            .and_then(|g| g.world.ability(cue.ability))
-            .and_then(|d| d.debuff)
-            .map(|(id, _)| id);
-        // One appearance for each script this cue plays.
-        let mut cue_appearances: HashMap<String, u64> = HashMap::new();
-        for spec in specs {
-            let appearance = spec.appearance_hold.known.then(|| {
-                *cue_appearances
-                    .entry(spec.appearance_script.to_ascii_lowercase())
-                    .or_insert_with(|| {
-                        if std::env::var("OPENHERO_FX_LOG").is_ok() {
-                            let h = spec.appearance_hold;
-                            println!(
-                                "appearance {} ({}): animation {}, projectile {}, buff {}",
-                                spec.appearance_script,
-                                if cue.on_hit { "hit" } else { "use" },
-                                h.animation,
-                                h.projectile,
-                                h.buff
-                            );
-                        }
-                        appearances.begin(now_secs, &cue, spec.appearance_hold, debuff)
-                    })
-            });
-            spawn_cue_effect(
-                &mut commands,
-                spec,
-                &cue,
-                appearance,
-                &mut shake,
-                game.as_deref(),
-                (channel, cast_dur, buff_dur, cancellable_channel),
-            );
-        }
+        scripts.cue(
+            &mut commands,
+            now_secs,
+            &cue,
+            &plans,
+            &mut appearances,
+            &mut shake,
+            game.as_deref(),
+            &mut instances,
+        );
     }
 }
 
-/// Spawns one effect for a cue, under `appearance` when it has one. The
-/// channel, cast and buff durations give the older guessed lifetime of an
-/// effect without an appearance.
-#[allow(clippy::type_complexity)]
+/// Spawns one effect for a cue, under `appearance` when it has one.
 pub(super) fn spawn_cue_effect(
     commands: &mut Commands,
     spec: Arc<ResolvedFx>,
@@ -586,12 +525,6 @@ pub(super) fn spawn_cue_effect(
     appearance: Option<u64>,
     shake: &mut FxCameraShake,
     game: Option<&Game>,
-    (channel, cast_dur, buff_dur, cancellable_channel): (
-        Option<(f32, f32)>,
-        Option<f32>,
-        Option<f32>,
-        Option<(f32, f32)>,
-    ),
 ) -> Entity {
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
@@ -631,24 +564,9 @@ pub(super) fn spawn_cue_effect(
         }
     }
     let start_delay = spec.instance_start_delay.max(0.0);
-    let run_time = if let Some((chan_dur, chan_int)) = channel {
-        if cue.on_hit {
-            chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
-        } else if spec.master_timeout <= 0.0 {
-            chan_dur.clamp(0.5, 16.0)
-        } else {
-            spec.master_timeout.clamp(0.5, 6.0)
-        }
-    } else if !cue.on_hit
-        && let Some(cd) = cast_dur
-        && spec.master_timeout <= 0.0
-    {
-        cd.clamp(0.3, 6.0)
-    } else if let Some(bd) = buff_dur
-        && spec.master_timeout <= 0.0
-    {
-        bd.clamp(0.5, 12.0)
-    } else if spec.master_timeout > 0.0 {
+    // The guessed run time of an effect with neither an appearance nor an
+    // authored timeout (a voice or weapon carrier).
+    let run_time = if spec.master_timeout > 0.0 {
         spec.master_timeout.clamp(0.5, 6.0)
     } else if spec.is_looping {
         spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
@@ -696,7 +614,7 @@ pub(super) fn spawn_cue_effect(
         target: fx_target,
         ability: cue.ability,
         on_hit: cue.on_hit,
-        channel: cancellable_channel,
+        channel: None,
         appearance,
         saw_arrival: false,
         anchor_override: None,

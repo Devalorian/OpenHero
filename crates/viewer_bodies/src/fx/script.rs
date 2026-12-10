@@ -15,6 +15,7 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use play::{AbilityId, EntityId};
 use swtor_world::appearance_script::{Context, EffResult, Output, Run, ScriptPlan, Start};
+use swtor_world::effect_program::{EffectProgram, Play, State};
 use viewer::state::Game;
 
 use super::*;
@@ -27,6 +28,9 @@ const NOTE_REPLAY: f32 = 0.3;
 /// A run older than this is dropped even if its appearance never ended.
 /// OpenHero's own bound.
 const RUN_LIMIT: f32 = 150.0;
+/// The runs of one use whose appearances end within this many seconds of
+/// each other start the ability's end scripts once. OpenHero's own bound.
+const END_GROUP: f32 = 0.5;
 
 /// One live run of a script.
 pub(super) struct LiveRun {
@@ -56,7 +60,50 @@ pub struct FxScripts {
     /// Recent notes: the body, the ability animation it was playing, the
     /// note and the time.
     recent: Vec<(EntityId, Option<AbilityId>, u32, f32)>,
+    /// When each caster's ability last started its end scripts.
+    ends_started: Vec<(EntityId, AbilityId, f32)>,
     seed: u32,
+}
+
+/// What the effects' conditions see of the fight when a hit lands or an
+/// effect ends. The target is the caster when the cue names none (a buff on
+/// the caster). On a hit the target counts as alive: the hit's effects
+/// check it before the hit's damage, and the cue arrives after it.
+fn effect_state(
+    game: Option<&Game>,
+    caster: EntityId,
+    target: Option<EntityId>,
+    weapons: &[(i64, i64)],
+    random: f32,
+    on_hit: bool,
+) -> State {
+    let t = target.unwrap_or(caster);
+    let mut s = State {
+        target_is_caster: t == caster,
+        caster_weapons: weapons.to_vec(),
+        caster_dual_wielding: weapons.iter().any(|(slot, _)| matches!(slot, 3 | 4)),
+        random,
+        ..Default::default()
+    };
+    let Some(g) = game else { return s };
+    s.caster_in_combat = g.world.in_combat(caster);
+    let Some(c) = g.world.unit(caster) else { return s };
+    s.caster_alive = c.alive();
+    s.caster_stealthed = c.stealthed;
+    s.caster_in_cover = c.in_cover;
+    s.caster_is_player = c.brain.is_none();
+    match g.world.unit(t) {
+        Some(u) => {
+            s.target_alive = on_hit || u.alive();
+            s.target_is_enemy = c.opposes(u);
+            s.target_is_player = u.brain.is_none();
+            let d = |i: usize| (u.position[i] - c.position[i]) as f32;
+            // Positions are in centimetres.
+            s.distance = Some((d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt() / 100.0);
+        }
+        None => s.target_exists = false,
+    }
+    s
 }
 
 /// The effects a step asked for, waiting to be spawned or stopped.
@@ -156,7 +203,56 @@ impl FxScripts {
             }
         }
         let start = if cue.on_hit { Start::Hit } else { Start::Use };
+        self.start_plans(commands, now, cue, start, plans, appearances, shake, game, instances, debuff);
+    }
+
+    /// Starts every plan of `plans` that begins at `start` and whose effect
+    /// conditions let it play.
+    #[allow(clippy::too_many_arguments)]
+    fn start_plans(
+        &mut self,
+        commands: &mut Commands,
+        now: f32,
+        cue: &FxCue,
+        start: Start,
+        plans: &[Arc<ScriptPlan>],
+        appearances: &mut FxAppearances,
+        shake: &mut FxCameraShake,
+        game: Option<&Game>,
+        instances: &mut Query<(Entity, &mut FxInstance)>,
+        debuff: Option<AbilityId>,
+    ) {
+        // One run of each effect program per cue, shared by its plans.
+        let random = self.random();
+        let mut runs: Vec<(*const EffectProgram, Vec<Play>)> = Vec::new();
+        // A script two sub-effects play starts once for a cue.
+        let mut started: Vec<&str> = Vec::new();
         for plan in plans.iter().filter(|p| p.start == start) {
+            if started.iter().any(|n| n.eq_ignore_ascii_case(&plan.name)) {
+                continue;
+            }
+            if let Some(gate) = &plan.gate {
+                let key = Arc::as_ptr(&gate.program);
+                if !runs.iter().any(|(k, _)| *k == key) {
+                    let state = effect_state(
+                        game,
+                        cue.caster,
+                        cue.target,
+                        &plan.caster_weapons,
+                        random,
+                        start == Start::Hit,
+                    );
+                    runs.push((key, gate.program.plays(&state)));
+                }
+                let plays = &runs.iter().find(|(k, _)| *k == key).unwrap().1;
+                if !gate.open(plays, cue.result) {
+                    if log_on() {
+                        println!("script {} ({start:?}): its effect conditions do not pass", plan.name);
+                    }
+                    continue;
+                }
+            }
+            started.push(&plan.name);
             let appearance = appearances.begin_script(now, cue, plan.effects_hold(), debuff);
             appearances.fresh.push(appearance);
             let mut run = Run::new(&plan.script);
@@ -166,12 +262,8 @@ impl FxScripts {
             if log_on() {
                 let h = plan.effects_hold();
                 println!(
-                    "script {} ({}): animation {}, projectile {}, buff {}",
-                    plan.name,
-                    if cue.on_hit { "hit" } else { "use" },
-                    h.animation,
-                    h.projectile,
-                    h.buff
+                    "script {} ({start:?}): animation {}, projectile {}, buff {}",
+                    plan.name, h.animation, h.projectile, h.buff
                 );
             }
             self.runs.push(LiveRun {
@@ -239,7 +331,7 @@ fn apply(
         caster: r.caster,
         target: r.target,
         ability: r.ability,
-        on_hit: r.plan.start == Start::Hit,
+        on_hit: r.plan.start != Start::Use,
         ground_pos: r.ground_pos,
         result: None,
     };
@@ -267,8 +359,7 @@ fn apply(
                     &cue,
                     appearance,
                     fx.shake,
-                    fx.game,
-                    (None, None, None, None),
+                    fx.game
                 );
                 if let Some(h) = cmd.handle.as_deref().filter(|h| !h.is_empty()) {
                     r.handles.entry(h.to_ascii_lowercase()).or_default().push(ent);
@@ -325,8 +416,7 @@ fn apply(
                         &cue,
                         None,
                         fx.shake,
-                        fx.game,
-                        (None, None, None, None),
+                        fx.game
                     );
                 }
             }
@@ -383,6 +473,7 @@ pub fn step_scripts(
         return;
     }
     let recent = scripts.recent.clone();
+    let mut ending: Vec<FxCue> = Vec::new();
     for i in 0..scripts.runs.len() {
         let fresh = std::mem::take(&mut scripts.runs[i].fresh);
         let notes: Vec<(EntityId, Option<AbilityId>, u32)> = recent
@@ -429,6 +520,19 @@ pub fn step_scripts(
         }
         let appearance = scripts.runs[i].appearance;
         let too_old = now - scripts.runs[i].born > RUN_LIMIT;
+        if (ended.contains_key(&appearance) || too_old) && scripts.runs[i].plan.start != Start::End {
+            let r = &scripts.runs[i];
+            if !ending.iter().any(|c: &FxCue| c.caster == r.caster && c.ability == r.ability) {
+                ending.push(FxCue {
+                    caster: r.caster,
+                    target: r.target,
+                    ability: r.ability,
+                    on_hit: true,
+                    ground_pos: r.ground_pos,
+                    result: None,
+                });
+            }
+        }
         if ended.contains_key(&appearance) || too_old {
             let ctx = scripts.context(game, i);
             let r = &mut scripts.runs[i];
@@ -438,4 +542,43 @@ pub fn step_scripts(
         }
     }
     scripts.runs.retain(|r| !r.run.ended());
+    // The end of a use removes its effects, which starts the scripts their
+    // removal plays: the end of a channel or of a buff. A use is over when
+    // the last of its runs has ended.
+    scripts.ends_started.retain(|e| now - e.2 <= END_GROUP);
+    for cue in ending {
+        if scripts.runs.iter().any(|r| {
+            r.caster == cue.caster && r.ability == cue.ability && r.plan.start != Start::End
+        }) {
+            continue;
+        }
+        if scripts
+            .ends_started
+            .iter()
+            .any(|e| e.0 == cue.caster && e.1 == cue.ability)
+        {
+            continue;
+        }
+        let plans = ability_scripts(cue.ability);
+        if !plans.iter().any(|p| p.start == Start::End) {
+            continue;
+        }
+        scripts.ends_started.push((cue.caster, cue.ability, now));
+        let debuff = game
+            .and_then(|g| g.world.ability(cue.ability))
+            .and_then(|d| d.debuff)
+            .map(|(id, _)| id);
+        scripts.start_plans(
+            &mut commands,
+            now,
+            &cue,
+            Start::End,
+            &plans,
+            &mut appearances,
+            &mut shake,
+            game,
+            &mut instances,
+            debuff,
+        );
+    }
 }

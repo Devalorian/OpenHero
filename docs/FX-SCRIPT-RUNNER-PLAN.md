@@ -2,7 +2,9 @@
 
 This plan covers audit items S1 to S8 in `FX-PARITY-AUDIT.md`. It replaces OpenHero's fixed "use" and "hit" effect lists with the client's own way of playing an ability's effects: an appearance script that runs live for each cast. Item G1 (`FX-G1-PLAN.md`) is paused at step 2. Its remaining steps fit inside this work, as noted below.
 
-## 1. What OpenHero does today
+## 1. What OpenHero did before this plan
+
+This section describes OpenHero before the runner. Section 4 gives the current state.
 
 - When a kit is built, the armory reads each ability's appearance scripts once. It sorts every effect they play into a fixed "use" list and a fixed "hit" list.
 - Steps are filtered once, at load time. A step that needs a death blow, cover, stealth, a mount or being out of combat is always dropped. A step gated on a combat result is kept only if the result list includes a normal hit or a critical hit. So misses, parries, deflections and dodges never play their own effects.
@@ -27,10 +29,11 @@ Each question was answered from the client's compiled scripts and the game data.
 ### 3.1 Which scripts run for a cast
 
 - An ability names its activation script itself. That script plays when the ability is used.
-- Every other script is named by an effect of the ability. An effect plays a script in one of two ways. The first is an appearance action inside a sub-effect. The second is the effect's appearance list, which is keyed by the sub-effect's number, counted from 1, and which may mark the script as played on apply.
-- Variants of a script (by range, weapon, ammunition or talent) are not chosen on the client. Each variant sits in its own sub-effect, and each sub-effect has conditions that the server checks. The client plays only the scripts of the sub-effects that ran.
-- A census of all 108,765 effect records found 71,893 sub-effects that play a script. Of these, 23,191 have conditions. The conditions by name, with the number of sub-effects each gates, are: IfCalledByEffect 10,010; unnamed 8,614; IsAlive 4,845; IsEnemy 1,566; HasEffect 1,423; NOTHasEffect 1,033; IsPlayer 1,006; IfDifficulty 878; InRange 543; Else 521; HasAbility 386; IfElseBlock 286; IsObject 262; IsInCombat 210; IfToughness 192; IfSpellHit 169; NOTPassesConditional 152; ImmuneByResolve 139; RandomChance 128; and NOTIfPrimaryTarget 127. Smaller names are in the census output of `effect_conditions_census`.
-- For example, Mortar Volley's long, middle and short range scripts sit in three sub-effects of one effect. Each is gated by an `InRange` condition with a maximum and a minimum distance: 10 and 2.001, then 2 and 1.001, and so on.
+- Every other script is named by an effect of the ability. A sub-effect plays a script through a play-appearance action. The effect's appearance list repeats the same scripts, keyed by the sub-effect's position counted from 0, and marks the ones held while the effect lasts ("on apply").
+- Variants of a script (by range, weapon, ammunition or talent) are not chosen on the client. Each variant sits in its own sub-effect, and the server checks each sub-effect's conditions. The client plays only the scripts of the sub-effects that ran. Section 3.7 describes how the effects run.
+- A census of all 108,765 effect records found 39,144 sub-effects that play a script. Of these, 7,541 carry conditions of their own, 12,502 conditions in all. Most other gating sits on the action-less guard sub-effects described in section 3.7, so `IfCalledByEffect` is rare here. The conditions by kind, with the number of each, are: IsAlive 2,954; HasEffect 2,406; IsEnemy 1,362; IsPlayer 751; Else 680; InRange 639; IfDifficulty 605; HasAbility 324; IfElseBlock 263; IsObject 245; PassesConditional 245; NotHasEffect 243; RandomChance 212; IfPrimaryTarget 168; IsInCombat 152; IsFriend 141; IfCalledByEffect 132; IfToughness 129; IfNightmareMode 87; IfHealth 84; IsCompanion 82; IsNotPlayer 72; IsDualWielding 59; IfCharges 56; IsNotInCombat 53; IfWeaponType 50; IsClass 36; IfSpellHit 33; IsNotDualWielding 28; IsNotInCover 24; IsTargetCaster 24; IsWarzoneTeam 22; IfCasterPositioning 18; IsDiscipline 18; HasSpecifiedResourceAmount 15; IfFaction 12; IsNotStealthed 8; IfWeaponMode 8; IsEnemyNumber 7; HasEffectAtChargeCount 7; IsAlignment 7; IsCreatureType 7; IsPolymorphed 6; IsDead 5; IsStealthed 5; IsPartyMember 4; IsInCover 4; HasRangedWeapon 3; IsAlerted 3; IfResult 3; and IsArea 1. An earlier census in this document accepted both 0- and 1-based keys and counted 71,893 sub-effects; that count was too high.
+- The same census counted the sub-effects that play a script by their trigger lists. 28,588 have no triggers and run when their effect is applied. The largest triggered groups are OnTick alone (2,180), OnPreRemove alone (2,070), OnApply with OnRefresh (1,146), OnTimerExpired (977), OnApply alone (703), OnApply with OnTick (572) and OnPreDamageTaken (456). The full list is in the census output.
+- For example, Mortar Volley's long, middle and short range scripts sit in three sub-effects of one effect. Each is gated by an `InRange` condition with a maximum and a minimum distance in tens of metres: 10 and 2, then 2 and 1, then 1 and 0. The second and third also carry `Else`.
 
 ### 3.2 Conditions
 
@@ -88,22 +91,39 @@ All 43 condition numbers are named in the game's own enum. Every condition of a 
 
 - The script ends when its appearance ends, by the rule G1 found. At that moment, the guaranteed steps that never ran, and then the end steps, run.
 
+### 3.7 How an ability's effects run
+
+- An ability lists its effects by id. Each effect is a list of sub-effects, and each sub-effect has triggers, conditions, a logic list and actions.
+- A condition has a kind (`effCondition`), a negation flag (parameter 146), and the actor it checks (parameter 9: 2 the caster, 3 the target, 4 the primary target). Its other parameters depend on the kind. `InRange` has a maximum (66), a minimum (67) and a range check type (187, where 1 measures to the target's center). `RandomChance` has a percent chance (90). `IfWeaponType` has a slot (75) and a type (76). `HasEffect` has a set of effect tags; it looks for an effect carrying one of them.
+- An effect has its own set of tags, which the has-effect conditions look for.
+- The logic list combines a sub-effect's conditions in postfix order. Each entry either pushes one condition, by its key in the condition map, or applies an operator: 2 is AND and 3 is OR. For example, Force Lightning's tick sub-effect reads "10 Force, or (the Electric Induction talent and 9 Force)". A sub-effect with conditions and no logic list needs all of them.
+- A call-effect action (`effAction` 5) runs another effect of the same ability, by its position in the ability's effect list (parameter 15). It may list the results the hit needs (parameter 141). Most calls from a hit list 63, 32 and 1: a glancing hit, a critical hit or a plain hit.
+- Called effects begin with a sub-effect that has conditions and no actions, most often `IfCalledByEffect` and `IsAlive`, sometimes with `ImmuneByResolve` or `HasAbility`. These guard sub-effects decide whether the effect runs at all.
+- Many abilities hold two copies of a debuff effect: one for a target that is not immune by resolve (a root) and one for a target that is (a slow). Both play the same debuff script.
+- A talent's effects are often part of the base ability and are gated by `HasAbility`, which names the talent.
+- Trigger numbers (`effTrigger`) include 2 OnTick, 3 OnTravelComplete, 4 OnDamageTaken, 5 OnPreRemove, 6 OnTimerExpired, 7 OnApply, 9 OnChannelingEnded, 10 OnDamageDealt, 12 OnPreDamageTaken, 13 OnDeath, 29 OnRemove, 30 OnRefresh, 31 OnPreDeath, 33 OnHealingTaken and 47 OnModalUserDeactivated (the second press of a toggled ability such as Phase Walk).
+- The end script of a channel (`channel_end` in Force Lightning, `exit` in Full Auto, `end` in Mortar Volley) sits in a sub-effect of the channel's effect with the OnPreRemove trigger.
+
+OpenHero's evaluator (`swtor_world::effect_program`) runs every effect of the ability when it fires. The ones meant to run only when called stop at their guard. Inside an effect it runs the sub-effects in order. A failed sub-effect with no actions stops the effect. A passed sub-effect plays its scripts and runs its calls. An `Else` condition passes only when no sub-effect since the last one without `Else` passed. A sub-effect with no triggers, or with OnApply, OnTick, OnRefresh or OnTravelComplete, plays at the hit. A sub-effect with OnPreRemove, OnRemove or OnChannelingEnded plays when the use ends. A sub-effect with only other triggers reacts to events OpenHero's fights do not raise, so it never plays. The inferred parts are listed in section 5.
+
 ## 4. Changes, in order
 
-1. **Script data at load.** Done. The armory builds a plan for each script an ability plays. A plan holds the parsed script and each effect command's effect, resolved once with its roles, bones and projectile data and without any timing. Scripts the ability names start on its use, and scripts its effects name start on its hit.
+1. **Script data at load.** Done. The armory builds a plan for each script an ability can play. A plan holds the parsed script and each effect command's effect, resolved once with its roles, bones and projectile data and without any timing. The scripts the ability names itself start on its use and always play. The scripts its effects play carry a gate: the ability's effect program, the place of the play in it, and the results the hit needs. A gated script starts on the hit, or when the use ends for a script on a removal trigger.
 2. **The runner.** Done. The runner is plain logic in the world crate (`appearance_script`), with tests. It runs untriggered steps at the start, note and projectile steps when they arrive, and the guaranteed and end steps at the end. It checks every condition by the client's rules, with the defaults in section 5 for state OpenHero does not have.
-3. **Inputs.** Done. Each use and hit of an ability with scripts starts its runs. A hit carries its combat result (hit, critical hit, parry, resist). The bodies report every animation note, including the built-in begin, end and blend-out notes. The projectile tracker reports collide, near and timeout events by projectile name. The end of each run's appearance ends the run.
+3. **Inputs.** Done. Each use and hit of an ability starts its runs. Before a gated script starts, the runner runs the ability's effect program on the fight's state and starts the script only if the program plays it at that place and the hit's result is one the call needs. A hit carries its combat result (hit, critical hit, parry, resist). The bodies report every animation note, including the built-in begin, end and blend-out notes. The projectile tracker reports collide, near and timeout events by projectile name. The end of each run's appearance ends the run. When the last run of a caster's use of an ability has ended, the ability's end scripts start.
 4. **Outputs.** Done, except for animations. `PlayFX` and `PlayProjectile` start their effect under the run's appearance. `StopFX` removes the effects started under its handle at once. Camera shakes, voice cues and weapon commands go to their existing players. `PlayAnim` is only reported in the effect log, because the body still picks the ability's animations itself.
-5. **Removal of the old path.** Not done. The old "use" and "hit" lists are still built. They play only when `OPENHERO_OLD_FX` is set, for comparison.
-6. **Checks.** Not done.
+5. **Removal of the old path.** Done. The "use" and "hit" effect lists, their load-time step filter and trigger delays, the name rules that chose scripts, the `OPENHERO_OLD_FX` switch, the guessed channel and cast lifetimes of effects, and the unused `epp_runtime.rs` are gone. The body's clip list and the knockdown and stun scan now read the same script selection as the runner.
+6. **Checks.** Partly done. Unit tests cover the evaluator's distance bands, its AND and OR logic, its negated guards, its call results and its removal triggers. Tests on the live game data cover Force Lightning (loop on use, end on removal), Mortar Volley (one distance band at 50, 15 and 5 metres), Force Leap (the leap plays, the no-charge variant does not, the root plays on a hit and not on a parry), Ravage (no slow without its talent) and Full Auto (damage on a hit and not on a miss, exit on removal). The traces of these five abilities through the running program are not done yet.
 
 ### Legacy paths that remain
 
-- The armory's `ability_clips_and_fx` still builds the "use" and "hit" lists, with its load-time step filter, its trigger delays and its name rules. The lists play only with `OPENHERO_OLD_FX` set, or for an ability without scripts.
-- `legacy_kept_scripts` still chooses which scripts play by their names (range, dual-wield, ammunition, double-bladed, burst, charge and passive-skill rules). It stays until the server-side sub-effect conditions are evaluated. The same rules drop every script whose name ends in `.channel_end`, so the end animation and end effect of a channel, such as Force Lightning's, still do not play. In the game data these scripts start when the channel's effect is removed.
-- Sounds named in scripts (`audio_` effects) still play through the older ability sound path, not through the runner.
-- The body's driver still chooses the ability's clips from the list the armory builds.
-- `openhero/src/epp_runtime.rs` is still in the tree and still unused.
+- Sounds named in scripts (`audio_` effects) still play through the older ability sound path, not through the runner. That path now reads the same script selection, but it is registered once at load. It keeps the effect scripts whose conditions pass in a plain fight (an enemy target at an unknown distance, no talents), so Mortar Volley plays its long-range sounds at any distance. It leaves out the end scripts' sounds, as before.
+- The body's driver still chooses the ability's clips itself. `PlayAnim` from the runner is not routed to the body.
+- The census tool `script_selection_census` keeps a copy of the removed name rules, to compare the old choice with the new one. Nothing in the program uses it.
+
+### Conditions the evaluator does not check
+
+These kinds always pass in OpenHero: IfDifficulty, IfNightmareMode, IfElseBlock, PassesConditional, IfPrimaryTarget, IfToughness, IfHealth, IfCharges, IsClass, IfSpellHit, IsWarzoneTeam, IfCasterPositioning, IsDiscipline, IfFaction, IfWeaponMode, IsEnemyNumber, HasEffectAtChargeCount, IsAlignment, IsCreatureType, IsPolymorphed, IsAlerted, IfResult and IsArea, and every kind the census did not meet. The kinds with fixed answers are listed in section 5.
 
 ## 5. Inferences
 
@@ -122,3 +142,14 @@ Each of these rules could not be read from the client. OpenHero uses them until 
 11. An effect slot a script leaves to the default follows the body the script starts on: the caster for a use script and the target for a hit script.
 12. The blend-out note (2) arrives together with the end note (1). A clip replaced before its end still reports both notes.
 13. A caster note counts for a run only while the caster plays that run's ability animation. Notes from the 0.3 seconds before a run starts are given to it, because the body and the effects hear the same fight event in separate systems.
+14. Every effect of an ability runs when it fires, and a called effect is held back only by its own `IfCalledByEffect` guard. The records do not say which effects run first.
+15. A sub-effect whose conditions fail and that has no actions stops its effect. This matches every guard seen in the data.
+16. An `Else` condition on a sub-effect passes only when no sub-effect since the last one without `Else` passed.
+17. A sub-effect with no triggers in a called effect plays at the moment of the call. Its results requirement is the call's.
+18. A has-effect condition passes only for an effect of the same ability applied earlier in the same run of the program. OpenHero does not track other buffs by tag.
+19. `HasAbility` fails, because OpenHero's characters have no talents. `HasSpecifiedResourceAmount` passes. `ImmuneByResolve` fails. `IsCompanion`, `IsObject` and `IsPartyMember` fail. `IfToughness` passes.
+20. On a hit, the target counts as alive, because the hit's effects check it before the hit's damage lands.
+21. A cue without a target is a buff on the caster, so the caster is the target.
+22. The distance for `InRange` is the straight-line distance from the caster to the target the hit names, in metres. The bounds are read in tens of metres, like every distance in the ability records.
+23. A use is over, and its end scripts start, when the last of its runs has ended.
+24. A script two sub-effects play starts once for a cue.

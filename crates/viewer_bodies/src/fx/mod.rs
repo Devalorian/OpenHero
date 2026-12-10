@@ -37,8 +37,8 @@ pub use particles::{
 };
 pub use registry::{
     ActiveShake, AttenuatedSoundEvent, FxAreaWind, FxCameraShake, FxCue, FxCues, FxSoundQueue,
-    FxStops, apply_camera_shake, push_body_notes, set_ability_buff_duration, set_ability_cast,
-    set_ability_channel, set_ability_fx, set_ability_scripts,
+    FxStops, apply_camera_shake, push_body_notes, set_ability_buff_duration,
+    set_ability_scripts,
 };
 pub use script::{FxScripts, step_scripts};
 pub use step::step_fx;
@@ -57,7 +57,7 @@ use particles::{
 };
 use projectors_lights::{spawn_light_node, spawn_projector_node};
 use registry::{
-    CAST_COUNTER, ability_buff, ability_cast, ability_channel, ability_fx, ability_scripts,
+    CAST_COUNTER, ability_scripts,
     take_body_notes,
 };
 use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner};
