@@ -18,6 +18,7 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 | `393e0c7`, `873111b` | The legacy effect code audit |
 | `173cf31` | The binding rewrite, described below |
 | `ba84226` | Each sound starts on its own trigger, node and delay |
+| `99295f4` | Each effect's sounds play once: the graph starts them, and the caller starts only a sound dummy's event |
 
 ## What was learned
 
