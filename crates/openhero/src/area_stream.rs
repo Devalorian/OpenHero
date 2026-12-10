@@ -235,6 +235,20 @@ pub(crate) struct PendingAreaNpcs {
     /// before any other: by distance alone they waited behind every nearer
     /// NPC of a freshly loaded area and missed the scene.
     pub(crate) first: std::collections::HashSet<String>,
+    /// The arrival's NPCs the build left to the streamer: the loading
+    /// screen stays until each is dressed.
+    pub(crate) arrival: std::collections::HashSet<String>,
+}
+
+/// How long the arrival's build dresses NPCs in its own frame before
+/// leaving the rest to the streamer (`OPENHERO_ARRIVAL_DRESS_MS`, 30 ms).
+fn arrival_dress_budget() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        viewer::run_env::var("OPENHERO_ARRIVAL_DRESS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30),
+    )
 }
 
 /// One NPC's look, read on a worker, with its materials' decoded maps.
@@ -2001,6 +2015,7 @@ pub(crate) fn reveal_area(
     drawn: Res<viewer::drawn::DrawnFrames>,
     screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
     staged: Res<crate::uploads::StagedUploads>,
+    npcs: Option<Res<PendingAreaNpcs>>,
     story: Option<Res<crate::story::StoryRun>>,
     mut story_wait: Local<Option<std::time::Instant>>,
 ) {
@@ -2009,8 +2024,14 @@ pub(crate) fn reveal_area(
         *story_wait = None;
         return;
     };
-    // The area's meshes and images are still being handed over.
-    if !staged.is_empty() {
+    // The area's meshes and images are still being handed over, or the
+    // arrival's NPCs are still being dressed.
+    let npcs_left = npcs.as_deref().is_some_and(|n| !n.arrival.is_empty())
+        && reveal.since.elapsed() < LOADING_SCREEN_LIMIT;
+    if !staged.is_empty() || npcs_left {
+        if npcs_left {
+            reveal.drawn = drawn.count();
+        }
         return;
     }
     // A class story's intro opens straight from the loading screen, as the
@@ -3328,7 +3349,21 @@ pub(crate) fn show_area_people(
             let mut mesh_cache = viewer_bodies::OutfitMeshCache::default();
             let mut empty_spawners = 0;
             let mut pending_area_enemies: Vec<(Entity, viewer::model::Spawner)> = Vec::new();
+            // Past the arrival's dressing budget, the NPCs whose looks are
+            // read go to the streamer, which dresses one a frame before any
+            // other; the loading screen waits for them ([`reveal_area`]).
+            let dress_started = std::time::Instant::now();
+            let dress_budget = arrival_dress_budget();
+            let mut leftover: Vec<viewer::model::Spawner> = Vec::new();
             for spawner in &immediate_spawners {
+                if looks
+                    && use_streaming
+                    && dress_started.elapsed() >= dress_budget
+                    && area_looks.contains_key(&spawner.name)
+                {
+                    leftover.push((*spawner).clone());
+                    continue;
+                }
                 // A humanoid whose head resolves wears its whole
                 // look, skinned to its own body type and playing its
                 // idle. Anything that cannot be dressed falls back to
@@ -3460,11 +3495,26 @@ pub(crate) fn show_area_people(
             let mut upscale_pairs = look_library.upscale_pairs.clone();
             upscale_pairs.extend(test_library.upscale_pairs.iter().cloned());
             commands.insert_resource(CharacterUpscalePairs(upscale_pairs));
-            if !deferred_spawners.is_empty() {
+            if !leftover.is_empty() {
+                info!(
+                    "arrival: {} NPC(s) dressed in the build, {} left to the streamer behind the loading screen",
+                    dressed,
+                    leftover.len()
+                );
+            }
+            if !deferred_spawners.is_empty() || !leftover.is_empty() {
+                let arrival: std::collections::HashSet<String> =
+                    leftover.iter().map(|s| s.name.clone()).collect();
+                let read = leftover
+                    .iter()
+                    .filter_map(|s| area_looks.remove(&s.name).map(|look| (s.name.clone(), Ok(look))))
+                    .collect();
+                let mut pending = leftover;
+                pending.extend(deferred_spawners);
                 commands.insert_resource(PendingAreaNpcs {
                     install: install.clone(),
                     catalog: catalog.clone(),
-                    pending: deferred_spawners,
+                    pending,
                     stream_radius,
                     looks_enabled: looks,
                     sets: sets.clone(),
@@ -3474,8 +3524,9 @@ pub(crate) fn show_area_people(
                     look_library,
                     mesh_cache,
                     reading: Default::default(),
-                    read: Default::default(),
-                    first: Default::default(),
+                    read,
+                    first: arrival.clone(),
+                    arrival,
                 });
             }
             if music_enabled() {
@@ -4215,6 +4266,7 @@ pub(crate) fn stream_area_npcs(
         mesh_cache,
         reading,
         read,
+        arrival,
         ..
     } = pending;
     // Finished reads: their materials join the library.
@@ -4372,7 +4424,8 @@ pub(crate) fn stream_area_npcs(
     }
     to_remove.sort_unstable_by(|a, b| b.cmp(a));
     for idx in to_remove {
-        list.swap_remove(idx);
+        let gone = list.swap_remove(idx);
+        arrival.remove(&gone.name);
     }
 }
 
