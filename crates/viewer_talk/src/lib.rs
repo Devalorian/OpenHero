@@ -305,12 +305,21 @@ pub fn open_conversation_with(
     let checked = viewer::talk::quests_checked(&c);
     // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
     // step would put its first mission back to step 1.
+    // The defaults' `quest_step` only starts a mission the log doesn't hold
+    // yet: put on held ones it moved the player's own mission back to step 1
+    // whenever its conversation opened (answering Derrin Weller's holocom
+    // call at step 5 played his step-1 line and left the mission on a step
+    // with no task). Set in the run's environment, it still forces each.
+    let forced = viewer::run_env::var(viewer::run_env::QUEST_STEP_FROM_DEFAULTS).is_err();
     if let Some(step) = viewer::run_env::var("OPENHERO_QUEST_STEP")
         .ok()
         .filter(|_| viewer::run_env::var("OPENHERO_STORY").is_err())
         .and_then(|v| v.parse().ok())
     {
         for q in &checked {
+            if !forced && game.world.quests.progress(*q).is_some() {
+                continue;
+            }
             game.world.quests.take(*q);
             game.world.quests.set_step(*q, step);
         }

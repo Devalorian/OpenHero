@@ -58,6 +58,11 @@ pub(crate) fn apply_defaults() {
     match swtor_world::preset::Preset::read(&path) {
         Ok(defaults) => {
             let filled = defaults.fill_environment();
+            // A quest step from the defaults only starts missions the log
+            // lacks; conversations tell it from one asked for by hand.
+            if filled.iter().any(|(var, _)| *var == "OPENHERO_QUEST_STEP") {
+                viewer::run_env::set(viewer::run_env::QUEST_STEP_FROM_DEFAULTS, "1");
+            }
             eprintln!(
                 "defaults: {} ({} setting(s) filled)",
                 path.display(),
