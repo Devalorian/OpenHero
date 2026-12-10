@@ -268,21 +268,101 @@ The three kit fields do not point at ability records. Each one points at an abil
 
 The naming explains the counts in section 4. There is one kit per weapon family per role, not one per companion, so 180 rows share 47, 46 and 45 distinct kits.
 
+The install holds 47 kits across 16 weapon families. Fifteen families have all three roles, and `lokin_rakghoul` has only a damage kit and a tank kit.
+
+| family | roles |
+| --- | --- |
+| `assault_cannon` | damage, healer, tank |
+| `atst` | damage, healer, tank, as `basilisk_dps`, `basilisk_healer` and `basilisk_tank` |
+| `blaster` | damage, healer, tank |
+| `dual_blaster` | damage, healer, tank |
+| `dual_wield_lightsaber` | damage, healer, tank |
+| `dual_wield_lightsaber_dark` | damage, healer, tank |
+| `dualsaber` | damage, healer, tank |
+| `dualsaber_dark` | damage, healer, tank |
+| `lightsaber` | damage, healer, tank |
+| `lightsaber_dark` | damage, healer, tank |
+| `lokin_rakghoul` | damage, tank |
+| `non_human_droid` | damage, healer, tank |
+| `sniper_rifle` | damage, healer, tank |
+| `techblade` | damage, healer, tank |
+| `techblade_dark` | damage, healer, tank, with the healer role named `heal` |
+| `techstaff` | damage, healer, tank |
+
 The weapon family comes from the weapon the companion holds, which the row names in `_WeaponSpec`. A companion that changes to another weapon family changes its whole kit.
 
-### What each sniper rifle kit holds
+### Every kit's abilities
 
-The ability names below are the install's own, and the list is in the package's order.
+The table lists each kit's abilities in the package's order with the `abl.companion.` or `abl.` prefix dropped. The install spells the damage role `dps` and the heal role `healer`. A name that begins `weapon_set.` is the kit's own ability. A name that begins `player.` or `trait.` is a shared one.
 
-**Tank, 10 abilities.** `abl.companion.tank_threat_booster`, `abl.player.proficiency.weapon.sniper`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_attack`, `abl.player.proficiency.weapon.rifle`, `abl.player.proficiency.armor.shield`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.tank.single_target_taunt`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_pull_mk2`, `abl.companion.weapon_set.sniper_rifle.tank.single_target_attack`, `abl.companion.weapon_set.sniper_rifle.tank.aoe_taunt`.
+| kit | role | abilities |
+| --- | --- | --- |
+| `assault_cannon` | dps | `assault_cannon.dps.aoe_attack`, `assault_cannon.dps.execution_attack`, `assault_cannon.dps.single_stun`, `assault_cannon.dps.single_target_attack`, `assault_cannon.dps.single_target_dot`, `buff_controller_new`, `proficiency.weapon.assault_cannon` |
+| `assault_cannon` | healer | `assault_cannon.healer.channel_heal`, `assault_cannon.healer.kolto_shell`, `assault_cannon.healer.single_target_heal`, `assault_cannon.healer.single_target_hot`, `assault_cannon.healer.single_target_mez`, `buff_controller_new`, `proficiency.weapon.assault_cannon`, `trait.healer.ardent_protector.blaster`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `assault_cannon` | tank | `assault_cannon.tank.aoe_attack`, `assault_cannon.tank.aoe_pull_mk2`, `assault_cannon.tank.aoe_taunt`, `assault_cannon.tank.single_target_attack`, `assault_cannon.tank.single_target_taunt`, `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.assault_cannon`, `tank_threat_booster` |
+| `atst` | basilisk_dps | `atst.dps.basilisk_aoe_attack`, `atst.dps.basilisk_execution_attack`, `atst.dps.basilisk_single_stun`, `atst.dps.basilisk_single_target_attack`, `atst.dps.basilisk_single_target_dot`, `buff_controller_new`, `proficiency.weapon.rifle` |
+| `atst` | basilisk_healer | `atst.healer.basilisk_channel_heal`, `atst.healer.basilisk_kolto_shell`, `atst.healer.basilisk_single_target_heal`, `atst.healer.basilisk_single_target_hot`, `atst.healer.basilisk_single_target_mez`, `buff_controller_new`, `proficiency.weapon.rifle`, `trait.healer.ardent_protector.beast`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `atst` | basilisk_tank | `atst.tank.basilisk_aoe_attack`, `atst.tank.basilisk_aoe_pull`, `atst.tank.basilisk_aoe_taunt`, `atst.tank.basilisk_single_target_attack`, `atst.tank.basilisk_single_target_taunt`, `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.rifle`, `tank_threat_booster` |
+| `blaster` | dps | `blaster.dps.aoe_attack`, `blaster.dps.execution_attack`, `blaster.dps.single_stun`, `blaster.dps.single_target_attack`, `blaster.dps.single_target_dot`, `buff_controller_new`, `proficiency.weapon.pistol` |
+| `blaster` | healer | `blaster.healer.channel_heal`, `blaster.healer.kolto_shell`, `blaster.healer.single_target_heal`, `blaster.healer.single_target_hot`, `blaster.healer.single_target_mez`, `buff_controller_new`, `proficiency.weapon.pistol`, `trait.healer.ardent_protector.blaster`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `blaster` | tank | `blaster.tank.aoe_attack`, `blaster.tank.aoe_pull_mk2`, `blaster.tank.aoe_taunt`, `blaster.tank.single_target_attack`, `blaster.tank.single_target_taunt`, `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.pistol`, `tank_threat_booster` |
+| `dual_blaster` | dps | `buff_controller_new`, `dual_blaster.dps.aoe_attack`, `dual_blaster.dps.execution_attack`, `dual_blaster.dps.single_stun`, `dual_blaster.dps.single_target_attack`, `dual_blaster.dps.single_target_dot`, `dual_wield`, `proficiency.weapon.pistol` |
+| `dual_blaster` | healer | `buff_controller_new`, `dual_blaster.healer.channel_heal`, `dual_blaster.healer.kolto_shell`, `dual_blaster.healer.single_target_heal`, `dual_blaster.healer.single_target_hot`, `dual_blaster.healer.single_target_mez`, `dual_wield`, `proficiency.weapon.pistol`, `trait.healer.ardent_protector.blaster`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `dual_blaster` | tank | `buff_controller_new`, `dual_blaster.tank.aoe_attack`, `dual_blaster.tank.aoe_pull_mk2`, `dual_blaster.tank.aoe_taunt`, `dual_blaster.tank.single_target_attack`, `dual_blaster.tank.single_target_taunt`, `dual_wield`, `proficiency.armor.shield`, `proficiency.weapon.pistol`, `tank_threat_booster` |
+| `dualsaber_dark` | dps | `buff_controller_new`, `dualsaber_dark.dps.aoe_attack`, `dualsaber_dark.dps.execution_attack`, `dualsaber_dark.dps.single_stun`, `dualsaber_dark.dps.single_target_attack`, `dualsaber_dark.dps.single_target_dot`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber` |
+| `dualsaber_dark` | healer | `buff_controller_new`, `dualsaber_dark.healer.channel_heal`, `dualsaber_dark.healer.kolto_shell`, `dualsaber_dark.healer.single_target_heal`, `dualsaber_dark.healer.single_target_hot`, `dualsaber_dark.healer.single_target_mez`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `dualsaber_dark` | tank | `buff_controller_new`, `dualsaber_dark.tank.aoe_attack`, `dualsaber_dark.tank.aoe_pull_mk2`, `dualsaber_dark.tank.aoe_taunt`, `dualsaber_dark.tank.single_target_attack`, `dualsaber_dark.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber`, `tank_threat_booster` |
+| `dualsaber` | dps | `buff_controller_new`, `dualsaber.dps.aoe_attack`, `dualsaber.dps.execution_attack`, `dualsaber.dps.single_stun`, `dualsaber.dps.single_target_attack`, `dualsaber.dps.single_target_dot`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber` |
+| `dualsaber` | healer | `buff_controller_new`, `dualsaber.healer.channel_heal`, `dualsaber.healer.kolto_shell`, `dualsaber.healer.single_target_heal`, `dualsaber.healer.single_target_hot`, `dualsaber.healer.single_target_mez`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `dualsaber` | tank | `buff_controller_new`, `dualsaber.tank.aoe_attack`, `dualsaber.tank.aoe_pull_mk2`, `dualsaber.tank.aoe_taunt`, `dualsaber.tank.single_target_attack`, `dualsaber.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.electrostaff`, `proficiency.weapon.polesaber`, `tank_threat_booster` |
+| `dual_wield_lightsaber_dark` | dps | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber_dark.dps.aoe_attack`, `dualwield_lightsaber_dark.dps.execution_attack`, `dualwield_lightsaber_dark.dps.single_stun`, `dualwield_lightsaber_dark.dps.single_target_attack`, `dualwield_lightsaber_dark.dps.single_target_dot`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword` |
+| `dual_wield_lightsaber_dark` | healer | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber_dark.healer.channel_heal`, `dualwield_lightsaber_dark.healer.kolto_shell`, `dualwield_lightsaber_dark.healer.single_target_heal`, `dualwield_lightsaber_dark.healer.single_target_hot`, `dualwield_lightsaber_dark.healer.single_target_mez`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `dual_wield_lightsaber_dark` | tank | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber_dark.tank.aoe_attack`, `dualwield_lightsaber_dark.tank.aoe_pull_mk2`, `dualwield_lightsaber_dark.tank.aoe_taunt`, `dualwield_lightsaber_dark.tank.single_target_attack`, `dualwield_lightsaber_dark.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `tank_threat_booster` |
+| `dual_wield_lightsaber` | dps | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber.dps.aoe_attack`, `dualwield_lightsaber.dps.execution_attack`, `dualwield_lightsaber.dps.single_stun`, `dualwield_lightsaber.dps.single_target_attack`, `dualwield_lightsaber.dps.single_target_dot`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword` |
+| `dual_wield_lightsaber` | healer | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber.healer.channel_heal`, `dualwield_lightsaber.healer.kolto_shell`, `dualwield_lightsaber.healer.single_target_heal`, `dualwield_lightsaber.healer.single_target_hot`, `dualwield_lightsaber.healer.single_target_mez`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `dual_wield_lightsaber` | tank | `buff_controller_new`, `dual_wield`, `dualwield_lightsaber.tank.aoe_attack`, `dualwield_lightsaber.tank.aoe_pull_mk2`, `dualwield_lightsaber.tank.aoe_taunt`, `dualwield_lightsaber.tank.single_target_attack`, `dualwield_lightsaber.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `tank_threat_booster` |
+| `lightsaber_dark` | dps | `buff_controller_new`, `lightsaber_dark.dps.aoe_attack`, `lightsaber_dark.dps.execution_attack`, `lightsaber_dark.dps.single_stun`, `lightsaber_dark.dps.single_target_attack`, `lightsaber_dark.dps.single_target_dot`, `proficiency.armor.adaptive`, `proficiency.armor.generator`, `proficiency.armor.shield`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword` |
+| `lightsaber_dark` | healer | `buff_controller_new`, `lightsaber_dark.healer.channel_heal`, `lightsaber_dark.healer.kolto_shell`, `lightsaber_dark.healer.single_target_heal`, `lightsaber_dark.healer.single_target_hot`, `lightsaber_dark.healer.single_target_mez`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `lightsaber_dark` | tank | `buff_controller_new`, `lightsaber_dark.tank.aoe_attack`, `lightsaber_dark.tank.aoe_pull_mk2`, `lightsaber_dark.tank.aoe_taunt`, `lightsaber_dark.tank.single_target_attack`, `lightsaber_dark.tank.single_target_taunt`, `proficiency.armor.adaptive`, `proficiency.armor.generator`, `proficiency.armor.shield`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `tank_threat_booster` |
+| `lightsaber` | dps | `buff_controller_new`, `lightsaber.dps.aoe_attack`, `lightsaber.dps.execution_attack`, `lightsaber.dps.single_stun`, `lightsaber.dps.single_target_attack`, `lightsaber.dps.single_target_dot`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword` |
+| `lightsaber` | healer | `buff_controller_new`, `lightsaber.healer.channel_heal`, `lightsaber.healer.kolto_shell`, `lightsaber.healer.single_target_heal`, `lightsaber.healer.single_target_hot`, `lightsaber.healer.single_target_mez`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `trait.healer.ardent_protector.lightsaber`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `lightsaber` | tank | `buff_controller_new`, `lightsaber.tank.aoe_attack`, `lightsaber.tank.aoe_pull_mk2`, `lightsaber.tank.aoe_taunt`, `lightsaber.tank.single_target_attack`, `lightsaber.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.lightsaber`, `proficiency.weapon.vibrosword`, `tank_threat_booster` |
+| `lokin_rakghoul` | dps | `blaster.dps.single_stun`, `buff_controller_new`, `proficiency.weapon.pistol`, `unique.agent.doctor_lokin.bark_controller`, `unique.rakghoul_lokin.dps.aoe_attack`, `unique.rakghoul_lokin.dps.execution_attack`, `unique.rakghoul_lokin.dps.single_target_attack`, `unique.rakghoul_lokin.dps.single_target_dot`, `unique.rakghoul_lokin.dps.transformation_passive` |
+| `lokin_rakghoul` | tank | `blaster.tank.aoe_pull_mk2`, `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.pistol`, `tank_threat_booster`, `unique.agent.doctor_lokin.bark_controller`, `unique.rakghoul_lokin.dps.transformation_passive`, `unique.rakghoul_lokin.tank.aoe_attack`, `unique.rakghoul_lokin.tank.aoe_taunt`, `unique.rakghoul_lokin.tank.single_target_attack`, `unique.rakghoul_lokin.tank.single_target_taunt` |
+| `non_human_droid` | dps | `buff_controller_new`, `droid.dps.aoe_attack`, `droid.dps.execution_attack`, `droid.dps.single_stun`, `droid.dps.single_target_attack`, `droid.dps.single_target_dot`, `proficiency.weapon.rifle` |
+| `non_human_droid` | healer | `buff_controller_new`, `droid.healer.channel_heal`, `droid.healer.kolto_shell`, `droid.healer.single_target_heal`, `droid.healer.single_target_hot`, `droid.healer.single_target_mez`, `proficiency.weapon.rifle`, `trait.healer.ardent_protector.beast`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `non_human_droid` | tank | `buff_controller_new`, `droid.tank.aoe_attack`, `droid.tank.aoe_pull_mk2`, `droid.tank.aoe_taunt`, `droid.tank.single_target_attack`, `droid.tank.single_target_taunt`, `proficiency.armor.shield`, `proficiency.weapon.rifle`, `tank_threat_booster` |
+| `sniper_rifle` | dps | `buff_controller_new`, `proficiency.weapon.rifle`, `proficiency.weapon.sniper`, `sniper_rifle.dps.aoe_attack`, `sniper_rifle.dps.execution_attack`, `sniper_rifle.dps.single_stun`, `sniper_rifle.dps.single_target_attack`, `sniper_rifle.dps.single_target_dot` |
+| `sniper_rifle` | healer | `buff_controller_new`, `proficiency.weapon.rifle`, `proficiency.weapon.sniper`, `sniper_rifle.healer.channel_heal`, `sniper_rifle.healer.kolto_shell`, `sniper_rifle.healer.single_target_heal`, `sniper_rifle.healer.single_target_hot`, `sniper_rifle.healer.single_target_mez`, `trait.healer.ardent_protector.blaster`, `trait.healer.ardent_protector.passive`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `sniper_rifle` | tank | `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.rifle`, `proficiency.weapon.sniper`, `sniper_rifle.tank.aoe_attack`, `sniper_rifle.tank.aoe_pull_mk2`, `sniper_rifle.tank.aoe_taunt`, `sniper_rifle.tank.single_target_attack`, `sniper_rifle.tank.single_target_taunt`, `tank_threat_booster` |
+| `techblade_dark` | dps | `buff_controller_new`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `techblade_dark.dps.aoe_attack`, `techblade_dark.dps.execution_attack`, `techblade_dark.dps.single_stun`, `techblade_dark.dps.single_target_attack`, `techblade_dark.dps.single_target_dot` |
+| `techblade_dark` | heal | `buff_controller_new`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `techblade_dark.healer.channel_heal`, `techblade_dark.healer.kolto_shell`, `techblade_dark.healer.single_target_heal`, `techblade_dark.healer.single_target_hot`, `techblade_dark.healer.single_target_mez`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `techblade_dark` | tank | `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `tank_threat_booster`, `techblade_dark.tank.aoe_attack`, `techblade_dark.tank.aoe_pull_mk2`, `techblade_dark.tank.aoe_taunt`, `techblade_dark.tank.single_target_attack`, `techblade_dark.tank.single_target_taunt` |
+| `techblade` | dps | `buff_controller_new`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `techblade.dps.aoe_attack`, `techblade.dps.execution_attack`, `techblade.dps.single_stun`, `techblade.dps.single_target_attack`, `techblade.dps.single_target_dot` |
+| `techblade` | healer | `buff_controller_new`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `techblade.healer.channel_heal`, `techblade.healer.kolto_shell`, `techblade.healer.single_target_heal`, `techblade.healer.single_target_hot`, `techblade.healer.single_target_mez`, `trait.healer.ardent_protector.passive`, `trait.healer.ardent_protector.techsaber`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `techblade` | tank | `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.techblade`, `proficiency.weapon.vibrosword`, `tank_threat_booster`, `techblade.tank.aoe_attack`, `techblade.tank.aoe_pull_mk2`, `techblade.tank.aoe_taunt`, `techblade.tank.single_target_attack`, `techblade.tank.single_target_taunt` |
+| `techstaff` | dps | `buff_controller_new`, `proficiency.weapon.electrostaff`, `proficiency.weapon.techstaff`, `techstaff.dps.aoe_attack`, `techstaff.dps.execution_attack`, `techstaff.dps.single_stun`, `techstaff.dps.single_target_attack`, `techstaff.dps.single_target_dot` |
+| `techstaff` | healer | `buff_controller_new`, `proficiency.weapon.electrostaff`, `proficiency.weapon.techstaff`, `techblade.healer.single_target_mez`, `techstaff.healer.channel_heal`, `techstaff.healer.kolto_shell`, `techstaff.healer.single_target_heal`, `techstaff.healer.single_target_hot`, `trait.healer.ardent_protector.passive`, `trait.healer.ardent_protector.techsaber`, `trait.healer.healers_mark`, `trait.healer.threat_reduction` |
+| `techstaff` | tank | `buff_controller_new`, `proficiency.armor.shield`, `proficiency.weapon.electrostaff`, `proficiency.weapon.techstaff`, `tank_threat_booster`, `techstaff.tank.aoe_attack`, `techstaff.tank.aoe_pull_mk2`, `techstaff.tank.aoe_taunt`, `techstaff.tank.single_target_attack`, `techstaff.tank.single_target_taunt` |
 
-**Damage, 8 abilities.** `abl.companion.weapon_set.sniper_rifle.dps.execution_attack`, `abl.player.proficiency.weapon.sniper`, `abl.companion.weapon_set.sniper_rifle.dps.single_stun`, `abl.player.proficiency.weapon.rifle`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.dps.single_target_dot`, `abl.companion.weapon_set.sniper_rifle.dps.single_target_attack`, `abl.companion.weapon_set.sniper_rifle.dps.aoe_attack`.
+### What the lists have in common
 
-**Healer, 12 abilities.** `abl.player.proficiency.weapon.sniper`, `abl.companion.trait.healer.ardent_protector.passive`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_mez`, `abl.companion.trait.healer.ardent_protector.blaster`, `abl.player.proficiency.weapon.rifle`, `abl.companion.weapon_set.sniper_rifle.healer.channel_heal`, `abl.companion.buff_controller_new`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_heal`, `abl.companion.weapon_set.sniper_rifle.healer.kolto_shell`, `abl.companion.trait.healer.threat_reduction`, `abl.companion.weapon_set.sniper_rifle.healer.single_target_hot`, `abl.companion.trait.healer.healers_mark`.
+Every damage kit carries an execution attack, a stun, a damage over time, a single-target attack and an area attack.
+Every tank kit carries the passive threat booster, a single-target taunt, an area taunt, an area pull, a single-target attack and an area attack.
+Every healer kit carries a single-target heal, a channel heal, a heal over time, kolto shell, a mez, the healer's mark and the threat reduction trait.
+Every kit also carries `abl.companion.buff_controller_new` and the weapon proficiencies the weapon needs.
 
-The kits read as roles rather than as a list of attacks. The tank kit holds two taunts, an area pull and a passive threat booster. The damage kit holds one burst attack, a stun, a damage over time and two area attacks. The healer kit holds a heal, a channel heal, a heal over time, an absorb and a mez.
+The tank kits also carry a shield or generator proficiency. The lightsaber kits carry the adaptive armour proficiency. The two dual-wield gun kits carry `abl.player.dual_wield`.
 
-Every kit also carries the same three shared abilities: the weapon proficiency for the companion's own weapon, the rifle proficiency, and `abl.companion.buff_controller_new`.
+### Where the families break the pattern
+
+- `lokin_rakghoul` uses `unique.rakghoul_lokin.*` abilities and a `bark_controller`, and it borrows its pull and its stun from the blaster kits.
+- `atst` uses `basilisk_*` ability names, and its tank pull has no `_mk2` suffix.
+- `techblade_dark` names its healer role `heal` rather than `healer`, and its healer kit is the only one with no `ardent_protector` trait.
+- `techstaff.healer` borrows `weapon_set.techblade.healer.single_target_mez`.
+- The package name and the ability names disagree in three families. `dual_wield_lightsaber` holds `dualwield_lightsaber` abilities, `dual_wield_lightsaber_dark` holds `dualwield_lightsaber_dark` abilities, and `non_human_droid` holds `droid` abilities.
+
+The four `ardent_protector` traits track the weapon class rather than the companion. `blaster` covers pistols, cannons and sniper rifles, `lightsaber` covers every saber, `techsaber` covers techblades and techstaffs, and `beast` covers the walker and the droid.
 
 ### The entry format is the standard one
 
@@ -290,15 +370,20 @@ Each kit is an ordinary ability package. `ablPackageAbilitiesList` (`40000009f47
 
 One ability's numbers show the scale. `abl.companion.weapon_set.sniper_rifle.dps.execution_attack` has a 20 second cooldown, a 1 second cast, a maximum range of 3.0 in the 10-metre unit, a single-target rule, the animation `rifleshot` and the effect visual `epp.agent.snipe.snipe_cast`.
 
-One name does not fit its kit. The healer kit carries three `abl.companion.trait.healer.ardent_protector.*` abilities, and `ardent_protector` is a Guardian discipline name rather than a sniper rifle one. Why a sniper rifle kit reuses it is not known.
+### The stat packages are two unnamed shared records
+
+The three stat package fields hold one value each across all 180 rows. The tank field holds `7574066a18e88a66`. The damage field and the heal field both hold `0c110bf7d7500853`.
+
+Neither id is in the install's name index, and neither opens through `tor gom --show`, so the catalog cannot read the records they point at. They are not the standard combat tables, because `cbtStandardDamageInfo` and `cbtStandardHealingInfo` are prototypes with ids of their own.
+
+What the ids say structurally is that the numbers are global. Every companion shares one tank stat package, and both the damage and heal roles share one package. The rest of the companion row varies per companion, and these three fields do not.
 
 ## 13. Open questions
 
 1. `cntContactCategory` has 16 values and `cntFollowerCategory` has 18. Neither set has been named, so the contact list's sections are unknown.
 2. The 189 info rows hold 141 names. Which specs share a name, and why, is not known.
-3. Only the sniper rifle kits were read. The other weapon families account for the other 44 to 46 kit references and are untraced.
-4. The damage and heal stat packages are the same reference on the dumped row while the tank package differs. Whether that holds on every row is not checked.
-5. The two stat package references resolve to no named object, so what they point at is unknown.
-6. Why the healer kit carries `ardent_protector` traits is not explained.
-7. Nothing here has been compared with retail play. Every behavioural rule comes from the emulator or from inference.
-8. `chrCompanionTable_Prototype` has 8 rows and 3 were dumped. The other five classes are unchecked.
+3. The two stat package ids name no record the catalog can open, so their contents are unknown.
+4. Why `techblade_dark` has no `ardent_protector` trait and names its role `heal` is not known.
+5. Why `techstaff.healer` borrows a techblade mez is not known.
+6. Nothing here has been compared with retail play. Every behavioural rule comes from the emulator or from inference.
+7. `chrCompanionTable_Prototype` has 8 rows and 3 were dumped. The other five classes are unchecked.
