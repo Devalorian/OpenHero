@@ -306,3 +306,278 @@ fn a_damage_buff_raises_the_hit_and_shows_in_the_log() {
     use_(&mut w, ME, "t.hit");
     assert_eq!(before - hp(&w, FOE), 1_100);
 }
+
+use crate::aura::{Check, Deed, Immunity, MetaMod, MetaStat, On, PERMANENT, Reaction, Whom};
+
+fn reaction(on: On, checks: Vec<Check>, to: Whom, deeds: Vec<Deed>) -> Reaction {
+    Reaction {
+        on,
+        every: 0,
+        checks,
+        to,
+        deeds,
+    }
+}
+
+#[test]
+fn a_passive_procs_a_buff_on_a_critical_hit() {
+    let mut surge = AuraDef::new(ability("t.surge"), 6_000);
+    surge.stats = vec![(Stat::DamageDone, 100)];
+    let mut passive = AuraDef::new(ability("t.passive"), PERMANENT);
+    passive.hidden = true;
+    passive.reactions = vec![reaction(
+        On::DamageDealt,
+        vec![Check::Critical],
+        Whom::Wearer,
+        vec![Deed::Apply(Box::new(surge))],
+    )];
+    let mut w = world(vec![strike("t.hit", 1_000, vec![])]);
+    w.apply_aura(ME, ME, &passive);
+    // No critical: nothing.
+    use_(&mut w, ME, "t.hit");
+    assert!(!w.auras_on(ME).any(|a| a.def.id == ability("t.surge")));
+    // Every hit a critical now.
+    w.units[0].stats.crit = 1_000;
+    run(&mut w, 1_000);
+    use_(&mut w, ME, "t.hit");
+    assert!(w.auras_on(ME).any(|a| a.def.id == ability("t.surge")));
+    // The passive itself never runs out.
+    run(&mut w, 60_000);
+    assert!(w.auras_on(ME).any(|a| a.def.id == ability("t.passive")));
+    assert!(!w.auras_on(ME).any(|a| a.def.id == ability("t.surge")));
+}
+
+#[test]
+fn charges_build_on_use_and_the_tray_shows_them() {
+    let mut focus = AuraDef::new(ability("t.focus"), 30_000);
+    focus.charges = Some((1, 3));
+    focus.reactions = vec![reaction(
+        On::AbilityUsed,
+        vec![Check::Ability(vec![ability("t.hit")])],
+        Whom::Wearer,
+        vec![Deed::Charges { tags: vec![], n: 1 }],
+    )];
+    let mut w = world(vec![
+        strike("t.focus_use", 0, vec![on_self(focus)]),
+        strike("t.hit", 100, vec![]),
+        strike("t.other", 100, vec![]),
+    ]);
+    use_(&mut w, ME, "t.focus_use");
+    let charges = |w: &World| w.auras_on(ME).next().map(|a| (a.charges, a.quantity()));
+    assert_eq!(charges(&w), Some((1, 1)));
+    use_(&mut w, ME, "t.other");
+    assert_eq!(charges(&w), Some((1, 1)));
+    for _ in 0..4 {
+        run(&mut w, 100);
+        use_(&mut w, ME, "t.hit");
+    }
+    // Up to its limit.
+    assert_eq!(charges(&w), Some((3, 3)));
+}
+
+#[test]
+fn spent_charges_take_the_aura_off_and_its_clean_up_runs() {
+    let mut after = AuraDef::new(ability("t.after"), 5_000);
+    after.stats = vec![(Stat::DamageDone, 50)];
+    let mut proc_ = AuraDef::new(ability("t.proc"), 30_000);
+    proc_.charges = Some((2, 2));
+    proc_.reactions = vec![
+        reaction(
+            On::AbilityUsed,
+            vec![],
+            Whom::Wearer,
+            vec![Deed::Charges {
+                tags: vec![],
+                n: -1,
+            }],
+        ),
+        reaction(
+            On::Removed,
+            vec![],
+            Whom::Wearer,
+            vec![Deed::Apply(Box::new(after))],
+        ),
+    ];
+    let mut w = world(vec![
+        strike("t.proc_use", 0, vec![on_self(proc_)]),
+        strike("t.hit", 100, vec![]),
+    ]);
+    use_(&mut w, ME, "t.proc_use");
+    use_(&mut w, ME, "t.hit");
+    assert!(w.auras_on(ME).any(|a| a.def.id == ability("t.proc")));
+    run(&mut w, 100);
+    use_(&mut w, ME, "t.hit");
+    assert!(!w.auras_on(ME).any(|a| a.def.id == ability("t.proc")));
+    assert!(w.auras_on(ME).any(|a| a.def.id == ability("t.after")));
+}
+
+#[test]
+fn a_timer_reaction_runs_only_when_the_aura_runs_its_time() {
+    let mut bomb = AuraDef::new(ability("t.bomb"), 3_000);
+    bomb.positive = false;
+    bomb.reactions = vec![reaction(
+        On::Expired,
+        vec![],
+        Whom::Wearer,
+        vec![Deed::Damage(AuraTick {
+            every: 1_000,
+            amount: 500,
+            heal: false,
+            attack: Attack::Tech,
+            damage_type: DamageType::Elemental,
+            can_crit: false,
+        })],
+    )];
+    let mut w = world(vec![strike("t.plant", 0, vec![on_target(bomb)])]);
+    use_(&mut w, ME, "t.plant");
+    let before = hp(&w, FOE);
+    run(&mut w, 2_000);
+    assert_eq!(hp(&w, FOE), before);
+    run(&mut w, 1_500);
+    assert_eq!(before - hp(&w, FOE), 500);
+    // Taken off early, it does nothing.
+    use_(&mut w, ME, "t.plant");
+    w.remove_aura(FOE, ability("t.bomb"));
+    let before = hp(&w, FOE);
+    run(&mut w, 4_000);
+    assert_eq!(hp(&w, FOE), before);
+}
+
+#[test]
+fn a_cancelled_buff_comes_off_but_not_a_debuff_or_a_passive() {
+    let ward = AuraDef::new(ability("t.ward"), 10_000);
+    let mut slow = AuraDef::new(ability("t.slow"), 10_000);
+    slow.positive = false;
+    slow.slow = Some(50);
+    let passive = AuraDef::new(ability("t.passive"), PERMANENT);
+    let mut w = world(vec![]);
+    w.apply_aura(ME, ME, &ward);
+    w.apply_aura(FOE, ME, &slow);
+    w.apply_aura(ME, ME, &passive);
+    for id in ["t.ward", "t.slow", "t.passive"] {
+        w.cancel_aura(ME, ability(id));
+    }
+    let left: Vec<_> = w.auras_on(ME).map(|a| a.def.id).collect();
+    assert_eq!(left, vec![ability("t.slow"), ability("t.passive")]);
+}
+
+#[test]
+fn speed_buffs_and_immunity_to_control() {
+    let mut sprint = AuraDef::new(ability("t.sprint"), 10_000);
+    sprint.speed = Some(150);
+    sprint.immune = Immunity {
+        control: true,
+        damage: false,
+    };
+    let mut stun = AuraDef::new(ability("t.stun"), 3_000);
+    stun.positive = false;
+    stun.stun = true;
+    let mut w = world(vec![]);
+    let base = w.speed_of(ME);
+    w.apply_aura(ME, ME, &sprint);
+    assert_eq!(w.speed_of(ME), base * 150 / 100);
+    w.apply_aura(FOE, ME, &stun);
+    assert!(!w.auras_on(ME).any(|a| a.def.stun));
+    assert!(!w.unit(ME).unwrap().staggered(w.now));
+}
+
+#[test]
+fn talents_change_an_abilitys_damage_and_cooldown_and_procs_reset_it() {
+    let mut talent = AuraDef::new(ability("t.talent"), PERMANENT);
+    talent.meta = vec![
+        MetaMod {
+            abilities: vec![ability("t.hit")],
+            tags: vec![],
+            stat: MetaStat::Damage,
+            value: 200,
+        },
+        MetaMod {
+            abilities: vec![ability("t.hit")],
+            tags: vec![],
+            stat: MetaStat::Cooldown,
+            value: -4_000,
+        },
+    ];
+    let mut hit = strike("t.hit", 1_000, vec![]);
+    hit.cooldown = 10_000;
+    let mut w = world(vec![hit, strike("t.reset", 0, vec![])]);
+    w.apply_aura(ME, ME, &talent);
+    let before = hp(&w, FOE);
+    use_(&mut w, ME, "t.hit");
+    assert_eq!(before - hp(&w, FOE), 1_200);
+    let (ready, _) = w.cooldown_of(ME, ability("t.hit")).unwrap();
+    assert_eq!(ready - w.now, 6_000);
+    w.move_cooldown(ME, ability("t.hit"), None);
+    assert!(w.cooldown_of(ME, ability("t.hit")).is_none());
+}
+
+#[test]
+fn a_passive_builds_a_tagged_counter_and_its_glow_waits_for_the_count() {
+    // Centering: each hit puts the counter on (or refreshes it) and adds a
+    // charge by its tag; the glow lights at three.
+    let mut counter = AuraDef::new(ability("t.centering"), 60_000);
+    counter.tags = vec![77];
+    counter.charges = Some((1, 3));
+    counter.procs = vec![(ability("t.zen"), 3)];
+    let mut passive = AuraDef::new(ability("t.passive"), PERMANENT);
+    passive.reactions = vec![reaction(
+        On::DamageDealt,
+        vec![],
+        Whom::Wearer,
+        vec![
+            Deed::Apply(Box::new(counter)),
+            Deed::Charges {
+                tags: vec![77],
+                n: 1,
+            },
+        ],
+    )];
+    let mut w = world(vec![strike("t.hit", 100, vec![])]);
+    w.apply_aura(ME, ME, &passive);
+    use_(&mut w, ME, "t.hit");
+    assert!(w.proc_glows(ME).is_empty());
+    run(&mut w, 100);
+    use_(&mut w, ME, "t.hit");
+    assert_eq!(
+        w.proc_glows(ME),
+        vec![(ability("t.centering"), ability("t.zen"))]
+    );
+    // A dispel by tag takes it off, and the glow goes out.
+    let mut cleanse = AuraDef::new(ability("t.cleanse"), 1_000);
+    cleanse.reactions = vec![reaction(
+        On::AbilityUsed,
+        vec![],
+        Whom::Wearer,
+        vec![Deed::RemoveTagged(vec![77])],
+    )];
+    w.apply_aura(ME, ME, &cleanse);
+    run(&mut w, 100);
+    use_(&mut w, ME, "t.hit");
+    // The hit itself puts a fresh counter back on at one charge.
+    assert!(w.proc_glows(ME).is_empty());
+}
+
+#[test]
+fn an_immunity_by_tag_keeps_tagged_debuffs_off_and_avoided_attacks_proc() {
+    let mut ward = AuraDef::new(ability("t.ward"), 10_000);
+    ward.immune_tags = vec![5];
+    ward.reactions = vec![reaction(
+        On::Avoided,
+        vec![],
+        Whom::Wearer,
+        vec![Deed::Heal(100)],
+    )];
+    let mut poison = AuraDef::new(ability("t.poison"), 5_000);
+    poison.positive = false;
+    poison.tags = vec![5];
+    let mut w = world(vec![strike("t.hit", 1_000, vec![])]);
+    w.apply_aura(ME, ME, &ward);
+    w.apply_aura(FOE, ME, &poison);
+    assert!(!w.auras_on(ME).any(|a| a.def.id == ability("t.poison")));
+    // Every attack on ME is avoided: the ward heals 10%.
+    w.units[0].stats.defence = 1_000;
+    w.units[0].hp = 50_000;
+    w.units[1].stats.accuracy = 0;
+    use_(&mut w, FOE, "t.hit");
+    assert_eq!(hp(&w, ME), 60_000);
+}

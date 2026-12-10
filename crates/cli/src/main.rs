@@ -1045,7 +1045,37 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                         b.cut / 10
                     )),
                 );
+                print_aura_extras(a, "                ");
             }
+        }
+        for t in &kit.talents {
+            println!("  talent (level {}) {}", t.1, t.0);
+        }
+        let glows = swtor_world::auras::proc_abilities(&kit);
+        if !glows.is_empty() {
+            let named: Vec<String> = glows
+                .iter()
+                .map(|id| {
+                    kit.abilities
+                        .iter()
+                        .find(|(d, _)| d.id == *id)
+                        .map_or_else(|| format!("{:016x}", id.0), |(_, n)| n.clone())
+                })
+                .collect();
+            println!("  proc glows can light: {}", named.join(", "));
+        }
+        let talent_auras = kit.passives.len() - kit.passive_sources.len();
+        for (i, p) in kit.passives.iter().enumerate() {
+            let from = if i < talent_auras {
+                "talents"
+            } else {
+                kit.passive_sources[i - talent_auras].as_str()
+            };
+            println!(
+                "  passive {:016x} ({from}): stats {:?}, meta {:?}",
+                p.id.0, p.stats, p.meta
+            );
+            print_aura_extras(p, "    ");
         }
         for problem in &kit.problems {
             println!("  problem: {problem}");
@@ -1363,6 +1393,58 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
                 );
             }
         }
+    }
+}
+
+/// What an aura does beyond its numbers: its charges, speed, immunity,
+/// proc glows, changes to abilities' numbers and its reactions, one line
+/// each.
+fn print_aura_extras(a: &sim::aura::AuraDef, indent: &str) {
+    if let Some(c) = a.charges {
+        println!("{indent}charges {c:?}");
+    }
+    if let Some(p) = a.speed {
+        println!("{indent}speed {p}%");
+    }
+    if a.immune != sim::aura::Immunity::default() {
+        println!("{indent}immune {:?}", a.immune);
+    }
+    if !a.procs.is_empty() {
+        println!("{indent}lights {:?}", a.procs);
+    }
+    if !a.meta.is_empty() && !a.permanent() {
+        println!("{indent}meta {:?}", a.meta);
+    }
+    for r in &a.reactions {
+        let deeds: Vec<String> = r
+            .deeds
+            .iter()
+            .map(|d| match d {
+                sim::aura::Deed::Apply(inner) => format!(
+                    "apply {:016x} ({:.1} s{})",
+                    inner.id.0,
+                    inner.duration as f32 / 1000.0,
+                    if inner.stats.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", stats {:?}", inner.stats)
+                    }
+                ),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        println!(
+            "{indent}on {:?}{} if {:?} -> {:?}: {}",
+            r.on,
+            if r.every > 0 {
+                format!(" (every {} ms)", r.every)
+            } else {
+                String::new()
+            },
+            r.checks,
+            r.to,
+            deeds.join("; ")
+        );
     }
 }
 

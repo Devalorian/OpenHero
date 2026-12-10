@@ -2829,6 +2829,7 @@ pub(crate) fn spawn_enemy(
         &armory.practice,
     );
     let (level, max_hp, rank) = (fight.level, fight.max_hp, fight.rank);
+    let toughness = fight.toughness;
     let kit = fight.kit;
     if kit.bar.is_empty() {
         g.log.push(format!(
@@ -3020,6 +3021,7 @@ pub(crate) fn spawn_enemy(
     g.foe_records.insert(id, record.clone());
     g.foe_names.insert(id, foe_label(&record));
     g.foe_levels.insert(id, level);
+    g.foe_toughness.insert(id, toughness);
     g.log.push(format!(
         "spawned {} ({:?}, level {level}, {} health, {} abilities)",
         foe_label(&record),
@@ -3192,6 +3194,7 @@ pub(crate) fn arm_area_enemies(
                 g.foe_records.insert(id, record.clone());
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
+                g.foe_toughness.insert(id, spec.fight.toughness);
                 g.foe_respawns.insert(id, respawns);
                 g.foe_spawners.insert(
                     id,
@@ -3551,6 +3554,23 @@ pub(crate) fn arm_player(
     if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
         *i = kit.interrupt;
     }
+    // The passives the character has at this level, for good: the last
+    // kit's come off first.
+    let old: Vec<AbilityId> = g
+        .world
+        .auras_on(PLAYER)
+        .filter(|a| a.def.permanent())
+        .map(|a| a.def.id)
+        .collect();
+    for id in old {
+        g.world.remove_aura(PLAYER, id);
+    }
+    for passive in &kit.passives {
+        g.world.apply_aura(PLAYER, PLAYER, passive);
+    }
+    if let Ok(mut p) = crate::hud_bridge::PROC_ABILITIES.lock() {
+        *p = swtor_world::auras::proc_abilities(&kit);
+    }
     g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
@@ -3698,6 +3718,7 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
         }
         g.foe_records.insert(id, record.to_string());
         g.foe_levels.insert(id, fight.level);
+        g.foe_toughness.insert(id, fight.toughness);
     }
 }
 

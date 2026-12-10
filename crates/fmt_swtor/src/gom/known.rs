@@ -377,6 +377,37 @@ pub struct Action {
     pub ints: Vec<(i64, i64)>,
     /// Every string parameter, by its key.
     pub strings: Vec<(i64, String)>,
+    /// Every true boolean parameter, by its key.
+    pub flags: Vec<i64>,
+    /// The effect tags it names (`effParam` tag sets: the keys of its
+    /// tag map, each a tag's hash), as a `Dispel` or `GrantImmunity` does.
+    pub tags: Vec<i64>,
+}
+
+/// The map of an action's boolean parameters.
+pub const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
+
+impl Action {
+    /// Whether a boolean parameter is set true.
+    pub fn flag(&self, key: i64) -> bool {
+        self.flags.contains(&key)
+    }
+}
+
+/// An action's or initializer's tag set: a map from each tag's hash to
+/// true (`SetTags`, `Dispel`, `GrantImmunity`).
+pub const TAG_SET: u64 = 0x4000_0004_e251_d1d7;
+
+/// The keys of a tag set (`TAG_SET`) among `fields`.
+pub fn tag_set(fields: &[Field]) -> Vec<i64> {
+    match field(fields, TAG_SET) {
+        Some(Value::Map(m)) => m
+            .iter()
+            .filter(|(_, v)| matches!(v, Value::Bool(true)))
+            .filter_map(|(k, _)| int_value(k))
+            .collect(),
+        _ => vec![],
+    }
 }
 
 impl Action {
@@ -603,6 +634,15 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
             floats,
             ints,
             strings,
+            flags: match field(fields, BOOL_PARAMS) {
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .filter(|(_, v)| matches!(v, Value::Bool(true)))
+                    .filter_map(|(k, _)| int_value(k))
+                    .collect(),
+                _ => vec![],
+            },
+            tags: tag_set(fields),
         });
     }
     for f in fields {

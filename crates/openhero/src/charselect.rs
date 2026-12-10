@@ -1655,6 +1655,41 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `sturdy:20`: the player's target gets that many times its health,
+        // so a test fight lasts long enough to watch its debuffs.
+        "sturdy" => {
+            if let Some(g) = game.as_mut() {
+                let times = arg.trim().parse::<i64>().unwrap_or(10).max(1);
+                let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
+                if let Some(u) = target.and_then(|t| g.world.units.iter_mut().find(|u| u.id == t)) {
+                    u.max_hp *= times;
+                    u.hp = u.max_hp;
+                    eprintln!("sturdy #{}: {} health", u.id.0, u.max_hp / 100);
+                }
+            }
+            *until = now + 0.2;
+        }
+        // `cancel:ward`: the player right-clicks off their buff whose name
+        // holds the text, as the buff tray sends it (`cmdRemoveEffect`).
+        "cancel" => {
+            if let Some(g) = game.as_mut() {
+                let want = arg.trim().to_ascii_lowercase();
+                let slot = g
+                    .world
+                    .auras_on(crate::PLAYER)
+                    .filter(|a| a.def.positive && !a.def.hidden && !a.def.permanent())
+                    .find(|a| {
+                        crate::armory::effect_text(a.def.id)
+                            .name
+                            .to_ascii_lowercase()
+                            .contains(&want)
+                    })
+                    .map(|a| crate::hud_bridge::aura_slot_id(a.def.id, a.source, crate::PLAYER));
+                eprintln!("cancel {want}: slot {slot:?}");
+                g.hud_cancel_effects.extend(slot);
+            }
+            *until = now + 0.5;
+        }
         "taxi" => {
             match arg.split_once(':') {
                 Some(("pick", n)) => {

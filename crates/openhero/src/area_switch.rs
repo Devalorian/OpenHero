@@ -234,6 +234,7 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         game.phased_units.clear();
         game.foe_died_at.clear();
         game.foe_levels.clear();
+        game.foe_toughness.clear();
         game.picked_npc = None;
         game.sound_cues.clear();
     }

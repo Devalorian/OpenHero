@@ -41,10 +41,20 @@ pub fn format_event(
             amount,
             critical,
             shielded,
+            absorbed,
         } => {
             let dmg = amount / 100;
             let star = if critical { "*" } else { "" };
-            let tag = if shielded { " -absorbed" } else { "" };
+            // As SWTOR's log has it: a shield roll, then what an absorb
+            // took.
+            let mut tag = if shielded {
+                " -shield".to_string()
+            } else {
+                String::new()
+            };
+            if absorbed > 0 {
+                tag.push_str(&format!(" ({} absorbed)", absorbed / 100));
+            }
             format!(
                 "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] ({dmg}{star}{tag})",
                 unit_name(by),
@@ -226,12 +236,17 @@ pub fn format_event(
             until,
         } => {
             let name = ability_name(aura);
+            // A passive holds for good: no time.
+            let time = if until >= crate::aura::PERMANENT {
+                "passive".to_string()
+            } else {
+                format!("{:.1} s", until.saturating_sub(now) as f64 / 1000.0)
+            };
             format!(
-                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {:.1} s)",
+                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {time})",
                 unit_name(by),
                 unit_name(who),
                 if stacks == 1 { "" } else { "s" },
-                until.saturating_sub(now) as f64 / 1000.0
             )
         }
         Event::AuraRemoved { who, aura } => {
@@ -265,6 +280,7 @@ mod tests {
             amount: 123_400,
             critical: true,
             shielded: false,
+            absorbed: 0,
         };
         let line = format_event(
             3_661_250,

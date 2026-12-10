@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fmt_swtor::gom::effect::{self, Call, EffectRecord, SubEffect};
 use fmt_swtor::gom::known;
-use sim::aura::{Absorb, AuraDef, AuraTick, AuraUse, Stat};
+use sim::aura::{Absorb, AuraDef, AuraTick, AuraUse, Check, Deed, On, Reaction, Stat, Whom};
 use sim::resolve::{Attack, DamageType};
 
 use crate::abilities::Ability;
@@ -208,6 +208,54 @@ impl Walk<'_> {
 /// the server's physics).
 pub const KNOCKBACK_CM_PER_MOMENTUM: f32 = 400.0;
 
+/// An ability's tags, as talents and procs name it: its first effect
+/// record's (`/<level>/0`) `SetTags`, and its own record id, which some
+/// tag sets list.
+pub fn ability_tags(a: &Ability) -> Vec<i64> {
+    let mut out: Vec<i64> = a
+        .effect_records
+        .iter()
+        .filter(|(n, _, _)| *n == 0)
+        .flat_map(|(_, _, r)| r.tags.iter().copied())
+        .collect();
+    out.extend(
+        a.ability_ids
+            .iter()
+            .filter(|(_, id)| **id == a.id)
+            .map(|(record, _)| *record as i64),
+    );
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A talent's or passive's change to abilities' numbers
+/// (`effAction_ModifyMetaStat`): the stat (`STAT_*`, int 6), its amount
+/// (`effParam_Amount`: percent for chances and shares, seconds for times,
+/// points for costs) and the ability tags it applies to.
+pub fn meta_of(action: &known::Action) -> Option<sim::aura::MetaMod> {
+    use sim::aura::{MetaMod, MetaStat};
+    let amount = action.float(effect::P_META_AMOUNT)?;
+    if amount == 0.0 {
+        return None;
+    }
+    let (stat, value) = match action.int(known::PARAM_STAT_ID)? {
+        79 | 129 | 130 => (MetaStat::Damage, per_mille(amount / 100.0)),
+        83 => (MetaStat::Healing, per_mille(amount / 100.0)),
+        116 | 122 | 133 | 135 => (MetaStat::Critical, per_mille(amount / 100.0)),
+        114 | 120 | 232 | 233 => (MetaStat::Accuracy, per_mille(amount / 100.0)),
+        64 => (MetaStat::Cooldown, (amount * 1000.0).round() as i32),
+        68..=70 => (MetaStat::CostFlat, (amount * 100.0).round() as i32),
+        _ => return None,
+    };
+    Some(MetaMod {
+        abilities: vec![],
+        tags: action.tags.clone(),
+        stat,
+        value,
+    })
+}
+
 /// The sim's stat for a `STAT_*` id, if it plays one.
 pub fn stat_of(id: i64) -> Option<Stat> {
     Some(match id {
@@ -263,147 +311,550 @@ pub fn aura_def(
     keys: &Keys,
     caster: Caster,
 ) -> AuraDef {
-    let mut def = AuraDef::new(
-        play::rotation::ability(name),
-        r.duration_ms.unwrap_or(0).max(0) as u64,
-    );
-    def.positive = match r.buff_type {
-        Some(effect::BUFF_POSITIVE) => true,
-        Some(effect::BUFF_NEGATIVE) => false,
-        _ => on_self,
+    let cx = Build {
+        a,
+        tables,
+        keys,
+        caster,
+        passive: false,
     };
-    def.hidden = r.hidden;
-    def.max_stacks = r.max_stacks.unwrap_or(1).clamp(1, 99) as u32;
-    def.resolve = r
-        .subs
-        .first()
-        .is_some_and(|s| s.actions.is_empty() && s.conditions.contains(&79));
-    let key = keys.key(caster.attacker);
-    let level = crate::combat::read_level(a, caster.level);
-    let share = match caster.attacker {
-        crate::combat::Attacker::Player => crate::combat::PLAYER_WEAPON_SHARE,
-        crate::combat::Attacker::Rank(_) => crate::combat::NPC_WEAPON_SHARE,
-    };
-    let standard_healing = tables.at(Kind::Healing, key, level).unwrap_or(0) as f32;
-    for (s, ok) in r.subs.iter().zip(runs(&r.subs, &a.known_abilities)) {
-        if !ok {
-            continue;
+    cx.aura(name, r, on_self, 0)
+}
+
+/// What building an ability's auras needs at every depth of its calls.
+#[derive(Clone, Copy)]
+struct Build<'a> {
+    a: &'a Ability,
+    tables: &'a Tables,
+    keys: &'a Keys,
+    caster: Caster,
+    /// Building a passive's aura: its strikes are its own. An ability's
+    /// hidden records that strike deliver the ability's own damage, which
+    /// its definition already counts.
+    passive: bool,
+}
+
+/// How deep one record's calls are followed into reactions.
+const MAX_CALL_DEPTH: u32 = 4;
+
+/// The sim's moment for a trigger (`effTrigger_*`) that is a reaction.
+fn on_of(trigger: i64) -> Option<On> {
+    Some(match trigger {
+        10 => On::DamageDealt,
+        4 => On::DamageTaken,
+        32 => On::HealingDealt,
+        33 => On::HealingTaken,
+        39 | 40 => On::AbilityUsed,
+        5 => On::Removed,
+        6 => On::Expired,
+        41 => On::EnterCombat,
+        42 => On::ExitCombat,
+        25 => On::Kill,
+        14 => On::ChargesUp,
+        16 => On::ChargesDown,
+        _ => return None,
+    })
+}
+
+/// Whom a sub-effect's target filters point it at, in a reaction: the
+/// other side of what happened (`TriggerTarget`, `TriggerCaster`,
+/// `Attacker`), the aura's caster (`Caster`), or else its wearer.
+fn whom_of(filters: &[i64], otherwise: Whom) -> Whom {
+    if filters.iter().any(|f| matches!(*f, 10 | 19 | 20)) {
+        Whom::Other
+    } else if filters.contains(&effect::FILTER_CASTER) {
+        Whom::Source
+    } else {
+        otherwise
+    }
+}
+
+impl Build<'_> {
+    fn by_number(&self, n: i64) -> Option<usize> {
+        self.a.effect_records.iter().position(|(m, _, _)| *m == n)
+    }
+
+    /// The sim's id for what an `AbilitySpec` names: one of this ability's
+    /// effect records, or an ability (its effects).
+    fn spec(&self, id: u64) -> Option<play::AbilityId> {
+        self.a
+            .effect_record_ids
+            .iter()
+            .find(|(r, _)| *r == id)
+            .map(|(_, aura)| *aura)
+            .or_else(|| self.a.ability_ids.get(&id).copied())
+    }
+
+    /// A sub-effect's conditions as a reaction checks them: `None` when one
+    /// that depends on the build fails, so the reaction never runs.
+    fn checks(&self, s: &SubEffect, previous_ran: bool) -> Option<Vec<Check>> {
+        use effect::*;
+        let mut out = vec![];
+        for c in &s.checks {
+            let who = match c.actor {
+                Some(ACTOR_CASTER) => Whom::Source,
+                _ => whom_of(&s.filters, Whom::Wearer),
+            };
+            match c.kind {
+                COND_ELSE => {
+                    if previous_ran {
+                        return None;
+                    }
+                }
+                COND_HAS_EFFECT | COND_NOT_HAS_EFFECT => {
+                    let negated = c.negated != (c.kind == COND_NOT_HAS_EFFECT);
+                    match (c.ability.filter(|id| *id != 0), c.tag) {
+                        (Some(id), _) => out.push(Check::Has {
+                            who,
+                            aura: self.spec(id)?,
+                            negated,
+                        }),
+                        (None, Some(tag)) => out.push(Check::HasTag {
+                            who,
+                            tags: vec![tag],
+                            negated,
+                        }),
+                        _ => return None,
+                    }
+                }
+                COND_RANDOM_CHANCE => out.push(Check::Chance(c.per_mille?.clamp(0, 1_000) as u32)),
+                COND_IF_CHARGES if !c.negated => {
+                    out.push(Check::Charges(c.count.unwrap_or(1).max(0) as u32))
+                }
+                COND_IF_HEALTH if !c.negated => out.push(Check::HealthUnder {
+                    who,
+                    per_mille: c.per_mille?,
+                }),
+                _ if holds(c, &self.a.known_abilities) => {}
+                _ => return None,
+            }
         }
-        let on_tick = s.triggers.contains(&effect::TRIGGER_ON_TICK);
-        let pre_damage = s.triggers.contains(&12);
-        let on_damage = s.triggers.contains(&effect::TRIGGER_ON_DAMAGE_TAKEN);
+        Some(out)
+    }
+
+    /// What a sub-effect's actions do, each with whom it goes to.
+    fn deeds(&self, s: &SubEffect, to: Whom, depth: u32, out: &mut Vec<(Whom, Deed)>) {
+        let (key, level) = (
+            self.keys.key(self.caster.attacker),
+            crate::combat::read_level(self.a, self.caster.level),
+        );
         for action in &s.actions {
-            let amount = action
-                .float(known::PARAM_AMOUNT)
-                .filter(|v| *v != 0.0)
-                .or(action.float(known::PARAM_MULTIPLIER))
-                .unwrap_or(0.0);
             match action.kind {
-                known::ACTION_STAT_MODIFIER if immediate(&s.triggers) => {
-                    if let (Some(stat), Some(id)) = (
-                        action.int(known::PARAM_STAT_ID).and_then(stat_of),
-                        action.int(known::PARAM_STAT_ID),
-                    ) && amount != 0.0
-                    {
-                        let _ = id;
-                        def.stats.push((stat, per_mille(amount)));
+                known::ACTION_CALL_EFFECT => {
+                    let Some(c) = Call::of(s, action) else {
+                        continue;
+                    };
+                    let Some(j) = self.by_number(c.effect) else {
+                        continue;
+                    };
+                    let (_, name, r) = &self.a.effect_records[j];
+                    if depth >= MAX_CALL_DEPTH || !gate(r, &self.a.known_abilities) {
+                        continue;
+                    }
+                    let whom = if c.to_caster { Whom::Source } else { to };
+                    if r.lasts() {
+                        let on_self = whom != Whom::Other;
+                        out.push((
+                            whom,
+                            Deed::Apply(Box::new(self.aura(name, r, on_self, depth + 1))),
+                        ));
+                    } else {
+                        // A record that does its work at once: its own
+                        // immediate sub-effects, where it was sent.
+                        for (inner, ok) in r.subs.iter().zip(runs(&r.subs, &self.a.known_abilities))
+                        {
+                            if ok && immediate(&inner.triggers) {
+                                self.deeds(inner, whom_of(&inner.filters, whom), depth + 1, out);
+                            }
+                        }
                     }
                 }
-                known::ACTION_MOVEMENT_SPEED if immediate(&s.triggers) => {
-                    if let Some(p) = action.float(known::PARAM_MULTIPLIER)
-                        && p > 0.0
-                        && p < 100.0
+                effect::ACTION_REMOVE_EFFECT => out.push((to, Deed::RemoveSelf)),
+                // Dispel of named effects (most often its own, as it ends).
+                10 => {
+                    if let Some(id) = action.int(effect::P_ABILITY_SPEC).filter(|id| *id != 0)
+                        && let Some(aura) = self.spec(id as u64)
                     {
-                        def.slow = Some(p.round() as u32);
+                        out.push((to, Deed::Remove(aura)));
+                    } else if !action.tags.is_empty() {
+                        out.push((to, Deed::RemoveTagged(action.tags.clone())));
                     }
                 }
-                known::ACTION_STUN if immediate(&s.triggers) => def.stun = true,
-                effect::ACTION_BALLISTIC_IMPULSE if immediate(&s.triggers) => {
-                    let momentum = action.float(effect::P_MOMENTUM).unwrap_or(0.0);
-                    def.knockback = (momentum * KNOCKBACK_CM_PER_MOMENTUM).round() as i32;
-                }
-                effect::ACTION_IMMOBILIZE if immediate(&s.triggers) => def.root = true,
-                known::ACTION_HEAL if immediate(&s.triggers) => {
-                    if let Some(p) = action.float(known::PARAM_MULTIPLIER)
-                        && p > 0.0
-                    {
-                        def.heal_on_apply = per_mille(p);
+                effect::ACTION_MODIFY_CHARGES => {
+                    let n = action
+                        .float(effect::P_AMOUNT_MAX)
+                        .filter(|v| *v != 0.0)
+                        .or(action.float(effect::P_AMOUNT_MIN))
+                        .unwrap_or(0.0)
+                        .round() as i32;
+                    if n != 0 {
+                        out.push((
+                            to,
+                            Deed::Charges {
+                                tags: action.tags.clone(),
+                                n,
+                            },
+                        ));
                     }
                 }
-                // A hidden record that ticks damage is the delivery of a
-                // multi-hit strike the ability's own damage already counts.
-                known::ACTION_DAMAGE | known::ACTION_WEAPON_DAMAGE if on_tick && !r.hidden => {
-                    let worked = crate::combat::worked_action(
-                        a,
+                // ModifyCooldown: seconds off (or on) a named ability's.
+                112 => {
+                    let amount = action
+                        .float(effect::P_META_AMOUNT)
+                        .filter(|v| *v != 0.0)
+                        .or(action.float(effect::P_AMOUNT_MIN))
+                        .unwrap_or(0.0);
+                    let percent = action.flag(effect::P_IS_PERCENTAGE);
+                    if let Some(id) = action.int(effect::P_ABILITY_SPEC)
+                        && let Some(ability) = self.spec(id as u64)
+                        && amount != 0.0
+                    {
+                        // A share of what is left: all of it (-1) finishes
+                        // it; seconds otherwise.
+                        let by = if percent {
+                            (amount <= -1.0).then_some(None)
+                        } else {
+                            Some(Some((amount * 1000.0).round() as i64))
+                        };
+                        if let Some(by) = by {
+                            out.push((Whom::Source, Deed::Cooldown(ability, by)));
+                        }
+                    }
+                }
+                known::ACTION_HEAL => {
+                    if let Some(p) = action.float(known::PARAM_MULTIPLIER).filter(|p| *p > 0.0) {
+                        out.push((to, Deed::Heal(per_mille(p))));
+                    }
+                }
+                // RestoreActionPoints, RestoreForce, RestoreEnergy.
+                14 | 22 | 70 => {
+                    let amount = action
+                        .float(known::PARAM_AMOUNT)
+                        .filter(|v| *v != 0.0)
+                        .or(action.float(effect::P_AMOUNT_MIN))
+                        .unwrap_or(0.0);
+                    if amount != 0.0 {
+                        out.push((to, Deed::Resource((amount * 100.0).round() as i64)));
+                    }
+                }
+                known::ACTION_DAMAGE | known::ACTION_WEAPON_DAMAGE => {
+                    let share = match self.caster.attacker {
+                        crate::combat::Attacker::Player => crate::combat::PLAYER_WEAPON_SHARE,
+                        crate::combat::Attacker::Rank(_) => crate::combat::NPC_WEAPON_SHARE,
+                    };
+                    if let Ok(w) = crate::combat::worked_action(
+                        self.a,
                         action.damage,
-                        tables,
+                        self.tables,
                         Kind::Damage,
                         key,
                         level,
-                        caster.bonus_damage,
+                        self.caster.bonus_damage,
                         share,
-                        caster.weapon,
-                    );
-                    if let Ok(w) = worked {
+                        self.caster.weapon,
+                    ) && w.max > 0
+                    {
                         let attack = attack_of(action);
-                        def.tick = Some(AuraTick {
-                            every: r.tick_ms.unwrap_or(1_000).max(100) as u64,
-                            amount: (w.min + w.max) / 2,
-                            heal: false,
-                            attack,
-                            // Over-time damage is internal or elemental in
-                            // SWTOR; the record's damage type is not named
-                            // yet ([verify]).
-                            damage_type: if attack.is_weapon() {
-                                DamageType::Kinetic
-                            } else {
-                                DamageType::Internal
-                            },
-                            can_crit: true,
-                        });
+                        out.push((
+                            to,
+                            Deed::Damage(AuraTick {
+                                every: 1_000,
+                                amount: (w.min + w.max) / 2,
+                                heal: false,
+                                attack,
+                                damage_type: if attack.is_weapon() {
+                                    DamageType::Kinetic
+                                } else {
+                                    DamageType::Internal
+                                },
+                                can_crit: true,
+                            }),
+                        ));
                     }
                 }
-                known::ACTION_HEAL if on_tick => {
-                    let d = action.damage;
-                    let share = (d.standard_health_min + d.standard_health_max) / 2.0;
-                    let amount = (share * standard_healing * 100.0).round() as i64;
-                    if amount > 0 {
-                        def.tick = Some(AuraTick {
-                            every: r.tick_ms.unwrap_or(1_000).max(100) as u64,
-                            amount,
-                            heal: true,
-                            attack: Attack::Force,
-                            damage_type: DamageType::Internal,
-                            can_crit: true,
-                        });
-                    }
-                }
-                known::ACTION_ABSORB_DAMAGE if pre_damage || immediate(&s.triggers) => {
-                    let percent = action.float(known::PARAM_MULTIPLIER).unwrap_or(0.0);
-                    let d = action.damage;
-                    let share = (d.standard_health_min + d.standard_health_max) / 2.0;
-                    let fixed = action.float(known::PARAM_AMOUNT).unwrap_or(0.0);
-                    // A bubble holds a share of standard health ([estimate]:
-                    // the healing table at the caster's level, as a heal).
-                    let pool = (share * standard_healing + fixed).max(0.0);
-                    def.absorb = Some(Absorb {
-                        amount: (pool * 100.0).round() as i64,
-                        cut: if percent > 0.0 {
-                            per_mille(percent)
-                        } else {
-                            1_000
-                        },
-                        // A damage-type parameter limits it to Force and tech
-                        // attacks, as Saber Ward's 25% ([verify]).
-                        force_tech: action.int(13).is_some() && percent > 0.0,
-                    });
-                }
-                effect::ACTION_REMOVE_EFFECT if on_damage => def.breaks_on_damage = true,
                 _ => {}
             }
         }
     }
-    def
+
+    /// A lasting record's sub-effects that wait for a trigger, as the sim's
+    /// reactions.
+    fn reactions(&self, r: &EffectRecord, depth: u32) -> Vec<Reaction> {
+        let mut out = vec![];
+        let mut previous_ran = true;
+        for s in &r.subs {
+            let ons: Vec<(On, Option<&effect::Trigger>)> = s
+                .triggers
+                .iter()
+                .filter_map(|t| {
+                    let on = on_of(*t)?;
+                    Some((on, s.trigger_info.iter().find(|i| i.kind == *t)))
+                })
+                .collect();
+            let checks = self.checks(s, previous_ran);
+            previous_ran = checks.is_some();
+            if ons.is_empty() || s.actions.is_empty() {
+                continue;
+            }
+            // Damage taken breaking a crowd control is the aura's own flag.
+            if ons.iter().all(|(on, _)| *on == On::DamageTaken)
+                && s.actions
+                    .iter()
+                    .all(|x| x.kind == effect::ACTION_REMOVE_EFFECT)
+            {
+                continue;
+            }
+            let Some(checks) = checks else { continue };
+            let to = whom_of(&s.filters, Whom::Wearer);
+            let mut deeds = vec![];
+            self.deeds(s, to, depth, &mut deeds);
+            if deeds.is_empty() {
+                continue;
+            }
+            for (on, info) in ons {
+                let mut checks = checks.clone();
+                let mut every = 0;
+                // A trigger narrowed to outcomes: a critical, or attacks
+                // the wearer avoided.
+                let on = match info {
+                    Some(t) if t.on_avoided && on == On::DamageTaken => On::Avoided,
+                    _ => on,
+                };
+                if let Some(t) = info {
+                    if t.on_critical {
+                        checks.push(Check::Critical);
+                    }
+                    if let Some(p) = t.chance.filter(|p| *p < 1_000) {
+                        checks.push(Check::Chance(p.max(0) as u32));
+                    }
+                    every = t.rate_limit_ms.unwrap_or(0).max(0) as u64;
+                    if on == On::AbilityUsed {
+                        match (t.ability.filter(|id| *id != 0), t.tag) {
+                            (Some(id), _) => match self.spec(id) {
+                                Some(ability) => checks.push(Check::Ability(vec![ability])),
+                                // It waits for an ability the character lacks.
+                                None => continue,
+                            },
+                            (None, Some(tag)) => checks.push(Check::AbilityTag(vec![tag])),
+                            (None, None) => {}
+                        }
+                    }
+                }
+                // One reaction for each set of deeds going to one place.
+                let mut whoms: Vec<Whom> = deeds.iter().map(|(w, _)| *w).collect();
+                whoms.dedup();
+                for whom in whoms {
+                    out.push(Reaction {
+                        on,
+                        every,
+                        checks: checks.clone(),
+                        to: whom,
+                        deeds: deeds
+                            .iter()
+                            .filter(|(w, _)| *w == whom)
+                            .map(|(_, d)| d.clone())
+                            .collect(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn aura(&self, name: &str, r: &EffectRecord, on_self: bool, depth: u32) -> AuraDef {
+        let (a, tables, keys, caster) = (self.a, self.tables, self.keys, self.caster);
+        let mut def = self.aura_body(a, name, r, on_self, tables, keys, caster);
+        def.from = a.id;
+        if let Some((initial, max)) = r.charges {
+            def.charges = Some((initial.max(0) as u32, max.max(0) as u32));
+        }
+        def.persist_at_zero = r.persist_at_zero;
+        def.tags = r.tags.clone();
+        // A glow shows at once, or (a counter such as Centering) once the
+        // aura holds as many charges as its record asks.
+        let threshold = match r.charges {
+            Some((_, max)) if max > 1 => max.max(0) as u32,
+            _ => 0,
+        };
+        def.procs = r
+            .procs
+            .iter()
+            .filter_map(|id| self.a.ability_ids.get(id).map(|a| (*a, threshold)))
+            .collect();
+        def.reactions = self.reactions(r, depth);
+        if r.hidden && !self.passive {
+            for reaction in &mut def.reactions {
+                reaction.deeds.retain(|d| !matches!(d, Deed::Damage(_)));
+            }
+            def.reactions.retain(|r| !r.deeds.is_empty());
+        }
+        def
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aura_body(
+        &self,
+        a: &Ability,
+        name: &str,
+        r: &EffectRecord,
+        on_self: bool,
+        tables: &Tables,
+        keys: &Keys,
+        caster: Caster,
+    ) -> AuraDef {
+        let mut def = AuraDef::new(
+            play::rotation::ability(name),
+            r.duration_ms.unwrap_or(0).max(0) as u64,
+        );
+        def.positive = match r.buff_type {
+            Some(effect::BUFF_POSITIVE) => true,
+            Some(effect::BUFF_NEGATIVE) => false,
+            _ => on_self,
+        };
+        def.hidden = r.hidden;
+        def.max_stacks = r.max_stacks.unwrap_or(1).clamp(1, 99) as u32;
+        def.resolve = r
+            .subs
+            .first()
+            .is_some_and(|s| s.actions.is_empty() && s.conditions.contains(&79));
+        let key = keys.key(caster.attacker);
+        let level = crate::combat::read_level(a, caster.level);
+        let share = match caster.attacker {
+            crate::combat::Attacker::Player => crate::combat::PLAYER_WEAPON_SHARE,
+            crate::combat::Attacker::Rank(_) => crate::combat::NPC_WEAPON_SHARE,
+        };
+        let standard_healing = tables.at(Kind::Healing, key, level).unwrap_or(0) as f32;
+        for (s, ok) in r.subs.iter().zip(runs(&r.subs, &a.known_abilities)) {
+            if !ok {
+                continue;
+            }
+            let on_tick = s.triggers.contains(&effect::TRIGGER_ON_TICK);
+            let pre_damage = s.triggers.contains(&12);
+            let on_damage = s.triggers.contains(&effect::TRIGGER_ON_DAMAGE_TAKEN);
+            for action in &s.actions {
+                let amount = action
+                    .float(known::PARAM_AMOUNT)
+                    .filter(|v| *v != 0.0)
+                    .or(action.float(known::PARAM_MULTIPLIER))
+                    .unwrap_or(0.0);
+                match action.kind {
+                    known::ACTION_STAT_MODIFIER if immediate(&s.triggers) => {
+                        if let (Some(stat), Some(id)) = (
+                            action.int(known::PARAM_STAT_ID).and_then(stat_of),
+                            action.int(known::PARAM_STAT_ID),
+                        ) && amount != 0.0
+                        {
+                            let _ = id;
+                            def.stats.push((stat, per_mille(amount)));
+                        }
+                    }
+                    known::ACTION_MOVEMENT_SPEED if immediate(&s.triggers) => {
+                        if let Some(p) = action.float(known::PARAM_MULTIPLIER)
+                            && p > 0.0
+                        {
+                            if p < 100.0 {
+                                def.slow = Some(p.round() as u32);
+                            } else if p > 100.0 {
+                                def.speed = Some(p.round() as u32);
+                            }
+                        }
+                    }
+                    known::ACTION_STUN if immediate(&s.triggers) => def.stun = true,
+                    effect::ACTION_BALLISTIC_IMPULSE if immediate(&s.triggers) => {
+                        let momentum = action.float(effect::P_MOMENTUM).unwrap_or(0.0);
+                        def.knockback = (momentum * KNOCKBACK_CM_PER_MOMENTUM).round() as i32;
+                    }
+                    effect::ACTION_IMMOBILIZE if immediate(&s.triggers) => def.root = true,
+                    known::ACTION_HEAL if immediate(&s.triggers) => {
+                        if let Some(p) = action.float(known::PARAM_MULTIPLIER)
+                            && p > 0.0
+                        {
+                            def.heal_on_apply = per_mille(p);
+                        }
+                    }
+                    // A hidden record that ticks damage is the delivery of a
+                    // multi-hit strike the ability's own damage already counts.
+                    known::ACTION_DAMAGE | known::ACTION_WEAPON_DAMAGE if on_tick && !r.hidden => {
+                        let worked = crate::combat::worked_action(
+                            a,
+                            action.damage,
+                            tables,
+                            Kind::Damage,
+                            key,
+                            level,
+                            caster.bonus_damage,
+                            share,
+                            caster.weapon,
+                        );
+                        if let Ok(w) = worked {
+                            let attack = attack_of(action);
+                            def.tick = Some(AuraTick {
+                                every: r.tick_ms.unwrap_or(1_000).max(100) as u64,
+                                amount: (w.min + w.max) / 2,
+                                heal: false,
+                                attack,
+                                // Over-time damage is internal or elemental in
+                                // SWTOR; the record's damage type is not named
+                                // yet ([verify]).
+                                damage_type: if attack.is_weapon() {
+                                    DamageType::Kinetic
+                                } else {
+                                    DamageType::Internal
+                                },
+                                can_crit: true,
+                            });
+                        }
+                    }
+                    known::ACTION_HEAL if on_tick => {
+                        let d = action.damage;
+                        let share = (d.standard_health_min + d.standard_health_max) / 2.0;
+                        let amount = (share * standard_healing * 100.0).round() as i64;
+                        if amount > 0 {
+                            def.tick = Some(AuraTick {
+                                every: r.tick_ms.unwrap_or(1_000).max(100) as u64,
+                                amount,
+                                heal: true,
+                                attack: Attack::Force,
+                                damage_type: DamageType::Internal,
+                                can_crit: true,
+                            });
+                        }
+                    }
+                    known::ACTION_ABSORB_DAMAGE if pre_damage || immediate(&s.triggers) => {
+                        let percent = action.float(known::PARAM_MULTIPLIER).unwrap_or(0.0);
+                        let d = action.damage;
+                        let share = (d.standard_health_min + d.standard_health_max) / 2.0;
+                        let fixed = action.float(known::PARAM_AMOUNT).unwrap_or(0.0);
+                        // A bubble holds a share of standard health ([estimate]:
+                        // the healing table at the caster's level, as a heal).
+                        let pool = (share * standard_healing + fixed).max(0.0);
+                        def.absorb = Some(Absorb {
+                            amount: (pool * 100.0).round() as i64,
+                            cut: if percent > 0.0 {
+                                per_mille(percent)
+                            } else {
+                                1_000
+                            },
+                            // A damage-type parameter limits it to Force and tech
+                            // attacks, as Saber Ward's 25% ([verify]).
+                            force_tech: action.int(13).is_some() && percent > 0.0,
+                        });
+                    }
+                    effect::ACTION_REMOVE_EFFECT if on_damage => def.breaks_on_damage = true,
+                    effect::ACTION_GRANT_IMMUNITY if immediate(&s.triggers) => {
+                        def.immune_tags.extend(action.tags.iter().copied());
+                    }
+                    effect::ACTION_MODIFY_META_STAT if immediate(&s.triggers) => {
+                        if let Some(m) = meta_of(action) {
+                            def.meta.push(m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        def
+    }
 }
 
 /// Every aura an ability leaves, ready for `sim::AbilityDef::auras`.
@@ -434,12 +885,19 @@ pub struct AuraText {
     pub fallback: String,
 }
 
-/// The text of each aura an ability leaves.
+/// The text of each aura an ability can leave: the ones it puts on when
+/// it lands, and every other lasting record, which its reactions and
+/// procs put on.
 pub fn texts(a: &Ability) -> Vec<AuraText> {
-    plan(a)
-        .auras
+    let mut order: Vec<usize> = plan(a).auras.into_iter().map(|(i, _)| i).collect();
+    for (i, (_, _, r)) in a.effect_records.iter().enumerate() {
+        if r.lasts() && !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    order
         .into_iter()
-        .map(|(i, _)| {
+        .map(|i| {
             let (_, name, r) = &a.effect_records[i];
             let own = r.name_id.map(|id| ("str.abl".to_string(), id as u64));
             AuraText {
@@ -456,6 +914,201 @@ pub fn texts(a: &Ability) -> Vec<AuraText> {
             }
         })
         .collect()
+}
+
+/// What an ability does at once when it lands besides striking and its
+/// auras: the actions of its records that do not last (a cleanse, a
+/// cooldown finished or moved, charges on an aura), followed
+/// from the records nothing calls, gated as `plan` gates them. Strikes,
+/// heals and lasting records are the definition's and `uses`'.
+pub fn deeds_on_land(
+    a: &Ability,
+    tables: &Tables,
+    keys: &Keys,
+    caster: Caster,
+) -> Vec<(Whom, Deed)> {
+    let cx = Build {
+        a,
+        tables,
+        keys,
+        caster,
+        passive: false,
+    };
+    let records = &a.effect_records;
+    let mut called = BTreeSet::new();
+    for (_, _, r) in records {
+        for (s, action) in r.actions() {
+            if let Some(c) = Call::of(s, action) {
+                called.insert(c.effect);
+            }
+        }
+    }
+    let mut out = vec![];
+    for (n, _, r) in records {
+        if *n < 1 || called.contains(n) || r.lasts() || !gate(r, &a.known_abilities) {
+            continue;
+        }
+        for (s, ok) in r.subs.iter().zip(runs(&r.subs, &a.known_abilities)) {
+            if ok && immediate(&s.triggers) {
+                cx.deeds(s, whom_of(&s.filters, Whom::Wearer), 0, &mut out);
+            }
+        }
+    }
+    // Lasting records are `uses`'; strikes, heals and resource built are
+    // the definition's.
+    out.retain(|(_, d)| {
+        matches!(
+            d,
+            Deed::Remove(_) | Deed::RemoveTagged(_) | Deed::Charges { .. } | Deed::Cooldown(..)
+        )
+    });
+    out
+}
+
+/// What a passive ability (a skill, a discipline passive, a class trait)
+/// keeps on its owner for good: each of its records nothing else calls,
+/// and the lasting-for-good records those call at once, as one permanent,
+/// hidden aura each with their stat changes, changes to abilities' numbers
+/// and reactions. Records that hold none of those are left out.
+pub fn passives(a: &Ability, tables: &Tables, keys: &Keys, caster: Caster) -> Vec<AuraDef> {
+    let cx = Build {
+        a,
+        tables,
+        keys,
+        caster,
+        passive: true,
+    };
+    let records = &a.effect_records;
+    let mut called = BTreeSet::new();
+    for (_, _, r) in records {
+        for (s, action) in r.actions() {
+            if let Some(c) = Call::of(s, action) {
+                called.insert(c.effect);
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, (n, _, _))| *n >= 1 && !called.contains(n))
+        .map(|(i, _)| i)
+        .collect();
+    while let Some(i) = todo.pop() {
+        if !seen.insert(i) || seen.len() > 32 {
+            continue;
+        }
+        let (_, name, r) = &records[i];
+        // A timed record is something the passive does now and then, not
+        // what it keeps on.
+        if r.lasts() || !gate(r, &a.known_abilities) {
+            continue;
+        }
+        for (s, ok) in r.subs.iter().zip(runs(&r.subs, &a.known_abilities)) {
+            if !ok || !immediate(&s.triggers) {
+                continue;
+            }
+            for action in &s.actions {
+                if let Some(c) = Call::of(s, action)
+                    && let Some(j) = cx.by_number(c.effect)
+                {
+                    todo.push(j);
+                }
+            }
+        }
+        let mut def = cx.aura(name, r, true, 0);
+        def.duration = sim::aura::PERMANENT;
+        def.hidden = true;
+        def.positive = true;
+        if !def.stats.is_empty()
+            || !def.reactions.is_empty()
+            || !def.meta.is_empty()
+            || def.speed.is_some()
+            || def.immune != sim::aura::Immunity::default()
+        {
+            out.push(def);
+        }
+    }
+    out
+}
+
+/// What a character's talents change in its abilities' numbers, as one
+/// permanent hidden aura: costs (`STAT_abl_cost_*`) and cooldowns
+/// (`STAT_abl_time_cooldown`). The changes the sim does not play yet are
+/// returned as lines for the kit's problems.
+pub fn talent_aura(
+    talents: &[crate::loadout::Talent],
+    ids: &BTreeMap<u64, play::AbilityId>,
+) -> (Option<AuraDef>, Vec<String>) {
+    use sim::aura::{MetaMod, MetaStat};
+    let mut meta = vec![];
+    let mut unplayed = vec![];
+    for t in talents {
+        for &(stat, amount, ability) in &t.modifiers {
+            let Some(&id) = ids.get(&ability) else {
+                continue;
+            };
+            let (stat, value) = match stat {
+                // Action points, Force, energy: hundredths.
+                68..=70 => (MetaStat::CostFlat, (amount * 100.0).round() as i32),
+                // Seconds.
+                64 => (MetaStat::Cooldown, (amount * 1000.0).round() as i32),
+                // Shares: 0.3 is 30% more.
+                79 | 129 | 130 => (MetaStat::Damage, per_mille(amount)),
+                83 => (MetaStat::Healing, per_mille(amount)),
+                116 | 122 | 133 | 135 => (MetaStat::Critical, per_mille(amount)),
+                114 | 120 | 232 | 233 => (MetaStat::Accuracy, per_mille(amount)),
+                other => {
+                    unplayed.push(format!("{}: STAT {other} {amount} not played", t.name));
+                    continue;
+                }
+            };
+            meta.push(MetaMod {
+                abilities: vec![id],
+                tags: vec![],
+                stat,
+                value,
+            });
+        }
+    }
+    if meta.is_empty() {
+        return (None, unplayed);
+    }
+    let mut def = AuraDef::new(play::rotation::ability("tal.talents"), sim::aura::PERMANENT);
+    def.hidden = true;
+    def.meta = meta;
+    (Some(def), unplayed)
+}
+
+/// Every ability a proc in `kit` can light on the bar: the abilities its
+/// auras (and the auras those put on in turn) name in `SetEffectProcs`.
+pub fn proc_abilities(kit: &crate::arsenal::Kit) -> Vec<play::AbilityId> {
+    fn walk(def: &AuraDef, out: &mut Vec<play::AbilityId>, depth: u32) {
+        out.extend(def.procs.iter().map(|(a, _)| *a));
+        if depth > 4 {
+            return;
+        }
+        for r in &def.reactions {
+            for d in &r.deeds {
+                if let sim::aura::Deed::Apply(inner) = d {
+                    walk(inner, out, depth + 1);
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    for (def, _) in &kit.abilities {
+        for u in &def.auras {
+            walk(&u.aura, &mut out, 0);
+        }
+    }
+    for p in &kit.passives {
+        walk(p, &mut out, 0);
+    }
+    out.sort_unstable_by_key(|a| a.0);
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
@@ -496,6 +1149,7 @@ mod tests {
             kind: effect::COND_HAS_ABILITY,
             ability: Some(id),
             negated: false,
+            ..Condition::default()
         }
     }
 
@@ -621,8 +1275,135 @@ mod tests {
         assert!(uses[1].aura.positive && uses[1].on_self);
         assert_eq!(uses[1].aura.stats, vec![(Stat::DamageDone, 50)]);
         assert_eq!(uses[2].aura.slow, Some(50));
+        // The three it leaves, then the root its Else branch passed over.
         let texts = texts(&a);
-        assert_eq!(texts.len(), 3);
+        assert_eq!(texts.len(), 4);
         assert_eq!(texts[0].id, trauma.id);
+    }
+
+    /// A passive (no duration, `SetPassive`): a stat it keeps, a proc on
+    /// using one ability that puts a buff on, and a clean-up by tag.
+    fn passive_ability(known: &[u64]) -> Ability {
+        let mut a = Ability::from_record(
+            "abl.test.passive",
+            &Fields {
+                header_ids: vec![],
+                class: 0,
+                fields: vec![],
+            },
+        );
+        a.numbers.passive = true;
+        let mut proc_sub = sub(vec![], vec![call(2, effect::ACTOR_CASTER)]);
+        proc_sub.triggers = vec![40];
+        proc_sub.trigger_info = vec![effect::Trigger {
+            kind: 40,
+            ability: Some(900),
+            rate_limit_ms: Some(3_000),
+            ..effect::Trigger::default()
+        }];
+        let mut clean = sub(
+            vec![],
+            vec![Action {
+                kind: 10,
+                tags: vec![55],
+                ..Action::default()
+            }],
+        );
+        clean.triggers = vec![effect::TRIGGER_ON_PRE_REMOVE];
+        let root = EffectRecord {
+            passive: true,
+            subs: vec![
+                sub(vec![], vec![]),
+                sub(
+                    vec![],
+                    vec![action(
+                        known::ACTION_STAT_MODIFIER,
+                        vec![(known::PARAM_STAT_ID, 79)],
+                        vec![(known::PARAM_AMOUNT, 0.03)],
+                    )],
+                ),
+                proc_sub,
+                clean,
+            ],
+            ..EffectRecord::default()
+        };
+        let buff = lasting(
+            effect::BUFF_POSITIVE,
+            vec![],
+            vec![action(
+                known::ACTION_STAT_MODIFIER,
+                vec![(known::PARAM_STAT_ID, 115)],
+                vec![(known::PARAM_AMOUNT, 0.05)],
+            )],
+        );
+        a.effect_records = vec![
+            (1, "abl.test.passive/1/1".into(), root),
+            (2, "abl.test.passive/1/2".into(), buff),
+        ];
+        a.known_abilities = std::sync::Arc::new(known.iter().copied().collect());
+        a.ability_ids = std::sync::Arc::new(
+            [(900u64, play::rotation::ability("abl.test.trigger"))]
+                .into_iter()
+                .collect(),
+        );
+        a
+    }
+
+    #[test]
+    fn a_passive_keeps_its_stats_and_becomes_reactions() {
+        let a = passive_ability(&[]);
+        let p = passives(&a, &Tables::default(), &Keys::default(), caster());
+        assert_eq!(p.len(), 1);
+        let p = &p[0];
+        assert!(p.permanent() && p.hidden);
+        assert_eq!(p.stats, vec![(Stat::DamageDone, 30)]);
+        assert_eq!(p.reactions.len(), 2);
+        let used = &p.reactions[0];
+        assert_eq!(used.on, On::AbilityUsed);
+        assert_eq!(used.every, 3_000);
+        assert_eq!(
+            used.checks,
+            vec![Check::Ability(vec![play::rotation::ability(
+                "abl.test.trigger"
+            )])]
+        );
+        assert_eq!(used.to, Whom::Source);
+        match &used.deeds[..] {
+            [Deed::Apply(buff)] => {
+                assert_eq!(
+                    buff.stats,
+                    vec![(Stat::Defence(sim::resolve::Attack::Melee), 50)]
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        let gone = &p.reactions[1];
+        assert_eq!(gone.on, On::Removed);
+        assert_eq!(gone.deeds, vec![Deed::RemoveTagged(vec![55])]);
+    }
+
+    #[test]
+    fn talents_change_costs_cooldowns_and_damage_of_named_abilities() {
+        let slash = play::rotation::ability("abl.test.slash");
+        let ids: BTreeMap<u64, play::AbilityId> = [(7u64, slash)].into_iter().collect();
+        let talents = vec![crate::loadout::Talent {
+            id: 1,
+            name: "tal.test".into(),
+            level: 1,
+            modifiers: vec![(70, -1.0, 7), (64, -3.0, 7), (79, 0.3, 7), (229, -3.0, 7)],
+        }];
+        let (aura, unplayed) = talent_aura(&talents, &ids);
+        let aura = aura.unwrap();
+        let stats: Vec<(sim::aura::MetaStat, i32)> =
+            aura.meta.iter().map(|m| (m.stat, m.value)).collect();
+        assert_eq!(
+            stats,
+            vec![
+                (sim::aura::MetaStat::CostFlat, -100),
+                (sim::aura::MetaStat::Cooldown, -3_000),
+                (sim::aura::MetaStat::Damage, 300),
+            ]
+        );
+        assert_eq!(unplayed.len(), 1);
     }
 }

@@ -1073,9 +1073,11 @@ fn cover_blocks_leap_and_pull() {
     w.abilities.push(leap);
     w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
     w.toggle_cover(FOE);
+    // Going into cover between steps is reported with the next step.
     let ev = use_(&mut w, "t.leap");
+    assert!(matches!(ev[0], Event::CoverChanged { in_cover: true, .. }));
     assert!(matches!(
-        ev[0],
+        ev[1],
         Event::Refused {
             why: Refusal::TargetInCover,
             ..

@@ -62,6 +62,10 @@ pub struct Unit {
     /// SWTOR `HSLEnums` resource bar style (1 = Force, 2 = Energy, 3 = Focus).
     pub resource_style: f64,
     pub npc: bool,
+    /// Its rank as the portrait's border shows it (`setCharacterToughness`,
+    /// `cbtToughness_*`: 1 none, 3 standard, 4 strong, 5 elite, 7 player,
+    /// 8 companion, higher for champions and bosses).
+    pub toughness: f64,
     /// The line under the name: a class, or a kind of enemy.
     pub class: String,
     /// Metres from the player; only a target has one.
@@ -88,6 +92,7 @@ impl Unit {
         self.max_resource = other.max_resource;
         self.resource_style = other.resource_style;
         self.npc = other.npc;
+        self.toughness = other.toughness;
         self.class.clone_from(&other.class);
         self.distance = other.distance;
         self.cast_end_outcome = other.cast_end_outcome;
@@ -110,7 +115,10 @@ pub struct EffectSlot {
     pub description: std::sync::Arc<str>,
     pub icon: std::sync::Arc<str>,
     pub positive: bool,
-    pub stacks: u32,
+    /// The number on its icon (`IconButtonIdEffect`'s charges): its charges,
+    /// or its stacks when it can hold more than one; 0 shows none, as a
+    /// single-stack buff in SWTOR's tray carries no number.
+    pub quantity: u32,
     /// When the effect expires, in sim ms.
     pub ends: i64,
     /// Total duration of the effect, in ms.
@@ -162,6 +170,9 @@ pub struct Feed {
     /// The player's global cooldown while it runs: (ends at, whole length),
     /// in sim ms.
     pub gcd: Option<(i64, i64)>,
+    /// The player's procs lighting bar slots: (the aura's effect number, the
+    /// ability's number on the HUD), for `setEffectProcVisualsActive`.
+    pub procs: Vec<(u32, u32)>,
     /// The sim's time this frame, in ms. It turns the times above into
     /// wall-clock ends. It never makes two feeds differ, so a feed that only
     /// moved on in time is not sent again.
@@ -195,6 +206,7 @@ impl Feed {
         self.keys.clone_from(&other.keys);
         self.cooldowns.clone_from(&other.cooldowns);
         self.gcd = other.gcd;
+        self.procs.clone_from(&other.procs);
         self.clock = other.clock;
     }
 }
