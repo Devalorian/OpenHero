@@ -90,6 +90,11 @@ pub(super) fn drain_hud_commands(
                     game.hud_clicks.push(idx as u8);
                 }
             }
+            // A buff right-clicked in the player's tray: the tray's effect
+            // number (`IconButtonIdEffect.onRightMouseRelease`).
+            ("cmdRemoveEffect", Some(n)) if n >= 0.0 => {
+                game.hud_cancel_effects.push(n as u32);
+            }
             ("cmdActivateVirtualRoom", _) => {
                 if let Some(vr) = virtual_room {
                     let rtt = match args.first() {

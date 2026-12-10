@@ -235,6 +235,18 @@ pub(crate) fn read_input(
             press(g, Press::Ability(id));
         }
     }
+    // A buff right-clicked in the player's tray comes off, as SWTOR lets
+    // the player cancel their own buffs (`cmdRemoveEffect`).
+    for slot in std::mem::take(&mut g.hud_cancel_effects) {
+        let found = g
+            .world
+            .auras_on(PLAYER)
+            .find(|a| crate::hud_bridge::aura_slot_id(a.def.id, a.source, PLAYER) == slot)
+            .map(|a| a.def.id);
+        if let Some(id) = found {
+            g.world.cancel_aura(PLAYER, id);
+        }
+    }
     steer(g, &frame, time.delta_secs());
     g.frame = frame;
     if g.menu.open || g.flash_prefs_open {

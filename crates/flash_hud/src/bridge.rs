@@ -62,6 +62,7 @@ pub const FORWARDED: &[&str] = &[
     "cmdUseQckLink",
     "cmdUseAbility",
     "cmdAbilityActivate",
+    "cmdRemoveEffect",
     "cmdDragIconBegin",
     "cmdDragIconEnd",
     "cmdDragIconClear",

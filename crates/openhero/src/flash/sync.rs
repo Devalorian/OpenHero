@@ -263,8 +263,37 @@ pub(super) fn send(
             None => thread.set_gcd(None),
         }
     }
+    if feed.procs != before.procs {
+        send_procs(thread, &feed.procs, &before.procs);
+    }
     // Field by field, so the strings `sent` already holds are reused.
     overlay.sent.copy_from(&feed);
+}
+
+/// The bar's proc glows (`as.EffectProcs`): each call takes groups of an
+/// effect's number, how many abilities it lights, and their numbers. The
+/// ones that went out first, then the ones that came on.
+fn send_procs(thread: &HudThread, now: &[(u32, u32)], old: &[(u32, u32)]) {
+    let groups = |pairs: Vec<(u32, u32)>| {
+        let mut out: Vec<Value> = vec![];
+        let mut effects: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+        effects.dedup();
+        for e in effects {
+            let abilities: Vec<u32> = pairs.iter().filter(|p| p.0 == e).map(|p| p.1).collect();
+            out.push(Value::Number(f64::from(e)));
+            out.push(Value::Number(abilities.len() as f64));
+            out.extend(abilities.into_iter().map(|a| Value::Number(f64::from(a))));
+        }
+        out
+    };
+    let gone: Vec<(u32, u32)> = old.iter().filter(|p| !now.contains(p)).copied().collect();
+    let new: Vec<(u32, u32)> = now.iter().filter(|p| !old.contains(p)).copied().collect();
+    if !gone.is_empty() {
+        thread.invoke("setEffectProcVisualsInactive", groups(gone));
+    }
+    if !new.is_empty() {
+        thread.invoke("setEffectProcVisualsActive", groups(new));
+    }
 }
 
 fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
@@ -362,6 +391,9 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
     if old.is_none_or(|o| o.npc != unit.npc) {
         thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);
     }
+    if old.is_none_or(|o| o.toughness != unit.toughness) {
+        thread.invoke("setCharacterToughness", vec![n(id), n(unit.toughness)]);
+    }
     for (event, get) in [
         (
             "setCharacterLevel",
@@ -430,7 +462,7 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
                 n(SLOT_EFFECT),
                 n(f64::from(eff.id)),
                 n(duration_s),
-                n(f64::from(eff.stacks.max(1))),
+                n(f64::from(eff.quantity)),
                 Value::Bool(false),
                 n(id),
                 n(caster_id),

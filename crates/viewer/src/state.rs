@@ -156,6 +156,9 @@ pub struct Game {
     pub phased_units: Vec<sim::Unit>,
     /// The level each foe fights at, from its own record.
     pub foe_levels: std::collections::HashMap<EntityId, u8>,
+    /// Each foe's toughness from its own record (`cbtToughness_*`), for the
+    /// target frame's rank border.
+    pub foe_toughness: std::collections::HashMap<EntityId, i64>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill
     /// it until the install's class loadout is read.
     pub bar: Vec<play::AbilityId>,
@@ -169,6 +172,9 @@ pub struct Game {
     /// Main-bar slots the player clicked on the SWTOR HUD since the last
     /// frame, counted from 0.
     pub hud_clicks: Vec<u8>,
+    /// Buffs the player right-clicked off on the SWTOR HUD since the last
+    /// frame, by the effect number the tray was given (`cmdRemoveEffect`).
+    pub hud_cancel_effects: Vec<u32>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
     /// The record whose weapons the player's body carries: a Jedi Knight's
