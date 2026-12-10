@@ -1952,12 +1952,6 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
-                if std::env::var_os("OPENHERO_PROP_LOG").is_some()
-                    && let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor)
-                    && fqn.starts_with("plc.")
-                {
-                    println!("cutscene prop action: {} on {fqn}", action.kind);
-                }
                 if let Some(ev) = self.place_prop(action) {
                     events.push(ev);
                 }
