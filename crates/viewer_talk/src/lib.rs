@@ -1095,6 +1095,9 @@ pub fn film(
             // A cast placeable plays from the area's spawner of its name,
             // the one nearest the scene.
             let mut director = director;
+            // The overlays its timeline can fade to are loaded as the
+            // conversation begins, as the game asks its overlay window to.
+            g.overlay_preload = director.overlays_used(&t.walk.conversation);
             if let Some(props) = props.as_deref() {
                 for (_, fqn) in &t.walk.conversation.cast {
                     if !fqn.starts_with("plc.") {

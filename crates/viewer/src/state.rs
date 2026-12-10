@@ -128,6 +128,10 @@ pub struct Game {
     /// Full-screen interface overlays a cutscene turned on or off this
     /// frame (`Fade to Overlay` / `Fade from Overlay`), for the HUD.
     pub overlay_requests: Vec<OverlayRequest>,
+    /// The overlays a conversation that just began can fade to, for the
+    /// HUD's overlay window to load before the first one is asked for
+    /// (`initializeOverlayWindow`); taken once by the HUD.
+    pub overlay_preload: Vec<swtor_world::overlays::OverlayScreen>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
     /// Whether each foe placed from an area spawner comes back after it is

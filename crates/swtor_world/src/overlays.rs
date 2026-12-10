@@ -106,6 +106,16 @@ impl OverlayTable {
         Self::from_fields(&screens, &types)
     }
 
+    /// A table of the given screens, by name.
+    pub fn from_screens(screens: impl IntoIterator<Item = (String, OverlayScreen)>) -> Self {
+        Self {
+            screens: screens
+                .into_iter()
+                .map(|(name, screen)| (name.to_ascii_lowercase(), screen))
+                .collect(),
+        }
+    }
+
     /// The overlay a screen name (`Security_Cam_Cinematic`) shows.
     pub fn screen(&self, name: &str) -> Option<&OverlayScreen> {
         self.screens.get(&name.trim().to_ascii_lowercase())
