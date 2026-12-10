@@ -1655,6 +1655,20 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `sturdy:20`: the player's target gets that many times its health,
+        // so a test fight lasts long enough to watch its debuffs.
+        "sturdy" => {
+            if let Some(g) = game.as_mut() {
+                let times = arg.trim().parse::<i64>().unwrap_or(10).max(1);
+                let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
+                if let Some(u) = target.and_then(|t| g.world.units.iter_mut().find(|u| u.id == t)) {
+                    u.max_hp *= times;
+                    u.hp = u.max_hp;
+                    eprintln!("sturdy #{}: {} health", u.id.0, u.max_hp / 100);
+                }
+            }
+            *until = now + 0.2;
+        }
         // `cancel:ward`: the player right-clicks off their buff whose name
         // holds the text, as the buff tray sends it (`cmdRemoveEffect`).
         "cancel" => {

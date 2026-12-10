@@ -885,12 +885,19 @@ pub struct AuraText {
     pub fallback: String,
 }
 
-/// The text of each aura an ability leaves.
+/// The text of each aura an ability can leave: the ones it puts on when
+/// it lands, and every other lasting record, which its reactions and
+/// procs put on.
 pub fn texts(a: &Ability) -> Vec<AuraText> {
-    plan(a)
-        .auras
+    let mut order: Vec<usize> = plan(a).auras.into_iter().map(|(i, _)| i).collect();
+    for (i, (_, _, r)) in a.effect_records.iter().enumerate() {
+        if r.lasts() && !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    order
         .into_iter()
-        .map(|(i, _)| {
+        .map(|i| {
             let (_, name, r) = &a.effect_records[i];
             let own = r.name_id.map(|id| ("str.abl".to_string(), id as u64));
             AuraText {
@@ -1268,8 +1275,9 @@ mod tests {
         assert!(uses[1].aura.positive && uses[1].on_self);
         assert_eq!(uses[1].aura.stats, vec![(Stat::DamageDone, 50)]);
         assert_eq!(uses[2].aura.slow, Some(50));
+        // The three it leaves, then the root its Else branch passed over.
         let texts = texts(&a);
-        assert_eq!(texts.len(), 3);
+        assert_eq!(texts.len(), 4);
         assert_eq!(texts[0].id, trauma.id);
     }
 

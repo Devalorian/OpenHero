@@ -632,6 +632,8 @@ pub fn player_kit(
             out.passives.push(p);
             out.passive_sources.push(a.name.clone());
         }
+        // The buffs its procs put on show with their own names.
+        out.aura_texts.extend(crate::auras::texts(a));
     }
     out.problems.extend(
         unread
