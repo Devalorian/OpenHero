@@ -1391,12 +1391,17 @@ pub fn film(
                     }
                     _ => None,
                 };
-                // Sound dummies (`Cinematics/audio_dummies/…`) carry only a
-                // sound list; the rest draw too.
-                for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
-                    fx_sounds.0.push(scene_sound(&event, false));
+                // An effect that draws starts its own sounds when its nodes
+                // start. One that cannot be built, such as a sound dummy
+                // (`Cinematics/audio_dummies/…`), carries only a sound list,
+                // so its events start here.
+                let spec = swtor_world::fx::resolve(&area.install, &fx, false);
+                if spec.is_none() {
+                    for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
+                        fx_sounds.0.push(scene_sound(&event, false));
+                    }
                 }
-                if let Some(spec) = swtor_world::fx::resolve(&area.install, &fx, false) {
+                if let Some(spec) = spec {
                     let effect = match (on, at) {
                         (Some(id), _) => {
                             println!("cutscene effect: {fx} on {target:?}");
@@ -1855,9 +1860,7 @@ pub fn film(
                         .map(|(_, _, _, tr, _)| tr.translation + Vec3::Y),
                 };
                 for fx in &parsed.effects {
-                    for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
-                        fx_sounds.0.push(scene_sound(&event, false));
-                    }
+                    let mut drawn = false;
                     if let Some(at) = at
                         && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx.fx, false)
                     {
@@ -1865,6 +1868,15 @@ pub fn film(
                         cutscene
                             .effects
                             .push((format!("{target:?}|{script}"), effect));
+                        drawn = true;
+                    }
+                    // An effect that draws starts its own sounds. One that does
+                    // not, such as a sound dummy, has only its event, and that
+                    // starts here.
+                    if !drawn {
+                        for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
+                            fx_sounds.0.push(scene_sound(&event, false));
+                        }
                     }
                 }
                 for shake in &parsed.camera_shakes {

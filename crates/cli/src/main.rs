@@ -2809,7 +2809,7 @@ fn main() {
                     } else {
                         "when used"
                     };
-                    for event in swtor_world::sfx::effect_sounds(&install, &fx) {
+                    for event in swtor_world::sfx::all_effect_events(&install, &fx) {
                         let sets = banks.event(&event);
                         println!(
                             "    {event} ({when}): {} sounds, choices {:?}",

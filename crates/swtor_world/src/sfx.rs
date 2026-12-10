@@ -446,18 +446,70 @@ pub fn plays_on_hit(trigger: Option<u32>) -> bool {
     matches!(trigger, Some(12 | 49 | 65))
 }
 
-/// The sound events an effect script's effect plays: its own `@audio`
-/// event, or the events in its effect file's sound list. Particle effects
-/// carry sound lists too (Force Stasis's does).
-pub fn effect_sounds(install: &tor_vfs::Install, fx: &fmt_swtor::gom::epp::PlayFx) -> Vec<String> {
-    if let Some(event) = fx.sound() {
-        return vec![event.to_string()];
+/// True when an effect is a sound dummy: a name that starts with `audio_`.
+///
+/// A `PLAY_SOUND` command names `audio_ability_general_dummy` and puts its
+/// event in the `@audio` parameter. Cutscenes place sound dummies too. The
+/// effect graph never builds one: `fx::resolve_with_params` refuses every
+/// name that starts with `audio_`, and there is no effect file to draw.
+pub fn is_sound_dummy(fx: &str) -> bool {
+    fx.rsplit('/').next().unwrap_or(fx).starts_with("audio_")
+}
+
+/// The events a sound dummy plays, read from its effect file's sound list.
+///
+/// A real effect returns nothing, because its graph starts its own sounds.
+pub fn sound_dummy_events(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
+    caller_started_events(fx, None, || fxspec_sounds(install, fx))
+}
+
+/// Every event an effect can play, whoever starts it: the event its
+/// `@audio` parameter names, and the events in its effect file's sound list.
+/// For tools that list an effect's sounds, not for playing them.
+pub fn all_effect_events(
+    install: &tor_vfs::Install,
+    fx: &fmt_swtor::gom::epp::PlayFx,
+) -> Vec<String> {
+    let mut out: Vec<String> = fx.sound().map(|e| vec![e.to_string()]).unwrap_or_default();
+    for event in fxspec_sounds(install, &fx.fx) {
+        if !out.iter().any(|v| v.eq_ignore_ascii_case(&event)) {
+            out.push(event);
+        }
     }
-    let base = fx.fx.rsplit('/').next().unwrap_or(&fx.fx);
-    if base == fmt_swtor::gom::epp::SOUND_FX {
+    out
+}
+
+/// The sound events an effect script's effect plays.
+///
+/// The effect graph starts the sounds of every effect it builds, and on such
+/// an effect the `@audio` parameter is bound to the sound node that lists it,
+/// so the graph starts that event as well. Only a sound dummy's event is
+/// started by the caller, because the graph never builds a dummy. Starting a
+/// real effect's sounds here too played each of them twice (audit item L7).
+pub fn effect_sounds(install: &tor_vfs::Install, fx: &fmt_swtor::gom::epp::PlayFx) -> Vec<String> {
+    caller_started_events(&fx.fx, fx.sound(), || fxspec_sounds(install, &fx.fx))
+}
+
+/// The events a caller starts itself for an effect: a sound dummy's `@audio`
+/// event, or else the sound list of its effect file. Any other effect returns
+/// nothing, because its graph starts its sounds.
+fn caller_started_events(
+    fx: &str,
+    audio: Option<&str>,
+    sound_list: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    if !is_sound_dummy(fx) {
         return vec![];
     }
-    fxspec_sounds(install, &fx.fx)
+    if let Some(event) = audio {
+        return vec![event.to_string()];
+    }
+    // A `PLAY_SOUND` command with no event names nothing; the dummy's own
+    // list is not the sound it asked for.
+    if fx.rsplit('/').next().unwrap_or(fx) == fmt_swtor::gom::epp::SOUND_FX {
+        return vec![];
+    }
+    sound_list()
 }
 
 #[cfg(test)]
@@ -469,6 +521,60 @@ mod tests {
         assert!(plays_on_hit(Some(12)));
         assert!(!plays_on_hit(Some(18)));
         assert!(!plays_on_hit(None));
+    }
+
+    #[test]
+    fn a_real_effect_leaves_its_sounds_to_the_effect_graph() {
+        // The graph starts these, including the event `@audio` binds, so the
+        // caller must not start them as well.
+        assert!(
+            caller_started_events("abilities/jedi_consular/force_slam", None, || vec![
+                "Play_graph".into()
+            ])
+            .is_empty()
+        );
+        assert!(
+            caller_started_events(
+                "abilities/sith_inquisitor/lightning_drain",
+                Some("Play_bound"),
+                Vec::new
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_sound_dummy_plays_the_event_it_names() {
+        assert_eq!(
+            caller_started_events(
+                "audio_ability_general_dummy",
+                Some("Play_force_leap"),
+                Vec::new
+            ),
+            vec!["Play_force_leap"]
+        );
+        // A `PLAY_SOUND` with no event names nothing at all.
+        assert!(caller_started_events("audio_ability_general_dummy", None, Vec::new).is_empty());
+        // A placed dummy carries its event in its own sound list.
+        assert_eq!(
+            caller_started_events("cinematics/audio_dummies/audio_holocall", None, || vec![
+                "Play_holo".into()
+            ]),
+            vec!["Play_holo"]
+        );
+    }
+
+    #[test]
+    fn sound_dummies_are_the_effects_named_audio() {
+        assert!(is_sound_dummy("audio_ability_general_dummy"));
+        assert!(is_sound_dummy(
+            "/resources/art/fx/fxspec/cinematics/audio_dummies/audio_holocall"
+        ));
+        assert!(!is_sound_dummy("abilities/jedi_consular/force_slam"));
+        assert!(!is_sound_dummy("audio"));
+        // The folder a file sits in does not make it a dummy; the name does,
+        // and it is the same test `fx::resolve_with_params` makes.
+        assert!(!is_sound_dummy("cinematics/audio_dummies/holocall"));
     }
 
     #[test]

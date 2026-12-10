@@ -133,6 +133,16 @@ Traced with `fx_gate_trace`:
 
 The tool now prints a line for every sound with its trigger, source node and delay.
 
+## The duplicate sound path (finished)
+
+An ability's effects used to play each of their sounds twice. The graph started a sound on its trigger, and the armory also played the event it read from the same effect file at the cast. Cutscene script effects had the same double.
+
+The rule is now the one the graph itself makes. `fx::resolve_with_params` refuses every effect name that starts with `audio_`, so the graph builds every other effect. An effect it builds starts its own sounds, and an `@audio` parameter on such a file is bound to the sound node that lists it, so the graph starts that event too. That leaves the sound dummies: `swtor_world::sfx::is_sound_dummy` names the test, and `sfx::effect_sounds` and `sfx::sound_dummy_events` return a dummy's event and nothing for any other effect.
+
+The four call sites follow that rule. `armory::ability_sounds` starts a dummy's event at a cast or a hit. The two cutscene sites in `viewer_talk` start an effect's sound list only when the effect was not drawn. The character creator already played only dummies and now uses the shared test. `tor sounds` still lists everything an effect can play, through the new `sfx::all_effect_events`, because it is a tool for reading an effect rather than for playing it.
+
+A sound the graph starts is read on its first use, as before: `play_fx_sounds` decodes an event that is not yet in `AbilitySounds::by_event` on a worker and plays it when it arrives. Ability casts therefore no longer preload the effect-file events at kit load, and the viewer's line `sounds: N abilities have sounds, M sound files read` now counts the dummy events and the built-in combat events.
+
 ## Legacy code still in place
 
 These are listed in full in the audit, as items L1 to L7 and S1 to S8:
@@ -142,7 +152,7 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 - L4: `build_debris_picks` picks one random model when four or more share an attach point.
 - L5: the made-up durations and limits.
 - L6: the lightsaber color texture choice.
-- L7: armory's separate ability sound path (`sfx::effect_sounds`) plays every effect's sounds outside the effect graph. It needs checking for double playback.
+- L7 is done: an effect the graph builds starts its own sounds, and only a sound dummy (`audio_…`) keeps its event with the caller, as described below.
 - S1 to S8: the appearance-script step runner is unused, and armory uses rules based on ability names instead.
 
 ## Tools
@@ -161,4 +171,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Check the armory's own sound path (audit item L7, `sfx::effect_sounds`) for double playback now that the effect graph starts each sound on its own trigger. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Implement the sound stop triggers: 14,201 sounds name `ONFXSTOP` in `_fxWhenToStop`, so a sound should end when the node its `_fxStopFxName` names stops, instead of only when the whole effect ends. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.

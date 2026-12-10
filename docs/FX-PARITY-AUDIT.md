@@ -249,6 +249,21 @@ These are gaps G1 to G4 and R1 to R13 above. The 335 lines are listed in `census
 
 `classify_weapon_color` picks the nearest of seven colors for the lightsaber blade, to choose the particle file's `WeaponColor_<Color>` textures. The particle files do name these textures, but the client's rule for choosing one has not been checked yet.
 
+### L7. The armory's own sound path (fixed)
+
+An ability cast used to play each effect's sounds twice. The effect graph started them on their triggers, and `swtor_world::sfx::effect_sounds` read the same sound list and handed the events to the armory, which played them again at the cast.
+
+The rule now matches the one the effect graph makes. The graph builds every effect whose name does not start with `audio_`, because `fx::resolve_with_params` refuses those names. An effect it builds starts its own sounds, and an `@audio` parameter on such a file is bound to the sound node that lists it, so the graph starts that event too. Only a sound dummy keeps its event with the caller. `sfx::is_sound_dummy` names the test, and `sfx::effect_sounds` and `sfx::sound_dummy_events` return a dummy's event and nothing for any other effect.
+
+The four places that started an effect's sounds by hand follow the rule:
+
+- `crates/openhero/src/armory.rs` (`ability_sounds`) starts only a dummy's event at a cast or a hit.
+- `crates/viewer_talk/src/lib.rs` starts a cutscene `Play VFX` effect's sound list only when the effect does not resolve, because then nothing else will start it.
+- `crates/viewer_talk/src/lib.rs` starts an appearance script's effect sounds only when that effect was not drawn.
+- `crates/openhero/src/ccs.rs` already played only `audio_` dummies, and now uses the shared test.
+
+`crates/cli/src/main.rs` (`tor sounds`) lists every event an effect can play, whoever starts it, through the new `sfx::all_effect_events`.
+
 ## Recommended order of work
 
 1. Research the six unknowns above.
