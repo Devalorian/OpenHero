@@ -729,9 +729,23 @@ pub(crate) fn play_id(commands: &mut Commands, id: u32) {
 /// Sorcerer, as in SWTOR).
 static ORIGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 
-/// The played character's origin, for what names their class.
+/// The played character's origin, for what names their class. With no
+/// listed character played (a run started straight into an area), the run's
+/// story class, else its `OPENHERO_CLASS`: a Jedi Knight story played with a
+/// Sith Warrior kit is still a Jedi Knight.
 pub(crate) fn origin_label() -> Option<&'static str> {
-    ORIGIN.lock().ok().and_then(|o| *o)
+    if let Some(origin) = ORIGIN.lock().ok().and_then(|o| *o) {
+        return Some(origin);
+    }
+    let class =
+        crate::story::requested_class().or_else(|| viewer::run_env::var("OPENHERO_CLASS").ok())?;
+    origin_of_class(&class)
+}
+
+/// The origin label (`Jedi Knight`) of a data class name (`jedi_knight`).
+pub(crate) fn origin_of_class(class: &str) -> Option<&'static str> {
+    let class = class.trim().to_ascii_lowercase();
+    CLASSES.iter().find(|c| c.key == class).map(|c| c.label)
 }
 
 /// Character select is no longer up: its systems stop, and its room is
@@ -1935,4 +1949,17 @@ fn spawn_ally(w: &mut sim::World) {
     w.units.retain(|u| u.id != ALLY);
     w.units.push(ally);
     eprintln!("ally #{} fights #{}", ALLY.0, target.map_or(0, |t| t.0));
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_class_key_names_its_origin_whatever_kit_is_worn() {
+        assert_eq!(origin_of_class("jedi_knight"), Some("Jedi Knight"));
+        assert_eq!(origin_of_class(" Sith_Sorcerer "), Some("Sith Inquisitor"));
+        assert_eq!(origin_of_class("spy"), Some("Imperial Agent"));
+        assert_eq!(origin_of_class("nobody"), None);
+    }
 }

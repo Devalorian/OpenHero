@@ -41,11 +41,20 @@ const SIZE: u32 = 192;
 /// aspect ratio (`rtt_csheet_pc` / `rtt_legacydressingroom`).
 pub const VIRTUAL_ROOM_WIDTH: u32 = 338;
 pub const VIRTUAL_ROOM_HEIGHT: u32 = 480;
-const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.0;
+const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.5;
+/// How far above the body's middle the Virtual Room camera looks, metres:
+/// the sheet's header sits over the top of the picture, so the character
+/// stands a little low in it, head below the name and feet above the
+/// camera buttons.
+const VIRTUAL_ROOM_LOOK_UP: f32 = 0.12;
 
-/// Metres from the face to the camera: far enough back to hold the head and
-/// the top of the shoulders, which is the framing the game uses.
-const REACH: f32 = 0.62;
+/// Metres from the face to the camera: far enough back to hold the whole
+/// head and the top of the shoulders, which is the framing the game uses.
+const REACH: f32 = 0.7;
+
+/// How far above the head joint (at the base of the skull) a portrait is
+/// aimed, metres: the crown stays inside the disc.
+const LIFT: f32 = 0.05;
 
 /// How far round from straight in front a portrait camera stands, radians.
 const THREE_QUARTER: f32 = 0.5;
@@ -224,7 +233,8 @@ impl Plugin for PortraitPlugin {
                 PostUpdate,
                 (aim, aim_virtual_room, light_portraits)
                     .chain()
-                    .after(bevy::transform::TransformSystems::Propagate),
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(bevy::camera::visibility::VisibilitySystems::UpdateFrusta),
             );
     }
 }
@@ -402,9 +412,9 @@ fn aim(
     time: Res<Time>,
     mut snap: ResMut<SnapshotState>,
     mut portraits: ResMut<Portraits>,
-    mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
-    bodies: Query<(Entity, Option<&Body>, &SkinnedBody, &GlobalTransform)>,
-    joints: Query<&GlobalTransform>,
+    mut views: Query<(&Portrait, &mut Transform, &mut GlobalTransform, &mut Camera)>,
+    bodies: Query<(Entity, Option<&Body>, &SkinnedBody, &GlobalTransform), Without<Portrait>>,
+    joints: Query<&GlobalTransform, Without<Portrait>>,
 ) {
     let target = game.world.unit(viewer::PLAYER).and_then(|me| me.target);
     let picked_npc_pos = target
@@ -415,7 +425,7 @@ fn aim(
                 .map(|n| viewer::to_bevy(n.position))
         })
         .flatten();
-    for (kind, mut transform, mut camera) in &mut views {
+    for (kind, mut transform, mut global, mut camera) in &mut views {
         let found = match kind {
             Portrait::Player => bodies
                 .iter()
@@ -519,11 +529,12 @@ fn aim(
         };
         let at = head.translation();
         // The face is in front of the head joint: aimed a little ahead of
-        // it, and level with it, the head sits in the middle of the disc
-        // with its crown in.
-        let look = at + flat * 0.05;
+        // it and [`LIFT`] above it, the head sits in the middle of the
+        // disc with its crown in.
+        let look = at + flat * 0.05 + Vec3::Y * LIFT;
         transform.translation = look + facing * (REACH + 0.04);
         transform.look_at(look, Vec3::Y);
+        *global = GlobalTransform::from(*transform);
         camera.is_active = true;
         *frames_left -= 1;
         if *frames_left == 0 {
@@ -544,11 +555,19 @@ fn aim(
 fn aim_virtual_room(
     mut vr: ResMut<VirtualRoomState>,
     mut images: ResMut<Assets<Image>>,
-    mut cameras: Query<(&mut Transform, &mut Camera, &mut Projection), With<VirtualRoomCamera>>,
-    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform)>,
-    joints: Query<&GlobalTransform>,
+    mut cameras: Query<
+        (
+            &mut Transform,
+            &mut GlobalTransform,
+            &mut Camera,
+            &mut Projection,
+        ),
+        With<VirtualRoomCamera>,
+    >,
+    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform), Without<VirtualRoomCamera>>,
+    joints: Query<&GlobalTransform, Without<VirtualRoomCamera>>,
 ) {
-    let Ok((mut transform, mut camera, mut projection)) = cameras.single_mut() else {
+    let Ok((mut transform, mut global, mut camera, mut projection)) = cameras.single_mut() else {
         return;
     };
     if !vr.active {
@@ -605,11 +624,12 @@ fn aim_virtual_room(
         .and_then(|j| joints.get(j).ok())
         .map(|gt| gt.translation().y + 0.16)
         .unwrap_or(foot_y + 1.85);
-    let center_y = (foot_y + head_y) * 0.5 + vr.pan_y;
+    let center_y = (foot_y + head_y) * 0.5 + VIRTUAL_ROOM_LOOK_UP + vr.pan_y;
     let look = Vec3::new(root.translation().x, center_y, root.translation().z);
 
     transform.translation = look + orbit * vr.zoom + Vec3::Y * 0.05;
     transform.look_at(look, Vec3::Y);
+    *global = GlobalTransform::from(*transform);
     if let Projection::Perspective(ref mut persp) = *projection {
         persp.far = (vr.zoom + 1.5).max(3.0);
     }

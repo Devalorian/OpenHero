@@ -574,6 +574,7 @@ impl Overlay {
             hotkeys_dirty: true,
             last_missions_hash: None,
             last_char_sheet_key: None,
+            last_origin_answer: None,
             drag_source: None,
             untracked_quests: std::collections::HashSet::new(),
             player_xp: 0,

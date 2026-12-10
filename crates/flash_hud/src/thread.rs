@@ -67,6 +67,8 @@ enum Command {
     HitsStage(std::sync::mpsc::SyncSender<bool>),
     ChangeRoot(&'static str),
     Call(String, String, Vec<Value>),
+    /// Set a member of the object at a path (`as.VariablesPlayer`).
+    Set(String, String, Value),
     Stop,
 }
 
@@ -597,6 +599,15 @@ impl HudThread {
             .send(Command::Call(path.to_string(), method.to_string(), args));
     }
 
+    /// Set `name` on the movie's object at `path`, as the game sets the
+    /// HUD's variables (`as.VariablesPlayer`'s fields) before it announces
+    /// them with an invoke.
+    pub fn set_variable(&self, path: &str, name: &str, value: Value) {
+        let _ = self
+            .commands
+            .send(Command::Set(path.to_string(), name.to_string(), value));
+    }
+
     /// Typing into the HUD's focused text field (the creator's name).
     pub fn type_text(&self, typing: crate::Typing) {
         self.key(typing.key());
@@ -985,6 +996,9 @@ fn run(
                 Ok(Command::Call(path, method, args)) => {
                     hud.call(&path, &method, args);
                     discrete_event = true;
+                }
+                Ok(Command::Set(path, name, value)) => {
+                    hud.set(&path, &name, value);
                 }
                 Ok(Command::ChangeRoot(root)) => {
                     crate::use_root(root);
