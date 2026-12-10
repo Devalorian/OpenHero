@@ -465,6 +465,9 @@ pub struct Kit {
     pub icons: Vec<(AbilityId, String)>,
     /// Each ability's parsed `ablDescriptionTokens` entries for tooltip formatting.
     pub desc_tokens: Vec<(AbilityId, Vec<crate::abilities::DescriptionToken>)>,
+    /// Where each of its buffs' and debuffs' on-screen name, tooltip
+    /// and icon are (`crate::auras`).
+    pub aura_texts: Vec<crate::auras::AuraText>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -585,6 +588,17 @@ pub fn player_kit(
         weapon: player_weapon(source, tables, kit, level),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
+    // What the character has at its level, passives too: the effect
+    // records' `HasAbility` conditions switch effects on by it.
+    let known: std::sync::Arc<std::collections::BTreeSet<u64>> = std::sync::Arc::new(
+        read.iter()
+            .filter(|(_, e)| e.level.is_none_or(|l| l <= i64::from(level)))
+            .map(|(_, e)| e.id)
+            .collect(),
+    );
+    for (a, _) in &mut read {
+        a.known_abilities = known.clone();
+    }
     out.problems.extend(
         unread
             .into_iter()
@@ -626,6 +640,7 @@ pub fn player_kit(
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
                 }
+                out.aura_texts.extend(crate::auras::texts(a));
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((id, icon.clone()));
                 }
@@ -875,6 +890,7 @@ pub fn npc_fight(
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((def.id, r.clone()));
                 }
+                out.aura_texts.extend(crate::auras::texts(a));
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((def.id, icon.clone()));
                 }

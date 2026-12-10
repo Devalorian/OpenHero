@@ -126,6 +126,25 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 });
             }
         }
+        // The buffs and debuffs from the game's own effect records, with
+        // their names, icons, stacks and time left.
+        let aura_stun = w.auras_on(u.id).any(|a| a.def.stun);
+        for a in w.auras_on(u.id).filter(|a| !a.def.hidden) {
+            let text = crate::armory::effect_text(a.def.id);
+            effects.push(flash::EffectSlot {
+                id: (a.def.id.0 as u32).max(1)
+                    ^ a.source.0.wrapping_mul(40_503)
+                    ^ u.id.0.wrapping_mul(2_654_435_761),
+                name: text.name,
+                description: text.description,
+                icon: text.icon,
+                positive: a.def.positive,
+                stacks: a.stacks,
+                ends: a.ends as i64,
+                length: a.def.duration as i64,
+                caster_is_player: a.source == PLAYER,
+            });
+        }
         if let Some((guard, until)) = u.guarded
             && until > w.now
         {
@@ -145,7 +164,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 caster_is_player: u.id == PLAYER,
             });
         }
-        if u.stunned_until > w.now {
+        if u.stunned_until > w.now && !aura_stun {
             effects.push(flash::EffectSlot {
                 id: 0x7000_0002 ^ u.id.0,
                 name: "Stunned".into(),

@@ -2369,6 +2369,11 @@ pub(crate) fn step(
                 max_hp / 100,
                 max_hp / 100
             ),
+            Event::AuraApplied {
+                who, aura, stacks, ..
+            } => format!("#{} gains {} ({stacks})", who.0, name_of(aura)),
+            Event::AuraRemoved { who, aura } => format!("#{} loses {}", who.0, name_of(aura)),
+            Event::ResolveFull { who, .. } => format!("#{} resolve full: immune", who.0),
             Event::Slowed {
                 who,
                 ability,

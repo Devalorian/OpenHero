@@ -978,7 +978,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {
                 "basic"
-            } else if def.interrupts > 0 {
+            } else if Some(def.id) == kit.interrupt {
                 "interrupt"
             } else if kit.bar.contains(&def.id) {
                 "bar"
@@ -1015,6 +1015,37 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                     )
                 },
             );
+            // Its buffs and debuffs, as the sim plays them.
+            for u in &def.auras {
+                let a = &u.aura;
+                println!(
+                    "              aura {:016x} on {}: {} {:.1} s, stacks {}{}{}{}{}{}{}{}",
+                    a.id.0,
+                    if u.on_self { "self" } else { "target" },
+                    if a.positive { "buff" } else { "debuff" },
+                    a.duration as f32 / 1000.0,
+                    a.max_stacks,
+                    if a.hidden { ", hidden" } else { "" },
+                    if a.stun { ", stun" } else { "" },
+                    if a.root { ", root" } else { "" },
+                    a.slow.map_or(String::new(), |p| format!(", slow to {p}%")),
+                    if a.stats.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", stats {:?}", a.stats)
+                    },
+                    a.tick.map_or(String::new(), |t| format!(
+                        ", tick {} every {} ms",
+                        t.amount / 100,
+                        t.every
+                    )),
+                    a.absorb.map_or(String::new(), |b| format!(
+                        ", absorb {} at {}%",
+                        b.amount / 100,
+                        b.cut / 10
+                    )),
+                );
+            }
         }
         for problem in &kit.problems {
             println!("  problem: {problem}");
@@ -1290,6 +1321,29 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
                 "  effect {name} ({id:016x}), duration {:?} ms",
                 meta.duration_ms
             );
+            // As the HUD and the sim read it: its initializers, then each
+            // sub-effect's conditions, triggers and target filters.
+            let r = fmt_swtor::gom::effect::record(&fields.fields);
+            println!(
+                "    initializers: name {:?} (string {:?}), icon {:?}, buff type {:?}, hidden {}, passive {}, duration {:?}, tick {:?}, stacks {:?}, charges {:?}",
+                r.name,
+                r.name_id,
+                r.icon,
+                r.buff_type,
+                r.hidden,
+                r.passive,
+                r.duration_ms,
+                r.tick_ms,
+                r.max_stacks,
+                r.charges
+            );
+            for (i, s) in r.subs.iter().enumerate() {
+                let kinds: Vec<i64> = s.actions.iter().map(|a| a.kind).collect();
+                println!(
+                    "    sub {i}: conditions {:?} triggers {:?} filters {:?} actions {:?}",
+                    s.conditions, s.triggers, s.filters, kinds
+                );
+            }
             for action in fmt_swtor::gom::known::actions(&fields.fields) {
                 let ints: Vec<String> = action
                     .ints

@@ -24,6 +24,7 @@
 //!   field values, zlib- or zstd-compressed in buckets, decoded by `fields`.
 
 pub mod bucket;
+pub mod effect;
 pub mod epp;
 pub mod fields;
 pub mod known;

@@ -271,6 +271,13 @@ pub fn read_packages(
             Err(error) => unread.push((entry.id, error)),
         }
     }
+    // The effect records' `HasAbility` conditions: everything the
+    // packages hand over (a player's kit narrows this to its level).
+    let known: std::sync::Arc<std::collections::BTreeSet<u64>> =
+        std::sync::Arc::new(read.iter().map(|(_, e): &(Ability, Entry)| e.id).collect());
+    for (a, _) in &mut read {
+        a.known_abilities = known.clone();
+    }
     (read, unread)
 }
 

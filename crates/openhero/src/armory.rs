@@ -125,6 +125,50 @@ pub(crate) fn name_of(a: AbilityId) -> String {
         .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
 }
 
+/// Names, tooltips and icons for a kit's buffs and debuffs, from the
+/// install's string tables: the HUD's effect trays and the combat log read
+/// them by the aura's id as they do an ability's.
+pub(crate) fn register_aura_texts(
+    install: &tor_vfs::Install,
+    texts: &[swtor_world::auras::AuraText],
+) {
+    if texts.is_empty() {
+        return;
+    }
+    let lang = active_lang();
+    let name_refs: Vec<_> = texts
+        .iter()
+        .filter_map(|t| t.name.clone().map(|r| (t.id, r)))
+        .collect();
+    let desc_refs: Vec<_> = texts
+        .iter()
+        .filter_map(|t| t.description.clone().map(|r| (t.id, r)))
+        .collect();
+    let names = swtor_world::abilities::localized_names(install, &lang, &name_refs);
+    let descs = swtor_world::abilities::localized_names(install, &lang, &desc_refs);
+    for t in texts {
+        remember_name(
+            t.id,
+            names
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_else(|| t.fallback.clone()),
+        );
+    }
+    if let Ok(mut d) = GAME_DESCRIPTIONS.lock() {
+        d.get_or_insert_with(Default::default).extend(descs);
+    }
+    if let Ok(mut icons) = ABILITY_ICONS.lock() {
+        let icons = icons.get_or_insert_with(Default::default);
+        for t in texts {
+            if let Some(icon) = &t.icon {
+                icons.insert(t.id, icon.clone());
+            }
+        }
+    }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// Asks for the player's weapon and ability bar to be rebuilt for the
 /// loadout the options screen chose.
 #[derive(Resource)]
@@ -264,6 +308,7 @@ impl Armory {
             Some(discipline),
             level,
         ));
+        register_aura_texts(install, &kit.aura_texts);
         let refs: Vec<_> = kit.name_refs.to_vec();
         let lang = active_lang();
         if let Ok(mut names) = GAME_NAMES.lock() {
@@ -1194,6 +1239,9 @@ pub(crate) fn prepare_arm(
         }
     }
     marks.mark("foe kits");
+    for (fight, _) in foes.values() {
+        register_aura_texts(&install, &fight.kit.aura_texts);
+    }
     // The foes' abilities' names, from the game's string table. The player's
     // kit reads its own when it is built.
     let refs: Vec<_> = foes
@@ -2753,6 +2801,7 @@ pub(crate) fn spawn_enemy(
         .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
     // Names, clips and sounds for its abilities.
     step("kit");
+    register_aura_texts(install, &kit.aura_texts);
     let english = swtor_world::abilities::english_names(install, &kit.name_refs);
     for (def, name) in &kit.abilities {
         let label = english
@@ -3182,6 +3231,7 @@ fn build_area_enemy_spec(
     if fight.kit.bar.is_empty() {
         return None;
     }
+    register_aura_texts(install, &fight.kit.aura_texts);
     let english = swtor_world::abilities::english_names(install, &fight.kit.name_refs);
     for (def, name) in &fight.kit.abilities {
         let label = english
@@ -3495,8 +3545,8 @@ pub(crate) fn arm_player(
         .filter(|(d, _)| {
             kit.bar.contains(&d.id)
                 && Some(d.id) != kit.basic
-                && d.interrupts == 0
-                && d.guard.is_none()
+                && Some(d.id) != kit.interrupt
+                && !d.defensive()
                 && d.regen == 0
                 && !(d.damage == 0 && d.builds > 0 && d.range == 0)
         })

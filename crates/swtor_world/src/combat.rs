@@ -459,7 +459,7 @@ impl Worked {
 
 /// The level a record's numbers are read at: its own trainable level, else
 /// the attacker's, as the formula list says of skill-tree abilities.
-fn read_level(a: &Ability, attacker_level: u8) -> i64 {
+pub(crate) fn read_level(a: &Ability, attacker_level: u8) -> i64 {
     ability_level(&a.name).unwrap_or(i64::from(attacker_level.max(1)))
 }
 
@@ -871,7 +871,49 @@ pub fn definition(
             }
         }
     }
-    if !a.heal.is_empty() {
+    // Its buffs and debuffs, from its effect records: they carry its stuns,
+    // roots, slows and self guards, gated as the records gate them, so the
+    // older single-number readings step aside.
+    if !a.effect_records.is_empty() {
+        let plan = crate::auras::plan(a);
+        def.auras = crate::auras::uses(a, tables, keys, caster);
+        if plan.controls {
+            def.stun = 0;
+            def.slow = None;
+        }
+        def.guard = None;
+        // A channel's ticks are its own damage already (`definition`
+        // shares the strike over them), so its auras add none.
+        if matches!(
+            def.activation,
+            Some(swtor_prep::combat::Activation::Channel { .. })
+        ) {
+            for u in &mut def.auras {
+                if u.aura.tick.is_some_and(|t| !t.heal) {
+                    u.aura.tick = None;
+                }
+            }
+        }
+        if let Some(ms) = plan.interrupt_ms
+            && def.interrupts == 0
+        {
+            def.interrupts = ms;
+        }
+    }
+    // Heals that live only in lasting records (Enure's on-apply heal, a
+    // talent's heal on damage taken) are the auras' to play, not a heal
+    // the ability lands at once.
+    let heals_in = |lasting: bool| {
+        a.effect_records
+            .iter()
+            .filter(|(_, _, r)| r.lasts() == lasting)
+            .flat_map(|(_, _, r)| r.actions())
+            .filter(|(_, x)| x.kind == known::ACTION_HEAL)
+            .count()
+    };
+    let aura_heals_only =
+        !a.effect_records.is_empty() && heals_in(false) == 0 && heals_in(true) >= a.heal.len();
+    if !a.heal.is_empty() && !aura_heals_only {
         let level = read_level(a, caster.level);
         let key = keys.key(caster.attacker);
         let standard_health = tables.at(Kind::Healing, key, level).ok_or_else(|| {
