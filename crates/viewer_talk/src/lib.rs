@@ -2088,6 +2088,10 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::ScaleActor { target, scale } => {
                 let entity = find_target(&target, cutscene.primary_npc, &actors);
+                println!(
+                    "cutscene scale: {target:?} -> {scale} ({})",
+                    if entity.is_some() { "found" } else { "missing" }
+                );
                 if let Some(entity) = entity
                     && let Ok((_, _, _, mut transform, vis)) = actors.get_mut(entity)
                 {
