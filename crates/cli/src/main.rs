@@ -978,7 +978,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {
                 "basic"
-            } else if def.interrupts > 0 {
+            } else if Some(def.id) == kit.interrupt {
                 "interrupt"
             } else if kit.bar.contains(&def.id) {
                 "bar"
@@ -1015,6 +1015,37 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                     )
                 },
             );
+            // Its buffs and debuffs, as the sim plays them.
+            for u in &def.auras {
+                let a = &u.aura;
+                println!(
+                    "              aura {:016x} on {}: {} {:.1} s, stacks {}{}{}{}{}{}{}{}",
+                    a.id.0,
+                    if u.on_self { "self" } else { "target" },
+                    if a.positive { "buff" } else { "debuff" },
+                    a.duration as f32 / 1000.0,
+                    a.max_stacks,
+                    if a.hidden { ", hidden" } else { "" },
+                    if a.stun { ", stun" } else { "" },
+                    if a.root { ", root" } else { "" },
+                    a.slow.map_or(String::new(), |p| format!(", slow to {p}%")),
+                    if a.stats.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", stats {:?}", a.stats)
+                    },
+                    a.tick.map_or(String::new(), |t| format!(
+                        ", tick {} every {} ms",
+                        t.amount / 100,
+                        t.every
+                    )),
+                    a.absorb.map_or(String::new(), |b| format!(
+                        ", absorb {} at {}%",
+                        b.amount / 100,
+                        b.cut / 10
+                    )),
+                );
+            }
         }
         for problem in &kit.problems {
             println!("  problem: {problem}");

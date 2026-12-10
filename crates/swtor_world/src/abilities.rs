@@ -208,6 +208,14 @@ pub struct Ability {
     pub controls: Controls,
     /// Description placeholder token descriptors from `ablDescriptionTokens`.
     pub description_tokens: Vec<DescriptionToken>,
+    /// Its effect records read whole (`fmt_swtor::gom::effect`): each
+    /// one's number (`/<level>/<n>`), name and record, in the order its
+    /// record lists them. [`crate::auras`] reads its buffs and debuffs here.
+    pub effect_records: Vec<(i64, String, fmt_swtor::gom::effect::EffectRecord)>,
+    /// The record ids of the abilities its user has (its class packages up
+    /// to its level), for the records' `HasAbility` conditions: skill-tree
+    /// and level passives switch effects on. Empty: none known.
+    pub known_abilities: std::sync::Arc<std::collections::BTreeSet<u64>>,
 }
 
 /// What a self buff does while it lasts, from its effects' stat modifiers
@@ -317,6 +325,8 @@ impl Ability {
             },
             controls: Controls::default(),
             description_tokens: parse_description_tokens(fields),
+            effect_records: vec![],
+            known_abilities: Default::default(),
         }
     }
 
@@ -330,9 +340,13 @@ impl Ability {
     pub fn with_effects(mut self, source: &dyn PrototypeSource) -> Ability {
         let kinds = known::ActionKinds::default();
         for id in self.numbers.effect_ids.clone() {
-            let Ok(fields) = source.fields_by_id(id) else {
+            let Ok((name, fields)) = source.fields_and_name_by_id(id) else {
                 continue;
             };
+            if let Some(n) = fmt_swtor::gom::effect::number_of(&name) {
+                let record = fmt_swtor::gom::effect::record(&fields.fields);
+                self.effect_records.push((n, name.clone(), record));
+            }
             let effects = known::effects(&fields.fields, &kinds);
             self.damage.extend(effects.damage);
             self.follow_ups

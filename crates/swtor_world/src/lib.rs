@@ -10,6 +10,7 @@ pub mod arealist;
 pub mod areas;
 pub mod arsenal;
 pub mod atlas;
+pub mod auras;
 pub mod camera_table;
 pub mod catalog;
 pub mod classes;

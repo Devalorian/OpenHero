@@ -366,6 +366,16 @@ impl AbilityDef {
         }
     }
 
+    /// A defensive cooldown: a guard, or a buff on its user that strikes
+    /// nothing (Saber Ward, Enure). The one-button rotation leaves these to
+    /// the player.
+    pub fn defensive(&self) -> bool {
+        self.guard.is_some()
+            || (self.damage == 0
+                && self.heal.is_none()
+                && self.auras.iter().any(|u| u.on_self && u.aura.positive))
+    }
+
     /// An ability that heals instead of striking: no damage, and with no
     /// reach it heals the caster.
     pub fn healing(id: AbilityId, heal: Heal, range: i32) -> Self {

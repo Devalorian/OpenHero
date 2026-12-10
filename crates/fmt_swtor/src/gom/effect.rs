@@ -56,6 +56,10 @@ pub const P_MAX_CHARGES: i64 = 98;
 pub const P_FROM_ACTOR: i64 = 147;
 pub const P_STRING_ID: i64 = 168;
 pub const P_TO_ACTOR: i64 = 273;
+pub const P_ABILITY_SPEC: i64 = 52;
+pub const P_NEGATED: i64 = 146;
+/// `effCondition_HasAbility`.
+pub const COND_HAS_ABILITY: i64 = 48;
 
 /// `cbtBuffType_*` (the `SetType` initializer's `BuffType`).
 pub const BUFF_POSITIVE: i64 = 2;
@@ -110,10 +114,23 @@ pub const ACTION_MODIFY_META_STAT: i64 = 88;
 /// conditions, and what it does.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SubEffect {
+    /// Each condition's kind (`effCondition_*`), in order.
     pub conditions: Vec<i64>,
+    /// The same conditions with the parameters a reader can judge them by.
+    pub checks: Vec<Condition>,
     pub triggers: Vec<i64>,
     pub filters: Vec<i64>,
     pub actions: Vec<Action>,
+}
+
+/// One condition with what it names: the ability `HasAbility` asks for
+/// (`effParam_AbilitySpec`, a record id), and whether it is negated
+/// (`effParam_Negated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Condition {
+    pub kind: i64,
+    pub ability: Option<u64>,
+    pub negated: bool,
 }
 
 /// An effect record, as its initializers set it up.
@@ -196,10 +213,18 @@ fn names_in(fields: &[Field], name: u64) -> Vec<i64> {
 }
 
 /// The condition names in a sub-effect's conditions map, nested ones too.
-fn condition_names(v: &Value, out: &mut Vec<i64>) {
+fn condition_names(v: &Value, out: &mut Vec<Condition>) {
     match v {
         Value::Object(f) => {
-            out.extend(names_in(f, CONDITION_NAME));
+            for kind in names_in(f, CONDITION_NAME) {
+                out.push(Condition {
+                    kind,
+                    ability: param(f, known::INT_PARAMS, P_ABILITY_SPEC)
+                        .and_then(int_of)
+                        .map(|x| x as u64),
+                    negated: matches!(param(f, BOOL_PARAMS, P_NEGATED), Some(Value::Bool(true))),
+                });
+            }
             for x in f {
                 if x.id != CONDITION_NAME {
                     condition_names(&x.value, out);
@@ -218,7 +243,8 @@ fn sub_effect(f: &[Field]) -> SubEffect {
     if let Some(v) = field(f, CONDITIONS) {
         condition_names(v, &mut conds);
     }
-    s.conditions = conds;
+    s.conditions = conds.iter().map(|c| c.kind).collect();
+    s.checks = conds;
     s.triggers = list_names(f, known::EFF_TRIGGERS, known::EFF_TRIGGER_NAME);
     s.filters = list_names(f, known::EFF_TARGET_FILTERS, known::EFF_TARGET_FILTER_NAME);
     if let Some(v) = field(f, known::ACTIONS) {

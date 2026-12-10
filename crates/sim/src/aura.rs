@@ -95,6 +95,9 @@ pub struct AuraDef {
     pub breaks_on_damage: bool,
     /// Resolve keeps it off a target that is immune (`ImmuneByResolve`).
     pub resolve: bool,
+    /// Throws the wearer this far from its source, in cm, when applied
+    /// (`effAction_BallisticImpulse`: Force Push).
+    pub knockback: i32,
 }
 
 impl AuraDef {
@@ -115,6 +118,7 @@ impl AuraDef {
             absorb: None,
             breaks_on_damage: false,
             resolve: false,
+            knockback: 0,
         }
     }
 }
@@ -288,6 +292,9 @@ impl World {
                 amount,
                 critical: false,
             });
+        }
+        if def.knockback > 0 && by != on {
+            self.knock_back(by, on, def.knockback);
         }
         if def.stun {
             self.stun(by, on, def.id, def.duration);
@@ -550,6 +557,43 @@ impl World {
     ) {
         for u in def.auras.iter().filter(|u| !u.on_self) {
             self.apply_aura(by, t, &u.aura);
+        }
+    }
+}
+
+/// How long a knockback's flight takes ([estimate]).
+pub const KNOCKBACK_MS: Ms = 600;
+
+impl World {
+    /// Throws `on` straight away from `by`, `cm` further off, along the
+    /// ground: a boss or a unit in cover stays put.
+    pub fn knock_back(&mut self, by: EntityId, on: EntityId, cm: i32) {
+        let now = self.now;
+        let (Some(from), Some(to)) = (
+            self.unit(by).map(|u| u.position),
+            self.unit(on)
+                .map(|u| (u.position, u.staggerable, u.in_cover)),
+        ) else {
+            return;
+        };
+        let (at, staggerable, in_cover) = to;
+        if !staggerable || in_cover {
+            return;
+        }
+        let (dx, dy) = ((at[0] - from[0]) as i64, (at[1] - from[1]) as i64);
+        let len = crate::isqrt(dx * dx + dy * dy).max(1);
+        let end = [
+            at[0] + (dx * i64::from(cm) / len) as i32,
+            at[1] + (dy * i64::from(cm) / len) as i32,
+            at[2],
+        ];
+        if let Some(u) = self.unit_mut(on) {
+            u.leaping = Some(crate::Leap {
+                from: at,
+                to: end,
+                start: now,
+                end: now + KNOCKBACK_MS,
+            });
         }
     }
 }
