@@ -2035,6 +2035,113 @@ pub fn saved_player_body_type(install: &tor_vfs::Install) -> Option<String> {
     Some(viewer::appearance::outfit_for_appearance(install, &appearance).body_type)
 }
 
+/// A cutscene-only cast member's look, read from its record the way
+/// [`dress_cutscene_actor`] reads it.
+fn record_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    record_fqn: &str,
+) -> Option<AreaLook> {
+    let appearance =
+        viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
+    Some(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: vec![],
+        weapons: Default::default(),
+        outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
+    })
+}
+
+/// Cutscene-only cast looks made ahead, by lower-case record name.
+static CAST_PREFETCH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PlayerPrefetch>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many [`prefetch_cast_looks`] workers are still running.
+static CAST_PREFETCH_RUNNING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes the looks of cast members a conversation will dress on its own
+/// (a holocall's caller, whose body stands elsewhere in the area) on a
+/// worker: materials decoded, skins painted, images built and the body
+/// type's animation set read, so [`dress_cutscene_actor`] only adds the
+/// Bevy assets. The opening scene's frame paid ~1.3 s for this.
+///
+/// `records` are the conversation's cast and `speakers` its speakers' ids
+/// (named on the worker); a record whose short name one of `skip` contains
+/// (an NPC standing near, a body already dressed) is left out, as the
+/// conversation will not dress it.
+pub fn prefetch_cast_looks(
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<viewer::talk::PrototypeCatalog>,
+    mut records: Vec<String>,
+    speakers: Vec<u64>,
+    skip: Vec<String>,
+) {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    CAST_PREFETCH_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move {
+            if !speakers.is_empty() {
+                records.extend(catalog.objects(&install, &speakers).names.into_values());
+            }
+            records.retain(|fqn| {
+                let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
+                fqn.starts_with("npc.")
+                    && !fqn.contains(".utility.")
+                    && !short.is_empty()
+                    && !skip.iter().any(|s| s.contains(&short))
+            });
+            records.sort_by_key(|r| r.to_ascii_lowercase());
+            records.dedup_by_key(|r| r.to_ascii_lowercase());
+            for record in records {
+                let key = record.to_ascii_lowercase();
+                if CAST_PREFETCH
+                    .lock()
+                    .is_ok_and(|ready| ready.contains_key(&key))
+                {
+                    continue;
+                }
+                let Some(look) = record_look(&install, &catalog, &record) else {
+                    continue;
+                };
+                let _ = cached_body_set(&install, &look.outfit.body_type);
+                let libraries: Vec<_> = decode_look_materials(&install, &look.material_jobs())
+                    .into_iter()
+                    .map(|(lib, _)| lib)
+                    .collect();
+                let maps: Vec<_> = libraries.iter().flat_map(|lib| lib.maps()).collect();
+                let made = PlayerPrefetch {
+                    images: viewer::materials::prebuild_images(&maps),
+                    skins: prepare_look_skins(&install, &look),
+                    libraries,
+                };
+                if let Ok(mut ready) = CAST_PREFETCH.lock() {
+                    ready.insert(key, made);
+                }
+                bevy::log::info!("cutscene cast: {record}'s look made ahead");
+            }
+            CAST_PREFETCH_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+}
+
+/// Whether cast looks asked for by [`prefetch_cast_looks`] are still being
+/// made.
+pub fn cast_looks_building() -> bool {
+    CAST_PREFETCH_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// The player wears `name`'s whole look, skinned to its body type and
 /// playing that body type's idle and walk clips. The body is only dressed in
 /// an area; without one the placeholder stays. Answers the root it spawned.
@@ -2162,6 +2269,16 @@ pub fn dress_cutscene_actor(
     record_fqn: &str,
     at: Vec3,
 ) -> Option<Entity> {
+    let mut step = DressSteps::new(record_fqn);
+    // Its maps, skins and images, when a worker made them ahead.
+    let prefetched = CAST_PREFETCH
+        .lock()
+        .ok()
+        .and_then(|mut ready| ready.remove(&record_fqn.to_ascii_lowercase()));
+    if let Some(prefetched) = prefetched {
+        library.absorb_with_images(prefetched.libraries, prefetched.images);
+        library.add_prepared(prefetched.skins);
+    }
     let appearance =
         viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
@@ -2169,7 +2286,9 @@ pub fn dress_cutscene_actor(
     let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
     let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
+    step.mark("outfit, skin, dyes, face");
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
+    step.mark("body set");
     let assets = outfit_assets(
         install,
         &outfit,
@@ -2183,6 +2302,7 @@ pub fn dress_cutscene_actor(
         materials,
         images,
     );
+    step.mark("outfit assets");
     if assets.parts.is_empty() {
         return None;
     }
