@@ -1146,6 +1146,9 @@ pub struct Director {
     /// its name, by record: its clips move it from there. The one nearest
     /// the stage of the node that first plays it is used.
     pub prop_anchors: HashMap<String, Vec<ActorPose>>,
+    /// Placements to make on the first step: cast placeables no action ever
+    /// moves, standing at their spawner ([`Self::park_idle_props`]).
+    pub parked: Vec<CutsceneEvent>,
 
     /// The first stage the active node's cameras and marks name: where a
     /// cast placeable with no mark of its own stands.
@@ -1399,6 +1402,7 @@ impl Director {
             cast_poses: HashMap::new(),
             props_placed: Default::default(),
             prop_anchors: HashMap::new(),
+            parked: Vec::new(),
 
             node_stage: None,
             stages,
@@ -1797,6 +1801,31 @@ impl Director {
     /// Advances the active node's timeline by `dt` seconds and returns any
     /// actions whose keyframe timestamp was reached.
     pub fn advance(&mut self, dt: f32) -> Vec<CutsceneEvent> {
+        let mut events = std::mem::take(&mut self.parked);
+        events.extend(self.advance_timeline(dt));
+        events
+    }
+
+    /// Stands every cast placeable at its spawner in the area, as the area
+    /// places it, when the scene opens. A placeable whose first action comes
+    /// later (a landed dropship the scene only films until it lifts off) was
+    /// left where the cast is dressed, out of sight below the scene, and
+    /// never showed; one whose first action comes at once is moved by it
+    /// ([`Self::place_prop`]) as before.
+    pub fn park_idle_props(&mut self) {
+        let mut names: Vec<&String> = self.prop_anchors.keys().collect();
+        names.sort();
+        for fqn in names {
+            if let Some(pose) = self.prop_anchors[fqn].first().copied() {
+                self.parked.push(CutsceneEvent::PlaceActor {
+                    target: ActorTarget::CastNpc(fqn.clone()),
+                    pose,
+                });
+            }
+        }
+    }
+
+    fn advance_timeline(&mut self, dt: f32) -> Vec<CutsceneEvent> {
         let dt = dt.max(0.0);
         self.node_time += dt;
         self.fade.step(dt);
@@ -1923,6 +1952,12 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
+                if std::env::var_os("OPENHERO_PROP_LOG").is_some()
+                    && let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor)
+                    && fqn.starts_with("plc.")
+                {
+                    println!("cutscene prop action: {} on {fqn}", action.kind);
+                }
                 if let Some(ev) = self.place_prop(action) {
                     events.push(ev);
                 }

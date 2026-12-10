@@ -1267,6 +1267,7 @@ pub fn film(
                     }
                 }
             }
+            director.park_idle_props();
             t.director = Some(director);
         }
     }
@@ -1706,6 +1707,9 @@ pub fn film(
                             .push((fqn.clone(), Vec3::from(pose.position)));
                     }
                     let entity = find_target(&other, cutscene.primary_npc, &actors);
+                    if entity.is_none() {
+                        println!("cutscene place: {other:?} has no actor yet");
+                    }
                     if let Some(entity) = entity
                         && actors.get(entity).is_err()
                     {
