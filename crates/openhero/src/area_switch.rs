@@ -230,7 +230,6 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         game.foe_records.clear();
         game.foe_levels.clear();
         game.picked_npc = None;
-        game.sound_cues.clear();
     }
     world.insert_resource(base);
     gone

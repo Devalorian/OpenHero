@@ -9,26 +9,7 @@ use play::{AbilityId, EntityId};
 #[derive(Resource, Default, Clone, Copy, Debug)]
 pub struct FxAreaWind(pub Vec3);
 
-/// Buff/debuff duration (in seconds) for persistent aura FX.
-pub(super) static ABILITY_BUFF: std::sync::Mutex<Option<HashMap<AbilityId, f32>>> =
-    std::sync::Mutex::new(None);
-
 pub(super) static CAST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
-/// Records the active buff or debuff duration for persistent aura FX.
-pub fn set_ability_buff_duration(id: AbilityId, duration_secs: f32) {
-    if duration_secs <= 0.0 {
-        return;
-    }
-    let mut guard = ABILITY_BUFF.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    map.insert(id, duration_secs.clamp(0.5, 12.0));
-}
-
-pub(super) fn ability_buff(id: AbilityId) -> Option<f32> {
-    let guard = ABILITY_BUFF.lock().unwrap();
-    guard.as_ref().and_then(|m| m.get(&id).copied())
-}
 
 /// Pending stop requests for active channeled FX (on `CastBroken` or `Died`).
 #[derive(Resource, Default)]

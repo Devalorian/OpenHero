@@ -22,7 +22,7 @@ pub use graph::{
 };
 pub use appearance::{
     FxAppearances, caster_action_finished, caster_action_playing, caster_action_started,
-    end_appearances,
+    end_appearances, watch_activations,
 };
 pub use lightning::sync_stealth_and_interact_vfx;
 pub use materials::{
@@ -37,8 +37,7 @@ pub use particles::{
 };
 pub use registry::{
     ActiveShake, AttenuatedSoundEvent, FxAreaWind, FxCameraShake, FxCue, FxCues, FxSoundQueue,
-    FxStops, apply_camera_shake, push_body_notes, set_ability_buff_duration,
-    set_ability_scripts,
+    FxStops, apply_camera_shake, push_body_notes, set_ability_scripts,
 };
 pub use script::{FxScripts, step_scripts};
 pub use step::step_fx;

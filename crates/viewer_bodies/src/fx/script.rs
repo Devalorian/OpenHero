@@ -421,14 +421,27 @@ fn apply(
                 }
             }
             Output::Action(i) => {
-                // The body plays the ability's animations through its own
-                // driver; the runner only reports them here.
+                // A caster animation goes to the caster's body. An action on
+                // the target and an overlay reaction carry no clips; the
+                // target's reactions come from the fight's hit.
+                let a = &script.actions[i];
+                let choices = r.plan.action_clips.get(i).cloned().unwrap_or_default();
                 if log_on() {
-                    let a = &script.actions[i];
                     println!(
-                        "script {} {why}: step {} action {:?} {}",
-                        r.plan.name, a.step, a.who, a.action
+                        "script {} {why}: step {} action {:?} {} ({} clip choices)",
+                        r.plan.name,
+                        a.step,
+                        a.who,
+                        a.action,
+                        choices.len()
                     );
+                }
+                if !choices.is_empty() {
+                    crate::driven::push_script_action(crate::driven::ScriptAction {
+                        who: r.caster,
+                        ability: r.ability,
+                        choices,
+                    });
                 }
             }
         }

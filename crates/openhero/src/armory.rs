@@ -287,8 +287,10 @@ pub(crate) fn weapon_of(class: swtor_world::arsenal::ClassKit) -> &'static str {
     }
 }
 
-/// Registers each of a kit's abilities' own clips, and a channel's length, for
-/// the body driver. Answers how many named a clip.
+/// Gives the effect runner each of a kit's abilities' scripts, with the
+/// clips their caster animations can play, and gives the body driver the
+/// ability's stun and knockdown animations. Answers how many abilities have
+/// a caster clip.
 pub(crate) fn register_kit_clips(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
@@ -299,15 +301,6 @@ pub(crate) fn register_kit_clips(
 ) -> usize {
     let mut named = 0;
     for (def, name) in &kit.abilities {
-        let clips = ability_clips(install, catalog, source, table, name, weapon);
-        if !clips.is_empty() {
-            named += 1;
-        }
-        if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
-            let names: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
-            println!("ability clips {name} ({weapon}): {}", names.join(", "));
-        }
-        viewer_bodies::driven::set_ability_clips(def.id, clips);
         // Extract `PlayStunAnim` and knockdown actions from the ability's `epp`
         // scripts so stuns and knockdowns play their authored SWTOR animations.
         if let Ok(rec_fields) = catalog.fields_by_name(install, name) {
@@ -336,25 +329,8 @@ pub(crate) fn register_kit_clips(
                 }
             }
         }
-        register_script_plans(install, catalog, source, def.id, name, weapon);
-        match def.activation {
-            Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
-                let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
-                viewer_bodies::driven::set_ability_channel(def.id, dur);
-            }
-            // A cast's effects end with its appearance.
-            Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {}
-            _ => {
-                let aura_ms = def
-                    .guard
-                    .map(|g| g.ms)
-                    .or_else(|| def.debuff.map(|(_, ms)| ms))
-                    .or_else(|| def.slow.map(|(_, ms)| ms))
-                    .unwrap_or(def.stun);
-                if aura_ms > 0 {
-                    viewer_bodies::fx::set_ability_buff_duration(def.id, aura_ms as f32 / 1000.0);
-                }
-            }
+        if register_script_plans(install, catalog, source, Some(table), def.id, name, weapon) {
+            named += 1;
         }
     }
     named
@@ -506,15 +482,12 @@ pub(crate) fn finish_clips_build(mut commands: Commands, build: Option<ResMut<Cl
     }
 }
 
-/// Ability sounds read on a worker: the banks, each ability's sound sets,
-/// and every sound file's Ogg bytes (or `None` where it could not be read).
+/// Ability sounds read on a worker: the banks, the layers of each script
+/// sound event, and every sound file's Ogg bytes (or `None` where it could
+/// not be read).
 pub(crate) struct SoundsRead {
     pub(crate) banks: swtor_world::sfx::SoundBanks,
-    pub(crate) abilities: Vec<(
-        play::AbilityId,
-        Vec<Vec<swtor_world::sfx::SoundRef>>,
-        Vec<Vec<swtor_world::sfx::SoundRef>>,
-    )>,
+    pub(crate) events: Vec<(String, Vec<Vec<swtor_world::sfx::SoundRef>>)>,
     pub(crate) combat_events: Vec<(String, Vec<swtor_world::sfx::SoundRef>)>,
     pub(crate) files: Vec<(swtor_world::sfx::SoundRef, Option<Vec<u8>>)>,
     pub(crate) started: std::time::Instant,
@@ -567,21 +540,28 @@ pub(crate) fn start_sounds_build(
             catalog: &catalog,
             install: &install,
         };
-        let mut abilities = Vec::new();
+        let mut events = Vec::new();
         let mut seen_ability = std::collections::HashSet::new();
+        let mut seen_event = std::collections::HashSet::new();
         let mut seen_file = std::collections::HashSet::new();
         let mut files = Vec::new();
         for (id, name) in wanted {
             if !seen_ability.insert(id) {
                 continue;
             }
-            let (used, hit) = ability_sounds(&install, &catalog, &source, &name, &banks);
-            for s in used.iter().chain(hit.iter()).flatten() {
-                if seen_file.insert(*s) {
-                    files.push((*s, banks.ogg(&install, *s).ok()));
+            for event in ability_sound_events(&install, &catalog, &source, &name) {
+                let key = event.to_ascii_lowercase();
+                if !seen_event.insert(key.clone()) {
+                    continue;
                 }
+                let layers = banks.event(&event);
+                for s in layers.iter().flatten() {
+                    if seen_file.insert(*s) {
+                        files.push((*s, banks.ogg(&install, *s).ok()));
+                    }
+                }
+                events.push((key, layers));
             }
-            abilities.push((id, used, hit));
         }
         // Preload verified built-in combat and footstep Wwise events (up to 16
         // variants each) so clashes, deflections, saber ignite/hum/extinguish,
@@ -603,7 +583,7 @@ pub(crate) fn start_sounds_build(
         }
         Ok(SoundsRead {
             banks,
-            abilities,
+            events,
             combat_events,
             files,
             started,
@@ -644,22 +624,20 @@ pub(crate) fn finish_sounds_build(
         };
         sounds.files.insert(s, handle);
     }
-    for (id, used, hit) in read.abilities {
-        if sounds.by_ability.contains_key(&id) {
+    for (key, layers) in read.events {
+        if sounds.layers.contains_key(&key) {
             continue;
         }
-        let to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
-            sets.into_iter()
-                .map(|set| {
-                    set.into_iter()
-                        .filter_map(|s| sounds.files.get(&s).cloned().flatten())
-                        .collect::<Vec<_>>()
-                })
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-        };
-        let entry = (to_handles(used), to_handles(hit));
-        sounds.by_ability.insert(id, entry);
+        let layers: Vec<viewer_music::sfx::Choices> = layers
+            .into_iter()
+            .map(|set| {
+                set.into_iter()
+                    .filter_map(|s| sounds.files.get(&s).cloned().flatten())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|c| !c.is_empty())
+            .collect();
+        sounds.layers.insert(key, layers);
     }
     for (ev_key, refs) in read.combat_events {
         let handles: Vec<Handle<AudioSource>> = refs
@@ -670,13 +648,9 @@ pub(crate) fn finish_sounds_build(
             sounds.by_event.insert(ev_key, handles);
         }
     }
-    let voiced = sounds
-        .by_ability
-        .values()
-        .filter(|(u, h)| !u.is_empty() || !h.is_empty())
-        .count();
+    let voiced = sounds.layers.values().filter(|l| !l.is_empty()).count();
     let line = format!(
-        "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s on a worker{}",
+        "sounds: {voiced} script sound events, {} sound files read in {:.1} s on a worker{}",
         sounds.files.values().filter(|h| h.is_some()).count(),
         read.started.elapsed().as_secs_f32(),
         if sounds.failed > 0 {
@@ -1197,11 +1171,6 @@ pub(crate) fn arm(
     commands.insert_resource(armory);
 }
 
-/// The clips an ability's effect scripts ask its caster to play: for each
-/// action the caster plays on its whole body, the clip the action table
-/// gives it, then the action's own name (see
-/// `viewer_bodies::driven::set_ability_clips`). `weapon` is the action
-/// table's weapon value (`Saber`, `Rifle`).
 /// Finds the seconds into a caster animation clip when `trigger_id` fires,
 /// using the humanoid `anim_library.mph` event track and `.jba` clip length.
 /// Finds the seconds into a caster animation clip when `trigger_id` fires for
@@ -1257,16 +1226,19 @@ pub(crate) fn clip_trigger_times(
     clip_trigger_times_for_body(install, "bmn", clip_candidates, trigger_id)
 }
 
-/// Gives the effect runner an ability's scripts.
+/// Gives the effect runner an ability's scripts. Answers whether any of
+/// them plays a caster clip.
 pub(crate) fn register_script_plans(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     source: &swtor_world::catalog::InstallSource,
+    table: Option<&fmt_swtor::aam::ActionTable>,
     id: AbilityId,
     name: &str,
     weapon: &str,
-) {
-    let plans = ability_script_plans(install, catalog, source, name, weapon);
+) -> bool {
+    let plans = ability_script_plans(install, catalog, source, table, name, weapon);
+    let clips = plans.iter().any(|p| p.action_clips.iter().any(|c| !c.is_empty()));
     if std::env::var("OPENHERO_FX_LOG").is_ok() {
         let names: Vec<String> = plans
             .iter()
@@ -1275,6 +1247,7 @@ pub(crate) fn register_script_plans(
         println!("ability scripts {name}: {}", names.join(", "));
     }
     viewer_bodies::fx::set_ability_scripts(id, plans);
+    clips
 }
 
 /// The scripts an ability can play, with when each starts. The scripts the
@@ -1333,6 +1306,7 @@ pub(crate) fn ability_script_plans(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     source: &swtor_world::catalog::InstallSource,
+    table: Option<&fmt_swtor::aam::ActionTable>,
     name: &str,
     weapon: &str,
 ) -> Vec<swtor_world::appearance_script::ScriptPlan> {
@@ -1404,12 +1378,18 @@ pub(crate) fn ability_script_plans(
             // An effect slot the script leaves to the default follows the
             // body the script starts on (inferred).
             let default_on_target = start != Start::Use;
-            let resolved = swtor_world::fx::resolve_with_params(
-                install,
-                &fx.fx,
-                default_on_target,
-                &fx.params,
-            )
+            // A sound dummy has no effect graph of its own; it resolves to an
+            // effect that holds only its sound nodes.
+            let resolved = if swtor_world::sfx::is_sound_dummy(&fx.fx) {
+                swtor_world::fx::resolve_sound_dummy(install, &fx.fx, default_on_target, &fx.params)
+            } else {
+                swtor_world::fx::resolve_with_params(
+                    install,
+                    &fx.fx,
+                    default_on_target,
+                    &fx.params,
+                )
+            }
             .or_else(|| {
                 fx.projectile_speed.map(|spd| {
                     swtor_world::fx::resolve_projectile_fallback(
@@ -1527,6 +1507,14 @@ pub(crate) fn ability_script_plans(
                 Some(std::sync::Arc::new(f))
             })
             .collect();
+        let action_clips = script
+            .actions
+            .iter()
+            .map(|a| match table {
+                Some(t) if a.who == Who::Caster && !a.overlay => action_choices(t, &a.action, weapon),
+                _ => Vec::new(),
+            })
+            .collect();
         plans.push(ScriptPlan {
             name: script_name.clone(),
             start,
@@ -1536,52 +1524,41 @@ pub(crate) fn ability_script_plans(
             weapons,
             caster_weapons: weapon_slots(weapon),
             gate,
+            action_clips,
         });
     }
     plans
 }
 
-/// The caster animation clips of the scripts an ability can play, for the
-/// body driver, with whether each is full-body.
-pub(crate) fn ability_clips(
-    install: &tor_vfs::Install,
-    catalog: &swtor_world::catalog::PrototypeCatalog,
-    source: &swtor_world::catalog::InstallSource,
+/// The clips a caster action can play, in order of preference: the clip the
+/// action table gives it, then the action's own name (often a clip's name
+/// too), then the clips of the network state the table sends it to. Each
+/// carries the table's flags for the action. `weapon` is the action table's
+/// weapon value (`Saber`, `Rifle`).
+pub(crate) fn action_choices(
     table: &fmt_swtor::aam::ActionTable,
-    name: &str,
+    action: &str,
     weapon: &str,
-) -> Vec<(String, bool)> {
-    let Ok(fields) = catalog.fields_by_name(install, name) else {
-        return vec![];
-    };
-    let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
+) -> Vec<swtor_world::appearance_script::ClipChoice> {
+    let entry = table.find(action, Some(weapon));
+    let full = entry.is_some_and(|e| e.full_body || e.locked);
     let mut names: Vec<String> = Vec::new();
-    for (script, _, _) in ability_script_selection(&fields.fields, &ability, source) {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&script)) {
-            names.push(script);
+    names.extend(entry.and_then(|e| e.clip.clone()));
+    names.push(action.to_string());
+    names.extend(network_action_clips(action));
+    let mut out: Vec<swtor_world::appearance_script::ClipChoice> = Vec::new();
+    for clip in names {
+        if out.iter().any(|c| c.clip == clip) {
+            continue;
         }
-    }
-    let mut out: Vec<(String, bool)> = vec![];
-    for script in swtor_world::actions::plays(install, catalog, &names, table, Some(weapon)) {
-        for played in script.played {
-            if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
-                continue;
-            }
-            let full = played
-                .entry
-                .as_ref()
-                .is_some_and(|e| e.full_body || e.locked);
-            let mut candidates = vec![
-                played.clip().map(str::to_string),
-                Some(played.action.clone()),
-            ];
-            candidates.extend(network_action_clips(&played.action).into_iter().map(Some));
-            for candidate in candidates.into_iter().flatten() {
-                if !out.iter().any(|(n, _)| *n == candidate) {
-                    out.push((candidate, full));
-                }
-            }
-        }
+        out.push(swtor_world::appearance_script::ClipChoice {
+            clip,
+            full_body: full,
+            locked: full,
+            looped: entry.is_some_and(|e| e.ambient),
+            blend_in: entry.and_then(|e| e.blend_in),
+            blend_out: entry.and_then(|e| e.blend_out),
+        });
     }
     out
 }
@@ -1807,6 +1784,23 @@ pub(crate) fn play_fx_sounds(
                 continue;
             }
             let key = ev.start_event.to_ascii_lowercase();
+            // A script sound event read ahead plays every layer, each as a
+            // random variant.
+            if let Some(layers) = sounds.layers.get(&key).filter(|l| !l.is_empty()) {
+                if std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1") {
+                    eprintln!("fx sound {key}: {} layer(s) read ahead", layers.len());
+                }
+                for choices in layers {
+                    if count >= viewer_music::sfx::MOST_SOUNDS {
+                        break;
+                    }
+                    let pick = viewer_music::sfx::fastrand_index(choices.len());
+                    if spawn_fx_sound_entity(&mut commands, choices[pick].clone(), &ev, tune.effects_volume) {
+                        count += 1;
+                    }
+                }
+                continue;
+            }
             if let Some(choices) = sounds.by_event.get(&key) {
                 if std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1") {
                     eprintln!("fx sound {key}: {} cached", choices.len());
@@ -2084,8 +2078,8 @@ pub(crate) fn play_combat_sounds(
     }
 }
 
-/// Reads the sounds of every ability in `kit` that has none yet, turning
-/// each sound file into an audio asset once.
+/// Reads the script sound events of every ability in `kit` that are not
+/// read yet, turning each sound file into an audio asset once.
 pub(crate) fn load_kit_sounds(
     install: &tor_vfs::Install,
     source: &swtor_world::catalog::InstallSource,
@@ -2094,35 +2088,36 @@ pub(crate) fn load_kit_sounds(
     sounds: &mut viewer_music::sfx::AbilitySounds,
     kit: &swtor_world::arsenal::Kit,
 ) {
-    for (def, name) in &kit.abilities {
-        if sounds.by_ability.contains_key(&def.id) {
-            continue;
-        }
-        let (used, hit) = ability_sounds(install, source.catalog, source, name, banks);
-        let mut to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
-            sets.into_iter()
-                .map(|set| {
-                    set.into_iter()
-                        .filter_map(|s| {
-                            if !sounds.files.contains_key(&s) {
-                                let handle = match banks.ogg(install, s) {
-                                    Ok(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
-                                    Err(_) => {
-                                        sounds.failed += 1;
-                                        None
-                                    }
-                                };
-                                sounds.files.insert(s, handle);
+    for (_, name) in &kit.abilities {
+        for event in ability_sound_events(install, source.catalog, source, name) {
+            let key = event.to_ascii_lowercase();
+            if sounds.layers.contains_key(&key) {
+                continue;
+            }
+            let mut layers = Vec::new();
+            for set in banks.event(&event) {
+                let mut choices = Vec::new();
+                for s in set {
+                    if !sounds.files.contains_key(&s) {
+                        let handle = match banks.ogg(install, s) {
+                            Ok(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
+                            Err(_) => {
+                                sounds.failed += 1;
+                                None
                             }
-                            sounds.files[&s].clone()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-        };
-        let (used, hit) = (to_handles(used), to_handles(hit));
-        sounds.by_ability.insert(def.id, (used, hit));
+                        };
+                        sounds.files.insert(s, handle);
+                    }
+                    if let Some(h) = sounds.files[&s].clone() {
+                        choices.push(h);
+                    }
+                }
+                if !choices.is_empty() {
+                    layers.push(choices);
+                }
+            }
+            sounds.layers.insert(key, layers);
+        }
     }
 }
 
@@ -2220,10 +2215,6 @@ pub(crate) fn spawn_enemy(
     };
     if let Some(table) = &armory.actions {
         for (def, name) in &kit.abilities {
-            let clips = ability_clips(install, &armory.catalog, &source, table, name, weapon);
-            if !clips.is_empty() {
-                viewer_bodies::driven::set_ability_clips(def.id, clips);
-            }
             if let Ok(rec_fields) = armory.catalog.fields_by_name(install, name) {
                 let ability = swtor_world::abilities::Ability::from_record(name, &rec_fields)
                     .with_effects(&source);
@@ -2251,26 +2242,7 @@ pub(crate) fn spawn_enemy(
                     }
                 }
             }
-            register_script_plans(install, &armory.catalog, &source, def.id, name, weapon);
-            match def.activation {
-                // A channel's and a cast's effects end with their appearance.
-                Some(swtor_prep::combat::Activation::Channel { .. }) => {}
-                Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {}
-                _ => {
-                    let aura_ms = def
-                        .guard
-                        .map(|g| g.ms)
-                        .or_else(|| def.debuff.map(|(_, ms)| ms))
-                        .or_else(|| def.slow.map(|(_, ms)| ms))
-                        .unwrap_or(def.stun);
-                    if aura_ms > 0 {
-                        viewer_bodies::fx::set_ability_buff_duration(
-                            def.id,
-                            aura_ms as f32 / 1000.0,
-                        );
-                    }
-                }
-            }
+            register_script_plans(install, &armory.catalog, &source, Some(table), def.id, name, weapon);
         }
     }
     if let Some(banks) = &banks {
@@ -2621,97 +2593,50 @@ fn cached_encounter_pull_delay(
     delay
 }
 
-/// An ability's sounds, as the sound banks name them: those played when it
-/// is used and those played when it hits (see `swtor_world::sfx`). Each
-/// inner list is one sound's random variants.
-pub(crate) fn ability_sounds(
+/// The sound events an ability's scripts can play through their sound
+/// dummies, as their resolved sound nodes name them. The effects the scripts
+/// start play them; these are only read ahead, so the first play does not
+/// wait on a decode.
+pub(crate) fn ability_sound_events(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     source: &swtor_world::catalog::InstallSource,
     name: &str,
-    banks: &swtor_world::sfx::SoundBanks,
-) -> (
-    Vec<Vec<swtor_world::sfx::SoundRef>>,
-    Vec<Vec<swtor_world::sfx::SoundRef>>,
-) {
-    let (mut used, mut hit) = (vec![], vec![]);
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let Ok(fields) = catalog.fields_by_name(install, name) else {
-        return (used, hit);
+        return out;
     };
-    // The ability's own scripts run on the caster when it is used. Its
-    // effects' scripts (Cryo Grenade's `target`) run when it lands, so their
-    // sounds play on the hit. This path is registered once, so it keeps the
-    // effect scripts whose conditions pass in a plain fight (an enemy target
-    // at an unknown distance, no talents) and leaves out the scripts that
-    // play when an effect ends.
     let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
-    let plain = swtor_world::effect_program::State::default();
-    let mut plain_plays: Vec<(usize, Vec<swtor_world::effect_program::Play>)> = Vec::new();
-    let mut scripts: Vec<(String, bool)> = Vec::new();
-    for (script, start, gate) in ability_script_selection(&fields.fields, &ability, source) {
-        use swtor_world::appearance_script::Start;
-        let landing = match start {
-            Start::Use => false,
-            Start::Hit => true,
-            Start::End => continue,
-        };
-        if let Some(g) = &gate {
-            let key = std::sync::Arc::as_ptr(&g.program) as usize;
-            if !plain_plays.iter().any(|(k, _)| *k == key) {
-                plain_plays.push((key, g.program.plays(&plain)));
-            }
-            let plays = &plain_plays.iter().find(|(k, _)| *k == key).unwrap().1;
-            if !g.open(plays, Some(1)) {
-                continue;
-            }
+    let mut seen_scripts: Vec<String> = Vec::new();
+    for (script, start, _) in ability_script_selection(&fields.fields, &ability, source) {
+        if seen_scripts.iter().any(|s| s.eq_ignore_ascii_case(&script)) {
+            continue;
         }
-        if !scripts.iter().any(|(s, _)| s.eq_ignore_ascii_case(&script)) {
-            scripts.push((script, landing));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (script, landing) in scripts {
-        let Ok(fields) = catalog.fields_by_name(install, &script) else {
+        seen_scripts.push(script.clone());
+        let Ok(sf) = catalog.fields_by_name(install, &script) else {
             continue;
         };
-        let parsed = fmt_swtor::gom::epp::read(&fields.fields);
+        let parsed = fmt_swtor::gom::epp::read(&sf.fields);
+        let on_target = start != swtor_world::appearance_script::Start::Use;
         for fx in &parsed.effects {
-            let on_hit = landing || swtor_world::sfx::plays_on_hit(fx.trigger);
-            let conds = parsed
-                .step_conditions
-                .iter()
-                .find(|(s, _)| *s == fx.step)
-                .map(|(_, c)| c.as_slice())
-                .unwrap_or(&[]);
-            let bucket = swtor_world::combat_audio::outcome_bucket(conds, on_hit);
-            // Outcome-gated deflection, parry, dodge, and resist sounds are
-            // played when those outcomes actually happen rather than on every
-            // ordinary hit or cast.
-            if matches!(
-                bucket,
-                swtor_world::combat_audio::OutcomeBucket::Parry
-                    | swtor_world::combat_audio::OutcomeBucket::Deflect
-                    | swtor_world::combat_audio::OutcomeBucket::Dodge
-                    | swtor_world::combat_audio::OutcomeBucket::Resist
-            ) {
+            if !swtor_world::sfx::is_sound_dummy(&fx.fx) {
                 continue;
             }
-            for event in swtor_world::sfx::effect_sounds(install, fx) {
-                // The same event in two scripts (Force Leap's charged and
-                // uncharged copies) plays once.
-                if !seen.insert((event.to_ascii_lowercase(), on_hit)) {
-                    continue;
-                }
-                let sets = banks.event(&event);
-                if on_hit {
-                    hit.extend(sets)
-                } else {
-                    used.extend(sets)
+            let Some(dummy) =
+                swtor_world::fx::resolve_sound_dummy(install, &fx.fx, on_target, &fx.params)
+            else {
+                continue;
+            };
+            for node in &dummy.sounds {
+                let event = node.audio_start_event.trim();
+                if !event.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(event)) {
+                    out.push(event.to_string());
                 }
             }
         }
     }
-    (used, hit)
+    out
 }
 
 /// Clips for an action the table sends to an animation network (see
@@ -3039,7 +2964,7 @@ mod script_selection_tests {
             install: &install,
             catalog: &catalog,
         };
-        Some(ability_script_plans(&install, &catalog, &source, name, "Saber"))
+        Some(ability_script_plans(&install, &catalog, &source, None, name, "Saber"))
     }
 
     fn find<'a>(
@@ -3054,6 +2979,62 @@ mod script_selection_tests {
         p.gate
             .as_ref()
             .is_none_or(|g| g.open(&g.program.plays(state), Some(result)))
+    }
+
+    /// Lists, for every ability of three classes, the caster animations each
+    /// script plays and the phase the script starts in. Run by hand with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn census_caster_actions_by_phase() {
+        let Some(root) = tor_vfs::Install::find() else { return };
+        let install = tor_vfs::Install::open(&root).unwrap();
+        let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = swtor_world::catalog::InstallSource { install: &install, catalog: &catalog };
+        let table =
+            swtor_world::actions::table(&install, swtor_world::actions::HUMANOID_ACTIONS).unwrap();
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let names: Vec<String> = std::env::var("CENSUS_ABILITIES")
+            .map(|v| v.split(',').map(str::to_string).collect())
+            .unwrap_or_else(|_| {
+                ["abl.sith_inquisitor.", "abl.trooper.", "abl.jedi_knight."]
+                    .iter()
+                    .flat_map(|p| catalog.names_starting_with(p))
+                    .collect()
+            });
+        for name in names {
+            for p in ability_script_plans(&install, &catalog, &source, Some(&table), &name, "Saber") {
+                for (i, a) in p.script.actions.iter().enumerate() {
+                    if a.who != fmt_swtor::gom::epp::Who::Caster || a.overlay {
+                        continue;
+                    }
+                    let choices = &p.action_clips[i];
+                    let looped = choices.first().is_some_and(|c| c.looped);
+                    let loop_name = a.action.to_ascii_lowercase().contains("loop")
+                        || choices.iter().any(|c| c.clip.to_ascii_lowercase().contains("loop"));
+                    let key = format!(
+                        "{:?} step1={} looped={looped} loop_name={loop_name} choices={}",
+                        p.start,
+                        a.step == 1,
+                        !choices.is_empty()
+                    );
+                    *counts.entry(key).or_default() += 1;
+                    let clips: Vec<&str> = choices.iter().map(|c| c.clip.as_str()).collect();
+                    println!(
+                        "{name} {} {:?} step {} trigger {:?} {} looped={looped} full={} clips={clips:?}",
+                        p.name,
+                        p.start,
+                        a.step,
+                        a.trigger,
+                        a.action,
+                        choices.first().is_some_and(|c| c.full_body)
+                    );
+                }
+            }
+        }
+        for (k, v) in counts {
+            println!("COUNT {k}: {v}");
+        }
     }
 
     #[test]

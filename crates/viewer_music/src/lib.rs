@@ -27,10 +27,7 @@ impl Plugin for MusicPlugin {
             .add_audio_source::<sfx::ScaledAudio>()
             .configure_sets(Update, MusicSet.in_set(viewer::Stage::Audio))
             .init_resource::<sfx::AbilitySounds>()
-            .add_systems(
-                Update,
-                (step_music, sfx::play_ability_sounds).in_set(MusicSet),
-            );
+            .add_systems(Update, step_music.in_set(MusicSet));
     }
 }
 

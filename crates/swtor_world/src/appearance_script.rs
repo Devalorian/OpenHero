@@ -63,6 +63,21 @@ impl Gate {
     }
 }
 
+/// One clip a script's caster animation can play, with the action table's
+/// flags for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipChoice {
+    pub clip: String,
+    /// It plays on the whole body, not only the upper body.
+    pub full_body: bool,
+    /// The body cannot move while it plays.
+    pub locked: bool,
+    /// It loops until something replaces it (the table's ambient flag).
+    pub looped: bool,
+    pub blend_in: Option<f32>,
+    pub blend_out: Option<f32>,
+}
+
 /// A script with everything it plays resolved once, at load.
 #[derive(Debug, Clone)]
 pub struct ScriptPlan {
@@ -83,6 +98,10 @@ pub struct ScriptPlan {
     /// For a script an effect plays, where it plays. `None` for a script the
     /// ability plays itself, which always plays.
     pub gate: Option<Gate>,
+    /// The clips each entry of [`Script::actions`] can play on the caster,
+    /// in order of preference. Empty for an action on the target and for an
+    /// overlay reaction, which the body does not take from the script.
+    pub action_clips: Vec<Vec<ClipChoice>>,
 }
 
 /// The weapon types (`cbtType`) by slot (`cbtSlot`) for one of OpenHero's
