@@ -1672,6 +1672,20 @@ impl StartGate {
                 .is_some_and(|(_, v)| v == want)
         })
     }
+
+    /// The node field that this gate's table binds `key` to. Only a node
+    /// whose `_fxCheckDynData` flag is set takes bindings. Keys are compared
+    /// exactly; the client hashes them without folding case.
+    pub fn bound_field(&self, key: &str) -> Option<&str> {
+        if !self.check_dyn_data {
+            return None;
+        }
+        self.bindings
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, field)| field.as_str())
+            .filter(|field| !field.is_empty())
+    }
 }
 
 fn field_map(el: &crate::mat::Element) -> BTreeMap<&str, &str> {

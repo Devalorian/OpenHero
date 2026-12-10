@@ -224,6 +224,9 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
+    /// `_fxFireRate`, in seconds. The effect graph does not run group timers
+    /// yet; the field is kept so a play-time binding can land on it.
+    pub fire_rate: f32,
 }
 
 /// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
@@ -391,6 +394,11 @@ pub struct ResolvedEmitter {
     pub emit_frequency: f32,
     pub lifespan: f32,
     pub lifespan_range: Range,
+    /// The particle file's lifespan before `_fxParticleLifeSpanModifier`.
+    pub lifespan_unmodified: f32,
+    pub lifespan_range_unmodified: Range,
+    /// The `_fxParticleLifeSpanModifier` the lifespan above was resolved with.
+    pub lifespan_modifier: f32,
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
     pub source_blend: u32,
@@ -534,6 +542,19 @@ pub struct ResolvedEmitter {
     pub transformer: Option<ResolvedTransformer>,
 }
 
+impl ResolvedEmitter {
+    /// Recomputes the particle lifespan from the file's own value and a new
+    /// `_fxParticleLifeSpanModifier`, as the client does when a play-time
+    /// binding sets that field.
+    pub fn set_lifespan_modifier(&mut self, modifier: f32) {
+        self.lifespan_modifier = modifier;
+        self.lifespan_range = self
+            .lifespan_range_unmodified
+            .map(|v| (v * modifier).clamp(0.04, 12.0));
+        self.lifespan = (self.lifespan_unmodified * modifier).clamp(0.04, 12.0);
+    }
+}
+
 /// A resolved `_fxTransformerList` animation targeting a node (or its parent).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTransformer {
@@ -545,6 +566,9 @@ pub struct ResolvedTransformer {
     pub when_to_start: FxTrigger,
     pub start_fx_name: String,
     pub start_delay: f32,
+    /// `_trDelay`, kept apart from `start_delay` so a play-time binding can
+    /// replace the authored `_fxStartDelay` alone.
+    pub tr_delay: f32,
     pub duration: f32,
     pub repeat_count: u32,
     pub reverse: bool,
@@ -575,6 +599,14 @@ pub struct ResolvedTransformer {
     pub start_loc_bone: String,
     pub target_loc: String,
     pub target_loc_bone: String,
+}
+
+impl ResolvedTransformer {
+    /// The delay the graph waits before starting the animation: the authored
+    /// `_fxStartDelay` plus `_trDelay`.
+    pub fn start_delay_total(&self) -> f32 {
+        self.start_delay + self.tr_delay
+    }
 }
 
 /// A resolved `_fxTransformArcList` parabolic arc from caster to target.
@@ -967,329 +999,168 @@ pub struct ResolvedFx {
 }
 
 impl ResolvedFx {
-    /// Applies runtime `@param` overrides from an `epp.*` `PlayFx` command
-    /// (such as `@fxStartDelay`, `@Stop_Delay`, `@fxTrailDecayModifier`,
-    /// `@fxParticleLifeSpanModifier`, and `@fxScale`).
+    /// Applies the dynamic data an `epp.*` `PlayFx` command passes when it
+    /// plays the effect. A `@` key is a binding: its value goes into the nodes
+    /// whose `_fxStartIF` table names that key (see
+    /// [`Self::apply_runtime_binding`]). Every other key is a condition value,
+    /// stored once for the whole effect, and the first value given for a key
+    /// is kept.
     pub fn apply_params(&mut self, params: &[(String, String)]) {
         for (k, v) in params {
             let key = k.trim();
-            if !key.is_empty()
-                && !key.starts_with('@')
-                && !self.condition_values.iter().any(|(ck, _)| ck == key)
-            {
-                self.condition_values.push((key.to_string(), v.trim().to_string()));
-            }
-        }
-        for (k, v) in params {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if val.is_empty() {
+            if key.is_empty() {
                 continue;
             }
-            match key.as_str() {
-                "@fxstartdelay" | "@start_delay" | "@fxstartdelaylt" | "@fxstartdelayrt" => {
-                    if let Some(d) = fxspec::parse_duration(val)
-                        && d > 0.0
-                    {
-                        self.instance_start_delay += d;
+            if key.starts_with('@') {
+                self.apply_runtime_binding(key, v.trim());
+            } else if !self.condition_values.iter().any(|(ck, _)| ck == key) {
+                self.condition_values
+                    .push((key.to_string(), v.trim().to_string()));
+            }
+        }
+    }
+
+    /// Applies one play-time `@` value at runtime, the way the client writes a
+    /// binding into the field a node's `_fxStartIF` table names. A node takes
+    /// the value only when its `_fxCheckDynData` flag is set and its table
+    /// lists the key exactly.
+    ///
+    /// This covers the fields the resolver keeps in parts: a transformer's
+    /// authored delay, and the particle lifespan that
+    /// `_fxParticleLifeSpanModifier` multiplies. Other bound fields are
+    /// written into the file text before parsing, by [`resolve_with_params`].
+    /// Returns how many fields were set.
+    pub fn apply_runtime_binding(&mut self, key: &str, value: &str) -> usize {
+        let secs = fxspec::parse_duration(value).or_else(|| value.trim().parse::<f32>().ok());
+        let mut set = 0usize;
+        let mut control_script = false;
+        let mut group_timeouts: Vec<(String, f32)> = Vec::new();
+        let delays = |gate: &fxspec::StartGate, start: &mut f32, stop: &mut f32| -> usize {
+            match gate.bound_field(key) {
+                Some("_fxStartDelay") => match secs {
+                    Some(d) => {
+                        *start = d;
+                        1
+                    }
+                    None => 0,
+                },
+                Some("_fxStopDelay") => match secs {
+                    Some(d) => {
+                        *stop = d;
+                        1
+                    }
+                    None => 0,
+                },
+                _ => 0,
+            }
+        };
+        let start_only = |gate: &fxspec::StartGate, start: &mut f32| -> usize {
+            match gate.bound_field(key) {
+                Some("_fxStartDelay") => match secs {
+                    Some(d) => {
+                        *start = d;
+                        1
+                    }
+                    None => 0,
+                },
+                _ => 0,
+            }
+        };
+
+        for g in &mut self.groups {
+            set += delays(&g.gate, &mut g.start_delay, &mut g.stop_delay);
+            match g.gate.bound_field(key) {
+                Some("_fxFireRate") => {
+                    if let Some(d) = secs {
+                        g.fire_rate = d;
+                        set += 1;
                     }
                 }
-                "@audio" => {
-                    let (start_ev, stop_ev) = match val.split_once(',') {
-                        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
-                        None => (val.to_string(), String::new()),
-                    };
-                    if !start_ev.is_empty() {
-                        if self.sounds.is_empty() {
-                            self.sounds.push(ResolvedSound {
-                                gate: fxspec::StartGate::default(),
-                                name: "epp_audio".to_string(),
-                                owner_name: self.master_name.clone(),
-                                audio_start_event: start_ev,
-                                audio_stop_event: stop_ev,
-                                attach_target: self.caster_override.unwrap_or(AttachTarget::Caster),
-                                attach_bone: String::new(),
-                                when_to_start: FxTrigger::OnFxStart,
-                                start_delay: 0.0,
-                                volume: 1.0,
-                                is_3d: true,
-                                sound_size: "MEDIUM".to_string(),
-                                listener: String::new(),
-                                fade_in_length: 0.0,
-                                fade_out_length: 0.0,
-                                min_distance: 10.0,
-                                max_distance: 50.0,
-                                cutoff_distance: 60.0,
-                                volume_outside_cones: 1.0,
-                            });
-                        } else {
-                            for snd in &mut self.sounds {
-                                snd.audio_start_event = start_ev.clone();
-                                if !stop_ev.is_empty() {
-                                    snd.audio_stop_event = stop_ev.clone();
-                                }
-                            }
-                        }
+                Some("_fxTimeOut") => {
+                    if let Some(d) = secs {
+                        g.time_out = d;
+                        group_timeouts.push((g.name.clone(), d));
+                        set += 1;
                     }
                 }
-                "@audiostartdelay" => {
-                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
-                        && d >= 0.0
-                    {
-                        for snd in &mut self.sounds {
-                            snd.start_delay = d;
-                        }
-                    }
-                }
-                "@stop_delay" | "@fxstopdelay" | "@fxduration" | "@duration" | "@timeout"
-                | "@fxtimeout" => {
-                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
-                        && d > 0.0
-                    {
-                        self.master_timeout = d;
-                    }
-                }
-                "@fxtintcolor"
-                | "@tintcolor"
-                | "@color"
-                | "@fxcolor"
-                | "@weaponcolor"
-                | "@fxdiffusecolorfloor"
-                | "@fxdiffusecolorwall" => {
-                    let named_color = match val.to_ascii_lowercase().as_str() {
-                        "red" => Some([1.0, 0.15, 0.12, 1.0]),
-                        "orange" => Some([1.0, 0.5, 0.1, 1.0]),
-                        "yellow" => Some([1.0, 0.92, 0.2, 1.0]),
-                        "green" => Some([0.15, 1.0, 0.2, 1.0]),
-                        "blue" => Some([0.2, 0.5, 1.0, 1.0]),
-                        "purple" => Some([0.7, 0.2, 1.0, 1.0]),
-                        "white" => Some([0.95, 0.95, 1.0, 1.0]),
-                        _ => None,
-                    };
-                    if let Some(c) =
-                        fxspec::parse_color_curve(val).or_else(|| named_color.map(Curve::constant))
-                    {
-                        for e in &mut self.emitters {
-                            e.color = c.clone();
-                        }
-                        for m in &mut self.models {
-                            m.color = Some(c.clone());
-                        }
-                        for p in &mut self.projectors {
-                            p.color = c.clone();
-                        }
-                        for l in &mut self.lightning {
-                            l.color = c.clone();
-                        }
-                    }
-                }
-                "@fxspeed" | "@speed" => {
-                    if let Ok(spd) = val.parse::<f32>()
-                        && spd > 0.0
-                    {
-                        for d in &mut self.dummies {
-                            if d.speed > 0.0 {
-                                d.speed = spd * FX_TO_METRES;
-                            }
-                        }
-                    }
-                }
-                "@fxattachbone" | "@_fxattachbone" | "@attachbone" | "@casterbone"
-                | "@_fxstartlocbone" => {
-                    self.apply_bone_overrides(Some(val), None);
-                }
-                "@fxattachposition" => {
-                    if let Some(p) = fxspec::parse_vec3(val) {
-                        let m = mul_scale3(p, FX_TO_METRES);
-                        for d in &mut self.dummies {
-                            d.offset = add3(d.offset, m);
-                        }
-                        for e in &mut self.emitters {
-                            e.offset = add3(e.offset, m);
-                            e.local_offset = add3(e.local_offset, m);
-                        }
-                        for md in &mut self.models {
-                            md.offset = add3(md.offset, m);
-                            md.local_offset = add3(md.local_offset, m);
-                        }
-                        for pr in &mut self.projectors {
-                            pr.offset = add3(pr.offset, m);
-                            pr.local_offset = add3(pr.local_offset, m);
-                        }
-                    }
-                }
-                "@fxattachrotation" => {
-                    if let Some(r) = fxspec::parse_vec3(val) {
-                        for d in &mut self.dummies {
-                            d.rotation = add3(d.rotation, r);
-                        }
-                        for e in &mut self.emitters {
-                            e.rotation = add3(e.rotation, r);
-                            e.local_rotation = add3(e.local_rotation, r);
-                        }
-                        for md in &mut self.models {
-                            md.rotation = add3(md.rotation, r);
-                            md.local_rotation = add3(md.local_rotation, r);
-                        }
-                        for pr in &mut self.projectors {
-                            pr.rotation = add3(pr.rotation, r);
-                            pr.local_rotation = add3(pr.local_rotation, r);
-                        }
-                    }
-                }
-                "@fxfirerate" => {
-                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
-                        && d > 0.0
-                    {
-                        self.master_fire_rate = d;
-                    }
-                }
-                "@trduration" | "@_trduration" => {
-                    if let Some(d) = fxspec::parse_duration(val).or_else(|| val.parse::<f32>().ok())
-                        && d > 0.01
-                    {
-                        for tr in &mut self.transformers {
-                            tr.duration = d;
-                        }
-                        for e in &mut self.emitters {
-                            if let Some(tr) = &mut e.transformer {
-                                tr.duration = d;
-                            }
-                        }
-                        for md in &mut self.models {
-                            if let Some(tr) = &mut md.transformer {
-                                tr.duration = d;
-                            }
-                            if let Some(arc) = &mut md.arc {
-                                arc.duration = d;
-                            }
-                        }
-                        for pr in &mut self.projectors {
-                            if let Some(tr) = &mut pr.transformer {
-                                tr.duration = d;
-                            }
-                        }
-                        for arc in &mut self.arcs {
-                            arc.duration = d;
-                        }
-                    }
-                }
-                "@archeight" => {
-                    if let Ok(h) = val.parse::<f32>()
-                        && h.abs() > 1e-4
-                    {
-                        let hm = h * FX_TO_METRES;
-                        for arc in &mut self.arcs {
-                            arc.arc_size = hm;
-                        }
-                        for md in &mut self.models {
-                            if let Some(arc) = &mut md.arc {
-                                arc.arc_size = hm;
-                            }
-                        }
-                    }
-                }
-                "@fxtraildecaymodifier" => {
-                    if let Ok(mult) = val.parse::<f32>()
-                        && mult > 0.0
-                    {
-                        for e in &mut self.emitters {
-                            if e.do_trail {
-                                e.trail_decay = (e.trail_decay * mult).clamp(0.05, 1.5);
-                            }
-                        }
-                    }
-                }
-                "@fxparticlelifespanmodifier" | "@particlelifespanmodifier" => {
-                    if let Ok(mult) = val.parse::<f32>()
-                        && mult > 0.0
-                    {
-                        for e in &mut self.emitters {
-                            e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
-                            e.lifespan_range =
-                                e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
-                        }
-                    }
-                }
-                "@thisvaluex2equalstotalanglevalue" => {
-                    if let Ok(half_deg) = val.parse::<f32>()
-                        && half_deg > 0.0
-                    {
-                        for p in &mut self.projectors {
-                            p.falloff_angle_stop = (half_deg * 2.0).clamp(1.0, 360.0);
-                        }
-                    }
-                }
-                "@fxscale" | "@scale" | "@fxscalecone" | "@fxscalesidewall" | "@fxscalemouth" => {
-                    let s = fxspec::parse_vec3(val)
-                        .or_else(|| val.parse::<f32>().ok().map(|x| [x, x, x]));
-                    if let Some(s) = s {
-                        for m in &mut self.models {
-                            if m.use_group_scale {
-                                m.scale = [m.scale[0] * s[0], m.scale[1] * s[1], m.scale[2] * s[2]];
-                            }
-                            let inf = m.offset_scale_influence.clamp(0.0, 4.0);
-                            if inf > 1e-4 {
-                                let os = if m.uniform_offset_scale {
-                                    let avg = (s[0] + s[1] + s[2]) / 3.0;
-                                    let u = 1.0 + (avg - 1.0) * inf;
-                                    [u, u, u]
-                                } else {
-                                    [
-                                        1.0 + (s[0] - 1.0) * inf,
-                                        1.0 + (s[1] - 1.0) * inf,
-                                        1.0 + (s[2] - 1.0) * inf,
-                                    ]
-                                };
-                                m.offset = [
-                                    m.offset[0] * os[0],
-                                    m.offset[1] * os[1],
-                                    m.offset[2] * os[2],
-                                ];
-                                m.local_offset = [
-                                    m.local_offset[0] * os[0],
-                                    m.local_offset[1] * os[1],
-                                    m.local_offset[2] * os[2],
-                                ];
-                            }
-                        }
-                        for e in &mut self.emitters {
-                            if e.use_group_scale {
-                                e.scale = [e.scale[0] * s[0], e.scale[1] * s[1], e.scale[2] * s[2]];
-                            }
-                            let inf = e.offset_scale_influence.clamp(0.0, 4.0);
-                            if inf > 1e-4 {
-                                let os = if e.uniform_offset_scale {
-                                    let avg = (s[0] + s[1] + s[2]) / 3.0;
-                                    let u = 1.0 + (avg - 1.0) * inf;
-                                    [u, u, u]
-                                } else {
-                                    [
-                                        1.0 + (s[0] - 1.0) * inf,
-                                        1.0 + (s[1] - 1.0) * inf,
-                                        1.0 + (s[2] - 1.0) * inf,
-                                    ]
-                                };
-                                e.offset = [
-                                    e.offset[0] * os[0],
-                                    e.offset[1] * os[1],
-                                    e.offset[2] * os[2],
-                                ];
-                                e.local_offset = [
-                                    e.local_offset[0] * os[0],
-                                    e.local_offset[1] * os[1],
-                                    e.local_offset[2] * os[2],
-                                ];
-                            }
-                        }
-                        for p in &mut self.projectors {
-                            p.scale = [p.scale[0] * s[0], p.scale[1] * s[1], p.scale[2] * s[2]];
-                        }
-                    }
+                Some("_fxControlScript") => {
+                    control_script = true;
+                    set += 1;
                 }
                 _ => {}
             }
         }
+        for e in &mut self.emitters {
+            set += delays(&e.gate, &mut e.start_delay, &mut e.stop_delay);
+            if e.gate.bound_field(key) == Some("_fxParticleLifeSpanModifier")
+                && let Some(m) = value.trim().parse::<f32>().ok().filter(|m| *m > 0.0)
+            {
+                e.set_lifespan_modifier(m);
+                set += 1;
+            }
+            if let Some(tr) = &mut e.transformer {
+                set += bind_transformer_fields(tr, key, secs);
+            }
+        }
+        for m in &mut self.models {
+            set += delays(&m.gate, &mut m.start_delay, &mut m.stop_delay);
+            if let Some(tr) = &mut m.transformer {
+                set += bind_transformer_fields(tr, key, secs);
+            }
+            if let Some(arc) = &mut m.arc {
+                set += bind_arc_fields(arc, key, secs);
+            }
+        }
+        for p in &mut self.projectors {
+            set += delays(&p.gate, &mut p.start_delay, &mut p.stop_delay);
+            if let Some(tr) = &mut p.transformer {
+                set += bind_transformer_fields(tr, key, secs);
+            }
+        }
+        for l in &mut self.lights {
+            set += delays(&l.gate, &mut l.start_delay, &mut l.stop_delay);
+        }
+        for z in &mut self.lightning {
+            set += delays(&z.gate, &mut z.start_delay, &mut z.stop_delay);
+        }
+        for s in &mut self.sounds {
+            set += start_only(&s.gate, &mut s.start_delay);
+        }
+        for d in &mut self.dummies {
+            set += delays(&d.gate, &mut d.start_delay, &mut d.stop_delay);
+        }
+        for a in &mut self.attachers {
+            set += start_only(&a.gate, &mut a.start_delay);
+        }
+        for f in &mut self.model_faders {
+            set += start_only(&f.gate, &mut f.start_delay);
+        }
+        for s in &mut self.sub_spawners {
+            set += delays(&s.gate, &mut s.start_delay, &mut s.stop_delay);
+        }
+        for tr in &mut self.transformers {
+            set += bind_transformer_fields(tr, key, secs);
+        }
+        for arc in &mut self.arcs {
+            set += bind_arc_fields(arc, key, secs);
+        }
+        // A node holds a copy of the timeout of the group that owns it.
+        for (name, d) in group_timeouts {
+            for e in &mut self.emitters {
+                if e.owner_name == name {
+                    e.group_timeout = d;
+                }
+            }
+            for s in &mut self.sub_spawners {
+                if s.owner_name == name {
+                    s.group_timeout = d;
+                }
+            }
+        }
+        if control_script {
+            self.master_control_script = Some(value.to_string());
+        }
+        set
     }
 
     /// Resolves all 12 `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
@@ -1339,32 +1210,6 @@ impl ResolvedFx {
                 ImplicitVar::ServerTravelTime => {
                     if let Some(t) = travel_time.filter(|&t| t > 0.01) {
                         resolved_params.push((name.clone(), format!("{t:.3}")));
-                        if name.to_ascii_lowercase().contains("trduration") {
-                            for tr in &mut self.transformers {
-                                tr.duration = t;
-                            }
-                            for e in &mut self.emitters {
-                                if let Some(tr) = &mut e.transformer {
-                                    tr.duration = t;
-                                }
-                            }
-                            for m in &mut self.models {
-                                if let Some(tr) = &mut m.transformer {
-                                    tr.duration = t;
-                                }
-                                if let Some(arc) = &mut m.arc {
-                                    arc.duration = t;
-                                }
-                            }
-                            for p in &mut self.projectors {
-                                if let Some(tr) = &mut p.transformer {
-                                    tr.duration = t;
-                                }
-                            }
-                            for arc in &mut self.arcs {
-                                arc.duration = t;
-                            }
-                        }
                     }
                 }
                 // The weapon's color name, in the upper case the effects
@@ -1470,6 +1315,50 @@ impl ResolvedFx {
     }
 }
 
+/// Writes one play-time binding into a transformer. The transformer carries
+/// its own `_fxStartIF` table, so a copy embedded in an emitter, model or
+/// projector is updated through the same gate.
+fn bind_transformer_fields(tr: &mut ResolvedTransformer, key: &str, secs: Option<f32>) -> usize {
+    match tr.gate.bound_field(key) {
+        Some("_trDuration") | Some("_fxDuration") => match secs {
+            Some(d) => {
+                tr.duration = d.max(0.0);
+                1
+            }
+            None => 0,
+        },
+        Some("_fxStartDelay") => match secs {
+            Some(d) => {
+                tr.start_delay = d;
+                1
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// As [`bind_transformer_fields`], for a transform arc.
+fn bind_arc_fields(arc: &mut ResolvedArc, key: &str, secs: Option<f32>) -> usize {
+    match arc.gate.bound_field(key) {
+        Some("_fxDuration") | Some("_trDuration") => match secs {
+            Some(d) => {
+                arc.duration = d.max(0.0);
+                1
+            }
+            None => 0,
+        },
+        Some("_fxStartDelay") => match secs {
+            Some(d) => {
+                arc.start_delay = d;
+                1
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Resolves an `.fxspec` name using a `read_file` callback so tests can run
 /// without a full SWTOR install.
 pub fn resolve_with<F>(fx_name: &str, read_file: F) -> Option<ResolvedFx>
@@ -1484,12 +1373,28 @@ where
 pub fn resolve_with_default<F>(
     fx_name: &str,
     default_target: AttachTarget,
+    read_file: F,
+) -> Option<ResolvedFx>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    resolve_with_default_params(fx_name, default_target, &[], read_file)
+}
+
+/// As [`resolve_with_default`], with the dynamic data the effect is played
+/// with (see [`resolve_with_params`]).
+pub fn resolve_with_default_params<F>(
+    fx_name: &str,
+    default_target: AttachTarget,
+    params: &[(String, String)],
     mut read_file: F,
 ) -> Option<ResolvedFx>
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
 {
-    resolve_recursive(fx_name, default_target, 0, &[], &mut read_file)
+    let mut out = resolve_recursive(fx_name, default_target, 0, params, &mut read_file)?;
+    out.apply_params(params);
+    Some(out)
 }
 
 fn resolve_recursive<F>(
@@ -1636,6 +1541,9 @@ pub fn resolve_projectile_fallback(
         emit_frequency: 0.04,
         lifespan: 0.14,
         lifespan_range: Range::fixed(0.14),
+        lifespan_unmodified: 0.14,
+        lifespan_range_unmodified: Range::fixed(0.14),
+        lifespan_modifier: 1.0,
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
         source_blend: 5,
@@ -2256,7 +2164,8 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         asset_name: tr.asset_name.clone(),
         when_to_start: parse_trigger(&tr.when_to_start),
         start_fx_name: tr.start_fx_name.clone(),
-        start_delay: tr.start_delay + tr.tr_delay,
+        start_delay: tr.start_delay,
+        tr_delay: tr.tr_delay,
         duration: tr.duration.max(0.05),
         repeat_count: tr.repeat_count.max(1),
         reverse: tr.reverse,
@@ -2583,6 +2492,7 @@ where
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
+            fire_rate: g.fire_rate,
         });
     }
 
@@ -3476,6 +3386,9 @@ where
         let u_pivot_offset = u_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
         let v_pivot_offset = v_pivot_curve.sample(0.0).clamp(-1.0, 1.0);
 
+        let lifespan_range_unmodified = lifespan_range_raw;
+        let lifespan_unmodified = lifespan;
+        let lifespan_modifier = e.lifespan_modifier;
         let lifespan_range =
             lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
         let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
@@ -3709,6 +3622,9 @@ where
             emit_frequency,
             lifespan,
             lifespan_range,
+            lifespan_unmodified,
+            lifespan_range_unmodified,
+            lifespan_modifier,
             texture,
             mask_texture,
             source_blend,
@@ -4679,6 +4595,52 @@ mod tests {
     }
 
     #[test]
+    fn runtime_bindings_reach_only_the_nodes_that_list_them() {
+        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='_fxEmitterList'>
+                <e><f name='_fxName'>gated</f><f name='_fxResourceName'>\art\fx\particles\flash.prt</f><f name='_fxCheckDynData'>true</f><f name='_fxStartIF'><k>@ParticleLifeSpanModifier</k><e>_fxParticleLifeSpanModifier</e></f></e>
+                <e><f name='_fxName'>plain</f><f name='_fxResourceName'>\art\fx\particles\flash.prt</f></e>
+            </f>
+            <f name='_fxTransformerList'>
+                <e><f name='_fxName'>t_Rise</f><f name='_fxAssetName'>gated</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxCheckDynData'>true</f><f name='_fxStartIF'><k>@trDuration</k><e>_trDuration</e><k>@fxStartDelay</k><e>_fxStartDelay</e></f></e>
+            </f>
+        </node></marshalData></nodeWClasses>"#;
+        let emitter_prt = b"!\n! Particle Specification\n[SETTINGS]\n.EmitSpec=/art/fx/particles/flash_p.prt\n.NumberToEmit=2\n";
+        let particle_prt = b"!\n! Particle Specification\n[SETTINGS]\n.LifeSpan=0.07\n.TextureName=\\art\\fx\\texture\\trail\\trail_misc_03.dds\n";
+
+        let mut fx = resolve_with("abilities/test/bind", |path| match path {
+            "/resources/art/fx/fxspec/abilities/test/bind.fxspec" => Some(fxspec_xml.to_vec()),
+            "/resources/art/fx/particles/flash.prt" => Some(emitter_prt.to_vec()),
+            "/resources/art/fx/particles/flash_p.prt" => Some(particle_prt.to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(fx.emitters.len(), 2);
+        assert!((fx.emitters[0].lifespan - 0.07).abs() < 1e-4);
+        // The gated emitter lists the key, so its lifespan is rebuilt from the
+        // file's own value. The plain emitter keeps 0.07.
+        assert_eq!(
+            fx.apply_runtime_binding("@ParticleLifeSpanModifier", "2"),
+            1
+        );
+        assert!((fx.emitters[0].lifespan - 0.14).abs() < 1e-4);
+        assert!((fx.emitters[1].lifespan - 0.07).abs() < 1e-4);
+
+        // The transformer table is carried by the top-level transformer and by
+        // the copy the emitter attaches.
+        assert_eq!(fx.apply_runtime_binding("@trDuration", "0:00:01.250"), 2);
+        assert!((fx.transformers[0].duration - 1.25).abs() < 1e-4);
+        assert!((fx.emitters[0].transformer.as_ref().unwrap().duration - 1.25).abs() < 1e-4);
+
+        assert_eq!(fx.apply_runtime_binding("@fxStartDelay", "0:00:00.500"), 2);
+        assert!((fx.transformers[0].start_delay_total() - 0.5).abs() < 1e-4);
+
+        // A key no node lists writes nothing.
+        assert_eq!(fx.apply_runtime_binding("@fxScale", "2"), 0);
+    }
+
+    #[test]
     fn resolves_multistage_projectile_attacher_and_offset_transformer() {
         let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
             <f name='_fxList'>
@@ -4693,7 +4655,7 @@ mod tests {
                 <e><f name='_fxName'>a_Transfer</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxAttachThis'>d_Base</f><f name='_fxAttachTo'>d_Proj</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>d_Proj</f></e>
             </f>
             <f name='_fxTransformerList'>
-                <e><f name='_fxName'>t_Rise</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxAssetName'>d_Base</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxDuration'>0:00:00.200</f><f name='_trDuration'>0:00:00.200</f><f name='_trIgnorePosition'>false</f><f name='_trUseOffsetPosition'>true</f><f name='_trOffsetPosition'>(0,0.2,0)</f></e>
+                <e><f name='_fxName'>t_Rise</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxAssetName'>d_Base</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxDuration'>0:00:00.200</f><f name='_trDuration'>0:00:00.200</f><f name='_trIgnorePosition'>false</f><f name='_fxCheckDynData'>true</f><f name='_fxStartIF'><k>@fxStartDelay</k><e>_fxStartDelay</e><k>@fxDuration</k><e>_trDuration</e></f><f name='_trUseOffsetPosition'>true</f><f name='_trOffsetPosition'>(0,0.2,0)</f></e>
             </f>
         </node></marshalData></nodeWClasses>"#;
         let resolved = resolve_with("abilities/test/project", |path| match path {
@@ -4721,10 +4683,15 @@ mod tests {
         let mut with_params = resolved.clone();
         with_params.apply_params(&[
             ("@fxStartDelay".into(), "0:00:00.400".into()),
+            ("@fxDuration".into(), "0:00:01.500".into()),
             ("@Stop_Delay".into(), "0:00:00.75".into()),
         ]);
-        assert!((with_params.instance_start_delay - 0.4).abs() < 1e-4);
-        assert!((with_params.master_timeout - 0.75).abs() < 1e-4);
+        assert!((with_params.transformers[0].start_delay - 0.4).abs() < 1e-4);
+        assert!((with_params.transformers[0].duration - 1.5).abs() < 1e-4);
+        // No node lists `@Stop_Delay`, and the effect-wide start delay and
+        // timeout are no longer guessed from these keys.
+        assert_eq!(with_params.instance_start_delay, 0.0);
+        assert_eq!(with_params.master_timeout, 0.0);
     }
 
     #[test]
@@ -4872,8 +4839,9 @@ mod tests {
             let mut abl_sounds = 0usize;
             for sc in &scripts {
                 for cmd in &sc.effects {
-                    if let Some(mut resolved) = resolve(&install, &cmd.fx, false) {
-                        resolved.apply_params(&cmd.params);
+                    if let Some(resolved) =
+                        resolve_with_params(&install, &cmd.fx, false, &cmd.params)
+                    {
                         abl_fx_count += 1;
                         abl_emitters += resolved.emitters.len();
                         abl_lightning += resolved.lightning.len();

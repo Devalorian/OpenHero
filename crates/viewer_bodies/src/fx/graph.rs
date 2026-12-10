@@ -801,7 +801,7 @@ pub fn step_fx_instances(
                 .spec
                 .dynamic_travel_speed
                 .filter(|&spd| spd > 0.01)
-                .and_then(|spd| live_dist.map(|d| (d / spd).clamp(0.08, 2.0)))
+                .and_then(|spd| live_dist.map(|d| d / spd))
                 .or(inst.spec.fallback_travel_time);
             let live_range_he = live_dist.map(|d| d / 10.0);
             let live_color = bodies
@@ -813,31 +813,12 @@ pub fn step_fx_instances(
                         .find_map(|c| blades.get(c).ok().map(|sb| classify_weapon_color(sb.color)))
                 });
             let bindings = inst.spec.implicit_bindings.clone();
-            let prev_delay = inst.spec.instance_start_delay;
-            let prev_timeout = inst.spec.master_timeout;
             Arc::make_mut(&mut inst.spec).apply_implicit_bindings(
                 &bindings,
                 live_travel,
                 live_range_he,
                 live_color,
             );
-            let new_delay = inst.spec.instance_start_delay.max(0.0);
-            if (new_delay - prev_delay).abs() > 1e-4 {
-                inst.start_delay = new_delay;
-                if new_delay > inst.age {
-                    inst.started = false;
-                    inst.events.clear();
-                }
-            }
-            if (inst.spec.master_timeout - prev_timeout).abs() > 1e-4
-                && inst.spec.master_timeout > 0.0
-            {
-                let mut new_max = inst.start_delay + inst.spec.master_timeout.clamp(0.5, 6.0);
-                if let Some(stop_after) = inst.spec.stop_after {
-                    new_max = new_max.min(stop_after.max(inst.start_delay + 0.05));
-                }
-                inst.max_age = new_max;
-            }
         }
         if !inst.sounds_fired && !inst.spec.sounds.is_empty() {
             inst.sounds_fired = true;
@@ -1639,7 +1620,7 @@ pub fn step_fx_instances(
                     {
                         inst_ref.fired.insert(key);
                         inst_ref.pending.push(PendingAction {
-                            fire_at: now + t.start_delay,
+                            fire_at: now + t.start_delay_total(),
                             kind: ActionKind::StartTransformer(i),
                         });
                     }

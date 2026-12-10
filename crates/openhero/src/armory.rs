@@ -1568,28 +1568,28 @@ pub(crate) fn ability_clips_and_fx(
             } else {
                 (&mut fx_use, &mut seen_use)
             };
-            let Some(mut resolved) =
-                swtor_world::fx::resolve(install, &fx.fx, on_hit).or_else(|| {
-                    fx.projectile_speed.map(|spd| {
-                        swtor_world::fx::resolve_projectile_fallback(
-                            &fx.fx,
-                            fx.caster_bone
-                                .as_deref()
-                                .or_else(|| role_default_bone(fx.fx_caster_role))
-                                .unwrap_or("fx_muzzle"),
-                            fx.target_bone
-                                .as_deref()
-                                .or_else(|| role_default_bone(fx.fx_target_role))
-                                .unwrap_or("vfx_aim01"),
-                            spd,
-                            fx.projectile_arc.unwrap_or(0.0),
-                        )
-                    })
+            let Some(mut resolved) = swtor_world::fx::resolve_with_params(
+                install, &fx.fx, on_hit, &fx.params,
+            )
+            .or_else(|| {
+                fx.projectile_speed.map(|spd| {
+                    swtor_world::fx::resolve_projectile_fallback(
+                        &fx.fx,
+                        fx.caster_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_caster_role))
+                            .unwrap_or("fx_muzzle"),
+                        fx.target_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_target_role))
+                            .unwrap_or("vfx_aim01"),
+                        spd,
+                        fx.projectile_arc.unwrap_or(0.0),
+                    )
                 })
-            else {
+            }) else {
                 continue;
             };
-            resolved.apply_params(&fx.params);
             resolved.is_looping = fx.is_looping;
             if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01).or_else(|| {
                 (!resolved.arcs.is_empty())

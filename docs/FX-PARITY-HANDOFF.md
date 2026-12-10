@@ -16,7 +16,7 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 | `19091ab` | Effect start conditions: every node reads its `_fxStartIF` table and `_fxCheckDynData` flag, and starts only when its conditions match |
 | `94bb687` | Weapon color condition values, and play-time bindings applied before sounds start |
 | `393e0c7`, `873111b` | The legacy effect code audit |
-| The commit after these | Unfinished binding work, described below |
+| The commit after these | The binding rewrite, described below |
 
 ## What was learned
 
@@ -54,30 +54,58 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 - Unknown 6: child emitter behavior (`EmitSpec`, `EmitAtDeathSpec`, `EmitFXSpec`, `LinkChildren`, `ChildrenInheritMomentum`).
 - Part of both is already in the private simulation notes.
 
-## Unfinished work in the last commit
+## The binding rewrite (finished)
 
-The binding rewrite (audit items L1 and L2) is half done:
+`fmt_swtor::fxspec::apply_bindings` writes each `@` value into the field text of the nodes that list the key, before parsing. `swtor_world::fx::resolve_with_params` passes the values through it, then stores the condition values. The armory resolves every ability effect through it, and the gate tool does too.
 
-- `fmt_swtor::fxspec::apply_bindings` and `read_fxspec_xml_with` are written and tested. They write each `@` value into the field text of the nodes that list the key, before parsing.
-- `swtor_world::fx::resolve_with_params` is written. It passes the values into the parser, then calls `apply_params` for the condition values. Nothing calls it yet.
-- `apply_params` still holds the old guessed `@` arms. They must be removed before any caller uses `resolve_with_params`. Otherwise static values are applied twice, once correctly and once by guess.
+`ResolvedFx::apply_runtime_binding` sets the fields that only arrive during play, such as the `epp` implicit bindings. Each node's own `StartGate` decides whether it takes a value, so a key reaches only the nodes that list it. The resolved transformer now keeps `_fxStartDelay` and `_trDelay` apart, and the emitter keeps the particle lifespan before its modifier, so a play-time value can replace either one without being applied twice.
 
-The remaining steps are:
+The guessed `@` arms in `apply_params` are gone, with the effect-wide start delay and timeout they set. So is the travel-time arm in `apply_implicit_bindings_full`, which set every transformer and arc duration, and the 0.08 to 2 second limit on live travel time in the effect graph.
 
-1. Replace the guessed `@` arms in `apply_params` with a runtime setter. During play, the setter needs only the fields that travel-time keys bind. These keys are `@trDuration`, `@_trDuration`, `@fxDuration`, `@fxFireRate`, `@fxStartDelay` and `@ParticleLifeSpanModifier`. They bind `_fxStartDelay` (721 nodes), `_trDuration` (350), `_fxFireRate` (322), `_fxStopDelay` (133), `_fxDuration` (140), `_fxParticleLifeSpanModifier` (43), `_fxTimeOut` (9) and `_fxControlScript` (1).
-   - Each resolved node carries its `gate`, which includes its binding list, so the setter can find the listing nodes.
-   - Transformer copies embedded in emitters, models and projectors carry the transformer's gate too, so they must be updated as well.
-   - The resolved transformer stores `start_delay + tr_delay`, and the emitter stores a lifespan already multiplied by the modifier. The setter needs the original parts kept on the resolved node.
-   - The next planned step was a count of which node kinds bind these keys. It was interrupted.
-2. Switch `armory.rs` and the other callers to `resolve_with_params`, then delete the guessed arms and the effect-level `instance_start_delay` and `master_timeout` overrides that they fed.
-3. Remove the travel-time arm in `apply_implicit_bindings_full` that sets every transformer duration.
-4. Trace 3 to 5 abilities with `crates/cli/examples/fx_gate_trace.rs`, and build with `scripts/viewer-quick.sh` for the user to check.
+### Which nodes the travel-time keys reach
+
+Counted over all 22,595 effect files, on nodes whose `_fxCheckDynData` flag is true. The keys come from the `epp` scripts; the census tool `epp_params_census` shows that every dynamic binding the scripts declare is one of these six keys.
+
+| Key | Field | Node list | Nodes |
+| --- | --- | --- | --- |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxList` | 450 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxEmitterList` | 187 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxTransformerList` | 16 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxModelList` | 8 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxProjectorList` | 2 |
+| `@trDuration`, `@_trDuration` | `_trDuration` | `_fxTransformerList` | 345 |
+| `@trDuration` | `_fxDuration` | `_fxTransformArcList` | 68 |
+| `@fxDuration` | `_fxDuration` | `_fxTransformArcList` | 69 |
+| `@fxDuration` | `_fxStartDelay` | `_fxEmitterList` | 26 |
+| `@trDuration` | `_fxStopDelay` | `_fxEmitterList` | 53 |
+| `@trDuration` | `_fxStopDelay` | `_fxModelList` | 40 |
+| `@trDuration` | `_fxStopDelay` | `_fxList` | 6 |
+| `@fxFireRate`, `@trDuration` | `_fxFireRate` | `_fxList` | 284 |
+| `@trDuration` | `_fxTimeOut` | `_fxList` | 6 |
+| `@ParticleLifeSpanModifier` | `_fxParticleLifeSpanModifier` | `_fxEmitterList` | 42 |
+
+Seven further entries list an empty field name, which binds nothing.
+
+The audit counts more entries per key because it counts every node, including the ones whose `_fxCheckDynData` flag is false and the master group, which the parser does not read a table for. A master group's `_fxControlScript` is the one bound field outside these lists, and the runtime setter writes it to the effect's control script.
+
+### Traced effects
+
+`fx_gate_trace` was run on five real effects an ability plays: `abilities/all/all_dynamic_saber_crit_trail_01`, `abilities/all/all_dynamic_saber_crit_trail_fade_01`, `abilities/sith_inquisitor/si_lightningdrain_bodyarcs`, `abilities/blasterfire/dynamic_standard_blaster_bolt` and `abilities/trooper/tr_full_auto_dynamic_muzzle_flash`.
+
+- The two saber trail effects start their `Trail` group and their emitter. The group lists `@fxStartDelay` and `@fxFireRate`, and the emitter lists `@fxTrailDecayModifier` and `@fxParticleLifeSpanModifier`.
+- The lightning drain effect's sound node lists `@audio`, and its resource name is the event the ability passes.
+- The standard blaster bolt skips its `bolt` group when `WEAPONCOLOR=BLUE`, because that group tests for an empty value.
+
+### What is left in the binding work
+
+- The weapon color handler still recolors every emitter and model (audit item B4), and the lightsaber texture choice is still a guess (item L6).
+- `apply_bindings` reads node tables only inside the node lists. A master group's own table is not read.
 
 ## Legacy code still in place
 
 These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
-- L1 and L2 are the guessed bindings above.
+- L1 and L2 are replaced by the binding rewrite above. The remaining guessed parts of L2 are the melee and ranged socket fallbacks, and the empty weapon color passed for a ranged weapon.
 - L3: all of an effect's sounds start on the first frame and ignore their own triggers.
 - L4: `build_debris_picks` picks one random model when four or more share an attach point.
 - L5: the made-up durations and limits.
@@ -101,4 +129,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Finish the binding rewrite in the handoff's "Unfinished work" section: replace the guessed `@` arms in `apply_params` with a runtime field setter driven by each node's binding list, switch the callers to `resolve_with_params`, and remove the guessed travel-time code. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit. Then fix the sound start triggers (audit item L3).
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Fix the sound start triggers (audit item L3): a sound must start on its own `_fxWhenToStart` trigger, `_fxStartFxName` and start delay, instead of on the effect's first frame. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.
