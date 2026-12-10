@@ -1290,6 +1290,29 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
                 "  effect {name} ({id:016x}), duration {:?} ms",
                 meta.duration_ms
             );
+            // As the HUD and the sim read it: its initializers, then each
+            // sub-effect's conditions, triggers and target filters.
+            let r = fmt_swtor::gom::effect::record(&fields.fields);
+            println!(
+                "    initializers: name {:?} (string {:?}), icon {:?}, buff type {:?}, hidden {}, passive {}, duration {:?}, tick {:?}, stacks {:?}, charges {:?}",
+                r.name,
+                r.name_id,
+                r.icon,
+                r.buff_type,
+                r.hidden,
+                r.passive,
+                r.duration_ms,
+                r.tick_ms,
+                r.max_stacks,
+                r.charges
+            );
+            for (i, s) in r.subs.iter().enumerate() {
+                let kinds: Vec<i64> = s.actions.iter().map(|a| a.kind).collect();
+                println!(
+                    "    sub {i}: conditions {:?} triggers {:?} filters {:?} actions {:?}",
+                    s.conditions, s.triggers, s.filters, kinds
+                );
+            }
             for action in fmt_swtor::gom::known::actions(&fields.fields) {
                 let ints: Vec<String> = action
                     .ints

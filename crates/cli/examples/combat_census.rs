@@ -31,7 +31,6 @@ const PLAYER: &[&str] = &[
 ];
 
 const INITIALIZER: u64 = 0x4000_0004_e251_d1d0;
-const INITIALIZERS: u64 = 0x4000_0004_e251_d1c6;
 
 #[derive(Default)]
 struct Tally {

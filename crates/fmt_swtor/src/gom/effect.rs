@@ -1,0 +1,472 @@
+//! An ability's effect records (`abl.<name>/<level>/<n>`), read whole: what
+//! a buff or debuff is called and how the HUD shows it (its initializers:
+//! name, icon, positive or negative, duration, stack limit, tick rate,
+//! charges, hidden), and its program of sub-effects, each with the
+//! conditions, triggers and target filters that gate its actions.
+//!
+//! Every number here is the position of a value in one of the schema's own
+//! enums (`client.gom`): `effInitializer_*`, `effParam_*`, `effTrigger_*`,
+//! `effCondition_*`, `effTargetOverride_*`, `cbtBuffType_*`, `cbtActor_*`.
+//! `tor ability --effects` prints them; `examples/combat_census.rs` counts
+//! them over the whole install.
+
+use super::fields::{Field, Value};
+use super::known::{self, Action};
+
+/// The sub-effects of an effect record (`effEffects`): the same field as
+/// [`known::EFFECTS`].
+pub const SUB_EFFECTS: u64 = known::EFFECTS;
+/// A sub-effect's initializers, and each one's name.
+pub const INITIALIZERS: u64 = 0x4000_0004_e251_d1c6;
+pub const INITIALIZER_NAME: u64 = 0x4000_0004_e251_d1d0;
+/// Parameter maps by value kind, beside [`known::INT_PARAMS`] and the rest.
+pub const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
+pub const TIME_PARAMS: u64 = 0x4000_0004_e27e_11d1;
+/// A sub-effect's conditions (a map of condition objects) and each one's
+/// name.
+pub const CONDITIONS: u64 = known::EFF_CONDITIONS;
+pub const CONDITION_NAME: u64 = 0x4000_0004_e251_d1cd;
+
+/// `effInitializer_*`.
+pub const INIT_SET_TYPE: i64 = 2;
+pub const INIT_SET_HIDDEN: i64 = 3;
+pub const INIT_SET_PASSIVE: i64 = 4;
+pub const INIT_SET_DURATION: i64 = 6;
+pub const INIT_SET_STACK_LIMIT: i64 = 7;
+pub const INIT_SET_TICK_RATE: i64 = 9;
+pub const INIT_SET_DESCRIPTION: i64 = 10;
+pub const INIT_SET_NAME: i64 = 11;
+pub const INIT_SET_ICON: i64 = 12;
+pub const INIT_SET_CHARGES: i64 = 17;
+
+/// `effParam_*` keys the initializers and actions use.
+pub const P_IS_HIDDEN: i64 = 7;
+pub const P_BUFF_TYPE: i64 = 10;
+pub const P_IS_PASSIVE: i64 = 14;
+pub const P_EFFECT_NUMBER: i64 = 15;
+pub const P_DURATION: i64 = 18;
+pub const P_MAX_STACK_COUNT: i64 = 24;
+pub const P_INTERVAL: i64 = 29;
+pub const P_KNOCKDOWN: i64 = 47;
+pub const P_MOMENTUM: i64 = 48;
+pub const P_ICON: i64 = 65;
+pub const P_MAX_DAMAGE_ABSORBED: i64 = 88;
+pub const P_INITIAL_CHARGES: i64 = 97;
+pub const P_MAX_CHARGES: i64 = 98;
+pub const P_FROM_ACTOR: i64 = 147;
+pub const P_STRING_ID: i64 = 168;
+pub const P_TO_ACTOR: i64 = 273;
+
+/// `cbtBuffType_*` (the `SetType` initializer's `BuffType`).
+pub const BUFF_POSITIVE: i64 = 2;
+pub const BUFF_NEGATIVE: i64 = 3;
+
+/// `cbtActor_*` (a call's `FromActor` and `ToActor`).
+pub const ACTOR_CASTER: i64 = 2;
+pub const ACTOR_TARGET: i64 = 3;
+pub const ACTOR_PRIMARY_TARGET: i64 = 4;
+
+/// `effTrigger_*`.
+pub const TRIGGER_ON_TICK: i64 = 2;
+pub const TRIGGER_ON_DAMAGE_TAKEN: i64 = 4;
+pub const TRIGGER_ON_PRE_REMOVE: i64 = 5;
+pub const TRIGGER_ON_TIMER_EXPIRED: i64 = 6;
+pub const TRIGGER_ON_APPLY: i64 = 7;
+pub const TRIGGER_ON_REFRESH: i64 = 30;
+
+/// `effTargetOverride_*` (a sub-effect's target filter).
+pub const FILTER_CASTER: i64 = 2;
+
+/// `effCondition_*`.
+pub const COND_IF_CALLED_BY_EFFECT: i64 = 2;
+pub const COND_IS_ALIVE: i64 = 3;
+pub const COND_IS_ENEMY: i64 = 4;
+pub const COND_IF_TOUGHNESS: i64 = 5;
+pub const COND_HAS_EFFECT: i64 = 6;
+pub const COND_NOT_HAS_EFFECT: i64 = 7;
+pub const COND_IS_NOT_PLAYER: i64 = 9;
+pub const COND_IS_NOT_IN_COMBAT: i64 = 10;
+pub const COND_IS_PLAYER: i64 = 11;
+pub const COND_IN_RANGE: i64 = 12;
+pub const COND_IS_DUAL_WIELDING: i64 = 13;
+pub const COND_IS_NOT_IN_COVER: i64 = 14;
+pub const COND_ELSE: i64 = 18;
+pub const COND_IS_IN_COMBAT: i64 = 21;
+pub const COND_IS_FRIEND: i64 = 23;
+pub const COND_IS_NOT_DUAL_WIELDING: i64 = 24;
+pub const COND_IF_SPELL_HIT: i64 = 54;
+pub const COND_IF_PRIMARY_TARGET: i64 = 53;
+
+/// `effAction_*` this reader names beyond [`known`]'s.
+pub const ACTION_BALLISTIC_IMPULSE: i64 = 9;
+pub const ACTION_REMOVE_EFFECT: i64 = 13;
+pub const ACTION_IMMOBILIZE: i64 = 28;
+pub const ACTION_GRANT_IMMUNITY: i64 = 18;
+pub const ACTION_MODIFY_CHARGES: i64 = 41;
+pub const ACTION_MODIFY_META_STAT: i64 = 88;
+
+/// One sub-effect: when it runs (its triggers; none means when the effect
+/// is applied or called), on whom (its target filters), under what
+/// conditions, and what it does.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SubEffect {
+    pub conditions: Vec<i64>,
+    pub triggers: Vec<i64>,
+    pub filters: Vec<i64>,
+    pub actions: Vec<Action>,
+}
+
+/// An effect record, as its initializers set it up.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffectRecord {
+    /// The record's name as the designers wrote it (`SetName`); the
+    /// on-screen name is the string `name_id` names in `str.abl`.
+    pub name: Option<String>,
+    pub name_id: Option<i64>,
+    pub description_id: Option<i64>,
+    /// An icon file in `/resources/gfx/icons/`, without `.dds`.
+    pub icon: Option<String>,
+    /// `cbtBuffType_*`: [`BUFF_POSITIVE`], [`BUFF_NEGATIVE`] or other.
+    pub buff_type: Option<i64>,
+    pub hidden: bool,
+    pub passive: bool,
+    pub duration_ms: Option<i64>,
+    pub tick_ms: Option<i64>,
+    pub max_stacks: Option<i64>,
+    /// Initial and maximum charges (`SetCharges`).
+    pub charges: Option<(i64, i64)>,
+    pub subs: Vec<SubEffect>,
+}
+
+impl EffectRecord {
+    /// Whether the effect lasts (a buff, a debuff or an over-time effect)
+    /// rather than acting once.
+    pub fn lasts(&self) -> bool {
+        self.duration_ms.is_some_and(|ms| ms > 0)
+    }
+
+    /// Every action, with the triggers of the sub-effect that holds it.
+    pub fn actions(&self) -> impl Iterator<Item = (&SubEffect, &Action)> {
+        self.subs
+            .iter()
+            .flat_map(|s| s.actions.iter().map(move |a| (s, a)))
+    }
+}
+
+fn field(fields: &[Field], id: u64) -> Option<&Value> {
+    fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn int_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(x) | Value::Enum(x) | Value::Time(x) => Some(*x),
+        _ => None,
+    }
+}
+
+fn param<'a>(fields: &'a [Field], map: u64, key: i64) -> Option<&'a Value> {
+    match field(fields, map) {
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .find_map(|(k, v)| (int_of(k) == Some(key)).then_some(v)),
+        _ => None,
+    }
+}
+
+fn objects(v: Option<&Value>) -> Vec<&[Field]> {
+    match v {
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(|x| match x {
+                Value::Object(f) => Some(f.as_slice()),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// The enum values of every `name` field in `fields`, in order.
+fn names_in(fields: &[Field], name: u64) -> Vec<i64> {
+    fields
+        .iter()
+        .filter(|f| f.id == name)
+        .filter_map(|f| int_of(&f.value))
+        .collect()
+}
+
+/// The condition names in a sub-effect's conditions map, nested ones too.
+fn condition_names(v: &Value, out: &mut Vec<i64>) {
+    match v {
+        Value::Object(f) => {
+            out.extend(names_in(f, CONDITION_NAME));
+            for x in f {
+                if x.id != CONDITION_NAME {
+                    condition_names(&x.value, out);
+                }
+            }
+        }
+        Value::List(items) => items.iter().for_each(|x| condition_names(x, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, x)| condition_names(x, out)),
+        _ => {}
+    }
+}
+
+fn sub_effect(f: &[Field]) -> SubEffect {
+    let mut s = SubEffect::default();
+    let mut conds = vec![];
+    if let Some(v) = field(f, CONDITIONS) {
+        condition_names(v, &mut conds);
+    }
+    s.conditions = conds;
+    s.triggers = list_names(f, known::EFF_TRIGGERS, known::EFF_TRIGGER_NAME);
+    s.filters = list_names(f, known::EFF_TARGET_FILTERS, known::EFF_TARGET_FILTER_NAME);
+    if let Some(v) = field(f, known::ACTIONS) {
+        let holder = [Field {
+            id: 0,
+            kind: 0,
+            value: v.clone(),
+        }];
+        s.actions = known::actions(&holder);
+    }
+    s
+}
+
+/// The names in a list of named entries (triggers, filters), however the
+/// decoder laid the list out.
+fn list_names(f: &[Field], list: u64, name: u64) -> Vec<i64> {
+    let mut out = vec![];
+    if let Some(v) = field(f, list) {
+        collect_names(v, name, &mut out);
+    }
+    out
+}
+
+fn collect_names(v: &Value, name: u64, out: &mut Vec<i64>) {
+    match v {
+        Value::Object(f) => {
+            for x in f {
+                if x.id == name {
+                    out.extend(int_of(&x.value));
+                } else {
+                    collect_names(&x.value, name, out);
+                }
+            }
+        }
+        Value::List(items) => items.iter().for_each(|x| collect_names(x, name, out)),
+        _ => {}
+    }
+}
+
+/// Reads an effect record's initializers and sub-effects.
+pub fn record(fields: &[Field]) -> EffectRecord {
+    let mut r = EffectRecord {
+        name_id: field(fields, 0x4000_000d_7af8_a259).and_then(int_of),
+        description_id: field(fields, 0x4000_000d_7af8_a25a).and_then(int_of),
+        ..EffectRecord::default()
+    };
+    for sub in objects(field(fields, SUB_EFFECTS)) {
+        for init in objects(field(sub, INITIALIZERS)) {
+            let Some(kind) = field(init, INITIALIZER_NAME).and_then(int_of) else {
+                continue;
+            };
+            let int = |key| param(init, known::INT_PARAMS, key).and_then(int_of);
+            let time = |key| param(init, TIME_PARAMS, key).and_then(int_of);
+            let flag = |key| matches!(param(init, BOOL_PARAMS, key), Some(Value::Bool(true)));
+            let text = |key| match param(init, known::STRING_PARAMS, key) {
+                Some(Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+            match kind {
+                INIT_SET_TYPE => r.buff_type = int(P_BUFF_TYPE).or(r.buff_type),
+                INIT_SET_HIDDEN => r.hidden |= flag(P_IS_HIDDEN),
+                INIT_SET_PASSIVE => r.passive |= flag(P_IS_PASSIVE),
+                INIT_SET_DURATION => {
+                    r.duration_ms = time(P_DURATION).or(r.duration_ms);
+                    r.hidden |= flag(P_IS_HIDDEN);
+                }
+                INIT_SET_STACK_LIMIT => r.max_stacks = int(P_MAX_STACK_COUNT).or(r.max_stacks),
+                INIT_SET_TICK_RATE => r.tick_ms = time(P_INTERVAL).or(r.tick_ms),
+                INIT_SET_NAME => {
+                    r.name = text(54).map(|s| strip_text(&s)).or(r.name);
+                    r.name_id = r.name_id.or(int(P_STRING_ID));
+                }
+                INIT_SET_DESCRIPTION => {
+                    r.description_id = r.description_id.or(int(P_STRING_ID));
+                }
+                INIT_SET_ICON => r.icon = text(P_ICON).or(r.icon.take()),
+                INIT_SET_CHARGES => {
+                    r.charges = Some((
+                        int(P_INITIAL_CHARGES).unwrap_or(0),
+                        int(P_MAX_CHARGES).unwrap_or(0),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        r.subs.push(sub_effect(sub));
+    }
+    r
+}
+
+/// The designers' `<text>…</text>` markup around a name, taken off.
+fn strip_text(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix("<text>").unwrap_or(s);
+    let s = s.split("</text>").next().unwrap_or(s);
+    s.trim().to_string()
+}
+
+/// The effect number (`/<level>/<n>`) a record's name ends in.
+pub fn number_of(name: &str) -> Option<i64> {
+    name.rsplit('/').next()?.parse().ok()
+}
+
+/// An effect another effect calls (`effAction_CallEffect`): which effect
+/// number of the same ability, and whether it goes to the caster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    pub effect: i64,
+    pub to_caster: bool,
+}
+
+impl Call {
+    pub fn of(sub: &SubEffect, action: &Action) -> Option<Call> {
+        if action.kind != known::ACTION_CALL_EFFECT {
+            return None;
+        }
+        let effect = action.int(P_EFFECT_NUMBER)?;
+        let to_caster = action.int(P_TO_ACTOR) == Some(ACTOR_CASTER)
+            || (action.int(P_TO_ACTOR).is_none() && sub.filters.contains(&FILTER_CASTER));
+        Some(Call { effect, to_caster })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(id: u64, value: Value) -> Field {
+        Field { id, kind: 0, value }
+    }
+
+    fn map(entries: Vec<(i64, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::Enum(k), v))
+                .collect(),
+        )
+    }
+
+    /// One initializer, as the decoder lays it out: its fields flat in the
+    /// initializer list.
+    fn init(kind: i64, maps: Vec<(u64, Value)>) -> Vec<Value> {
+        let mut fields = vec![f(INITIALIZER_NAME, Value::Enum(kind))];
+        for (id, v) in maps {
+            fields.push(f(id, v));
+        }
+        vec![Value::Object(fields)]
+    }
+
+    fn trauma() -> Vec<Field> {
+        let mut inits = vec![];
+        inits.extend(init(
+            INIT_SET_NAME,
+            vec![
+                (
+                    known::STRING_PARAMS,
+                    map(vec![(54, Value::Str("<text>Trauma</text>".into()))]),
+                ),
+                (known::INT_PARAMS, map(vec![(P_STRING_ID, Value::Int(77))])),
+            ],
+        ));
+        inits.extend(init(
+            INIT_SET_ICON,
+            vec![(
+                known::STRING_PARAMS,
+                map(vec![(P_ICON, Value::Str("trauma".into()))]),
+            )],
+        ));
+        inits.extend(init(
+            INIT_SET_DURATION,
+            vec![(TIME_PARAMS, map(vec![(P_DURATION, Value::Time(6000))]))],
+        ));
+        inits.extend(init(
+            INIT_SET_STACK_LIMIT,
+            vec![(
+                known::INT_PARAMS,
+                map(vec![(P_MAX_STACK_COUNT, Value::Int(1))]),
+            )],
+        ));
+        inits.extend(init(
+            INIT_SET_TYPE,
+            vec![(known::INT_PARAMS, map(vec![(P_BUFF_TYPE, Value::Int(3))]))],
+        ));
+        let stat = Value::Object(vec![
+            f(known::ACTION_TYPE, Value::Enum(known::ACTION_STAT_MODIFIER)),
+            f(
+                known::INT_PARAMS,
+                map(vec![(known::PARAM_STAT_ID, Value::Int(44))]),
+            ),
+            f(
+                known::FLOAT_PARAMS,
+                map(vec![(known::PARAM_AMOUNT, Value::Float(-0.2))]),
+            ),
+        ]);
+        let subs = vec![
+            // Sub-effect 0: the initializers.
+            Value::Object(vec![
+                f(known::ACTIONS, Value::List(vec![])),
+                f(INITIALIZERS, Value::List(inits)),
+            ]),
+            // Sub-effect 1: the stat modifier, on apply.
+            Value::Object(vec![
+                f(known::ACTIONS, Value::List(vec![stat])),
+                f(
+                    known::EFF_TRIGGERS,
+                    Value::List(vec![Value::Object(vec![f(
+                        known::EFF_TRIGGER_NAME,
+                        Value::Enum(TRIGGER_ON_APPLY),
+                    )])]),
+                ),
+            ]),
+        ];
+        vec![f(SUB_EFFECTS, Value::List(subs))]
+    }
+
+    #[test]
+    fn reads_a_debuffs_initializers_and_its_stat_modifier() {
+        let r = record(&trauma());
+        assert_eq!(r.name.as_deref(), Some("Trauma"));
+        assert_eq!(r.name_id, Some(77));
+        assert_eq!(r.icon.as_deref(), Some("trauma"));
+        assert_eq!(r.duration_ms, Some(6000));
+        assert_eq!(r.max_stacks, Some(1));
+        assert_eq!(r.buff_type, Some(BUFF_NEGATIVE));
+        assert!(r.lasts());
+        assert_eq!(r.subs.len(), 2);
+        assert_eq!(r.subs[1].triggers, vec![TRIGGER_ON_APPLY]);
+        let (_, stat) = r.actions().next().unwrap();
+        assert_eq!(stat.int(known::PARAM_STAT_ID), Some(44));
+        assert_eq!(stat.float(known::PARAM_AMOUNT), Some(-0.2));
+    }
+
+    #[test]
+    fn a_call_names_its_effect_and_whom_it_goes_to() {
+        let call = Action {
+            kind: known::ACTION_CALL_EFFECT,
+            ints: vec![(P_EFFECT_NUMBER, 2), (P_TO_ACTOR, ACTOR_TARGET)],
+            ..Action::default()
+        };
+        let sub = SubEffect::default();
+        assert_eq!(
+            Call::of(&sub, &call),
+            Some(Call {
+                effect: 2,
+                to_caster: false
+            })
+        );
+        assert_eq!(number_of("abl.jedi_knight.slash/15/2"), Some(2));
+    }
+}
