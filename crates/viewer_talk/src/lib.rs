@@ -237,6 +237,24 @@ pub fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
 }
 
 /// Open an NPC conversation reusing an already-opened install and prototype catalog.
+/// The step `OPENHERO_QUEST_STEP` puts every quest a conversation checks at,
+/// for a demo run with no character of its own (talking to C2-N2 on the
+/// ship plays his full introduction). A story run (`OPENHERO_STORY`) or a
+/// saved character (`OPENHERO_TOON`) keeps its own log: the defaults' step
+/// would hand out every mission a conversation merely asks about (the
+/// Bounty Hunter's Braden grants The Last Flight and Mako Big Chief, both at
+/// their empty first step) and put held ones back to step 1.
+pub fn quest_step_override() -> Option<i64> {
+    if viewer::run_env::var("OPENHERO_STORY").is_ok()
+        || viewer::run_env::var("OPENHERO_TOON").is_ok()
+    {
+        return None;
+    }
+    viewer::run_env::var("OPENHERO_QUEST_STEP")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
 pub fn open_npc_conversation_with(
     game: &mut Game,
     npc: &str,
@@ -303,13 +321,7 @@ pub fn open_conversation_with(
         }
     }
     let checked = viewer::talk::quests_checked(&c);
-    // A story run (`OPENHERO_STORY`) keeps its own log: the defaults' quest
-    // step would put its first mission back to step 1.
-    if let Some(step) = viewer::run_env::var("OPENHERO_QUEST_STEP")
-        .ok()
-        .filter(|_| viewer::run_env::var("OPENHERO_STORY").is_err())
-        .and_then(|v| v.parse().ok())
-    {
+    if let Some(step) = quest_step_override() {
         for q in &checked {
             game.world.quests.take(*q);
             game.world.quests.set_step(*q, step);

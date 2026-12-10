@@ -1581,6 +1581,31 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `next`: Space in a conversation: the line playing ends, and a
+        // wheel waiting takes its first reply (stories played through in
+        // tests). Nothing happens outside a conversation.
+        "next" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && !t.walk.ended()
+            {
+                if t.walk.is_choice_for(&t.class, t.female) {
+                    if t.wheel_visible() {
+                        t.walk.pick_for(&t.class, t.female, 0);
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                        t.selected = 0;
+                    } else if let Some(director) = t.director.as_mut() {
+                        let _ = director.skip_to_end();
+                    }
+                } else {
+                    t.walk.pick_for(&t.class, t.female, 0);
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                }
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
         // `press:L`: a HUD window's key, as if pressed: L (mission log),
         // C (character sheet), B (inventory) or M (map); also the defeat
         // window's H (revive here), Enter and Space (medical center).
