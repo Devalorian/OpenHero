@@ -931,6 +931,21 @@ pub fn definition(
             share: (action.standard_health_min, action.standard_health_max),
         });
     }
+    // A bolt or a thrown saber flies to its target (`InvokeProjectile`).
+    def.travel = crate::auras::travel(a);
+    // Charges, when it holds more than one; a single charge is its cooldown.
+    if let Some(max) = a.numbers.charges_max.filter(|m| *m > 1) {
+        let recharge = a
+            .numbers
+            .charge_recharge_seconds
+            .filter(|s| *s > 0)
+            .map_or(def.cooldown, |s| s as u64 * 1_000);
+        def.charges = Some((
+            a.numbers.charges_initial.unwrap_or(0).clamp(0, max) as u32,
+            max as u32,
+            recharge,
+        ));
+    }
     Ok(def)
 }
 

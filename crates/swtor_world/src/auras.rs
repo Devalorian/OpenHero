@@ -10,15 +10,21 @@
 //! on the moment (alive, enemy, in range, resolve, the hit landing) are
 //! left to the sim, which applies an aura only when the strike lands and
 //! checks resolve itself. The ones that depend on the character's build
-//! (a skill-tree ability, a discipline, a charge count, a random proc) read
-//! false here: a character with only its trained abilities, as the player
-//! is. `Else` reads as the opposite of the sub-effect before it.
+//! (a skill-tree ability, a talent, the discipline, a `cnd.*` conditional)
+//! are judged against the character's `known` set, which holds its trained
+//! abilities and talents, its discipline's `dis.*` id and the conditionals
+//! it passes. The target's rank (`IfToughness`) is judged when the aura
+//! goes on (`AuraDef::requires`). `Else` reads as the opposite of the
+//! sub-effect before it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fmt_swtor::gom::effect::{self, Call, EffectRecord, SubEffect};
 use fmt_swtor::gom::known;
-use sim::aura::{Absorb, AuraDef, AuraTick, AuraUse, Check, Deed, On, Reaction, Stat, Whom};
+use sim::aura::{
+    Absorb, AuraDef, AuraTick, AuraUse, Check, CondChange, Conditional, Deed, On, Reaction,
+    Redirect, Reflect, Stat, Whom,
+};
 use sim::resolve::{Attack, DamageType};
 
 use crate::abilities::Ability;
@@ -30,6 +36,14 @@ pub fn holds(c: &effect::Condition, known: &BTreeSet<u64>) -> bool {
     use effect::*;
     if c.kind == COND_HAS_ABILITY {
         return c.ability.is_some_and(|id| known.contains(&id)) != c.negated;
+    }
+    // The character's discipline (`dis.*`), and the `cnd.*` conditionals it
+    // passes, are in `known` (`arsenal::player_kit`).
+    if c.kind == COND_IS_DISCIPLINE {
+        return c.disciplines.iter().any(|d| known.contains(d)) != c.negated;
+    }
+    if c.kind == COND_PASSES_CONDITIONAL {
+        return c.conditional.is_some_and(|id| known.contains(&id)) != c.negated;
     }
     match c.kind {
         COND_IF_CALLED_BY_EFFECT
@@ -45,7 +59,9 @@ pub fn holds(c: &effect::Condition, known: &BTreeSet<u64>) -> bool {
         | COND_IF_PRIMARY_TARGET
         | COND_IS_NOT_IN_COVER
         | COND_NOT_HAS_EFFECT
-        | COND_IS_NOT_DUAL_WIELDING => true,
+        | COND_IS_NOT_DUAL_WIELDING
+        // The target's rank: judged when the aura goes on.
+        | COND_IF_TOUGHNESS => true,
         // ImmuneByResolve: the sim checks resolve when the aura lands.
         79 => true,
         _ => false,
@@ -69,6 +85,40 @@ pub fn runs(subs: &[SubEffect], known: &BTreeSet<u64>) -> Vec<bool> {
         previous = ok;
     }
     out
+}
+
+/// The rank checks (`IfToughness`) among a sub-effect's conditions, as the
+/// sim judges them on `who`.
+pub fn toughness_checks(s: &SubEffect, who: Whom) -> Vec<Check> {
+    s.checks
+        .iter()
+        .filter(|c| c.kind == effect::COND_IF_TOUGHNESS)
+        .filter_map(|c| {
+            Some(Check::Toughness {
+                who,
+                cmp: c.comparison?.clamp(0, 255) as u8,
+                value: c.toughness?.clamp(0, 255) as u8,
+                negated: c.negated,
+            })
+        })
+        .collect()
+}
+
+/// The record's gate (its first sub-effect when that holds no actions).
+fn gate_sub(r: &EffectRecord) -> Option<&SubEffect> {
+    r.subs.first().filter(|s| s.actions.is_empty())
+}
+
+/// Whom a sub-effect's target filters send its deeds to among a group: the
+/// user's companion (`Companion`), its master (`Master`), or its party
+/// (`PartyMembers`, `RaidMembers`).
+pub fn group_of(filters: &[i64]) -> Option<Whom> {
+    filters.iter().find_map(|f| match *f {
+        effect::FILTER_COMPANION => Some(Whom::Companion),
+        effect::FILTER_MASTER => Some(Whom::Master),
+        effect::FILTER_PARTY | effect::FILTER_RAID => Some(Whom::Group),
+        _ => None,
+    })
 }
 
 /// Whether a record runs at all: its first sub-effect, when it holds no
@@ -96,6 +146,9 @@ fn immediate(triggers: &[i64]) -> bool {
 pub struct Plan {
     /// Index into `Ability::effect_records`, and whether it goes on the user.
     pub auras: Vec<(usize, bool)>,
+    /// The auras among `auras` that go to the user's group, companion or
+    /// master instead (their call's target filter).
+    pub whoms: Vec<(usize, Whom)>,
     /// The target's cast is interrupted, locked for this long.
     pub interrupt_ms: Option<u64>,
     /// Some record stuns, roots or slows: the auras carry it.
@@ -136,10 +189,49 @@ pub fn plan(a: &Ability) -> Plan {
     let mut seen = BTreeSet::new();
     for (i, (n, _, _)) in records.iter().enumerate() {
         if *n >= 1 && !called.contains(n) {
-            walk.visit(i, None, 0, &mut seen, &mut out);
+            walk.visit(i, None, None, 0, &mut seen, &mut out);
         }
     }
     out
+}
+
+/// A record that holds on while its ability's effect is up rather than for
+/// a time: a passive record (`SetPassive`, no duration, no tick) of an
+/// ability that is used, which changes its wearer's stats or turns damage
+/// aside. Guard's protection on its ally and its mark on the guardian
+/// are such records; they hold until taken off.
+pub fn holds_on(r: &EffectRecord) -> bool {
+    r.passive
+        && !r.lasts()
+        && r.tick_ms.is_none()
+        && r.actions().any(|(s, x)| {
+            s.triggers.is_empty()
+                && matches!(
+                    x.kind,
+                    known::ACTION_STAT_MODIFIER | effect::ACTION_REDIRECT_DAMAGE
+                )
+        })
+}
+
+/// How an ability's strike flies (`effAction_InvokeProjectile`): in a set
+/// time (`TimedProjectile`, `TravelTime`) or at its speed (`TravelSpeed`,
+/// in units of 10 m a second, as ranges are).
+pub fn travel(a: &Ability) -> Option<sim::Travel> {
+    let x = a
+        .effect_records
+        .iter()
+        .flat_map(|(_, _, r)| r.actions())
+        .map(|(_, x)| x)
+        .find(|x| x.kind == effect::ACTION_INVOKE_PROJECTILE)?;
+    if x.flag(effect::P_TIMED_PROJECTILE) {
+        let ms = x.int(effect::P_TRAVEL_TIME).unwrap_or(0).max(0) as u64;
+        return (ms > 0).then_some(sim::Travel { ms, cm_per_s: 0 });
+    }
+    let speed = x.float(effect::P_TRAVEL_SPEED).unwrap_or(0.0);
+    (speed > 0.0).then(|| sim::Travel {
+        ms: 0,
+        cm_per_s: (speed * 1_000.0).round() as i64,
+    })
 }
 
 struct Walk<'a> {
@@ -171,6 +263,7 @@ impl Walk<'_> {
         &self,
         i: usize,
         to_caster: Option<bool>,
+        group: Option<Whom>,
         depth: u32,
         seen: &mut BTreeSet<usize>,
         out: &mut Plan,
@@ -179,9 +272,19 @@ impl Walk<'_> {
         if depth > 4 || !gate(r, self.known) {
             return;
         }
-        if r.lasts() {
+        // A protection that holds until taken off goes on the caster when
+        // its record says so, otherwise on the friend it is used on.
+        let caster_mark = holds_on(r)
+            && r.subs
+                .first()
+                .is_some_and(|s| s.filters.contains(&effect::FILTER_CASTER));
+        if r.lasts() || holds_on(r) {
             if seen.insert(i) {
-                out.auras.push((i, self.on_self(r, to_caster)));
+                let on_self = caster_mark || self.on_self(r, to_caster);
+                out.auras.push((i, on_self));
+                if let Some(w) = group {
+                    out.whoms.push((i, w));
+                }
             }
             return;
         }
@@ -193,7 +296,8 @@ impl Walk<'_> {
                 if let Some(c) = Call::of(s, action)
                     && let Some(&j) = self.by_number.get(&c.effect)
                 {
-                    self.visit(j, Some(c.to_caster), depth + 1, seen, out);
+                    let group = group_of(&s.filters).or(group);
+                    self.visit(j, Some(c.to_caster), group, depth + 1, seen, out);
                 }
                 if action.kind == known::ACTION_ABILITY_INTERRUPT {
                     out.interrupt_ms = Some(crate::arsenal::INTERRUPT_LOCK_MS);
@@ -253,6 +357,34 @@ pub fn meta_of(action: &known::Action) -> Option<sim::aura::MetaMod> {
         tags: action.tags.clone(),
         stat,
         value,
+    })
+}
+
+/// How far a guardian may be from its ally for Guard to take its share, cm:
+/// the 1.6 (16 m) of its records' range checks.
+pub const GUARD_RANGE_CM: i32 = 1_600;
+
+/// A conditional stat change (`ApplyConditionalStatMod`,
+/// `ApplyConditionalMetaStatMod`): the stat, its amount, the tag the other
+/// side (`Actor` 3) or the wearer (2) must carry, and whether that tag must
+/// be the wearer's own.
+pub fn conditional_of(action: &known::Action) -> Option<Conditional> {
+    let tag = action.int(effect::P_CONDITIONAL_TAG).filter(|t| *t != 0)?;
+    let change = if action.kind == effect::ACTION_CONDITIONAL_META {
+        CondChange::Meta(meta_of(action)?)
+    } else {
+        let amount = action
+            .float(effect::P_AMOUNT_MAX)
+            .filter(|v| *v != 0.0)
+            .or(action.float(effect::P_AMOUNT_MIN))?;
+        let stat = stat_of(action.int(known::PARAM_STAT_ID)?)?;
+        CondChange::Stat(stat, per_mille(amount))
+    };
+    Some(Conditional {
+        tag,
+        own: action.flag(effect::P_CONDITIONAL_OWN),
+        on_wearer: action.int(effect::P_ACTOR) == Some(effect::ACTOR_CASTER),
+        change,
     })
 }
 
@@ -340,6 +472,9 @@ const MAX_CALL_DEPTH: u32 = 4;
 /// The sim's moment for a trigger (`effTrigger_*`) that is a reaction.
 fn on_of(trigger: i64) -> Option<On> {
     Some(match trigger {
+        8 => On::EffectReceived,
+        31 => On::PreDeath,
+        23 => On::Moved,
         10 => On::DamageDealt,
         4 => On::DamageTaken,
         32 => On::HealingDealt,
@@ -362,6 +497,8 @@ fn on_of(trigger: i64) -> Option<On> {
 fn whom_of(filters: &[i64], otherwise: Whom) -> Whom {
     if filters.iter().any(|f| matches!(*f, 10 | 19 | 20)) {
         Whom::Other
+    } else if let Some(w) = group_of(filters) {
+        w
     } else if filters.contains(&effect::FILTER_CASTER) {
         Whom::Source
     } else {
@@ -425,6 +562,30 @@ impl Build<'_> {
                     who,
                     per_mille: c.per_mille?,
                 }),
+                // HasSpecifiedResourceAmount: Focus, Force or energy.
+                78 => out.push(Check::Resource {
+                    who,
+                    cmp: c.comparison.unwrap_or(6).clamp(0, 255) as u8,
+                    amount: (c.amount? * 100.0).round() as i64,
+                }),
+                // IsTargetCaster, IsPartyMember.
+                74 => out.push(Check::IsSource {
+                    who: whom_of(&s.filters, Whom::Wearer),
+                    negated: c.negated,
+                }),
+                8 => out.push(Check::InGroup {
+                    who: whom_of(&s.filters, Whom::Other),
+                    negated: c.negated,
+                }),
+                COND_IF_TOUGHNESS => out.push(Check::Toughness {
+                    who: match c.actor {
+                        Some(ACTOR_CASTER) => Whom::Source,
+                        _ => whom_of(&s.filters, Whom::Other),
+                    },
+                    cmp: c.comparison?.clamp(0, 255) as u8,
+                    value: c.toughness?.clamp(0, 255) as u8,
+                    negated: c.negated,
+                }),
                 _ if holds(c, &self.a.known_abilities) => {}
                 _ => return None,
             }
@@ -434,6 +595,29 @@ impl Build<'_> {
 
     /// What a sub-effect's actions do, each with whom it goes to.
     fn deeds(&self, s: &SubEffect, to: Whom, depth: u32, out: &mut Vec<(Whom, Deed)>) {
+        let from = out.len();
+        self.deeds_of(s, to, depth, out);
+        // The records change an ability's cooldown and its recharge by the
+        // same amount side by side (Threatening Focus); the sim keeps one
+        // timer for both, so the pair moves it once.
+        let moved: Vec<(play::AbilityId, i64)> = out[from..]
+            .iter()
+            .filter_map(|(_, d)| match d {
+                Deed::Cooldown(a, Some(ms)) => Some((*a, *ms)),
+                _ => None,
+            })
+            .collect();
+        let mut i = from;
+        while i < out.len() {
+            if matches!(&out[i].1, Deed::Recharge(a, ms) if moved.contains(&(*a, *ms))) {
+                out.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn deeds_of(&self, s: &SubEffect, to: Whom, depth: u32, out: &mut Vec<(Whom, Deed)>) {
         let (key, level) = (
             self.keys.key(self.caster.attacker),
             crate::combat::read_level(self.a, self.caster.level),
@@ -497,7 +681,8 @@ impl Build<'_> {
                         ));
                     }
                 }
-                // ModifyCooldown: seconds off (or on) a named ability's.
+                // ModifyCooldown: seconds off (or on) a named ability's, or a
+                // share of what is left (-1 finishes it).
                 112 => {
                     let amount = action
                         .float(effect::P_META_AMOUNT)
@@ -509,21 +694,115 @@ impl Build<'_> {
                         && let Some(ability) = self.spec(id as u64)
                         && amount != 0.0
                     {
-                        // A share of what is left: all of it (-1) finishes
-                        // it; seconds otherwise.
-                        let by = if percent {
-                            (amount <= -1.0).then_some(None)
-                        } else {
-                            Some(Some((amount * 1000.0).round() as i64))
+                        out.push((
+                            Whom::Source,
+                            if percent && amount <= -1.0 {
+                                Deed::Cooldown(ability, None)
+                            } else if percent {
+                                Deed::CooldownShare(ability, per_mille(amount))
+                            } else {
+                                Deed::Cooldown(ability, Some((amount * 1000.0).round() as i64))
+                            },
+                        ));
+                    }
+                }
+                // ResetTimer: the aura starts its whole time again.
+                effect::ACTION_RESET_TIMER => out.push((to, Deed::ResetTimer)),
+                // AbilityCancel: the cast or channel stops.
+                effect::ACTION_ABILITY_CANCEL => out.push((to, Deed::CancelCast)),
+                // ExecuteAbility: the named ability goes off on the target.
+                effect::ACTION_EXECUTE_ABILITY => {
+                    if let Some(id) = action.int(effect::P_ABILITY_SPEC)
+                        && let Some(ability) = self.a.ability_ids.get(&(id as u64)).copied()
+                    {
+                        let whom = match action.int(effect::P_TO_ACTOR) {
+                            Some(effect::ACTOR_CASTER) => Whom::Source,
+                            _ => to,
                         };
-                        if let Some(by) = by {
-                            out.push((Whom::Source, Deed::Cooldown(ability, by)));
-                        }
+                        out.push((whom, Deed::Execute(ability)));
+                    }
+                }
+                // ModifyAbilityCharges, ModifyRechargeTime: on the user's
+                // named ability.
+                effect::ACTION_MODIFY_ABILITY_CHARGES => {
+                    let n = action
+                        .float(effect::P_AMOUNT_MAX)
+                        .or(action.float(effect::P_AMOUNT_MIN))
+                        .unwrap_or(0.0)
+                        .round() as i32;
+                    if let Some(id) = action.int(effect::P_ABILITY_SPEC)
+                        && let Some(ability) = self.spec(id as u64)
+                        && n != 0
+                    {
+                        out.push((Whom::Source, Deed::AbilityCharges(ability, n)));
+                    }
+                }
+                effect::ACTION_MODIFY_RECHARGE_TIME => {
+                    let s = action.float(effect::P_META_AMOUNT).unwrap_or(0.0);
+                    if let Some(id) = action.int(effect::P_ABILITY_SPEC)
+                        && let Some(ability) = self.spec(id as u64)
+                        && s != 0.0
+                        && !action.flag(effect::P_IS_PERCENTAGE)
+                    {
+                        out.push((
+                            Whom::Source,
+                            Deed::Recharge(ability, (s * 1000.0).round() as i64),
+                        ));
+                    }
+                }
+                // ModifyActiveDuration: the tagged auras last longer.
+                effect::ACTION_MODIFY_ACTIVE_DURATION => {
+                    let ms = action.int(effect::P_DURATION).unwrap_or(0);
+                    if ms != 0 && !action.tags.is_empty() {
+                        let whom = match action.int(effect::P_ACTOR) {
+                            Some(effect::ACTOR_CASTER) => Whom::Source,
+                            _ => to,
+                        };
+                        out.push((
+                            whom,
+                            Deed::Extend {
+                                tags: action.tags.clone(),
+                                ms,
+                            },
+                        ));
                     }
                 }
                 known::ACTION_HEAL => {
                     if let Some(p) = action.float(known::PARAM_MULTIPLIER).filter(|p| *p > 0.0) {
                         out.push((to, Deed::Heal(per_mille(p))));
+                    }
+                }
+                // Cooldown: a named ability's cooldown starts (`TimerSpec`,
+                // `Duration`), on the user.
+                37 => {
+                    let ms = action.int(effect::P_DURATION).unwrap_or(0);
+                    if let Some(id) = action.int(100)
+                        && let Some(ability) = self.spec(id as u64)
+                        && ms > 0
+                    {
+                        out.push((
+                            Whom::Source,
+                            Deed::StartCooldown {
+                                ability,
+                                ms: ms as u64,
+                                paced: !action.flag(177),
+                            },
+                        ));
+                    }
+                }
+                // SpendForce, SpendEnergy: resource taken (`Amount`).
+                49 | 74 => {
+                    let amount = action.float(effect::P_META_AMOUNT).unwrap_or(0.0);
+                    if amount > 0.0 {
+                        out.push((to, Deed::Resource(-(amount * 100.0).round() as i64)));
+                    }
+                }
+                // SpendHealth: a share of current or maximum health.
+                52 => {
+                    let of_current = per_mille(action.float(107).unwrap_or(0.0));
+                    let of_max = per_mille(action.float(108).unwrap_or(0.0));
+                    if of_current > 0 || of_max > 0 {
+                        out.push((to, Deed::SpendHealth { of_current, of_max }));
                     }
                 }
                 // RestoreActionPoints, RestoreForce, RestoreEnergy.
@@ -621,6 +900,16 @@ impl Build<'_> {
                     _ => on,
                 };
                 if let Some(t) = info {
+                    if on == On::EffectReceived {
+                        if t.tags.is_empty() {
+                            continue;
+                        }
+                        checks.push(Check::Received {
+                            tags: t.tags.clone(),
+                            from_source: t.actor == Some(effect::ACTOR_CASTER),
+                            refreshes: t.refreshes,
+                        });
+                    }
                     if t.on_critical {
                         checks.push(Check::Critical);
                     }
@@ -682,6 +971,13 @@ impl Build<'_> {
             .filter_map(|id| self.a.ability_ids.get(id).map(|a| (*a, threshold)))
             .collect();
         def.reactions = self.reactions(r, depth);
+        // The record's gate on the wearer's rank, judged as it goes on.
+        if let Some(g) = gate_sub(r) {
+            def.requires = toughness_checks(g, Whom::Wearer);
+        }
+        if holds_on(r) && !self.passive {
+            def.duration = sim::aura::PERMANENT;
+        }
         if r.hidden && !self.passive {
             for reaction in &mut def.reactions {
                 reaction.deeds.retain(|d| !matches!(d, Deed::Damage(_)));
@@ -727,6 +1023,22 @@ impl Build<'_> {
         for (s, ok) in r.subs.iter().zip(runs(&r.subs, &a.known_abilities)) {
             if !ok {
                 continue;
+            }
+            // A sub-effect gated on the target's rank: a stun or a throw
+            // that only lesser enemies suffer gates the whole aura (it is
+            // the aura); anything else under such a gate is left out.
+            let tough = toughness_checks(s, Whom::Wearer);
+            if !tough.is_empty() && !std::ptr::eq(s, &r.subs[0]) {
+                let control = s.actions.iter().any(|x| {
+                    matches!(
+                        x.kind,
+                        known::ACTION_STUN | effect::ACTION_BALLISTIC_IMPULSE
+                    )
+                });
+                if !control {
+                    continue;
+                }
+                def.requires.extend(tough);
             }
             let on_tick = s.triggers.contains(&effect::TRIGGER_ON_TICK);
             let pre_damage = s.triggers.contains(&12);
@@ -849,6 +1161,47 @@ impl Build<'_> {
                             def.meta.push(m);
                         }
                     }
+                    // Guard: half of what hits the ally goes to the guardian,
+                    // of players' attacks, as its description says, while in
+                    // the 16 m its range check names (`InRange` 1.6).
+                    effect::ACTION_REDIRECT_DAMAGE if immediate(&s.triggers) => {
+                        let share = action.float(effect::P_AMOUNT_PERCENT).unwrap_or(0.0);
+                        if share > 0.0 {
+                            def.redirect = Some(Redirect {
+                                share: (share * 10.0).round() as i32,
+                                players: true,
+                                range: GUARD_RANGE_CM,
+                            });
+                        }
+                    }
+                    // Saber Reflect: attacks of the kinds it lists come back.
+                    effect::ACTION_REFLECT_DAMAGE => {
+                        let share = action.float(effect::P_AMOUNT_PERCENT).unwrap_or(0.0);
+                        let cap_share = action.float(effect::P_STANDARD_HEALTH_MAX).unwrap_or(0.0);
+                        let standard = tables.at(Kind::Damage, key, level).unwrap_or(0) as f32;
+                        if share > 0.0 {
+                            def.reflect = Some(Reflect {
+                                share: per_mille(share),
+                                absorb: action.flag(effect::P_ABSORB_DAMAGE),
+                                melee: action.flag(effect::P_REFLECT_MELEE),
+                                ranged: action.flag(effect::P_REFLECT_RANGED),
+                                force: action.flag(effect::P_REFLECT_FORCE),
+                                tech: action.flag(effect::P_REFLECT_TECH),
+                                cap: if action.flag(effect::P_CAP_DAMAGE) {
+                                    (cap_share * standard * 100.0).round() as i64
+                                } else {
+                                    0
+                                },
+                            });
+                        }
+                    }
+                    effect::ACTION_CONDITIONAL_STAT | effect::ACTION_CONDITIONAL_META
+                        if immediate(&s.triggers) =>
+                    {
+                        if let Some(c) = conditional_of(action) {
+                            def.conditional.push(c);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -859,14 +1212,15 @@ impl Build<'_> {
 
 /// Every aura an ability leaves, ready for `sim::AbilityDef::auras`.
 pub fn uses(a: &Ability, tables: &Tables, keys: &Keys, caster: Caster) -> Vec<AuraUse> {
-    plan(a)
-        .auras
-        .into_iter()
-        .map(|(i, on_self)| {
+    let p = plan(a);
+    p.auras
+        .iter()
+        .map(|&(i, on_self)| {
             let (_, name, r) = &a.effect_records[i];
             AuraUse {
                 aura: aura_def(a, name, r, on_self, tables, keys, caster),
                 on_self,
+                whom: p.whoms.iter().find(|(j, _)| *j == i).map(|(_, w)| *w),
             }
         })
         .collect()
@@ -959,7 +1313,15 @@ pub fn deeds_on_land(
     out.retain(|(_, d)| {
         matches!(
             d,
-            Deed::Remove(_) | Deed::RemoveTagged(_) | Deed::Charges { .. } | Deed::Cooldown(..)
+            Deed::Remove(_)
+                | Deed::RemoveTagged(_)
+                | Deed::Charges { .. }
+                | Deed::Cooldown(..)
+                | Deed::CooldownShare(..)
+                | Deed::AbilityCharges(..)
+                | Deed::Recharge(..)
+                | Deed::Extend { .. }
+                | Deed::Execute(_)
         )
     });
     out
@@ -1059,6 +1421,16 @@ pub fn talent_aura(
                 83 => (MetaStat::Healing, per_mille(amount)),
                 116 | 122 | 133 | 135 => (MetaStat::Critical, per_mille(amount)),
                 114 | 120 | 232 | 233 => (MetaStat::Accuracy, per_mille(amount)),
+                // Seconds: its auras' duration, its cast, its global
+                // cooldown, its procs' internal cooldown.
+                65 => (MetaStat::Duration, (amount * 1000.0).round() as i32),
+                62 => (MetaStat::CastTime, (amount * 1000.0).round() as i32),
+                66 => (MetaStat::Gcd, (amount * 1000.0).round() as i32),
+                229 => (MetaStat::ProcRest, (amount * 1000.0).round() as i32),
+                // A proc's chance, in percent points.
+                228 => (MetaStat::ProcChance, (amount * 10.0).round() as i32),
+                // Reach, in units of 10 m as ranges are: cm.
+                71 => (MetaStat::Range, (amount * 1000.0).round() as i32),
                 other => {
                     unplayed.push(format!("{}: STAT {other} {amount} not played", t.name));
                     continue;
@@ -1390,7 +1762,13 @@ mod tests {
             id: 1,
             name: "tal.test".into(),
             level: 1,
-            modifiers: vec![(70, -1.0, 7), (64, -3.0, 7), (79, 0.3, 7), (229, -3.0, 7)],
+            modifiers: vec![
+                (70, -1.0, 7),
+                (64, -3.0, 7),
+                (79, 0.3, 7),
+                (229, -3.0, 7),
+                (117, 0.15, 7),
+            ],
         }];
         let (aura, unplayed) = talent_aura(&talents, &ids);
         let aura = aura.unwrap();
@@ -1402,8 +1780,234 @@ mod tests {
                 (sim::aura::MetaStat::CostFlat, -100),
                 (sim::aura::MetaStat::Cooldown, -3_000),
                 (sim::aura::MetaStat::Damage, 300),
+                (sim::aura::MetaStat::ProcRest, -3_000),
             ]
         );
         assert_eq!(unplayed.len(), 1);
+    }
+
+    fn bare(name: &str) -> Ability {
+        let mut a = Ability::from_record(
+            name,
+            &Fields {
+                header_ids: vec![],
+                class: 0,
+                fields: vec![],
+            },
+        );
+        a.numbers.max_range_metres = Some(30.0);
+        a.numbers.target_rule = Some(3);
+        a
+    }
+
+    /// Guard: a passive record on the friend (redirect, less damage and
+    /// threat) and one on the guardian, whose discipline line counts only
+    /// in the disciplines it names.
+    #[test]
+    fn guard_holds_on_its_ally_and_marks_its_guardian() {
+        let mut a = bare("abl.test.guard");
+        let protect = EffectRecord {
+            passive: true,
+            buff_type: Some(effect::BUFF_POSITIVE),
+            subs: vec![
+                sub(vec![], vec![]),
+                sub(
+                    vec![],
+                    vec![
+                        action(
+                            effect::ACTION_REDIRECT_DAMAGE,
+                            vec![],
+                            vec![(effect::P_AMOUNT_PERCENT, 50.0)],
+                        ),
+                        action(
+                            known::ACTION_STAT_MODIFIER,
+                            vec![(known::PARAM_STAT_ID, 81)],
+                            vec![(known::PARAM_AMOUNT, -0.25)],
+                        ),
+                    ],
+                ),
+            ],
+            ..EffectRecord::default()
+        };
+        let mut mark_gate = sub(vec![], vec![]);
+        mark_gate.filters = vec![effect::FILTER_CASTER];
+        let mark = EffectRecord {
+            passive: true,
+            subs: vec![
+                mark_gate,
+                sub(
+                    vec![Condition {
+                        kind: effect::COND_IS_DISCIPLINE,
+                        disciplines: vec![42],
+                        ..Condition::default()
+                    }],
+                    vec![action(
+                        known::ACTION_STAT_MODIFIER,
+                        vec![(known::PARAM_STAT_ID, 79)],
+                        vec![(known::PARAM_AMOUNT, -0.5)],
+                    )],
+                ),
+            ],
+            ..EffectRecord::default()
+        };
+        a.effect_records = vec![
+            (1, "abl.test.guard/1/1".into(), protect),
+            (2, "abl.test.guard/1/2".into(), mark),
+        ];
+        assert_eq!(plan(&a).auras, vec![(0, false), (1, true)]);
+        let u = uses(&a, &Tables::default(), &Keys::default(), caster());
+        let r = u[0].aura.redirect.unwrap();
+        assert_eq!((r.share, r.players, r.range), (500, true, GUARD_RANGE_CM));
+        assert!(u[0].aura.permanent());
+        assert_eq!(u[0].aura.stats, vec![(Stat::Threat, -250)]);
+        // Not in a damage discipline: no -50% damage.
+        assert!(u[1].on_self && u[1].aura.stats.is_empty());
+        a.known_abilities = std::sync::Arc::new([42u64].into_iter().collect());
+        let u = uses(&a, &Tables::default(), &Keys::default(), caster());
+        assert_eq!(u[1].aura.stats, vec![(Stat::DamageDone, -500)]);
+    }
+
+    /// Rebuke: refreshed when attacked; Saber Reflect: ranged and Force
+    /// attacks come back; a stun only lesser ranks suffer; a bolt's speed.
+    #[test]
+    fn reset_reflect_rank_gates_and_travel_are_read() {
+        let mut a = bare("abl.test.rebuke");
+        let mut reset = sub(
+            vec![],
+            vec![action(effect::ACTION_RESET_TIMER, vec![], vec![])],
+        );
+        reset.triggers = vec![effect::TRIGGER_ON_DAMAGE_TAKEN];
+        let mut reflect = sub(
+            vec![],
+            vec![Action {
+                kind: effect::ACTION_REFLECT_DAMAGE,
+                floats: vec![(effect::P_AMOUNT_PERCENT, 1.0)],
+                flags: vec![
+                    effect::P_ABSORB_DAMAGE,
+                    effect::P_REFLECT_RANGED,
+                    effect::P_REFLECT_FORCE,
+                ],
+                ..Action::default()
+            }],
+        );
+        reflect.triggers = vec![12];
+        reflect.filters = vec![20];
+        let buff = EffectRecord {
+            duration_ms: Some(6_000),
+            buff_type: Some(effect::BUFF_POSITIVE),
+            subs: vec![sub(vec![], vec![]), reset, reflect],
+            ..EffectRecord::default()
+        };
+        let stun = EffectRecord {
+            duration_ms: Some(4_000),
+            buff_type: Some(effect::BUFF_NEGATIVE),
+            subs: vec![
+                sub(
+                    vec![Condition {
+                        kind: effect::COND_IF_TOUGHNESS,
+                        comparison: Some(5),
+                        toughness: Some(3),
+                        ..Condition::default()
+                    }],
+                    vec![],
+                ),
+                sub(vec![], vec![action(known::ACTION_STUN, vec![], vec![])]),
+            ],
+            ..EffectRecord::default()
+        };
+        let bolt = EffectRecord {
+            subs: vec![sub(
+                vec![],
+                vec![action(
+                    effect::ACTION_INVOKE_PROJECTILE,
+                    vec![],
+                    vec![(effect::P_TRAVEL_SPEED, 6.0)],
+                )],
+            )],
+            ..EffectRecord::default()
+        };
+        a.effect_records = vec![
+            (1, "abl.test.rebuke/1/1".into(), buff),
+            (2, "abl.test.rebuke/1/2".into(), stun),
+            (3, "abl.test.rebuke/1/3".into(), bolt),
+        ];
+        let u = uses(&a, &Tables::default(), &Keys::default(), caster());
+        let rebuke = &u[0].aura;
+        assert!(
+            rebuke
+                .reactions
+                .iter()
+                .any(|r| r.on == On::DamageTaken && r.deeds == vec![Deed::ResetTimer])
+        );
+        let f = rebuke.reflect.unwrap();
+        assert!(f.absorb && f.ranged && f.force && !f.melee && !f.tech);
+        assert_eq!(f.share, 1_000);
+        assert_eq!(
+            u[1].aura.requires,
+            vec![Check::Toughness {
+                who: Whom::Wearer,
+                cmp: 5,
+                value: 3,
+                negated: false
+            }]
+        );
+        assert_eq!(
+            travel(&a),
+            Some(sim::Travel {
+                ms: 0,
+                cm_per_s: 6_000
+            })
+        );
+    }
+
+    /// A cooldown and a recharge change of the same amount side by side
+    /// (Threatening Focus) move the sim's one timer once; a recharge change
+    /// alone (Battlefield Command) still moves it.
+    #[test]
+    fn a_paired_recharge_change_moves_the_timer_once() {
+        let mut a = bare("abl.test.focus");
+        let leap = play::rotation::ability("abl.test.leap");
+        a.ability_ids = std::sync::Arc::new([(900u64, leap)].into_iter().collect());
+        let both = EffectRecord {
+            subs: vec![sub(
+                vec![],
+                vec![
+                    action(
+                        112,
+                        vec![(effect::P_ABILITY_SPEC, 900)],
+                        vec![(effect::P_META_AMOUNT, -5.0)],
+                    ),
+                    action(
+                        effect::ACTION_MODIFY_RECHARGE_TIME,
+                        vec![(effect::P_ABILITY_SPEC, 900)],
+                        vec![(effect::P_META_AMOUNT, -5.0)],
+                    ),
+                ],
+            )],
+            ..EffectRecord::default()
+        };
+        let alone = EffectRecord {
+            subs: vec![sub(
+                vec![],
+                vec![action(
+                    effect::ACTION_MODIFY_RECHARGE_TIME,
+                    vec![(effect::P_ABILITY_SPEC, 900)],
+                    vec![(effect::P_META_AMOUNT, -1.0)],
+                )],
+            )],
+            ..EffectRecord::default()
+        };
+        a.effect_records = vec![
+            (1, "abl.test.focus/1/1".into(), both),
+            (2, "abl.test.focus/1/2".into(), alone),
+        ];
+        let d = deeds_on_land(&a, &Tables::default(), &Keys::default(), caster());
+        assert_eq!(
+            d,
+            vec![
+                (Whom::Source, Deed::Cooldown(leap, Some(-5_000))),
+                (Whom::Source, Deed::Recharge(leap, -1_000)),
+            ]
+        );
     }
 }

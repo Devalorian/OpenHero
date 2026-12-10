@@ -115,6 +115,26 @@ pub enum FxTrigger {
     OnModelFaderReverse,
 }
 
+/// A node's stop trigger. An empty field never fires: the client stores
+/// trigger 0, which no event matches. ([`parse_trigger`] reads an empty start
+/// trigger as `ONFXSTART`.)
+fn parse_stop_trigger(raw: &str) -> FxTrigger {
+    if raw.trim().is_empty() {
+        FxTrigger::Never
+    } else {
+        parse_trigger(raw)
+    }
+}
+
+/// A group's timer type. An empty field is `ONESHOT`, the client's default.
+fn parse_timer_type(raw: &str) -> FxTimerType {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "ONESHOT" => FxTimerType::OneShot,
+        "TICKER" => FxTimerType::Ticker,
+        _ => FxTimerType::NeverFire,
+    }
+}
+
 fn parse_trigger(raw: &str) -> FxTrigger {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("ONFXSTART") {
@@ -224,9 +244,11 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
-    /// `_fxFireRate`, in seconds. The effect graph does not run group timers
-    /// yet; the field is kept so a play-time binding can land on it.
+    /// `_fxFireRate`, in seconds.
     pub fire_rate: f32,
+    /// `_fxTimerType`: what the fire rate does. A `ONESHOT` group stops
+    /// itself when its fire-rate timer fires, and a `TICKER` group ticks.
+    pub timer_type: FxTimerType,
 }
 
 /// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
@@ -898,6 +920,25 @@ pub struct ResolvedLightning {
     pub bloom_boost: f32,
 }
 
+/// What the appearance (one run of an ability's appearance script) that
+/// played an effect waits on before it ends. The client removes an effect
+/// without a master timeout when its appearance ends, and lets an effect with
+/// one run until the timeout. See `docs/FX-PARITY-AUDIT.md`, unknown 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppearanceHold {
+    /// The script is known. When this is `false`, OpenHero's older guessed
+    /// lifetime still applies to the effect.
+    pub known: bool,
+    /// The script plays a caster animation, and the appearance waits for it.
+    pub animation: bool,
+    /// The script launches a projectile, and the appearance waits until
+    /// 1 second after it arrives.
+    pub projectile: bool,
+    /// The script is the `OnApply` appearance of a lasting effect, and the
+    /// appearance is held until that effect is removed.
+    pub buff: bool,
+}
+
 /// Master group timer mode from `_fxMasterGroup._fxTimerType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FxTimerType {
@@ -922,6 +963,14 @@ pub struct ResolvedSound {
     /// The node whose start or stop event this sound waits on (`_fxStartFxName`).
     pub start_fx_name: String,
     pub start_delay: f32,
+    /// `_fxWhenToStop`: the event that ends the sound by posting its stop
+    /// event. A sound with no stop event plays to its own end whatever this
+    /// says.
+    pub when_to_stop: FxTrigger,
+    /// The node whose event `when_to_stop` waits on (`_fxStopFxName`).
+    pub stop_fx_name: String,
+    /// `_fxStopDelay`, in seconds after the stop trigger fires.
+    pub stop_delay: f32,
     pub volume: f32,
     pub is_3d: bool,
     pub sound_size: String,
@@ -945,7 +994,21 @@ pub struct ResolvedFx {
     pub condition_values: Vec<(String, String)>,
     pub display_name: String,
     pub master_name: String,
+    /// The appearance script that played this effect, and what it waits on.
+    pub appearance_script: String,
+    pub appearance_hold: AppearanceHold,
     pub master_timeout: f32,
+    /// The master timeout the effect file gives, before OpenHero's projectile
+    /// guesses change `master_timeout`. The client destroys the effect when
+    /// it passes.
+    pub master_timeout_authored: f32,
+    /// The master's own stop trigger. When it fires, the master stops, and
+    /// the effect is destroyed 5 seconds later unless its timeout is pending.
+    /// `None` when it has none (an empty field never fires).
+    pub master_when_to_stop: Option<FxTrigger>,
+    pub master_stop_fx_name: String,
+    pub master_stop_delay: f32,
+    pub master_stop_tick: u32,
     pub master_timer_type: FxTimerType,
     pub master_fire_rate: f32,
     pub master_control_script: Option<String>,
@@ -1126,7 +1189,7 @@ impl ResolvedFx {
             set += delays(&z.gate, &mut z.start_delay, &mut z.stop_delay);
         }
         for s in &mut self.sounds {
-            set += start_only(&s.gate, &mut s.start_delay);
+            set += delays(&s.gate, &mut s.start_delay, &mut s.stop_delay);
         }
         for d in &mut self.dummies {
             set += delays(&d.gate, &mut d.start_delay, &mut d.stop_delay);
@@ -2460,16 +2523,18 @@ where
         .map(|a| (a.asset_name.as_str(), a))
         .collect();
 
-    let master_timer_type = match xml.master_timer_type.trim().to_ascii_uppercase().as_str() {
-        "ONESHOT" => FxTimerType::OneShot,
-        "TICKER" => FxTimerType::Ticker,
-        _ => FxTimerType::NeverFire,
-    };
+    let master_timer_type = parse_timer_type(&xml.master_timer_type);
     let mut out = ResolvedFx {
         name: fx_name.to_string(),
         display_name: xml.display_name.clone(),
         master_name: xml.master_name.clone(),
         master_timeout: xml.master_timeout,
+        master_timeout_authored: xml.master_timeout,
+        master_when_to_stop: Some(parse_stop_trigger(&xml.master_when_to_stop))
+            .filter(|t| *t != FxTrigger::Never),
+        master_stop_fx_name: xml.master_stop_fx_name.clone(),
+        master_stop_delay: xml.master_stop_delay.max(0.0),
+        master_stop_tick: xml.master_stop_tick,
         master_timer_type,
         master_fire_rate: xml.master_fire_rate,
         master_control_script: (!xml.master_control_script.is_empty())
@@ -2488,13 +2553,14 @@ where
             when_to_start: parse_trigger(&g.when_to_start),
             start_fx_name: g.start_fx_name.clone(),
             start_delay: g.start_delay,
-            when_to_stop: parse_trigger(&g.when_to_stop),
+            when_to_stop: parse_stop_trigger(&g.when_to_stop),
             stop_fx_name: g.stop_fx_name.clone(),
             stop_delay: g.stop_delay,
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
             fire_rate: g.fire_rate,
+            timer_type: parse_timer_type(&g.timer_type),
         });
     }
 
@@ -2597,7 +2663,7 @@ where
         );
         let attach_to_node = internal_attach_node(&e.attach_to);
         let when_to_start = parse_trigger(&e.when_to_start);
-        let when_to_stop = parse_trigger(&e.when_to_stop);
+        let when_to_stop = parse_stop_trigger(&e.when_to_stop);
 
         let emitter_prt = if base_res.is_empty()
             || base_res
@@ -3843,7 +3909,7 @@ where
             attach_to_node: internal_attach_node(&m.attach_to),
             when_to_start,
             start_fx_name: m.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&m.when_to_stop),
+            when_to_stop: parse_stop_trigger(&m.when_to_stop),
             stop_fx_name: m.stop_fx_name.clone(),
             start_delay: m.start_delay,
             stop_delay: m.stop_delay,
@@ -3954,7 +4020,7 @@ where
             attach_to_node: internal_attach_node(&p.attach_to),
             when_to_start,
             start_fx_name: p.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&p.when_to_stop),
+            when_to_stop: parse_stop_trigger(&p.when_to_stop),
             stop_fx_name: p.stop_fx_name.clone(),
             start_delay: p.start_delay,
             stop_delay: p.stop_delay,
@@ -4155,7 +4221,7 @@ where
             attach_to_node: internal_attach_node(&l.attach_to),
             when_to_start,
             start_fx_name: l.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&l.when_to_stop),
+            when_to_stop: parse_stop_trigger(&l.when_to_stop),
             stop_fx_name: l.stop_fx_name.clone(),
             start_delay: l.start_delay,
             stop_delay: l.stop_delay,
@@ -4244,7 +4310,7 @@ where
             dest_bone,
             when_to_start,
             start_fx_name: zap.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&zap.when_to_stop),
+            when_to_stop: parse_stop_trigger(&zap.when_to_stop),
             stop_fx_name: zap.stop_fx_name.clone(),
             start_delay: zap.start_delay,
             stop_delay: zap.stop_delay,
@@ -4455,7 +4521,7 @@ where
             when_to_start,
             start_fx_name: f.start_fx_name.clone(),
             start_delay: f.start_delay,
-            when_to_stop: parse_trigger(&f.when_to_stop),
+            when_to_stop: parse_stop_trigger(&f.when_to_stop),
             stop_fx_name: f.stop_fx_name.clone(),
             stop_delay: f.stop_delay,
             start_tick: f.start_tick,
@@ -4497,6 +4563,16 @@ where
             when_to_start,
             start_fx_name: s.start_fx_name.clone(),
             start_delay: s.start_delay,
+            // `parse_trigger` reads an empty value as `ONFXSTART`, which would
+            // end the sound as it begins. Every sound in the game files names
+            // its stop trigger, so an empty one is taken to mean none.
+            when_to_stop: if s.when_to_stop.trim().is_empty() {
+                FxTrigger::Never
+            } else {
+                parse_trigger(&s.when_to_stop)
+            },
+            stop_fx_name: s.stop_fx_name.clone(),
+            stop_delay: s.stop_delay.max(0.0),
             volume: s.volume.clamp(0.0, 20.0),
             is_3d: s.is_3d,
             sound_size: s.sound_size.clone(),
@@ -4649,7 +4725,7 @@ mod tests {
     fn sound_keeps_its_own_trigger_name_and_delay() {
         let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
             <f name='_fx3DSoundList'>
-                <e><f name='_fxName'>sfx_on</f><f name='_fxResourceName'>Play_a,Stop_a</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>g_On</f><f name='_fxStartDelay'>0:00:00.250</f></e>
+                <e><f name='_fxName'>sfx_on</f><f name='_fxResourceName'>Play_a,Stop_a</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>g_On</f><f name='_fxStartDelay'>0:00:00.250</f><f name='_fxWhenToStop'>ONFXSTART</f><f name='_fxStopFxName'>g_Off</f><f name='_fxStopDelay'>0:00:03.000</f></e>
                 <e><f name='_fxName'>sfx_hit</f><f name='_fxResourceName'>Play_b</f><f name='_fxWhenToStart'>ONTARGETINGCOMPLETE</f><f name='_fxStartFxName'>d_Proj</f></e>
                 <e><f name='_fxName'>sfx_never</f><f name='_fxResourceName'>Play_c</f><f name='_fxWhenToStart'>NEVER</f></e>
             </f>
@@ -4667,6 +4743,11 @@ mod tests {
         assert!((resolved.sounds[0].start_delay - 0.25).abs() < 1e-4);
         assert_eq!(resolved.sounds[0].audio_start_event, "Play_a");
         assert_eq!(resolved.sounds[0].audio_stop_event, "Stop_a");
+        assert_eq!(resolved.sounds[0].when_to_stop, FxTrigger::OnFxStart);
+        assert_eq!(resolved.sounds[0].stop_fx_name, "g_Off");
+        assert!((resolved.sounds[0].stop_delay - 3.0).abs() < 1e-4);
+        // A sound with no stop trigger is never stopped by one.
+        assert_eq!(resolved.sounds[1].when_to_stop, FxTrigger::Never);
         assert_eq!(
             resolved.sounds[1].when_to_start,
             FxTrigger::OnTargetComplete

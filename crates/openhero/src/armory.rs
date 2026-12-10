@@ -411,6 +411,7 @@ pub(crate) fn register_kit_clips(
         }
         viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
         viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
+        register_script_plans(install, catalog, source, def.id, name, weapon);
         match def.activation {
             Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
                 let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
@@ -1694,44 +1695,13 @@ pub(crate) fn clip_length(install: &tor_vfs::Install, clip_candidates: &[String]
     None
 }
 
-pub(crate) fn ability_clips_and_fx(
-    install: &tor_vfs::Install,
-    catalog: &swtor_world::catalog::PrototypeCatalog,
-    source: &swtor_world::catalog::InstallSource,
-    table: &fmt_swtor::aam::ActionTable,
-    name: &str,
-    weapon: &str,
-) -> (
-    Vec<(String, bool)>,
-    Vec<swtor_world::fx::ResolvedFx>,
-    Vec<swtor_world::fx::ResolvedFx>,
-) {
-    let Ok(fields) = catalog.fields_by_name(install, name) else {
-        return (vec![], vec![], vec![]);
-    };
-    let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
-    let own_scripts = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
-    let mut out: Vec<(String, bool)> = vec![];
-    let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
-    let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
-    let mut seen_use: Vec<(
-        String,
-        Option<swtor_world::fx::AttachTarget>,
-        Option<swtor_world::fx::AttachTarget>,
-        Option<String>,
-        Option<String>,
-        f32,
-    )> = Vec::new();
-    let mut seen_hit: Vec<(
-        String,
-        Option<swtor_world::fx::AttachTarget>,
-        Option<swtor_world::fx::AttachTarget>,
-        Option<String>,
-        Option<String>,
-        f32,
-    )> = Vec::new();
-    let scripts_lower: Vec<String> = ability
-        .scripts
+/// The scripts of an ability that OpenHero plays, chosen by name. This is
+/// the older choice by name, kept until the server-side conditions of the
+/// effects (range, weapon, talents) are read; it picks one variant of a
+/// script and drops scripts of passive skills.
+pub(crate) fn legacy_kept_scripts(name: &str, weapon: &str, scripts: &[String]) -> Vec<String> {
+    let name_lower = name.to_ascii_lowercase();
+    let scripts_lower: Vec<String> = scripts
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
@@ -1754,10 +1724,9 @@ pub(crate) fn ability_clips_and_fx(
         .any(|s| !s.contains("marauder") && !s.contains("sentinel"));
     let is_double_weapon = weapon.to_ascii_lowercase().contains("double")
         || weapon.to_ascii_lowercase().contains("2saber");
-    for script in
-        swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
-    {
-        let s_lower = script.script.to_ascii_lowercase();
+    let mut kept = Vec::new();
+    for script in scripts {
+        let s_lower = script.to_ascii_lowercase();
         if has_mid_range && (s_lower.contains("long_range") || s_lower.contains("short_range")) {
             continue;
         }
@@ -1794,8 +1763,6 @@ pub(crate) fn ability_clips_and_fx(
         if has_charged && s_lower.contains("no_charge") {
             continue;
         }
-        let mut script_clips: Vec<String> = Vec::new();
-        let name_lower = name.to_ascii_lowercase();
         let is_passive_proc = s_lower.contains(".skill.")
             || s_lower.contains("flash_grenade")
             || s_lower.contains("resonating_restitution")
@@ -1806,6 +1773,324 @@ pub(crate) fn ability_clips_and_fx(
         if is_passive_proc {
             continue;
         }
+        kept.push(script.clone());
+    }
+    kept
+}
+
+/// Gives the effect runner an ability's scripts. With `OPENHERO_OLD_FX`
+/// set, the ability plays its older use and hit lists instead.
+pub(crate) fn register_script_plans(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    id: AbilityId,
+    name: &str,
+    weapon: &str,
+) {
+    if std::env::var("OPENHERO_OLD_FX").is_ok() {
+        return;
+    }
+    let plans = ability_script_plans(install, catalog, source, name, weapon);
+    if std::env::var("OPENHERO_FX_LOG").is_ok() {
+        let names: Vec<String> = plans
+            .iter()
+            .map(|p| format!("{} ({:?})", p.name, p.start))
+            .collect();
+        println!("ability scripts {name}: {}", names.join(", "));
+    }
+    viewer_bodies::fx::set_ability_scripts(id, plans);
+}
+
+/// Each script an ability plays, with every effect it can start resolved
+/// once. The script runner decides at play time which steps run and when.
+pub(crate) fn ability_script_plans(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    name: &str,
+    weapon: &str,
+) -> Vec<swtor_world::appearance_script::ScriptPlan> {
+    use fmt_swtor::gom::epp::{ActorRole, ProjectileTrajectory, Who};
+    use swtor_world::appearance_script::{ScriptPlan, Start, weapon_slots};
+    use swtor_world::fx::{AppearanceHold, AttachTarget, ResolvedFx};
+    let Ok(fields) = catalog.fields_by_name(install, name) else {
+        return Vec::new();
+    };
+    let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
+    let own_scripts = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
+    let role_default_bone = |role: Option<ActorRole>| -> Option<&'static str> {
+        match role? {
+            ActorRole::CasterPrimaryMelee => Some("fx_saber"),
+            ActorRole::CasterSecondaryMelee => Some("leftweapon"),
+            ActorRole::CasterPrimaryRanged => Some("fx_muzzle"),
+            ActorRole::CasterSecondaryRanged => Some("leftweapon"),
+            ActorRole::TargetPrimaryMelee => Some("fx_clash"),
+            _ => None,
+        }
+    };
+    let map_who = |w: Who| match w {
+        Who::Caster => AttachTarget::Caster,
+        Who::Target => AttachTarget::Target,
+    };
+    let mut plans = Vec::new();
+    for script_name in legacy_kept_scripts(name, weapon, &ability.scripts) {
+        let Ok(sf) = catalog.fields_by_name(install, &script_name) else {
+            continue;
+        };
+        let script = fmt_swtor::gom::epp::read(&sf.fields);
+        let activation = own_scripts
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&script_name))
+            || ability.appearances.iter().any(|a| {
+                a.script.eq_ignore_ascii_case(&script_name)
+                    && a.origin == swtor_world::abilities::AppearanceOrigin::Activation
+            });
+        let start = if activation { Start::Use } else { Start::Hit };
+        let hold = AppearanceHold {
+            known: true,
+            animation: script.actions.iter().any(|p| p.who == Who::Caster && !p.overlay),
+            projectile: script.effects.iter().any(|o| {
+                o.projectile_speed.is_some_and(|s| s > 0.01)
+                    || o.projectile_constant_time.is_some_and(|t| t > 0.0)
+            }),
+            buff: ability.appearances.iter().any(|a| {
+                a.script.eq_ignore_ascii_case(&script_name)
+                    && matches!(
+                        a.origin,
+                        swtor_world::abilities::AppearanceOrigin::AppearanceList {
+                            on_apply: true,
+                            ..
+                        }
+                    )
+            }),
+        };
+        let rolled_bones: Vec<(String, i64)> = script
+            .rolls
+            .iter()
+            .filter(|r| r.var_name.eq_ignore_ascii_case("varTargetBone"))
+            .flat_map(|r| r.choices.iter().cloned())
+            .collect();
+        let mut effects = Vec::with_capacity(script.effects.len());
+        for fx in &script.effects {
+            let caster_bone = fx
+                .caster_bone
+                .as_deref()
+                .or_else(|| role_default_bone(fx.fx_caster_role));
+            let target_bone = if fx.projectile_trajectory == ProjectileTrajectory::Ground {
+                Some("root")
+            } else {
+                fx.target_bone
+                    .as_deref()
+                    .or_else(|| role_default_bone(fx.fx_target_role))
+            };
+            // An effect slot the script leaves to the default follows the
+            // body the script starts on (inferred).
+            let default_on_target = start == Start::Hit;
+            let resolved = swtor_world::fx::resolve_with_params(
+                install,
+                &fx.fx,
+                default_on_target,
+                &fx.params,
+            )
+            .or_else(|| {
+                fx.projectile_speed.map(|spd| {
+                    swtor_world::fx::resolve_projectile_fallback(
+                        &fx.fx,
+                        caster_bone.unwrap_or("fx_muzzle"),
+                        target_bone.unwrap_or("vfx_aim01"),
+                        spd,
+                        fx.projectile_arc.unwrap_or(0.0),
+                    )
+                })
+            });
+            let Some(mut resolved) = resolved else {
+                effects.push(None);
+                continue;
+            };
+            resolved.is_looping = fx.is_looping;
+            resolved.appearance_script = script_name.clone();
+            resolved.appearance_hold = hold;
+            if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01) {
+                resolved.attach_projectile_mover(
+                    caster_bone.unwrap_or("fx_muzzle"),
+                    target_bone.unwrap_or("vfx_aim01"),
+                    spd,
+                    fx.projectile_arc.unwrap_or(0.0),
+                );
+            }
+            resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
+            resolved.projectile_near_distance =
+                (fx.projectile_near_distance.unwrap_or(0.0) * 10.0).clamp(0.0, 40.0);
+            if fx.projectile_name.is_some() {
+                resolved.projectile_name = fx.projectile_name.clone();
+            }
+            let fx_lower = fx.fx.to_ascii_lowercase();
+            if fx_lower.contains("blaster")
+                || resolved.emitters.iter().any(|e| {
+                    let en = e.name.to_ascii_lowercase();
+                    en.contains("blaster_bolt") || en.contains("blasterbolt")
+                })
+            {
+                resolved.is_blaster_bolt = true;
+            }
+            if fx.projectile_trajectory == ProjectileTrajectory::Straight {
+                for arc in &mut resolved.arcs {
+                    arc.arc_size = 0.0;
+                }
+                for m in &mut resolved.models {
+                    if let Some(arc) = &mut m.arc {
+                        arc.arc_size = 0.0;
+                    }
+                }
+            }
+            let speed = fx.projectile_speed.filter(|&s| s > 0.01);
+            resolved.dynamic_travel_speed = speed.map(|s| s * 10.0);
+            resolved.fallback_travel_time = fx
+                .projectile_constant_time
+                .or_else(|| speed.map(|s| (12.0 / (s * 10.0)).clamp(0.12, 1.5)));
+            resolved.implicit_bindings = fx.implicit_bindings.clone();
+            resolved.apply_bone_overrides(caster_bone, target_bone);
+            resolved.caster_override = fx.fx_caster.map(map_who);
+            resolved.target_override = fx.fx_target.map(map_who);
+            if fx.fx_target == Some(Who::Target) && target_bone.is_none() {
+                resolved.rolled_target_bones = rolled_bones.clone();
+            }
+            effects.push(Some(std::sync::Arc::new(resolved)));
+        }
+        let actor_role_u8 = |r: Option<ActorRole>| -> u8 {
+            match r {
+                Some(ActorRole::Caster) => 3,
+                Some(ActorRole::Target) => 4,
+                _ => 2,
+            }
+        };
+        let carrier = |label: &str| ResolvedFx {
+            name: format!("{label}:{script_name}"),
+            master_name: label.to_string(),
+            master_timeout: 0.5,
+            appearance_script: script_name.clone(),
+            ..Default::default()
+        };
+        let voices = script
+            .voice_cues
+            .iter()
+            .map(|vc| {
+                let evt = if !vc.is_bark {
+                    match vc.grunt_event {
+                        Some(1) => "Play_voc_grunt_attack_normal".to_string(),
+                        Some(2) => "Play_voc_grunt_attack_success".to_string(),
+                        Some(9) => "Play_voc_grunt_pain_critical".to_string(),
+                        Some(10) => "Play_voc_grunt_pain_light".to_string(),
+                        Some(11) => "Play_voc_grunt_pain_normal".to_string(),
+                        Some(14) => "Play_voc_grunt_attack_aggro".to_string(),
+                        _ => return None,
+                    }
+                } else {
+                    let cnv = vc.bark_cnv.as_deref()?.trim();
+                    let line = vc.bark_line?;
+                    if cnv.is_empty() || line <= 0 {
+                        return None;
+                    }
+                    let short = cnv.rsplit('.').next().unwrap_or(cnv);
+                    format!("Play_vo_{short}_{line}")
+                };
+                let always_play = vc.always_play_sound || vc.bark_broadcast_filter == Some(1);
+                let mut f = carrier("voice");
+                f.voice_cues.push((evt, 0.0, actor_role_u8(vc.actor), always_play));
+                Some(std::sync::Arc::new(f))
+            })
+            .collect();
+        let weapons = script
+            .weapon_events
+            .iter()
+            .map(|we| {
+                let mut f = carrier("weapon");
+                f.weapon_events.push((we.kind, 0.0));
+                Some(std::sync::Arc::new(f))
+            })
+            .collect();
+        plans.push(ScriptPlan {
+            name: script_name.clone(),
+            start,
+            script,
+            effects,
+            voices,
+            weapons,
+            caster_weapons: weapon_slots(weapon),
+        });
+    }
+    plans
+}
+
+pub(crate) fn ability_clips_and_fx(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    table: &fmt_swtor::aam::ActionTable,
+    name: &str,
+    weapon: &str,
+) -> (
+    Vec<(String, bool)>,
+    Vec<swtor_world::fx::ResolvedFx>,
+    Vec<swtor_world::fx::ResolvedFx>,
+) {
+    let Ok(fields) = catalog.fields_by_name(install, name) else {
+        return (vec![], vec![], vec![]);
+    };
+    let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
+    let own_scripts = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
+    let mut out: Vec<(String, bool)> = vec![];
+    let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let mut seen_use: Vec<(
+        String,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<String>,
+        Option<String>,
+        f32,
+    )> = Vec::new();
+    let mut seen_hit: Vec<(
+        String,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<String>,
+        Option<String>,
+        f32,
+    )> = Vec::new();
+    let kept = legacy_kept_scripts(name, weapon, &ability.scripts);
+    for script in
+        swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
+    {
+        let s_lower = script.script.to_ascii_lowercase();
+        if !kept.iter().any(|k| k.eq_ignore_ascii_case(&script.script)) {
+            continue;
+        }
+        // What this script's appearance waits on before it ends.
+        let appearance_hold = swtor_world::fx::AppearanceHold {
+            known: true,
+            animation: script
+                .played
+                .iter()
+                .any(|p| p.who == fmt_swtor::gom::epp::Who::Caster && !p.overlay),
+            projectile: script.effects.iter().any(|o| {
+                o.projectile_speed.is_some_and(|s| s > 0.01)
+                    || o.projectile_constant_time.is_some_and(|t| t > 0.0)
+            }),
+            buff: ability.appearances.iter().any(|a| {
+                a.script.eq_ignore_ascii_case(&script.script)
+                    && matches!(
+                        a.origin,
+                        swtor_world::abilities::AppearanceOrigin::AppearanceList {
+                            on_apply: true,
+                            ..
+                        }
+                    )
+            }),
+        };
+        let mut script_clips: Vec<String> = Vec::new();
+        let name_lower = name.to_ascii_lowercase();
         let is_self_shield = s_lower.contains("force_armor")
             || s_lower.contains("static_barrier")
             || s_lower.contains("force_wall")
@@ -2000,6 +2285,8 @@ pub(crate) fn ability_clips_and_fx(
                 continue;
             };
             resolved.is_looping = fx.is_looping;
+            resolved.appearance_script = script.script.clone();
+            resolved.appearance_hold = appearance_hold;
             if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01).or_else(|| {
                 (!resolved.arcs.is_empty())
                     .then_some(script_proj_speed)
@@ -2976,6 +3263,7 @@ pub(crate) fn spawn_enemy(
             }
             viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
             viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
+            register_script_plans(install, &armory.catalog, &source, def.id, name, weapon);
             match def.activation {
                 Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
                     let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
@@ -3103,6 +3391,10 @@ pub(crate) fn spawn_enemy(
     g.foe_names.insert(id, foe_label(&record));
     g.foe_levels.insert(id, level);
     g.foe_toughness.insert(id, toughness);
+    // Effects gate on the rank (`IfToughness`).
+    if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+        u.toughness = toughness.clamp(0, 255) as u8;
+    }
     g.log.push(format!(
         "spawned {} ({:?}, level {level}, {} health, {} abilities)",
         foe_label(&record),
@@ -3276,6 +3568,10 @@ pub(crate) fn arm_area_enemies(
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
                 g.foe_toughness.insert(id, spec.fight.toughness);
+                // Effects gate on the rank (`IfToughness`).
+                if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+                    u.toughness = spec.fight.toughness.clamp(0, 255) as u8;
+                }
                 g.foe_respawns.insert(id, respawns);
                 g.foe_spawners.insert(
                     id,
@@ -3800,6 +4096,10 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
         g.foe_records.insert(id, record.to_string());
         g.foe_levels.insert(id, fight.level);
         g.foe_toughness.insert(id, fight.toughness);
+        // Effects gate on the rank (`IfToughness`).
+        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+            u.toughness = fight.toughness.clamp(0, 255) as u8;
+        }
     }
 }
 

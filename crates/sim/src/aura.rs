@@ -126,6 +126,86 @@ pub struct AuraDef {
     /// Changes to abilities' numbers while it lasts (`ModifyMetaStat`):
     /// talents and passives.
     pub meta: Vec<MetaMod>,
+    /// What must hold of its wearer for it to go on (its record's gate on
+    /// the target's rank: `IfToughness`); judged when it is applied.
+    pub requires: Vec<Check>,
+    /// A share of the damage its wearer takes goes to whoever put it on
+    /// (`effAction_RedirectDamage`: Guard).
+    pub redirect: Option<Redirect>,
+    /// Attacks on its wearer come back at the attacker
+    /// (`effAction_ReflectDamage`: Saber Reflect).
+    pub reflect: Option<Reflect>,
+    /// Stat changes that hold only against a unit carrying a tagged aura
+    /// (`effAction_ApplyConditionalStatMod`, `...MetaStatMod`).
+    pub conditional: Vec<Conditional>,
+}
+
+/// `effAction_RedirectDamage`: `share` per mille of each hit on the wearer
+/// goes to the aura's source instead (`ReduceDamage`: the wearer is spared
+/// it), when the source is alive and within `range` cm, and (`players`)
+/// only of attacks by players, as Guard's own description has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redirect {
+    pub share: i32,
+    pub players: bool,
+    pub range: i32,
+}
+
+/// `effAction_ReflectDamage`: `share` per mille of each attack of a kind it
+/// lists comes back at the attacker, at most `cap` a hit; with `absorb` the
+/// wearer takes none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reflect {
+    pub share: i32,
+    pub absorb: bool,
+    pub melee: bool,
+    pub ranged: bool,
+    pub force: bool,
+    pub tech: bool,
+    pub cap: Centi,
+}
+
+impl Reflect {
+    /// Whether it turns back an attack of this kind.
+    pub fn takes(&self, attack: Attack) -> bool {
+        match attack {
+            Attack::Melee => self.melee,
+            Attack::Ranged => self.ranged,
+            Attack::Force => self.force,
+            Attack::Tech => self.tech,
+        }
+    }
+}
+
+/// A stat change that holds only while the other side of a hit or heal (or,
+/// `on_wearer`, the wearer itself) carries an aura with `tag`, put on by
+/// the wearer when `own`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conditional {
+    pub tag: i64,
+    pub own: bool,
+    pub on_wearer: bool,
+    pub change: CondChange,
+}
+
+/// What a conditional change changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CondChange {
+    Stat(Stat, i32),
+    Meta(MetaMod),
+}
+
+/// Whether a rank (`cbtToughness_*`) compares to `value` as `cmp`
+/// (`cbtComparison_*`) says.
+pub fn toughness_holds(rank: u8, cmp: u8, value: u8) -> bool {
+    match cmp {
+        2 => rank < value,
+        3 => rank > value,
+        4 => rank == value,
+        5 => rank <= value,
+        6 => rank >= value,
+        _ => true,
+    }
 }
 
 /// How long a passive lasts: as long as its wearer has it.
@@ -170,6 +250,14 @@ pub enum On {
     /// `OnChargesDecreased`).
     ChargesUp,
     ChargesDown,
+    /// Another aura went on the wearer (`OnEffectReceived`): the checks
+    /// name its tags (`Check::Received`).
+    EffectReceived,
+    /// The wearer is about to die (`OnPreDeath`): what its auras do as it
+    /// falls (a damage over time spreading, a last proc).
+    PreDeath,
+    /// The wearer moved (`OnMove`): what breaks when it moves.
+    Moved,
 }
 
 /// Whom a reaction's check or deed is about.
@@ -182,6 +270,14 @@ pub enum Whom {
     /// The other side of what happened: what the wearer hit, who hit it
     /// (`TriggerTarget`, `TriggerCaster`).
     Other,
+    /// The wearer's companion (`effTargetOverride_Companion`); nobody when
+    /// it has none out.
+    Companion,
+    /// The player whose companion the wearer is (`Master`).
+    Master,
+    /// The wearer and the members of its group (`PartyMembers`,
+    /// `RaidMembers`); the wearer alone when it has no group.
+    Group,
 }
 
 /// A condition a reaction checks when it runs (`effCondition_*`).
@@ -216,6 +312,31 @@ pub enum Check {
     /// The other side is an enemy of the wearer (`IsEnemy`), or (false) a
     /// friend (`IsFriend`).
     Enemy(bool),
+    /// `who`'s rank (`cbtToughness_*`, as `Unit::toughness`) compares to
+    /// `value` by `cmp` (`cbtComparison_*`: 2 <, 3 >, 4 =, 5 <=, 6 >=), or
+    /// (negated) does not (`IfToughness`).
+    Toughness {
+        who: Whom,
+        cmp: u8,
+        value: u8,
+        negated: bool,
+    },
+    /// The aura that just went on (`On::EffectReceived`) carries one of
+    /// these tags, and (`from_source`) came from this aura's source; a
+    /// refresh counts only with `refreshes`.
+    Received {
+        tags: Vec<i64>,
+        from_source: bool,
+        refreshes: bool,
+    },
+    /// `who`'s resource compares to `amount` (hundredths) as `cmp` says
+    /// (`HasSpecifiedResourceAmount`).
+    Resource { who: Whom, cmp: u8, amount: Centi },
+    /// `who` is the aura's source, or (negated) is not (`IsTargetCaster`).
+    IsSource { who: Whom, negated: bool },
+    /// `who` is in the wearer's group (the wearer itself counts), or
+    /// (negated) is not (`IsPartyMember`).
+    InGroup { who: Whom, negated: bool },
 }
 
 /// What a reaction does (its actions).
@@ -242,6 +363,38 @@ pub enum Deed {
     Resource(Centi),
     /// Strikes for this much (`SpellDamage`, `WeaponDamage` in a proc).
     Damage(AuraTick),
+    /// The aura starts its whole time again (`ResetTimer`: Rebuke
+    /// "refreshes to its full duration when attacked").
+    ResetTimer,
+    /// Its source uses this ability on the deed's target at once, free and
+    /// off the global cooldown (`ExecuteAbility`).
+    Execute(AbilityId),
+    /// The target's cast or channel stops (`AbilityCancel`).
+    CancelCast,
+    /// Moves an ability's cooldown on by this share of what is left, per
+    /// mille (`ModifyCooldown` with `IsPercentage`; -1000 finishes it).
+    CooldownShare(AbilityId, i32),
+    /// Gives (or takes) charges of an ability that holds them
+    /// (`ModifyAbilityCharges`); on one that holds a single charge, a
+    /// charge given finishes its cooldown.
+    AbilityCharges(AbilityId, i32),
+    /// Moves an ability's recharge (the next charge of one holding several,
+    /// else its cooldown) on by this many ms (`ModifyRechargeTime`).
+    Recharge(AbilityId, i64),
+    /// Lengthens (or shortens) the auras on the target carrying one of
+    /// these tags by this many ms (`ModifyActiveDuration`).
+    Extend { tags: Vec<i64>, ms: i64 },
+    /// Costs the target health, per mille of what it has and of its
+    /// maximum (`SpendHealth`); it never kills.
+    SpendHealth { of_current: i32, of_max: i32 },
+    /// Starts an ability's cooldown for this many ms, before alacrity
+    /// unless `paced` is false (`effAction_Cooldown`: stealth's cooldown
+    /// as it breaks).
+    StartCooldown {
+        ability: AbilityId,
+        ms: Ms,
+        paced: bool,
+    },
 }
 
 /// One of an aura's reactions: when it runs, what it checks, whom its
@@ -287,6 +440,22 @@ pub enum MetaStat {
     CostFlat,
     /// Its accuracy, per mille added.
     Accuracy,
+    /// How long its auras last, ms (`STAT_eff_time_duration`).
+    Duration,
+    /// Its cast time, ms (`STAT_abl_time_casting`); at none left it is
+    /// instant.
+    CastTime,
+    /// Its reach, cm (`STAT_abl_range_max`).
+    Range,
+    /// Its global cooldown, ms (`STAT_abl_time_global_cooldown`); at none
+    /// left it is off the global cooldown.
+    Gcd,
+    /// The internal cooldown of its auras' procs, ms
+    /// (`STAT_eff_trigger_rate_limit_modifier_fixed`).
+    ProcRest,
+    /// The chance of its auras' procs, per mille added
+    /// (`STAT_eff_trigger_proc_chance_percent_modifier_fixed`).
+    ProcChance,
 }
 
 impl AuraDef {
@@ -318,6 +487,10 @@ impl AuraDef {
             tags: vec![],
             immune_tags: vec![],
             meta: vec![],
+            requires: vec![],
+            redirect: None,
+            reflect: None,
+            conditional: vec![],
         }
     }
 
@@ -332,6 +505,10 @@ impl AuraDef {
 pub struct AuraUse {
     pub aura: AuraDef,
     pub on_self: bool,
+    /// Who else it goes to, as its record's target filter names them
+    /// (`Whom::Group`, `Whom::Companion`, `Whom::Master`, from the user);
+    /// `None`: the user or the target, as `on_self` says.
+    pub whom: Option<Whom>,
 }
 
 /// An aura running on a unit.
@@ -460,11 +637,45 @@ impl World {
         if def.stun && !u.staggerable {
             return;
         }
+        // Its record's gate on the wearer's rank.
+        if !def.requires.iter().all(|c| match c {
+            Check::Toughness {
+                cmp,
+                value,
+                negated,
+                ..
+            } => toughness_holds(u.toughness, *cmp, *value) != *negated,
+            _ => true,
+        }) {
+            return;
+        }
+        // Talents lengthen what an ability leaves (`STAT_eff_time_duration`).
+        let duration = if def.permanent() {
+            def.duration
+        } else {
+            (def.duration as i64 + i64::from(self.meta(by, def.from, MetaStat::Duration))).max(0)
+                as Ms
+        };
         let ends = if def.permanent() {
             PERMANENT
         } else {
-            now + def.duration.max(crate::TICK)
+            now + duration.max(crate::TICK)
         };
+        // One guard at a time: a redirect its source put on someone else
+        // comes off.
+        if def.redirect.is_some() {
+            let others: Vec<(EntityId, AbilityId)> = self
+                .auras
+                .iter()
+                .filter(|a| {
+                    a.source == by && a.target != on && a.def.redirect.is_some() && a.ends > now
+                })
+                .map(|a| (a.target, a.def.id))
+                .collect();
+            for (who, id) in others {
+                self.remove_aura(who, id);
+            }
+        }
         let initial_charges = def.charges.map_or(0, |(initial, _)| initial);
         let existing = self
             .auras
@@ -522,6 +733,17 @@ impl World {
             stacks,
             until: ends,
         });
+        // The wearer's other auras that wait for an effect to arrive.
+        self.react(
+            on,
+            On::EffectReceived,
+            crate::reaction::Ctx {
+                other: Some(by),
+                ability: Some(def.id),
+                refresh: existing.is_some(),
+                ..Default::default()
+            },
+        );
         if def.heal_on_apply > 0
             && let Some(u) = self.unit_mut(on)
         {
@@ -540,10 +762,10 @@ impl World {
             self.knock_back(by, on, def.knockback);
         }
         if def.stun {
-            self.stun(by, on, def.id, def.duration);
+            self.stun(by, on, def.id, duration);
         }
         if cc {
-            self.fill_resolve(on, def.duration, def.stun);
+            self.fill_resolve(on, duration, def.stun);
         }
     }
 
@@ -626,6 +848,62 @@ impl World {
                     .map(move |m| m.value * a.stacks.max(1) as i32)
             })
             .sum()
+    }
+
+    /// Whether a conditional change on an aura `who` wears holds against
+    /// `other`: the unit it asks about carries an aura with its tag (put on
+    /// by `who` when it must be its own).
+    fn cond_holds(&self, who: EntityId, other: Option<EntityId>, c: &Conditional) -> bool {
+        let Some(about) = (if c.on_wearer { Some(who) } else { other }) else {
+            return false;
+        };
+        self.auras_on(about)
+            .any(|x| x.def.tags.contains(&c.tag) && (!c.own || x.source == who))
+    }
+
+    /// A stat's conditional changes (`ApplyConditionalStatMod`) on `who`'s
+    /// auras that hold against `other`, per mille.
+    pub fn cond_stat(&self, who: EntityId, other: EntityId, stat: Stat) -> i32 {
+        let mut sum = 0;
+        for a in self.auras_on(who) {
+            for c in &a.def.conditional {
+                if let CondChange::Stat(s, v) = &c.change
+                    && *s == stat
+                    && self.cond_holds(who, Some(other), c)
+                {
+                    sum += *v * a.stacks.max(1) as i32;
+                }
+            }
+        }
+        sum
+    }
+
+    /// An ability number's conditional changes
+    /// (`ApplyConditionalMetaStatMod`) on `who`'s auras that hold against
+    /// `other`.
+    pub fn cond_meta(
+        &self,
+        who: EntityId,
+        other: EntityId,
+        ability: AbilityId,
+        stat: MetaStat,
+    ) -> i32 {
+        let tags: &[i64] = self.ability(ability).map_or(&[], |d| d.tags.as_slice());
+        let mut sum = 0;
+        for a in self.auras_on(who) {
+            for c in &a.def.conditional {
+                if let CondChange::Meta(m) = &c.change
+                    && m.stat == stat
+                    && (m.abilities.is_empty() && m.tags.is_empty()
+                        || m.abilities.contains(&ability)
+                        || m.tags.iter().any(|t| tags.contains(t)))
+                    && self.cond_holds(who, Some(other), c)
+                {
+                    sum += m.value * a.stacks.max(1) as i32;
+                }
+            }
+        }
+        sum
     }
 
     /// The abilities whose bar slots glow for `who` now (`SetEffectProcs`),
@@ -760,8 +1038,16 @@ impl World {
         if self.immune(on).damage {
             return 0;
         }
-        let done = i64::from(1_000 + self.aura_stat(by, Stat::DamageDone)).max(0);
-        let taken = i64::from(1_000 + self.aura_stat(on, Stat::DamageTaken)).max(0);
+        let done = i64::from(
+            1_000 + self.aura_stat(by, Stat::DamageDone) + self.cond_stat(by, on, Stat::DamageDone),
+        )
+        .max(0);
+        let taken = i64::from(
+            1_000
+                + self.aura_stat(on, Stat::DamageTaken)
+                + self.cond_stat(on, by, Stat::DamageTaken),
+        )
+        .max(0);
         let cut = i64::from(
             self.aura_stat(on, Stat::Reduction(damage_type))
                 .clamp(0, 1_000),
@@ -771,7 +1057,12 @@ impl World {
 
     /// Healing `by` gives `on` after both sides' auras.
     pub(crate) fn aura_scaled_heal(&self, by: EntityId, on: EntityId, amount: Centi) -> Centi {
-        let done = i64::from(1_000 + self.aura_stat(by, Stat::HealingDone)).max(0);
+        let done = i64::from(
+            1_000
+                + self.aura_stat(by, Stat::HealingDone)
+                + self.cond_stat(by, on, Stat::HealingDone),
+        )
+        .max(0);
         let taken = i64::from(1_000 + self.aura_stat(on, Stat::HealingTaken)).max(0);
         amount * done / 1_000 * taken / 1_000
     }
@@ -885,7 +1176,7 @@ impl World {
         t: EntityId,
         def: &crate::AbilityDef,
     ) {
-        for u in def.auras.iter().filter(|u| !u.on_self) {
+        for u in def.auras.iter().filter(|u| !u.on_self && u.whom.is_none()) {
             self.apply_aura(by, t, &u.aura);
         }
     }
