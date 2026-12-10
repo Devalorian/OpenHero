@@ -1049,6 +1049,7 @@ pub fn film(
                 .iter()
                 .filter_map(|n| n.speaker)
                 .find_map(|id| t.speaker_fqns.get(&id).cloned());
+            let director_started = std::time::Instant::now();
             let director = if let Some(b) = builder.as_deref() {
                 swtor_world::cutscene::Director::load(
                     &b.catalog,
@@ -1081,8 +1082,13 @@ pub fn film(
                     primary_fqn,
                 )
             };
+            let director_ms = director_started.elapsed().as_secs_f64() * 1000.0;
+            if director_ms > 20.0 {
+                info!("perf: cutscene director for {} read in {director_ms:.0} ms", t.name);
+            }
             let msg = format!(
                 "cutscene {}: {} stage(s) ready, primary NPC {}",
+
                 t.name,
                 director.stages.len(),
                 primary_npc
