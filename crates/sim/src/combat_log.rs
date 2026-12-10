@@ -226,12 +226,17 @@ pub fn format_event(
             until,
         } => {
             let name = ability_name(aura);
+            // A passive holds for good: no time.
+            let time = if until >= crate::aura::PERMANENT {
+                "passive".to_string()
+            } else {
+                format!("{:.1} s", until.saturating_sub(now) as f64 / 1000.0)
+            };
             format!(
-                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {:.1} s)",
+                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {time})",
                 unit_name(by),
                 unit_name(who),
                 if stacks == 1 { "" } else { "s" },
-                until.saturating_sub(now) as f64 / 1000.0
             )
         }
         Event::AuraRemoved { who, aura } => {

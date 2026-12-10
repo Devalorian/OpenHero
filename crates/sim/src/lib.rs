@@ -29,6 +29,7 @@ pub mod combat_log;
 pub mod defeat;
 pub mod demo;
 pub mod quests;
+pub mod reaction;
 pub mod resolve;
 pub mod tuning;
 
@@ -283,6 +284,9 @@ pub struct AbilityDef {
     /// Buffs and debuffs it leaves when it lands, from its effect records
     /// (`aura`): on its user, or on its target when the strike lands.
     pub auras: Vec<aura::AuraUse>,
+    /// Its tags (its effect records' `SetTags`, each a tag's hash): what a
+    /// talent's change or a proc's trigger names it by.
+    pub tags: Vec<i64>,
 }
 
 /// How long a leap takes, in ms. This is our choice ([verify]).
@@ -363,6 +367,7 @@ impl AbilityDef {
             regen: 0,
             follow_ups: vec![],
             auras: vec![],
+            tags: vec![],
         }
     }
 
@@ -732,6 +737,12 @@ pub struct World {
     pub periodics: Vec<PeriodicInstance>,
     /// Buffs and debuffs running (`aura`).
     pub auras: Vec<aura::Aura>,
+    /// How deep auras' reactions are setting one another off now
+    /// (`reaction::MAX_DEPTH`).
+    react_depth: u8,
+    /// Reactions resting after firing (`aura::Reaction::every`): the
+    /// wearer, the aura, the reaction's place in it, and until when.
+    pub proc_rests: Vec<(EntityId, AbilityId, u8, Ms)>,
 }
 
 /// `Buffs` numbers effects as u32: abilities by index, other effects from here.
@@ -868,10 +879,14 @@ impl World {
             .map(|u| u.alive() && self.in_combat(u.id))
             .collect();
         let mut left = Vec::new();
+        let mut entered = Vec::new();
         for (u, engaged) in self.units.iter_mut().zip(engaged) {
             if u.in_combat && !engaged {
                 u.left_combat_at = now;
                 left.push(u.id);
+            }
+            if !u.in_combat && engaged {
+                entered.push(u.id);
             }
             u.in_combat = engaged;
             if engaged || !u.alive() || u.brain.is_some() || u.hostile {
@@ -892,6 +907,10 @@ impl World {
         }
         for who in left {
             self.events.push(Event::LeftCombat { who });
+            self.react(who, aura::On::ExitCombat, reaction::Ctx::default());
+        }
+        for who in entered {
+            self.react(who, aura::On::EnterCombat, reaction::Ctx::default());
         }
     }
 
@@ -957,51 +976,62 @@ impl World {
                     critical: false,
                 });
                 self.record_heal_threat(inst.source, after - before);
+                self.after_heal(inst.source, inst.target, inst.ability, after - before, false);
             } else {
-                let strike = Strike {
-                    attack: inst.attack,
-                    damage_type: inst.damage_type,
-                    damage: inst.tick_amount,
-                    can_crit: inst.can_crit,
-                    periodic: true,
-                };
-                let attacker = self.effective_stats(inst.source, inst.attack);
-                let target = self.effective_stats(inst.target, inst.attack);
-                if let Outcome::Hit {
-                    amount,
-                    critical,
-                    shielded,
-                } = resolve::resolve(strike, &attacker, &target, &mut self.rng)
-                {
-                    let amount =
-                        self.aura_scaled_damage(inst.source, inst.target, amount, inst.damage_type);
-                    let (amount, _) = self.soak(inst.target, amount, inst.attack);
-                    if amount > 0 {
-                        self.break_on_damage(inst.target);
-                    }
-                    let tu = self.unit_mut(inst.target).unwrap();
-                    if !tu.god_mode {
-                        tu.hp = (tu.hp - amount).max(0);
-                    }
-                    let died = !tu.alive();
-                    if died {
-                        tu.blocking = false;
-                        tu.in_cover = false;
-                    }
-                    self.events.push(Event::Hit {
-                        by: inst.source,
-                        on: inst.target,
-                        ability: inst.ability,
-                        amount,
-                        critical,
-                        shielded,
-                    });
-                    self.record_damage_threat(inst.source, inst.target, amount, 100);
-                    if died {
-                        self.events.push(Event::Died { who: inst.target });
-                    }
-                }
+                self.periodic_hit(inst);
             }
+        }
+    }
+
+    /// One tick of damage over time (or a proc's strike): resolved as a
+    /// periodic strike, with both sides' auras and absorbs.
+    pub(crate) fn periodic_hit(&mut self, inst: PeriodicInstance) {
+        if !self.unit(inst.target).is_some_and(|u| u.alive()) {
+            return;
+        }
+        let strike = Strike {
+            attack: inst.attack,
+            damage_type: inst.damage_type,
+            damage: inst.tick_amount,
+            can_crit: inst.can_crit,
+            periodic: true,
+        };
+        let attacker = self.effective_stats(inst.source, inst.attack);
+        let target = self.effective_stats(inst.target, inst.attack);
+        if let Outcome::Hit {
+            amount,
+            critical,
+            shielded,
+        } = resolve::resolve(strike, &attacker, &target, &mut self.rng)
+        {
+            let amount =
+                self.aura_scaled_damage(inst.source, inst.target, amount, inst.damage_type);
+            let (amount, _) = self.soak(inst.target, amount, inst.attack);
+            if amount > 0 {
+                self.break_on_damage(inst.target);
+            }
+            let tu = self.unit_mut(inst.target).unwrap();
+            if !tu.god_mode {
+                tu.hp = (tu.hp - amount).max(0);
+            }
+            let died = !tu.alive();
+            if died {
+                tu.blocking = false;
+                tu.in_cover = false;
+            }
+            self.events.push(Event::Hit {
+                by: inst.source,
+                on: inst.target,
+                ability: inst.ability,
+                amount,
+                critical,
+                shielded,
+            });
+            self.record_damage_threat(inst.source, inst.target, amount, 100);
+            if died {
+                self.events.push(Event::Died { who: inst.target });
+            }
+            self.after_hit(inst.source, inst.target, inst.ability, amount, critical);
         }
     }
 
@@ -1252,10 +1282,21 @@ impl World {
             Some(combat::Refused::Locked { .. }) => return Err(Refusal::Locked),
             _ => {}
         }
-        if u.resource.current < def.cost {
+        if u.resource.current < self.cost_of(who, def) {
             return Err(Refusal::Cost);
         }
         Ok(())
+    }
+
+    /// What `def` costs `who` now: its own cost, with its talents' and
+    /// passives' changes.
+    pub fn cost_of(&self, who: EntityId, def: &AbilityDef) -> Centi {
+        if def.cost == 0 {
+            return 0;
+        }
+        let flat = i64::from(self.meta(who, def.id, aura::MetaStat::CostFlat));
+        let share = i64::from(1_000 + self.meta(who, def.id, aura::MetaStat::Cost)).max(0);
+        ((def.cost + flat) * share / 1_000).max(0)
     }
 
     /// Why `who` couldn't use `ability` on `target` now, if it couldn't.
@@ -1449,6 +1490,11 @@ impl World {
         }
         let idx = slot(self, ability).unwrap();
         let now = self.now;
+        // Talents and passives change its cost and cooldown.
+        let cost = self.cost_of(who, &def);
+        let cooldown = (def.cooldown as i64
+            + i64::from(self.meta(who, ability, aura::MetaStat::Cooldown)))
+        .max(0) as Ms;
         let u = self.unit_mut(who).unwrap();
         let pace = u.pace;
         // The cast first: its own check would see the cooldown as running.
@@ -1459,20 +1505,29 @@ impl World {
             u.cast_origin = Some(u.position);
             u.cast_pushbacks = 0;
         }
-        u.resource.spend(def.cost);
+        u.resource.spend(cost);
         if def.on_gcd {
             // Alacrity shortens the cooldown in tenths of a second, so a
             // 7.15% gain is the first that reaches 1.4 s rather than 1.399 s.
             u.gcd_until = now + combat::gcd_at_pace(pace);
         }
-        if def.cooldown > 0 {
-            u.caster.start_cooldown(idx, now, def.cooldown, pace);
+        if cooldown > 0 {
+            u.caster.start_cooldown(idx, now, cooldown, pace);
         }
         self.events.push(Event::Used {
             by: who,
             ability,
             at: now,
         });
+        self.react(
+            who,
+            aura::On::AbilityUsed,
+            reaction::Ctx {
+                other: target,
+                ability: Some(ability),
+                critical: false,
+            },
+        );
         if def.stealth {
             let next = !self.unit(who).is_some_and(|u| u.stealthed);
             self.set_stealth(who, next);
@@ -1717,6 +1772,7 @@ impl World {
                 critical,
                 shielded,
             });
+            self.after_hit(by, t, def.id, amount, critical);
         }
     }
 
@@ -1832,6 +1888,9 @@ impl World {
                 &mut self.rng,
             );
             let amount = self.aura_scaled_heal(by, t, amount);
+            let amount =
+                amount * i64::from(1_000 + self.meta(by, def.id, aura::MetaStat::Healing)).max(0)
+                    / 1_000;
             let (before, after) = {
                 let u = self.unit_mut(t).unwrap();
                 let before = u.hp;
@@ -1846,6 +1905,7 @@ impl World {
                 critical,
             });
             self.record_heal_threat(by, after - before);
+            self.after_heal(by, t, def.id, after - before, critical);
             if let Some(p) = def.periodic {
                 self.periodics.push(PeriodicInstance {
                     ability: def.id,
@@ -1905,7 +1965,14 @@ impl World {
             can_crit: def.can_crit,
             periodic: false,
         };
-        let attacker = self.effective_stats(by, def.attack);
+        let mut strike = strike;
+        let more = self.meta(by, def.id, aura::MetaStat::Damage);
+        if more != 0 {
+            strike.damage = strike.damage * i64::from(1_000 + more).max(0) / 1_000;
+        }
+        let mut attacker = self.effective_stats(by, def.attack);
+        attacker.crit += self.meta(by, def.id, aura::MetaStat::Critical);
+        attacker.accuracy += self.meta(by, def.id, aura::MetaStat::Accuracy);
         let guard = self
             .unit(t)
             .and_then(|u| u.guarded)
@@ -1927,6 +1994,7 @@ impl World {
                         on: t,
                         ability: def.id,
                     });
+                    self.after_avoided(by, t, def.id);
                     return;
                 }
                 Outcome::Resisted => {
@@ -1935,6 +2003,7 @@ impl World {
                         on: t,
                         ability: def.id,
                     });
+                    self.after_avoided(by, t, def.id);
                     return;
                 }
                 Outcome::Hit {
@@ -2008,6 +2077,7 @@ impl World {
         if blocked && def.defence == Defence::Staggers {
             self.stagger(by);
         }
+        self.after_hit(by, t, def.id, amount, critical);
         if !blocked && !died {
             self.follow_up_strikes(by, t, &def, guard);
         }
