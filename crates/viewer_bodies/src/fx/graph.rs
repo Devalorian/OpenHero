@@ -187,6 +187,11 @@ pub struct FxInstance {
     pub(super) ability: AbilityId,
     pub(super) on_hit: bool,
     pub(super) channel: Option<(f32, f32)>,
+    /// The appearance that played this effect, when its script is known.
+    /// Its end decides when this effect ends.
+    pub(super) appearance: Option<u64>,
+    /// A projectile mover of this effect arrived this frame.
+    pub(super) saw_arrival: bool,
     pub(super) anchor_override: Option<Vec3>,
     pub(super) ground_pos: Option<Vec3>,
     pub(super) age: f32,
@@ -423,6 +428,7 @@ pub fn spawn_fx(
     mut commands: Commands,
     mut cues: ResMut<FxCues>,
     mut stops: ResMut<FxStops>,
+    (time, mut appearances): (Res<Time>, ResMut<super::FxAppearances>),
     mut shake: ResMut<FxCameraShake>,
     mut sound_queue: ResMut<FxSoundQueue>,
     game: Option<Res<Game>>,
@@ -431,10 +437,15 @@ pub fn spawn_fx(
     cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
     sub_spawners: Query<(Entity, &FxSubSpawner)>,
 ) {
+    let now_secs = time.elapsed_secs();
     if !stops.0.is_empty() {
         for (caster, ability) in stops.0.drain(..) {
+            // An effect with an appearance ends with it: a failed activation
+            // or a death ends the caster's animation holds at once.
+            appearances.cut(caster, ability);
             for (ent, mut inst) in &mut instances {
-                if inst.owner_caster == caster
+                if inst.appearance.is_none()
+                    && inst.owner_caster == caster
                     && (inst.channel.is_some() || ability.is_none())
                     && ability.is_none_or(|a| a == inst.ability)
                 {
@@ -498,7 +509,36 @@ pub fn spawn_fx(
                 None
             }
         });
+        // A hit is the arrival of the use's projectile.
+        if cue.on_hit {
+            appearances.projectile_arrived(now_secs, cue.caster, cue.ability);
+        }
+        let debuff = game
+            .as_deref()
+            .and_then(|g| g.world.ability(cue.ability))
+            .and_then(|d| d.debuff)
+            .map(|(id, _)| id);
+        // One appearance for each script this cue plays.
+        let mut cue_appearances: HashMap<String, u64> = HashMap::new();
         for spec in specs {
+            let appearance = spec.appearance_hold.known.then(|| {
+                *cue_appearances
+                    .entry(spec.appearance_script.to_ascii_lowercase())
+                    .or_insert_with(|| {
+                        if std::env::var("OPENHERO_FX_LOG").is_ok() {
+                            let h = spec.appearance_hold;
+                            println!(
+                                "appearance {} ({}): animation {}, projectile {}, buff {}",
+                                spec.appearance_script,
+                                if cue.on_hit { "hit" } else { "use" },
+                                h.animation,
+                                h.projectile,
+                                h.buff
+                            );
+                        }
+                        appearances.begin(now_secs, &cue, spec.appearance_hold, debuff)
+                    })
+            });
             let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
             // bone per cast so multi-hit/barrage abilities distribute impacts.
@@ -569,7 +609,7 @@ pub fn spawn_fx(
             // projectile code made up keeps the guessed path.
             let authored_timeout = spec.master_timeout_authored > 0.0
                 && spec.master_timeout == spec.master_timeout_authored;
-            let mut max_age = if authored_timeout {
+            let mut max_age = if authored_timeout || appearance.is_some() {
                 f32::INFINITY
             } else {
                 start_delay + run_time
@@ -604,6 +644,8 @@ pub fn spawn_fx(
                 ability: cue.ability,
                 on_hit: cue.on_hit,
                 channel: cancellable_channel,
+                appearance,
+                saw_arrival: false,
                 anchor_override: None,
                 ground_pos: cue.ground_pos,
                 age: 0.0,
@@ -1325,6 +1367,9 @@ pub fn step_fx_instances(
             let inst_ref = &mut *inst;
             let group_names = &inst_ref.group_names;
             for ev in &events {
+                if matches!(ev, FxEvent::TargetComplete(_) | FxEvent::ProjectileNear(_)) {
+                    inst_ref.saw_arrival = true;
+                }
                 if let Some(t) = spec.master_when_to_stop
                     && !inst_ref.master_stop_fired
                     && !master_name.is_empty()
@@ -2547,6 +2592,8 @@ fn spawn_fx_instance(
             ability,
             on_hit: false,
             channel: None,
+            appearance: None,
+            saw_arrival: false,
             anchor_override: Some(anchor),
             ground_pos: Some(anchor),
             age: 0.0,

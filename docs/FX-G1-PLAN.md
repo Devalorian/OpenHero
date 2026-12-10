@@ -64,7 +64,15 @@ These rules come from the audit. Each one is observed in the client unless it is
 Each step builds and runs on its own, so a mistake can be found at the step that made it.
 
 1. **Appearance data.** The ability script mapper records, for each appearance script, whether it plays a caster animation and whether it launches a projectile. The armory stores this with the ability's resolved effects for its use and its hit. The ability reader now also records where each script is named: the ability's activation, a sub-effect and its triggers, or an effect's appearance list with its `OnApply` flag (done).
-2. **Appearance runtime.** A new appearance record is kept for each effect cue. It holds the caster, the ability, the effects it started, and what it waits on. The effect graph removes an effect when its appearance ends, by the rules in section 2.
+2. **Appearance runtime.** A new appearance record is kept for each effect cue. It holds the caster, the ability, the effects it started, and what it waits on. The effect graph removes an effect when its appearance ends, by the rules in section 2. (done). Each resolved effect now records its script and what that script waits on: a caster animation, a projectile, or the lasting effect of an `OnApply` appearance list. Each script of an effect cue starts one appearance. An effect whose appearance is known no longer uses the guessed run time. These signals end the holds:
+   - The body driver reports when a caster starts an ability animation, when that animation finishes, and when a death, stun or knockdown cuts it short. Starting another ability's animation ends the previous one at once.
+   - A broken cast, an interruption or a death ends the caster's animation holds at once.
+   - A projectile hold ends 1 second after a projectile mover of the appearance arrives, or 1 second after the ability's hit. Without either, it ends after 5 seconds, which is OpenHero's own bound.
+   - A buff hold lasts while the fight shows the ability, or its debuff, running on the holder. If the fight never shows it within 0.5 seconds, the hold falls back to the recorded buff duration, which is OpenHero's guess.
+   - An appearance does not end before every one of its effects has started.
+   - No hold lasts more than 120 seconds, which is OpenHero's own bound.
+
+   Effects without a known script, such as the projectile fallback and actor effects, still use the guessed run time. Beams, continuous emitters and sub-spawners of channels are still removed by the older stop list.
 3. **Appearance end signals.** OpenHero's game already raises events for a broken cast, an interruption and a death. The plan adds these signals:
    - the end of the caster's ability animation, from the body animation player;
    - the start of the caster's next ability animation;

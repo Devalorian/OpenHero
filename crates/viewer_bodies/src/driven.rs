@@ -1108,6 +1108,16 @@ impl Driven {
         }
         let known = |name: &str| cache.borrow().get(name).copied().flatten();
         self.driver.request(request, &self.sets, &known);
+        // The effects of an ability's appearance wait for its animation.
+        match ask {
+            Ask::Ability(id) if chosen.is_some() => {
+                crate::fx::caster_action_started(play::EntityId(self.id), id);
+            }
+            Ask::Die | Ask::Stun { .. } | Ask::KnockDown { .. } => {
+                crate::fx::caster_action_finished(play::EntityId(self.id), true);
+            }
+            _ => {}
+        }
         if let Some(name) = chosen {
             self.ability_clip = Some(name.clone());
             let loaded = bank.clip(install, &folder, &skeleton, &name);
@@ -1295,6 +1305,10 @@ impl Driven {
             motion.turn_rate = turn / dt;
         }
         self.last_facing = facing;
+        // The ability animation finished when no action layer plays.
+        if !self.driver.swinging() && crate::fx::caster_action_playing(play::EntityId(self.id)) {
+            crate::fx::caster_action_finished(play::EntityId(self.id), false);
+        }
         // Load every clip the driver may name once per stance and cache its
         // length so per-frame stepping does zero allocations and zero clones.
         let stance = self.driver.stance();

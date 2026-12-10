@@ -64,6 +64,7 @@ impl Plugin for BodiesPlugin {
             .init_resource::<projectile_oracle::ProjectileOracle>()
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
+            .init_resource::<fx::FxAppearances>()
             .init_resource::<fx::FxCameraShake>()
             .init_resource::<fx::FxAreaWind>()
             .init_resource::<fx::FxSoundQueue>()
@@ -83,6 +84,7 @@ impl Plugin for BodiesPlugin {
                     holster_weapons,
                     fly_bolts,
                     fx::spawn_fx,
+                    fx::end_appearances,
                 )
                     .chain()
                     .in_set(Stage::Animation),

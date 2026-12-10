@@ -4,6 +4,7 @@
 //! (groups, dummies, particle emitters, models, ground and character projectors,
 //! point/spot lights, lightning beams, trails, and 3D-attenuated sound events).
 
+mod appearance;
 mod attach;
 mod graph;
 mod lightning;
@@ -17,6 +18,10 @@ mod step;
 pub use graph::{
     FxId, FxInstance, FxStopNow, actor_fx_id, mirror_body_ids, spawn_actor_fx, spawn_actor_fx_at,
     spawn_fx, spawn_world_fx, step_fx_instances, stop_world_fx,
+};
+pub use appearance::{
+    FxAppearances, caster_action_finished, caster_action_playing, caster_action_started,
+    end_appearances,
 };
 pub use lightning::sync_stealth_and_interact_vfx;
 pub use materials::{

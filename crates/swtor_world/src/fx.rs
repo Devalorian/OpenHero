@@ -920,6 +920,25 @@ pub struct ResolvedLightning {
     pub bloom_boost: f32,
 }
 
+/// What the appearance (one run of an ability's appearance script) that
+/// played an effect waits on before it ends. The client removes an effect
+/// without a master timeout when its appearance ends, and lets an effect with
+/// one run until the timeout. See `docs/FX-PARITY-AUDIT.md`, unknown 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppearanceHold {
+    /// The script is known. When this is `false`, OpenHero's older guessed
+    /// lifetime still applies to the effect.
+    pub known: bool,
+    /// The script plays a caster animation, and the appearance waits for it.
+    pub animation: bool,
+    /// The script launches a projectile, and the appearance waits until
+    /// 1 second after it arrives.
+    pub projectile: bool,
+    /// The script is the `OnApply` appearance of a lasting effect, and the
+    /// appearance is held until that effect is removed.
+    pub buff: bool,
+}
+
 /// Master group timer mode from `_fxMasterGroup._fxTimerType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FxTimerType {
@@ -975,6 +994,9 @@ pub struct ResolvedFx {
     pub condition_values: Vec<(String, String)>,
     pub display_name: String,
     pub master_name: String,
+    /// The appearance script that played this effect, and what it waits on.
+    pub appearance_script: String,
+    pub appearance_hold: AppearanceHold,
     pub master_timeout: f32,
     /// The master timeout the effect file gives, before OpenHero's projectile
     /// guesses change `master_timeout`. The client destroys the effect when

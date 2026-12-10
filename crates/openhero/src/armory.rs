@@ -1385,6 +1385,28 @@ pub(crate) fn ability_clips_and_fx(
         if has_charged && s_lower.contains("no_charge") {
             continue;
         }
+        // What this script's appearance waits on before it ends.
+        let appearance_hold = swtor_world::fx::AppearanceHold {
+            known: true,
+            animation: script
+                .played
+                .iter()
+                .any(|p| p.who == fmt_swtor::gom::epp::Who::Caster && !p.overlay),
+            projectile: script.effects.iter().any(|o| {
+                o.projectile_speed.is_some_and(|s| s > 0.01)
+                    || o.projectile_constant_time.is_some_and(|t| t > 0.0)
+            }),
+            buff: ability.appearances.iter().any(|a| {
+                a.script.eq_ignore_ascii_case(&script.script)
+                    && matches!(
+                        a.origin,
+                        swtor_world::abilities::AppearanceOrigin::AppearanceList {
+                            on_apply: true,
+                            ..
+                        }
+                    )
+            }),
+        };
         let mut script_clips: Vec<String> = Vec::new();
         let name_lower = name.to_ascii_lowercase();
         let is_passive_proc = s_lower.contains(".skill.")
@@ -1591,6 +1613,8 @@ pub(crate) fn ability_clips_and_fx(
                 continue;
             };
             resolved.is_looping = fx.is_looping;
+            resolved.appearance_script = script.script.clone();
+            resolved.appearance_hold = appearance_hold;
             if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01).or_else(|| {
                 (!resolved.arcs.is_empty())
                     .then_some(script_proj_speed)
