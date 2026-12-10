@@ -23,7 +23,35 @@ use swtor_world::quests::{Mission, MissionTask, Missions};
 
 use super::panel_data::MapMarker;
 
+/// Whether `name` is the name of one of `missions`, remembered for the
+/// missions read: `Missions::find` walks every mission for a name it does
+/// not hold, and the map asked again for each of the page's notes every
+/// frame (36-100 ms a frame).
+fn names_mission(missions: &Missions, name: &str) -> bool {
+    type Seen = (usize, usize, HashMap<String, bool>);
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
+        std::sync::LazyLock::new(Default::default);
+    let which = (std::ptr::from_ref(missions) as usize, missions.len());
+    let Ok(mut seen) = SEEN.lock() else {
+        return missions
+            .find(name)
+            .is_some_and(|f| f.name.eq_ignore_ascii_case(name));
+    };
+    if (seen.0, seen.1) != which {
+        *seen = (which.0, which.1, HashMap::new());
+    }
+    if let Some(known) = seen.2.get(name) {
+        return *known;
+    }
+    let known = missions
+        .find(name)
+        .is_some_and(|f| f.name.eq_ignore_ascii_case(name));
+    seen.2.insert(name.to_string(), known);
+    known
+}
+
 /// Ids for markers that are not area notes (NPCs).
+
 const NPC_MARKER_IDS: u32 = 900_000;
 /// How near a mission's note has to be to a taxi pad to be its breadcrumb.
 const BREADCRUMB_REACH_M: f32 = 3.0;
@@ -188,10 +216,8 @@ pub(crate) fn collect_with_npcs(
 
     // A note is a mission's when its folder is a mission the install has.
     let is_mission = |n: &AreaNote| {
-        n.mission().is_some_and(|m| {
-            live.missions
-                .is_some_and(|ms| ms.find(&m).is_some_and(|f| f.name.eq_ignore_ascii_case(&m)))
-        })
+        n.mission()
+            .is_some_and(|m| live.missions.is_some_and(|ms| names_mission(ms, &m)))
     };
     // A held mission's notes fitting its open tasks, with the task.
     let mut shown: Vec<(&AreaNote, &Held<'_>, &MissionTask)> = Vec::new();

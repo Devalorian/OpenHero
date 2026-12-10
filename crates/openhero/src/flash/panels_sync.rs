@@ -420,8 +420,12 @@ pub(super) fn sync_panels(
     taxis: Option<Res<crate::taxi::Taxis>>,
     givers: Option<Res<crate::map_givers::MissionGivers>>,
     mut icons_task: Local<Option<bevy::tasks::Task<inventory_ui::GearIcons>>>,
-    mut npc_icons: Local<(Option<u64>, Vec<super::panel_data::MapMarker>)>,
+    mut npc_icons: Local<(Option<u64>, Vec<panel_data::MapMarker>)>,
+    mut map_pictures: Local<
+        Option<bevy::tasks::Task<(flash_hud::game::Image, flash_hud::game::Image)>>,
+    >,
 ) {
+
 
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
@@ -822,19 +826,33 @@ pub(super) fn sync_panels(
             .as_ref()
             .zip(overlay.map_page)
             .and_then(|(cached, i)| cached.page(i));
-        let (smallmap, worldmap) = match &page {
-            Some(view) => (
-                render_area_worldmap(view, SMALLMAP_SIZE),
-                render_area_worldmap(view, WORLDMAP_SIZE),
-            ),
-            None => (render_radar(SMALLMAP_SIZE), render_radar(WORLDMAP_SIZE)),
-        };
-        overlay
-            .thread
-            .set_dynamic_image("img://rtt_smallmap", smallmap);
-        overlay
-            .thread
-            .set_dynamic_image("img://rtt_worldmap", worldmap);
+        match &page {
+            // The page's two pictures are scaled on a worker (150-180 ms
+            // on the main thread) and sent when they are done, below.
+            Some(view) => {
+                let (image, min_xz, max_xz) = (view.image.clone(), view.min_xz, view.max_xz);
+                *map_pictures = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                    let view = super::maps::MapPageView {
+                        image: &image,
+                        min_xz,
+                        max_xz,
+                    };
+                    (
+                        render_area_worldmap(&view, SMALLMAP_SIZE),
+                        render_area_worldmap(&view, WORLDMAP_SIZE),
+                    )
+                }));
+            }
+            None => {
+                *map_pictures = None;
+                overlay
+                    .thread
+                    .set_dynamic_image("img://rtt_smallmap", render_radar(SMALLMAP_SIZE));
+                overlay
+                    .thread
+                    .set_dynamic_image("img://rtt_worldmap", render_radar(WORLDMAP_SIZE));
+            }
+        }
         // The HUD's map data keeps one rectangle for every map but the
         // minimap (`MapDataProvider.setWorldMapBounds(minX, minY, maxX,
         // maxY)`, where its "y" is the world's z).
@@ -851,6 +869,17 @@ pub(super) fn sync_panels(
         }
     }
 
+    if let Some(task) = map_pictures.as_mut()
+        && let Some((smallmap, worldmap)) = bevy::tasks::block_on(bevy::tasks::poll_once(task))
+    {
+        *map_pictures = None;
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_smallmap", smallmap);
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_worldmap", worldmap);
+    }
     marks.0.mark("map");
     // The HUD's minimap (`Map`, `img://rtt_minimap`): the engine draws the
     // map around the player at the HUD's zoom, north up, and tells the HUD
