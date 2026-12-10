@@ -3274,7 +3274,6 @@ pub(crate) fn show_area_people(
                         conversation,
                         screen_name: screen_names[at].clone(),
                         phased_out: false,
-                        encounter_instance: spawner.encounter_instance,
                     });
                 }
             }

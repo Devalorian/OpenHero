@@ -674,6 +674,42 @@ impl Missions {
         self.tick(log, &objectives)
     }
 
+    /// A conversation has been played to its end, and its nodes tested the
+    /// missions in `tested` (quest, the task states a node required it at):
+    /// a held mission's "speak to" task on its current step whose state one
+    /// of those nodes required is done. The game's server finishes such a
+    /// task when the conversation ends; the task itself may name only an
+    /// object the client doesn't have ("Talk to Callef" names a placed
+    /// encounter of the server's), while the conversation's opening line
+    /// is gated on exactly that task's state.
+    pub fn record_conversation(&self, log: &mut Log, tested: &[(u64, Vec<i64>)]) -> Vec<Change> {
+        let mut objectives = vec![];
+        for (quest, states) in tested {
+            let (Some(step), Some(&index)) = (log.step(*quest), self.by_id.get(quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.kills.is_empty()
+                    && !t.talks.is_empty()
+                    && !t.holocall
+                    && t.state.is_some_and(|s| states.contains(&s))
+                    && log.task_count(*quest, t.key) < t.count
+                    && !objectives
+                        .iter()
+                        .any(|o: &Objective| o.key == t.key && o.mission == index)
+                {
+                    objectives.push(Objective {
+                        mission: index,
+                        step,
+                        key: t.key,
+                        count: t.count,
+                    });
+                }
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
     /// The holocom calls waiting for the player: every held mission whose
     /// step has a task done by answering a call (`qst::TASK_HOLOCALL`, "Click
     /// On Your Holocom Button") that isn't done yet, with the NPC calling.
@@ -1508,6 +1544,52 @@ mod tests {
         );
         missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
         assert_eq!(log.step(9), Some(4));
+    }
+
+    #[test]
+    fn a_conversation_gated_on_a_speak_to_task_does_it() {
+        let speak = |state: i64| MissionStep {
+            branch: 1,
+            number: 7,
+            tasks: vec![MissionTask {
+                number: 1,
+                key: task_key(1, 7, 1),
+                text: Some("Talk to Callef".into()),
+                state: Some(state),
+                count: 1,
+                talks: vec![0xe000_7527],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.afr".into(),
+            steps: vec![
+                speak(77),
+                MissionStep {
+                    branch: 1,
+                    number: 8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 7);
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(9, vec![5])])
+                .is_empty()
+        );
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(8, vec![77])])
+                .is_empty()
+        );
+        missions.record_conversation(&mut log, &[(9, vec![77])]);
+        assert_eq!(log.step(9), Some(8));
     }
 
     #[test]

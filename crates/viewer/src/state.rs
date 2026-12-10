@@ -301,10 +301,6 @@ pub struct Npc {
     /// Hidden by the player's missions (a step's phasing): not shown, not
     /// to be talked to or marked.
     pub phased_out: bool,
-    /// The placed encounter it stands in (the room's instance id), which a
-    /// mission's "speak to" task may name instead of a record ("Talk to
-    /// Callef").
-    pub encounter_instance: Option<u64>,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored
