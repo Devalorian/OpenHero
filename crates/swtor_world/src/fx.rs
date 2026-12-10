@@ -1489,13 +1489,14 @@ pub fn resolve_with_default<F>(
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
 {
-    resolve_recursive(fx_name, default_target, 0, &mut read_file)
+    resolve_recursive(fx_name, default_target, 0, &[], &mut read_file)
 }
 
 fn resolve_recursive<F>(
     fx_name: &str,
     default_target: AttachTarget,
     depth: usize,
+    params: &[(String, String)],
     read_file: &mut F,
 ) -> Option<ResolvedFx>
 where
@@ -1509,7 +1510,7 @@ where
         "/resources/art/fx/fxspec",
     )?;
     let bytes = read_file(&path)?;
-    let xml = fxspec::read_fxspec_xml(&bytes).ok()?;
+    let xml = fxspec::read_fxspec_xml_with(&bytes, params).ok()?;
     Some(resolve_xml(fx_name, default_target, depth, &xml, read_file))
 }
 
@@ -1964,6 +1965,20 @@ impl ResolvedFx {
 
 /// Convenience wrapper over [`tor_vfs::Install`].
 pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Option<ResolvedFx> {
+    resolve_with_params(install, fx_name, on_hit, &[])
+}
+
+/// As [`resolve`], with the dynamic data the effect is played with. `@`
+/// bindings are written into the fields their nodes name before the file is
+/// read, and the other pairs become the effect's condition values. Effects
+/// that this one spawns are resolved without the data. (Inferred: the client
+/// path that passes dynamic data to spawned effects has not been read.)
+pub fn resolve_with_params(
+    install: &tor_vfs::Install,
+    fx_name: &str,
+    on_hit: bool,
+    params: &[(String, String)],
+) -> Option<ResolvedFx> {
     let base = fx_name.rsplit('/').next().unwrap_or(fx_name);
     if base.starts_with("audio_") {
         return None;
@@ -1973,12 +1988,15 @@ pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Optio
     } else {
         AttachTarget::Caster
     };
-    resolve_with_default(fx_name, default_target, |path| {
+    let mut read_file = |path: &str| {
         install
             .read(path)
             .and_then(Result::ok)
             .map(|c| c.into_owned())
-    })
+    };
+    let mut out = resolve_recursive(fx_name, default_target, 0, params, &mut read_file)?;
+    out.apply_params(params);
+    Some(out)
 }
 
 const FX_TO_METRES: f32 = 10.0;
@@ -2779,7 +2797,7 @@ where
             } else {
                 attach_target
             };
-            if let Some(nested) = resolve_recursive(&sub_name, sub_target, depth + 1, read_file) {
+            if let Some(nested) = resolve_recursive(&sub_name, sub_target, depth + 1, &[], read_file) {
                 let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().max(0.0))

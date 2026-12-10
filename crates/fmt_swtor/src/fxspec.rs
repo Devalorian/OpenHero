@@ -1692,8 +1692,70 @@ fn str_field(map: &BTreeMap<&str, &str>, key: &str) -> String {
 
 /// Reads a HeroEngine `_FxSpec` XML file from UTF-8 or UTF-16LE bytes.
 pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
+    read_fxspec_xml_with(bytes, &[])
+}
+
+/// Writes play-time bindings into the node fields they name, the way the
+/// client applies `@` dynamic data. A node takes a value only when its
+/// `_fxCheckDynData` flag is set and its `_fxStartIF` table lists the key,
+/// matched exactly. The value replaces the field's text, so it goes through
+/// the same parsing as an authored value. Returns how many fields were set.
+pub fn apply_bindings(root: &mut crate::mat::Element, params: &[(String, String)]) -> usize {
+    if !params.iter().any(|(k, _)| k.starts_with('@')) {
+        return 0;
+    }
+    let mut set = 0;
+    // Every node in a node list is an `<e>` element whose fields are `<f>`.
+    let gate = StartGate::read(root);
+    if gate.check_dyn_data {
+        for (key, field) in &gate.bindings {
+            if field.is_empty() {
+                continue;
+            }
+            let Some((_, value)) = params.iter().find(|(k, _)| k == key) else {
+                continue;
+            };
+            if let Some(f) = root.children.iter_mut().find(|c| {
+                c.name.eq_ignore_ascii_case("f") && c.attribute("name") == Some(field.as_str())
+            }) {
+                f.text = value.clone();
+                f.children.clear();
+            } else {
+                root.children.push(crate::mat::Element {
+                    name: "f".to_string(),
+                    text: value.clone(),
+                    attributes: vec![("name".to_string(), field.clone())],
+                    children: vec![],
+                });
+            }
+            set += 1;
+        }
+    }
+    for f in &mut root.children {
+        if f.name.eq_ignore_ascii_case("f") && f.attribute("name") != Some("_fxStartIF") {
+            for item in &mut f.children {
+                if item.name.eq_ignore_ascii_case("e") {
+                    set += apply_bindings(item, params);
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Reads a HeroEngine `_FxSpec` XML file, with play-time `@` bindings
+/// written into the nodes that list them (see [`apply_bindings`]).
+pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result<FxSpecXml, String> {
     let text = decode_utf16_or_utf8(bytes)?;
-    let root = crate::mat::read_xml(&text).map_err(|e| e.0)?;
+    let mut root = crate::mat::read_xml(&text).map_err(|e| e.0)?;
+    if let Some(node) = root
+        .children
+        .iter_mut()
+        .find(|c| c.name.eq_ignore_ascii_case("marshalData"))
+        .and_then(|m| m.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case("node")))
+    {
+        apply_bindings(node, params);
+    }
     let node = root
         .child("marshalData")
         .and_then(|m| m.child("node"))
@@ -3089,6 +3151,45 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
 
 #[cfg(test)]
 mod tests {
+    /// A binding writes its value into the one field the node names, only
+    /// on nodes with `_fxCheckDynData` set, and only for an exact key.
+    #[test]
+    fn bindings_set_the_named_field_on_listing_nodes() {
+        let xml = "<nodeWClasses><marshalData><node id='0'><f name='_fxModelList'>\
+            <e><f name='_fxName'>a</f><f name='_fxCheckDynData'>true</f>\
+            <f name='_fxAttachBone'>old</f>\
+            <f name='_fxStartIF'><k>@fxAttachBone</k><e>_fxAttachBone</e></f></e>\
+            <e><f name='_fxName'>b</f><f name='_fxCheckDynData'>false</f>\
+            <f name='_fxAttachBone'>old</f>\
+            <f name='_fxStartIF'><k>@fxAttachBone</k><e>_fxAttachBone</e></f></e>\
+            <e><f name='_fxName'>c</f><f name='_fxCheckDynData'>true</f>\
+            <f name='_fxAttachBone'>old</f></e>\
+            </f></node></marshalData></nodeWClasses>";
+        let mut root = crate::mat::read_xml(xml).unwrap();
+        let node = root
+            .children
+            .iter_mut()
+            .find(|c| c.name == "marshalData")
+            .and_then(|m| m.children.iter_mut().find(|c| c.name == "node"))
+            .unwrap();
+        let p = |k: &str| vec![(k.to_string(), "bip01_head".to_string())];
+        assert_eq!(apply_bindings(&mut node.clone(), &p("@FXATTACHBONE")), 0);
+        assert_eq!(apply_bindings(node, &p("@fxAttachBone")), 1);
+        let bones: Vec<String> = node.children[0]
+            .children
+            .iter()
+            .map(|e| {
+                e.children
+                    .iter()
+                    .find(|f| f.attribute("name") == Some("_fxAttachBone"))
+                    .unwrap()
+                    .text
+                    .clone()
+            })
+            .collect();
+        assert_eq!(bones, ["bip01_head", "old", "old"]);
+    }
+
     /// The weapon rig's node tables, as the game writes them: a condition
     /// list with `ON`, `TRAILS` and `WEAPONHAND`, plus one binding.
     #[test]
