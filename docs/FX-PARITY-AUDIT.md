@@ -248,6 +248,10 @@ So the effects that cannot end themselves last exactly as long as the appearance
 - With `NORMAL` or `FADEOUT`, stopping the emitter pauses it. A paused emitter spawns no new particles, and its live particles live out their lifespans. The client treats `FADEOUT` the same way as `NORMAL` here.
 - With `HIDE`, stopping the emitter also removes its particles at once.
 
+**Appearances held by a lasting effect (observed, with one inference).** A lasting effect on a unit, such as a buff or a debuff, plays its `OnApply` appearance and holds it. When the effect object is reset, it lets the appearance go, and the appearance ends in the usual way. That the reset happens when the buff or debuff is removed is inferred. An `OnRemove` appearance ends as soon as its steps have run.
+
+**Census of appearance ends.** OpenHero's `appearance_end_census` tool sorts all 20,655 appearance scripts by what they wait on. 1,565 wait on a caster animation and a projectile, 6,748 on a caster animation only, 682 on a projectile only, and 11,660 on neither. The scripts that wait on neither play 6,753 effects without a master timeout. 4,236 of those effects loop, and only 80 of them carry a `StopFX` handle. Most of these scripts are buffs, debuffs, loops, ticks, passives, stuns and shields, which the `OnApply` hold explains. Which of them are `OnApply` appearances, and which are not, was not counted. That needs the trigger each ability gives each script.
+
 **Removing an effect (observed, with one inference).** When an effect is removed, each of its nodes hands its scene object to a removal list. The client empties that list once per frame and removes every object on it. So the live particles of a removed effect disappear on the next frame. This last step is inferred, because the scene's removal step was not read to its end.
 
 **Nodes that stop themselves (observed).** The client was searched for every place that raises a node event.

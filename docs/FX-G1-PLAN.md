@@ -9,7 +9,7 @@ Both questions were answered in the client. The answers are recorded in the audi
 1. **Live particles after a removal.** Removing an effect removes its particles on the next frame. This is inferred, because one step of the removal was not read to its end. Stopping an emitter is different. A `NORMAL` or `FADEOUT` emitter stops spawning, and its live particles finish their lifespans. A `HIDE` emitter loses its particles at once.
 2. **Nodes that stop themselves.** Only the transformer stops itself, when its transform finishes. The transform arc and the model fader raise their stop event when they finish, without stopping. Every other node class stops only through its stop trigger.
 
-The first answer raises a new check. A hit appearance usually has no caster animation and no projectile, so its effects end as soon as its steps run. A hit effect without a master timeout would then be removed, with its particles, right after it starts. Before step 2 is built, a census must count how many hit effects have no master timeout. If many do, something keeps them alive that this research has not found, and that must be found first.
+The first answer raised a check, and a census ran. 11,660 of the 20,655 appearance scripts wait on neither a caster animation nor a projectile. These scripts play 6,753 effects without a master timeout, and 4,236 of those effects loop. Most of the scripts are buffs, debuffs, loops, ticks, passives, stuns and shields. The client keeps them alive through a third holder: a lasting effect holds its `OnApply` appearance until the effect is removed. One count is still missing. The census does not know which trigger each ability gives each script, so it cannot yet say how many untimed effects sit in appearances that nothing holds. That count comes before step 2.
 
 ## 2. The rules to implement
 
@@ -43,6 +43,8 @@ These rules come from the audit. Each one is observed in the client unless it is
   - The ability's activation ends, for an ability with a cast or channel time. Its effects end in the usual way if the ability succeeded, and at once if it failed or was interrupted. That the time checked is the cast or channel time is inferred.
   - The caster dies, or is interrupted, stunned or knocked back. Its effects end at once. Which caster events the client uses here was not found, so this list is inferred.
 - An appearance that launched a projectile ends 1 second after the projectile arrives. Its effects end in the usual way.
+- An `OnApply` appearance of a lasting effect, such as a buff or a debuff, is held until the effect is removed. Its effects then end in the usual way. That the hold ends when the effect is removed is inferred.
+- An `OnRemove` appearance ends as soon as its steps have run.
 - Ending effects in the usual way means this: an effect with a master timeout keeps running until the timeout destroys it, and an effect without one is removed at once.
 - Ending effects at once means every effect of the appearance is removed at once.
 - The `StopFX` command removes the effect stored under its handle at once.
@@ -58,6 +60,7 @@ Each step builds and runs on its own, so a mistake can be found at the step that
    - the start of the caster's next ability animation;
    - the end of a cast or channel, with its success or failure;
    - the arrival of each projectile, with the 1-second wait after it.
+   - the application and removal of each buff and debuff, with the trigger of each of its appearances.
 4. **Master and group rules.** The effect graph follows the master and group rules in section 2. A group timeout no longer stops the group. A stopped master is destroyed after 5 seconds instead of 1.5 seconds.
 5. **Node rules.** The guessed node lifetimes are removed. The transformer's self-stop and the finish events of the transform arc and the model fader are kept or added. `FADEOUT` emitters are stopped like `NORMAL` emitters.
 6. **`StopFX`.** The script's `StopFX` command removes the effect stored under its handle at once, at the time of its step. It replaces the current timed stop.
