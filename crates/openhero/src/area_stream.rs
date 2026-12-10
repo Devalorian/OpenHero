@@ -1463,10 +1463,6 @@ pub(crate) const LOADING_SCREEN_FRAMES: u32 = 2;
 /// renderer never reports a complete frame still loads after this.
 pub(crate) const LOADING_SCREEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long the loading screen waits for the streamer to dress the NPCs by
-/// the arrival point before it lifts anyway.
-pub(crate) const LOADING_NPC_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// The camera that draws the loading screen, on top of the area's own
 /// camera. The area's camera draws nothing at all until Bevy has compiled the
 /// shaders of its tone mapping, bloom, ambient occlusion and anti-aliasing,
@@ -1699,29 +1695,11 @@ pub(crate) fn reveal_area(
     reveal: Option<Res<RevealArea>>,
     drawn: Res<viewer::drawn::DrawnFrames>,
     screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
-    npcs: Option<Res<PendingAreaNpcs>>,
-    walk: Option<Res<Walk>>,
 ) {
     let _slow = SlowSystem::new("reveal_area");
     let Some(reveal) = reveal else {
         return;
     };
-    // The NPCs by the player are dressed by the streamer, one a frame,
-    // behind the loading screen: it lifts on a populated area, as SWTOR's
-    // does, unless they take longer than the limit.
-    let npcs_waiting = npcs
-        .as_deref()
-        .zip(walk.as_deref())
-        .is_some_and(|(npcs, walk)| {
-            let at = viewer::area_to_bevy(walk.motion.feet);
-            let r2 = npcs.stream_radius * npcs.stream_radius;
-            npcs.pending
-                .iter()
-                .any(|s| Vec3::from(s.position).distance_squared(at) <= r2)
-        });
-    if npcs_waiting && reveal.since.elapsed() < LOADING_NPC_LIMIT {
-        return;
-    }
     let shown = drawn.count().saturating_sub(reveal.drawn) >= LOADING_SCREEN_FRAMES;
     if !shown && reveal.since.elapsed() < LOADING_SCREEN_LIMIT {
         return;
@@ -2808,13 +2786,15 @@ pub(crate) fn show_area(
                     let use_streaming = stream_radius > 0.0
                         && arrival_at.is_some()
                         && !creature_spawners.is_empty();
-                    // The NPCs are left to the streamer, which reads each
-                    // look on a worker and dresses one a frame; the loading
-                    // screen stays up until the ones by the arrival point
-                    // wear their looks (`reveal_area`). Dressing them all in
-                    // this one frame cost 1.3 s of it on Tython.
-                    // `OPENHERO_NPC_STREAM_ALL=0` dresses them here again.
-                    let upfront = std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "0")
+                    // The NPCs by the arrival point are dressed here, behind
+                    // the loading screen, with their materials decoded in
+                    // parallel first. `OPENHERO_NPC_STREAM_ALL=1` leaves them
+                    // all to the streamer instead: the loading frame is
+                    // shorter, but the streamer decodes one NPC's materials
+                    // at a time on the main thread, and the first seconds of
+                    // play stall for it (2.3 s, 4.3 s, 1.3 s frames on
+                    // Tython), so it is off by default.
+                    let upfront = !std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "1")
                         || creature_spawners.len() <= NPC_STREAM_THRESHOLD;
                     let stream_r2 = if upfront {
                         stream_radius * stream_radius
@@ -3050,9 +3030,7 @@ pub(crate) fn show_area(
                             look_library,
                             mesh_cache,
                             reading: Default::default(),
-                            // The looks the loading screen's worker read
-                            // for the NPCs left to the streamer.
-                            read: ahead.take().map(|(looks, ..)| looks).unwrap_or_default(),
+                            read: Default::default(),
                         });
                     }
                     if music_enabled() {
