@@ -1522,12 +1522,36 @@ impl Director {
     fn holocall_shot(&self) -> Option<(CameraShot, String)> {
         let h = self.holocall.as_ref()?;
         let stage = self.stage(&h.stage)?;
-        let cam = if self.speaker_is_player {
-            "CAM2"
+        // The stage's camera whose subject (the first mark it frames) is the
+        // one speaking: `CAM1` frames PC1 over the caller's shoulder for the
+        // player's lines, `CAM10` frames the caller on NPC1 for theirs.
+        let subject = if self.speaker_is_player {
+            "PC1"
         } else {
-            "CAM1"
+            "NPC1"
         };
-        let shot = stage.camera_shot(cam)?;
+        let frames_subject = |m: &&stg::Mark| {
+            m.frames
+                .first()
+                .is_some_and(|f| f.eq_ignore_ascii_case(subject))
+        };
+        let cam = stage
+            .stage
+            .cameras()
+            .filter(frames_subject)
+            .min_by_key(|m| {
+                // The plainest shot first: over the shoulder, then by number.
+                let ots = m.shot_type.as_deref() == Some("OVER_THE_SHOULDER");
+                let n: u32 = m
+                    .name
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(u32::MAX);
+                (!ots, n)
+            })
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "CAM1".to_string());
+        let shot = stage.camera_shot(&cam)?;
         Some((shot, format!("{}:{cam}", h.stage)))
     }
 
@@ -3549,25 +3573,27 @@ mod tests {
             None,
         );
         pc1.actor_action = Some("holocall.talk_loop".into());
+        // CAM1 frames the player over the caller's shoulder; CAM10 frames
+        // the caller.
+        let mut cam1 = mark(
+            "CAM1",
+            Kind::Camera,
+            [-0.0455, 0.1596, -0.0737],
+            Some([1.0, 214.251, 0.0]),
+            Some(35.0),
+        );
+        cam1.frames = vec!["PC1".into(), "NPC1".into()];
+        cam1.shot_type = Some("OVER_THE_SHOULDER".into());
+        let mut cam10 = mark(
+            "CAM10",
+            Kind::Camera,
+            [-0.0179, 0.1577, -0.037],
+            Some([7.0, 232.0, 0.0]),
+            Some(30.0),
+        );
+        cam10.frames = vec!["NPC1".into(), "CC1".into()];
         let stage = Stage {
-            marks: vec![
-                mark(
-                    "CAM1",
-                    Kind::Camera,
-                    [-0.0618, 0.1623, -0.1182],
-                    Some([3.0, 209.126, 0.0]),
-                    Some(30.0),
-                ),
-                mark(
-                    "CAM2",
-                    Kind::Camera,
-                    [-0.0629, 0.1951, 0.0281],
-                    Some([-21.0, 289.099, 0.0]),
-                    Some(31.9),
-                ),
-                npc1,
-                pc1,
-            ],
+            marks: vec![cam1, cam10, npc1, pc1],
             auto_cameras: vec![],
             numbers: vec![],
         };
@@ -3644,7 +3670,7 @@ mod tests {
         });
         assert_eq!(
             label.as_deref(),
-            Some("stg.location.all.holo.personal_holo:CAM1")
+            Some("stg.location.all.holo.personal_holo:CAM10")
         );
         assert_eq!(
             personal_holo_stage("bfa"),
