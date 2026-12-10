@@ -1354,6 +1354,30 @@ impl Director {
         }
     }
 
+    /// Every overlay `conversation`'s timelines can fade to (`Fade to
+    /// Overlay`), once each, in the order they first appear: what the HUD's
+    /// overlay window loads as the conversation begins.
+    pub fn overlays_used(
+        &self,
+        conversation: &Conversation,
+    ) -> Vec<crate::overlays::OverlayScreen> {
+        let mut out: Vec<crate::overlays::OverlayScreen> = Vec::new();
+        let actions = conversation
+            .nodes
+            .iter()
+            .flat_map(|n| &n.timelines)
+            .flat_map(|t| &t.keyframes)
+            .flat_map(|k| &k.actions);
+        for action in actions.filter(|a| a.kind == "Fade to Overlay") {
+            if let Some(screen) = self.overlays.screen(&overlay_screen_name(&action.params))
+                && !out.iter().any(|o| o.kind == screen.kind)
+            {
+                out.push(screen.clone());
+            }
+        }
+        out
+    }
+
     pub fn stage(&self, fqn: &str) -> Option<&WorldStage> {
         self.stages.get(&fqn.trim().to_ascii_lowercase())
     }
@@ -3376,6 +3400,58 @@ mod tests {
             Some("mv_pistol_threaten_walk_enter")
         );
         assert_eq!(weapon_role_clip("Test", Weapon::Saber), None);
+    }
+
+    #[test]
+    fn a_conversation_preloads_each_overlay_it_fades_to_once() {
+        let mut dir = plain_director(None);
+        let screen = |kind, swf: &str| crate::overlays::OverlayScreen {
+            kind,
+            swf: swf.into(),
+            cinematic: true,
+            priority: 0,
+        };
+        dir.overlays = crate::overlays::OverlayTable::from_screens([
+            (
+                "Valkorion_Cinematic".to_string(),
+                screen(14, "valkorian_cinematic_weak"),
+            ),
+            (
+                "Security_Cam_Cinematic".to_string(),
+                screen(7, "securitycam"),
+            ),
+        ]);
+        let cnv = Conversation {
+            nodes: vec![
+                one_node(
+                    1,
+                    None,
+                    vec![act("Fade to Overlay", "3.00", 0, "Valkorion_Cinematic")],
+                ),
+                one_node(
+                    2,
+                    None,
+                    vec![act(
+                        "Fade from Overlay",
+                        "Instant",
+                        0,
+                        "Valkorion_Cinematic;",
+                    )],
+                ),
+                one_node(
+                    3,
+                    None,
+                    vec![
+                        act("Fade to Overlay", "1.50", 0, "Valkorion_Cinematic"),
+                        act("Fade to Overlay", "1.00", 0, "Security_Cam_Cinematic;"),
+                        act("Fade to Overlay", "1.00", 0, "No_Such_Screen"),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let kinds: Vec<i64> = dir.overlays_used(&cnv).iter().map(|o| o.kind).collect();
+        assert_eq!(kinds, vec![14, 7]);
     }
 
     #[test]

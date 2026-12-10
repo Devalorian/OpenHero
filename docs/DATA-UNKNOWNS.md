@@ -11,6 +11,12 @@ holding 812,754 files. Unpacked, they come to 111.99 GB.
 > `mapnotes`, `ui_xml`, `SDEF`, and `SCPT` headers (encrypted `SCPT` bytecode
 > payloads remain unread).
 >
+> **Update (2026-12-09, `main`):** The `SCPT` payload is now understood. It
+> is encrypted with a simple byte cipher and holds compiled x86-64 code with
+> its strings, types, imports, symbols and relocations. The full layout is in
+> `EMULATOR-CROSS-REFERENCE.md`, section 2. `fmt_swtor::scpt` reads the
+> header, the strings and the name hashes, but not the later tables yet.
+>
 > **Update (2026-12-06, `main`):** `data-readers` has been merged into `main`, and subsequent `main` commits (`PR #1`, `PR #4`, `PR #5`) also read `.hms` heightfields/weights/detail grass, `basewater.wtr` water meshes, `AlphaMode::Full`/`Multiply`, and `pth.` looping placeable paths. The file-count tables below reflect the `2026-12-02` census.
 
 The census answers one question. Which of those 812,754 files can one of our
@@ -147,6 +153,11 @@ game object indexes. The header is fixed:
 SCPT | u16 6 | u16 5 | u32 1 | u32 0 | u32 varies | u32 0xd000XXXX
      | u32 0x00000201 | u32 0 | u32 varies | then the payload
 ```
+
+**Superseded on 2026-12-09.** The rest of this section describes the first
+census. The payload is now decoded, and its layout is in
+`EMULATOR-CROSS-REFERENCE.md`, section 2. Each file is stored at
+`/resources/systemgenerated/compilednative/<script id in decimal>`.
 
 The payload from about offset 0x28 has near-maximum byte entropy. It is not
 zlib, gzip, zstd or lzma, since no signature for those appears. Nothing in
@@ -483,4 +494,5 @@ Ordered by what each unlocks.
    today.
 6. The RIFF streams. `swtor_prep` already reads the containers, so this is
    playback work and not format work. The viewer has no music.
-7. SCPT. Nothing is known, so leave it until something needs it.
+7. SCPT. The layout is now known (see `EMULATOR-CROSS-REFERENCE.md`). The
+   remaining work is to read the later tables when something needs them.

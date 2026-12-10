@@ -614,6 +614,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         overlay_requests: Vec::new(),
+        overlay_preload: Vec::new(),
         foe_records: std::collections::HashMap::new(),
         foe_respawns: std::collections::HashMap::new(),
         foe_spawners: std::collections::HashMap::new(),

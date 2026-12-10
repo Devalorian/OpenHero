@@ -1,0 +1,175 @@
+# FX Parity Handoff
+
+Written on 2026-12-09 at the end of a session. This document records where the effort to bring OpenHero's effects in line with SWTOR's stands, what was learned, and how to resume. The full audit is in `FX-PARITY-AUDIT.md`. The raw client findings, with addresses, are kept outside this repository in `swtor-binary-notes/FX-STARTIF-AND-HUE-BINARY-REFERENCE.md`.
+
+## Goal
+
+The user wants OpenHero's effects and combat effects to match SWTOR's. Many effects did not display correctly. The user works on `main` without a worktree, and checks visual results personally.
+
+## Commits from this session
+
+| Commit | What it holds |
+| --- | --- |
+| `cbbcd28` | The full effect pipeline audit and the census files |
+| `2e3c58d` | Research results on start conditions, condition sources and hue, plus two census tools |
+| `608197c` | The weapon script condition values, read from the decompiled script |
+| `19091ab` | Effect start conditions: every node reads its `_fxStartIF` table and `_fxCheckDynData` flag, and starts only when its conditions match |
+| `94bb687` | Weapon color condition values, and play-time bindings applied before sounds start |
+| `393e0c7`, `873111b` | The legacy effect code audit |
+| `173cf31` | The binding rewrite, described below |
+| `ba84226` | Each sound starts on its own trigger, node and delay |
+| `99295f4` | Each effect's sounds play once: the graph starts them, and the caller starts only a sound dummy's event |
+
+## What was learned
+
+### Start conditions and bindings (observed in the client)
+
+- Each effect node can carry a `_fxStartIF` table of key and value pairs.
+- The caller passes key and value pairs when an effect plays. A key that starts with `@` is a binding. Every other key is a condition value, stored once for the whole effect. The first value given for a key is kept.
+- When a node's start trigger fires, every one of its conditions must have a stored value that matches exactly, letter case included. A missing key or a different value stops the node from starting. An empty condition value matches only an empty passed value. Nothing skips empty entries.
+- Conditions are checked only when the node's `_fxCheckDynData` flag is true. (Inferred from data: 9,707 condition nodes set it true and 168 false.)
+- A binding is applied only on nodes whose table lists the key, and only when their `_fxCheckDynData` flag is set. The table names the one field the key sets. Keys are case-sensitive, because the client hashes them without folding case.
+- Bindings target 56 different fields. The complete list with node counts is in the audit's section L1.
+
+### Where condition values come from
+
+- A client script sets `ON`, `OFF`, `TRAILS` and `WEAPONHAND` on each equipped weapon's effect when the weapon turns on or off, and plays the effect again with `FIRE=TRUE` when it fires. The exact values are in the audit.
+- Appearance scripts pass other condition keys, such as `ATTACKSIDE`, `FXTRAILRT`, `ITEM` and `POWER`.
+- `WEAPONCOLOR` and `CRITSWING` are condition keys filled from weapon data during play. Effects test `WEAPONCOLOR` for `RED`, `ORANGE`, `PURPLE`, `BLUE`, `GREEN`, `YELLOW`, `WHITE`, or an empty value.
+- 27 standard blaster bolt effects test for an empty `WEAPONCOLOR`. Three have one variant for each color and no empty variant. Which value the game passes for those weapons is unknown.
+
+### Hue
+
+- The game has 172 named hues in `/resources/server/tbl/fxhuecolors.tbl`. Each is a color gradient.
+- The request that plays an effect can carry one hue name, and the whole effect shares it. Model nodes and particle systems that use hue both receive it.
+- How a gradient becomes the four particle hue shader colors has not been traced.
+
+### Particle size (observed)
+
+- Size is `Size2D`, evaluated at the particle's age over its lifespan. A missing `Size2D` gives 0.01. Values below 0.00001 become 0, and values above 1000 become 1.
+- `XScale2D` and `YScale2D` stretch the two quad axes, but only when both are set.
+- `ResizeEachUpdate` and `ScaleEachUpdate` decide whether these are evaluated every frame or once at birth. Both default to every frame.
+
+### Still not researched
+
+- Unknown 5: how a node's life ends without a stop trigger, and how group timeouts apply.
+- Unknown 6: child emitter behavior (`EmitSpec`, `EmitAtDeathSpec`, `EmitFXSpec`, `LinkChildren`, `ChildrenInheritMomentum`).
+- Part of both is already in the private simulation notes.
+
+## The binding rewrite (finished)
+
+`fmt_swtor::fxspec::apply_bindings` writes each `@` value into the field text of the nodes that list the key, before parsing. `swtor_world::fx::resolve_with_params` passes the values through it, then stores the condition values. The armory resolves every ability effect through it, and the gate tool does too.
+
+`ResolvedFx::apply_runtime_binding` sets the fields that only arrive during play, such as the `epp` implicit bindings. Each node's own `StartGate` decides whether it takes a value, so a key reaches only the nodes that list it. The resolved transformer now keeps `_fxStartDelay` and `_trDelay` apart, and the emitter keeps the particle lifespan before its modifier, so a play-time value can replace either one without being applied twice.
+
+The guessed `@` arms in `apply_params` are gone, with the effect-wide start delay and timeout they set. So is the travel-time arm in `apply_implicit_bindings_full`, which set every transformer and arc duration, and the 0.08 to 2 second limit on live travel time in the effect graph.
+
+### Which nodes the travel-time keys reach
+
+Counted over all 22,595 effect files, on nodes whose `_fxCheckDynData` flag is true. The keys come from the `epp` scripts; the census tool `epp_params_census` shows that every dynamic binding the scripts declare is one of these six keys.
+
+| Key | Field | Node list | Nodes |
+| --- | --- | --- | --- |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxList` | 450 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxEmitterList` | 187 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxTransformerList` | 16 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxModelList` | 8 |
+| `@fxStartDelay` | `_fxStartDelay` | `_fxProjectorList` | 2 |
+| `@trDuration`, `@_trDuration` | `_trDuration` | `_fxTransformerList` | 345 |
+| `@trDuration` | `_fxDuration` | `_fxTransformArcList` | 68 |
+| `@fxDuration` | `_fxDuration` | `_fxTransformArcList` | 69 |
+| `@fxDuration` | `_fxStartDelay` | `_fxEmitterList` | 26 |
+| `@trDuration` | `_fxStopDelay` | `_fxEmitterList` | 53 |
+| `@trDuration` | `_fxStopDelay` | `_fxModelList` | 40 |
+| `@trDuration` | `_fxStopDelay` | `_fxList` | 6 |
+| `@fxFireRate`, `@trDuration` | `_fxFireRate` | `_fxList` | 284 |
+| `@trDuration` | `_fxTimeOut` | `_fxList` | 6 |
+| `@ParticleLifeSpanModifier` | `_fxParticleLifeSpanModifier` | `_fxEmitterList` | 42 |
+
+Seven further entries list an empty field name, which binds nothing.
+
+The audit counts more entries per key because it counts every node, including the ones whose `_fxCheckDynData` flag is false and the master group, which the parser does not read a table for. A master group's `_fxControlScript` is the one bound field outside these lists, and the runtime setter writes it to the effect's control script.
+
+### Traced effects
+
+`fx_gate_trace` was run on five real effects an ability plays: `abilities/all/all_dynamic_saber_crit_trail_01`, `abilities/all/all_dynamic_saber_crit_trail_fade_01`, `abilities/sith_inquisitor/si_lightningdrain_bodyarcs`, `abilities/blasterfire/dynamic_standard_blaster_bolt` and `abilities/trooper/tr_full_auto_dynamic_muzzle_flash`.
+
+- The two saber trail effects start their `Trail` group and their emitter. The group lists `@fxStartDelay` and `@fxFireRate`, and the emitter lists `@fxTrailDecayModifier` and `@fxParticleLifeSpanModifier`.
+- The lightning drain effect's sound node lists `@audio`, and its resource name is the event the ability passes.
+- The standard blaster bolt skips its `bolt` group when `WEAPONCOLOR=BLUE`, because that group tests for an empty value.
+
+### What is left in the binding work
+
+- The weapon color handler still recolors every emitter and model (audit item B4), and the lightsaber texture choice is still a guess (item L6).
+- `apply_bindings` reads node tables only inside the node lists. A master group's own table is not read.
+
+## The sound triggers (finished)
+
+A sound is now a node of the effect graph like any other. It starts when its own `_fxWhenToStart` fires for the node its `_fxStartFxName` names, waits its own `_fxStartDelay`, and checks its own start conditions first. The graph keeps the index of every sound it actually started, and the effect's end or cancellation stops those sounds and no others. Before this, the sound block started every sound of an effect on its first frame and ignored the triggers, so the lightsaber effect played its deactivate sound when the blade turned on.
+
+Counted over the 22,595 effect files, there are 19,000 sound entries in 9,174 files.
+
+| `_fxWhenToStart` | Sounds |
+| --- | --- |
+| `ONFXSTART` | 18,560 |
+| `ONFXSTOP` | 131 |
+| `ONTARGETINGCOMPLETE` | 20 |
+| `ONTARGETACHIEVED` | 16 |
+| `ONFXTICK` | 2 |
+| `ONFXTIMEOUT` | 2 |
+| `NEVER` | 271 (dropped when the file is read) |
+
+2,857 sounds start later than their trigger, and the longest delay is 120 seconds. 18,401 `_fxStartFxName` values name a node in the same effect. The other 599, in 433 files, name no node, so those sounds never start; the client can only fire a trigger from a node that starts, so it has the same result.
+
+Sound stop triggers are still not implemented. 14,201 sounds say `ONFXSTOP`, 941 say `ONFXSTART`, 116 say `ONFXTIMEOUT` and 3,730 say `NEVER`. Until they are, a sound plays until its effect ends.
+
+The sound nodes' own tables also carry play-time bindings: 2,418 sound nodes read dynamic data, and their tables test `WEAPONHAND` (1,078 for `RIGHT`, 1,044 for `LEFT`) or bind `@audio`, `@audiostartdelay`, `@audiostopdelay` and `@fxVolume`. The `@audio` keys are written into `_fxResourceName` before parsing, so they already worked; the rest reach the fields their tables name.
+
+Traced with `fx_gate_trace`:
+
+- `abilities/jedi_consular/jc_forceslam_debris_cast_01`: three sounds on `m_RockChunk`, `g_Wake` and `e_ChunkMetalDebris`. The first starts 0.60 seconds after its trigger.
+- `abilities/spy/sp_explosiveprobe_target`: four sounds, each waiting on `g_FlyOut Trail` or `g_FlyIn Trail`.
+- `abilities/sith_inquisitor/si_lightningdrain_bodyarcs`: one sound on `NewFxGroup`, still through its `@audio` binding.
+- The five effects traced for the binding rewrite (`all_dynamic_saber_crit_trail_01`, `all_dynamic_saber_crit_trail_fade_01`, `si_lightningdrain_bodyarcs`, `dynamic_standard_blaster_bolt`, `tr_full_auto_dynamic_muzzle_flash`) keep their node counts.
+
+The tool now prints a line for every sound with its trigger, source node and delay.
+
+## The duplicate sound path (finished)
+
+An ability's effects used to play each of their sounds twice. The graph started a sound on its trigger, and the armory also played the event it read from the same effect file at the cast. Cutscene script effects had the same double.
+
+The rule is now the one the graph itself makes. `fx::resolve_with_params` refuses every effect name that starts with `audio_`, so the graph builds every other effect. An effect it builds starts its own sounds, and an `@audio` parameter on such a file is bound to the sound node that lists it, so the graph starts that event too. That leaves the sound dummies: `swtor_world::sfx::is_sound_dummy` names the test, and `sfx::effect_sounds` and `sfx::sound_dummy_events` return a dummy's event and nothing for any other effect.
+
+The four call sites follow that rule. `armory::ability_sounds` starts a dummy's event at a cast or a hit. The two cutscene sites in `viewer_talk` start an effect's sound list only when the effect was not drawn. The character creator already played only dummies and now uses the shared test. `tor sounds` still lists everything an effect can play, through the new `sfx::all_effect_events`, because it is a tool for reading an effect rather than for playing it.
+
+A sound the graph starts is read on its first use, as before: `play_fx_sounds` decodes an event that is not yet in `AbilitySounds::by_event` on a worker and plays it when it arrives. Ability casts therefore no longer preload the effect-file events at kit load, and the viewer's line `sounds: N abilities have sounds, M sound files read` now counts the dummy events and the built-in combat events.
+
+## Legacy code still in place
+
+These are listed in full in the audit, as items L1 to L7 and S1 to S8:
+
+- L1 and L2 are replaced by the binding rewrite above. The remaining guessed parts of L2 are the melee and ranged socket fallbacks, and the empty weapon color passed for a ranged weapon.
+- L3 is done: a sound starts on its own trigger, source node and delay, as described above. Sound stop triggers remain unimplemented.
+- L4: `build_debris_picks` picks one random model when four or more share an attach point.
+- L5: the made-up durations and limits.
+- L6: the lightsaber color texture choice.
+- L7 is done: an effect the graph builds starts its own sounds, and only a sound dummy (`audio_…`) keeps its event with the caller, as described below.
+- S1 to S8: the appearance-script step runner is unused, and armory uses rules based on ability names instead.
+
+## Tools
+
+- `crates/cli/examples/fx_dump.rs` writes every effect and particle file to a folder.
+- `crates/cli/examples/epp_params_census.rs` lists every key that appearance scripts pass.
+- `crates/cli/examples/scpt_strings.rs` searches compiled client scripts.
+- `crates/cli/examples/fx_gate_trace.rs` resolves an effect by name, or from a loose file, and shows which nodes start for given values.
+- The emulator's script decompiler is built in the scratch folder. Run it on a folder that holds only `swtor_main_global_1.tor`, with a `0x` script id. The decompiled weapon scripts are in the scratch folder `weapon_scripts`.
+
+## Run notes
+
+- Run archive-reading tools under `systemd-run --user --scope -p MemoryMax=4G`. An address-space limit (`ulimit -v`) breaks the archive memory maps, and reads then fail without a clear error.
+- Two character-shader tests in `openhero` fail. They failed before this work.
+- `scripts/__pycache__/` is untracked and is not part of this work.
+
+## Recommended prompt to resume
+
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Implement the sound stop triggers: 14,201 sounds name `ONFXSTOP` in `_fxWhenToStop`, so a sound should end when the node its `_fxStopFxName` names stops, instead of only when the whole effect ends. Then trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, open OpenHero for me to check, and commit.
