@@ -54,6 +54,12 @@ pub const AUTOS_MAP: u64 = 0x4000_0005_ac0a_2393;
 pub const MARK_POSITION: u64 = 0x4000_0001_6650_8c3a;
 pub const MARK_ROTATION: u64 = 0x4000_0001_6650_8c3b;
 pub const MARK_NAME: u64 = 0x4000_0001_6650_8c3d;
+/// An actor mark's stand-in spec: body type, scale and default NPC record
+/// (`bms,0.1,npp.npc.default.bms`).
+pub const MARK_ACTOR: u64 = 0x4000_0001_a3c9_da77;
+/// The animation an actor plays while it stands on a mark
+/// (`holocall.talk_loop` for the player holding a holocom).
+pub const MARK_ACTION: u64 = 0x4000_0001_a3c9_da33;
 pub const CAM_PRIMARY: u64 = 0x4000_0001_be54_e5a1;
 pub const CAM_SECONDARY: u64 = 0x4000_0001_be54_e5a2;
 pub const CAM_FOV: u64 = 0x4000_0001_be54_e5a6;
@@ -125,6 +131,12 @@ pub struct Mark {
     pub frames_refs: Vec<u64>,
     /// Every other float, in field order.
     pub numbers: Vec<f32>,
+    /// The scale an actor stands at on this mark, from its stand-in spec
+    /// (`bms,0.1,npp.npc.default.bms`): 0.1 for the small hologram of a
+    /// caller on a hand-held holocom.
+    pub actor_scale: Option<f32>,
+    /// The animation an actor plays on this mark (`holocall.talk_loop`).
+    pub actor_action: Option<String>,
 }
 
 /// A stage's marks, and the floats that sit outside them.
@@ -389,6 +401,26 @@ fn mark_from(fields: &[Field], hint: Option<String>) -> Option<Mark> {
             None
         }
     });
+    // An actor mark's stand-in (`bms,0.1,npp.npc.default.bms`): the body type,
+    // the scale the actor stands at on this mark, and the default NPC record.
+    let actor_scale = fields.iter().find_map(|f| {
+        if f.id == MARK_ACTOR
+            && let Value::Str(s) = &f.value
+        {
+            actor_spec_scale(s)
+        } else {
+            None
+        }
+    });
+    let actor_action = fields.iter().find_map(|f| {
+        if f.id == MARK_ACTION
+            && let Value::Str(s) = &f.value
+        {
+            Some(s.trim().to_string()).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
     Some(Mark {
         name,
         kind,
@@ -401,7 +433,18 @@ fn mark_from(fields: &[Field], hint: Option<String>) -> Option<Mark> {
         frames,
         frames_refs: refs,
         numbers,
+        actor_scale,
+        actor_action,
     })
+}
+
+/// The scale in an actor mark's stand-in spec (`"bfa,0.1,npp.npc.default.bfa"`
+/// is 0.1), when it names one.
+pub fn actor_spec_scale(spec: &str) -> Option<f32> {
+    let mut parts = spec.split(',');
+    let _body = parts.next()?;
+    let scale: f32 = parts.next()?.trim().parse().ok()?;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
 /// Collects the names and references inside a value, without descending into
@@ -532,6 +575,14 @@ fn mark_kind(name: &str) -> Option<Kind> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_actor_marks_stand_in_spec_gives_its_scale() {
+        assert_eq!(super::actor_spec_scale("bms,0.1,npp.npc.default.bms"), Some(0.1));
+        assert_eq!(super::actor_spec_scale("bfa,0.6,npp.npc.default.bfa"), Some(0.6));
+        assert_eq!(super::actor_spec_scale("bmn"), None);
+        assert_eq!(super::actor_spec_scale("bmn,x,npp"), None);
+    }
+
     use super::*;
 
     fn f(id: u64, value: Value) -> Field {
