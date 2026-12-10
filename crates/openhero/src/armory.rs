@@ -731,6 +731,8 @@ pub(crate) struct SpawnerWalk {
     pub(crate) conversations: Vec<Option<String>>,
     /// Each spawner's on-screen NPC name, in the same order.
     pub(crate) screen_names: Vec<Option<String>>,
+    /// The creature spawners' heads, resolved on the worker too.
+    pub(crate) heads: std::sync::Arc<viewer::appearance::Heads>,
 }
 
 /// The on-screen names of the NPCs `spawners` place, in order: each string
@@ -813,6 +815,13 @@ pub(crate) fn start_spawner_walk(
             .map(|s| catalog.conversation_spec_for_spawner(&install, s).ok())
             .collect();
         let screen_names = screen_names(&catalog, &install, &spawners);
+        let head_index = viewer::appearance::head_index(&install);
+        let heads = std::sync::Arc::new(viewer::appearance::creature_heads(
+            &install,
+            &catalog,
+            head_index.as_ref().ok(),
+            &spawners,
+        ));
         info!(
             "perf: spawner walk ({} spawners) took {:.0} ms on a worker",
             spawners.len(),
@@ -822,6 +831,7 @@ pub(crate) fn start_spawner_walk(
             area_id: parsed.area_id.clone(),
             conversations,
             screen_names,
+            heads,
         }
     });
     commands.insert_resource(SpawnerWalkBuild(task));

@@ -2606,12 +2606,21 @@ pub(crate) fn show_area(
                     // spawner tried once, and the ones that reach no head
                     // named rather than quietly left as a stand-in.
                     marks.mark("spawner walk");
-                    let resolved = viewer::appearance::creature_heads(
-                        &install,
-                        &catalog,
-                        head_index.as_ref().ok(),
-                        &spawners,
-                    );
+                    // Resolved on the worker during the loading screen when
+                    // its walk was of this area; read here otherwise.
+                    let read_here;
+                    let resolved: &viewer::appearance::Heads = match walked {
+                        Some(w) => &w.heads,
+                        None => {
+                            read_here = viewer::appearance::creature_heads(
+                                &install,
+                                &catalog,
+                                head_index.as_ref().ok(),
+                                &spawners,
+                            );
+                            &read_here
+                        }
+                    };
                     marks.mark("creature heads");
                     for problem in &resolved.unresolved {
                         game.log.push(format!("appearance {problem}"));
