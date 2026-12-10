@@ -2575,12 +2575,19 @@ pub(crate) fn show_area(
                 .into_iter()
                 .map(|sub| {
                     sub.into_iter()
-                        .map(|drawn| {
+                        .map(|mut drawn| {
                             let aabb =
                                 bevy::camera::primitives::MeshAabb::compute_aabb(&drawn.mesh);
                             let range = drawn
                                 .lod
                                 .map(|(level, coarsest)| lod_range(level, coarsest));
+                            // Its box is set on every part that draws it, so
+                            // nothing reads the mesh again: the main world
+                            // keeps no copy once the renderer has it.
+                            if aabb.is_some() {
+                                drawn.mesh.asset_usage =
+                                    bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                            }
                             (meshes.add(drawn.mesh), aabb, range)
                         })
                         .collect()
@@ -2945,8 +2952,15 @@ fn spawn_area_ground(
                 weights,
             } = tile;
             terrain_tris += triangles;
+            // Its box is set below, so the main world keeps no copy of
+            // either mesh once the renderer has them.
+            let mut fine = fine;
+            fine.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
             let fine = meshes.add(fine);
-            let coarse = coarse.map(|m| meshes.add(m));
+            let coarse = coarse.map(|mut m| {
+                m.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                meshes.add(m)
+            });
             let aabb = bevy::camera::primitives::Aabb::from_min_max(
                 Vec3::from(bounds.min),
                 Vec3::from(bounds.max),
