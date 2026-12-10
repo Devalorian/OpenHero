@@ -3650,21 +3650,22 @@ pub(crate) fn wake_mission_targets(
     game: Res<Game>,
     mut pending: Option<ResMut<PendingAreaEnemies>>,
     mut index: ResMut<crate::QuestIndex>,
-    mut last: Local<Option<sim::quests::Log>>,
+    mut last: Local<Option<(sim::quests::Log, usize)>>,
 ) {
     let Some(pending) = pending.as_deref_mut() else {
         return;
     };
     if pending.dormant.is_empty()
         || game.talk.is_some()
-        || last.as_ref().is_some_and(|l| *l == game.world.quests)
+        || last
+            .as_ref()
+            .is_some_and(|(l, n)| *l == game.world.quests && *n == pending.dormant.len())
     {
         return;
     }
     let Some(missions) = index.loaded() else {
         return;
     };
-    *last = Some(game.world.quests.clone());
     let log = &game.world.quests;
     let (wake, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.dormant)
         .into_iter()
@@ -3674,6 +3675,7 @@ pub(crate) fn wake_mission_targets(
                 .any(|n| !n.is_empty() && missions.current_kill_target(log, n))
         });
     pending.dormant = keep;
+    *last = Some((game.world.quests.clone(), pending.dormant.len()));
     for (entity, spawner, _) in wake {
         info!("foes: {} is now a mission's target", spawner.fqn);
         pending.forced.insert(entity);
