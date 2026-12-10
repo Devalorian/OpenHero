@@ -52,9 +52,19 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 - `XScale2D` and `YScale2D` stretch the two quad axes, but only when both are set.
 - `ResizeEachUpdate` and `ScaleEachUpdate` decide whether these are evaluated every frame or once at birth. Both default to every frame.
 
+### Node lifetime and effect end (observed, 2026-12-10)
+
+The full results are in the audit, under "Unknown 5. Node lifetime and effect end".
+
+- A group's `_fxTimerType` controls only its fire-rate timer. An `ONESHOT` group stops itself after its `_fxFireRate` period. A `TICKER` group raises a tick event every period. A `NEVERFIRE` group has no fire-rate timer.
+- A group's `_fxTimeOut` raises the group's timeout event and does nothing else. The group does not stop unless one of its stop triggers listens for that event.
+- A stopping group raises its stop event but does not stop its children. Each child stops through its own stop trigger.
+- The master node's timeout destroys the whole effect. When the master node stops, the effect is destroyed 5 seconds later, unless its authored timeout is still pending.
+- 13,897 effects cannot end themselves. Who stops them is still unknown. The likely answer is the caller, and that needs confirming before OpenHero's made-up node lifetimes (item G1) can be removed.
+
 ### Still not researched
 
-- Unknown 5: how a node's life ends without a stop trigger, and how group timeouts apply.
+- Who stops an effect that cannot end itself, and whether an emitter, model, projector, light or lightning node ever stops itself.
 - Unknown 6: child emitter behavior (`EmitSpec`, `EmitAtDeathSpec`, `EmitFXSpec`, `LinkChildren`, `ChildrenInheritMomentum`).
 - Part of both is already in the private simulation notes.
 
@@ -211,6 +221,7 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 - `crates/cli/examples/fx_dump.rs` writes every effect and particle file to a folder.
 - `crates/cli/examples/epp_params_census.rs` lists every key that appearance scripts pass.
 - `crates/cli/examples/scpt_strings.rs` searches compiled client scripts.
+- `crates/cli/examples/node_stop_census.rs` counts the stop triggers of every node kind, and every group's timer type and timeout.
 - `crates/cli/examples/sound_stop_census.rs` counts how the sounds in a folder of effect files stop, and which kind of node each stop trigger names.
 - `crates/cli/examples/fx_gate_trace.rs` resolves an effect by name, or from a loose file, and shows which nodes start for given values.
 - The emulator's script decompiler is built in the scratch folder. Run it on a folder that holds only `swtor_main_global_1.tor`, with a `0x` script id. The decompiled weapon scripts are in the scratch folder `weapon_scripts`.
@@ -223,4 +234,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Research unknown 5, which is how a node's life ends when no stop trigger fires and how group timeouts apply, in the client binaries and the private simulation notes. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Unknown 5 is mostly researched. Find out who stops the 13,897 effects that cannot end themselves, starting with the appearance scripts' `PlayFX` and `StopFX` commands, and check whether any visual node class stops itself. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.

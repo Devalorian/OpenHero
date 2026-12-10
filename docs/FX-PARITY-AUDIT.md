@@ -185,9 +185,43 @@ This section records what has been learned about the unknowns so far. Each state
 - The scales apply only when the file sets both of them. A file that sets only one has a scale of 1 on both axes. (Observed.)
 - The quad's width is `Size2D` times `XScale2D`, and its height is `Size2D` times `YScale2D`. (Inferred from the bounding radius, which is the larger scale times the size.)
 
-### Unknowns 5 and 6
+### Unknown 5. Node lifetime and effect end
 
-These have not been researched in this pass. The existing simulation notes already cover part of them: particle size scales are drawn once at birth unless the particle is set to scale each update, ranges are drawn from a Gaussian, and child emitters are linked and spawned at death or on collision.
+Researched on 2026-12-10. The counts come from the 22,595 effect files. The node counts were made with `crates/cli/examples/node_stop_census.rs`.
+
+**Start and stop delays (observed).** Every node starts and stops through the same two steps. When the node's start delay is above zero, the client waits that long and then starts the node. Otherwise it starts the node at once. The stop works the same way with the stop delay. The client's effect timers count in milliseconds.
+
+**Group timers (observed).**
+
+- `_fxTimerType` controls only the fire-rate timer. It does not control `_fxTimeOut`.
+- A `NEVERFIRE` group has no fire-rate timer.
+- An `ONESHOT` group stops itself when its `_fxFireRate` period has passed since it started.
+- A `TICKER` group adds one to its tick count every `_fxFireRate` period and raises a tick event with that count.
+- When a group with `_fxTimeOut` above zero starts, a timeout timer starts too, whatever the timer type is.
+- When the timeout passes, the group raises its timeout event and does nothing else. The group does not stop, unless one of its own stop triggers listens for that timeout event.
+- When a group stops, it cancels its fire-rate timer and raises its stop event. It does not stop its child nodes itself. Each child stops only through its own stop trigger. It does not cancel its timeout timer either.
+- An empty `_fxTimerType` means `ONESHOT`. (Observed as the value a new group is given. That this is the default for a group whose file leaves the field out is inferred.)
+
+**How the whole effect ends (observed).** The master node is a group with three extra rules.
+
+- When the master node's `_fxTimeOut` passes, the master raises its timeout event, cancels every group's timers, and the effect is destroyed. The master timeout is therefore the effect's hard lifetime.
+- When the master node stops, it raises its stop event to every node. If no timeout is pending, it then starts a 5-second timeout. When that timeout passes, the effect is destroyed. This gives particles and sounds 5 seconds to finish. If the master's authored timeout is still pending, that timeout is kept instead.
+- An `ONESHOT` master stops itself after its fire-rate period, like any other `ONESHOT` group.
+
+**How nodes are matched by name (inferred).** A node stores the names of the nodes it waits on as a hash of the exact text, with no case folding. That a node's own name is hashed the same way was not read. If it is, a trigger only matches a name with the same letter case. OpenHero currently compares names without case.
+
+**What the data says about stop triggers.** Almost every node ends through a stop trigger. Of the nodes that can start, 155,050 emitters, 43,198 models, 4,957 projectors, 4,458 lightning nodes and 2,013 lights stop on the `ONFXSTOP` event of a group. Another 48,600 emitters, 13,172 models, 2,934 projectors, 1,094 lightning nodes and 705 lights stop on the `ONFXSTOP` event of the master node. 39,936 groups also stop on the master node's stop. The full table is printed by the census tool.
+
+**Effects that cannot end themselves.** 13,897 of the 22,595 effects have no master timeout, no `ONESHOT` fire rate above zero, and no master stop trigger that can fire on its own. In most of them, the master's stop trigger names `Testing FX `, and no node in those files has that name. 37 more effects have no timeout and a master stop trigger that names another node, so they end only if that node raises the event.
+
+**Still not known.**
+
+- Who stops the 13,897 effects that cannot end themselves. The client was not seen ending an effect because all its nodes had finished. The likely answer is the caller, through the appearance script's `StopFX` command, the end of the cast, or the removal of the effect's owner. This is inferred and needs confirming.
+- Whether an emitter, model, projector, light or lightning node ever stops itself, for example an emitter after its last particle. These node classes were not read.
+
+### Unknown 6
+
+This has not been researched in this pass. The existing simulation notes already cover part of it: child emitters are linked and spawned at death or on collision.
 
 ## Legacy effect code audit
 
