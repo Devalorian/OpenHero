@@ -393,6 +393,7 @@ fn main() {
     )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (finish_catalog_build, finish_clips_build, start_arm_build, finish_arm_build).chain().in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, area_stream::start_lighting_prefetch.in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (start_pending_sounds, finish_sounds_build))
     .add_systems(Update, (finish_spawner_walk, finish_look_prefetch, finish_area_geometry).in_set(Stage::Loading).before(show_area))
     .add_systems(

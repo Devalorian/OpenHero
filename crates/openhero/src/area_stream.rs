@@ -832,6 +832,138 @@ pub(crate) struct Reveal(pub(crate) String);
 
 /// Reads the chosen area and its arrival path before `setup`. Only a valid
 /// area becomes area play; otherwise `setup` builds the practice arena.
+/// One lighting texture decoded ahead, as the `swtor_world::lighting`
+/// reader answered.
+enum LightDecode {
+    Env(Result<(u32, Vec<u8>), String>),
+    Lut(Result<(u32, Vec<u8>), String>),
+    Ramp(Result<[Vec<[f32; 3]>; 2], String>),
+    Cloud(Result<(u32, u32, Vec<u8>), String>),
+}
+
+/// What [`start_lighting_prefetch`]'s worker read for an area: the area
+/// parsed, and its lighting textures decoded, by kind and lower-case name.
+#[derive(Default)]
+struct LightingPrefetch {
+    area_id: String,
+    parsed: Option<std::sync::Arc<swtor_world::areas::ParsedArea>>,
+    decoded: std::collections::HashMap<(u8, String), LightDecode>,
+}
+
+static LIGHTING_PREFETCH: std::sync::Mutex<Option<LightingPrefetch>> =
+    std::sync::Mutex::new(None);
+
+/// The area's parse, when the worker made it for `id`.
+fn prefetched_parse(id: &str) -> Option<std::sync::Arc<swtor_world::areas::ParsedArea>> {
+    let held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_ref().filter(|p| p.area_id == id)?;
+    held.parsed.clone()
+}
+
+/// A lighting texture the worker decoded for `id`, taken.
+fn prefetched_light(id: &str, kind: u8, name: &str) -> Option<LightDecode> {
+    let mut held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_mut().filter(|p| p.area_id == id)?;
+    held.decoded.remove(&(kind, name.to_ascii_lowercase()))
+}
+
+/// Parses the area being loaded and decodes its lighting textures (every
+/// room's environment map, colour cube, ramps and cloud maps) on a worker
+/// while the loading screen waits for the catalog and the abilities, so
+/// `load_area_play` finds them ready: its frame was ~0.45 s.
+pub(crate) fn start_lighting_prefetch(
+    load: Option<Res<AreaLoad>>,
+    choice: Option<Res<AreaChoice>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    mut started: Local<Option<String>>,
+) {
+    let (Some(_), Some(choice), Some(install)) = (load, choice, shared_install) else {
+        return;
+    };
+    let id = choice.id.trim().to_string();
+    if started.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    *started = Some(id.clone());
+    if let Ok(mut held) = LIGHTING_PREFETCH.lock() {
+        *held = None;
+    }
+    let install = install.0.clone();
+    bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move {
+            let started = std::time::Instant::now();
+            let Ok(parsed) = swtor_world::areas::ParsedArea::read(&install, &id) else {
+                return;
+            };
+            let parsed = std::sync::Arc::new(parsed);
+            let profile = std::env::var("OPENHERO_LIGHT_PROFILE").ok();
+            let mut wanted: Vec<swtor_world::lighting::Lighting> =
+                swtor_world::lighting::of_area_from(&parsed, profile.as_deref(), None)
+                    .into_iter()
+                    .collect();
+            if profile.is_none() {
+                wanted.extend(
+                    swtor_world::lighting::room_zones_from(&parsed)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|zone| zone.lighting),
+                );
+            }
+            let mut decoded = std::collections::HashMap::new();
+            for l in &wanted {
+                let named: [(u8, Option<&str>); 5] = [
+                    (0, l.environment_map.as_deref()),
+                    (1, l.color_lookup_table.as_deref()),
+                    (2, l.illumination_map.as_deref()),
+                    (
+                        3,
+                        l.scrolling
+                            .enabled
+                            .then_some(l.scrolling.texture_map.as_deref())
+                            .flatten(),
+                    ),
+                    (
+                        3,
+                        l.scrolling
+                            .enabled
+                            .then_some(l.scrolling.mask_map.as_deref())
+                            .flatten(),
+                    ),
+                ];
+                for (kind, name) in named {
+                    let Some(name) = name else { continue };
+                    let key = (kind, name.to_ascii_lowercase());
+                    if decoded.contains_key(&key) {
+                        continue;
+                    }
+                    let files: &dyn swtor_world::materials::Files = &*install;
+                    let value = match kind {
+                        0 => LightDecode::Env(swtor_world::lighting::environment_faces(files, name)),
+                        1 => LightDecode::Lut(swtor_world::lighting::color_cube(files, name)),
+                        2 => LightDecode::Ramp(swtor_world::lighting::ramp_2d(files, name)),
+                        _ => LightDecode::Cloud(swtor_world::lighting::light_texture_rgba(
+                            files, name,
+                        )),
+                    };
+                    decoded.insert(key, value);
+                }
+            }
+            info!(
+                "perf: area {id} parsed and {} lighting textures decoded in {:.0} ms on a worker",
+                decoded.len(),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            if let Ok(mut held) = LIGHTING_PREFETCH.lock() {
+                *held = Some(LightingPrefetch {
+                    area_id: id,
+                    parsed: Some(parsed),
+                    decoded,
+                });
+            }
+        })
+        .detach();
+}
+
 pub(crate) fn load_area_play(
     mut commands: Commands,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -852,8 +984,11 @@ pub(crate) fn load_area_play(
         return;
     };
     let parse_started = std::time::Instant::now();
-    let parsed = match swtor_world::areas::ParsedArea::read(&install, &id) {
-        Ok(p) => std::sync::Arc::new(p),
+    let parsed = match prefetched_parse(&id)
+        .map(Ok)
+        .unwrap_or_else(|| swtor_world::areas::ParsedArea::read(&install, &id).map(std::sync::Arc::new))
+    {
+        Ok(p) => p,
         Err(e) => {
             game.log
                 .push(format!("area {id}: {e}; using the practice arena"));
@@ -940,7 +1075,13 @@ pub(crate) fn load_area_play(
         if let Some(cached) = env_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::environment_faces(&*install, name) {
+        let ahead = match prefetched_light(&id, 0, name) {
+            Some(LightDecode::Env(faces)) => Some(faces),
+            _ => None,
+        };
+        let loaded = match ahead
+            .unwrap_or_else(|| swtor_world::lighting::environment_faces(&*install, name))
+        {
             Ok((size, faces)) => {
                 let mean = mean_radiance(size, &faces);
                 if announce {
@@ -970,7 +1111,12 @@ pub(crate) fn load_area_play(
         if let Some(cached) = lut_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::color_cube(&*install, name) {
+        let ahead = match prefetched_light(&id, 1, name) {
+            Some(LightDecode::Lut(cube)) => Some(cube),
+            _ => None,
+        };
+        let loaded = match ahead.unwrap_or_else(|| swtor_world::lighting::color_cube(&*install, name))
+        {
             Ok((size, rgba)) => {
                 if announce {
                     let line = format!("color cube: {name} ({size}x{size}x{size})");
@@ -995,7 +1141,12 @@ pub(crate) fn load_area_play(
             if let Some(cached) = ramp_cache.get(&key) {
                 return cached.clone();
             }
-            let loaded = match swtor_world::lighting::ramp_2d(&*install, name) {
+            let ahead = match prefetched_light(&id, 2, name) {
+                Some(LightDecode::Ramp(ramp)) => Some(ramp),
+                _ => None,
+            };
+            let loaded = match ahead.unwrap_or_else(|| swtor_world::lighting::ramp_2d(&*install, name))
+            {
                 Ok(ramp) => Some(ramp),
                 Err(error) => {
                     if announce {
@@ -1014,8 +1165,14 @@ pub(crate) fn load_area_play(
         if let Some(cached) = cloud_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = swtor_world::lighting::light_texture_rgba(&*install, name)
+        let ahead = match prefetched_light(&id, 3, name) {
+            Some(LightDecode::Cloud(rgba)) => Some(rgba),
+            _ => None,
+        };
+        let loaded = ahead
+            .unwrap_or_else(|| swtor_world::lighting::light_texture_rgba(&*install, name))
             .ok()
+
             .map(|(w, h, rgba)| {
                 let mut img = Image::new(
                     bevy::render::render_resource::Extent3d {
