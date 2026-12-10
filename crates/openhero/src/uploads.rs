@@ -39,13 +39,16 @@ pub(crate) struct StagedUploads {
     images: VecDeque<(AssetId<Image>, Image, usize)>,
     /// Totals for the report once the queue is empty.
     staged: (usize, usize, usize, usize),
+    /// The meshes put back last frame: what draws them is marked changed
+    /// this frame, once the renderer has them.
+    touch: HashSet<AssetId<Mesh>>,
     frames: u32,
     since: Option<std::time::Instant>,
 }
 
 impl StagedUploads {
     pub(crate) fn is_empty(&self) -> bool {
-        self.meshes.is_empty() && self.images.is_empty()
+        self.meshes.is_empty() && self.images.is_empty() && self.touch.is_empty()
     }
 }
 
@@ -137,9 +140,21 @@ pub(crate) fn drain_staged(
     mut images: ResMut<Assets<Image>>,
     reveal: Option<ResMut<crate::area_stream::RevealArea>>,
     drawn: Res<viewer::drawn::DrawnFrames>,
+    mut drawers: Query<&mut Mesh3d>,
 ) {
     if staged.is_empty() {
         return;
+    }
+    // Bevy prepares an entity's draw when the entity or its mesh handle
+    // changes; one spawned while its mesh was staged was skipped then, so
+    // each is marked changed the frame after its mesh is back.
+    if !staged.touch.is_empty() {
+        let touch = std::mem::take(&mut staged.touch);
+        for mut mesh in &mut drawers {
+            if touch.contains(&mesh.id()) {
+                mesh.set_changed();
+            }
+        }
     }
     staged.frames += 1;
     let budget = byte_budget();
@@ -161,7 +176,9 @@ pub(crate) fn drain_staged(
         };
         bytes += size;
         count += 1;
-        let _ = meshes.insert(id, mesh);
+        if meshes.insert(id, mesh).is_ok() {
+            staged.touch.insert(id);
+        }
     }
     if staged.is_empty() {
         let (m, mb, i, ib) = staged.staged;
