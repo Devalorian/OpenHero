@@ -193,7 +193,7 @@ fn turn(w: &mut World, idx: usize) {
             me.max_hp,
             me.target,
             me.hostile,
-            me.speed_at(now),
+            w.speed_of(me.id),
             me.caster.activating.is_some(),
             b.home,
             b.leash,

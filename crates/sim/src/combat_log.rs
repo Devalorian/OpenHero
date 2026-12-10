@@ -216,6 +216,37 @@ pub fn format_event(
             unit_name(by),
             ability_name(ability)
         ),
+        // As SWTOR logs a buff or debuff: the effect's own name, with
+        // its stacks and how long it holds.
+        Event::AuraApplied {
+            who,
+            by,
+            aura,
+            stacks,
+            until,
+        } => {
+            let name = ability_name(aura);
+            format!(
+                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {:.1} s)",
+                unit_name(by),
+                unit_name(who),
+                if stacks == 1 { "" } else { "s" },
+                until.saturating_sub(now) as f64 / 1000.0
+            )
+        }
+        Event::AuraRemoved { who, aura } => {
+            let name = ability_name(aura);
+            format!(
+                "[{ts}] [{}] [{}] [{name}] [RemoveEffect: {name}] ()",
+                unit_name(who),
+                unit_name(who)
+            )
+        }
+        Event::ResolveFull { who, until } => format!(
+            "[{ts}] [{}] [] [] [Event: ResolveFull] (immune {:.1} s)",
+            unit_name(who),
+            until.saturating_sub(now) as f64 / 1000.0
+        ),
         Event::Whiffed { .. } | Event::Staggered { .. } => return None,
     };
     Some(line)

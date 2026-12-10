@@ -23,6 +23,7 @@
 //!   through `use_ability` like the player's.
 
 pub mod ai;
+pub mod aura;
 pub mod autopilot;
 pub mod combat_log;
 pub mod defeat;
@@ -279,6 +280,9 @@ pub struct AbilityDef {
     /// Further strikes after the first, on the same target, each rolled on
     /// its own (Slash's weapon follow-up): per hit, as `damage` is.
     pub follow_ups: Vec<Centi>,
+    /// Buffs and debuffs it leaves when it lands, from its effect records
+    /// (`aura`): on its user, or on its target when the strike lands.
+    pub auras: Vec<aura::AuraUse>,
 }
 
 /// How long a leap takes, in ms. This is our choice ([verify]).
@@ -358,6 +362,7 @@ impl AbilityDef {
             pull: false,
             regen: 0,
             follow_ups: vec![],
+            auras: vec![],
         }
     }
 
@@ -431,6 +436,10 @@ pub struct Unit {
     /// champion strike it for their own amounts. Empty: the registered
     /// damage.
     pub own_damage: Vec<(AbilityId, Centi)>,
+    /// Resolve (`aura::resolve_bar`): crowd control fills it, a full bar
+    /// makes the unit immune until this time.
+    pub resolve: i32,
+    pub resolve_immune_until: Ms,
 }
 
 impl Unit {
@@ -472,6 +481,8 @@ impl Unit {
             left_combat_at: 0,
             out_of_combat_drain: 0,
             own_damage: vec![],
+            resolve: 0,
+            resolve_immune_until: 0,
         }
     }
     /// The damage the unit strikes `def` for: its own amount where it has
@@ -668,6 +679,26 @@ pub enum Event {
         hp: Centi,
         max_hp: Centi,
     },
+    /// A buff or debuff (`aura`) went on `who`, or was refreshed: its
+    /// stacks now, and when it ends.
+    AuraApplied {
+        who: EntityId,
+        by: EntityId,
+        aura: AbilityId,
+        stacks: u32,
+        until: Ms,
+    },
+    /// A buff or debuff came off `who` (ran out, broke, used up).
+    AuraRemoved {
+        who: EntityId,
+        aura: AbilityId,
+    },
+    /// `who`'s resolve bar filled: crowd control cannot hold it until
+    /// `until`.
+    ResolveFull {
+        who: EntityId,
+        until: Ms,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -689,6 +720,8 @@ pub struct World {
     effects: Vec<AbilityId>,
     /// Active periodic DoT/HoT instances ticked deterministically in `step`.
     pub periodics: Vec<PeriodicInstance>,
+    /// Buffs and debuffs running (`aura`).
+    pub auras: Vec<aura::Aura>,
 }
 
 /// `Buffs` numbers effects as u32: abilities by index, other effects from here.
@@ -808,6 +841,7 @@ impl World {
                 u.cast_pushbacks = 0;
             }
         }
+        self.tick_auras(now);
         self.tick_periodics(now);
         self.buffs.advance(now);
         self.track_combat(now);
@@ -898,10 +932,11 @@ impl World {
                 continue;
             }
             if inst.is_heal {
+                let amount = self.aura_scaled_heal(inst.source, inst.target, inst.tick_amount);
                 let (before, after) = {
                     let u = self.unit_mut(inst.target).unwrap();
                     let before = u.hp;
-                    u.hp = (u.hp + inst.tick_amount).min(u.max_hp);
+                    u.hp = (u.hp + amount).min(u.max_hp);
                     (before, u.hp)
                 };
                 self.events.push(Event::Healed {
@@ -920,14 +955,20 @@ impl World {
                     can_crit: inst.can_crit,
                     periodic: true,
                 };
-                let attacker = self.unit(inst.source).map_or(Stats::PLAYER, |u| u.stats);
-                let target = self.unit(inst.target).unwrap().stats;
+                let attacker = self.effective_stats(inst.source);
+                let target = self.effective_stats(inst.target);
                 if let Outcome::Hit {
                     amount,
                     critical,
                     shielded,
                 } = resolve::resolve(strike, &attacker, &target, &mut self.rng)
                 {
+                    let amount =
+                        self.aura_scaled_damage(inst.source, inst.target, amount, inst.damage_type);
+                    let (amount, _) = self.soak(inst.target, amount, inst.attack);
+                    if amount > 0 {
+                        self.break_on_damage(inst.target);
+                    }
                     let tu = self.unit_mut(inst.target).unwrap();
                     if !tu.god_mode {
                         tu.hp = (tu.hp - amount).max(0);
@@ -957,7 +998,9 @@ impl World {
     fn record_damage_threat(&mut self, by: EntityId, on: EntityId, amount: Centi, mult_pct: i32) {
         let tank = self.unit(by).is_some_and(|u| u.tank_stance);
         let stance_mult: i64 = if tank { 250 } else { 100 };
-        let threat = (amount.max(0) * stance_mult / 100) * i64::from(mult_pct.max(0)) / 100;
+        let aura = i64::from(1_000 + self.aura_stat(by, aura::Stat::Threat)).max(0);
+        let threat =
+            (amount.max(0) * stance_mult / 100) * i64::from(mult_pct.max(0)) / 100 * aura / 1_000;
         // Striking or being struck is combat: the out-of-combat delay
         // (`tuning::OUT_OF_COMBAT_DELAY_MS`) starts again for both, so a
         // builder's Focus does not drain in the moment before the rest of a
@@ -1041,10 +1084,13 @@ impl World {
             }
             Intent::Move { x, y } | Intent::Dodge { x, y } => {
                 let Some(u) = self.unit(who) else { return };
+                // A root holds even a dodge; a slow from an aura counts too.
+                let speed = self.speed_of(who);
                 let step = match intent {
+                    _ if self.rooted(who) => 0,
                     Intent::Dodge { .. } => 400,
-                    _ if u.blocking => u.speed_at(self.now) / 2,
-                    _ => u.speed_at(self.now),
+                    _ if u.blocking => speed / 2,
+                    _ => speed,
                 };
                 // Quantized at the boundary: floats never enter the world.
                 let (dx, dy) = (
@@ -1594,12 +1640,12 @@ impl World {
             }
         };
         let own = self.unit(by).map_or(def.damage, |u| u.damage_of(def));
-        let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
+        let attacker = self.effective_stats(by);
         for &follow_up in &def.follow_ups {
-            let Some(target_unit) = self.unit(t).filter(|u| u.alive()) else {
+            if !self.unit(t).is_some_and(|u| u.alive()) {
                 return;
-            };
-            let mut target = target_unit.stats;
+            }
+            let mut target = self.effective_stats(t);
             if let Some(g) = guard {
                 target.defence += g.defence;
             }
@@ -1642,6 +1688,8 @@ impl World {
                 };
                 amount = amount * i64::from(1_000 - cut.clamp(0, 1_000)) / 1_000;
             }
+            let scaled = self.aura_scaled_damage(by, t, amount, def.damage_type);
+            let (amount, _) = self.soak(t, scaled, def.attack);
             let tu = self.unit_mut(t).unwrap();
             if !tu.god_mode {
                 tu.hp = (tu.hp - amount).max(0);
@@ -1683,6 +1731,10 @@ impl World {
             && let Some(u) = self.unit_mut(by)
         {
             u.resource.gain(def.builds)
+        }
+        // Its buffs on its user go on whatever it strikes.
+        for u in def.auras.iter().filter(|u| u.on_self) {
+            self.apply_aura(by, by, &u.aura);
         }
         let target = target.filter(|t| self.unit(*t).is_some_and(|u| u.alive()));
         let Some(t) = target else {
@@ -1769,6 +1821,7 @@ impl World {
                 &caster,
                 &mut self.rng,
             );
+            let amount = self.aura_scaled_heal(by, t, amount);
             let (before, after) = {
                 let u = self.unit_mut(t).unwrap();
                 let before = u.hp;
@@ -1798,6 +1851,7 @@ impl World {
                     can_crit: def.can_crit,
                 });
             }
+            self.apply_target_auras(by, t, def);
             return;
         }
         // Taunt forces the target onto the caster and raises threat to top.
@@ -1820,6 +1874,7 @@ impl World {
                 ability: def.id,
             });
             if def.damage == 0 {
+                self.apply_target_auras(by, t, def);
                 return;
             }
         }
@@ -1840,14 +1895,14 @@ impl World {
             can_crit: def.can_crit,
             periodic: false,
         };
-        let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
+        let attacker = self.effective_stats(by);
         let guard = self
             .unit(t)
             .and_then(|u| u.guarded)
             .filter(|(_, until)| now < *until)
             .map(|(g, _)| g);
         let target_in_cover = self.unit(t).is_some_and(|u| u.in_cover);
-        let mut target = self.unit(t).unwrap().stats;
+        let mut target = self.effective_stats(t);
         if let Some(g) = guard {
             target.defence += g.defence;
         }
@@ -1878,6 +1933,8 @@ impl World {
                     shielded,
                 } => (amount, critical, shielded),
             };
+        // Both sides' buffs and debuffs: damage done and taken, reductions.
+        amount = self.aura_scaled_damage(by, t, amount, def.damage_type);
         // A guard cuts what gets through.
         if let Some(g) = guard {
             let cut = if def.attack.is_weapon() {
@@ -1891,6 +1948,12 @@ impl World {
         let blocked = self.unit(t).unwrap().blocking && def.defence != Defence::Unblockable;
         if blocked {
             amount = amount * BLOCKED_PERCENT / 100;
+        }
+        // An absorb takes its share; damage breaks what damage breaks.
+        let (left, _) = self.soak(t, amount, def.attack);
+        amount = left;
+        if amount > 0 {
+            self.break_on_damage(t);
         }
         let tu = self.unit_mut(t).unwrap();
         if !tu.god_mode {
@@ -1980,6 +2043,9 @@ impl World {
                 can_crit: def.can_crit,
             });
         }
+        if !died {
+            self.apply_target_auras(by, t, def);
+        }
         if died {
             self.events.push(Event::Died { who: t });
         }
@@ -1989,6 +2055,17 @@ impl World {
     /// boss (not staggerable) shrugs it off.
     pub fn stun(&mut self, by: EntityId, who: EntityId, ability: AbilityId, ms: Ms) {
         let now = self.now;
+        // A full resolve bar keeps it off; otherwise the stun fills the bar.
+        if self.resolve_immune(who) {
+            return;
+        }
+        if !self
+            .auras
+            .iter()
+            .any(|a| a.target == who && a.def.id == ability && a.def.stun)
+        {
+            self.fill_resolve(who, ms, true);
+        }
         let Some(u) = self.unit_mut(who) else { return };
         if !u.staggerable || !u.alive() {
             return;
@@ -2090,6 +2167,13 @@ impl World {
             eat(b.ability as i64);
             eat(b.target as i64);
             eat(b.ends as i64);
+        }
+        for a in &self.auras {
+            eat(a.def.id.0 as i64);
+            eat(a.target.0 as i64);
+            eat(i64::from(a.stacks));
+            eat(a.ends as i64);
+            eat(a.absorb_left);
         }
         for (q, p) in self.quests.iter() {
             eat(q as i64);
@@ -2196,5 +2280,7 @@ impl play::rotation::View for View<'_> {
     }
 }
 
+#[cfg(test)]
+mod aura_tests;
 #[cfg(test)]
 mod tests;
