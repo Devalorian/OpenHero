@@ -447,6 +447,26 @@ impl Missions {
         }
     }
 
+    /// Whether a held mission's current step has the player defeat
+    /// `record` (by name) and that task isn't done yet: the moment the
+    /// game's encounter scripts turn a target on the player (Callef, who
+    /// talks first and fights once "Defeat Callef" is the task).
+    pub fn current_kill_target(&self, log: &Log, record: &str) -> bool {
+        self.kills(record).iter().any(|o| {
+            let quest = self.missions[o.mission].id;
+            log.step(quest) == Some(o.step) && log.task_count(quest, o.key) < o.count
+        })
+    }
+
+    /// Whether a held mission's current step has the player use `record`
+    /// (by name) and that task isn't done yet.
+    pub fn current_use_target(&self, log: &Log, record: &str) -> bool {
+        self.talks(record).iter().any(|o| {
+            let quest = self.missions[o.mission].id;
+            log.step(quest) == Some(o.step) && log.task_count(quest, o.key) < o.count
+        })
+    }
+
     /// The objectives a record's death ticks, by record id.
     pub fn kills_by_id(&self, id: u64) -> &[Objective] {
         self.kills_by_id.get(&id).map_or(&[], Vec::as_slice)
@@ -618,10 +638,13 @@ impl Missions {
     }
 
     /// A taxi ride has landed at the terminal `terminal` (its `tax.*`
-    /// record's name). A held mission's task with nothing to kill or use
-    /// whose event is taking a transport somewhere
+    /// record's name). A held mission's task with nothing to kill whose
+    /// event is taking a transport somewhere
     /// (`hook_take_a_transport_to_the_gnarls`) is done when every word of
     /// that place is in the terminal's name (`tax.tython.poi_gnarlsoutpost…`).
+    /// The task may also name the pad to leave from as its object (the
+    /// Consular's "Take the Taxi to the Gnarls" names the Jedi Retreat's
+    /// pad 2): the event is still the landing.
     pub fn record_transport(&self, log: &mut Log, terminal: &str) -> Vec<Change> {
         let terminal = terminal.to_ascii_lowercase();
         let goes_there = |hook: &str| {
@@ -645,9 +668,44 @@ impl Missions {
             };
             for t in self.missions[index].tasks_at(step) {
                 if t.kills.is_empty()
-                    && t.talks.is_empty()
                     && t.hook.as_deref().is_some_and(goes_there)
                     && log.task_count(quest, t.key) < t.count
+                {
+                    objectives.push(Objective {
+                        mission: index,
+                        step,
+                        key: t.key,
+                        count: t.count,
+                    });
+                }
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
+    /// A conversation has been played to its end, and its nodes tested the
+    /// missions in `tested` (quest, the task states a node required it at):
+    /// a held mission's "speak to" task on its current step whose state one
+    /// of those nodes required is done. The game's server finishes such a
+    /// task when the conversation ends; the task itself may name only an
+    /// object the client doesn't have ("Talk to Callef" names a placed
+    /// encounter of the server's), while the conversation's opening line
+    /// is gated on exactly that task's state.
+    pub fn record_conversation(&self, log: &mut Log, tested: &[(u64, Vec<i64>)]) -> Vec<Change> {
+        let mut objectives = vec![];
+        for (quest, states) in tested {
+            let (Some(step), Some(&index)) = (log.step(*quest), self.by_id.get(quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.kills.is_empty()
+                    && !t.talks.is_empty()
+                    && !t.holocall
+                    && t.state.is_some_and(|s| states.contains(&s))
+                    && log.task_count(*quest, t.key) < t.count
+                    && !objectives
+                        .iter()
+                        .any(|o: &Objective| o.key == t.key && o.mission == index)
                 {
                     objectives.push(Objective {
                         mission: index,
@@ -1493,6 +1551,107 @@ mod tests {
                 .record_transport(&mut log, "tax.tython.poi_jedi_temple")
                 .is_empty()
         );
+        missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
+        assert_eq!(log.step(9), Some(4));
+    }
+
+    #[test]
+    fn a_conversation_gated_on_a_speak_to_task_does_it() {
+        let speak = |state: i64| MissionStep {
+            branch: 1,
+            number: 7,
+            tasks: vec![MissionTask {
+                number: 1,
+                key: task_key(1, 7, 1),
+                text: Some("Talk to Callef".into()),
+                state: Some(state),
+                count: 1,
+                talks: vec![0xe000_7527],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.afr".into(),
+            steps: vec![
+                speak(77),
+                MissionStep {
+                    branch: 1,
+                    number: 8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 7);
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(9, vec![5])])
+                .is_empty()
+        );
+        assert!(
+            missions
+                .record_conversation(&mut log, &[(8, vec![77])])
+                .is_empty()
+        );
+        missions.record_conversation(&mut log, &[(9, vec![77])]);
+        assert_eq!(log.step(9), Some(8));
+    }
+
+    #[test]
+    fn a_kill_target_is_current_only_at_its_step() {
+        let mut missions = Missions::from_list(vec![class_mission(5)]);
+        missions.kills_by_name.insert(
+            "npc.raider".into(),
+            vec![Objective {
+                mission: 0,
+                step: 3,
+                key: task_key(1, 3, 1),
+                count: 2,
+            }],
+        );
+        let mut log = Log::default();
+        log.take(5);
+        log.set_step(5, 2);
+        assert!(!missions.current_kill_target(&log, "npc.raider"));
+        log.set_step(5, 3);
+        assert!(missions.current_kill_target(&log, "npc.raider"));
+        assert!(!missions.current_kill_target(&log, "npc.other"));
+    }
+
+    #[test]
+    fn a_taxi_task_naming_its_pad_is_done_by_the_landing() {
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.path".into(),
+            steps: vec![
+                MissionStep {
+                    branch: 1,
+                    number: 3,
+                    tasks: vec![MissionTask {
+                        number: 1,
+                        key: task_key(1, 3, 1),
+                        count: 1,
+                        talks: vec![77],
+                        hook: Some("hook_take_the_transport_to_the_gnarls".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                MissionStep {
+                    branch: 1,
+                    number: 4,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 3);
         missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
         assert_eq!(log.step(9), Some(4));
     }

@@ -39,6 +39,10 @@ const PLC_INTERACT_ABILITY: u64 = 0x4000_000a_1d6b_4924;
 const PLC_CATEGORY: u64 = 0x4000_0011_81e3_0207;
 const PLC_LOCALIZED_NAME: u64 = 0x4000_0013_a787_ee87;
 const PLC_STR_ID: u64 = 0x4000_0011_5ce8_7488;
+/// The placeable's kind as its designers name it (`DYN - Destroyable`).
+const PLC_KIND_NAME: u64 = 0x4000_0000_28cf_666b;
+/// An ability's casting time in seconds (`abl.` records).
+const ABL_CASTING_TIME: u64 = 0x4000_0000_3d2e_4219;
 
 /// Interaction metadata decoded from a `plc.` prototype and its spawner.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +54,14 @@ pub struct PlaceableInfo {
     pub category: Option<i64>,
     pub has_interact_ability: bool,
     pub string_id: Option<i64>,
+    /// How long using it takes: its interact ability's casting time
+    /// (`abl.placeables.destroy.attack_set_1`: 1 s), the bar the player
+    /// fills. `None` with no ability or an instant one.
+    pub use_ms: Option<u64>,
+    /// Using it destroys it (`DYN - Destroyable`, or an
+    /// `abl.placeables.destroy.*` ability): a mission's "destroy" task
+    /// counts it, and it goes to its destroyed state.
+    pub destroys: bool,
 }
 
 /// Extracts interactive placeable metadata from area spawners and `plc.` GOM
@@ -72,6 +84,22 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
             _ => None,
         });
         let has_interact_ability = field(fields, PLC_INTERACT_ABILITY).is_some();
+        let ability = match field(fields, PLC_INTERACT_ABILITY) {
+            Some(Value::Ref(id)) => source.fields_and_name_by_id(*id).ok(),
+            _ => None,
+        };
+        let use_ms = ability
+            .as_ref()
+            .and_then(|(_, f)| match field(f, ABL_CASTING_TIME) {
+                Some(Value::Float(s)) if *s > 0.0 => Some((*s * 1000.0).round() as u64),
+                _ => None,
+            });
+        let destroys = ability
+            .as_ref()
+            .is_some_and(|(name, _)| name.starts_with("abl.placeables.destroy"))
+            || field(fields, PLC_KIND_NAME)
+                .and_then(as_text)
+                .is_some_and(|k| k.to_ascii_lowercase().contains("destroy"));
         let string_id = field(fields, PLC_LOCALIZED_NAME).and_then(|v| {
             let Value::Map(entries) = v else {
                 return None;
@@ -101,6 +129,8 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 category,
                 has_interact_ability,
                 string_id,
+                use_ms,
+                destroys,
             });
         }
     }

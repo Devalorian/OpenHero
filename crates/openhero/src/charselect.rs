@@ -230,6 +230,8 @@ pub(crate) struct Toon {
     pub name: String,
     pub class: String,
     pub level: u32,
+    /// Experience towards their next level.
+    pub xp: u32,
     pub planet: String,
     pub look: Option<PathBuf>,
     pub played: u64,
@@ -282,6 +284,9 @@ impl Toon {
             "name {}\nclass {}\nlevel {}\nplanet {}\nplayed {}\n",
             self.name, self.class, self.level, self.planet, self.played
         );
+        if self.xp > 0 {
+            out.push_str(&format!("xp {}\n", self.xp));
+        }
         if let Some(look) = &self.look {
             out.push_str(&format!("look {}\n", look.display()));
         }
@@ -300,6 +305,7 @@ impl Toon {
             name: String::new(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: String::new(),
             look: None,
             played: 0,
@@ -318,6 +324,7 @@ impl Toon {
                 "name" => toon.name = value.to_string(),
                 "class" => toon.class = value.to_string(),
                 "level" => toon.level = value.parse().unwrap_or(1),
+                "xp" => toon.xp = value.parse().unwrap_or(0),
                 "planet" => toon.planet = value.to_string(),
                 "look" if !value.is_empty() => toon.look = Some(PathBuf::from(value)),
                 "played" => toon.played = value.parse().unwrap_or(0),
@@ -391,6 +398,7 @@ pub(crate) fn roster() -> Vec<Toon> {
             name: "Hero".into(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: "Tython".into(),
             look: Some(look),
             played: now(),
@@ -513,6 +521,7 @@ pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
         name,
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: info.planet.to_string(),
         look: Some(look),
         played: now(),
@@ -588,6 +597,12 @@ fn save_place(
         game.menu.gameplay.loadout,
         game.menu.gameplay.discipline,
     ));
+    // Their level and experience are their own (read back as they start:
+    // `crate::experience::load_toon_progress`).
+    if game.progress_toon == Some(id) {
+        toon.level = u32::from(game.player_level.max(1));
+        toon.xp = game.player_xp;
+    }
     toon.played = now();
     save(&toon);
 }
@@ -1131,6 +1146,7 @@ pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> R
         name: name.to_string(),
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: class_info(class).planet.to_string(),
         look: Some(path.clone()),
         played: now(),

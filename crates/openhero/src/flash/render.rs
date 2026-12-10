@@ -582,6 +582,7 @@ impl Overlay {
             untracked_quests: std::collections::HashSet::new(),
             player_xp: 0,
             player_level: 1,
+            player_xp_needed: 0,
             last_missions: Vec::new(),
             reward_looks: Default::default(),
             last_map_info: flash_hud::panels::MapInfo::default(),

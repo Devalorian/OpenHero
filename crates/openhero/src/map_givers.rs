@@ -60,7 +60,7 @@ fn player_class() -> (String, bool) {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "jedi_knight".into());
-    let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
+    let female = viewer_talk::player_female();
     (class, female)
 }
 

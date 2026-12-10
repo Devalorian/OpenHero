@@ -785,6 +785,108 @@ fn near_taxi_droid(g: &Game) -> Option<&Npc> {
 }
 
 /// The nearest conversational spawner anchor within interaction reach.
+/// A destroyable object's model, by its spawner's place (metres): hidden
+/// once the player has destroyed it ([`hide_destroyed`]).
+#[derive(Component)]
+pub(crate) struct DestroyablePart(pub Vec3);
+
+/// Takes the models of the objects the player destroyed out of the scene
+/// (their `dyn.` record's `Destroyed` state shows no base model).
+pub(crate) fn hide_destroyed(
+    game: Res<Game>,
+    mut parts: Query<(&DestroyablePart, &mut Visibility)>,
+    mut seen: Local<usize>,
+) {
+    if game.destroyed_spots.len() == *seen {
+        return;
+    }
+    *seen = game.destroyed_spots.len();
+    for (part, mut vis) in &mut parts {
+        if game
+            .destroyed_spots
+            .iter()
+            .any(|s| Vec3::from(*s).distance(part.0) < 0.5)
+        {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+/// Mission objects are usable only while a held mission's current step has
+/// the player use or destroy them, as SWTOR offers them only then; one
+/// destroyed stays out of use. Looked at again when the log or the area's
+/// objects change.
+pub(crate) fn mission_objects_usable(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    mut last: Local<Option<(sim::quests::Log, usize)>>,
+) {
+    if last
+        .as_ref()
+        .is_some_and(|(l, n)| *l == game.world.quests && *n == game.interactables.len())
+    {
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    let g = &mut *game;
+    *last = Some((g.world.quests.clone(), g.interactables.len()));
+    let log = &g.world.quests;
+    for item in &mut g.interactables {
+        if g.destroyed_objects.contains(&item.id) {
+            item.restricted = true;
+            continue;
+        }
+        let mission_object =
+            !missions.talks(&item.record).is_empty() || !missions.kills(&item.record).is_empty();
+        if mission_object {
+            item.restricted = !(missions.current_use_target(log, &item.record)
+                || missions.current_kill_target(log, &item.record));
+        }
+    }
+}
+
+/// Uses the nearest usable object in reach that isn't a door, taxi or the
+/// like: a channel when its use takes time, else at once.
+fn use_near_object(g: &mut Game) {
+    let Some(me) = g.world.unit(PLAYER) else {
+        return;
+    };
+    let at = to_bevy(me.position).to_array();
+    let found = g
+        .interactables
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            matches!(
+                i.kind,
+                play::interact::InteractableKind::MissionObject
+                    | play::interact::InteractableKind::Terminal
+            )
+        })
+        .map(|(n, i)| (n, play::interact::resolve_hover(at, i)))
+        .filter(|(_, h)| h.state == play::interact::CursorState::Valid)
+        .min_by(|a, b| a.1.distance_m.total_cmp(&b.1.distance_m))
+        .map(|(n, _)| n);
+    let Some(n) = found else {
+        return;
+    };
+    let item = &g.interactables[n];
+    if item.channel_ms > 0 {
+        g.interact_channel = Some(play::interact::InteractChannel::start(
+            item.id,
+            g.world.now,
+            item.channel_ms,
+            at,
+        ));
+        g.log.push(format!("activating {}...", item.name));
+        info!("interact: using {} for {} ms", item.name, item.channel_ms);
+    } else {
+        g.used_object = Some(item.id);
+    }
+}
+
 pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
     // The sim counts in centimetres.
@@ -1110,6 +1212,7 @@ pub(crate) fn click_target(
                                 player_pos,
                             ));
                             g.log.push(format!("activating {}...", item.name));
+                            info!("interact: using {} for {} ms", item.name, item.channel_ms);
                         } else if item.kind == play::interact::InteractableKind::Door {
                             item.closed = !item.closed;
                             if let Some(col_idx) = item.collider_index {
@@ -1123,7 +1226,7 @@ pub(crate) fn click_target(
                             crate::taxi::use_pad(item.position);
                             g.log.push(format!("used {}", item.name));
                         } else {
-                            g.log.push(format!("used {}", item.name));
+                            g.used_object = Some(item.id);
                         }
                     }
                 }
@@ -1382,7 +1485,17 @@ pub(crate) fn report_mission_changes(
                 )
             }
             swtor_world::quests::Change::Completed { mission } => {
-                format!("mission {}: complete", label(mission))
+                let line = format!("mission {}: complete", label(mission));
+                info!("{line}");
+                g.log.push(line);
+                // Its experience, as the game's table gives it for its
+                // level and difficulty.
+                if let Some(m) = missions.by_index(mission) {
+                    let level = m.level.unwrap_or(i64::from(g.player_level)).max(1);
+                    let amount = missions.rewards.experience(level, m.difficulty);
+                    crate::experience::grant(g, &missions.rewards, amount, m.label());
+                }
+                continue;
             }
         };
         info!("{line}");
@@ -1420,6 +1533,9 @@ pub(crate) fn interact(
         }
     }
     let Some(npc) = near_npc(&game).cloned() else {
+        // Nobody to talk to: the mission object in reach is used, as the
+        // interact key uses one in SWTOR.
+        use_near_object(&mut game);
         return;
     };
     // A story intro the player left part way starts over from its
@@ -2071,19 +2187,33 @@ pub(crate) fn step(
             g.log.push("interaction cancelled".into());
         } else if ch.finished(g.world.now) {
             g.interact_channel = None;
-            if let Some(item) = g.interactables.iter_mut().find(|i| i.id == ch.target_id) {
-                let record = item.record.clone();
-                g.log.push(format!("completed {}", item.name));
-                tick_missions(
-                    g,
-                    &record,
-                    true,
-                    &mut index,
-                    shared_install.as_deref().map(|s| &s.0),
-                    shared_catalog.as_deref().map(|c| &c.0),
-                );
-            }
+            g.used_object = Some(ch.target_id);
         }
+    }
+    // An object used to the end: its use counts for the missions naming
+    // it, and one that is destroyed by it is a kill for "Destroy the …"
+    // tasks and leaves the scene.
+    if let Some(id) = g.used_object.take()
+        && let Some(item) = g.interactables.iter_mut().find(|i| i.id == id)
+    {
+        let (record, destroys, at) = (item.record.clone(), item.destroys, item.position);
+        g.log.push(format!("completed {}", item.name));
+        if destroys {
+            item.restricted = true;
+            g.destroyed_objects.insert(id);
+            g.destroyed_spots.push(at);
+        }
+        // A destroyed object counts once: as its death where a task has it
+        // destroyed (such a task also names it to use), else as its use.
+        let as_death = destroys && index.loaded().is_some_and(|m| !m.kills(&record).is_empty());
+        tick_missions(
+            g,
+            &record,
+            !as_death,
+            &mut index,
+            shared_install.as_deref().map(|s| &s.0),
+            shared_catalog.as_deref().map(|c| &c.0),
+        );
     }
     // Each placed foe's step goes through its own capsule, so it walks on the
     // floor and around walls instead of through them.
@@ -2468,6 +2598,9 @@ pub(crate) fn step(
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
+                }
+                if who != PLAYER {
+                    crate::experience::grant_for_kill(g, &mut index, who);
                 }
                 // A foe that a mission names advances the player's log.
                 if who != PLAYER

@@ -268,6 +268,20 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                     length: (a.ends - a.started) as i64,
                     channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
                 })
+            })
+            // Using an object fills the player's cast bar for its use time,
+            // as the object's interact ability does in SWTOR.
+            .or_else(|| {
+                let ch = g.interact_channel.filter(|_| u.id == PLAYER)?;
+                let item = g.interactables.iter().find(|i| i.id == ch.target_id)?;
+                Some(flash::Cast {
+                    ability: INTERACT_CAST_ID,
+                    name: title_case(&item.name),
+                    icon: String::new(),
+                    ends: ch.ends_ms as i64,
+                    length: (ch.ends_ms - ch.started_ms) as i64,
+                    channel: false,
+                })
             }),
             cast_end_outcome,
             effects,
@@ -1018,4 +1032,23 @@ pub(crate) fn cursor(
     if c.visible != visible {
         c.visible = visible;
     }
+}
+
+/// The cast bar's ability number while the player uses an object (no
+/// ability of the kit's has it).
+const INTERACT_CAST_ID: u32 = 999_001;
+
+/// An object's spawner name as words (`remote control station` ->
+/// `Remote Control Station`).
+fn title_case(name: &str) -> String {
+    name.split_whitespace()
+        .filter(|w| *w != "dynamic")
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

@@ -218,6 +218,33 @@ pub(crate) fn collect_with_npcs(
         n.mission()
             .is_some_and(|m| live.missions.is_some_and(|ms| names_mission(ms, &m)))
     };
+    // `OPENHERO_NOTE_LOG=1`: the held missions' notes in the area, each
+    // time what decides them changes.
+    if std::env::var("OPENHERO_NOTE_LOG").is_ok_and(|v| v == "1") {
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let lines: Vec<String> = live
+            .notes
+            .iter()
+            .filter_map(|n| {
+                let h = by_name.get(&n.mission()?.to_ascii_lowercase())?;
+                Some(format!(
+                    "{} icon {} hidden {} on page {} fits {:?}",
+                    n.record,
+                    n.icon,
+                    n.hidden,
+                    live.page.is_none_or(|p| n.on_page(p)),
+                    task_of(n, h).and_then(|t| t.text.as_deref())
+                ))
+            })
+            .collect();
+        let text = lines.join("\n");
+        if let Ok(mut last) = LAST.lock()
+            && *last != text
+        {
+            info!("map notes of held missions (page {:?}):\n{text}", live.page);
+            *last = text;
+        }
+    }
     // A held mission's notes fitting its open tasks, with the task.
     let mut shown: Vec<(&AreaNote, &Held<'_>, &MissionTask)> = Vec::new();
     for note in &on_page {
@@ -231,6 +258,16 @@ pub(crate) fn collect_with_npcs(
             shown.push((note, h, task));
         }
     }
+    // A task with an area note of its own (template `QuestCircle`) is
+    // marked by it alone: the mission's other notes the task's words fit
+    // (`instance_air_defense_station`, a `DefaultIcon` note for the
+    // interior beyond) don't mark the same task again.
+    let circled: Vec<(usize, u32)> = shown
+        .iter()
+        .filter(|(n, _, _)| n.icon == "QuestCircle")
+        .map(|(_, h, t)| (h.index, t.key))
+        .collect();
+    shown.retain(|(n, h, t)| n.icon == "QuestCircle" || !circled.contains(&(h.index, t.key)));
     // Taxi pads a shown mission note marks (its breadcrumb).
     let mut quest_taxis: HashMap<u64, bool> = HashMap::new();
     for (note, h, _) in &shown {
@@ -286,6 +323,7 @@ pub(crate) fn collect_with_npcs(
                 arrow_if_offscreen: note.offmap_arrow || quest_taxis.contains_key(&note.id),
                 note_type: 0,
                 hunting_area: 0.0,
+                quests: vec![],
             },
             !note.hidden_on_minimap,
         );
@@ -320,6 +358,19 @@ pub(crate) fn collect_with_npcs(
         } else {
             (format!("QuestNpcEnd{suffix}"), 0.0)
         };
+        if std::env::var("OPENHERO_NOTE_LOG").is_ok_and(|v| v == "1") {
+            static LAST: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(vec![]);
+            let key = (note.id, format!("{frame} {radius:.0}"));
+            if let Ok(mut last) = LAST.lock()
+                && !last.contains(&key)
+            {
+                info!(
+                    "map marker {} at {:?}: {} radius {radius:.0} m",
+                    note.record, note.at, frame
+                );
+                last.push(key);
+            }
+        }
         push(
             MapMarker {
                 id: note_id(note.id),
@@ -328,6 +379,7 @@ pub(crate) fn collect_with_npcs(
                 arrow_if_offscreen: true,
                 note_type: 0,
                 hunting_area: radius,
+                quests: vec![(h.mission.id as u32).max(1)],
             },
             true,
         );
@@ -376,6 +428,7 @@ pub(crate) fn npc_markers(live: &Live<'_>) -> Vec<MapMarker> {
                 arrow_if_offscreen: true,
                 note_type: 0,
                 hunting_area: 0.0,
+                quests: vec![],
             });
         }
     }

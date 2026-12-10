@@ -2212,6 +2212,35 @@ pub fn pick_player(list: &str, saved: Option<std::path::PathBuf>) -> String {
     DEFAULT_PLAYER_MODEL.to_string()
 }
 
+/// Whether the character played is a woman, from its saved look's body
+/// (`body bfa`): the run's `OPENHERO_PLAYER` look, else the creator's
+/// `character.look`. `None` when the player is not a saved look (a test
+/// model). Conversations pick the player's voice and gender-gated lines
+/// by it, as the game picks them by the character's body type.
+pub fn player_look_female() -> Option<bool> {
+    let list = viewer::run_env::var("OPENHERO_PLAYER").unwrap_or_else(|_| "character".into());
+    let name = pick_player(&list, character_file());
+    let path = name.strip_prefix(LOOK_PREFIX)?;
+    look_is_female(&std::fs::read_to_string(path).ok()?)
+}
+
+/// A look file's body line (`body bfa`) read as female or not.
+pub fn look_is_female(text: &str) -> Option<bool> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("body "))
+        .map(|b| b.trim().starts_with("bf"))
+}
+
+#[cfg(test)]
+mod look_gender_tests {
+    #[test]
+    fn a_look_s_body_line_gives_its_gender() {
+        assert_eq!(super::look_is_female("key player\nbody bfa\n"), Some(true));
+        assert_eq!(super::look_is_female("body bmn"), Some(false));
+        assert_eq!(super::look_is_female("key player"), None);
+    }
+}
+
 /// What a player record name starts with when it names a saved look file
 /// rather than a record in the install.
 pub const LOOK_PREFIX: &str = "look:";
@@ -3602,8 +3631,12 @@ pub fn lip_sync(
         (entity, body.body_type.clone(), "player".to_string(), female)
     } else {
         // In a scene with several NPCs the line is said by the node's own
-        // speaker, which need not be the conversation's NPC.
-        let speaker = t.director.as_ref().and_then(|d| d.speaker_target.clone());
+        // speaker, which need not be the conversation's NPC. Read from the
+        // node itself: the director may not have entered it yet this frame,
+        // and its speaker would still be the last line's.
+        let speaker = node
+            .speaker
+            .and_then(|id| t.director.as_ref().and_then(|d| d.named_target(id)));
         let norm = |s: &str| -> String {
             s.chars()
                 .filter(|c| c.is_ascii_alphanumeric())

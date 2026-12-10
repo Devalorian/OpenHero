@@ -581,6 +581,7 @@ pub(crate) fn follow_conversations(
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut talking_to: Local<Option<Option<String>>>,
+    mut tested: Local<Vec<(u64, Vec<i64>)>>,
 ) {
     let install = shared_install.as_deref().map(|s| s.0.clone());
     let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
@@ -607,6 +608,7 @@ pub(crate) fn follow_conversations(
         // next time. A holocom call left part way rings again.
         if std::mem::take(&mut game.talk_left) {
             *talking_to = None;
+            tested.clear();
             game.holocall = None;
             game.holocall_caller = None;
             return;
@@ -643,6 +645,20 @@ pub(crate) fn follow_conversations(
         {
             *intro = None;
         }
+        // A "speak to" task the conversation's own lines were gated on is
+        // done, before the NPC's record is (which may move the mission on).
+        let tested = std::mem::take(&mut *tested);
+        if talking_to.is_some()
+            && !tested.is_empty()
+            && let Some(missions) = index.loaded()
+        {
+            let changes = missions.record_conversation(&mut game.world.quests, &tested);
+            if !changes.is_empty() {
+                info!("story: the conversation was its mission's speak-to");
+                crate::combat_input::report_mission_changes(&mut game, missions, changes);
+                save_quests(&mut game);
+            }
+        }
         if let Some(Some(npc)) = talking_to.take() {
             info!("story: spoke to {npc} to the end");
             crate::tick_missions(
@@ -671,6 +687,15 @@ pub(crate) fn follow_conversations(
     let entered = std::mem::take(&mut talk.walk.entered);
     for id in &entered {
         let n = talk.walk.conversation.node(*id);
+        // The missions (and task states) its lines were gated on.
+        for q in n.map_or(&[][..], |n| n.quests.as_slice()) {
+            if q.flag != Some(false) && !q.steps.is_empty() {
+                match tested.iter_mut().find(|(quest, _)| *quest == q.quest) {
+                    Some((_, states)) => states.extend(q.steps.iter().copied()),
+                    None => tested.push((q.quest, q.steps.clone())),
+                }
+            }
+        }
         info!(
             "story: {} node {id}: line {:?}, next {:?}, beat {:?}",
             talk.name,
@@ -775,6 +800,15 @@ fn apply_nodes(
                 now - before,
                 sim::quests::alignment_tier(now)
             ));
+        }
+    }
+    // A mission turned in gives its experience (the game's table, by its
+    // level and difficulty); a hidden bookkeeping one gives none.
+    for &quest in &done {
+        if let Some(m) = missions.get(quest).filter(|m| !m.hidden) {
+            let level = m.level.unwrap_or(i64::from(game.player_level)).max(1);
+            let amount = missions.rewards.experience(level, m.difficulty);
+            crate::experience::grant(game, &missions.rewards, amount, m.label());
         }
     }
     if !done.is_empty() {
