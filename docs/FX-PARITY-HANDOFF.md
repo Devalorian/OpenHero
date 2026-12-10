@@ -19,6 +19,8 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 | `173cf31` | The binding rewrite, described below |
 | `ba84226` | Each sound starts on its own trigger, node and delay |
 | `99295f4` | Each effect's sounds play once: the graph starts them, and the caller starts only a sound dummy's event |
+| `d684b2c` | Cutscene script effects receive the values their script passes, so an `@audio` sound on such an effect plays again |
+| `f41344f` | Each sound stops on its own stop trigger, node and delay |
 
 ## What was learned
 
