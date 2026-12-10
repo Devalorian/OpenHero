@@ -83,15 +83,16 @@ pub struct HologramMaterialExt {
 
 impl Default for HologramMaterialExt {
     fn default() -> Self {
-        let tint = Color::srgb(0.22, 0.76, 1.0).to_linear();
-        let h0 = Color::srgb(0.05, 0.28, 0.58).to_linear();
-        let h1 = Color::srgb(0.22, 0.76, 1.0).to_linear();
-        let h3 = Color::srgb(0.75, 0.96, 1.0).to_linear();
+        // SWTOR's default holocom palette (`projectorHue0`..`projectorHue3`),
+        // in the gamma-space values its `Holo` pixel shader takes: `hue0` is
+        // the bright end of the ramp, `hue3` the dark end. The post pass
+        // works in gamma space and converts once at the end, so these stay
+        // unconverted.
         Self {
-            tint: Vec4::new(tint.red, tint.green, tint.blue, 1.0),
-            projector_hue0: Vec4::new(h0.red, h0.green, h0.blue, 0.0),
-            projector_hue1: Vec4::new(h1.red, h1.green, h1.blue, 0.5),
-            projector_hue3: Vec4::new(h3.red, h3.green, h3.blue, 1.0),
+            tint: Vec4::new(0.203922, 0.627451, 0.792157, 1.0),
+            projector_hue0: Vec4::new(0.129412, 0.937255, 0.976471, 1.0),
+            projector_hue1: Vec4::new(0.203922, 0.627451, 0.792157, 1.0),
+            projector_hue3: Vec4::new(0.011765, 0.023529, 0.047059, 1.0),
             scanline_density: 110.0,
             scanline_speed: 6.0,
             rim_power: 2.2,
@@ -158,16 +159,18 @@ impl Default for HologramSettings {
 impl HologramSettings {
     /// Sets a single hologram color and derives the three projector hue stops.
     pub fn set_color(&mut self, color: Color) {
-        let lin = color.to_linear();
-        self.tint = Vec4::new(lin.red, lin.green, lin.blue, 1.0);
-        self.projector_hue0 = Vec4::new(lin.red * 0.3, lin.green * 0.35, lin.blue * 0.55, 0.0);
-        self.projector_hue1 = Vec4::new(lin.red, lin.green, lin.blue, 0.5);
-        self.projector_hue3 = Vec4::new(
-            (lin.red + 0.55).min(1.0),
-            (lin.green + 0.55).min(1.0),
-            (lin.blue + 0.55).min(1.0),
+        // Gamma-space stops like the default palette: `hue0` bright,
+        // `hue1` the colour itself, `hue3` nearly black.
+        let c = color.to_srgba();
+        self.tint = Vec4::new(c.red, c.green, c.blue, 1.0);
+        self.projector_hue0 = Vec4::new(
+            (c.red + 0.35).min(1.0),
+            (c.green + 0.35).min(1.0),
+            (c.blue + 0.35).min(1.0),
             1.0,
         );
+        self.projector_hue1 = Vec4::new(c.red, c.green, c.blue, 1.0);
+        self.projector_hue3 = Vec4::new(c.red * 0.06, c.green * 0.06, c.blue * 0.06, 1.0);
     }
 
     /// Sets explicit three-stop `projectorHue0`, `projectorHue1`, and `projectorHue3`.

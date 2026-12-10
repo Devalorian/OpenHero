@@ -965,7 +965,17 @@ pub fn film(
                 position: feet.to_array(),
                 facing: [player_yaw.sin(), 0.0, player_yaw.cos()],
             };
+            // A holocom call plays on the player's own holocom stage, where
+            // they stand: the caller is projected in front of them, however
+            // far away the caller's own spawner is, and no stage the area
+            // places elsewhere is used.
+            let holocall = g.holocall.is_some();
+            let placed_stages: &[swtor_world::cutscene::PlacedStage] =
+                if holocall { &[] } else { &stages.0 };
+            // The personal holocom stage is centred on the player: its
+            // marks and cameras are laid out from where the player stands.
             let npc_pose = primary_npc
+                .filter(|_| !holocall)
                 .and_then(|e| actors.get(e).ok())
                 .map(|(_, _, _, tr, _)| {
                     let f = tr.rotation * Vec3::Z;
@@ -975,6 +985,7 @@ pub fn film(
                         facing: [f.x / len, 0.0, f.z / len],
                     }
                 })
+                .or(holocall.then_some(player_pose))
                 .unwrap_or_else(|| swtor_world::cutscene::ActorPose {
                     position: [
                         player_pose.position[0] + player_pose.facing[0] * 2.0,
@@ -995,7 +1006,7 @@ pub fn film(
                     &b.catalog,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
@@ -1005,7 +1016,7 @@ pub fn film(
                     &cat.0,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
@@ -1016,7 +1027,7 @@ pub fn film(
                     &catalog,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
@@ -1895,16 +1906,21 @@ pub fn film(
                     cutscene.shakes.push((shake.magnitude, shake.duration));
                 }
             }
-            swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
+            swtor_world::cutscene::CutsceneEvent::HologramMode {
+                target,
+                enabled,
+                ghost,
+            } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
-                    let is_force_ghost = g.talk.as_ref().is_some_and(|t| {
-                        t.walk
-                            .at
-                            .and_then(|id| t.walk.conversation.node(id))
-                            .and_then(|n| n.holocom_scale.as_deref())
-                            .is_some_and(|s| s.to_ascii_lowercase().contains("ghost"))
-                            || t.name.to_ascii_lowercase().contains("ghost")
-                    });
+                    let is_force_ghost = ghost
+                        || g.talk.as_ref().is_some_and(|t| {
+                            t.walk
+                                .at
+                                .and_then(|id| t.walk.conversation.node(id))
+                                .and_then(|n| n.holocom_scale.as_deref())
+                                .is_some_and(|s| s.to_ascii_lowercase().contains("ghost"))
+                                || t.name.to_ascii_lowercase().contains("ghost")
+                        });
                     if enabled {
                         if is_force_ghost {
                             commands
@@ -1924,6 +1940,89 @@ pub fn film(
                 }
                 g.log
                     .push(format!("cutscene hologram: {target:?} -> {enabled}"));
+            }
+            swtor_world::cutscene::CutsceneEvent::Lighting(change) => {
+                use swtor_world::cutscene::LightingChange;
+                let light = &mut cutscene.lighting;
+                match change {
+                    LightingChange::Css {
+                        enabled,
+                        key_direction,
+                        key_color,
+                        ambient_direction,
+                        ambient_color,
+                        environment_intensity,
+                    } => {
+                        light.css = enabled;
+                        if enabled {
+                            light.key_direction = key_direction.or(light.key_direction);
+                            light.key_color = key_color.or(light.key_color);
+                            light.ambient_direction = ambient_direction.or(light.ambient_direction);
+                            light.ambient_color = ambient_color.or(light.ambient_color);
+                            light.environment_intensity =
+                                environment_intensity.or(light.environment_intensity);
+                        }
+                    }
+                    LightingChange::Auto { enabled } => light.auto_off = !enabled,
+                    LightingChange::AutoAdjust {
+                        horizontal_deg,
+                        vertical_deg,
+                        intensity,
+                    } => light.auto_adjust = Some(([horizontal_deg, vertical_deg], intensity)),
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::ClothSimulation { enabled } => {
+                cutscene.cloth_off = !enabled;
+            }
+            swtor_world::cutscene::CutsceneEvent::PlaceableState {
+                target,
+                state,
+                queued,
+            } => {
+                let who = format!("{target:?}");
+                g.log.push(format!(
+                    "cutscene placeable state: {who} -> {state}{}",
+                    if queued { " (queued)" } else { "" }
+                ));
+                cutscene.placeable_states.retain(|(w, _)| *w != who);
+                cutscene.placeable_states.push((who, state));
+            }
+            swtor_world::cutscene::CutsceneEvent::DynGroupVisible {
+                target,
+                group,
+                visible,
+            } => {
+                let key = if group.is_empty() {
+                    format!("{target:?}")
+                } else {
+                    group
+                };
+                // A group the scene names by its actor hides that actor's
+                // body; a named group is kept for the placeables it covers.
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
+                    && let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity)
+                {
+                    cutscene
+                        .saved_npcs
+                        .entry(entity)
+                        .or_insert((*transform, *vis));
+                    *vis = if visible {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    };
+                }
+                cutscene.hidden_dyn_groups.retain(|g| *g != key);
+                if !visible {
+                    cutscene.hidden_dyn_groups.push(key);
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::Foley { target, on } => {
+                let who = format!("{target:?}");
+                cutscene.foley_off.retain(|w| *w != who);
+                if !on {
+                    cutscene.foley_off.push(who);
+                }
             }
         }
     }

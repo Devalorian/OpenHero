@@ -3384,9 +3384,41 @@ pub fn lip_sync(
         };
         (entity, body.body_type.clone(), "player".to_string(), female)
     } else {
-        let found = cutscene
-            .primary_npc
-            .and_then(|e| bodies.get(e).ok())
+        // In a scene with several NPCs the line is said by the node's own
+        // speaker, which need not be the conversation's NPC.
+        let speaker = t.director.as_ref().and_then(|d| d.speaker_target.clone());
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let cast_body = match &speaker {
+            Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) => {
+                let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
+                (!short.is_empty())
+                    .then(|| {
+                        bodies.iter().find(|(_, body, _, vis)| {
+                            !matches!(**vis, Visibility::Hidden)
+                                && body
+                                    .spawner
+                                    .as_deref()
+                                    .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
+                        })
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        cutscene
+                            .spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
+                            .and_then(|(_, e)| bodies.get(*e).ok())
+                    })
+            }
+            _ => None,
+        };
+        let found = cast_body
+            .or_else(|| cutscene.primary_npc.and_then(|e| bodies.get(e).ok()))
             .or_else(|| {
                 let npc = t.npc.as_deref()?;
                 let resolved = aliases
@@ -4708,7 +4740,9 @@ pub fn animate_skinned_bodies(
         if !body.cloth.is_empty() {
             // The options screen's setting, which `OPENHERO_CLOTH_PHYSICS=0`
             // sets for one run.
-            let cloth_physics = game.menu.gameplay.cloth_physics;
+            // A scene can hold cloth still (`Set Global Cloth Simulation
+            // OFF`) on top of the player's own setting.
+            let cloth_physics = game.menu.gameplay.cloth_physics && !cutscene.cloth_off;
             let dt = time.delta_secs();
             let world_rot = swtor_world::cloth::Quat::from_xyzw(
                 transform.rotation.x,
