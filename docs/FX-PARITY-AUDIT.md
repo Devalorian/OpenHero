@@ -207,7 +207,7 @@ In the client, a key that starts with `@` changes only the nodes whose `_fxStart
 | `@fxSpeed`, `@speed` | Sets the speed of every moving dummy | `_fxSpeed` (20) |
 | `@fxAttachBone` and four other spellings | Overrides bones through `apply_bone_overrides` | `_fxAttachBone` (1,591), `_fxStartLocBone` (18) |
 | `@fxAttachPosition` | Adds an offset to every node | Sets, not adds, `_fxAttachPosition` (831) |
-| `@fxAttachRotation` | Adds a rotation to every node | No node binds this key |
+| `@fxAttachRotation` | Adds a rotation to every node | Sets, not adds, `_fxAttachRotation` (335, plus 4 for `@FxAttachRotation`) |
 | `@fxFireRate` | Sets the master fire rate | `_fxFireRate` (318) on the nodes that list it |
 | `@trDuration`, `@_trDuration` | Sets every transformer and arc duration | `_trDuration` (347), `_fxStopDelay` (133), `_fxDuration` (71), `_fxTimeOut` (9), `_fxFireRate` (4) |
 | `@ArcHeight` | Sets every arc's size | `_fxArcSize` (3) |
