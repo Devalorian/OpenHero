@@ -17,7 +17,7 @@
 //! walk on is [verify] on the ship.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use fmt_swtor::gr2;
 use fmt_swtor::math::{Quat, V3};
@@ -753,7 +753,7 @@ impl Collision {
         let mut unique: Vec<&gr2::Model> = Vec::new();
         let mut index_of: HashMap<*const gr2::Model, usize> = HashMap::default();
         for p in placed {
-            let ptr = Rc::as_ptr(&p.model);
+            let ptr = Arc::as_ptr(&p.model);
             index_of.entry(ptr).or_insert_with(|| {
                 let idx = unique.len();
                 unique.push(&*p.model);
@@ -811,7 +811,7 @@ impl Collision {
         let mut instances = Vec::with_capacity(placed.len());
         let mut total_instance_tris = 0usize;
         for p in placed {
-            let orig_idx = index_of[&Rc::as_ptr(&p.model)];
+            let orig_idx = index_of[&Arc::as_ptr(&p.model)];
             let Some(model_idx) = compacted_idx[orig_idx] else {
                 continue;
             };
@@ -1902,7 +1902,7 @@ mod tests {
 
     #[test]
     fn an_areas_models_are_read_once_and_placed_where_the_area_puts_them() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = |x: f32| Placed {
             room: "main".into(),
             path: "floor.gr2".into(),
@@ -2351,7 +2351,7 @@ mod tests {
 
     #[test]
     fn two_level_bvh_toggles_instance_active_without_rebuild() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = Placed {
             room: "corridor".into(),
             path: "door.gr2".into(),
@@ -2489,7 +2489,7 @@ mod tests {
 
     #[test]
     fn ignore_camera_collision_flag_lets_camera_boom_pass_through() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = Placed {
             room: "corridor".into(),
             path: "banner.gr2".into(),

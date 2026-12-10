@@ -807,6 +807,13 @@ pub(crate) fn start_spawner_walk(
             Vec3::from(arrival) * viewer::model::GR2_TO_METRES,
         );
     }
+    // The area's models and meshes, on a worker of their own.
+    {
+        let (parsed, catalog, install) = (parsed.clone(), catalog.clone(), install.clone());
+        let task = bevy::tasks::AsyncComputeTaskPool::get()
+            .spawn(async move { build_area_geometry(&parsed, &catalog, &install) });
+        commands.insert_resource(AreaGeometryBuild(task));
+    }
     let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         let started = std::time::Instant::now();
         let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
@@ -939,6 +946,101 @@ pub(crate) fn finish_spawner_walk(mut commands: Commands, build: Option<ResMut<S
     if let Some(walk) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
         commands.insert_resource(walk);
         commands.remove_resource::<SpawnerWalkBuild>();
+    }
+}
+
+/// An area's own models: the area, its placements, and the problems met.
+pub(crate) type AreaModels = (
+    fmt_swtor::area::Area,
+    Vec<viewer::model::Placed>,
+    Vec<String>,
+);
+
+/// The area's own models and its placeables' models, read, and every unique
+/// model's meshes built (tangents and all), on a worker during the loading
+/// screen. `show_area` takes them instead of building them in the arrival's
+/// frame, which no frame then waits on.
+#[derive(Resource, Default)]
+pub(crate) struct AreaGeometry {
+    pub(crate) area_id: String,
+    pub(crate) models: Option<Result<AreaModels, String>>,
+    pub(crate) placeables: Option<(Vec<viewer::model::Placed>, Vec<String>)>,
+    /// Each unique model's meshes, by the model's address.
+    pub(crate) submeshes: std::collections::HashMap<usize, Vec<viewer::model::ModelMesh>>,
+}
+
+#[derive(Resource)]
+pub(crate) struct AreaGeometryBuild(pub(crate) bevy::tasks::Task<AreaGeometry>);
+
+fn build_area_geometry(
+    parsed: &swtor_world::areas::ParsedArea,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+) -> AreaGeometry {
+    let started = std::time::Instant::now();
+    let models = swtor_world::areas::area_models_from(install, parsed);
+    let spawners = swtor_world::spawners::area_spawners_from(parsed).1;
+    let source = swtor_world::catalog::InstallSource { catalog, install };
+    let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
+        .as_ref()
+        .map(|(_, placed, _)| placed.iter())
+        .into_iter()
+        .flatten()
+        .chain(placeables.0.iter())
+        .filter(|p| seen.insert(std::sync::Arc::as_ptr(&p.model) as usize))
+        .map(|p| p.model.clone())
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(unique.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let submeshes = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(model) = unique.get(i) else { break };
+                        out.push((
+                            std::sync::Arc::as_ptr(model) as usize,
+                            viewer::model::submeshes(model),
+                        ));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    info!(
+        "perf: area geometry ({} placeables, {} unique models) read and built in {:.0} ms on a worker",
+        placeables.0.len(),
+        unique.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    AreaGeometry {
+        area_id: parsed.area_id.clone(),
+        models: Some(models),
+        placeables: Some(placeables),
+        submeshes,
+    }
+}
+
+pub(crate) fn finish_area_geometry(
+    mut commands: Commands,
+    build: Option<ResMut<AreaGeometryBuild>>,
+) {
+    let Some(mut build) = build else { return };
+    if let Some(done) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(done);
+        commands.remove_resource::<AreaGeometryBuild>();
     }
 }
 
