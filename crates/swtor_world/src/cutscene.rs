@@ -1290,7 +1290,10 @@ impl Director {
 
     /// The actor a node's speaker or listener id names: the primary NPC when
     /// it is the primary's record, else that cast member.
-    fn named_target(&self, id: u64) -> Option<ActorTarget> {
+    /// The actor a speaker or listener record stands for in this scene:
+    /// the primary NPC when it is the conversation's own, else that cast
+    /// member.
+    pub fn named_target(&self, id: u64) -> Option<ActorTarget> {
         let name = self.speaker_names.get(&id)?;
         let last = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "");
         let is_primary = self.primary_npc_fqn.as_deref().is_some_and(|primary| {
