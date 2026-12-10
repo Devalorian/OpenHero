@@ -1678,14 +1678,22 @@ pub(crate) fn script(
             *until = now + 0.5;
         }
         // `cast:taunt`: the player uses the bar ability whose name holds
-        // the text on their target.
+        // the text on their target, or else one of the kit's other
+        // abilities (the spares the bar has no room for).
         "cast" => {
             if let Some(g) = game.as_mut() {
                 let want = arg.trim().to_ascii_lowercase();
-                let ability = g.bar.iter().copied().find(|id| {
+                let named = |id: &play::AbilityId| {
                     crate::armory::name_of(*id)
                         .to_ascii_lowercase()
                         .contains(&want)
+                };
+                let ability = g.bar.iter().copied().find(named).or_else(|| {
+                    g.world
+                        .abilities
+                        .iter()
+                        .map(|d| d.id)
+                        .find(|id| named(id) && g.world.cooldown_of(crate::PLAYER, *id).is_none())
                 });
                 let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
                 if let (Some(ability), Some(target)) = (ability, target) {

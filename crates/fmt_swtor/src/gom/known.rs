@@ -91,6 +91,21 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         "rank",
         "matches the second number of a variant's name suffix (`/22/7`)",
     ),
+    (
+        0x4000_0043_e625_f520,
+        "charges_initial",
+        "charges it starts with (int; Force Leap 1, Scamper 2; none: 0)",
+    ),
+    (
+        0x4000_0043_e625_f521,
+        "charges_max",
+        "the most charges it holds (int; Scamper 2, Force Clarity 4)",
+    ),
+    (
+        0x4000_0043_e625_f522,
+        "charge_recharge",
+        "seconds a charge takes to come back when not its cooldown (int; Shoulder Cannon 15)",
+    ),
 ];
 
 /// A field's name, if known.
@@ -127,6 +142,11 @@ pub struct Ability {
     pub effect_ids: Vec<u64>,
     pub root_effect: Option<u64>,
     pub cooldown_timer_specs: Vec<u64>,
+    /// Charges it starts with and holds at most, and the seconds one takes
+    /// to come back when that is not its cooldown.
+    pub charges_initial: Option<i64>,
+    pub charges_max: Option<i64>,
+    pub charge_recharge_seconds: Option<i64>,
 }
 
 fn ref_id(v: &Value) -> Option<u64> {
@@ -165,6 +185,9 @@ impl Ability {
                 (Some("effect_ids"), v) => a.effect_ids = ref_list(v),
                 (Some("root_effect"), v) => a.root_effect = ref_id(v),
                 (Some("cooldown_timer_specs"), v) => a.cooldown_timer_specs = ref_list(v),
+                (Some("charges_initial"), Value::Int(v)) => a.charges_initial = Some(*v),
+                (Some("charges_max"), Value::Int(v)) => a.charges_max = Some(*v),
+                (Some("charge_recharge"), Value::Int(v)) => a.charge_recharge_seconds = Some(*v),
                 _ => {}
             }
         }
@@ -386,6 +409,8 @@ pub struct Action {
 
 /// The map of an action's boolean parameters.
 pub const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
+/// The map of an action's time parameters (ms).
+pub const TIME_PARAMS: u64 = 0x4000_0004_e27e_11d1;
 
 impl Action {
     /// Whether a boolean parameter is set true.
@@ -593,16 +618,21 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
                 .collect(),
             _ => vec![],
         };
-        let ints: Vec<(i64, i64)> = match field(fields, INT_PARAMS) {
-            Some(Value::Map(m)) => m
-                .iter()
-                .filter_map(|(k, v)| match (int_value(k), int_value(v)) {
-                    (Some(k), Some(x)) => Some((k, x)),
-                    _ => None,
-                })
-                .collect(),
-            _ => vec![],
-        };
+        // Integer parameters, and times (`TravelTime`, `Duration`) in ms:
+        // the parameter keys are one enum, so they never collide.
+        let ints: Vec<(i64, i64)> = [INT_PARAMS, TIME_PARAMS]
+            .into_iter()
+            .flat_map(|map| match field(fields, map) {
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .filter_map(|(k, v)| match (int_value(k), int_value(v)) {
+                        (Some(k), Some(x)) => Some((k, x)),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+            .collect();
         let strings: Vec<(i64, String)> = match field(fields, STRING_PARAMS) {
             Some(Value::Map(m)) => m
                 .iter()

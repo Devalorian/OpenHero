@@ -21,7 +21,7 @@ pub const INITIALIZERS: u64 = 0x4000_0004_e251_d1c6;
 pub const INITIALIZER_NAME: u64 = 0x4000_0004_e251_d1d0;
 /// Parameter maps by value kind, beside [`known::INT_PARAMS`] and the rest.
 pub const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
-pub const TIME_PARAMS: u64 = 0x4000_0004_e27e_11d1;
+pub const TIME_PARAMS: u64 = known::TIME_PARAMS;
 /// A sub-effect's conditions (a map of condition objects) and each one's
 /// name.
 pub const CONDITIONS: u64 = known::EFF_CONDITIONS;
@@ -86,6 +86,21 @@ pub const P_STAT_MOD_TYPE: i64 = 127;
 pub const P_AMOUNT_MAX: i64 = 3;
 pub const P_AMOUNT_MIN: i64 = 4;
 pub const P_AMOUNT_PERCENT: i64 = 5;
+pub const P_STANDARD_HEALTH_MAX: i64 = 20;
+pub const P_TIMED_PROJECTILE: i64 = 39;
+pub const P_TRAVEL_SPEED: i64 = 40;
+pub const P_TRAVEL_TIME: i64 = 41;
+pub const P_REDUCE_DAMAGE: i64 = 163;
+pub const P_ABSORB_DAMAGE: i64 = 197;
+pub const P_REFLECT_MELEE: i64 = 198;
+pub const P_REFLECT_RANGED: i64 = 199;
+pub const P_REFLECT_FORCE: i64 = 200;
+pub const P_REFLECT_TECH: i64 = 201;
+pub const P_CAP_DAMAGE: i64 = 202;
+pub const P_CONDITIONAL: i64 = 285;
+pub const P_INCLUDE_REFRESHES: i64 = 283;
+pub const P_CONDITIONAL_TAG: i64 = 630;
+pub const P_CONDITIONAL_OWN: i64 = 641;
 /// `effCondition_HasAbility`.
 pub const COND_HAS_ABILITY: i64 = 48;
 
@@ -140,6 +155,25 @@ pub const ACTION_IMMOBILIZE: i64 = 28;
 pub const ACTION_GRANT_IMMUNITY: i64 = 18;
 pub const ACTION_MODIFY_CHARGES: i64 = 41;
 pub const ACTION_MODIFY_META_STAT: i64 = 88;
+pub const ACTION_INVOKE_PROJECTILE: i64 = 7;
+pub const ACTION_RESET_TIMER: i64 = 47;
+pub const ACTION_ABILITY_CANCEL: i64 = 55;
+pub const ACTION_REDIRECT_DAMAGE: i64 = 107;
+pub const ACTION_REFLECT_DAMAGE: i64 = 125;
+pub const ACTION_EXECUTE_ABILITY: i64 = 164;
+pub const ACTION_MODIFY_ACTIVE_DURATION: i64 = 171;
+pub const ACTION_MODIFY_ABILITY_CHARGES: i64 = 193;
+pub const ACTION_MODIFY_RECHARGE_TIME: i64 = 197;
+pub const ACTION_CONDITIONAL_META: i64 = 199;
+pub const ACTION_CONDITIONAL_STAT: i64 = 200;
+
+/// Target filters (`effTargetOverride_*`) naming a group.
+pub const FILTER_MASTER: i64 = 7;
+pub const FILTER_COMPANION: i64 = 8;
+pub const FILTER_PARTY: i64 = 21;
+pub const FILTER_RAID: i64 = 22;
+/// `effCondition_PassesConditional`: a `cnd.*` record holds.
+pub const COND_PASSES_CONDITIONAL: i64 = 85;
 
 /// One sub-effect: when it runs (its triggers; none means when the effect
 /// is applied or called), on whom (its target filters), under what
@@ -160,7 +194,7 @@ pub struct SubEffect {
 /// One condition with what it names: the ability `HasAbility` asks for
 /// (`effParam_AbilitySpec`, a record id), and whether it is negated
 /// (`effParam_Negated`), with the numbers the other kinds carry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Condition {
     pub kind: i64,
     pub ability: Option<u64>,
@@ -178,6 +212,13 @@ pub struct Condition {
     pub toughness: Option<i64>,
     /// The first tag of its tag set (`HasEffect` by tag).
     pub tag: Option<i64>,
+    /// The `cnd.*` record `PassesConditional` names (`effParam_Conditional`).
+    pub conditional: Option<u64>,
+    /// `effParam_ResourceAmount` (`HasSpecifiedResourceAmount`).
+    pub amount: Option<f32>,
+    /// The disciplines `IsDiscipline` names (`effParam_Disciplines`: `dis.*`
+    /// record ids).
+    pub disciplines: Vec<u64>,
 }
 
 /// A trigger with what it narrows: its chance (`effParam_ProcChancePercent`,
@@ -185,7 +226,7 @@ pub struct Condition {
 /// (`effParam_RateLimitInterval`, ms), the ability it waits for
 /// (`effParam_AbilitySpec`), a count (`effParam_Count`) and the attack kind
 /// (`effParam_SpellType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Trigger {
     pub kind: i64,
     pub chance: Option<i32>,
@@ -195,7 +236,15 @@ pub struct Trigger {
     pub spell_type: Option<i64>,
     /// The first tag of its tag set: the ability tag it waits for.
     pub tag: Option<i64>,
-    /// Its outcome list (`effParam_Results`) names a critical
+    /// Its whole tag set (`OnEffectReceived`: the effects it waits for).
+    pub tags: Vec<i64>,
+    /// `effParam_Actor` (`cbtActor_*`): 2 when only the aura's caster's
+    /// doings count.
+    pub actor: Option<i64>,
+    /// `OnEffectReceived` counts a refreshed effect too
+    /// (`IncludeEffectRefreshes`).
+    pub refreshes: bool,
+    /// Its outcome list (`effParam_Results`) names only a critical
     /// (`effResultCrit`).
     pub on_critical: bool,
     /// Its outcome list names only avoided attacks: a miss, parry, deflect,
@@ -308,6 +357,13 @@ fn condition_names(v: &Value, out: &mut Vec<Condition>) {
                     comparison: int(P_COMPARISON),
                     toughness: int(P_TOUGHNESS),
                     tag: known::tag_set(f).first().copied(),
+                    conditional: int(P_CONDITIONAL).map(|x| x as u64),
+                    amount: float_param(f, 255),
+                    disciplines: if kind == COND_IS_DISCIPLINE {
+                        refs_in(f)
+                    } else {
+                        vec![]
+                    },
                 });
             }
             for x in f {
@@ -320,6 +376,32 @@ fn condition_names(v: &Value, out: &mut Vec<Condition>) {
         Value::Map(entries) => entries.iter().for_each(|(_, x)| condition_names(x, out)),
         _ => {}
     }
+}
+
+/// The record ids keyed in the maps among `f` (`IsDiscipline`'s
+/// disciplines: a map of `dis.*` ids to true, under a parameter key).
+fn refs_in(f: &[Field]) -> Vec<u64> {
+    fn walk(v: &Value, out: &mut Vec<u64>) {
+        match v {
+            Value::Map(m) => {
+                for (k, x) in m {
+                    match k {
+                        Value::Ref(id) | Value::Ref2(id) => out.push(*id),
+                        _ => walk(x, out),
+                    }
+                }
+            }
+            Value::List(items) => items.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for x in f {
+        walk(&x.value, &mut out);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn float_param(f: &[Field], key: i64) -> Option<f32> {
@@ -361,7 +443,15 @@ fn triggers_in(v: &Value, out: &mut Vec<Trigger>) {
                     count: int(P_COUNT),
                     spell_type: int(known::PARAM_SPELL_TYPE),
                     tag: known::tag_set(f).first().copied(),
-                    on_critical: results.contains(&RESULT_CRIT),
+                    tags: known::tag_set(f),
+                    actor: int(P_ACTOR),
+                    refreshes: matches!(
+                        param(f, BOOL_PARAMS, P_INCLUDE_REFRESHES),
+                        Some(Value::Bool(true))
+                    ),
+                    // Narrowed to criticals only: a list that also names
+                    // plain hits (Rebuke's [1, 32, 63, ...]) takes any.
+                    on_critical: !results.is_empty() && results.iter().all(|r| *r == RESULT_CRIT),
                     on_avoided: !results.is_empty()
                         && results.iter().all(|r| RESULTS_AVOIDED.contains(r)),
                 });
@@ -654,5 +744,33 @@ mod tests {
             })
         );
         assert_eq!(number_of("abl.jedi_knight.slash/15/2"), Some(2));
+    }
+
+    /// A trigger narrowed to criticals names only `effResultCrit`; one
+    /// whose outcome list also names hits (Rebuke's) takes any outcome.
+    #[test]
+    fn only_a_crit_only_outcome_list_is_critical() {
+        let trigger = |results: Vec<i64>| {
+            Value::Object(vec![
+                f(
+                    known::EFF_TRIGGER_NAME,
+                    Value::Enum(TRIGGER_ON_DAMAGE_TAKEN),
+                ),
+                f(
+                    0x4000_0000_0000_0000 | RESULT_LISTS,
+                    map(vec![(
+                        1,
+                        Value::List(results.into_iter().map(Value::Int).collect()),
+                    )]),
+                ),
+            ])
+        };
+        let mut out = vec![];
+        triggers_in(&trigger(vec![RESULT_CRIT]), &mut out);
+        triggers_in(&trigger(vec![1, 32, 63, 31, 53, 3]), &mut out);
+        triggers_in(&trigger(vec![31, 53]), &mut out);
+        assert!(out[0].on_critical);
+        assert!(!out[1].on_critical && !out[1].on_avoided);
+        assert!(out[2].on_avoided);
     }
 }
