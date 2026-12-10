@@ -1895,16 +1895,21 @@ pub fn film(
                     cutscene.shakes.push((shake.magnitude, shake.duration));
                 }
             }
-            swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
+            swtor_world::cutscene::CutsceneEvent::HologramMode {
+                target,
+                enabled,
+                ghost,
+            } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
-                    let is_force_ghost = g.talk.as_ref().is_some_and(|t| {
-                        t.walk
-                            .at
-                            .and_then(|id| t.walk.conversation.node(id))
-                            .and_then(|n| n.holocom_scale.as_deref())
-                            .is_some_and(|s| s.to_ascii_lowercase().contains("ghost"))
-                            || t.name.to_ascii_lowercase().contains("ghost")
-                    });
+                    let is_force_ghost = ghost
+                        || g.talk.as_ref().is_some_and(|t| {
+                            t.walk
+                                .at
+                                .and_then(|id| t.walk.conversation.node(id))
+                                .and_then(|n| n.holocom_scale.as_deref())
+                                .is_some_and(|s| s.to_ascii_lowercase().contains("ghost"))
+                                || t.name.to_ascii_lowercase().contains("ghost")
+                        });
                     if enabled {
                         if is_force_ghost {
                             commands

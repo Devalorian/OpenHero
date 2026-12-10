@@ -852,6 +852,8 @@ pub enum CutsceneEvent {
     HologramMode {
         target: ActorTarget,
         enabled: bool,
+        /// Drawn as a Force ghost rather than a projector hologram.
+        ghost: bool,
     },
     /// A Wwise sound event to start (`Play SFX`, `Play SFX From Camera`,
     /// `Start Looping Sound`) or, with `stop`, to stop (`Stop Looping Sound`).
@@ -1372,10 +1374,25 @@ impl Director {
                     // A caller the group puts on a holocall (`Cell (Personal
                     // Holocall)`) is seen as a hologram while it lasts; one
                     // there in person is not.
+                    // Its holocall role says how it is seen: in person, as
+                    // a projected hologram at the role's size, or as a
+                    // Force ghost.
+                    let role = group.holocall_role(*npc);
+                    let hologram = role.is_some_and(fmt_swtor::cnv::is_hologram_role);
                     events.push(CutsceneEvent::HologramMode {
                         target: target.clone(),
-                        enabled: group.is_hologram(*npc),
+                        enabled: hologram,
+                        ghost: role.is_some_and(fmt_swtor::cnv::is_force_ghost_role),
                     });
+                    if hologram {
+                        let scale = role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale);
+                        if (scale - 1.0).abs() > 1e-3 {
+                            events.push(CutsceneEvent::ScaleActor {
+                                target: target.clone(),
+                                scale,
+                            });
+                        }
+                    }
                     if let ActorTarget::CastNpc(name) = &target {
                         self.cast_poses.insert(name.clone(), pose);
                     }
@@ -2047,7 +2064,11 @@ impl Director {
                 let enabled = action
                     .flag
                     .unwrap_or_else(|| action_bool(&action.arg, true));
-                Some(CutsceneEvent::HologramMode { target, enabled })
+                Some(CutsceneEvent::HologramMode {
+                    target,
+                    enabled,
+                    ghost: false,
+                })
             }
             "Set CSS Enabled" => {
                 let enabled = action
@@ -3106,6 +3127,7 @@ mod tests {
             CutsceneEvent::HologramMode {
                 target: ActorTarget::PrimaryNpc,
                 enabled: true,
+                ghost: false,
             }
         )));
     }

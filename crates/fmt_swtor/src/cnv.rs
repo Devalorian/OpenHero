@@ -564,16 +564,56 @@ impl StageGroup {
     /// other than `Non-Holocom` (a caller on a personal holocall, a
     /// holoterminal, ...).
     pub fn is_hologram(&self, npc: u64) -> bool {
+        self.holocall_role(npc).is_some_and(is_hologram_role)
+    }
+
+    /// `npc`'s holocall role in this group, when the group gives one.
+    pub fn holocall_role(&self, npc: u64) -> Option<&str> {
         self.holocalls
             .iter()
-            .any(|(id, role)| *id == npc && is_hologram_role(role))
+            .find(|(id, _)| *id == npc)
+            .map(|(_, role)| role.as_str())
     }
 }
 
-/// Whether a stage group's holocall role draws its member as a hologram.
+/// Whether a stage group's holocall role draws its member as a hologram:
+/// every role but `Non-Holocom` (a caller on a personal holocall, a
+/// holopad, a dashboard projector, a scaled or broadcast projection, a
+/// Force ghost).
 pub fn is_hologram_role(role: &str) -> bool {
     let role = role.trim().to_ascii_lowercase();
-    !role.is_empty() && !role.starts_with("non") && (role.contains("holo") || role.contains("cell"))
+    !role.is_empty() && !role.starts_with("non")
+}
+
+/// Whether a holocall role is a Force ghost rather than a projection.
+pub fn is_force_ghost_role(role: &str) -> bool {
+    role.to_ascii_lowercase().contains("ghost")
+}
+
+/// The size a holocall role draws its member at, from the role's own name:
+/// `Dashboard (0.3 Scale)` is 0.3, `2x` is 2, `Broadcast (10x Scale)` is
+/// 10, and `1 to 1 (Standard Scale)`, a personal holocall, a holopad and a
+/// Force ghost are life size.
+pub fn hologram_role_scale(role: &str) -> f32 {
+    let role = role.to_ascii_lowercase();
+    if let Some(at) = role.find(" scale") {
+        let head = role[..at].trim_end_matches('x');
+        if let Some(n) = head
+            .rsplit(|c: char| c == '(' || c == ' ')
+            .next()
+            .and_then(|n| n.trim_end_matches('x').parse::<f32>().ok())
+        {
+            return n;
+        }
+    }
+    if let Some(n) = role
+        .trim()
+        .strip_suffix('x')
+        .and_then(|n| n.parse::<f32>().ok())
+    {
+        return n;
+    }
+    1.0
 }
 
 /// Presentation style of a conversation (`CONVERSATION_TYPE` / `client.gom`
@@ -1622,6 +1662,30 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holocall_roles_say_who_is_a_hologram_and_how_big() {
+        for role in [
+            "Cell (Personal Holocall)",
+            "Phone Booth (holopad)",
+            "1 to 1 (Standard Scale)",
+            "Dashboard (0.3 Scale)",
+            "Broadcast (10x Scale)",
+            "2x",
+            "Force Ghost",
+        ] {
+            assert!(is_hologram_role(role), "{role}");
+        }
+        assert!(!is_hologram_role("Non-Holocom"));
+        assert!(is_force_ghost_role("Force Ghost"));
+        assert!(!is_force_ghost_role("Cell (Personal Holocall)"));
+        assert_eq!(hologram_role_scale("Dashboard (0.3 Scale)"), 0.3);
+        assert_eq!(hologram_role_scale("Broadcast (10x Scale)"), 10.0);
+        assert_eq!(hologram_role_scale("1 to 1 (Standard Scale)"), 1.0);
+        assert_eq!(hologram_role_scale("2x"), 2.0);
+        assert_eq!(hologram_role_scale("5x"), 5.0);
+        assert_eq!(hologram_role_scale("Cell (Personal Holocall)"), 1.0);
+    }
 
     fn f(id: u64, value: Value) -> Field {
         Field { id, kind: 0, value }
