@@ -965,7 +965,17 @@ pub fn film(
                 position: feet.to_array(),
                 facing: [player_yaw.sin(), 0.0, player_yaw.cos()],
             };
+            // A holocom call plays on the player's own holocom stage, where
+            // they stand: the caller is projected in front of them, however
+            // far away the caller's own spawner is, and no stage the area
+            // places elsewhere is used.
+            let holocall = g.holocall.is_some();
+            let placed_stages: &[swtor_world::cutscene::PlacedStage] =
+                if holocall { &[] } else { &stages.0 };
+            // The personal holocom stage is centred on the player: its
+            // marks and cameras are laid out from where the player stands.
             let npc_pose = primary_npc
+                .filter(|_| !holocall)
                 .and_then(|e| actors.get(e).ok())
                 .map(|(_, _, _, tr, _)| {
                     let f = tr.rotation * Vec3::Z;
@@ -975,6 +985,7 @@ pub fn film(
                         facing: [f.x / len, 0.0, f.z / len],
                     }
                 })
+                .or(holocall.then_some(player_pose))
                 .unwrap_or_else(|| swtor_world::cutscene::ActorPose {
                     position: [
                         player_pose.position[0] + player_pose.facing[0] * 2.0,
@@ -995,7 +1006,7 @@ pub fn film(
                     &b.catalog,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
@@ -1005,7 +1016,7 @@ pub fn film(
                     &cat.0,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
@@ -1016,7 +1027,7 @@ pub fn film(
                     &catalog,
                     &area.install,
                     &t.walk.conversation,
-                    &stages.0,
+                    placed_stages,
                     player_pose,
                     npc_pose,
                     primary_fqn,
