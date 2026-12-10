@@ -778,6 +778,16 @@ pub(crate) struct SpawnerWalk {
     pub(crate) screen_names: Vec<Option<String>>,
     /// The creature spawners' heads, resolved on the worker too.
     pub(crate) heads: std::sync::Arc<viewer::appearance::Heads>,
+    /// The music bank and the area's zone music (by the area's name), read
+    /// on the worker too; the build takes them.
+    pub(crate) music: std::sync::Mutex<Option<PrefetchedMusic>>,
+}
+
+/// The music bank and an area's zone music, read on a worker.
+pub(crate) struct PrefetchedMusic {
+    pub(crate) area_name: String,
+    pub(crate) bank: Result<swtor_world::music::MusicBank, String>,
+    pub(crate) zone: Option<swtor_world::music::ZoneMusic>,
 }
 
 /// The on-screen names of the NPCs `spawners` place, in order: each string
@@ -864,6 +874,10 @@ pub(crate) fn start_spawner_walk(
             .spawn(async move { build_area_geometry(&parsed, &catalog, &install, sky) });
         commands.insert_resource(AreaGeometryBuild(task));
     }
+    let area_name = area_play
+        .as_deref()
+        .map(|play| play.area.name.clone())
+        .filter(|_| viewer_music::music_enabled());
     let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         let started = std::time::Instant::now();
         let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
@@ -884,11 +898,25 @@ pub(crate) fn start_spawner_walk(
             spawners.len(),
             started.elapsed().as_secs_f64() * 1000.0
         );
+        // The bank is read and the zone's music found here (~35 ms of the
+        // arrival's frame otherwise).
+        let music = area_name.map(|area_name| {
+            let bank = swtor_world::music::MusicBank::load(&install);
+            let zone = bank.as_ref().ok().and_then(|bank| {
+                swtor_world::music::zone_music_for_area(&install, &catalog, &area_name, bank)
+            });
+            PrefetchedMusic {
+                area_name,
+                bank,
+                zone,
+            }
+        });
         SpawnerWalk {
             area_id: parsed.area_id.clone(),
             conversations,
             screen_names,
             heads,
+            music: std::sync::Mutex::new(music),
         }
     });
     commands.insert_resource(SpawnerWalkBuild(task));

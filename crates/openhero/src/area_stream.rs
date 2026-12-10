@@ -3575,11 +3575,27 @@ pub(crate) fn show_area_people(
                 });
             }
             if music_enabled() {
-                match swtor_world::music::MusicBank::load(&install) {
+                // Read on the spawner walk's worker when it read this area.
+                let prefetched = spawner_walk
+                    .as_deref()
+                    .filter(|w| w.area_id == id)
+                    .and_then(|w| w.music.lock().ok()?.take())
+                    .filter(|m| m.area_name == area_name);
+                let (bank, zone) = match prefetched {
+                    Some(m) => (m.bank, m.zone),
+                    None => {
+                        let bank = swtor_world::music::MusicBank::load(&install);
+                        let zone = bank.as_ref().ok().and_then(|bank| {
+                            swtor_world::music::zone_music_for_area(
+                                &install, &catalog, &area_name, bank,
+                            )
+                        });
+                        (bank, zone)
+                    }
+                };
+                match bank {
                     Ok(bank) => {
-                        if let Some(zone) = swtor_world::music::zone_music_for_area(
-                            &install, &catalog, &area_name, &bank,
-                        ) {
+                        if let Some(zone) = zone {
                             let msg = format!(
                                 "music: {} ({}, {} track(s))",
                                 zone.label,
