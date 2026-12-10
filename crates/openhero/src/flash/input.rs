@@ -53,6 +53,38 @@ pub(super) fn pointer(
             overlay.last_options = Some(opts);
         }
     }
+    // A cutscene's full-screen overlays go to the HUD's overlay window, as the
+    // game turns them on and off: `onOverlayWindowEnabled(type, priority,
+    // cinematic, fade time, movie)` loads `bwaui_overlay_<movie>` and fades
+    // it in; `onOverlayWindowDisabled(type, fade time, callback)` fades it out.
+    // The window loads a cinematic overlay only once it has heard
+    // `onConversationStart`, which it listens for from its own creation on;
+    // here it is created by its first overlay, mid-conversation, so every
+    // overlay goes as a gameplay one: the same movie, fade and priority.
+    for request in std::mem::take(&mut game.overlay_requests) {
+        let o = &request.overlay;
+        if request.on {
+            overlay.thread.invoke(
+                "onOverlayWindowEnabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(o.priority.max(1) as f64),
+                    Value::Bool(false),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::String(o.swf.clone()),
+                ],
+            );
+        } else {
+            overlay.thread.invoke(
+                "onOverlayWindowDisabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::Bool(false),
+                ],
+            );
+        }
+    }
     let talk_active = game.talk.is_some();
     if talk_active || overlay.last_dialog_active {
         let dialog = build_dialog(&game);

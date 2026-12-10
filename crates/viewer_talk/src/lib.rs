@@ -1914,6 +1914,32 @@ pub fn film(
                 println!("{msg}");
                 g.log.push(msg);
             }
+            swtor_world::cutscene::CutsceneEvent::Overlay {
+                screen,
+                overlay,
+                on,
+                seconds,
+            } => {
+                let msg = format!(
+                    "cutscene overlay: {} {screen} ({seconds:.2} s){}",
+                    if on { "in" } else { "out" },
+                    overlay
+                        .as_ref()
+                        .map_or(" - no such screen".to_string(), |o| format!(
+                            " = bwaui_overlay_{}",
+                            o.swf
+                        ))
+                );
+                println!("{msg}");
+                g.log.push(msg);
+                if let Some(overlay) = overlay {
+                    g.overlay_requests.push(viewer::OverlayRequest {
+                        overlay,
+                        on,
+                        seconds,
+                    });
+                }
+            }
             swtor_world::cutscene::CutsceneEvent::PlayMusic { cue } => {
                 music.pending_cue = Some(cue);
             }
