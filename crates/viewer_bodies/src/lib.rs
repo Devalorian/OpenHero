@@ -1964,6 +1964,60 @@ pub fn body_sets_building() -> bool {
 
 /// The body type of the look the player wears when it is the saved
 /// character (`character.look`); `None` for any other player choice.
+/// The saved character's look, read off the main thread with the colours
+/// [`dress_unit`] dresses it in, so a worker can decode its materials and
+/// paint its skin before the arrival asks for them.
+pub fn saved_player_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<AreaLook> {
+    let path = character_file().filter(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let appearance = fmt_swtor::appearance::parse(&text)
+        .ok()?
+        .appearance()
+        .ok()?;
+    Some(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: vec![],
+        weapons: Default::default(),
+        outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
+    })
+}
+
+/// A look's materials decoded, skins painted and images built on a worker:
+/// what [`dress_env_player`] takes before it dresses the player.
+#[derive(Default)]
+pub struct PlayerPrefetch {
+    pub libraries: Vec<swtor_world::materials::Library>,
+    pub images: Vec<((usize, bool), Image)>,
+    pub skins: Vec<viewer::materials::PreparedSkin>,
+}
+
+/// [`PlayerPrefetch`] for the saved character, on the calling (worker)
+/// thread; `None` without a saved character.
+pub fn prefetch_saved_player(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<PlayerPrefetch> {
+    let look = saved_player_look(install, catalog)?;
+    let libraries: Vec<_> = decode_look_materials(install, &look.material_jobs())
+        .into_iter()
+        .map(|(lib, _)| lib)
+        .collect();
+    let maps: Vec<_> = libraries.iter().flat_map(|lib| lib.maps()).collect();
+    Some(PlayerPrefetch {
+        images: viewer::materials::prebuild_images(&maps),
+        skins: prepare_look_skins(install, &look),
+        libraries,
+    })
+}
+
 pub fn saved_player_body_type(install: &tor_vfs::Install) -> Option<String> {
     let path = character_file().filter(|path| path.is_file())?;
     let text = std::fs::read_to_string(path).ok()?;
@@ -2417,6 +2471,7 @@ pub fn dress_env_player(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
+    prefetched: Option<PlayerPrefetch>,
 ) -> viewer::materials::Library {
     let from_env = match viewer::run_env::var("OPENHERO_PLAYER") {
         Ok(name) => {
@@ -2461,6 +2516,13 @@ pub fn dress_env_player(
     }
     let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
     library.track_upscale = true;
+    // The saved character's maps, skins and images, made on the loading
+    // screen's worker: dressing the player took about a second of the
+    // arrival's frame otherwise.
+    if let Some(prefetched) = prefetched {
+        library.absorb_with_images(prefetched.libraries, prefetched.images);
+        library.add_prepared(prefetched.skins);
+    }
     let mut active = None;
     if let Some(name) = &from_env
         && let Some(entity) = dress_player(

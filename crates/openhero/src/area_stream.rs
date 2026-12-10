@@ -2708,6 +2708,10 @@ pub(crate) fn show_area(
                         viewer::materials::TEXEL_BUDGET * 4,
                     );
                     look_library.track_upscale = false;
+                    let player_prefetch = look_prefetch
+                        .as_deref_mut()
+                        .filter(|p| p.area_id == id)
+                        .and_then(|p| p.player.take());
                     let test_library = dress_env_player(
                         &mut commands,
                         &mut game,
@@ -2718,6 +2722,7 @@ pub(crate) fn show_area(
                         &mut meshes,
                         &mut materials,
                         &mut images,
+                        player_prefetch,
                     );
                     marks.mark("player look");
                     // The practice foes the area placed wear hostile looks:

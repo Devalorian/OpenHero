@@ -857,6 +857,8 @@ pub(crate) struct LookPrefetch {
     pub(crate) skins: Vec<viewer::materials::PreparedSkin>,
     /// The images for the libraries' maps, mips and all.
     pub(crate) images: Vec<((usize, bool), Image)>,
+    /// The saved character's materials, skins and images, for the player.
+    pub(crate) player: Option<viewer_bodies::PlayerPrefetch>,
 }
 
 #[derive(Resource)]
@@ -912,6 +914,7 @@ pub(crate) fn start_look_prefetch(
             .collect();
         let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
         let images = viewer::materials::prebuild_images(&maps);
+        let player = viewer_bodies::prefetch_saved_player(&install, &catalog);
         info!(
             "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
             looks.len(),
@@ -925,6 +928,7 @@ pub(crate) fn start_look_prefetch(
             jobs: jobs.len(),
             skins,
             images,
+            player,
         }
     });
     commands.insert_resource(LookPrefetchBuild(task));
