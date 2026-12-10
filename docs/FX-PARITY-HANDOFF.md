@@ -16,7 +16,8 @@ The user wants OpenHero's effects and combat effects to match SWTOR's. Many effe
 | `19091ab` | Effect start conditions: every node reads its `_fxStartIF` table and `_fxCheckDynData` flag, and starts only when its conditions match |
 | `94bb687` | Weapon color condition values, and play-time bindings applied before sounds start |
 | `393e0c7`, `873111b` | The legacy effect code audit |
-| The commit after these | The binding rewrite, described below |
+| `173cf31` | The binding rewrite, described below |
+| `ba84226` | Each sound starts on its own trigger, node and delay |
 
 ## What was learned
 
