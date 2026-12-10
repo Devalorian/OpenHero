@@ -3212,12 +3212,17 @@ pub fn bind_skins(
     for body in &bodies {
         let handle = bindposes.add(body.inverse_bind.clone());
         for piece in &body.pieces {
-            commands
-                .entity(*piece)
-                .insert(bevy::mesh::skinning::SkinnedMesh {
+            // The culling box is worked out each frame from where the joints
+            // are, not left where the piece was placed: a body a clip moves
+            // (a cutscene's actor walking to a mark, a close-up of one who
+            // turned) was culled while in plain view.
+            commands.entity(*piece).insert((
+                bevy::mesh::skinning::SkinnedMesh {
                     inverse_bindposes: handle.clone(),
                     joints: body.joints.clone(),
-                });
+                },
+                bevy::camera::visibility::DynamicSkinnedMeshBounds,
+            ));
         }
     }
 }

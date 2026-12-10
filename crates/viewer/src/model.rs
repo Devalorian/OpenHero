@@ -360,12 +360,18 @@ pub fn skinned_with(
                 continue;
             }
             let counter_clockwise = swtor_world::models::winds(m, &sub.indices);
-            let mesh = bevy_mesh(m, sub.indices, counter_clockwise)
+            let mut mesh = bevy_mesh(m, sub.indices, counter_clockwise)
                 .with_inserted_attribute(
                     Mesh::ATTRIBUTE_JOINT_INDEX,
                     bevy::mesh::VertexAttributeValues::Uint16x4(joints.clone()),
                 )
                 .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights.clone());
+            // Each joint's share of the mesh, so the piece's culling box can
+            // follow its joints wherever a clip takes them (a cutscene's
+            // actor walked or turned away from where it was placed).
+            if let Err(error) = mesh.generate_skinned_mesh_bounds() {
+                bevy::log::warn!("{}: no skinned bounds ({error:?})", m.name);
+            }
             out.push(SkinnedPart {
                 name: m.name.clone(),
                 group: sub.material,
