@@ -305,6 +305,7 @@ fn main() {
     .add_plugins(viewer::glass::GlassPlugin)
     .add_plugins(viewer::ice::IcePlugin)
     .add_plugins(viewer::skydome::SkydomePlugin)
+    .add_plugins(viewer::opacity_fade::OpacityFadePlugin)
     .add_plugins(viewer::water::WaterPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::animated_uv::AnimatedUvPlugin)

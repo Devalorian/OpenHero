@@ -63,9 +63,24 @@ pub struct MusicPlayer {
     pub active: Option<Entity>,
     pub in_cutscene_cue: bool,
     pub pending_cue: Option<String>,
+    /// The cue whose track is playing, so a looping state can start its next
+    /// track as one ends.
+    pub cue_name: Option<String>,
+    /// Which of the cue's tracks plays next when it loops.
+    pub cue_cycle: usize,
+    /// The pending cue is the same one starting its next track, not a new cue.
+    pub cue_restart: bool,
     pub resume_zone: bool,
     pub cache: std::collections::HashMap<u32, Handle<AudioSource>>,
     pending_decode: Option<bevy::tasks::Task<PendingMusicResult>>,
+}
+
+/// Whether a cue names a state that holds until another replaces it (a
+/// class theme, a background, combat music), as against a one-shot stinger
+/// (`event.regalmoment_22`).
+pub fn cue_loops(cue: &str) -> bool {
+    let lower = cue.to_ascii_lowercase();
+    !lower.starts_with("event.")
 }
 
 pub fn music_enabled() -> bool {
@@ -152,6 +167,7 @@ pub fn step_music(
                         music.active = Some(entity);
                         music.in_cutscene_cue = true;
                         music.resume_zone = false;
+                        music.cue_name = Some(cue.clone());
                         let msg = format!("cutscene music: {cue} (wem {source_id})");
                         println!("{msg}");
                         game.log.push(msg);
@@ -201,7 +217,12 @@ pub fn step_music(
         && let Some(bank) = music.bank.as_ref()
     {
         let resolved = bank.resolve_cue(&cue);
-        if let Some(source) = resolved.first().copied() {
+        let restarting = std::mem::take(&mut music.cue_restart);
+        if !restarting {
+            music.cue_cycle = 0;
+        }
+        let pick = music.cue_cycle % resolved.len().max(1);
+        if let Some(source) = resolved.get(pick).copied() {
             if let Some(handle) = music.cache.get(&source.source_id).cloned() {
                 if let Some(prev) = music.active.take()
                     && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
@@ -221,6 +242,7 @@ pub fn step_music(
                 music.active = Some(entity);
                 music.in_cutscene_cue = true;
                 music.resume_zone = false;
+                music.cue_name = Some(cue.clone());
                 let msg = format!("cutscene music: {cue} (wem {})", source.source_id);
                 println!("{msg}");
                 game.log.push(msg);
@@ -273,7 +295,26 @@ pub fn step_music(
         if let Some(done) = music.active.take() {
             commands.entity(done).despawn();
         }
-        if !music.in_cutscene_cue && !music.zone_tracks.is_empty() {
+        if music.in_cutscene_cue {
+            // A cue is a music state, not a single track: a theme or
+            // background state plays its tracks round while the scene holds
+            // it, and a stinger gives way to the area's music. Either way
+            // the music goes on.
+            match music.cue_name.clone() {
+                Some(name) if cue_loops(&name) => {
+                    music.cue_cycle += 1;
+                    music.cue_restart = true;
+                    music.pending_cue = Some(name);
+                }
+                _ => {
+                    music.in_cutscene_cue = false;
+                    music.cue_name = None;
+                    if !music.zone_tracks.is_empty() {
+                        music.resume_zone = true;
+                    }
+                }
+            }
+        } else if !music.zone_tracks.is_empty() {
             music.zone_index = (music.zone_index + 1) % music.zone_tracks.len();
             music.resume_zone = true;
         }

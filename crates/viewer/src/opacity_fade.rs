@@ -1,0 +1,120 @@
+//! SWTOR `OpacityFade` material plugin.
+//!
+//! A card whose opacity follows its distance from the camera: the dark
+//! cards over interior entrances are clear up close and settle at their
+//! far opacity (`OpacityFadeMaxOpacity`) from `OpacityFadeMaxDistance` on.
+
+use std::collections::HashMap;
+
+use bevy::asset::embedded_asset;
+use bevy::light::NotShadowCaster;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+
+pub type OpacityFadeMaterial = ExtendedMaterial<StandardMaterial, OpacityFadeMaterialExt>;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct OpacityFadeUniform {
+    /// Min distance, max distance, opacity at the min, opacity at the max.
+    pub fade: Vec4,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, OpacityFadeUniform)]
+pub struct OpacityFadeMaterialExt {
+    pub fade: Vec4,
+}
+
+impl From<&OpacityFadeMaterialExt> for OpacityFadeUniform {
+    fn from(ext: &OpacityFadeMaterialExt) -> Self {
+        Self { fade: ext.fade }
+    }
+}
+
+impl MaterialExtension for OpacityFadeMaterialExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer/opacity_fade.wgsl".into()
+    }
+}
+
+/// On a mesh whose material is `OpacityFade`, with its four numbers.
+#[derive(Component, Clone, Copy)]
+pub struct OpacityFadeMesh(pub [f32; 4]);
+
+/// The opacity a fade card has at `distance` metres from the camera.
+pub fn fade_opacity(fade: [f32; 4], distance: f32) -> f32 {
+    let [min_d, max_d, min_o, max_o] = fade;
+    let t = if max_d > min_d {
+        ((distance - min_d) / (max_d - min_d)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    min_o + (max_o - min_o) * t
+}
+
+#[derive(Resource, Default)]
+struct UpgradedFades(HashMap<(AssetId<StandardMaterial>, [u32; 4]), Handle<OpacityFadeMaterial>>);
+
+pub struct OpacityFadePlugin;
+
+impl Plugin for OpacityFadePlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "opacity_fade.wgsl");
+        app.add_plugins(MaterialPlugin::<OpacityFadeMaterial>::default())
+            .init_resource::<UpgradedFades>()
+            .add_systems(PostUpdate, upgrade_fade_materials);
+    }
+}
+
+fn upgrade_fade_materials(
+    mut commands: Commands,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &OpacityFadeMesh), Added<OpacityFadeMesh>>,
+    standard: Res<Assets<StandardMaterial>>,
+    mut fades: ResMut<Assets<OpacityFadeMaterial>>,
+    mut cache: ResMut<UpgradedFades>,
+) {
+    for (entity, mat, fade) in &query {
+        let id = mat.0.id();
+        let key = (id, fade.0.map(f32::to_bits));
+        let handle = if let Some(cached) = cache.0.get(&key) {
+            cached.clone()
+        } else if let Some(base) = standard.get(id) {
+            let mut b = base.clone();
+            b.alpha_mode = AlphaMode::Blend;
+            b.unlit = true;
+            b.fog_enabled = false;
+            let h = fades.add(OpacityFadeMaterial {
+                base: b,
+                extension: OpacityFadeMaterialExt {
+                    fade: Vec4::from_array(fade.0),
+                },
+            });
+            cache.0.insert(key, h.clone());
+            h
+        } else {
+            continue;
+        };
+        // A translucent card laid over a doorway would darken the room
+        // behind it through its shadow too.
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert((MeshMaterial3d(handle), NotShadowCaster));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opacity_follows_distance_between_the_two_ends() {
+        let fade = [0.0, 25.0, 0.0, 0.75];
+        assert_eq!(fade_opacity(fade, 0.0), 0.0);
+        assert!((fade_opacity(fade, 12.5) - 0.375).abs() < 1e-6);
+        assert_eq!(fade_opacity(fade, 25.0), 0.75);
+        assert_eq!(fade_opacity(fade, 80.0), 0.75);
+    }
+}

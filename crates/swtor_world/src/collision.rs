@@ -1158,11 +1158,19 @@ impl Collision {
         let stride = (radius * 0.5).max(0.05);
         let mut free = wanted;
         let mut t = 0.0;
+        // A heightfield is one skin over the ground. A character inside a
+        // cave or under an overhang the terrain covers stands below it, and
+        // the boom there is stopped by the cave's own walls: the terrain
+        // above must not stop it, or every such view is first person.
+        let focus_under_terrain = self
+            .terrain_height_at(focus)
+            .is_some_and(|(y, _)| focus.y < y - UNDER_TERRAIN);
         while t <= wanted {
             let probe = focus + back * t;
-            let hit_terrain = self
-                .terrain_height_at(probe)
-                .is_some_and(|(y, _)| probe.y < y + radius);
+            let hit_terrain = !focus_under_terrain
+                && self
+                    .terrain_height_at(probe)
+                    .is_some_and(|(y, _)| probe.y < y + radius);
             if hit_terrain || self.sphere_blocked(probe, radius) {
                 free = (t - stride).max(0.0);
                 break;
@@ -1698,6 +1706,10 @@ pub struct Shot {
 
 /// How close the camera has to be before it moves into the character's head.
 pub const FIRST_PERSON: f32 = 0.7;
+
+/// How far below the terrain's surface a camera focus must be to count as
+/// under it (inside a cave), in metres.
+const UNDER_TERRAIN: f32 = 0.5;
 
 /// Clearance under the feet still counted as standing on the floor.
 const LIP: f32 = 0.01;
@@ -2523,5 +2535,59 @@ mod tests {
             (clear.eye.z - 6.0).abs() < 0.05,
             "ignored banner lets boom extend: {clear:?}"
         );
+    }
+
+    #[test]
+    fn camera_boom_in_a_cave_under_the_terrain_is_not_first_person() {
+        use fmt_swtor::hms::{Sample, Tile};
+        let mut samples = Vec::new();
+        for j in 0..4u16 {
+            for i in 0..4u16 {
+                samples.push(Sample {
+                    i,
+                    j,
+                    height: 0.5,
+                    tangent: [1.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                });
+            }
+        }
+        let placed = crate::terrain::PlacedTile {
+            room: "outdoor".into(),
+            instance: 1,
+            asset: r"\engine\heightmap.hms".into(),
+            position: [0.0, 0.0, 0.0],
+            turn: Quat::IDENTITY,
+            scale: [1.0, 1.0, 1.0],
+            tile: Tile {
+                samples,
+                triangles: vec![],
+                lod_triangles: vec![],
+                layers: 1,
+                lowest: 0.5,
+                unknown: 0,
+                field: None,
+            },
+        };
+        let mut world = Collision::default();
+        // The terrain is 5 m up (covering -4..2 m); the cave's floor is at 0.
+        world.add_terrain_tiles(&[placed]);
+        world.add_triangles(floor(0.0, 10.0));
+        let under = world.camera(
+            V3::new(-1.0, 1.7, -1.0),
+            V3::new(0.0, 0.0, 1.0),
+            2.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(!under.first_person, "terrain above a cave is no wall: {under:?}");
+        assert!((under.eye.z + 3.0).abs() < 0.3, "the boom is whole: {under:?}");
+        // Above the terrain, with a hill behind, it still stops at the ground.
+        let above = world.camera(
+            V3::new(-1.0, 6.7, -1.0),
+            V3::new(0.0, 0.6, 0.8),
+            4.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(above.eye.y > 4.9, "terrain stops a camera above it: {above:?}");
     }
 }
