@@ -1079,6 +1079,7 @@ fn build_area_geometry(
         terrain_pixels,
         stages: Some(stages),
     }
+
 }
 
 pub(crate) fn finish_area_geometry(
@@ -1131,6 +1132,7 @@ pub(crate) fn prepare_arm(
     catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
     loadout: usize,
     discipline: String,
+    player_level: Option<u8>,
 ) -> ArmPrep {
     let started = std::time::Instant::now();
     let mut log: Vec<String> = Vec::new();
@@ -1282,6 +1284,13 @@ pub(crate) fn prepare_arm(
     // any options screen is opened.
     let armed = armory.player_kit(&install, class, &discipline, armory.practice.level);
     marks.mark("player kit");
+    // The kit at the character's own level, which an area arms the player
+    // with (`arm`): built there, it was 0.7-1 s of the loading screen's
+    // frame.
+    if let Some(level) = player_level.filter(|level| *level != armory.practice.level) {
+        let _ = armory.player_kit(&install, class, &discipline, level);
+    }
+    marks.mark("player kit at the character's level");
     // Each ability's sounds, from its effect scripts. Reading the sound files
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
@@ -1372,11 +1381,12 @@ pub(crate) fn start_arm_build(
     let (install, catalog) = (install.0.clone(), catalog.0.clone());
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key().to_string();
+    let level = game.player_level;
     info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
-    commands
-        .insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
-            async move { prepare_arm(install, catalog, loadout, discipline) },
-        )));
+    commands.insert_resource(ArmBuild(
+        bevy::tasks::AsyncComputeTaskPool::get()
+            .spawn(async move { prepare_arm(install, catalog, loadout, discipline, Some(level)) }),
+    ));
 }
 
 /// Hands [`ArmBuild`]'s answer to [`arm`].
@@ -1432,7 +1442,8 @@ pub(crate) fn arm(
                 build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
             let loadout = game.menu.gameplay.loadout;
             let discipline = game.menu.gameplay.discipline_key().to_string();
-            prepare_arm(install, catalog, loadout, discipline)
+            prepare_arm(install, catalog, loadout, discipline, None)
+
         }
     };
     let ArmPrep {
