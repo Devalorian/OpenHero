@@ -565,6 +565,70 @@ fn avm1_object_at_path<'gc>(
     Some(object)
 }
 
+/// SWTOR's holocom (`as.ConversationAlertManager`) listens for its
+/// buttons' `click` with `addEventListener("click", this, "onClickBtn")`
+/// on `bwaui_holocall`'s plain `HoloButton` clips, which only Scaleform's
+/// runtime turns into a click. Here each loaded button's `onRelease` calls
+/// the manager's own `onClickBtn` instead, once. Returns how many buttons
+/// it bound this time.
+pub fn bind_holocom_buttons(context: &mut UpdateContext<'_>) -> usize {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return 0;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[HolocomButtons]"),
+        base_clip,
+    );
+    let Some(manager) = avm1_object_at_path(
+        &mut activation,
+        "as.ConversationAlertManager.m_alertManager",
+    ) else {
+        return 0;
+    };
+    let Some(delegate_cls) = avm1_object_at_path(&mut activation, "mx.utils.Delegate") else {
+        return 0;
+    };
+    let click_k = AvmString::new_utf8(activation.gc(), "onClickBtn");
+    let Ok(click_fn) = manager.get(click_k, &mut activation) else {
+        return 0;
+    };
+    if !matches!(click_fn, Avm1Value::Object(_)) {
+        return 0;
+    }
+    let bound_k = AvmString::new_utf8(activation.gc(), "__openhero_click_bound");
+    let release_k = AvmString::new_utf8(activation.gc(), "onRelease");
+    let create_k = AvmString::new_utf8(activation.gc(), "create");
+    let mut bound = 0;
+    for name in ["btnHolocom", "btnComlink"] {
+        let key = AvmString::new_utf8(activation.gc(), name);
+        let Some(button) = manager
+            .get(key, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+        else {
+            continue;
+        };
+        if button
+            .get(bound_k, &mut activation)
+            .is_ok_and(|v| v.as_bool(activation.swf_version()))
+        {
+            continue;
+        }
+        if let Ok(handler) = delegate_cls.call_method(
+            create_k,
+            &[Avm1Value::Object(manager), click_fn],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) {
+            let _ = button.set(release_k, handler, &mut activation);
+            let _ = button.set(bound_k, Avm1Value::Bool(true), &mut activation);
+            bound += 1;
+        }
+    }
+    bound
+}
+
 /// Call `method` on the object at `path` with `args`, as the game's code
 /// would. Returns `None` when the object is not there.
 pub fn call_avm1_path(

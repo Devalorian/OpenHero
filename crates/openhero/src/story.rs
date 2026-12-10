@@ -548,10 +548,30 @@ pub(crate) fn follow_conversations(
     }
     let Some(talk) = game.talk.as_mut() else {
         // Left part way: not spoken to, and a story intro starts over the
-        // next time.
+        // next time. A holocom call left part way rings again.
         if std::mem::take(&mut game.talk_left) {
             *talking_to = None;
+            game.holocall = None;
             return;
+        }
+        // A holocom call played to its end does its mission's call task.
+        if let Some(mission) = game.holocall.take() {
+            if index.missions.is_none()
+                && let (Some(install), Some(catalog)) = (install.as_ref(), catalog.as_ref())
+            {
+                index.start(install.clone(), catalog.clone());
+            }
+            if let Some(missions) = index.missions() {
+                let changes = missions.record_holocall(&mut game.world.quests, mission);
+                let title = missions
+                    .by_index(mission)
+                    .map_or_else(String::new, |m| m.label().to_string());
+                info!("story: answered the holocom for {title}: {changes:?}");
+                if !changes.is_empty() {
+                    game.log.push(format!("holocom call done: {title}"));
+                }
+                save_quests(&mut game);
+            }
         }
         // Played to its end: the NPC's "speak to" task, and the intro is
         // over.

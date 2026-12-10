@@ -94,6 +94,9 @@ pub struct Game {
     /// The choice the revive window's buttons sent (`cmdRevivePlayer`),
     /// taken on the next sim tick.
     pub revive_choice: Option<sim::defeat::Choice>,
+    /// The mission whose holocom call is playing (its index in the
+    /// install's missions): played to its end, it does the call's task.
+    pub holocall: Option<usize>,
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],

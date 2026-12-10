@@ -587,6 +587,7 @@ impl Overlay {
             inventory_open: false,
             mission_log_open: false,
             death_window_open: false,
+            answer_call: None,
             game_options_open: false,
             abilities_open: false,
             map_open: false,

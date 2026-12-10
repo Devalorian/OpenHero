@@ -123,6 +123,13 @@ pub const TASK_MAP_PAGE: u64 = 0x4000_001c_e455_7d04;
 /// Gnarls" names `hook_take_a_transport_to_the_gnarls`): one of the quest's
 /// own variables, by id.
 pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
+/// The NPC a holocom task's call comes from (an `npc.…` name: "Click On
+/// Your Holocom Button" in Attack of the Flesh Raiders names the holo
+/// Derrin Weller, whose record names his conversation).
+pub const TASK_HOLOCALL_NPC: u64 = 0x4000_0000_5d55_1476;
+/// Set on a task done by answering a holocom call (beside
+/// [`TASK_HOLOCALL_NPC`]).
+pub const TASK_HOLOCALL: u64 = 0x4000_0000_f61a_1708;
 /// The shared state value of every quest's first step (branch 1, step 1),
 /// which is also what a conversation sees for a quest the player has not
 /// taken: the nodes that grant a quest test for it (`Master Satele Shan`
@@ -158,6 +165,11 @@ pub struct Task {
     pub map_page: Option<u64>,
     /// The quest variable its script event sets ([`TASK_HOOK`]).
     pub hook: Option<u64>,
+    /// The NPC whose holocom call does this task ([`TASK_HOLOCALL_NPC`]).
+    pub holocall_npc: Option<String>,
+    /// Whether this task is done by answering a holocom call
+    /// ([`TASK_HOLOCALL`]).
+    pub holocall: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -368,6 +380,8 @@ fn task(fields: &[Field]) -> Task {
             _ => None,
         },
         hook: ref_id(get(fields, TASK_HOOK)),
+        holocall_npc: text(get(fields, TASK_HOLOCALL_NPC)).filter(|n| n.starts_with("npc.")),
+        holocall: flag(get(fields, TASK_HOLOCALL)),
     }
 }
 
