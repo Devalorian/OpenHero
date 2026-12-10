@@ -855,6 +855,7 @@ enum LightDecode {
     Lut(Result<(u32, Vec<u8>), String>),
     Ramp(Result<[Vec<[f32; 3]>; 2], String>),
     Cloud(Result<(u32, u32, Vec<u8>), String>),
+    Falloff(Result<Vec<[f32; 3]>, String>),
 }
 
 /// What [`start_lighting_prefetch`]'s worker read for an area: the area
@@ -864,10 +865,19 @@ struct LightingPrefetch {
     area_id: String,
     parsed: Option<std::sync::Arc<swtor_world::areas::ParsedArea>>,
     decoded: std::collections::HashMap<(u8, String), LightDecode>,
+    /// The area's effect lights, read.
+    fx_lights: Option<Vec<swtor_world::lighting::FxAreaLight>>,
 }
 
 static LIGHTING_PREFETCH: std::sync::Mutex<Option<LightingPrefetch>> =
     std::sync::Mutex::new(None);
+
+/// The area's effect lights, when the worker read them for `id`, taken.
+fn prefetched_fx_lights(id: &str) -> Option<Vec<swtor_world::lighting::FxAreaLight>> {
+    let mut held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_mut().filter(|p| p.area_id == id)?;
+    held.fx_lights.take()
+}
 
 /// The area's parse, when the worker made it for `id`.
 fn prefetched_parse(id: &str) -> Option<std::sync::Arc<swtor_world::areas::ParsedArea>> {
@@ -964,6 +974,33 @@ pub(crate) fn start_lighting_prefetch(
                     decoded.insert(key, value);
                 }
             }
+            // The lamps' lens (gobo) maps, falloff curves and profile
+            // ramps, and the area's effect lights (~0.1 s of the start-up
+            // frame otherwise).
+            let files: &dyn swtor_world::materials::Files = &*install;
+            for lamp in swtor_world::lighting::lamps_from(&parsed) {
+                let named: [(u8, Option<&str>); 3] = [
+                    (4, lamp.lens.as_deref()),
+                    (5, lamp.falloff.as_deref()),
+                    (2, lamp.profile.as_deref()),
+                ];
+                for (kind, name) in named {
+                    let Some(name) = name else { continue };
+                    let key = (kind, name.to_ascii_lowercase());
+                    if decoded.contains_key(&key) {
+                        continue;
+                    }
+                    let value = match kind {
+                        4 => LightDecode::Cloud(swtor_world::lighting::light_texture_rgba(
+                            files, name,
+                        )),
+                        5 => LightDecode::Falloff(swtor_world::lighting::falloff_1d(files, name)),
+                        _ => LightDecode::Ramp(swtor_world::lighting::ramp_2d(files, name)),
+                    };
+                    decoded.insert(key, value);
+                }
+            }
+            let fx_lights = Some(swtor_world::lighting::area_fx_lights_from(&install, &parsed));
             info!(
                 "perf: area {id} parsed and {} lighting textures decoded in {:.0} ms on a worker",
                 decoded.len(),
@@ -974,6 +1011,7 @@ pub(crate) fn start_lighting_prefetch(
                     area_id: id,
                     parsed: Some(parsed),
                     decoded,
+                    fx_lights,
                 });
             }
         })
@@ -1379,7 +1417,10 @@ pub(crate) fn load_area_play(
             if let Some(name) = lamp.lens.as_deref() {
                 let key = name.to_ascii_lowercase();
                 if seen_gobo.insert(key)
-                    && let Ok((w, h, rgba)) = swtor_world::lighting::light_texture_rgba(&*install, name)
+                    && let Ok((w, h, rgba)) = match prefetched_light(&id, 4, name) {
+                        Some(LightDecode::Cloud(read)) => read,
+                        _ => swtor_world::lighting::light_texture_rgba(&*install, name),
+                    }
                 {
                     gobo_list.push((name.to_string(), w, h, rgba));
                 }
@@ -1387,7 +1428,10 @@ pub(crate) fn load_area_play(
             if let Some(name) = lamp.falloff.as_deref() {
                 let key = name.to_ascii_lowercase();
                 if seen_falloff.insert(key)
-                    && let Ok(curve) = swtor_world::lighting::falloff_1d(&*install, name)
+                    && let Ok(curve) = match prefetched_light(&id, 5, name) {
+                        Some(LightDecode::Falloff(read)) => read,
+                        _ => swtor_world::lighting::falloff_1d(&*install, name),
+                    }
                 {
                     falloff_list.push((name.to_string(), curve));
                 }
@@ -1441,7 +1485,8 @@ pub(crate) fn load_area_play(
     }
 
     let portals = swtor_world::lighting::room_portals_from(&parsed);
-    let fx_lights = swtor_world::lighting::area_fx_lights_from(&install, &parsed);
+    let fx_lights = prefetched_fx_lights(&id)
+        .unwrap_or_else(|| swtor_world::lighting::area_fx_lights_from(&install, &parsed));
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
