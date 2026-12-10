@@ -548,7 +548,7 @@ impl PlayerInventory {
         &mut self,
         thread: &HudThread,
         player_name: &str,
-        loadout: &str,
+        combat_style: &str,
         level: u32,
         char_sheet: &CharacterSheetInfo,
     ) {
@@ -575,7 +575,7 @@ impl PlayerInventory {
         thread.invoke_function(
             "setPlayerClass",
             vec![
-                Value::String(loadout.to_string()),
+                Value::String(combat_style.to_string()),
                 Value::Number(1.0),
                 Value::Number(0.0),
             ],

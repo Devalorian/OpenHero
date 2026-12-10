@@ -11,10 +11,12 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
+mod alignment;
 mod bevy_char_sheet;
 mod char_stats;
 mod commands;
 mod death_window;
+mod discipline;
 mod docks;
 mod flytext_ui;
 mod holocom;
@@ -313,6 +315,13 @@ pub(crate) struct Overlay {
     pub(super) last_char_sheet_key: Option<(u32, String, String, i64, i64, i64, i64, i64, i64)>,
     /// The origin last given as `getsOriginClassName` outside character select.
     pub(super) last_origin_answer: Option<String>,
+    /// The name last given as `getsPlayerName` outside character select.
+    pub(super) last_name_answer: Option<String>,
+    /// The light and dark points last given to the sheet's alignment ring.
+    pub(super) last_alignment: Option<(i64, i64)>,
+    /// The discipline (`dis.<advanced>.<key>`) last given as
+    /// `getsActiveDisciplineInfo`.
+    pub(super) last_discipline: Option<(&'static str, &'static str)>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     pub(super) drag_source: Option<(u32, u32)>,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.

@@ -569,10 +569,7 @@ pub(crate) fn write_unit_name(
     use std::fmt::Write as _;
     out.clear();
     if u.id == PLAYER {
-        match crate::story::toon_name() {
-            Some(name) => out.push_str(&name),
-            None => out.push_str("You"),
-        }
+        out.push_str(&crate::story::player_name());
     } else if let Some(name) = foes.get(&u.id) {
         out.push_str(name);
     } else if u.hostile {

@@ -805,6 +805,13 @@ pub(crate) fn toon_name() -> Option<String> {
     TOON_NAME.lock().ok().and_then(|n| n.clone())
 }
 
+/// The played character's name as the HUD shows it (unit frame, character
+/// sheet): the character picked at character select, else the one the run
+/// plays without a pick ([`crate::charselect::unpicked_name`]).
+pub(crate) fn player_name() -> String {
+    toon_name().unwrap_or_else(crate::charselect::unpicked_name)
+}
+
 /// Where the quest log is kept: the character's own `characters/<id>.quests`
 /// when a saved character is played, else `quests.txt` beside the settings.
 pub(crate) fn quests_path() -> Option<std::path::PathBuf> {
