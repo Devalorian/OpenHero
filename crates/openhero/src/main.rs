@@ -167,6 +167,20 @@ fn keep_window_during_builds() {
     unsafe { DisableProcessWindowsGhosting() };
 }
 
+/// How many bytes of new meshes and images the render world uploads a frame:
+/// 48 MB, or `OPENHERO_UPLOAD_MB` (0 for no limit).
+fn upload_budget() -> bevy::render::render_asset::RenderAssetBytesPerFrame {
+    let mb = std::env::var("OPENHERO_UPLOAD_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(48);
+    if mb == 0 {
+        bevy::render::render_asset::RenderAssetBytesPerFrame::default()
+    } else {
+        bevy::render::render_asset::RenderAssetBytesPerFrame::new(mb * 1024 * 1024)
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     keep_window_during_builds();
@@ -333,6 +347,11 @@ fn main() {
     .insert_resource(bevy::light::DirectionalLightShadowMap { size: 2048 })
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgba(0.03, 0.05, 0.09, 0.0)))
+    // An area's arrival made every new mesh and image at once, and the render
+    // world uploaded them all in one frame (about 2 s). A per-frame byte
+    // budget spreads the uploads over the frames behind the loading screen.
+    // `OPENHERO_UPLOAD_MB` sets the budget; 0 turns it off.
+    .insert_resource(upload_budget())
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
