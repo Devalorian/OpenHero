@@ -900,7 +900,20 @@ pub fn definition(
             def.interrupts = ms;
         }
     }
-    if !a.heal.is_empty() {
+    // Heals that live only in lasting records (Enure's on-apply heal, a
+    // talent's heal on damage taken) are the auras' to play, not a heal
+    // the ability lands at once.
+    let heals_in = |lasting: bool| {
+        a.effect_records
+            .iter()
+            .filter(|(_, _, r)| r.lasts() == lasting)
+            .flat_map(|(_, _, r)| r.actions())
+            .filter(|(_, x)| x.kind == known::ACTION_HEAL)
+            .count()
+    };
+    let aura_heals_only =
+        !a.effect_records.is_empty() && heals_in(false) == 0 && heals_in(true) >= a.heal.len();
+    if !a.heal.is_empty() && !aura_heals_only {
         let level = read_level(a, caster.level);
         let key = keys.key(caster.attacker);
         let standard_health = tables.at(Kind::Healing, key, level).ok_or_else(|| {
