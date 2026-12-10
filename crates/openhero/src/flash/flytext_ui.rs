@@ -532,6 +532,7 @@ mod tests {
                 amount: 8_000,
                 critical: false,
                 shielded: false,
+                absorbed: 0,
             },
             Event::Healed {
                 by: player,
