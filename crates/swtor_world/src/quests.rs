@@ -514,11 +514,13 @@ impl Missions {
     /// them with no task). A grant never leaves a mission there, so a held
     /// mission at that step with no task done was never given (The Last
     /// Flight and Big Chief, which Braden's and Mako's conversations only ask
-    /// about, and the class's hidden variables quest, whose untaken state the
-    /// intro asks for) and is taken out; one with tasks done was put back
-    /// from further on (Attack of the Flesh Raiders) and goes forward again
-    /// past every step its counts finish. Answers what changed: each mission
-    /// with its new step, `None` for one taken out.
+    /// about) and is taken out; one with tasks done was put back from further
+    /// on (Attack of the Flesh Raiders) and goes forward again past every
+    /// step its counts finish. A hidden mission (the class's global
+    /// variables) is left alone: an intro's first node grants it at that
+    /// step, and taking it out would make the intro start again. Answers
+    /// what changed: each mission with its new step, `None` for one taken
+    /// out.
     pub fn settle(&self, log: &mut Log) -> Vec<(u64, Option<i64>)> {
         let mut changed = vec![];
         let held: Vec<u64> = log
@@ -530,7 +532,7 @@ impl Missions {
             let (Some(m), Some(index)) = (self.get(quest), self.index_of(quest)) else {
                 continue;
             };
-            if !m.is_placeholder(1) {
+            if m.hidden || !m.is_placeholder(1) {
                 continue;
             }
             if log.tasks_of(quest).all(|(_, count)| count <= 0) {
@@ -1536,10 +1538,15 @@ mod tests {
         // What the quest-step setting left: one mission it handed out
         // (never given: no task done), one it put back from step 4 (its
         // counts say steps 1 to 3 were done).
-        let missions = Missions::from_list(vec![class_mission(1), class_mission(2)]);
+        let variables = Mission {
+            hidden: true,
+            ..class_mission(3)
+        };
+        let missions = Missions::from_list(vec![class_mission(1), class_mission(2), variables]);
         let mut log = Log::default();
         log.take(1);
         log.take(2);
+        log.take(3);
         log.add_task(2, task_key(1, 1, 1), 1);
         log.add_task(2, task_key(1, 2, 1), 1);
         log.add_task(2, task_key(1, 3, 1), 10);
@@ -1547,6 +1554,7 @@ mod tests {
         assert_eq!(changed, vec![(1, None), (2, Some(4))]);
         assert_eq!(log.progress(1), None, "never given: taken out");
         assert_eq!(log.step(2), Some(4), "back where its counts put it");
+        assert_eq!(log.step(3), Some(1), "a class's variables stay held");
         assert!(missions.settle(&mut log).is_empty(), "nothing left to mend");
     }
 
