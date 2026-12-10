@@ -468,6 +468,16 @@ pub struct Kit {
     /// Where each of its buffs' and debuffs' on-screen name, tooltip
     /// and icon are (`crate::auras`).
     pub aura_texts: Vec<crate::auras::AuraText>,
+    /// What the character's passive abilities, talents and discipline
+    /// passives keep on it for good (`crate::auras::passives`): their stat
+    /// changes, changes to abilities' numbers, and procs.
+    pub passives: Vec<sim::aura::AuraDef>,
+    /// The ability each passive aura after the talents' comes from, in
+    /// order, for reports.
+    pub passive_sources: Vec<String>,
+    /// The talents it has at its level (`tal.…`), with the level each
+    /// comes at.
+    pub talents: Vec<(String, i64)>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -588,16 +598,40 @@ pub fn player_kit(
         weapon: player_weapon(source, tables, kit, level),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
-    // What the character has at its level, passives too: the effect
-    // records' `HasAbility` conditions switch effects on by it.
+    // The talents its packages hand over at its level (a discipline's
+    // passives, class traits).
+    let talents: Vec<loadout::Talent> = loadout::talents(source, &packages)
+        .into_iter()
+        .filter(|t| t.level <= i64::from(level))
+        .collect();
+    // What the character has at its level, passives and talents too: the
+    // effect records' `HasAbility` conditions switch effects on by it.
     let known: std::sync::Arc<std::collections::BTreeSet<u64>> = std::sync::Arc::new(
         read.iter()
             .filter(|(_, e)| e.level.is_none_or(|l| l <= i64::from(level)))
             .map(|(_, e)| e.id)
+            .chain(talents.iter().map(|t| t.id))
             .collect(),
     );
     for (a, _) in &mut read {
         a.known_abilities = known.clone();
+    }
+    // What its talents change in its abilities' numbers.
+    if let Some((a, _)) = read.first() {
+        let (talent_aura, unplayed) = crate::auras::talent_aura(&talents, &a.ability_ids);
+        out.passives.extend(talent_aura);
+        out.problems.extend(unplayed);
+    }
+    out.talents = talents.iter().map(|t| (t.name.clone(), t.level)).collect();
+    // What its passives at this level keep on it.
+    for (a, _) in read
+        .iter()
+        .filter(|(a, e)| a.numbers.passive && known.contains(&e.id))
+    {
+        for p in crate::auras::passives(a, tables, keys, caster) {
+            out.passives.push(p);
+            out.passive_sources.push(a.name.clone());
+        }
     }
     out.problems.extend(
         unread
@@ -748,6 +782,10 @@ pub const MAX_LEVEL: u8 = 80;
 pub struct NpcFight {
     pub kit: Kit,
     pub rank: NpcRank,
+    /// Its record's toughness (`cbtToughness_*`: 2 weak, 3 standard, 4
+    /// strong, 5 elite, higher for champions and bosses), as the target
+    /// frame's rank border shows it (`setCharacterToughness`).
+    pub toughness: i64,
     pub level: u8,
     pub max_hp: Centi,
     /// Its armour's damage reduction against an attacker of its own level,
@@ -944,6 +982,7 @@ pub fn npc_fight(
     NpcFight {
         kit: out,
         rank,
+        toughness: record.toughness.unwrap_or(3),
         level,
         max_hp,
         armour,

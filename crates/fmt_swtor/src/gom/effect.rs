@@ -38,6 +38,18 @@ pub const INIT_SET_DESCRIPTION: i64 = 10;
 pub const INIT_SET_NAME: i64 = 11;
 pub const INIT_SET_ICON: i64 = 12;
 pub const INIT_SET_CHARGES: i64 = 17;
+pub const INIT_SET_TAGS: i64 = 19;
+pub const INIT_SET_EFFECT_PROCS: i64 = 31;
+pub const INIT_SET_PERSIST_AT_ZERO: i64 = 32;
+/// The low half of the field holding a trigger's lists (`Results`).
+const RESULT_LISTS: u64 = 0x8c98_9d91;
+/// `effResultCrit`, and the results of an attack its target avoided
+/// (`effResultMiss`, `Parry`, `Evaded`, `Deflect`, `Dodge`).
+const RESULT_CRIT: i64 = 32;
+const RESULTS_AVOIDED: &[i64] = &[30, 31, 33, 53, 62];
+/// The low half of the field holding `SetEffectProcs`' list of abilities
+/// (a map whose value is the list of ability references).
+const EFFECT_PROCS_LIST: u64 = 0xb4ed_1090;
 
 /// `effParam_*` keys the initializers and actions use.
 pub const P_IS_HIDDEN: i64 = 7;
@@ -58,6 +70,22 @@ pub const P_STRING_ID: i64 = 168;
 pub const P_TO_ACTOR: i64 = 273;
 pub const P_ABILITY_SPEC: i64 = 52;
 pub const P_NEGATED: i64 = 146;
+pub const P_ACTOR: i64 = 9;
+pub const P_PROC_CHANCE: i64 = 16;
+pub const P_COUNT: i64 = 33;
+pub const P_TOUGHNESS: i64 = 35;
+pub const P_COMPARISON: i64 = 53;
+pub const P_RATE_LIMIT: i64 = 61;
+pub const P_HEALTH_PERCENT: i64 = 87;
+pub const P_PERCENT_CHANCE: i64 = 90;
+pub const P_META_AMOUNT: i64 = 106;
+pub const P_IS_PERCENTAGE: i64 = 172;
+pub const P_TAG: i64 = 2;
+pub const P_TAGS: i64 = 128;
+pub const P_STAT_MOD_TYPE: i64 = 127;
+pub const P_AMOUNT_MAX: i64 = 3;
+pub const P_AMOUNT_MIN: i64 = 4;
+pub const P_AMOUNT_PERCENT: i64 = 5;
 /// `effCondition_HasAbility`.
 pub const COND_HAS_ABILITY: i64 = 48;
 
@@ -99,6 +127,10 @@ pub const COND_IS_IN_COMBAT: i64 = 21;
 pub const COND_IS_FRIEND: i64 = 23;
 pub const COND_IS_NOT_DUAL_WIELDING: i64 = 24;
 pub const COND_IF_SPELL_HIT: i64 = 54;
+pub const COND_IF_HEALTH: i64 = 20;
+pub const COND_RANDOM_CHANCE: i64 = 22;
+pub const COND_IF_CHARGES: i64 = 28;
+pub const COND_IS_DISCIPLINE: i64 = 82;
 pub const COND_IF_PRIMARY_TARGET: i64 = 53;
 
 /// `effAction_*` this reader names beyond [`known`]'s.
@@ -119,18 +151,56 @@ pub struct SubEffect {
     /// The same conditions with the parameters a reader can judge them by.
     pub checks: Vec<Condition>,
     pub triggers: Vec<i64>,
+    /// The same triggers with their parameters.
+    pub trigger_info: Vec<Trigger>,
     pub filters: Vec<i64>,
     pub actions: Vec<Action>,
 }
 
 /// One condition with what it names: the ability `HasAbility` asks for
 /// (`effParam_AbilitySpec`, a record id), and whether it is negated
-/// (`effParam_Negated`).
+/// (`effParam_Negated`), with the numbers the other kinds carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Condition {
     pub kind: i64,
     pub ability: Option<u64>,
     pub negated: bool,
+    /// `effParam_Count` (`IfCharges`, `HasEffect`'s stacks).
+    pub count: Option<i64>,
+    /// `effParam_PercentChance` (`RandomChance`) or `effParam_HealthPercent`
+    /// (`IfHealth`), per mille.
+    pub per_mille: Option<i32>,
+    /// `effParam_Actor` (`cbtActor_*`): whom it is about.
+    pub actor: Option<i64>,
+    /// `effParam_Comparison`.
+    pub comparison: Option<i64>,
+    /// `effParam_Toughness` (`IfToughness`).
+    pub toughness: Option<i64>,
+    /// The first tag of its tag set (`HasEffect` by tag).
+    pub tag: Option<i64>,
+}
+
+/// A trigger with what it narrows: its chance (`effParam_ProcChancePercent`,
+/// per mille, 1000 when none), how often it may fire at most
+/// (`effParam_RateLimitInterval`, ms), the ability it waits for
+/// (`effParam_AbilitySpec`), a count (`effParam_Count`) and the attack kind
+/// (`effParam_SpellType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Trigger {
+    pub kind: i64,
+    pub chance: Option<i32>,
+    pub rate_limit_ms: Option<i64>,
+    pub ability: Option<u64>,
+    pub count: Option<i64>,
+    pub spell_type: Option<i64>,
+    /// The first tag of its tag set: the ability tag it waits for.
+    pub tag: Option<i64>,
+    /// Its outcome list (`effParam_Results`) names a critical
+    /// (`effResultCrit`).
+    pub on_critical: bool,
+    /// Its outcome list names only avoided attacks: a miss, parry, deflect,
+    /// dodge or resist.
+    pub on_avoided: bool,
 }
 
 /// An effect record, as its initializers set it up.
@@ -152,6 +222,14 @@ pub struct EffectRecord {
     pub max_stacks: Option<i64>,
     /// Initial and maximum charges (`SetCharges`).
     pub charges: Option<(i64, i64)>,
+    /// It keeps at no charges left (`SetPersistAtZeroCharge`).
+    pub persist_at_zero: bool,
+    /// Its tags (`SetTags`: each tag's hash), which a `Dispel` or
+    /// `GrantImmunity` names.
+    pub tags: Vec<i64>,
+    /// The abilities whose bar slots glow while it lasts
+    /// (`SetEffectProcs`), by record id.
+    pub procs: Vec<u64>,
     pub subs: Vec<SubEffect>,
 }
 
@@ -217,12 +295,19 @@ fn condition_names(v: &Value, out: &mut Vec<Condition>) {
     match v {
         Value::Object(f) => {
             for kind in names_in(f, CONDITION_NAME) {
+                let int = |k| param(f, known::INT_PARAMS, k).and_then(int_of);
                 out.push(Condition {
                     kind,
-                    ability: param(f, known::INT_PARAMS, P_ABILITY_SPEC)
-                        .and_then(int_of)
-                        .map(|x| x as u64),
+                    ability: int(P_ABILITY_SPEC).map(|x| x as u64),
                     negated: matches!(param(f, BOOL_PARAMS, P_NEGATED), Some(Value::Bool(true))),
+                    count: int(P_COUNT),
+                    per_mille: float_param(f, P_PERCENT_CHANCE)
+                        .or_else(|| float_param(f, P_HEALTH_PERCENT))
+                        .map(|p| (p * 10.0).round() as i32),
+                    actor: int(P_ACTOR),
+                    comparison: int(P_COMPARISON),
+                    toughness: int(P_TOUGHNESS),
+                    tag: known::tag_set(f).first().copied(),
                 });
             }
             for x in f {
@@ -237,6 +322,60 @@ fn condition_names(v: &Value, out: &mut Vec<Condition>) {
     }
 }
 
+fn float_param(f: &[Field], key: i64) -> Option<f32> {
+    match param(f, known::FLOAT_PARAMS, key) {
+        Some(Value::Float(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+/// The triggers in a sub-effect's trigger list, with their parameters.
+fn triggers_in(v: &Value, out: &mut Vec<Trigger>) {
+    match v {
+        Value::Object(f) => {
+            if let Some(kind) = field(f, known::EFF_TRIGGER_NAME).and_then(int_of) {
+                let int = |k| param(f, known::INT_PARAMS, k).and_then(int_of);
+                let results: Vec<i64> = f
+                    .iter()
+                    .filter(|x| x.id & 0xffff_ffff == RESULT_LISTS)
+                    .flat_map(|x| match &x.value {
+                        Value::Map(m) => m
+                            .iter()
+                            .flat_map(|(_, v)| match v {
+                                Value::List(items) => items.iter().filter_map(int_of).collect(),
+                                _ => vec![],
+                            })
+                            .collect::<Vec<_>>(),
+                        _ => vec![],
+                    })
+                    .collect();
+                out.push(Trigger {
+                    kind,
+                    chance: float_param(f, P_PROC_CHANCE)
+                        .filter(|p| *p > 0.0)
+                        .map(|p| (p * 10.0).round() as i32),
+                    rate_limit_ms: param(f, TIME_PARAMS, P_RATE_LIMIT)
+                        .and_then(int_of)
+                        .filter(|ms| *ms > 0),
+                    ability: int(P_ABILITY_SPEC).map(|x| x as u64),
+                    count: int(P_COUNT),
+                    spell_type: int(known::PARAM_SPELL_TYPE),
+                    tag: known::tag_set(f).first().copied(),
+                    on_critical: results.contains(&RESULT_CRIT),
+                    on_avoided: !results.is_empty()
+                        && results.iter().all(|r| RESULTS_AVOIDED.contains(r)),
+                });
+            } else {
+                for x in f {
+                    triggers_in(&x.value, out);
+                }
+            }
+        }
+        Value::List(items) => items.iter().for_each(|x| triggers_in(x, out)),
+        _ => {}
+    }
+}
+
 fn sub_effect(f: &[Field]) -> SubEffect {
     let mut s = SubEffect::default();
     let mut conds = vec![];
@@ -246,6 +385,9 @@ fn sub_effect(f: &[Field]) -> SubEffect {
     s.conditions = conds.iter().map(|c| c.kind).collect();
     s.checks = conds;
     s.triggers = list_names(f, known::EFF_TRIGGERS, known::EFF_TRIGGER_NAME);
+    if let Some(v) = field(f, known::EFF_TRIGGERS) {
+        triggers_in(v, &mut s.trigger_info);
+    }
     s.filters = list_names(f, known::EFF_TARGET_FILTERS, known::EFF_TARGET_FILTER_NAME);
     if let Some(v) = field(f, known::ACTIONS) {
         let holder = [Field {
@@ -321,6 +463,24 @@ pub fn record(fields: &[Field]) -> EffectRecord {
                     r.description_id = r.description_id.or(int(P_STRING_ID));
                 }
                 INIT_SET_ICON => r.icon = text(P_ICON).or(r.icon.take()),
+                INIT_SET_TAGS => r.tags.extend(known::tag_set(init)),
+                INIT_SET_EFFECT_PROCS => {
+                    for f in init {
+                        if f.id & 0xffff_ffff == EFFECT_PROCS_LIST
+                            && let Value::Map(m) = &f.value
+                        {
+                            for (_, v) in m {
+                                if let Value::List(items) = v {
+                                    r.procs.extend(items.iter().filter_map(|x| match x {
+                                        Value::Ref(id) | Value::Ref2(id) => Some(*id),
+                                        _ => None,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                INIT_SET_PERSIST_AT_ZERO => r.persist_at_zero = true,
                 INIT_SET_CHARGES => {
                     r.charges = Some((
                         int(P_INITIAL_CHARGES).unwrap_or(0),

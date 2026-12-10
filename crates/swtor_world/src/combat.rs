@@ -877,6 +877,8 @@ pub fn definition(
     if !a.effect_records.is_empty() {
         let plan = crate::auras::plan(a);
         def.auras = crate::auras::uses(a, tables, keys, caster);
+        def.tags = crate::auras::ability_tags(a);
+        def.deeds = crate::auras::deeds_on_land(a, tables, keys, caster);
         if plan.controls {
             def.stun = 0;
             def.slow = None;

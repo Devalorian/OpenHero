@@ -275,10 +275,122 @@ pub fn read_packages(
     // packages hand over (a player's kit narrows this to its level).
     let known: std::sync::Arc<std::collections::BTreeSet<u64>> =
         std::sync::Arc::new(read.iter().map(|(_, e): &(Ability, Entry)| e.id).collect());
+    let ids: std::sync::Arc<std::collections::BTreeMap<u64, play::AbilityId>> =
+        std::sync::Arc::new(read.iter().map(|(a, e)| (e.id, a.id)).collect());
     for (a, _) in &mut read {
         a.known_abilities = known.clone();
+        a.ability_ids = ids.clone();
     }
     (read, unread)
+}
+
+/// A package's talents (`tal.…`): the passives and skill-tree picks it
+/// hands over, each at a level. A map from the talent's id to its entry,
+/// which holds the level (`0x4000_0040_d96e_c499`).
+pub const PACKAGE_TALENTS: u64 = 0x4000_0040_d96e_c49c;
+const TALENT_LEVEL: u64 = 0x4000_0040_d96e_c499;
+/// A talent record's changes to abilities' numbers: a list of groups, each
+/// with a list (`0x4000_0040_d954_fb06`) of modifiers: a stat
+/// (`STAT_*`, `0x4000_0040_d954_fb02`), an amount (`…fb03`) and the ability
+/// it changes (`0x4000_004c_780e_5e70`).
+pub const TALENT_MODIFIERS: u64 = 0x4000_0040_d954_fb09;
+const TALENT_MODIFIER_LIST: u64 = 0x4000_0040_d954_fb06;
+const MODIFIER_STAT: u64 = 0x4000_0040_d954_fb02;
+const MODIFIER_AMOUNT: u64 = 0x4000_0040_d954_fb03;
+const MODIFIER_ABILITY: u64 = 0x4000_004c_780e_5e70;
+
+/// One talent a package hands over.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Talent {
+    pub id: u64,
+    pub name: String,
+    /// The level it comes at.
+    pub level: i64,
+    /// What it changes: (stat, amount, ability record id).
+    pub modifiers: Vec<(i64, f32, u64)>,
+}
+
+/// The talents `packages` hand over, read from their records.
+pub fn talents(source: &dyn PrototypeSource, packages: &[Fields]) -> Vec<Talent> {
+    let mut out: Vec<Talent> = vec![];
+    for package in packages {
+        let Some(Value::Map(map)) = package
+            .fields
+            .iter()
+            .find(|f| f.id == PACKAGE_TALENTS)
+            .map(|f| &f.value)
+        else {
+            continue;
+        };
+        for (key, value) in map {
+            let (Value::Ref(id) | Value::Ref2(id)) = key else {
+                continue;
+            };
+            if out.iter().any(|t| t.id == *id) {
+                continue;
+            }
+            let level = match value {
+                Value::Object(f) => {
+                    f.iter()
+                        .find(|x| x.id == TALENT_LEVEL)
+                        .and_then(|x| match x.value {
+                            Value::Int(v) => Some(v),
+                            _ => None,
+                        })
+                }
+                _ => None,
+            }
+            .unwrap_or(1);
+            let Ok((name, fields)) = source.fields_and_name_by_id(*id) else {
+                continue;
+            };
+            let mut modifiers = vec![];
+            collect_modifiers(&fields.fields, &mut modifiers);
+            out.push(Talent {
+                id: *id,
+                name,
+                level,
+                modifiers,
+            });
+        }
+    }
+    out
+}
+
+fn collect_modifiers(fields: &[fmt_swtor::gom::fields::Field], out: &mut Vec<(i64, f32, u64)>) {
+    for f in fields {
+        match &f.value {
+            Value::List(items) if f.id == TALENT_MODIFIER_LIST => {
+                for item in items {
+                    if let Value::Object(m) = item {
+                        let stat = m.iter().find_map(|x| match x.value {
+                            Value::Enum(v) | Value::Int(v) if x.id == MODIFIER_STAT => Some(v),
+                            _ => None,
+                        });
+                        let amount = m.iter().find_map(|x| match x.value {
+                            Value::Float(v) if x.id == MODIFIER_AMOUNT => Some(v),
+                            _ => None,
+                        });
+                        let ability = m.iter().find_map(|x| match x.value {
+                            Value::Ref(v) | Value::Ref2(v) if x.id == MODIFIER_ABILITY => Some(v),
+                            _ => None,
+                        });
+                        if let (Some(stat), Some(amount)) = (stat, amount) {
+                            out.push((stat, amount, ability.unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+            Value::List(items) if f.id == TALENT_MODIFIERS => {
+                for item in items {
+                    if let Value::Object(inner) = item {
+                        collect_modifiers(inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The base package of a player class, such as `apc.jedi_knight.base`.

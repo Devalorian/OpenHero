@@ -212,10 +212,17 @@ pub struct Ability {
     /// one's number (`/<level>/<n>`), name and record, in the order its
     /// record lists them. [`crate::auras`] reads its buffs and debuffs here.
     pub effect_records: Vec<(i64, String, fmt_swtor::gom::effect::EffectRecord)>,
+    /// Each effect record's own record id, with the id the sim knows its
+    /// aura by: a condition may name one effect record.
+    pub effect_record_ids: Vec<(u64, AbilityId)>,
     /// The record ids of the abilities its user has (its class packages up
     /// to its level), for the records' `HasAbility` conditions: skill-tree
     /// and level passives switch effects on. Empty: none known.
     pub known_abilities: std::sync::Arc<std::collections::BTreeSet<u64>>,
+    /// The record ids of the abilities read with it (its packages), with
+    /// the id the sim knows each by: a `Dispel` or `HasEffect` naming
+    /// another ability means that ability's effects.
+    pub ability_ids: std::sync::Arc<std::collections::BTreeMap<u64, AbilityId>>,
 }
 
 /// What a self buff does while it lasts, from its effects' stat modifiers
@@ -327,6 +334,8 @@ impl Ability {
             description_tokens: parse_description_tokens(fields),
             effect_records: vec![],
             known_abilities: Default::default(),
+            ability_ids: Default::default(),
+            effect_record_ids: vec![],
         }
     }
 
@@ -346,6 +355,8 @@ impl Ability {
             if let Some(n) = fmt_swtor::gom::effect::number_of(&name) {
                 let record = fmt_swtor::gom::effect::record(&fields.fields);
                 self.effect_records.push((n, name.clone(), record));
+                self.effect_record_ids
+                    .push((id, play::rotation::ability(&name)));
             }
             let effects = known::effects(&fields.fields, &kinds);
             self.damage.extend(effects.damage);
