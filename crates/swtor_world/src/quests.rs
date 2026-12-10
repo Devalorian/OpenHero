@@ -36,6 +36,11 @@ pub struct MissionTask {
     /// The name of the quest variable its script event sets
     /// (`hook_take_a_transport_to_the_gnarls`).
     pub hook: Option<String>,
+    /// The NPC whose holocom call does this task (`npc.…`): its record
+    /// names the conversation the call plays.
+    pub holocall_npc: Option<String>,
+    /// Done by answering a holocom call ("Click On Your Holocom Button").
+    pub holocall: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -49,6 +54,19 @@ pub struct MissionStep {
     pub phases: Vec<(u64, bool)>,
     /// The branches it leads to when done (`qst::STEP_NEXT_BRANCHES`).
     pub next_branches: Vec<i64>,
+}
+
+/// A holocom call waiting for the player ([`Missions::waiting_calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingCall {
+    /// The mission's index in [`Missions`].
+    pub mission: usize,
+    pub quest: u64,
+    pub step: i64,
+    /// The call task's key in the log.
+    pub key: u32,
+    /// The NPC calling (`npc.…`), whose record names the conversation.
+    pub npc: String,
 }
 
 /// One mission, as the journal and a report see it.
@@ -562,6 +580,67 @@ impl Missions {
         self.tick(log, &objectives)
     }
 
+    /// The holocom calls waiting for the player: every held mission whose
+    /// step has a task done by answering a call (`qst::TASK_HOLOCALL`, "Click
+    /// On Your Holocom Button") that isn't done yet, with the NPC calling.
+    /// In mission order, one call per mission.
+    pub fn waiting_calls(&self, log: &Log) -> Vec<WaitingCall> {
+        let mut calls = vec![];
+        for (quest, _) in log.iter() {
+            let (Some(step), Some(&index)) = (log.step(quest), self.by_id.get(&quest)) else {
+                continue;
+            };
+            let found = self.missions[index].tasks_at(step).iter().find(|t| {
+                t.holocall && t.holocall_npc.is_some() && log.task_count(quest, t.key) < t.count
+            });
+            if let Some(t) = found {
+                calls.push(WaitingCall {
+                    mission: index,
+                    quest,
+                    step,
+                    key: t.key,
+                    npc: t.holocall_npc.clone().unwrap_or_default(),
+                });
+            }
+        }
+        calls.sort_by_key(|c| c.mission);
+        calls
+    }
+
+    /// The player has answered mission `mission`'s holocom call and played
+    /// it to its end: its call task at the step it is at is done.
+    pub fn record_holocall(&self, log: &mut Log, mission: usize) -> Vec<Change> {
+        let objectives: Vec<Objective> = self
+            .waiting_calls(log)
+            .into_iter()
+            .filter(|c| c.mission == mission)
+            .filter_map(|c| {
+                let count = self.missions[c.mission]
+                    .tasks_at(c.step)
+                    .iter()
+                    .find(|t| t.key == c.key)?
+                    .count;
+                Some(Objective {
+                    mission: c.mission,
+                    step: c.step,
+                    key: c.key,
+                    count,
+                })
+            })
+            .collect();
+        // A call is one conversation: it does the whole task.
+        for o in &objectives {
+            let Some(m) = self.by_index(o.mission) else {
+                continue;
+            };
+            let had = log.task_count(m.id, o.key);
+            if o.count - had > 1 {
+                log.add_task(m.id, o.key, o.count - had - 1);
+            }
+        }
+        self.tick(log, &objectives)
+    }
+
     fn tick(&self, log: &mut Log, objectives: &[Objective]) -> Vec<Change> {
         let mut changes = vec![];
         // One event completes at most one step of a mission: a record that
@@ -712,6 +791,8 @@ impl Missions {
                                 .find(|(id, _)| *id == h)
                                 .map(|v| v.1.clone())
                         }),
+                        holocall_npc: t.holocall_npc.clone(),
+                        holocall: t.holocall,
                     }
                 })
                 .collect();
@@ -1333,5 +1414,57 @@ mod tests {
         );
         missions.record_transport(&mut log, "tax.tython.poi_gnarlsoutpost_to_temple");
         assert_eq!(log.step(9), Some(4));
+    }
+
+    #[test]
+    fn a_holocom_call_waits_until_it_is_answered() {
+        const DERRIN: &str = "npc.location.tython.class.jedi_knight.derrin_weller";
+        let missions = Missions::from_list(vec![Mission {
+            id: 9,
+            name: "qst.flesh_raiders".into(),
+            steps: vec![
+                MissionStep {
+                    branch: 1,
+                    number: 5,
+                    tasks: vec![MissionTask {
+                        number: 1,
+                        key: task_key(1, 5, 1),
+                        text: Some("Click On Your Holocom Button".into()),
+                        count: 1,
+                        holocall: true,
+                        holocall_npc: Some(DERRIN.into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                MissionStep {
+                    branch: 1,
+                    number: 6,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        let mut log = Log::default();
+        log.take(9);
+        log.set_step(9, 4);
+        assert!(
+            missions.waiting_calls(&log).is_empty(),
+            "no call before step 5"
+        );
+        log.set_step(9, 5);
+        let calls = missions.waiting_calls(&log);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (calls[0].quest, calls[0].step, calls[0].npc.as_str()),
+            (9, 5, DERRIN)
+        );
+        missions.record_holocall(&mut log, calls[0].mission);
+        assert_eq!(
+            log.step(9),
+            Some(6),
+            "answering the call moves the mission on"
+        );
+        assert!(missions.waiting_calls(&log).is_empty());
     }
 }

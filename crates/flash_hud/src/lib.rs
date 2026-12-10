@@ -252,6 +252,8 @@ pub struct FlashHud {
     panel_fixup_until: Option<Instant>,
     /// Ticks left before the next fixup sweep while the fixup is armed.
     panel_fixup_cadence: u8,
+    /// Ticks counted to look for the holocom's buttons now and then.
+    holocom_cadence: u8,
     /// Which panel was last asked to open, and when, so the wait until its
     /// content is there can be logged.
     panel_open_at: Option<(&'static str, Instant)>,
@@ -478,6 +480,7 @@ impl FlashHud {
             height,
             panel_fixup_until: None,
             panel_fixup_cadence: 0,
+            holocom_cadence: 0,
             panel_open_at: None,
             warming: None,
             fixup_draws: 0,
@@ -583,6 +586,18 @@ impl FlashHud {
             other => other,
         };
         if self.stage == Stage::Ready {
+            // The holocom's buttons arrive with `bwaui_holocall` whenever the
+            // game wakes it; bound to its own click handler once each.
+            self.holocom_cadence = self.holocom_cadence.wrapping_add(1);
+            if self.holocom_cadence % 15 == 0
+                && let Ok(mut player) = self.player.lock()
+            {
+                let bound =
+                    player.mutate_with_update_context(ruffle_core::external::bind_holocom_buttons);
+                if bound > 0 {
+                    eprintln!("SWTOR HUD holocom: {bound} call button(s) ready");
+                }
+            }
             // For a stretch of time rather than for a number of ticks: the
             // HUD now ticks at the movie's own 30 fps, where four ticks would
             // be 133 ms instead of the 64 ms they were.
