@@ -244,7 +244,11 @@ pub(crate) struct NpcLookRead {
     /// Its body type's skeleton and clips, when the area had not loaded that
     /// body type yet (~130 ms on the main thread), with the clip-name list
     /// it used.
-    pub(crate) body: Option<(String, Result<AnimationSet, String>, std::sync::Arc<String>)>,
+    pub(crate) body: Option<(
+        String,
+        Result<std::sync::Arc<AnimationSet>, String>,
+        std::sync::Arc<String>,
+    )>,
 }
 
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
@@ -1202,9 +1206,12 @@ pub(crate) fn area_build_ready(
     walk: Option<Res<SpawnerWalkBuild>>,
     looks: Option<Res<LookPrefetchBuild>>,
 ) -> bool {
-    // The workers (spawner walk, NPC looks) are done first; the loading
-    // screen draws meanwhile.
-    pending.is_some_and(|p| p.wait_frames == 0) && walk.is_none() && looks.is_none()
+    // The workers (spawner walk, NPC looks, the arrival's animation sets)
+    // are done first; the loading screen draws meanwhile.
+    pending.is_some_and(|p| p.wait_frames == 0)
+        && walk.is_none()
+        && looks.is_none()
+        && !viewer_bodies::body_sets_building()
 }
 
 pub(crate) fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
@@ -2777,20 +2784,27 @@ pub(crate) fn show_area(
                                 std::mem::take(&mut p.looks),
                                 std::mem::take(&mut p.libraries),
                                 p.jobs,
+                                std::mem::take(&mut p.skins),
+                                std::mem::take(&mut p.images),
                             )
                         });
                     let mut prefetched = 0;
                     let mut read_here = Vec::new();
-                    if let Some((_, libraries, _)) = ahead.as_mut() {
-                        for (mut made, count) in libraries.drain(..) {
-                            look_library.absorb(&mut made);
-                            prefetched += count;
-                        }
+                    if let Some((_, libraries, _, skins, images)) = ahead.as_mut() {
+                        let made: Vec<_> = libraries
+                            .drain(..)
+                            .map(|(made, count)| {
+                                prefetched += count;
+                                made
+                            })
+                            .collect();
+                        look_library.absorb_with_images(made, std::mem::take(images));
+                        look_library.add_prepared(std::mem::take(skins));
                     }
                     for spawner in &immediate_spawners {
                         let early = ahead
                             .as_mut()
-                            .and_then(|(looks, _, _)| looks.remove(&spawner.name));
+                            .and_then(|(looks, ..)| looks.remove(&spawner.name));
                         let answer = match early {
                             Some(answer) => answer,
                             None => {
@@ -3727,7 +3741,7 @@ pub(crate) fn stream_area_npcs(
                     }
                     // Errors are left for `body_set`, which logs why.
                     if let Ok(set) = set {
-                        sets.entry(body).or_insert(Some(std::sync::Arc::new(set)));
+                        sets.entry(body).or_insert(Some(set));
                     }
                 }
                 read.insert(name.clone(), made.look);
@@ -3770,9 +3784,11 @@ pub(crate) fn stream_area_npcs(
                         .filter(|body| !known.contains(body))
                         .map(|body| {
                             let names = names.unwrap_or_else(|| {
-                                std::sync::Arc::new(swtor_world::clips::game_clip_names(&install))
+                                std::sync::Arc::new(
+                                    viewer_bodies::cached_clip_names(&install).to_string(),
+                                )
                             });
-                            let set = viewer_bodies::body_type_set(&install, &names, &body);
+                            let set = viewer_bodies::cached_body_set(&install, &body);
                             (body, set, names)
                         });
                     NpcLookRead {

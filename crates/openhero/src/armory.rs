@@ -846,6 +846,10 @@ pub(crate) struct LookPrefetch {
     pub(crate) looks: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
     pub(crate) libraries: Vec<(swtor_world::materials::Library, usize)>,
     pub(crate) jobs: usize,
+    /// The looks' heads and hands, painted on the worker.
+    pub(crate) skins: Vec<viewer::materials::PreparedSkin>,
+    /// The images for the libraries' maps, mips and all.
+    pub(crate) images: Vec<((usize, bool), Image)>,
 }
 
 #[derive(Resource)]
@@ -873,12 +877,34 @@ pub(crate) fn start_look_prefetch(
                 .entry(spawner.name.clone())
                 .or_insert_with(|| viewer_bodies::read_area_look(&install, &catalog, spawner));
         }
+        // The animation sets the arrival needs, each on a worker of its own:
+        // the player's body type and the nearby NPCs'. Built once for the
+        // run, they cost the loading screen rather than the arrival's frame.
+        let mut body_types: Vec<String> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .map(|look| look.outfit.body_type.clone())
+            .collect();
+        body_types.extend(viewer_bodies::saved_player_body_type(&install));
+        body_types.sort();
+        body_types.dedup();
+        viewer_bodies::prefetch_body_sets(install.clone(), body_types);
         let jobs: Vec<_> = looks
             .values()
             .filter_map(|l| l.as_ref().ok())
             .flat_map(|look| look.material_jobs())
             .collect();
         let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+        // Their heads and hands painted, and their maps' images built, here
+        // too, as the streamer's worker does for the NPCs it reads: painting a
+        // head took about 300 ms of the arrival's frame.
+        let skins: Vec<_> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .flat_map(|look| viewer_bodies::prepare_look_skins(&install, look))
+            .collect();
+        let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
+        let images = viewer::materials::prebuild_images(&maps);
         info!(
             "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
             looks.len(),
@@ -890,6 +916,8 @@ pub(crate) fn start_look_prefetch(
             looks,
             libraries,
             jobs: jobs.len(),
+            skins,
+            images,
         }
     });
     commands.insert_resource(LookPrefetchBuild(task));
