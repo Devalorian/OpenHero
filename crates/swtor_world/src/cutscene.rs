@@ -568,6 +568,44 @@ pub fn table_camera_shot(
     })
 }
 
+/// Marks a gesture whose clip depends on the actor's weapon
+/// (`Play WeaponType Animation`): the rest of the action names the role.
+pub const WEAPON_ROLE: &str = "weapon role:";
+
+/// The clip a `Play WeaponType Animation` role plays for a weapon kind, as
+/// the humanoid clip names lay them out: `Kill (…)` is the weapon's finishing
+/// strike (`cb_saber_kill_attack_right_1`), `Walk Enter (Ready)` and its kin
+/// the weapon's stance walk or run in (`mv_rifle_ready_walk_enter`). The
+/// role's stance in brackets picks `ready` or `threaten`; `Test` roles are
+/// the editor's own.
+pub fn weapon_role_clip(role: &str, weapon: crate::clipset::Weapon) -> Option<String> {
+    use crate::clipset::Weapon;
+    let role = role.trim().to_ascii_lowercase();
+    let token = weapon.token();
+    let stance = if role.contains("threaten") {
+        "threaten"
+    } else {
+        "ready"
+    };
+    // A staff's stance clips name it `pole_saber`; its strikes, `pole`.
+    let walker = if weapon == Weapon::Staff {
+        "pole_saber"
+    } else {
+        token
+    };
+    if role.starts_with("kill") {
+        Some(format!("cb_{token}_kill_attack_right_1"))
+    } else if role.starts_with("walk enter") {
+        Some(format!("mv_{walker}_{stance}_walk_enter"))
+    } else if role.starts_with("run enter") {
+        Some(format!("mv_{walker}_{stance}_run_enter"))
+    } else if role.starts_with("threaten") {
+        Some(format!("mv_{walker}_threaten_walk_enter"))
+    } else {
+        None
+    }
+}
+
 /// Turns a cutscene `Play Animation` action argument such as
 /// `_conversation._standing.hand.dl_2hand_10`, `robodirector.dl_righthand_16`,
 /// or `creature.ProtocolDroid.ConversationRightHandUp` into ordered `.jba`
@@ -1901,6 +1939,13 @@ impl Director {
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
             }
+            "Play WeaponType Animation" => Some(CutsceneEvent::PlayGesture {
+                target: self.resolve_target(action.actor),
+                action: format!("{WEAPON_ROLE}{}", action.arg.trim()),
+                play: Playback::of(action),
+                looping: false,
+                queued: false,
+            }),
             "Play Animation" | "Queue Animation" => {
                 let target = self.resolve_target(action.actor);
                 // The action's flag is no loop: it is set on about one in ten
@@ -3266,6 +3311,28 @@ mod tests {
             dir.apply_action(&act("Set Global Cloth Simulation", "OFF", 0, "")),
             Some(CutsceneEvent::ClothSimulation { enabled: false })
         );
+    }
+
+    #[test]
+    fn weapon_type_roles_play_the_carried_weapons_clip() {
+        use crate::clipset::Weapon;
+        assert_eq!(
+            weapon_role_clip("Kill (Normal)", Weapon::Saber).as_deref(),
+            Some("cb_saber_kill_attack_right_1")
+        );
+        assert_eq!(
+            weapon_role_clip("Walk Enter (Ready)", Weapon::Rifle).as_deref(),
+            Some("mv_rifle_ready_walk_enter")
+        );
+        assert_eq!(
+            weapon_role_clip("Run Enter (Ready)", Weapon::Staff).as_deref(),
+            Some("mv_pole_saber_ready_run_enter")
+        );
+        assert_eq!(
+            weapon_role_clip("Walk Enter (Threaten)", Weapon::Pistol).as_deref(),
+            Some("mv_pistol_threaten_walk_enter")
+        );
+        assert_eq!(weapon_role_clip("Test", Weapon::Saber), None);
     }
 
     #[test]

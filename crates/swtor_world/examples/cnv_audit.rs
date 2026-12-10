@@ -85,6 +85,8 @@ const EXAMPLES: usize = 6;
 
 #[derive(Default)]
 struct Report {
+    /// The arguments and parameters of the rare actions, by kind.
+    rare_args: BTreeMap<(String, String), usize>,
     /// Timeline action names, every track counted.
     actions: BTreeMap<String, usize>,
     /// Track condition names (kind, argument).
@@ -187,6 +189,19 @@ struct Report {
     stages_with_auto: usize,
     auto_templates: BTreeMap<String, usize>,
 }
+
+/// Actions too rare to read from a sample; their arguments are listed whole.
+const RARE_ACTIONS: &[&str] = &[
+    "Fade to Overlay",
+    "Fade from Overlay",
+    "Play WeaponType Animation",
+    "Set Polymorph State",
+    "Take Taxi Route",
+    "Unlock Taxi Destination",
+    "Show Taxi UI",
+    "Play Class Animation",
+    "Play Ambient",
+];
 
 fn main() {
     let root = std::env::var("OPENHERO_GAME_DIR")
@@ -452,6 +467,10 @@ fn raw_walk(fields: &[Field], report: &mut Report, c: &Conversation, name: &str)
                             format!("other: {}", a.arg)
                         };
                         *report.camera_args.entry(shape).or_default() += 1;
+                    }
+                    if RARE_ACTIONS.contains(&a.kind) {
+                        let key = format!("{} | {}", a.arg, a.params);
+                        *report.rare_args.entry((a.kind.to_string(), key)).or_default() += 1;
                     }
                     match a.kind {
                         "Set Look At" => *report.look_at.entry(a.arg.to_string()).or_default() += 1,
@@ -892,6 +911,10 @@ fn print(r: &Report, catalog: &PrototypeCatalog, install: &Install) {
     show(&r.set_params, 30);
     section("Move Camera To Mark arguments");
     show(&r.move_args, 30);
+    println!("rare action arguments:");
+    for ((kind, arg), n) in &r.rare_args {
+        println!("  {n:>5}  {kind}: {arg}");
+    }
     section("actions whose actor slot the cast does not name");
     show(&r.slot_kinds, 20);
     section("actor slot ids the cast does not name");
