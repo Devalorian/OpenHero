@@ -1277,6 +1277,7 @@ pub fn film(
         g.log.push(msg);
     }
 
+    steps.mark("director step");
     // Helper to locate an actor entity for a cutscene target.
     let spawned_cast = cutscene.spawned_cast.clone();
     // In a holocom call the caller is its projection, not its body elsewhere.
@@ -1407,6 +1408,7 @@ pub fn film(
         }
     }
 
+    steps.mark("dialogue idle");
     // Events for a cast member that was not dressed yet go first, now that
     // it may be; those still without one wait again.
     let mut events: Vec<(swtor_world::cutscene::CutsceneEvent, f32)> = {
@@ -1453,8 +1455,10 @@ pub fn film(
     // Where each actor was set this frame, the last mark winning: a stage
     // group's default and a timeline's own mark can both come in one frame.
     let mut placed_now: Vec<(Option<Entity>, Vec3)> = Vec::new();
+    steps.mark("late cast events");
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
+        let _slow_event = SlowEvent::new(&event);
         match event {
             swtor_world::cutscene::CutsceneEvent::Camera { shot, label } => {
                 let fwd = viewer::model::bevy_turn(shot.rotation) * Vec3::NEG_Z;
@@ -2183,6 +2187,7 @@ pub fn film(
             }
         }
     }
+    steps.mark("events");
     // A held walk lets go when its actor ends the frame on a mark other
     // than the one the walk began from.
     let mut last: Vec<(Option<Entity>, Vec3)> = Vec::new();
@@ -2387,6 +2392,26 @@ impl Drop for FilmSteps {
                 .map(|(what, ms)| format!("{what} {ms:.0} ms"))
                 .collect();
             info!("perf: film took {ms:.0} ms ({})", parts.join(", "));
+        }
+    }
+}
+
+/// One cutscene event's handling, said in the log when it took over 20 ms.
+struct SlowEvent(std::time::Instant, String);
+
+impl SlowEvent {
+    fn new(event: &swtor_world::cutscene::CutsceneEvent) -> Self {
+        let mut what = format!("{event:?}");
+        what.truncate(160);
+        Self(std::time::Instant::now(), what)
+    }
+}
+
+impl Drop for SlowEvent {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        if ms > 20.0 {
+            info!("perf: cutscene event took {ms:.0} ms: {}", self.1);
         }
     }
 }

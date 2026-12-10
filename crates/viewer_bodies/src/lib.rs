@@ -5883,7 +5883,12 @@ pub fn load_gesture_clip(
     if let Some(hit) = cache.clips.get(&key) {
         return hit.clone();
     }
-    let names_list = clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+    // The run's one clip list ([`cached_clip_names`]): a caller with no list
+    // of its own (the dialogue idle's, every conversation) walked the archive
+    // index for one, ~0.7 s on the frame a scene opened.
+    let _ = clip_names;
+    let names_list = cached_clip_names(install);
+
     let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
     let mut loaded = None;
     // The folder's own clip library holds clips the lists leave out, such
