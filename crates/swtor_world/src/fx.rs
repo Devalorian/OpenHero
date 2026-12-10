@@ -115,6 +115,26 @@ pub enum FxTrigger {
     OnModelFaderReverse,
 }
 
+/// A node's stop trigger. An empty field never fires: the client stores
+/// trigger 0, which no event matches. ([`parse_trigger`] reads an empty start
+/// trigger as `ONFXSTART`.)
+fn parse_stop_trigger(raw: &str) -> FxTrigger {
+    if raw.trim().is_empty() {
+        FxTrigger::Never
+    } else {
+        parse_trigger(raw)
+    }
+}
+
+/// A group's timer type. An empty field is `ONESHOT`, the client's default.
+fn parse_timer_type(raw: &str) -> FxTimerType {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" | "ONESHOT" => FxTimerType::OneShot,
+        "TICKER" => FxTimerType::Ticker,
+        _ => FxTimerType::NeverFire,
+    }
+}
+
 fn parse_trigger(raw: &str) -> FxTrigger {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("ONFXSTART") {
@@ -224,9 +244,11 @@ pub struct ResolvedGroup {
     pub start_tick: u32,
     pub stop_tick: u32,
     pub time_out: f32,
-    /// `_fxFireRate`, in seconds. The effect graph does not run group timers
-    /// yet; the field is kept so a play-time binding can land on it.
+    /// `_fxFireRate`, in seconds.
     pub fire_rate: f32,
+    /// `_fxTimerType`: what the fire rate does. A `ONESHOT` group stops
+    /// itself when its fire-rate timer fires, and a `TICKER` group ticks.
+    pub timer_type: FxTimerType,
 }
 
 /// Per-axis follow mode for `FxFollowerFaderWorker` (`0 = off`, `1 = snap/copy`,
@@ -954,6 +976,17 @@ pub struct ResolvedFx {
     pub display_name: String,
     pub master_name: String,
     pub master_timeout: f32,
+    /// The master timeout the effect file gives, before OpenHero's projectile
+    /// guesses change `master_timeout`. The client destroys the effect when
+    /// it passes.
+    pub master_timeout_authored: f32,
+    /// The master's own stop trigger. When it fires, the master stops, and
+    /// the effect is destroyed 5 seconds later unless its timeout is pending.
+    /// `None` when it has none (an empty field never fires).
+    pub master_when_to_stop: Option<FxTrigger>,
+    pub master_stop_fx_name: String,
+    pub master_stop_delay: f32,
+    pub master_stop_tick: u32,
     pub master_timer_type: FxTimerType,
     pub master_fire_rate: f32,
     pub master_control_script: Option<String>,
@@ -2468,16 +2501,18 @@ where
         .map(|a| (a.asset_name.as_str(), a))
         .collect();
 
-    let master_timer_type = match xml.master_timer_type.trim().to_ascii_uppercase().as_str() {
-        "ONESHOT" => FxTimerType::OneShot,
-        "TICKER" => FxTimerType::Ticker,
-        _ => FxTimerType::NeverFire,
-    };
+    let master_timer_type = parse_timer_type(&xml.master_timer_type);
     let mut out = ResolvedFx {
         name: fx_name.to_string(),
         display_name: xml.display_name.clone(),
         master_name: xml.master_name.clone(),
         master_timeout: xml.master_timeout,
+        master_timeout_authored: xml.master_timeout,
+        master_when_to_stop: Some(parse_stop_trigger(&xml.master_when_to_stop))
+            .filter(|t| *t != FxTrigger::Never),
+        master_stop_fx_name: xml.master_stop_fx_name.clone(),
+        master_stop_delay: xml.master_stop_delay.max(0.0),
+        master_stop_tick: xml.master_stop_tick,
         master_timer_type,
         master_fire_rate: xml.master_fire_rate,
         master_control_script: (!xml.master_control_script.is_empty())
@@ -2496,13 +2531,14 @@ where
             when_to_start: parse_trigger(&g.when_to_start),
             start_fx_name: g.start_fx_name.clone(),
             start_delay: g.start_delay,
-            when_to_stop: parse_trigger(&g.when_to_stop),
+            when_to_stop: parse_stop_trigger(&g.when_to_stop),
             stop_fx_name: g.stop_fx_name.clone(),
             stop_delay: g.stop_delay,
             start_tick: g.start_tick,
             stop_tick: g.stop_tick,
             time_out: g.time_out,
             fire_rate: g.fire_rate,
+            timer_type: parse_timer_type(&g.timer_type),
         });
     }
 
@@ -2605,7 +2641,7 @@ where
         );
         let attach_to_node = internal_attach_node(&e.attach_to);
         let when_to_start = parse_trigger(&e.when_to_start);
-        let when_to_stop = parse_trigger(&e.when_to_stop);
+        let when_to_stop = parse_stop_trigger(&e.when_to_stop);
 
         let emitter_prt = if base_res.is_empty()
             || base_res
@@ -3849,7 +3885,7 @@ where
             attach_to_node: internal_attach_node(&m.attach_to),
             when_to_start,
             start_fx_name: m.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&m.when_to_stop),
+            when_to_stop: parse_stop_trigger(&m.when_to_stop),
             stop_fx_name: m.stop_fx_name.clone(),
             start_delay: m.start_delay,
             stop_delay: m.stop_delay,
@@ -3960,7 +3996,7 @@ where
             attach_to_node: internal_attach_node(&p.attach_to),
             when_to_start,
             start_fx_name: p.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&p.when_to_stop),
+            when_to_stop: parse_stop_trigger(&p.when_to_stop),
             stop_fx_name: p.stop_fx_name.clone(),
             start_delay: p.start_delay,
             stop_delay: p.stop_delay,
@@ -4161,7 +4197,7 @@ where
             attach_to_node: internal_attach_node(&l.attach_to),
             when_to_start,
             start_fx_name: l.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&l.when_to_stop),
+            when_to_stop: parse_stop_trigger(&l.when_to_stop),
             stop_fx_name: l.stop_fx_name.clone(),
             start_delay: l.start_delay,
             stop_delay: l.stop_delay,
@@ -4250,7 +4286,7 @@ where
             dest_bone,
             when_to_start,
             start_fx_name: zap.start_fx_name.clone(),
-            when_to_stop: parse_trigger(&zap.when_to_stop),
+            when_to_stop: parse_stop_trigger(&zap.when_to_stop),
             stop_fx_name: zap.stop_fx_name.clone(),
             start_delay: zap.start_delay,
             stop_delay: zap.stop_delay,
@@ -4461,7 +4497,7 @@ where
             when_to_start,
             start_fx_name: f.start_fx_name.clone(),
             start_delay: f.start_delay,
-            when_to_stop: parse_trigger(&f.when_to_stop),
+            when_to_stop: parse_stop_trigger(&f.when_to_stop),
             stop_fx_name: f.stop_fx_name.clone(),
             stop_delay: f.stop_delay,
             start_tick: f.start_tick,

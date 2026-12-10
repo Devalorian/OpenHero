@@ -29,7 +29,8 @@ pub(super) enum FxEvent {
     ModelFaderReverse(String),
     LostTarget(String),
     AnimationNote(String),
-    Tick(u32),
+    /// A group's fire-rate tick: the group's name and its tick count.
+    Tick(String, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +215,19 @@ pub struct FxInstance {
     pub(super) group_names: HashSet<String>,
     pub(super) events: Vec<FxEvent>,
     pub(super) group_timeouts: Vec<(String, f32)>,
+    /// Running group fire-rate timers: name, next fire age, rate, timer type
+    /// and tick count. Stopping a group cancels its timer.
+    pub(super) group_fire: Vec<(String, f32, f32, FxTimerType, u32)>,
+    /// Groups that have stopped. A group stops once.
+    pub(super) groups_stopped: HashSet<String>,
+    /// The master's own stop trigger has fired.
+    pub(super) master_stop_fired: bool,
+    /// The master has stopped. Without a pending timeout, the effect is
+    /// destroyed 5 seconds later (`master_destroy_at`).
+    pub(super) master_stopped: bool,
+    pub(super) master_destroy_at: Option<f32>,
+    /// The authored master timeout has passed.
+    pub(super) master_timed_out: bool,
     pub(super) node_timeouts: Vec<(String, f32)>,
     pub(super) pending: Vec<PendingAction>,
     pub(super) movers: Vec<ActiveMover>,
@@ -364,7 +378,16 @@ pub(super) fn trigger_matches(
                 src.eq_ignore_ascii_case(t)
             }
         }
-        (FxTrigger::OnFxTick, FxEvent::Tick(n)) => want_tick == 0 || *n == want_tick,
+        (FxTrigger::OnFxTick, FxEvent::Tick(src, n)) => {
+            let t = target_name.trim();
+            let name_ok = if t.is_empty() {
+                (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
+                    || (!master_name.is_empty() && src.eq_ignore_ascii_case(master_name))
+            } else {
+                src.eq_ignore_ascii_case(t)
+            };
+            name_ok && (want_tick == 0 || *n == want_tick)
+        }
         _ => false,
     }
 }
@@ -540,7 +563,17 @@ pub fn spawn_fx(
             } else {
                 4.0
             };
-            let mut max_age = start_delay + run_time;
+            // An authored master timeout ends the effect by the client's
+            // rule (see the master timeout check in the step), so the
+            // guessed run time does not cut it short. A timeout OpenHero's
+            // projectile code made up keeps the guessed path.
+            let authored_timeout = spec.master_timeout_authored > 0.0
+                && spec.master_timeout == spec.master_timeout_authored;
+            let mut max_age = if authored_timeout {
+                f32::INFINITY
+            } else {
+                start_delay + run_time
+            };
             if let Some(stop_after) = spec.stop_after {
                 max_age = max_age.min(stop_after.max(start_delay + 0.05));
             }
@@ -593,6 +626,12 @@ pub fn spawn_fx(
                 group_names,
                 events: initial_events,
                 group_timeouts: Vec::new(),
+                group_fire: Vec::new(),
+                groups_stopped: HashSet::new(),
+                master_stop_fired: false,
+                master_stopped: false,
+                master_destroy_at: None,
+                master_timed_out: false,
                 node_timeouts: Vec::new(),
                 pending: Vec::new(),
                 movers: Vec::new(),
@@ -854,8 +893,30 @@ pub fn step_fx_instances(
             let master = inst.spec.master_name.clone();
             inst.events.push(FxEvent::LostTarget(master));
         }
-        if inst.age >= inst.max_age {
-            if !inst.stopping && has_unfired_stop_or_timeout(&inst.spec, &inst.fired) {
+        // The client's master rules. When the authored master timeout passes,
+        // the effect raises its timeout event and is destroyed at once. A
+        // stopped master without a pending timeout is destroyed 5 seconds
+        // after it stopped.
+        let mut destroy_now = false;
+        if inst.started
+            && !inst.master_timed_out
+            && inst.spec.master_timeout_authored > 0.0
+            && inst.spec.master_timeout == inst.spec.master_timeout_authored
+            && inst.age >= inst.start_delay + inst.spec.master_timeout_authored
+        {
+            inst.master_timed_out = true;
+            let master = inst.spec.master_name.clone();
+            inst.events.push(FxEvent::TimedOut(master));
+            destroy_now = true;
+        }
+        if inst.master_destroy_at.is_some_and(|at| inst.age >= at) {
+            destroy_now = true;
+        }
+        if destroy_now || inst.age >= inst.max_age {
+            if !destroy_now
+                && !inst.stopping
+                && has_unfired_stop_or_timeout(&inst.spec, &inst.fired)
+            {
                 inst.stopping = true;
                 let master = inst.spec.master_name.clone();
                 inst.events.push(FxEvent::TimedOut(master.clone()));
@@ -893,16 +954,22 @@ pub fn step_fx_instances(
         } else {
             ctrl_rate
         };
+        let master = inst.spec.master_name.clone();
+        let mut legacy_ticks = false;
         match inst.spec.master_timer_type {
-            FxTimerType::OneShot if inst.channel.is_none() => {
+            // The client: a `ONESHOT` master stops itself when its fire-rate
+            // timer fires. It raises no tick.
+            FxTimerType::OneShot if inst.spec.master_fire_rate > 0.0 => {
                 if !inst.oneshot_fired
-                    && let Some(rate) = authored_rate
-                    && (inst.age - inst.start_delay) >= rate
+                    && inst.started
+                    && (inst.age - inst.start_delay) >= inst.spec.master_fire_rate
                 {
                     inst.oneshot_fired = true;
-                    inst.tick_count = inst.tick_count.saturating_add(1);
-                    let tc = inst.tick_count;
-                    inst.events.push(FxEvent::Tick(tc));
+                    let at = inst.age;
+                    inst.pending.push(PendingAction {
+                        fire_at: at,
+                        kind: ActionKind::StopGroup(master.clone()),
+                    });
                 }
             }
             FxTimerType::Ticker => {
@@ -914,20 +981,51 @@ pub fn step_fx_instances(
                     inst.tick_accum -= tick_period;
                     inst.tick_count = inst.tick_count.saturating_add(1);
                     let tc = inst.tick_count;
-                    inst.events.push(FxEvent::Tick(tc));
+                    inst.events.push(FxEvent::Tick(master.clone(), tc));
                 }
             }
-            _ => {
-                if let Some(tick_period) =
-                    inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
-                {
-                    inst.tick_accum += dt;
-                    if inst.tick_accum >= tick_period {
-                        inst.tick_accum -= tick_period;
-                        inst.tick_count = inst.tick_count.saturating_add(1);
-                        let tc = inst.tick_count;
-                        inst.events.push(FxEvent::Tick(tc));
+            _ => legacy_ticks = true,
+        }
+        // Legacy: OpenHero's guessed ticks for channels and named control
+        // scripts, on masters that do not tick by their own timer.
+        if legacy_ticks
+            && let Some(tick_period) =
+                inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
+        {
+            inst.tick_accum += dt;
+            if inst.tick_accum >= tick_period {
+                inst.tick_accum -= tick_period;
+                inst.tick_count = inst.tick_count.saturating_add(1);
+                let tc = inst.tick_count;
+                inst.events.push(FxEvent::Tick(master.clone(), tc));
+            }
+        }
+
+        // Group fire-rate timers. A `ONESHOT` group stops itself when its
+        // timer fires; a `TICKER` group raises a tick each time.
+        let now_age = inst.age;
+        let mut fired_groups = Vec::new();
+        for (name, next, rate, kind, count) in inst.group_fire.iter_mut() {
+            if now_age >= *next {
+                match kind {
+                    FxTimerType::Ticker => {
+                        *count = count.saturating_add(1);
+                        *next += *rate;
+                        fired_groups.push((name.clone(), Some(*count)));
                     }
+                    _ => fired_groups.push((name.clone(), None)),
+                }
+            }
+        }
+        for (name, tick) in fired_groups {
+            match tick {
+                Some(n) => inst.events.push(FxEvent::Tick(name, n)),
+                None => {
+                    inst.group_fire.retain(|g| !g.0.eq_ignore_ascii_case(&name));
+                    inst.pending.push(PendingAction {
+                        fire_at: now_age,
+                        kind: ActionKind::StopGroup(name),
+                    });
                 }
             }
         }
@@ -943,9 +1041,10 @@ pub fn step_fx_instances(
                 true
             }
         });
+        // The client: a group's timeout only raises its timeout event. It
+        // does not stop the group.
         for g in timed_out {
-            inst.events.push(FxEvent::TimedOut(g.clone()));
-            inst.events.push(FxEvent::Stopped(g));
+            inst.events.push(FxEvent::TimedOut(g));
         }
 
         // Check timed node expirations so chained `ONFXSTOP` / `ONFXTIMEOUT`
@@ -1226,6 +1325,25 @@ pub fn step_fx_instances(
             let inst_ref = &mut *inst;
             let group_names = &inst_ref.group_names;
             for ev in &events {
+                if let Some(t) = spec.master_when_to_stop
+                    && !inst_ref.master_stop_fired
+                    && !master_name.is_empty()
+                    && trigger_matches(
+                        t,
+                        &spec.master_stop_fx_name,
+                        "",
+                        ev,
+                        master_name,
+                        group_names,
+                        spec.master_stop_tick,
+                    )
+                {
+                    inst_ref.master_stop_fired = true;
+                    inst_ref.pending.push(PendingAction {
+                        fire_at: now + spec.master_stop_delay,
+                        kind: ActionKind::StopGroup(spec.master_name.clone()),
+                    });
+                }
                 for (i, g) in spec.groups.iter().enumerate() {
                     let key = (FIRED_GRP, i as u16);
                     if !inst_ref.fired.contains(&key)
@@ -1701,6 +1819,21 @@ pub fn step_fx_instances(
                             inst.events.push(FxEvent::Started(g.name.clone()));
                             if g.time_out > 0.0 {
                                 inst.group_timeouts.push((g.name.clone(), now + g.time_out));
+                            }
+                            // `ONESHOT` and `TICKER` groups arm their
+                            // fire-rate timer. A rate of 0 is not armed,
+                            // because what the client does then was not read.
+                            if g.fire_rate > 0.0
+                                && matches!(g.timer_type, FxTimerType::OneShot | FxTimerType::Ticker)
+                            {
+                                inst.group_fire.retain(|f| !f.0.eq_ignore_ascii_case(&g.name));
+                                inst.group_fire.push((
+                                    g.name.clone(),
+                                    now + g.fire_rate,
+                                    g.fire_rate,
+                                    g.timer_type,
+                                    0,
+                                ));
                             }
                         }
                     }
@@ -2191,7 +2324,20 @@ pub fn step_fx_instances(
                         }
                     }
                     ActionKind::StopGroup(name) => {
-                        if !name.is_empty() {
+                        // A group stops once. Stopping cancels its fire-rate
+                        // timer, but not its timeout, and does not stop its
+                        // children.
+                        if !name.is_empty() && inst.groups_stopped.insert(name.to_ascii_lowercase()) {
+                            inst.group_fire.retain(|f| !f.0.eq_ignore_ascii_case(&name));
+                            if name.eq_ignore_ascii_case(&inst.spec.master_name) && !inst.master_stopped {
+                                inst.master_stopped = true;
+                                let timeout_pending = inst.spec.master_timeout_authored > 0.0
+                                    && inst.spec.master_timeout == inst.spec.master_timeout_authored
+                                    && !inst.master_timed_out;
+                                if !timeout_pending {
+                                    inst.master_destroy_at = Some(now + 5.0);
+                                }
+                            }
                             inst.events.push(FxEvent::Stopped(name));
                         }
                     }
@@ -2423,6 +2569,12 @@ fn spawn_fx_instance(
             group_names,
             events: initial_events,
             group_timeouts: Vec::new(),
+            group_fire: Vec::new(),
+            groups_stopped: HashSet::new(),
+            master_stop_fired: false,
+            master_stopped: false,
+            master_destroy_at: None,
+            master_timed_out: false,
             node_timeouts: Vec::new(),
             pending: Vec::new(),
             movers: Vec::new(),
