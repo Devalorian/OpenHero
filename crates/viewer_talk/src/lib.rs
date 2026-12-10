@@ -767,6 +767,8 @@ pub fn restore_cutscene(
     if music.in_cutscene_cue {
         music.in_cutscene_cue = false;
         music.pending_cue = None;
+        music.cue_name = None;
+        music.cue_restart = false;
         music.resume_zone = true;
     }
     commands.remove_resource::<FaceLine>();
