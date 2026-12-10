@@ -214,9 +214,22 @@ Researched on 2026-12-10. The counts come from the 22,595 effect files. The node
 
 **Effects that cannot end themselves.** 13,897 of the 22,595 effects have no master timeout, no `ONESHOT` fire rate above zero, and no master stop trigger that can fire on its own. In most of them, the master's stop trigger names `Testing FX `, and no node in those files has that name. 37 more effects have no timeout and a master stop trigger that names another node, so they end only if that node raises the event.
 
+**Who ends an effect that cannot end itself (observed).** The client was not seen ending an effect because all its nodes had finished. The caller ends it instead.
+
+- When an appearance script runs `PlayFX`, the client plays the effect and gets an effect id back. The looping flag is not passed to the effect. If the command names a handle, the id is stored under that name.
+- The id is also registered with the appearance that played it.
+- `StopFX` looks up the id stored under its handle and ends that effect at once. Ending an effect at once blocks every further node start and trigger in it, and then removes the effect. (A hold flag can keep a blocked effect in place. What sets that flag was not found.)
+- When an appearance ends, the client ends the effects registered with it, in one of two ways:
+  - In the usual way, an effect that has a master timeout keeps running until that timeout destroys it. An effect without a master timeout is ended at once. Most callers use this way.
+  - In the other way, every registered effect is ended at once. Two callers use this way.
+
+So the effects that cannot end themselves last exactly as long as the appearance that played them. Effects with a master timeout may outlive their appearance, up to that timeout.
+
 **Still not known.**
 
-- Who stops the 13,897 effects that cannot end themselves. The client was not seen ending an effect because all its nodes had finished. The likely answer is the caller, through the appearance script's `StopFX` command, the end of the cast, or the removal of the effect's owner. This is inferred and needs confirming.
+- Which event ends an ability's appearance in normal play, such as the end of the cast, the end of the channel, or the projectile's impact. The client decides which effects of an appearance to end from a flag on each of its entries, and that flag was not traced.
+- Whether particles that are already alive keep drawing after their effect is removed.
+- Effects played by other callers, such as cutscenes, placeables and weapons, were not traced. That all 13,897 effects that cannot end themselves are played through appearances is inferred.
 - Whether an emitter, model, projector, light or lightning node ever stops itself, for example an emitter after its last particle. These node classes were not read.
 
 ### Unknown 6

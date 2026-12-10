@@ -60,11 +60,14 @@ The full results are in the audit, under "Unknown 5. Node lifetime and effect en
 - A group's `_fxTimeOut` raises the group's timeout event and does nothing else. The group does not stop unless one of its stop triggers listens for that event.
 - A stopping group raises its stop event but does not stop its children. Each child stops through its own stop trigger.
 - The master node's timeout destroys the whole effect. When the master node stops, the effect is destroyed 5 seconds later, unless its authored timeout is still pending.
-- 13,897 effects cannot end themselves. Who stops them is still unknown. The likely answer is the caller, and that needs confirming before OpenHero's made-up node lifetimes (item G1) can be removed.
+- 13,897 effects cannot end themselves. The caller ends them. Every effect an appearance script plays is registered with that appearance. `StopFX` ends an effect at once. When the appearance ends, effects without a master timeout are ended at once, and effects with one run on until it passes.
 
 ### Still not researched
 
-- Who stops an effect that cannot end itself, and whether an emitter, model, projector, light or lightning node ever stops itself.
+- Which event ends an ability's appearance in normal play.
+- Whether particles already alive keep drawing after their effect is removed.
+- Effects played outside appearance scripts, such as by cutscenes, placeables and weapons.
+- Whether an emitter, model, projector, light or lightning node ever stops itself.
 - Unknown 6: child emitter behavior (`EmitSpec`, `EmitAtDeathSpec`, `EmitFXSpec`, `LinkChildren`, `ChildrenInheritMomentum`).
 - Part of both is already in the private simulation notes.
 
@@ -234,4 +237,4 @@ These are listed in full in the audit, as items L1 to L7 and S1 to S8:
 
 ## Recommended prompt to resume
 
-> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Unknown 5 is mostly researched. Find out who stops the 13,897 effects that cannot end themselves, starting with the appearance scripts' `PlayFX` and `StopFX` commands, and check whether any visual node class stops itself. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
+> Continue the OpenHero FX parity work on `main`. Read `docs/FX-PARITY-HANDOFF.md` and `docs/FX-PARITY-AUDIT.md` first. Unknown 5 is mostly researched, including who ends effects that cannot end themselves. Find which event ends an ability's appearance in normal play, then plan the change for item G1: nodes end only through their stop triggers, groups follow their timer types, the master timeout destroys the effect, a stopped master is destroyed 5 seconds later, and an appearance ends its effects when it ends. Then replace the made-up node lifetimes (audit items G1 and L5) with the client's rule, and remove the guard that stops guessed lifetimes from ending sounds. Trace 3 to 5 real abilities with `fx_gate_trace`, build with `scripts/viewer-quick.sh`, and let me check the result in OpenHero before committing.
