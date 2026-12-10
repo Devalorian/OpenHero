@@ -3868,7 +3868,18 @@ pub fn attach_drivers(
     if *DRIVER_OFF.get_or_init(|| std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0")) {
         return;
     }
-    for (entity, body, sim) in &bodies {
+    // An area's arrival brings every body at once, and the first body of a
+    // type reads its clips: 1.2 s in one frame on Tython. The bodies are
+    // given drivers over several frames instead, the player first, stopping
+    // once a frame has spent its share.
+    const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    let started = std::time::Instant::now();
+    let mut order: Vec<_> = bodies.iter().collect();
+    order.sort_by_key(|(_, _, sim)| sim.0 != PLAYER);
+    for (entity, body, sim) in order {
+        if started.elapsed() > FRAME_BUDGET {
+            break;
+        }
         // Humanoid folders end in `new` (`bfnnew`). A creature's or droid's
         // folder names its combat clips `cb_ready_<n>` and `cb_attack_<n>`,
         // and it fights with no weapon. Other bodies (the protocol droid,
