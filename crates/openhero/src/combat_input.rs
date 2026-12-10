@@ -1336,11 +1336,31 @@ pub(crate) fn tick_missions(
                 .collect::<Vec<_>>()
         );
     }
-    let changes = if interaction {
+    let mut changes = if interaction {
         missions.record_interact(&mut g.world.quests, record)
     } else {
         missions.record_kill(&mut g.world.quests, record)
     };
+    // A "speak to" task may name the placed encounter the NPC stands in
+    // rather than a record ("Talk to Callef" names his encounter's
+    // instance in the Gnarls cavern).
+    if interaction {
+        let mut instances: Vec<u64> = g
+            .npcs
+            .iter()
+            .filter(|n| n.record == record)
+            .filter_map(|n| n.encounter_instance)
+            .collect();
+        instances.sort_unstable();
+        instances.dedup();
+        for id in instances {
+            let more = missions.record_interact_by_id(&mut g.world.quests, id);
+            if !more.is_empty() {
+                info!("missions: spoke to {record} in encounter {id:016x}");
+            }
+            changes.extend(more);
+        }
+    }
     // Kept at once, as SWTOR keeps a kill: quitting after the fight must
     // not take the mission back a step.
     let changed = !changes.is_empty();

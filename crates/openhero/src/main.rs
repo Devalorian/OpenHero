@@ -496,6 +496,7 @@ fn main() {
             stream_area_npcs,
             assign_npc_room_lighting,
             track_npc_rooms.after(assign_npc_room_lighting),
+            armory::wake_mission_targets,
             armory::arm_area_enemies,
         )
             .after(sync)

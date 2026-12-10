@@ -142,6 +142,13 @@ pub struct Game {
     /// The character's level in an area or story: their health, ability
     /// damage and weapon follow it. Experience raises it.
     pub player_level: u8,
+    /// Experience towards the next level, and what that level takes (0 at
+    /// the cap, or before the tables are read).
+    pub player_xp: u32,
+    pub player_xp_needed: u32,
+    /// The saved character whose level and experience these are, once read
+    /// from their file: only then are they written back to it.
+    pub progress_toon: Option<u32>,
     /// The level the player's combat numbers were last set for: the practice
     /// arena's own level there, 0 before the first arming.
     pub stats_level: u8,
@@ -294,6 +301,10 @@ pub struct Npc {
     /// Hidden by the player's missions (a step's phasing): not shown, not
     /// to be talked to or marked.
     pub phased_out: bool,
+    /// The placed encounter it stands in (the room's instance id), which a
+    /// mission's "speak to" task may name instead of a record ("Talk to
+    /// Callef").
+    pub encounter_instance: Option<u64>,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored

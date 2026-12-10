@@ -264,6 +264,14 @@ pub(crate) struct PendingAreaEnemies {
     pub(crate) next_group: u32,
     pub(crate) armed_count: usize,
     pub(crate) logged_summary: bool,
+    /// Placed NPCs a mission has the player defeat that stand peaceful
+    /// until then (their faction is friendly), with the names a kill task
+    /// may give them (spawner, encounter, NPC record): Callef, who talks
+    /// first. [`wake_mission_targets`] arms one when its task comes up.
+    pub(crate) dormant: Vec<(Entity, viewer::model::Spawner, [String; 3])>,
+    /// Queued again by [`wake_mission_targets`]: armed as a mission's
+    /// target whatever their faction, and set on the player at once.
+    pub(crate) forced: std::collections::HashSet<Entity>,
 }
 
 impl PendingAreaEnemies {
@@ -3503,7 +3511,27 @@ pub(crate) fn arm_area_enemies(
             // one whose faction is friendly: Dark Temptations' pilgrims
             // turn on the player once their step shows the ambush. Phasing
             // keeps it out of the fight until then.
-            if spec.is_none() && mission_foe(&mut index, &spawner) {
+            let forced = pending.forced.remove(&entity);
+            if spec.is_none() && !forced && !mission_foe(&mut index, &spawner) {
+                // A target only by its NPC record, or one whose task hasn't
+                // come up: peaceful (talkable) until it does.
+                let names = [
+                    spawner.fqn.clone(),
+                    spawner
+                        .encounter
+                        .as_ref()
+                        .map_or_else(String::new, |e| e.fqn.clone()),
+                    record.clone(),
+                ];
+                if let Some(missions) = index.missions()
+                    && names
+                        .iter()
+                        .any(|n| !n.is_empty() && !missions.kills(n).is_empty())
+                {
+                    pending.dormant.push((entity, spawner.clone(), names));
+                }
+            }
+            if spec.is_none() && (forced || mission_foe(&mut index, &spawner)) {
                 spec = build_area_enemy_spec(
                     install,
                     &source,
@@ -3543,6 +3571,12 @@ pub(crate) fn arm_area_enemies(
                 );
                 brain.chances = spec.fight.kit.chances.clone();
                 brain.thresholds = spec.fight.kit.thresholds.clone();
+                // Turned on the player by its task (the conversation that
+                // came before is over): it fights at once.
+                if forced {
+                    brain.add_threat(crate::PLAYER, 1);
+                    info!("foes: {} turns on the player", spawner.fqn);
+                }
                 // Without an encounter there is nothing that says it respawns.
                 let mut respawns = false;
                 if let Some(enc) = &spawner.encounter {
@@ -3604,6 +3638,46 @@ pub(crate) fn arm_area_enemies(
         );
         println!("{line}");
         game.log.push(line);
+    }
+}
+
+/// Arms the peaceful mission targets ([`PendingAreaEnemies::dormant`])
+/// whose task has come up: the game's encounter scripts turn them on the
+/// player when the step that has them defeated starts (Callef once his
+/// conversation moves "Attack of the Flesh Raiders" to "Defeat Callef").
+/// Looked at again whenever the log changes.
+pub(crate) fn wake_mission_targets(
+    game: Res<Game>,
+    mut pending: Option<ResMut<PendingAreaEnemies>>,
+    mut index: ResMut<crate::QuestIndex>,
+    mut last: Local<Option<sim::quests::Log>>,
+) {
+    let Some(pending) = pending.as_deref_mut() else {
+        return;
+    };
+    if pending.dormant.is_empty()
+        || game.talk.is_some()
+        || last.as_ref().is_some_and(|l| *l == game.world.quests)
+    {
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    *last = Some(game.world.quests.clone());
+    let log = &game.world.quests;
+    let (wake, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.dormant)
+        .into_iter()
+        .partition(|(_, _, names)| {
+            names
+                .iter()
+                .any(|n| !n.is_empty() && missions.current_kill_target(log, n))
+        });
+    pending.dormant = keep;
+    for (entity, spawner, _) in wake {
+        info!("foes: {} is now a mission's target", spawner.fqn);
+        pending.forced.insert(entity);
+        pending.queue.push((entity, spawner));
     }
 }
 
