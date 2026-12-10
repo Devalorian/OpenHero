@@ -2226,8 +2226,11 @@ pub(crate) fn show_area(
                         .map(|area| area.paths)
                         .unwrap_or_default()
                 };
-                let loops =
-                    swtor_world::placeables::placeable_loops(&source, spawners, &area_paths);
+                let loops = match prepared.as_mut().and_then(|g| g.loops.take()) {
+                    Some(loops) => loops,
+                    None => swtor_world::placeables::placeable_loops(&source, spawners, &area_paths),
+                };
+
                 for (i, model) in models.iter_mut().enumerate() {
                     let at = Vec3::from(model.position);
                     if let Some((_, path_loop)) = loops

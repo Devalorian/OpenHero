@@ -987,6 +987,8 @@ pub(crate) struct AreaGeometry {
     pub(crate) stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
     /// The terrain tiles' meshes and splat weights, made.
     pub(crate) terrain_built: Option<Vec<crate::area_stream::BuiltTile>>,
+    /// The placeables that travel a looping path, by where they stand.
+    pub(crate) loops: Option<Vec<([f32; 3], swtor_world::placeables::PathLoop)>>,
 }
 
 /// What `swtor_world::terrain::area_tiles_from` reads.
@@ -1013,6 +1015,9 @@ fn build_area_geometry(
     let source = swtor_world::catalog::InstallSource { catalog, install };
     let placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
     let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
+    // Each placeable's record is read to find a looping path (0.1-0.2 s of
+    // the arrival's frame on Tython).
+    let loops = swtor_world::placeables::placeable_loops(&source, &spawners, &parsed.area.paths);
     let terrain = swtor_world::terrain::area_tiles_from(parsed);
     let terrain_pixels = terrain
         .as_ref()
@@ -1089,6 +1094,7 @@ fn build_area_geometry(
         terrain_pixels,
         stages: Some(stages),
         terrain_built,
+        loops: Some(loops),
     }
 }
 
