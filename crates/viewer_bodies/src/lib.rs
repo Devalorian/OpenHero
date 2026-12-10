@@ -33,6 +33,13 @@ use viewer::*;
 /// character creator.
 pub const CREATED_LABEL: &str = "Your character";
 
+/// The longest step a cutscene takes in one frame, in seconds. The
+/// timeline and the actors' cutscene clips both step by it, so a long
+/// frame (an NPC dressed mid-scene) leaves them together: with the clips on
+/// the whole frame and the timeline on this, the Knight's arriving dropship
+/// ran ahead of its camera shots and was out of frame when they cut to it.
+pub const CUTSCENE_MAX_STEP: f32 = 0.1;
+
 /// Adds the resources the body systems read and write, and the systems.
 pub struct BodiesPlugin;
 
@@ -4540,8 +4547,9 @@ pub fn animate_skinned_bodies(
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }
-        // Step any active cutscene posture, outgoing crossfade, and gesture.
-        body.cutscene_anim.step(dt);
+        // Step any active cutscene posture, outgoing crossfade, and gesture,
+        // on the cutscene timeline's own clock.
+        body.cutscene_anim.step(dt.min(CUTSCENE_MAX_STEP));
         let weights = body.weights;
         let speaks = keys.is_some()
             && match speaker {

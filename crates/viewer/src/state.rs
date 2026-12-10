@@ -298,8 +298,12 @@ pub struct CutsceneState {
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
     /// Director events for cast members not dressed yet (a conversation's
-    /// own cast is dressed as it opens): applied once they are.
-    pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
+    /// own cast is dressed as it opens), with the scene time each came at:
+    /// applied once they are, a clip started as far in as it would be by then.
+    pub waiting: Vec<(swtor_world::cutscene::CutsceneEvent, f32)>,
+    /// Seconds of cutscene time: the timeline's own clock, which a long
+    /// frame does not run ahead of.
+    pub clock: f32,
     /// Effects a scene started, by actor and effect name, so its
     /// `Stop Character VFX` or its end removes them.
     pub effects: Vec<(String, Entity)>,
