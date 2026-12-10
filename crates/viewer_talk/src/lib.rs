@@ -827,8 +827,14 @@ pub fn film(
             t.female = body.body_type.starts_with("bf");
         }
 
-        // Resolve the primary NPC entity in the area.
-        let primary_npc = {
+        // Resolve the primary NPC entity in the area. A holocom call's
+        // primary is its caller's projection, spawned below: the caller's
+        // own body in the area (Derrin Weller at the Retreat) is someone
+        // the player meets in person, and the call must not touch it.
+        let holocall_open = g.holocall.is_some();
+        let primary_npc = if holocall_open {
+            None
+        } else {
             let t = g.talk.as_ref().unwrap();
             let resolve_spawner = |name: &str| -> Option<Entity> {
                 let target = aliases
@@ -880,6 +886,15 @@ pub fn film(
             })
         };
         cutscene.primary_npc = primary_npc;
+        // Someone spoken to in person stands there solid; only a stage
+        // group's holocall role or a timeline's hologram action makes them
+        // a projection again.
+        if let Some(npc) = primary_npc {
+            commands
+                .entity(npc)
+                .remove::<viewer::hologram::HologramActor>()
+                .remove::<viewer::force_ghost::ForceGhostActor>();
+        }
 
         // Spawn temporary cutscene-only cast members (such as holocall speakers
         // like Bengel Morr on the ship's data library) that are not physically
