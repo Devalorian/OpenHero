@@ -5,12 +5,14 @@
 //! the character's head joint, looking at it, and draws into a 192-texel image
 //! that the HUD shows clipped to the round disc of its frame.
 //!
-//! A portrait camera sees only [`PORTRAIT_LAYER`], which every body's pieces
-//! are given beside layer 0, so the main camera keeps drawing them. Its far
+//! The player's portrait camera sees only [`PORTRAIT_LAYER`], which the
+//! player's pieces are given beside layer 0, so the main camera keeps
+//! drawing them; the target's sees only [`TARGET_LAYER`], every other
+//! character's (a vendor or taxi droid as much as a foe). Its far
 //! plane is short, so a character standing behind the one a portrait is for
 //! cannot show through, and its near plane is just short of the face, so one
 //! standing between the camera and the face is clipped. Its lights are on
-//! that same layer, and stand where they do from whichever of these cameras
+//! both layers, and stand where they do from whichever of these cameras
 //! is drawing, so a face is lit from in front however its owner is turned.
 //!
 //! Nothing here reads the game's files: the face is the geometry the viewer
@@ -30,9 +32,16 @@ use viewer_hud as hud;
 
 use crate::Game;
 
-/// The layer the portrait cameras draw. Every body's pieces are also on layer
-/// 0, so the main camera keeps drawing them.
+/// The layer the player's portrait and the character sheet's 3D view draw:
+/// the player's pieces, which are also on layer 0, so the main camera keeps
+/// drawing them.
 pub const PORTRAIT_LAYER: usize = 1;
+
+/// The layer the target's portrait draws: every other character's pieces.
+/// Kept apart from [`PORTRAIT_LAYER`] so the player standing next to the
+/// target never shows in its disc, and no one else shows in the player's
+/// disc or behind them on the sheet.
+pub const TARGET_LAYER: usize = 4;
 
 /// Texels a side. The disc is 72 pixels, and a large window scales the UI up.
 const SIZE: u32 = 192;
@@ -212,6 +221,19 @@ struct SnapshotState {
     /// in after the first snapshot (or a new helmet) shows up then.
     player_refresh: f32,
     target_refresh: f32,
+    /// Each portrayed body's face, as a direction in its head joint's own
+    /// space ([`face_axis`]).
+    faces: std::collections::HashMap<Entity, Vec3>,
+}
+
+/// The direction a face looks in its head joint's space, from a moment the
+/// character stands at ease: then the face looks the way the body faces
+/// (the root's +Z, as models face +Z at rest). The head joint's own axes
+/// are not the face's, and in a fight the body's facing is not where the
+/// face looks (the chest turns to the foe, a swing turns the whole figure),
+/// so neither alone keeps the face in the disc.
+fn face_axis(head: &GlobalTransform, root: &GlobalTransform) -> Vec3 {
+    head.rotation().inverse() * (root.rotation() * Vec3::Z)
 }
 
 /// Seconds between a portrait's snapshots.
@@ -288,7 +310,10 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
             ..default()
         }),
         Transform::default(),
-        RenderLayers::layer(PORTRAIT_LAYER),
+        RenderLayers::layer(match kind {
+            Portrait::Player => PORTRAIT_LAYER,
+            Portrait::Target => TARGET_LAYER,
+        }),
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
         bevy::render::view::ColorGrading::default(),
@@ -350,20 +375,22 @@ fn start(
                 ..default()
             },
             Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y),
-            RenderLayers::layer(PORTRAIT_LAYER),
+            RenderLayers::from_layers(&[PORTRAIT_LAYER, TARGET_LAYER]),
             PortraitLight(from),
         ));
     }
 }
 
-/// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
-/// on the portrait layer as well as layer 0, and re-arms the portrait snapshot
-/// whenever new meshes finish attaching to the player or target body.
+/// Puts every mesh under a character (head, hair, eyes, horns, armor,
+/// weapons) on the portrait layer as well as layer 0, and re-arms the
+/// portrait snapshot whenever new meshes finish attaching to the player or
+/// target body. Characters without a unit (a vendor, a taxi droid) count
+/// too: one of them can be the target.
 fn mark_pieces(
     mut commands: Commands,
     mut snap: ResMut<SnapshotState>,
     mut vr: ResMut<VirtualRoomState>,
-    bodies: Query<(Entity, &Body)>,
+    bodies: Query<(Entity, Option<&Body>), Or<(With<Body>, With<SkinnedBody>)>>,
     children: Query<&Children>,
     meshes: Query<
         Entity,
@@ -377,9 +404,15 @@ fn mark_pieces(
     if meshes.is_empty() {
         return;
     }
-    let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let player_layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let other_layers = RenderLayers::from_layers(&[0, 2, TARGET_LAYER]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
+        let layers = if body.is_some_and(|b| b.0 == viewer::PLAYER) {
+            &player_layers
+        } else {
+            &other_layers
+        };
         let mut added = false;
         stack.clear();
         stack.push(root);
@@ -395,7 +428,7 @@ fn mark_pieces(
             }
         }
         if added {
-            if body.0 == viewer::PLAYER {
+            if body.is_some_and(|b| b.0 == viewer::PLAYER) {
                 snap.player_frames_left = snap.player_frames_left.max(12);
                 vr.request_refresh();
             } else if snap.target_entity == Some(root) {
@@ -505,20 +538,34 @@ fn aim(
             *retries += 1;
             *frames_left = 30;
         }
+        let head = head_joint(body).and_then(|joint| joints.get(joint).ok());
+        // At ease (out of combat, standing still), learn where its face
+        // looks in its head's space; a character without a unit (a vendor)
+        // is always at ease.
+        let at_ease = unit.is_none_or(|id| {
+            game.world.unit(id).is_some_and(|u| !u.in_combat)
+                && (id != viewer::PLAYER || game.movement == (0.0, 0.0))
+        });
+        if at_ease && let Some(head) = head {
+            snap.faces.insert(entity, face_axis(head, root));
+        }
         if *frames_left == 0 {
             camera.is_active = false;
             continue;
         }
-        let Some(head) = head_joint(body).and_then(|joint| joints.get(joint).ok()) else {
+        let Some(head) = head else {
             camera.is_active = false;
             continue;
         };
-        // The face looks along the head joint's +Z (the body's, through the
-        // root, if that is level), so an idle that turns the head does not
-        // swing the shot round to the back of it. Seen three-quarters on,
-        // as SWTOR's portraits are.
+        // The face looks along its learnt axis through the head as it is
+        // posed now, however the character turns or fights; the body's
+        // facing until one is learnt. Seen three-quarters on, as SWTOR's
+        // portraits are.
         let level = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
-        let mut flat = level(head.rotation() * Vec3::Z);
+        let mut flat = snap
+            .faces
+            .get(&entity)
+            .map_or(Vec3::ZERO, |axis| level(head.rotation() * *axis));
         if flat.length_squared() == 0.0 {
             flat = level(root.rotation() * Vec3::Z);
         }
@@ -673,4 +720,26 @@ fn light_portraits(
 pub fn faces(portraits: &Portraits, model: &mut hud::Model) {
     model.player_portrait = portraits.player.clone();
     model.target_portrait = portraits.target.clone();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_learnt_face_axis_follows_the_head_not_the_body() {
+        // A head joint whose own axes point anywhere: at ease, the face
+        // looks the way the body faces.
+        let root = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_y(1.2)));
+        let rest = Quat::from_euler(EulerRot::XYZ, 1.1, -0.4, 2.3);
+        let head = GlobalTransform::from(Transform::from_rotation(rest));
+        let axis = face_axis(&head, &root);
+        let facing = root.rotation() * Vec3::Z;
+        assert!((head.rotation() * axis - facing).length() < 1e-4);
+        // The head turns 90 degrees to the left in a swing while the body
+        // keeps its facing: the face turns with the head.
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let swung = GlobalTransform::from(Transform::from_rotation(turn * rest));
+        assert!((swung.rotation() * axis - turn * facing).length() < 1e-4);
+    }
 }

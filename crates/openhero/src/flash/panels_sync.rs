@@ -936,6 +936,63 @@ pub(super) fn sync_panels(
 
     marks.0.mark("minimap");
     // 4. Character Sheet summary tooltips from live sim stats & equipped gear.
+    // The sheet's force alignment ring: the points the conversation
+    // choices gave, in SWTOR's tiers.
+    if let (Some(inst), Some(cat)) = (
+        install.as_deref().map(|i| &*i.0),
+        catalog.as_deref().map(|c| &*c.0),
+    ) {
+        let points = game.world.quests.alignment();
+        if overlay.last_alignment != Some(points) {
+            let tiers = super::alignment::tiers(inst, cat);
+            if overlay.last_alignment.is_none() {
+                flash_hud::set_answer("getsAllAlignmentTiers", tiers.answer());
+            }
+            for (field, value) in super::alignment::player_fields(tiers, points.0, points.1) {
+                overlay
+                    .thread
+                    .set_variable("as.VariablesPlayer", field, value);
+            }
+            overlay.thread.invoke("onChangedPlayerAlignment", Vec::new());
+            overlay
+                .thread
+                .invoke("onChangedPlayerAlignmentTier", Vec::new());
+            overlay.last_alignment = Some(points);
+        }
+    }
+    // The played discipline, for the windows that name it.
+    if let (Some(inst), Some(cat)) = (install.as_deref(), catalog.as_deref()) {
+        let chosen = game.menu.gameplay.chosen();
+        let pick = (chosen.advanced, chosen.key);
+        let origin = crate::charselect::origin_key().unwrap_or(game.menu.gameplay.loadout_key());
+        if overlay.last_discipline != Some(pick)
+            && let Some(info) = super::discipline::active_info(&inst.0, &cat.0, pick.0, pick.1)
+            && let Some(styles) =
+                super::discipline::combat_styles(&inst.0, &cat.0, origin, chosen).or_else(|| {
+                    // A kit from the other faction or kind: its own class's.
+                    let kit = game.menu.gameplay.loadout_key();
+                    super::discipline::combat_styles(&inst.0, &cat.0, kit, chosen)
+                })
+        {
+            flash_hud::set_answer("getsActiveDisciplineInfo", info);
+            // The COMBAT STYLE tab: the styles the origin can take, the
+            // one fought as, and each one's disciplines.
+            flash_hud::set_answer("getsAvailableCombatStyles", styles.styles);
+            for (id, list) in styles.disciplines {
+                flash_hud::set_answer(
+                    &format!("getsDisciplineSelectionInfoByAdvancedClass:{id}"),
+                    list,
+                );
+            }
+            overlay.thread.set_variable(
+                "as.VariablesPlayer",
+                "m_advClassId",
+                Value::Number(styles.active),
+            );
+            overlay.last_discipline = Some(pick);
+        }
+    }
+
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
@@ -943,12 +1000,24 @@ pub(super) fn sync_panels(
         // The sheet names the character's origin (a Jedi Knight fighting
         // with a Sith Warrior kit is a Jedi Knight); the kit is its loadout.
         let class = crate::charselect::origin_label().unwrap_or(loadout);
-        let name = crate::story::toon_name().unwrap_or_else(|| "Hero".to_string());
+        // The combat style (advanced class) the kit fights as: SWTOR's
+        // `setPlayerClass` carries it (the unit frame's class line, the
+        // sheet's GEAR header); the origin is `getsOriginClassName`'s.
+        let style = game.menu.gameplay.chosen().advanced_name;
+        let name = crate::story::player_name();
         if !crate::charselect::active()
             && overlay.last_origin_answer.as_deref() != Some(class)
         {
             overlay.last_origin_answer = Some(class.to_string());
             flash_hud::set_answer("getsOriginClassName", Value::String(class.to_string()));
+        }
+        // The title popup and other windows ask for the name the unit
+        // frame shows; with no title chosen it is the name alone.
+        if !crate::charselect::active() && overlay.last_name_answer.as_deref() != Some(&name) {
+            overlay.last_name_answer = Some(name.clone());
+            for call in ["getsPlayerName", "getsPlayerNameWithTitle"] {
+                flash_hud::set_answer(call, Value::String(name.clone()));
+            }
         }
         inventory.ensure_seeded(
             loadout,
@@ -958,6 +1027,14 @@ pub(super) fn sync_panels(
         );
         let avg_rating = inventory.average_item_rating();
         let total_armor = inventory.total_armor_rating();
+        // Another combat style renames the class the header shows.
+        if overlay
+            .last_char_sheet_key
+            .as_ref()
+            .is_some_and(|k| k.2 != discipline)
+        {
+            inventory.dirty = true;
+        }
         let cs_changed = inventory.dirty
             || match overlay.last_char_sheet_key.as_ref() {
                 Some(k) => {
@@ -974,6 +1051,12 @@ pub(super) fn sync_panels(
                 None => true,
             };
         if cs_changed {
+            // The Loadouts tab: the kit is the one loadout.
+            flash_hud::set_answer(
+                "getsPlayerLoadouts",
+                super::discipline::loadouts_answer(game.menu.gameplay.chosen(), avg_rating),
+            );
+            overlay.thread.invoke("updatePlayersLoadouts", Vec::new());
             overlay.last_char_sheet_key = Some((
                 level,
                 loadout.to_string(),
@@ -1041,7 +1124,7 @@ pub(super) fn sync_panels(
             inventory.sync_character_sheet(
                 &overlay.thread,
                 &name,
-                class,
+                style,
                 level,
                 &overlay.last_char_sheet,
             );
@@ -1101,7 +1184,7 @@ pub(super) fn sync_panels(
             inventory.sync_character_sheet(
                 &overlay.thread,
                 &name,
-                class,
+                style,
                 level,
                 &overlay.last_char_sheet,
             );

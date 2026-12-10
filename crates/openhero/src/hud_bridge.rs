@@ -281,7 +281,9 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             let npc = g.npcs.get(idx)?;
             Some(flash::Unit {
                 sim_id: NPC_TARGET_ID_BASE + idx as u64,
-                name: npc.name.clone(),
+                // The name its nameplate shows, as SWTOR's target frame
+                // does; the spawner's own name only when the install has none.
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: 1,
                 hp: 100.0,
                 max_hp: 100.0,
@@ -612,10 +614,7 @@ pub(crate) fn write_unit_name(
     use std::fmt::Write as _;
     out.clear();
     if u.id == PLAYER {
-        match crate::story::toon_name() {
-            Some(name) => out.push_str(&name),
-            None => out.push_str("You"),
-        }
+        out.push_str(&crate::story::player_name());
     } else if let Some(name) = foes.get(&u.id) {
         out.push_str(name);
     } else if u.hostile {
@@ -778,7 +777,7 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
         .or_else(|| {
             let npc = g.picked_npc.and_then(|i| g.npcs.get(i))?;
             Some(hud::Target {
-                name: npc.name.clone(),
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: None,
                 hp_percent: 100,
                 hp_text: "100%".into(),

@@ -1496,8 +1496,10 @@ fn render_self_with_scaling_grid<'gc>(
         || is_viewstack_sentinel
         || grid.width() <= Twips::ZERO
         || grid.height() <= Twips::ZERO
-        || local_matrix.b != 0.0
-        || local_matrix.c != 0.0
+        // A clip sized through `_width` can be left with a skew of a few
+        // millionths (OpenHero patch): still unrotated.
+        || local_matrix.b.abs() > 1e-4
+        || local_matrix.c.abs() > 1e-4
         || sx <= 0.0
         || sy <= 0.0
         || ((sx - 1.0).abs() <= 1e-4 && (sy - 1.0).abs() <= 1e-4)
@@ -1543,8 +1545,38 @@ fn render_self_with_scaling_grid<'gc>(
         return;
     }
 
-    let x_slices = compute_9slice_axis(bounds.x_min, bounds.x_max, grid.x_min, grid.x_max, sx);
-    let y_slices = compute_9slice_axis(bounds.y_min, bounds.y_max, grid.y_min, grid.y_max, sy);
+    // Measured without the clip's text, unless that leaves the grid at or
+    // past the drawing's edge on an axis while the text reaches beyond it
+    // (OpenHero patch): a CLIK button sized to its label (`autoSize`) has
+    // its grid between its icon and the end of the label, and Scaleform
+    // keeps the icon unstretched there.
+    let whole = this.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine);
+    let span = |b0: Twips, b1: Twips, w0: Twips, w1: Twips, g0: Twips, g1: Twips| {
+        let cuts = |lo: Twips, hi: Twips| lo < g0 && g0 < g1 && g1 < hi;
+        if !cuts(b0, b1) && whole.is_valid() && cuts(w0, w1) {
+            (w0, w1)
+        } else {
+            (b0, b1)
+        }
+    };
+    let (bx0, bx1) = span(
+        bounds.x_min,
+        bounds.x_max,
+        whole.x_min,
+        whole.x_max,
+        grid.x_min,
+        grid.x_max,
+    );
+    let (by0, by1) = span(
+        bounds.y_min,
+        bounds.y_max,
+        whole.y_min,
+        whole.y_max,
+        grid.y_min,
+        grid.y_max,
+    );
+    let x_slices = compute_9slice_axis(bx0, bx1, grid.x_min, grid.x_max, sx);
+    let y_slices = compute_9slice_axis(by0, by1, grid.y_min, grid.y_max, sy);
 
     // Cancel `this`'s own (sx, sy) while keeping its (tx, ty) and parent transforms.
     context.transform_stack.push(&Transform {
@@ -1598,9 +1630,15 @@ fn render_self_with_scaling_grid<'gc>(
 
     context.transform_stack.pop();
     // The clip's other children (clips, text) scale normally, as in Flash:
-    // with the clip's whole transform, not through the slices.
+    // with the clip's whole transform, not through the slices; except a
+    // child clip wholly in a fixed column or row, which keeps its size
+    // there, as Scaleform cuts nested clips too ([`container::Scale9Place`]).
     if this.as_container().is_some() {
+        // Measured over everything the clip holds, text included.
+        let place = container::Scale9Place::new(grid, whole, sx, sy);
+        let before = container::SCALE9_PLACE.with(|p| p.replace(place));
         render_scale9_pass(this, context, container::Scale9Pass::Children);
+        container::SCALE9_PLACE.with(|p| p.set(before));
     }
 }
 

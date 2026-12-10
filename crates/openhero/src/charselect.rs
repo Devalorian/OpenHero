@@ -382,19 +382,7 @@ pub(crate) fn roster() -> Vec<Toon> {
     let Some(dir) = roster_dir() else {
         return vec![];
     };
-    let mut toons: Vec<Toon> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
-                return None;
-            }
-            let id: u32 = path.file_stem()?.to_str()?.parse().ok()?;
-            Toon::read(id, &std::fs::read_to_string(&path).ok()?)
-        })
-        .collect();
+    let mut toons = listed(&dir);
     if toons.is_empty()
         && let Some(look) = viewer_bodies::character_file().filter(|p| p.is_file())
     {
@@ -415,6 +403,53 @@ pub(crate) fn roster() -> Vec<Toon> {
     }
     toons.sort_by(|a, b| b.played.cmp(&a.played).then(a.id.cmp(&b.id)));
     toons
+}
+
+/// The characters saved in `dir`, as they are on disk.
+fn listed(dir: &Path) -> Vec<Toon> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
+                return None;
+            }
+            let id: u32 = path.file_stem()?.to_str()?.parse().ok()?;
+            Toon::read(id, &std::fs::read_to_string(&path).ok()?)
+        })
+        .collect()
+}
+
+/// The name of the character a run plays when no character was picked at
+/// character select: the listed one it names (`OPENHERO_TOON`), else the
+/// one wearing the creator's own `character.look` (the look such a run
+/// wears), else "Hero", the name the roster gives that look.
+pub(crate) fn unpicked_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let toons = roster_dir().map(|d| listed(&d)).unwrap_or_default();
+        let picked = crate::story::current_toon().and_then(|id| toons.iter().find(|t| t.id == id));
+        // A settings folder may be a copy: its characters keep the paths
+        // they were saved with, so the creator's look is known by its name
+        // and by not living among the characters' own looks.
+        let creator_look = || {
+            toons.iter().find(|t| {
+                t.look.as_ref().is_some_and(|look| {
+                    look.file_name().is_some_and(|n| n == "character.look")
+                        && look
+                            .parent()
+                            .and_then(Path::file_name)
+                            .is_none_or(|d| d != "characters")
+                })
+            })
+        };
+        picked
+            .or_else(creator_look)
+            .map_or_else(|| "Hero".to_string(), |t| t.name.clone())
+    })
+    .clone()
 }
 
 fn toon_path(id: u32) -> Option<PathBuf> {
@@ -740,6 +775,13 @@ pub(crate) fn origin_label() -> Option<&'static str> {
     let class =
         crate::story::requested_class().or_else(|| viewer::run_env::var("OPENHERO_CLASS").ok())?;
     origin_of_class(&class)
+}
+
+/// The played character's origin as a data class name (`jedi_knight`):
+/// [`origin_label`]'s.
+pub(crate) fn origin_key() -> Option<&'static str> {
+    let label = origin_label()?;
+    CLASSES.iter().find(|c| c.label == label).map(|c| c.key)
 }
 
 /// The origin label (`Jedi Knight`) of a data class name (`jedi_knight`).
