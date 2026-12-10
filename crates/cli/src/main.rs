@@ -1051,6 +1051,19 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
         for t in &kit.talents {
             println!("  talent (level {}) {}", t.1, t.0);
         }
+        let glows = swtor_world::auras::proc_abilities(&kit);
+        if !glows.is_empty() {
+            let named: Vec<String> = glows
+                .iter()
+                .map(|id| {
+                    kit.abilities
+                        .iter()
+                        .find(|(d, _)| d.id == *id)
+                        .map_or_else(|| format!("{:016x}", id.0), |(_, n)| n.clone())
+                })
+                .collect();
+            println!("  proc glows can light: {}", named.join(", "));
+        }
         let talent_auras = kit.passives.len() - kit.passive_sources.len();
         for (i, p) in kit.passives.iter().enumerate() {
             let from = if i < talent_auras {

@@ -750,6 +750,9 @@ pub struct World {
     /// Reactions resting after firing (`aura::Reaction::every`): the
     /// wearer, the aura, the reaction's place in it, and until when.
     pub proc_rests: Vec<(EntityId, AbilityId, u8, Ms)>,
+    /// How many of `events` the last step reported; any after them came
+    /// between steps.
+    stepped: usize,
 }
 
 /// `Buffs` numbers effects as u32: abilities by index, other effects from here.
@@ -808,7 +811,9 @@ impl World {
     /// One tick: intents in the order given (the host's order in co-op),
     /// then casts, buffs and resources move on.
     pub fn step(&mut self, intents: &[(EntityId, Intent)]) {
-        self.events.clear();
+        // What happened between steps (a buff cancelled from the HUD, a
+        // kit's passives armed) is reported with this step.
+        self.events.drain(..self.stepped.min(self.events.len()));
         self.now += TICK;
         for (who, intent) in intents {
             self.apply(*who, intent);
@@ -873,6 +878,7 @@ impl World {
         self.tick_periodics(now);
         self.buffs.advance(now);
         self.track_combat(now);
+        self.stepped = self.events.len();
     }
 
     /// Who is in combat now, and out-of-combat recovery for the rest: a
@@ -1934,6 +1940,11 @@ impl World {
                 });
             }
             self.apply_target_auras(by, t, def);
+            return;
+        }
+        // A self-only ability that strikes nothing (a guard, a buff) leaves
+        // its target alone.
+        if def.range == 0 && def.damage == 0 && def.follow_ups.is_empty() && !def.taunt {
             return;
         }
         // Taunt forces the target onto the caster and raises threat to top.

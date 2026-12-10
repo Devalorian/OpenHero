@@ -1677,6 +1677,7 @@ pub(crate) fn script(
                 let slot = g
                     .world
                     .auras_on(crate::PLAYER)
+                    .filter(|a| a.def.positive && !a.def.hidden && !a.def.permanent())
                     .find(|a| {
                         crate::armory::effect_text(a.def.id)
                             .name
