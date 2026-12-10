@@ -1402,7 +1402,17 @@ pub(crate) fn report_mission_changes(
                 )
             }
             swtor_world::quests::Change::Completed { mission } => {
-                format!("mission {}: complete", label(mission))
+                let line = format!("mission {}: complete", label(mission));
+                info!("{line}");
+                g.log.push(line);
+                // Its experience, as the game's table gives it for its
+                // level and difficulty.
+                if let Some(m) = missions.by_index(mission) {
+                    let level = m.level.unwrap_or(i64::from(g.player_level)).max(1);
+                    let amount = missions.rewards.experience(level, m.difficulty);
+                    crate::experience::grant(g, &missions.rewards, amount, m.label());
+                }
+                continue;
             }
         };
         info!("{line}");
@@ -2488,6 +2498,9 @@ pub(crate) fn step(
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
+                }
+                if who != PLAYER {
+                    crate::experience::grant_for_kill(g, &mut index, who);
                 }
                 // A foe that a mission names advances the player's log.
                 if who != PLAYER

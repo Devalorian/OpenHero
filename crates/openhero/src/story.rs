@@ -777,6 +777,15 @@ fn apply_nodes(
             ));
         }
     }
+    // A mission turned in gives its experience (the game's table, by its
+    // level and difficulty); a hidden bookkeeping one gives none.
+    for &quest in &done {
+        if let Some(m) = missions.get(quest).filter(|m| !m.hidden) {
+            let level = m.level.unwrap_or(i64::from(game.player_level)).max(1);
+            let amount = missions.rewards.experience(level, m.difficulty);
+            crate::experience::grant(game, &missions.rewards, amount, m.label());
+        }
+    }
     if !done.is_empty() {
         if let (Some(install), Some(catalog)) = (install, catalog) {
             stories.start(install.clone(), catalog.clone());

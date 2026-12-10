@@ -19,6 +19,12 @@ use std::collections::HashMap;
 use crate::catalog::PrototypeCatalog;
 
 const EXPERIENCE: &str = "qstExperiencePrototype";
+/// A normal mission's difficulty (`qstDifficulty` 4, factor 1).
+const NORMAL: i64 = 4;
+/// How many normal missions of a level the next level takes (estimate).
+pub const LEVEL_IN_MISSIONS: u32 = 3;
+/// A standard foe's share of a normal mission of its level (estimate).
+pub const KILL_SHARE: f64 = 0.05;
 /// Level to experience.
 const EXPERIENCE_BY_LEVEL: u64 = 0x4000_0041_436f_3641;
 const EXPERIENCE_MULTIPLIER: &str = "qstExperienceMultiplierPrototype";
@@ -97,6 +103,47 @@ impl RewardTables {
             out.items = items(field(&f, ITEMS_BY_MISSION));
         }
         out
+    }
+
+    /// The highest level the experience table reaches: the level cap.
+    pub fn max_level(&self) -> i64 {
+        self.experience.keys().copied().max().unwrap_or(1)
+    }
+
+    /// The experience a character needs to go from `level` to the next, 0
+    /// at the cap. The client holds no level curve (the server sends the
+    /// bar's size), so this is an estimate tied to the game's own mission
+    /// table: [`LEVEL_IN_MISSIONS`] normal missions of that level.
+    pub fn level_needs(&self, level: i64) -> u32 {
+        if level >= self.max_level() {
+            return 0;
+        }
+        self.experience(level, Some(NORMAL)) * LEVEL_IN_MISSIONS
+    }
+
+    /// The experience defeating an NPC of `npc_level` and `toughness`
+    /// (`cbtToughness`: 2 weak, 3 standard, 4 strong, 5 elite, higher for
+    /// champions and bosses) gives a character of `player_level`. Server
+    /// side in SWTOR; estimated as [`KILL_SHARE`] of a normal mission at
+    /// the NPC's level for a standard foe, doubled per rank above, halved
+    /// for weak, 10% less per level the foe is below the player and
+    /// nothing at 5 or more below ("grey" foes give none in SWTOR).
+    pub fn kill_experience(&self, npc_level: i64, toughness: i64, player_level: i64) -> u32 {
+        let below = player_level - npc_level;
+        if below >= 5 {
+            return 0;
+        }
+        let rank = match toughness {
+            i64::MIN..=2 => 0.5,
+            3 => 1.0,
+            4 => 2.0,
+            5 => 4.0,
+            6..=10 => 8.0,
+            _ => 16.0,
+        };
+        let level_factor = 1.0 - 0.1 * below.max(0) as f64;
+        let base = f64::from(self.experience(npc_level.clamp(1, self.max_level()), Some(NORMAL)));
+        (base * KILL_SHARE * rank * level_factor).round().max(1.0) as u32
     }
 
     /// The experience a mission at `level` and `difficulty` gives.
@@ -317,6 +364,23 @@ mod tests {
         assert_eq!(tables.credits(Some(77), 1, Some(4)), 15);
         assert_eq!(tables.credits(Some(77), 1, Some(3)), 11);
         assert_eq!(tables.credits(None, 1, Some(4)), 0);
+    }
+
+    #[test]
+    fn levels_and_kills_follow_the_mission_table() {
+        let tables = RewardTables {
+            experience: HashMap::from([(1, 448), (2, 920), (3, 1416)]),
+            experience_factor: HashMap::from([(4, 1.0)]),
+            ..Default::default()
+        };
+        assert_eq!(tables.max_level(), 3);
+        assert_eq!(tables.level_needs(1), 1344);
+        assert_eq!(tables.level_needs(3), 0);
+        assert_eq!(tables.kill_experience(1, 3, 1), 22);
+        assert_eq!(tables.kill_experience(1, 2, 1), 11);
+        assert_eq!(tables.kill_experience(2, 4, 1), 92);
+        assert_eq!(tables.kill_experience(1, 3, 2), 20);
+        assert_eq!(tables.kill_experience(1, 3, 7), 0);
     }
 
     #[test]

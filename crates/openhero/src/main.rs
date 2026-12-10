@@ -99,6 +99,7 @@ mod creator;
 mod cursor_art;
 #[allow(dead_code)]
 mod epp_runtime;
+mod experience;
 mod mission_markers;
 mod portrait;
 mod spawner;
@@ -582,7 +583,10 @@ fn main() {
     )
     .add_systems(
         Update,
-        follow_player_level.in_set(Stage::World).before(sync),
+        (experience::load_toon_progress, follow_player_level)
+            .chain()
+            .in_set(Stage::World)
+            .before(sync),
     )
     .add_systems(
         Update,
