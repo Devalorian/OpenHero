@@ -231,6 +231,10 @@ pub(crate) struct PendingAreaNpcs {
     pub(crate) reading: std::collections::HashMap<String, bevy::tasks::Task<NpcLookRead>>,
     /// Looks the workers have read, by spawner name.
     pub(crate) read: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
+    /// Spawners a cutscene is waiting for (its cast), read and dressed
+    /// before any other: by distance alone they waited behind every nearer
+    /// NPC of a freshly loaded area and missed the scene.
+    pub(crate) first: std::collections::HashSet<String>,
 }
 
 /// One NPC's look, read on a worker, with its materials' decoded maps.
@@ -2964,6 +2968,7 @@ pub(crate) fn show_area(
                             mesh_cache,
                             reading: Default::default(),
                             read: Default::default(),
+                            first: Default::default(),
                         });
                     }
                     if music_enabled() {
@@ -3673,7 +3678,14 @@ pub(crate) fn stream_area_npcs(
     if ready_indices.is_empty() {
         return;
     }
-    ready_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // A waiting cutscene's cast first, then the nearest.
+    let first = &pending.first;
+    let cast_first = |idx: usize| !first.contains(&pending.pending[idx].name);
+    ready_indices.sort_by(|a, b| {
+        cast_first(a.0)
+            .cmp(&cast_first(b.0))
+            .then(a.1.total_cmp(&b.1))
+    });
     // One a frame: with its look read on a worker, dressing an NPC still
     // costs 30-50 ms (its meshes, images and handles), so two a frame
     // doubled the hitch.

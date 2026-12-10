@@ -13,6 +13,10 @@ use crate::{Game, PendingAreaNpcs, Walk};
 /// metres: under the ground, and inside the NPC streaming radius.
 const WAIT_BELOW: f32 = 30.0;
 
+/// How far apart cast members wait, in metres: more than the 1.5 m within
+/// which the dresser draws one look only once.
+const CAST_SPACING: f32 = 2.0;
+
 /// `master_orgus_din` and `Master Orgus-Din` alike, for matching names.
 pub(crate) fn norm(s: &str) -> String {
     s.chars()
@@ -68,6 +72,12 @@ pub(crate) fn queue(
         if pending.pending.iter().any(|s| s.name == *name) {
             continue;
         }
+        // Each waits on a spot of its own. Cast members that wear the same
+        // look (the Consular intro's four `jedi_cameo_`s) all waited on one
+        // spot, where the dresser took the second and later for an area's
+        // duplicate spawner of the first and drew only one of them.
+        // In a row of 16, which stays well inside the streaming radius.
+        let spread = (pending.first.len() % 16) as f32 * CAST_SPACING;
         pending.pending.push(viewer::model::Spawner {
             name: name.clone(),
             path: String::new(),
@@ -75,9 +85,10 @@ pub(crate) fn queue(
             kind: viewer::model::SpawnerKind::Creature,
             encounter: None,
             encounter_instance: None,
-            position: [feet.x, feet.y - WAIT_BELOW, feet.z],
+            position: [feet.x + spread, feet.y - WAIT_BELOW, feet.z],
             rotation: fmt_swtor::math::Quat::IDENTITY,
         });
+        pending.first.insert(name.clone());
         queued.push(name.clone());
     }
     queued
