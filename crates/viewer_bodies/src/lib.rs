@@ -1879,21 +1879,82 @@ pub fn body_set(
     clip_names: &mut Option<String>,
     body_type: &str,
 ) -> Option<std::sync::Arc<AnimationSet>> {
+    let _ = clip_names;
     sets.entry(body_type.to_string())
-        .or_insert_with(|| {
-            // The clip names come from the install's own animation lists,
-            // read the first time a body type is needed.
-            let names =
-                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
-            match body_type_set(install, names, body_type) {
-                Ok(set) => Some(std::sync::Arc::new(set)),
-                Err(e) => {
-                    game.log.push(format!("look: body type {body_type}: {e}"));
-                    None
-                }
+        .or_insert_with(|| match cached_body_set(install, body_type) {
+            Ok(set) => Some(set),
+            Err(e) => {
+                game.log.push(format!("look: body type {body_type}: {e}"));
+                None
             }
         })
         .clone()
+}
+
+/// The install's clip names ([`swtor_world::clips::game_clip_names`]): a
+/// walk of the whole archive index, done once for the run.
+pub fn cached_clip_names(install: &tor_vfs::Install) -> &'static str {
+    static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| swtor_world::clips::game_clip_names(install))
+}
+
+/// One body type's animation set ([`body_type_set`]), built once for the
+/// run and shared by every area after it: the set only depends on the
+/// install. A loading screen's worker can build it ahead
+/// ([`prefetch_body_sets`]); a caller that asks while that build runs waits
+/// for it rather than building it again.
+pub fn cached_body_set(
+    install: &tor_vfs::Install,
+    body_type: &str,
+) -> Result<std::sync::Arc<AnimationSet>, String> {
+    type Slot = std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<AnimationSet>, String>>>;
+    static SETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Slot>>> =
+        std::sync::LazyLock::new(Default::default);
+    let slot = SETS
+        .lock()
+        .map(|mut sets| sets.entry(body_type.to_string()).or_default().clone())
+        .map_err(|_| "body set cache poisoned".to_string())?;
+    slot.get_or_init(|| {
+        body_type_set(install, cached_clip_names(install), body_type).map(std::sync::Arc::new)
+    })
+    .clone()
+}
+
+/// Builds the animation sets of `body_types` into the run's cache, one
+/// worker each, so a loading screen pays for them instead of the frame that
+/// dresses the first character of each body type.
+pub fn prefetch_body_sets(install: std::sync::Arc<tor_vfs::Install>, body_types: Vec<String>) {
+    let pool = bevy::tasks::AsyncComputeTaskPool::get();
+    for body_type in body_types {
+        let install = install.clone();
+        BODY_SETS_BUILDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pool.spawn(async move {
+            let _ = cached_body_set(&install, &body_type);
+            BODY_SETS_BUILDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+    }
+}
+
+/// How many [`prefetch_body_sets`] builds are still running.
+static BODY_SETS_BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether animation sets a loading screen asked for are still being built,
+/// so it can keep showing until they are.
+pub fn body_sets_building() -> bool {
+    BODY_SETS_BUILDING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// The body type of the look the player wears when it is the saved
+/// character (`character.look`); `None` for any other player choice.
+pub fn saved_player_body_type(install: &tor_vfs::Install) -> Option<String> {
+    let path = character_file().filter(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let appearance = fmt_swtor::appearance::parse(&text)
+        .ok()?
+        .appearance()
+        .ok()?;
+    Some(viewer::appearance::outfit_for_appearance(install, &appearance).body_type)
 }
 
 /// The player wears `name`'s whole look, skinned to its body type and
@@ -2094,6 +2155,7 @@ pub fn dress_unit(
         println!("{line}");
         game.log.push(line);
     };
+    let mut step = DressSteps::new(&who);
     let appearance = appearance.clone();
     let mut outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     outfit.player = id == PLAYER;
@@ -2101,7 +2163,9 @@ pub fn dress_unit(
     let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
     let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
+    step.mark("outfit, skin, dyes, face");
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
+    step.mark("body set");
     let mut assets = outfit_assets(
         install,
         &outfit,
@@ -2115,6 +2179,7 @@ pub fn dress_unit(
         materials,
         images,
     );
+    step.mark("outfit assets");
     // The player carries the loadout's weapon, not the worn record's.
     let weapon_record = match (&game.player_weapons, id == PLAYER) {
         (Some(record), true) => record.clone(),
@@ -2249,6 +2314,7 @@ pub fn dress_unit(
             Tint(paint, colour),
         ))
         .id();
+    step.mark("weapon");
     if !assets.cloth_inverse_binds.is_empty() {
         say(
             game,
@@ -2266,6 +2332,7 @@ pub fn dress_unit(
         false,
         (outfit.body_type.as_str(), None),
     );
+    step.mark("attach");
     say(
         game,
         format!(
@@ -2290,6 +2357,31 @@ pub fn dress_unit(
         );
     }
     Some(root)
+}
+
+/// With `OPENHERO_HITCHES=1`, the steps of dressing one unit that took over
+/// 20 ms, so a slow area load names the part of a look that costs it.
+struct DressSteps<'a> {
+    who: &'a str,
+    last: std::time::Instant,
+}
+
+impl<'a> DressSteps<'a> {
+    fn new(who: &'a str) -> Self {
+        DressSteps {
+            who,
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn mark(&mut self, what: &str) {
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        if ms > 20.0 && hitch_log() {
+            eprintln!("slow: dressing {}: {what} took {ms:.0} ms", self.who);
+        }
+        self.last = now;
+    }
 }
 
 /// Builds the player named by `OPENHERO_PLAYER`, when one is set, and lists
