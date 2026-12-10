@@ -619,6 +619,15 @@ pub fn player_kit(
     // What its talents change in its abilities' numbers.
     if let Some((a, _)) = read.first() {
         let (talent_aura, unplayed) = crate::auras::talent_aura(&talents, &a.ability_ids);
+        if let Some(t) = &talent_aura {
+            out.aura_texts.push(crate::auras::AuraText {
+                id: t.id,
+                name: None,
+                description: None,
+                icon: None,
+                fallback: "Talents".into(),
+            });
+        }
         out.passives.extend(talent_aura);
         out.problems.extend(unplayed);
     }
@@ -629,6 +638,14 @@ pub fn player_kit(
         .filter(|(a, e)| a.numbers.passive && known.contains(&e.id))
     {
         for p in crate::auras::passives(a, tables, keys, caster) {
+            // A passive's records carry no name: it goes by its ability's.
+            out.aura_texts.push(crate::auras::AuraText {
+                id: p.id,
+                name: a.name_ref.clone(),
+                description: None,
+                icon: a.numbers.animation.clone(),
+                fallback: display_name(&a.name),
+            });
             out.passives.push(p);
             out.passive_sources.push(a.name.clone());
         }
