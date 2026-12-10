@@ -208,7 +208,7 @@ fn an_absorb_takes_its_amount_then_comes_off() {
 #[test]
 fn a_ward_cuts_force_damage_only() {
     let mut ward = AuraDef::new(ability("t.ward"), 12_000);
-    ward.stats = vec![(Stat::WeaponDefence, 500)];
+    ward.stats = vec![(Stat::Defence(Attack::Melee), 500)];
     ward.absorb = Some(Absorb {
         amount: 0,
         cut: 250,
@@ -218,7 +218,7 @@ fn a_ward_cuts_force_damage_only() {
     zap.attack = Attack::Force;
     let mut w = world(vec![strike("t.ward_use", 0, vec![on_self(ward)]), zap]);
     use_(&mut w, ME, "t.ward_use");
-    assert_eq!(w.effective_stats(ME).defence, 500);
+    assert_eq!(w.effective_stats(ME, Attack::Melee).defence, 500);
     let before = hp(&w, ME);
     use_(&mut w, FOE, "t.zap");
     assert_eq!(hp(&w, ME), before - 750);

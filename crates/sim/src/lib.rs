@@ -955,8 +955,8 @@ impl World {
                     can_crit: inst.can_crit,
                     periodic: true,
                 };
-                let attacker = self.effective_stats(inst.source);
-                let target = self.effective_stats(inst.target);
+                let attacker = self.effective_stats(inst.source, inst.attack);
+                let target = self.effective_stats(inst.target, inst.attack);
                 if let Outcome::Hit {
                     amount,
                     critical,
@@ -1640,12 +1640,12 @@ impl World {
             }
         };
         let own = self.unit(by).map_or(def.damage, |u| u.damage_of(def));
-        let attacker = self.effective_stats(by);
+        let attacker = self.effective_stats(by, def.attack);
         for &follow_up in &def.follow_ups {
             if !self.unit(t).is_some_and(|u| u.alive()) {
                 return;
             }
-            let mut target = self.effective_stats(t);
+            let mut target = self.effective_stats(t, def.attack);
             if let Some(g) = guard {
                 target.defence += g.defence;
             }
@@ -1895,14 +1895,14 @@ impl World {
             can_crit: def.can_crit,
             periodic: false,
         };
-        let attacker = self.effective_stats(by);
+        let attacker = self.effective_stats(by, def.attack);
         let guard = self
             .unit(t)
             .and_then(|u| u.guarded)
             .filter(|(_, until)| now < *until)
             .map(|(g, _)| g);
         let target_in_cover = self.unit(t).is_some_and(|u| u.in_cover);
-        let mut target = self.effective_stats(t);
+        let mut target = self.effective_stats(t, def.attack);
         if let Some(g) = guard {
             target.defence += g.defence;
         }

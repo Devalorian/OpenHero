@@ -26,16 +26,15 @@ pub enum Stat {
     HealingDone,
     /// `cbt_healing_received_modifier_percentage` (Trauma: -200).
     HealingTaken,
-    /// `cbt_melee_defense` and `cbt_ranged_defense`: avoiding weapon attacks.
-    WeaponDefence,
-    /// `cbt_force_defense` and `cbt_tech_defense`: resisting the rest.
-    ForceTechDefence,
+    /// `cbt_melee_defense`, `cbt_ranged_defense`, `cbt_force_defense`,
+    /// `cbt_tech_defense`: avoiding (or resisting) that kind of attack.
+    Defence(Attack),
     /// `cbt_damage_reduction_<type>`: damage of that type taken.
     Reduction(DamageType),
-    /// `cbt_*_critical_chance`.
-    Critical,
-    /// `cbt_*_accuracy`.
-    Accuracy,
+    /// `cbt_<kind>_critical_chance`, for that kind of attack.
+    Critical(Attack),
+    /// `cbt_<kind>_accuracy`.
+    Accuracy(Attack),
     /// `cbt_health_max`, as a share of the unit's maximum health.
     MaxHealth,
     /// `cbt_threat_generated_modifier_percentage`.
@@ -500,9 +499,11 @@ impl World {
 }
 
 impl World {
-    /// `who`'s stats with its auras' defence, resist, critical chance,
-    /// accuracy and armour folded in, for one roll.
-    pub fn effective_stats(&self, who: EntityId) -> crate::resolve::Stats {
+    /// `who`'s stats for one roll of an `attack`, with its auras' defence
+    /// (or resist), critical chance, accuracy and armour folded in: as the
+    /// attacker its critical chance and accuracy count, as the target its
+    /// defence and armour.
+    pub fn effective_stats(&self, who: EntityId, attack: Attack) -> crate::resolve::Stats {
         let Some(u) = self.unit(who) else {
             return crate::resolve::Stats::PLAYER;
         };
@@ -510,10 +511,14 @@ impl World {
         if !self.auras.iter().any(|a| a.target == who) {
             return s;
         }
-        s.defence += self.aura_stat(who, Stat::WeaponDefence);
-        s.resist += self.aura_stat(who, Stat::ForceTechDefence);
-        s.crit += self.aura_stat(who, Stat::Critical);
-        s.accuracy += self.aura_stat(who, Stat::Accuracy);
+        let defence = self.aura_stat(who, Stat::Defence(attack));
+        if attack.is_weapon() {
+            s.defence += defence;
+        } else {
+            s.resist += defence;
+        }
+        s.crit += self.aura_stat(who, Stat::Critical(attack));
+        s.accuracy += self.aura_stat(who, Stat::Accuracy(attack));
         let armour = self.aura_stat(who, Stat::Armour);
         if armour != 0 {
             s.armour = (s.armour * (1_000 + armour) / 1_000).clamp(0, 1_000);
