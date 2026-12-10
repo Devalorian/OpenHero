@@ -108,15 +108,21 @@ impl Bridge {
         let count = self.calls.entry(name.to_string()).or_default();
         *count += 1;
         // `OPENHERO_FLASH_CALLS=<text>`: each HUD call whose name holds the
-        // text, with its arguments, the first few times it comes.
-        if *count <= 3
-            && let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
-            && name
-                .to_ascii_lowercase()
-                .contains(&want.to_ascii_lowercase())
-        {
-            eprintln!("flash call: {name} {args:?}");
+        // text, with its arguments and the answer, the first few times it
+        // comes (an empty text logs every call).
+        let traced = *count <= 3
+            && std::env::var("OPENHERO_FLASH_CALLS").is_ok_and(|want| {
+                name.to_ascii_lowercase()
+                    .contains(&want.to_ascii_lowercase())
+            });
+        let answer = self.answer_call(name, args);
+        if traced {
+            eprintln!("flash call: {name} {args:?} -> {answer:?}");
         }
+        answer
+    }
+
+    fn answer_call(&mut self, name: &str, args: &[Value]) -> Value {
         if ext::should_forward_command(name) || crate::front_end::forwarded(name) {
             self.commands.push((name.to_string(), args.to_vec()));
         }
