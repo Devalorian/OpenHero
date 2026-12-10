@@ -13,6 +13,11 @@ use std::collections::HashMap;
 use std::env::VarError;
 use std::sync::Mutex;
 
+/// Set when `OPENHERO_QUEST_STEP` came from `data/defaults.txt`, not from
+/// the run's own environment: it then only starts missions the quest log
+/// doesn't hold, and never moves one the player has.
+pub const QUEST_STEP_FROM_DEFAULTS: &str = "OPENHERO_QUEST_STEP_FROM_DEFAULTS";
+
 /// The values set while running; `None` for one taken away.
 static CHANGED: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 
