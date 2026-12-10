@@ -328,10 +328,12 @@ impl PrototypeCatalog {
             } else {
                 let next_p = std::sync::atomic::AtomicUsize::new(0);
                 let next_b = std::sync::atomic::AtomicUsize::new(0);
+                let prio = tor_vfs::priority::Inherit::here();
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers);
                     for _ in 0..workers {
                         handles.push(scope.spawn(|| {
+                            tor_vfs::priority::inherit(prio);
                             let mut local_p = Vec::new();
                             loop {
                                 let i = next_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

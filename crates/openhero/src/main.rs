@@ -256,7 +256,18 @@ fn main() {
     );
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    // The loading screen's workers run on the async compute pool below the
+    // frame's own threads: at the same priority they took the cores from the
+    // render and frame systems, and loading-screen frames ran 100-400 ms.
+    let task_pools = {
+        let mut options = bevy::app::TaskPoolOptions::default();
+        options.async_compute.on_thread_spawn =
+            Some(std::sync::Arc::new(tor_vfs::priority::background));
+        bevy::app::TaskPoolPlugin {
+            task_pool_options: options,
+        }
+    };
+    app.add_plugins(DefaultPlugins.set(task_pools).set(WindowPlugin {
         primary_window: Some(Window {
             title: window_brand::title().into(),
             // The shape the occlusion pass judges from as well: `ASPECT`

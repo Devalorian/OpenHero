@@ -1100,10 +1100,12 @@ fn build_area_geometry(
         .unwrap_or(2)
         .min(unique.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     let submeshes = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

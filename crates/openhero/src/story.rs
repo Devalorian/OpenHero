@@ -82,6 +82,7 @@ impl StoryIndex {
         }
         let (send, waiting) = mpsc::channel();
         std::thread::spawn(move || {
+            tor_vfs::priority::background();
             let _ = send.send(Story::load(&install, &catalog));
         });
         self.pending = Some(Mutex::new(waiting));

@@ -131,10 +131,12 @@ impl ParsedArea {
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let prio = tor_vfs::priority::Inherit::here();
             let per_worker = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(scope.spawn(|| {
+                        tor_vfs::priority::inherit(prio);
                         let mut out = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -238,10 +240,12 @@ pub fn area_models_from(
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let prio = tor_vfs::priority::Inherit::here();
         let decoded = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::with_capacity(unique_assets.len() / workers + 1);
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -748,10 +748,12 @@ pub(crate) fn build_terrain_tiles(
         return (0..tiles.len()).filter_map(build).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     let mut built: Vec<BuiltTile> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

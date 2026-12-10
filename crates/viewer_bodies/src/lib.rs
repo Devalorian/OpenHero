@@ -1568,10 +1568,12 @@ pub fn decode_look_materials(
         .unwrap_or(4)
         .min(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
+                tor_vfs::priority::inherit(prio);
                 let mut mine = swtor_world::materials::Library::with_budget(
                     viewer::materials::TEXEL_BUDGET * 4,
                 );

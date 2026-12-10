@@ -773,10 +773,12 @@ impl Collision {
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mut slots: Vec<Option<Option<ModelBvh>>> = (0..n).map(|_| None).collect();
+            let prio = tor_vfs::priority::Inherit::here();
             let per_worker = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(scope.spawn(|| {
+                        tor_vfs::priority::inherit(prio);
                         let mut out = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
