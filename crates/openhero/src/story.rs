@@ -350,8 +350,13 @@ pub(crate) fn story_shots(
 /// How long the intro waits for its NPC before giving up.
 const INTRO_WAIT_SECONDS: f32 = 90.0;
 
-/// How long the intro waits for its own cast to be dressed.
+/// How long the intro waits for its own cast to be dressed after the last
+/// one came: a cast still coming (a busy load dresses one every few
+/// seconds) is waited for, as the game loads a scene before playing it.
 const CAST_WAIT_SECONDS: f32 = 25.0;
+
+/// The longest the intro waits for its cast in all.
+const CAST_WAIT_MAX_SECONDS: f32 = 75.0;
 
 /// Plays the intro once its NPC is in the area, as the class's script does,
 /// after the cast the area does not place (the dropship, the padawans) is
@@ -367,6 +372,9 @@ pub(crate) fn play_intro(
     pending: Option<ResMut<crate::PendingAreaNpcs>>,
     bodies: Query<&viewer_bodies::SkinnedBody>,
     mut cast_wait: Local<Option<(Vec<String>, std::time::Instant)>>,
+    // How many of the cast were dressed when one last came, and when.
+    mut cast_came: Local<usize>,
+    mut cast_moved: Local<Option<std::time::Instant>>,
 ) {
     let Some(run) = run else { return };
     if game.talk.is_some() || game.menu.open || game.creating {
@@ -411,7 +419,15 @@ pub(crate) fn play_intro(
         }
         Some((names, since)) => {
             let ready = names.iter().all(|n| dressed.iter().any(|d| d == n));
-            if !ready && since.elapsed().as_secs_f32() < CAST_WAIT_SECONDS {
+            let came = names.iter().filter(|n| dressed.contains(n)).count();
+            // The wait starts again each time another of the cast is dressed.
+            if came > *cast_came || cast_moved.is_none() {
+                *cast_came = came;
+                *cast_moved = Some(std::time::Instant::now());
+            }
+            let still_coming =
+                cast_moved.is_some_and(|t| t.elapsed().as_secs_f32() < CAST_WAIT_SECONDS);
+            if !ready && still_coming && since.elapsed().as_secs_f32() < CAST_WAIT_MAX_SECONDS {
                 return;
             }
             let missing: Vec<&String> = names.iter().filter(|n| !dressed.contains(n)).collect();
