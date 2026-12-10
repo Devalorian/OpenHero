@@ -482,13 +482,19 @@ pub(crate) fn play_intro(
         conversation: run.start.conversation.clone(),
         node: run.start.node,
     };
+    let opening = std::time::Instant::now();
     open_intro(
         &mut game,
         &intro,
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
+    info!(
+        "perf: story intro opened in {:.0} ms",
+        opening.elapsed().as_secs_f64() * 1000.0
+    );
     if game.talk.is_some()
+
         && let Ok(mut held) = INTRO.lock()
     {
         *held = Some(intro);

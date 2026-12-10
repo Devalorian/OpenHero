@@ -791,6 +791,8 @@ pub fn film(
     joints: Query<&GlobalTransform>,
 ) {
     let now = time.elapsed_secs();
+    // Which part of a slow frame took the time, said when it was slow.
+    let mut steps = FilmSteps::new();
     // The same step the actors' cutscene clips take, so they keep time.
     let dt = time.delta_secs().min(viewer_bodies::CUTSCENE_MAX_STEP);
     let g = &mut *game;
@@ -881,6 +883,7 @@ pub fn film(
         };
         cutscene.primary_npc = primary_npc;
 
+        steps.mark("primary NPC");
         // Spawn temporary cutscene-only cast members (such as holocall speakers
         // like Bengel Morr on the ship's data library) that are not physically
         // placed in the area.
@@ -1001,6 +1004,7 @@ pub fn film(
                 }
             }
         }
+        steps.mark("cutscene-only cast");
         let primary_npc = cutscene.primary_npc;
 
         if let (Some(t), Some(area)) = (&mut g.talk, area.as_deref())
@@ -1172,6 +1176,7 @@ pub fn film(
         })
         .and_then(|(e, _, _, _, _)| head_height(e));
 
+    steps.mark("scene set up");
     // Step the cutscene director and collect timed events for this frame.
     let mut events = Vec::new();
     let mut fallback_log = None;
@@ -2343,5 +2348,45 @@ mod tests {
         };
         start_late(&mut back, 5.0);
         assert_eq!(back.start, 0.0, "backwards stops at the clip's start");
+    }
+}
+
+/// [`film`]'s steps' times, said in the log when the frame's filming took
+/// more than 50 ms.
+struct FilmSteps {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl FilmSteps {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+            parts: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, what: &'static str) {
+        let now = std::time::Instant::now();
+        self.parts
+            .push((what, now.duration_since(self.last).as_secs_f64() * 1000.0));
+        self.last = now;
+    }
+}
+
+impl Drop for FilmSteps {
+    fn drop(&mut self) {
+        let ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 50.0 {
+            let parts: Vec<String> = self
+                .parts
+                .iter()
+                .map(|(what, ms)| format!("{what} {ms:.0} ms"))
+                .collect();
+            info!("perf: film took {ms:.0} ms ({})", parts.join(", "));
+        }
     }
 }
