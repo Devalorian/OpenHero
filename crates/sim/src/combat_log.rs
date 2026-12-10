@@ -41,10 +41,20 @@ pub fn format_event(
             amount,
             critical,
             shielded,
+            absorbed,
         } => {
             let dmg = amount / 100;
             let star = if critical { "*" } else { "" };
-            let tag = if shielded { " -absorbed" } else { "" };
+            // As SWTOR's log has it: a shield roll, then what an absorb
+            // took.
+            let mut tag = if shielded {
+                " -shield".to_string()
+            } else {
+                String::new()
+            };
+            if absorbed > 0 {
+                tag.push_str(&format!(" ({} absorbed)", absorbed / 100));
+            }
             format!(
                 "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] ({dmg}{star}{tag})",
                 unit_name(by),
@@ -270,6 +280,7 @@ mod tests {
             amount: 123_400,
             critical: true,
             shielded: false,
+            absorbed: 0,
         };
         let line = format_event(
             3_661_250,

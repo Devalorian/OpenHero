@@ -287,6 +287,10 @@ pub struct AbilityDef {
     /// Its tags (its effect records' `SetTags`, each a tag's hash): what a
     /// talent's change or a proc's trigger names it by.
     pub tags: Vec<i64>,
+    /// What it does at once besides striking (its records' actions that
+    /// do not last: a cleanse, a cooldown finished, a charge, resource),
+    /// each with whom it goes to: `Wearer` its target, `Source` its user.
+    pub deeds: Vec<(aura::Whom, aura::Deed)>,
 }
 
 /// How long a leap takes, in ms. This is our choice ([verify]).
@@ -368,6 +372,7 @@ impl AbilityDef {
             follow_ups: vec![],
             auras: vec![],
             tags: vec![],
+            deeds: vec![],
         }
     }
 
@@ -570,6 +575,8 @@ pub enum Event {
         amount: Centi,
         critical: bool,
         shielded: bool,
+        /// What absorbs on the target took before `amount` got through.
+        absorbed: Centi,
     },
     /// Health restored: `amount` is what actually went back in, so an
     /// over-heal is trimmed at full health.
@@ -1006,7 +1013,7 @@ impl World {
         {
             let amount =
                 self.aura_scaled_damage(inst.source, inst.target, amount, inst.damage_type);
-            let (amount, _) = self.soak(inst.target, amount, inst.attack);
+            let (amount, absorbed) = self.soak(inst.target, amount, inst.attack);
             if amount > 0 {
                 self.break_on_damage(inst.target);
             }
@@ -1026,6 +1033,7 @@ impl World {
                 amount,
                 critical,
                 shielded,
+                absorbed,
             });
             self.record_damage_threat(inst.source, inst.target, amount, 100);
             if died {
@@ -1754,7 +1762,7 @@ impl World {
                 amount = amount * i64::from(1_000 - cut.clamp(0, 1_000)) / 1_000;
             }
             let scaled = self.aura_scaled_damage(by, t, amount, def.damage_type);
-            let (amount, _) = self.soak(t, scaled, def.attack);
+            let (amount, absorbed) = self.soak(t, scaled, def.attack);
             let tu = self.unit_mut(t).unwrap();
             if !tu.god_mode {
                 tu.hp = (tu.hp - amount).max(0);
@@ -1771,6 +1779,7 @@ impl World {
                 amount,
                 critical,
                 shielded,
+                absorbed,
             });
             self.after_hit(by, t, def.id, amount, critical);
         }
@@ -1803,6 +1812,9 @@ impl World {
             self.apply_aura(by, by, &u.aura);
         }
         let target = target.filter(|t| self.unit(*t).is_some_and(|u| u.alive()));
+        if !def.deeds.is_empty() {
+            self.run_deeds(by, target.unwrap_or(by), def.id, &def.deeds);
+        }
         let Some(t) = target else {
             if def.range > 0 {
                 self.events.push(Event::Whiffed {
@@ -2029,7 +2041,7 @@ impl World {
             amount = amount * BLOCKED_PERCENT / 100;
         }
         // An absorb takes its share; damage breaks what damage breaks.
-        let (left, _) = self.soak(t, amount, def.attack);
+        let (left, absorbed) = self.soak(t, amount, def.attack);
         amount = left;
         if amount > 0 {
             self.break_on_damage(t);
@@ -2072,6 +2084,7 @@ impl World {
                 amount,
                 critical,
                 shielded,
+                absorbed,
             }
         });
         if blocked && def.defence == Defence::Staggers {

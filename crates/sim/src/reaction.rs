@@ -325,6 +325,46 @@ impl World {
         }
     }
 
+    /// An ability's own deeds as it lands (`AbilityDef::deeds`): `by` used
+    /// it on `on`.
+    pub(crate) fn run_deeds(
+        &mut self,
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        deeds: &[(Whom, Deed)],
+    ) {
+        let now = self.now;
+        let a = Aura {
+            def: crate::aura::AuraDef::new(ability, 0),
+            source: by,
+            target: on,
+            stacks: 1,
+            started: now,
+            ends: now,
+            next_tick: now,
+            absorb_left: 0,
+            health_added: 0,
+            charges: 0,
+            cut: true,
+        };
+        let ctx = Ctx {
+            other: Some(on),
+            ability: Some(ability),
+            critical: false,
+        };
+        for (whom, deed) in deeds {
+            let r = Reaction {
+                on: On::Removed,
+                every: 0,
+                checks: vec![],
+                to: *whom,
+                deeds: vec![deed.clone()],
+            };
+            self.perform(&a, &r, ctx);
+        }
+    }
+
     /// `on` avoided `by`'s attack: its auras' reactions to that.
     pub(crate) fn after_avoided(&mut self, by: EntityId, on: EntityId, ability: AbilityId) {
         self.react(
