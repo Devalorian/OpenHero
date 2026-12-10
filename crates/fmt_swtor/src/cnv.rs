@@ -386,11 +386,19 @@ pub struct TimelineAction {
     pub actor: i64,
     /// Optional semicolon-separated parameters such as `start=2.10;`.
     pub params: String,
-    /// Optional boolean flag carried by some actions.
+    /// The action's `hydIgnore` field: set (always `true` when present, on
+    /// about one action in ten) on an action the game leaves out, such as a
+    /// camera cut another one at the same moment replaces, or the Smuggler
+    /// intro's `Fade to Black` that no fade back follows.
     pub flag: Option<bool>,
 }
 
 impl TimelineAction {
+    /// Whether the game leaves this action out (its `hydIgnore` is set).
+    pub fn ignored(&self) -> bool {
+        self.flag == Some(true)
+    }
+
     /// Reads a string parameter such as `movetype=Linear;` from `params`.
     pub fn param_str(&self, key: &str) -> Option<&str> {
         for part in self.params.split(';') {

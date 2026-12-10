@@ -1438,7 +1438,7 @@ impl Director {
             .flat_map(|n| &n.timelines)
             .flat_map(|t| &t.keyframes)
             .flat_map(|k| &k.actions);
-        for action in actions.filter(|a| a.kind == "Fade to Overlay") {
+        for action in actions.filter(|a| a.kind == "Fade to Overlay" && !a.ignored()) {
             if let Some(screen) = self.overlays.screen(&overlay_screen_name(&action.params))
                 && !out.iter().any(|o| o.kind == screen.kind)
             {
@@ -1729,9 +1729,18 @@ impl Director {
 
         if let Some(tl) = node.timeline_for(class, female) {
             self.node_duration = tl.duration();
-            self.active_keyframes = tl.keyframes.clone();
-            self.node_stage = tl
+            // Actions the game leaves out (`hydIgnore`) never play; the
+            // track keeps its length.
+            self.active_keyframes = tl
                 .keyframes
+                .iter()
+                .map(|k| fmt_swtor::cnv::Keyframe {
+                    time: k.time,
+                    actions: k.actions.iter().filter(|a| !a.ignored()).cloned().collect(),
+                })
+                .collect();
+            self.node_stage = self
+                .active_keyframes
                 .iter()
                 .flat_map(|k| &k.actions)
                 .filter(|a| {
@@ -2807,7 +2816,7 @@ mod tests {
                                 arg: "creature.ProtocolDroid.ConversationRightHandUp".into(),
                                 actor: ACTOR_SPEAKER,
                                 params: String::new(),
-                                flag: Some(true),
+                                flag: None,
                             },
                         ],
                     },
@@ -3108,7 +3117,7 @@ mod tests {
                             arg: "PRIMARY RANGED".into(),
                             actor: ACTOR_SPEAKER,
                             params: String::new(),
-                            flag: Some(true),
+                            flag: None,
                         },
                         TimelineAction {
                             kind: "Hide Helmet".into(),
@@ -3449,11 +3458,10 @@ mod tests {
                         },
                         TimelineAction {
                             kind: "Hide Actor".into(),
-                            arg: "_conversation._standing.movement.enters.mv_walk_normal_enter_2"
-                                .into(),
+                            arg: "true".into(),
                             actor: ACTOR_SPEAKER,
                             params: String::new(),
-                            flag: Some(true),
+                            flag: None,
                         },
                         TimelineAction {
                             kind: "Fade to Black".into(),
@@ -3979,6 +3987,51 @@ mod tests {
             Some(CutsceneEvent::Overlay { on: false, seconds, ref screen, .. })
                 if seconds == 0.0 && screen == "Valkorion_Cinematic"
         ));
+    }
+
+    /// The Smuggler intro's node 173: an ignored `Fade to Black` and an
+    /// ignored camera cut beside the one that plays. Neither fires, played
+    /// through or skipped, so the screen never goes black.
+    #[test]
+    fn actions_the_game_ignores_never_play() {
+        let ignored = |mut a: TimelineAction| {
+            a.flag = Some(true);
+            a
+        };
+        let mut node = one_node(
+            173,
+            None,
+            vec![
+                ignored(act("Set Camera", "auto.CLOSE_UP", ACTOR_SPEAKER, "")),
+                ignored(act("Fade to Black", "Instant", ACTOR_PLAYER, "")),
+                act("Set Camera", "auto.OVER_THE_SHOULDER", ACTOR_SPEAKER, ""),
+            ],
+        );
+        node.timelines[0].keyframes.push(Keyframe {
+            time: 2.0,
+            actions: vec![ignored(act("Fade to Black", "Instant", ACTOR_PLAYER, ""))],
+        });
+        let mut dir = plain_director(None);
+        let events = dir.enter_node(&Conversation::default(), &node, "smuggler", false);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, CutsceneEvent::Fade { .. }))
+        );
+        let cameras: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                CutsceneEvent::Camera { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cameras.len(), 1, "{cameras:?}");
+        assert!(cameras[0].contains("OVER_THE_SHOULDER"), "{cameras:?}");
+        assert_eq!(dir.node_duration, 2.0, "the track keeps its length");
+        dir.skip_to_end();
+        let next = one_node(170, None, vec![]);
+        dir.enter_node(&Conversation::default(), &next, "smuggler", false);
+        assert_eq!(dir.fade.alpha, 0.0);
     }
 
     #[test]

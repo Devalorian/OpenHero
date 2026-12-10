@@ -396,8 +396,20 @@ pub(super) fn drain_hud_commands(
                     .iter()
                     .find(|(id, _)| (*id as u32).max(1) == target_id)
                     .map(|(id, _)| id);
+                // Back to the step the mission was handed out at, with no
+                // task done; its empty first step would show no task.
                 if let Some(id) = full_id {
-                    game.world.quests.set_step(id, 1);
+                    commands.queue(move |world: &mut World| {
+                        world.resource_scope(|world, mut index: Mut<crate::QuestIndex>| {
+                            let Some(missions) = index.missions() else {
+                                return;
+                            };
+                            if let Some(mut game) = world.get_resource_mut::<crate::Game>() {
+                                missions.reset(&mut game.world.quests, id);
+                                crate::story::save_quests(&mut game);
+                            }
+                        });
+                    });
                 }
             }
             ("cmdTrackQuest", Some(qid)) => {

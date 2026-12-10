@@ -1241,6 +1241,7 @@ pub(crate) fn prepare_missions(
     mut game: ResMut<Game>,
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
+    mut settled: Local<bool>,
 ) {
     let (Some(install), Some(catalog)) = (install, catalog) else {
         return;
@@ -1248,15 +1249,43 @@ pub(crate) fn prepare_missions(
     // The install's missions are read on a worker thread, so the area behind
     // the loading screen is not waiting on them.
     index.start(install.0.clone(), catalog.0.clone());
-    if game.world.quests.is_empty()
-        && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
-    {
-        let (log, bad) = sim::quests::Log::from_text(&text);
-        game.world.quests = log;
-        for line in bad {
-            game.log.push(format!("quests.txt: can't read {line:?}"));
+    if game.world.quests.is_empty() {
+        *settled = false;
+        if let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let (log, bad) = sim::quests::Log::from_text(&text);
+            game.world.quests = log;
+            for line in bad {
+                game.log.push(format!("quests.txt: can't read {line:?}"));
+            }
         }
     }
+    // Once per log, as soon as the missions are read: a character's log
+    // saved with missions at their empty first step is mended. Not in a
+    // demo run, whose quest-step setting puts them there on purpose.
+    if *settled || game.world.quests.is_empty() {
+        return;
+    }
+    if viewer_talk::quest_step_override().is_some() {
+        *settled = true;
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    *settled = true;
+    let changed = missions.settle(&mut game.world.quests);
+    if changed.is_empty() {
+        return;
+    }
+    for (quest, step) in &changed {
+        let title = missions.get(*quest).map_or("?", |m| m.label());
+        let line = match step {
+            Some(step) => format!("quest log: {title} was at its empty first step; now step {step}"),
+            None => format!("quest log: {title} was never given (empty first step); taken out"),
+        };
+        info!("{line}");
+    }
+    story::save_quests(&mut game);
 }
 
 /// One death or interaction applied to the player's quest log, with a line

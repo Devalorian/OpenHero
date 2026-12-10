@@ -320,14 +320,8 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
             continue;
         }
         log.take(*q);
-        let mut step = 1;
-        if let Some(m) = missions.get(*q)
-            && is_placeholder(m, 1)
-            && let Some(next) = m.next_step(1)
-        {
-            log.set_step(*q, next);
-            step = next;
-        }
+        let step = missions.get(*q).map_or(1, |m| m.granted_step());
+        log.set_step(*q, step);
         events.push(Event::Granted { quest: *q, step });
     }
     if let Some((q, expression)) = &node.action
@@ -367,16 +361,6 @@ pub fn expression_result(expression: &[u64], current: i64) -> i64 {
         (Some(15), Some(v)) => current - v,
         _ => 1,
     }
-}
-
-/// A step that only stands for "taken": tasks with no line and nothing to
-/// kill or use. Every mission's first step is one.
-fn is_placeholder(m: &crate::quests::Mission, step: i64) -> bool {
-    let tasks = m.tasks_at(step);
-    !tasks.is_empty()
-        && tasks
-            .iter()
-            .all(|t| t.text.is_none() && t.kills.is_empty() && t.talks.is_empty())
 }
 
 /// A conversation sets one quest variable: the quest's id with its top 16

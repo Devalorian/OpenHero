@@ -112,6 +112,9 @@ fn spawners_in_room_with_assets(
             .and_then(|id| objects.get(&id))
             .and_then(|parent| assets.get(&parent.asset).copied());
         let (name, fqn, encounter) = spawner_identity(path, parent_path);
+        if is_event_content(&fqn) {
+            continue;
+        }
         let encounter_instance = encounter.as_ref().and_then(|_| inst.parent());
         out.push(Spawner {
             name,
@@ -125,6 +128,37 @@ fn spawners_in_room_with_assets(
         });
     }
     out
+}
+
+/// Whether a spawner places a limited-time event's people (`enc.event.…`,
+/// `spn.event.…`: Bounty Contract Week's shady characters and armed thugs,
+/// the Gree and Rakghoul events). The server switches those on for the
+/// event's weeks; the client data holds no calendar, so with no event
+/// running they are not placed. Hutta holds 109 such spawners (72 of them
+/// the shady characters, whose armed thugs are hostile), several in the
+/// Poison Pit beside Braden's hideout and on its vendor.
+pub fn is_event_content(fqn: &str) -> bool {
+    fqn.starts_with("enc.event.") || fqn.starts_with("spn.event.")
+}
+
+#[cfg(test)]
+mod event_tests {
+    #[test]
+    fn event_spawners_are_told_apart() {
+        use super::is_event_content;
+        assert!(is_event_content(
+            "enc.event.bounty_hunting.investigation.hutta.enc_hutta_shady_characters"
+        ));
+        assert!(is_event_content(
+            "spn.event.bounty_hunting.kingpins.hut_kingpin_point_of_conflict"
+        ));
+        assert!(!is_event_content(
+            "spn.location.hutta.class.bounty_hunter.multi.braden"
+        ));
+        assert!(!is_event_content(
+            "spn.dynamic_events.hutta.jiguuna_cleanup.droid_console"
+        ));
+    }
 }
 
 fn spawner_kind(path: &str) -> Option<SpawnerKind> {

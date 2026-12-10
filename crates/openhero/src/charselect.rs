@@ -1367,6 +1367,31 @@ pub(crate) fn script(
     let Some(cmd) = steps.get(*step) else { return };
     *step += 1;
     let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+    // `node:N`: lets a conversation play (each wheel takes its first reply)
+    // until it reaches node N, for a shot of that line in tests; gives up
+    // after 300 s.
+    static NODE_SINCE: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+    if verb == "node"
+        && let Ok(want) = arg.trim().parse::<i64>()
+        && let Ok(mut since) = NODE_SINCE.lock()
+    {
+        let started = *since.get_or_insert(now);
+        let talk = game.as_mut().and_then(|g| g.talk.as_mut());
+        if now - started < 300.0 && talk.as_ref().is_none_or(|t| t.walk.at != Some(want)) {
+            if let Some(t) = talk
+                && t.wheel_visible()
+                && t.walk.pick_for(&t.class, t.female, 0)
+            {
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+                t.stop_voice = true;
+            }
+            *step -= 1;
+            *until = now + 0.05;
+            return;
+        }
+        *since = None;
+    }
     eprintln!("character select script: {cmd}");
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
@@ -1577,6 +1602,32 @@ pub(crate) fn script(
             {
                 t.walk.skip_silent_routing(&t.class, t.female);
                 t.selected = 0;
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
+        // `next`: Space in a conversation: the line playing ends, and a
+        // wheel waiting takes its first reply (stories played through in
+        // tests). Nothing happens outside a conversation.
+        "node" => {}
+        "next" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && !t.walk.ended()
+            {
+                if t.walk.is_choice_for(&t.class, t.female) {
+                    if t.wheel_visible() {
+                        t.walk.pick_for(&t.class, t.female, 0);
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                        t.selected = 0;
+                    } else if let Some(director) = t.director.as_mut() {
+                        let _ = director.skip_to_end();
+                    }
+                } else {
+                    t.walk.pick_for(&t.class, t.female, 0);
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                }
                 t.stop_voice = true;
             }
             *until = now + 0.5;

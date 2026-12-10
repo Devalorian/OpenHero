@@ -720,6 +720,13 @@ fn apply_nodes(
     let alignment_before = game.world.quests.alignment();
     for node in nodes {
         for event in story::apply_node(missions, &mut game.world.quests, node) {
+            // A hidden mission (a class's global variables) is never
+            // announced, as it never shows in the log or the tracker.
+            if let Event::Granted { quest, .. } = &event
+                && missions.get(*quest).is_some_and(|m| m.hidden)
+            {
+                continue;
+            }
             let title = |q: u64| {
                 missions
                     .get(q)
