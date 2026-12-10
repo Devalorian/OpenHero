@@ -867,6 +867,8 @@ struct LightingPrefetch {
     decoded: std::collections::HashMap<(u8, String), LightDecode>,
     /// The area's effect lights, read.
     fx_lights: Option<Vec<swtor_world::lighting::FxAreaLight>>,
+    /// Its rooms' lighting zones, read.
+    zones: Option<Result<Vec<swtor_world::lighting::RoomZone>, String>>,
 }
 
 static LIGHTING_PREFETCH: std::sync::Mutex<Option<LightingPrefetch>> =
@@ -877,6 +879,13 @@ fn prefetched_fx_lights(id: &str) -> Option<Vec<swtor_world::lighting::FxAreaLig
     let mut held = LIGHTING_PREFETCH.lock().ok()?;
     let held = held.as_mut().filter(|p| p.area_id == id)?;
     held.fx_lights.take()
+}
+
+/// The area's room lighting zones, when the worker read them for `id`, taken.
+fn prefetched_zones(id: &str) -> Option<Result<Vec<swtor_world::lighting::RoomZone>, String>> {
+    let mut held = LIGHTING_PREFETCH.lock().ok()?;
+    let held = held.as_mut().filter(|p| p.area_id == id)?;
+    held.zones.take()
 }
 
 /// The area's parse, when the worker made it for `id`.
@@ -927,13 +936,11 @@ pub(crate) fn start_lighting_prefetch(
                 swtor_world::lighting::of_area_from(&parsed, profile.as_deref(), None)
                     .into_iter()
                     .collect();
-            if profile.is_none() {
-                wanted.extend(
-                    swtor_world::lighting::room_zones_from(&parsed)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|zone| zone.lighting),
-                );
+            let zones = profile
+                .is_none()
+                .then(|| swtor_world::lighting::room_zones_from(&parsed));
+            if let Some(Ok(read)) = &zones {
+                wanted.extend(read.iter().map(|zone| zone.lighting.clone()));
             }
             let mut decoded = std::collections::HashMap::new();
             for l in &wanted {
@@ -1012,6 +1019,7 @@ pub(crate) fn start_lighting_prefetch(
                     parsed: Some(parsed),
                     decoded,
                     fx_lights,
+                    zones,
                 });
             }
         })
@@ -1087,6 +1095,7 @@ pub(crate) fn load_area_play(
     game.log.push(viewer::area_play_report(&area));
     // The room's own light rig, from the settings text beside its rooms. A
     // room can be tried on its own with `OPENHERO_LIGHT_PROFILE`.
+    let mut marks = Marks::new();
     let profile = std::env::var("OPENHERO_LIGHT_PROFILE").ok();
     let override_arrival = area
         .arrival()
@@ -1111,7 +1120,9 @@ pub(crate) fn load_area_play(
         };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
+    marks.mark("lighting");
     let mut lamps = swtor_world::lighting::lamps_from(&parsed);
+    marks.mark("lamps");
     // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
     // walking between rooms transitions lighting smoothly without hitching.
     let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
@@ -1281,12 +1292,16 @@ pub(crate) fn load_area_play(
         .and_then(|l| l.scrolling.mask_map.as_deref())
         .and_then(|n| load_cloud(n, &mut images));
 
+    marks.mark("area textures");
     // Build per-room lighting zones when no single profile was forced by env.
     let raw_zones = if profile.is_some() {
         vec![]
     } else {
-        swtor_world::lighting::room_zones_from(&parsed).unwrap_or_default()
+        prefetched_zones(&id)
+            .unwrap_or_else(|| swtor_world::lighting::room_zones_from(&parsed))
+            .unwrap_or_default()
     };
+    marks.mark("zones read");
     let mut sky_anchors: std::collections::HashMap<String, Vec3> = Default::default();
     let mut register_sky = |name: &str| {
         let lower = name.to_ascii_lowercase();
@@ -1399,6 +1414,8 @@ pub(crate) fn load_area_play(
         println!("{line}");
         game.log.push(line);
     }
+    marks.mark("zones built");
+    info!("{}", marks.line(&format!("load_area_play({id}) lighting")));
     info!(
         "perf: load_area_play({id}) took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
