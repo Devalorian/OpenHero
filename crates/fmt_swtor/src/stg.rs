@@ -577,8 +577,14 @@ fn mark_kind(name: &str) -> Option<Kind> {
 mod tests {
     #[test]
     fn an_actor_marks_stand_in_spec_gives_its_scale() {
-        assert_eq!(super::actor_spec_scale("bms,0.1,npp.npc.default.bms"), Some(0.1));
-        assert_eq!(super::actor_spec_scale("bfa,0.6,npp.npc.default.bfa"), Some(0.6));
+        assert_eq!(
+            super::actor_spec_scale("bms,0.1,npp.npc.default.bms"),
+            Some(0.1)
+        );
+        assert_eq!(
+            super::actor_spec_scale("bfa,0.6,npp.npc.default.bfa"),
+            Some(0.6)
+        );
         assert_eq!(super::actor_spec_scale("bmn"), None);
         assert_eq!(super::actor_spec_scale("bmn,x,npp"), None);
     }

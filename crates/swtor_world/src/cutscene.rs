@@ -1522,7 +1522,11 @@ impl Director {
     fn holocall_shot(&self) -> Option<(CameraShot, String)> {
         let h = self.holocall.as_ref()?;
         let stage = self.stage(&h.stage)?;
-        let cam = if self.speaker_is_player { "CAM2" } else { "CAM1" };
+        let cam = if self.speaker_is_player {
+            "CAM2"
+        } else {
+            "CAM1"
+        };
         let shot = stage.camera_shot(cam)?;
         Some((shot, format!("{}:{cam}", h.stage)))
     }
@@ -1560,7 +1564,10 @@ impl Director {
                 let pc = stage.actor_pose("PC1");
                 let npc = stage.actor_pose("NPC1");
                 // The player holds their holocom up while the call lasts.
-                let pc_action = stage.stage.actor("PC1").and_then(|m| m.actor_action.clone());
+                let pc_action = stage
+                    .stage
+                    .actor("PC1")
+                    .and_then(|m| m.actor_action.clone());
                 let scale = stage
                     .stage
                     .actor("NPC1")
@@ -1685,9 +1692,9 @@ impl Director {
                     // one (a caller on a holocom stage's `NPC2` is a tenth
                     // of life size), else the role's.
                     if hologram {
-                        let scale = self
-                            .mark_scale(&nm.stage, &nm.mark)
-                            .unwrap_or_else(|| role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale));
+                        let scale = self.mark_scale(&nm.stage, &nm.mark).unwrap_or_else(|| {
+                            role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale)
+                        });
                         if (scale - 1.0).abs() > 1e-3 {
                             events.push(CutsceneEvent::ScaleActor { target, scale });
                         }
@@ -2669,7 +2676,9 @@ mod tests {
                 .contains(&"dl_look_right".to_string())
         );
         assert_eq!(
-            gesture_clip_candidates("holocall.talk_loop").first().map(String::as_str),
+            gesture_clip_candidates("holocall.talk_loop")
+                .first()
+                .map(String::as_str),
             Some("as_holocom_talk_loop")
         );
     }
@@ -3576,11 +3585,7 @@ mod tests {
             None,
         );
         let caller = ActorTarget::CastNpc("npc.tython.derrin_weller".into());
-        dir.stage_personal_holocall(
-            "stg.location.all.holo.personal_holo",
-            stage,
-            caller.clone(),
-        );
+        dir.stage_personal_holocall("stg.location.all.holo.personal_holo", stage, caller.clone());
         // The conversation's own group and camera name another stage: a
         // personal call keeps its own.
         let cnv = Conversation {
@@ -3623,7 +3628,10 @@ mod tests {
             _ => None,
         });
         let pose = placed.expect("the caller stands on NPC1");
-        assert!((pose.position[1] - 1.5).abs() < 1e-3, "NPC1 is 1.5 m up: {pose:?}");
+        assert!(
+            (pose.position[1] - 1.5).abs() < 1e-3,
+            "NPC1 is 1.5 m up: {pose:?}"
+        );
         assert!(events.iter().any(|e| matches!(e,
             CutsceneEvent::HologramMode { target, enabled: true, .. } if *target == caller)));
         assert!(events.iter().any(|e| matches!(e,
@@ -3634,12 +3642,18 @@ mod tests {
             CutsceneEvent::Camera { label, .. } => Some(label.clone()),
             _ => None,
         });
-        assert_eq!(label.as_deref(), Some("stg.location.all.holo.personal_holo:CAM1"));
+        assert_eq!(
+            label.as_deref(),
+            Some("stg.location.all.holo.personal_holo:CAM1")
+        );
         assert_eq!(
             personal_holo_stage("bfa"),
             "stg.location.all.holo.personal_holo_bfa"
         );
-        assert_eq!(personal_holo_stage("bmn"), "stg.location.all.holo.personal_holo");
+        assert_eq!(
+            personal_holo_stage("bmn"),
+            "stg.location.all.holo.personal_holo"
+        );
     }
 
     #[test]
@@ -3698,21 +3712,35 @@ mod tests {
         };
         let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
         let caller = ActorTarget::CastNpc("npc.benor_unaw".into());
-        let place = events
-            .iter()
-            .position(|e| matches!(e, CutsceneEvent::PlaceActor { target, .. } if *target == caller));
+        let place = events.iter().position(
+            |e| matches!(e, CutsceneEvent::PlaceActor { target, .. } if *target == caller),
+        );
         let size = events.iter().position(|e| {
             matches!(e, CutsceneEvent::ScaleActor { target, scale }
                 if *target == caller && (*scale - 0.1).abs() < 1e-4)
         });
-        assert!(place.is_some() && size > place, "placed, then a tenth size: {events:?}");
         assert!(
-            !events.iter().any(|e| matches!(e,
-                CutsceneEvent::ScaleActor { target: ActorTarget::PrimaryNpc, .. })),
+            place.is_some() && size > place,
+            "placed, then a tenth size: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                CutsceneEvent::ScaleActor {
+                    target: ActorTarget::PrimaryNpc,
+                    ..
+                }
+            )),
             "the one holding the holocom stays life size"
         );
-        assert!(events.iter().any(|e| matches!(e,
-            CutsceneEvent::HologramMode { target: ActorTarget::PrimaryNpc, enabled: false, .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HologramMode {
+                target: ActorTarget::PrimaryNpc,
+                enabled: false,
+                ..
+            }
+        )));
     }
 
     fn plain_director(primary: Option<&str>) -> Director {
