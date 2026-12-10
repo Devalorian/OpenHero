@@ -2034,6 +2034,56 @@ pub(crate) fn reveal_area(
     }
 }
 
+/// What the area's placements and parts let the player walk on: every
+/// placement but skybox rooms (`is_sky` takes a lower-case room name),
+/// non-blocking placeables, design helpers, phase barriers, and purely
+/// translucent meshes.
+pub(crate) fn walk_collision(
+    placed: &[viewer::model::Placed],
+    parts: &[swtor_world::areas::PlacedPart],
+    is_sky: &dyn Fn(&str) -> bool,
+) -> viewer::collision::Collision {
+    let mut has_any_part = vec![false; placed.len()];
+    let mut has_solid_part = vec![false; placed.len()];
+    for part in parts {
+        has_any_part[part.placement] = true;
+        if part.occluder.is_some() {
+            has_solid_part[part.placement] = true;
+        }
+    }
+    let walkable: Vec<&viewer::model::Placed> = placed
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !is_sky(&p.room.to_ascii_lowercase()))
+        .filter(|(_, p)| swtor_world::placeables::blocks_walking(p))
+        .filter(|(idx, p)| {
+            // Exclude level-designer blocking volumes (such as story
+            // phase doorway blockers under `art/static/designblockout`)
+            // and phase/barrier meshes so the player can freely explore
+            // out of instanced spawn rooms.
+            if swtor_world::areas::design_helper(&p.path)
+                || swtor_world::areas::fade_portal(&p.path)
+            {
+                return false;
+            }
+            let lower = p.path.to_ascii_lowercase();
+            if lower.contains("phase")
+                || lower.contains("barrier")
+                || lower.contains("forcefield")
+                || lower.contains("blocker")
+                || lower.contains("story_gate")
+            {
+                return false;
+            }
+            // Let players walk through purely translucent meshes such
+            // as energy curtains and phase walls.
+            !has_any_part[*idx] || has_solid_part[*idx]
+        })
+        .map(|(_, p)| p)
+        .collect();
+    viewer::collision::Collision::from_placed_refs(&walkable)
+}
+
 /// and placed as the game places them, with each placement's rotation.
 // Bevy system parameters are resources, not one argument list.
 #[allow(clippy::too_many_arguments)]
@@ -2271,54 +2321,30 @@ pub(crate) fn show_area(
                 .map(str::to_ascii_lowercase);
             // Compute drawable parts first so we know which placed models are
             // purely translucent (such as phase-gate forcefields and energy
-            // barriers) and should not block walking.
+            // barriers) and should not block walking. The loading screen's
+            // worker made both when it read the same placements.
             let parts_started = std::time::Instant::now();
-            let parts = viewer::model::placed_parts(&*install, &placed);
+            let worker_walk = prepared.as_mut().and_then(|g| g.walk.take()).filter(|w| {
+                w.placed == placed.len()
+                    && w.sky.len() == sky_anchors.len()
+                    && w.sky.iter().all(|room| sky_anchors.contains_key(room))
+            });
+            let (parts, made_collision) = match worker_walk {
+                Some(made) => (made.parts, Some((made.collision, made.with_terrain))),
+                None => (viewer::model::placed_parts(&*install, &placed), None),
+            };
             marks.mark("area models and parts");
             let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0;
-            let mut has_any_part = vec![false; placed.len()];
-            let mut has_solid_part = vec![false; placed.len()];
-            for part in &parts {
-                has_any_part[part.placement] = true;
-                if part.occluder.is_some() {
-                    has_solid_part[part.placement] = true;
-                }
-            }
             let coll_started = std::time::Instant::now();
-            // Exclude skybox rooms, non-blocking placeables, phase barriers,
-            // and purely translucent meshes from walkable collision geometry.
-            let walkable: Vec<&viewer::model::Placed> = placed
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
-                .filter(|(_, p)| swtor_world::placeables::blocks_walking(p))
-                .filter(|(idx, p)| {
-                    // Exclude level-designer blocking volumes (such as story
-                    // phase doorway blockers under `art/static/designblockout`)
-                    // and phase/barrier meshes so the player can freely explore
-                    // out of instanced spawn rooms.
-                    if swtor_world::areas::design_helper(&p.path)
-                        || swtor_world::areas::fade_portal(&p.path)
-                    {
-                        return false;
-                    }
-                    let lower = p.path.to_ascii_lowercase();
-                    if lower.contains("phase")
-                        || lower.contains("barrier")
-                        || lower.contains("forcefield")
-                        || lower.contains("blocker")
-                        || lower.contains("story_gate")
-                    {
-                        return false;
-                    }
-                    // Let players walk through purely translucent meshes such
-                    // as energy curtains and phase walls.
-                    !has_any_part[*idx] || has_solid_part[*idx]
-                })
-                .map(|(_, p)| p)
-                .collect();
+            let (collision, terrain_collided) = match made_collision {
+                Some(made) => made,
+                None => (
+                    walk_collision(&placed, &parts, &|room| sky_anchors.contains_key(room)),
+                    false,
+                ),
+            };
             let mut walk = Walk {
-                collision: viewer::collision::Collision::from_placed_refs(&walkable),
+                collision,
                 ..Default::default()
             };
             marks.mark("collision");
@@ -2339,7 +2365,9 @@ pub(crate) fn show_area(
                 && !terrain_tiles.is_empty()
             {
                 let terrain_started = std::time::Instant::now();
-                walk.collision.add_terrain_tiles(&terrain_tiles);
+                if !terrain_collided {
+                    walk.collision.add_terrain_tiles(&terrain_tiles);
+                }
                 marks.mark("terrain colliders");
                 // Decoded on the loading screen's worker when it got there.
                 let pixels = prepared.as_mut().and_then(|g| g.terrain_pixels.take());
