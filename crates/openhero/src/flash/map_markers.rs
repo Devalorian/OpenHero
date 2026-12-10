@@ -384,7 +384,6 @@ pub(crate) fn npc_markers(live: &Live<'_>) -> Vec<MapMarker> {
     out
 }
 
-
 /// A note's id as the HUD keeps it (a number it can hold exactly).
 pub(super) fn note_id(id: u64) -> u32 {
     (id & 0x0fff_ffff) as u32 + 1

@@ -1084,11 +1084,13 @@ pub fn film(
             };
             let director_ms = director_started.elapsed().as_secs_f64() * 1000.0;
             if director_ms > 20.0 {
-                info!("perf: cutscene director for {} read in {director_ms:.0} ms", t.name);
+                info!(
+                    "perf: cutscene director for {} read in {director_ms:.0} ms",
+                    t.name
+                );
             }
             let msg = format!(
                 "cutscene {}: {} stage(s) ready, primary NPC {}",
-
                 t.name,
                 director.stages.len(),
                 primary_npc

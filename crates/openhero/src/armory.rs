@@ -1090,7 +1090,6 @@ fn build_area_geometry(
         stages: Some(stages),
         terrain_built,
     }
-
 }
 
 pub(crate) fn finish_area_geometry(
@@ -1394,10 +1393,9 @@ pub(crate) fn start_arm_build(
     let discipline = game.menu.gameplay.discipline_key().to_string();
     let level = game.player_level;
     info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
-    commands.insert_resource(ArmBuild(
-        bevy::tasks::AsyncComputeTaskPool::get()
-            .spawn(async move { prepare_arm(install, catalog, loadout, discipline, Some(level)) }),
-    ));
+    commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
+        async move { prepare_arm(install, catalog, loadout, discipline, Some(level)) },
+    )));
 }
 
 /// Hands [`ArmBuild`]'s answer to [`arm`].
@@ -1454,7 +1452,6 @@ pub(crate) fn arm(
             let loadout = game.menu.gameplay.loadout;
             let discipline = game.menu.gameplay.discipline_key().to_string();
             prepare_arm(install, catalog, loadout, discipline, None)
-
         }
     };
     let ArmPrep {
