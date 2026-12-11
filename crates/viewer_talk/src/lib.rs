@@ -95,7 +95,10 @@ pub fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Optio
 
 /// Each node's spoken line and optional short dialogue wheel paraphrase from
 /// the install's string tables. Real text is returned only when `show_text`
-/// is true; otherwise a stand-in gives the line's number and length.
+/// is true; otherwise a stand-in gives the line's number and length. A line
+/// whose spoken string is empty (the player's unspoken replies, which carry
+/// only their wheel paraphrase) or that the install lacks gets no spoken
+/// entry: it says nothing ([`viewer::talk::Walk::mute`]).
 pub fn node_lines(
     install: &tor_vfs::Install,
     c: &fmt_swtor::cnv::Conversation,
@@ -140,7 +143,9 @@ pub fn node_lines(
                     } else {
                         format!("(line {id}, {} characters)", spoken.chars().count())
                     };
-                    spoken_out.insert(n.id, shown);
+                    if !spoken.trim().is_empty() {
+                        spoken_out.insert(n.id, shown);
+                    }
                     if let Some(short) = paraphrase.as_deref() {
                         let shown_short = if show_text {
                             short.to_string()
@@ -150,13 +155,9 @@ pub fn node_lines(
                         wheel_out.insert(n.id, shown_short);
                     }
                 }
-                None => {
-                    spoken_out.insert(n.id, format!("(line {id}: not in its table)"));
-                }
+                None => {}
             },
-            _ => {
-                spoken_out.insert(n.id, format!("(line {id}: table not in the install)"));
-            }
+            _ => {}
         }
     }
     (spoken_out, wheel_out)
@@ -449,6 +450,12 @@ pub fn open_conversation_with(
                 }
             };
             let mut walk = viewer::talk::Walk::new(c.clone(), id);
+            walk.mute = c
+                .nodes
+                .iter()
+                .filter(|n| n.line.is_some() && !lines.contains_key(&n.id))
+                .map(|n| n.id)
+                .collect();
             walk.know(&game.world.quests);
             walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
@@ -590,7 +597,7 @@ pub fn speak(
         ..VoiceState::default()
     };
     t.unvoiced = 0.0;
-    if node.line.is_none() {
+    if !t.walk.says_something(node) {
         return;
     }
     let Some(bank) = &t.bank else { return };
@@ -1424,7 +1431,8 @@ pub fn film(
                 // done when its voice ends, or after a short reading pause
                 // when the install has no audio for it.
                 let mut line_done = director.node_finished();
-                if director.node_duration <= 0.0 && node.line.is_some() {
+                let says = t.walk.says_something(&node);
+                if director.node_duration <= 0.0 && says {
                     if t.voice.finished == Some(node.id) {
                         line_done = true;
                     } else if !t.voice.playing {
@@ -1433,7 +1441,7 @@ pub fn film(
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
                 } else if line_done
-                    && node.line.is_some()
+                    && says
                     && voice_holds_line(
                         &t.voice,
                         node.id,
@@ -1490,7 +1498,11 @@ pub fn film(
         // after the reading pause when it has none), then the walk moves on,
         // past the last line to the end of the conversation.
         if t.director.is_none()
-            && let Some(node_id) = t.walk.node().filter(|n| n.line.is_some()).map(|n| n.id)
+            && let Some(node_id) = t
+                .walk
+                .node()
+                .filter(|n| t.walk.says_something(n))
+                .map(|n| n.id)
             && !t.walk.is_choice_for(&t.class, t.female)
         {
             let done = if t.voice.finished == Some(node_id) {

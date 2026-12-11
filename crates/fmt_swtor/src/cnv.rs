@@ -158,6 +158,15 @@ pub const NODE_ID: u64 = 0x4000_0000_24c9_78e5;
 pub const NEXT: u64 = 0x4000_0000_24c9_78b9;
 /// Who speaks: a game object reference.
 pub const SPEAKER: u64 = 0x4000_000b_ada8_873c;
+/// The conversation's own speaker, on its root object: the NPC whose
+/// lines carry no speaker of their own.
+pub const DEFAULT_SPEAKER: u64 = 0x4000_000b_ada8_873b;
+/// The node is the player's (a reply, spoken or not).
+pub const PLAYER_NODE: u64 = 0x4000_0000_259e_02f8;
+/// The node is empty: nothing is said or shown for it, playback goes on to
+/// what follows without a prompt (a player node so marked is passed through,
+/// not offered on the wheel).
+pub const EMPTY_NODE: u64 = 0x4000_0000_27bb_9cbb;
 /// The voice bank (`.acb` name) and the sound within it.
 pub const VOICE_BANK: u64 = 0x4000_0004_7332_dbd7;
 pub const SOUND: u64 = 0x4000_0004_7332_dbd6;
@@ -668,6 +677,10 @@ pub struct Node {
     pub id: i64,
     pub next: Vec<i64>,
     pub speaker: Option<u64>,
+    /// Whether the node is the player's ([`PLAYER_NODE`]).
+    pub player: bool,
+    /// Whether the node is an empty one ([`EMPTY_NODE`]).
+    pub empty: bool,
     /// Who the line is directed to (on player lines and reactions).
     pub listener: Option<u64>,
     pub voice_bank: Option<String>,
@@ -806,6 +819,8 @@ pub struct Conversation {
     pub stage_groups: Vec<StageGroup>,
     /// Camera instructions outside the nodes.
     pub camera: Vec<CameraAction>,
+    /// The conversation's own speaker ([`DEFAULT_SPEAKER`]).
+    pub default_speaker: Option<u64>,
 }
 
 impl Conversation {
@@ -1519,6 +1534,8 @@ fn node(fields: &[Field]) -> Option<Node> {
             Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
             _ => None,
         },
+        player: matches!(get(fields, PLAYER_NODE), Some(Value::Bool(true))),
+        empty: matches!(get(fields, EMPTY_NODE), Some(Value::Bool(true))),
         listener: match get(fields, LISTENER) {
             Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
             _ => None,
@@ -1608,6 +1625,13 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         Some(Value::Object(f)) => ints(get(f, NEXT)),
         _ => vec![],
     };
+    let default_speaker = match get(&fields.fields, ROOT) {
+        Some(Value::Object(f)) => match get(f, DEFAULT_SPEAKER) {
+            Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
+            _ => None,
+        },
+        _ => None,
+    };
     let stages: Vec<String> = match get(&fields.fields, STAGES) {
         Some(Value::List(items)) => items
             .iter()
@@ -1664,6 +1688,7 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         cast,
         stage_groups,
         camera,
+        default_speaker,
     })
 }
 
