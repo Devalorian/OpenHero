@@ -1934,8 +1934,10 @@ pub fn surface(files: &dyn Files, name: &str) -> Option<Surface> {
 pub struct Flags {
     /// `Visibility` is `Hidden`: never drawn.
     pub hidden: bool,
-    /// `PolyType` is `Collide` or `Walk`: walking meets it. A material the
-    /// file does not name, or that cannot be read, collides.
+    /// `PolyType` is anything but `Ignore`: walking and the camera meet it.
+    /// (`None` is left solid: speeder vans and crates carry it, and nothing
+    /// shows the game walks through those.) A material the file does not
+    /// name, or that cannot be read, collides.
     pub collides: bool,
 }
 
@@ -1946,8 +1948,7 @@ pub fn flags(files: &dyn Files, name: &str) -> Option<Flags> {
     let material = Material::read(std::str::from_utf8(&bytes).ok()?).ok()?;
     Some(Flags {
         hidden: material.hidden,
-        collides: !(material.poly_type.eq_ignore_ascii_case("ignore")
-            || material.poly_type.eq_ignore_ascii_case("none")),
+        collides: !material.poly_type.eq_ignore_ascii_case("ignore"),
     })
 }
 

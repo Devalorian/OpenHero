@@ -329,7 +329,7 @@ pub struct Material {
     pub alpha_test: f32,
     pub two_sided: bool,
     /// `PolyType`: what the surface does to walking. `Collide` blocks,
-    /// `Walk` is a floor, `Ignore` and `None` are passed through. Empty when
+    /// `Walk` is a floor, `Ignore` is passed through. Empty when
     /// the file names none.
     pub poly_type: String,
     /// `Visibility` is `Hidden`: the surface is never drawn (portal cards,

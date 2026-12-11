@@ -301,7 +301,12 @@ fn swtor_evaluate_local_lights(
         );
     }
 
-    return total;
+    // A room whose placed fill lamps all reach the same floor (the Jedi
+    // Temple's atrium holds nineteen, each meant as a soft fill) is not lit by
+    // their plain sum: past six lamps on one pixel their share is scaled so
+    // the sum stays that of six. [verify] against the game's own lamp cap.
+    let lamps_here = ranges.first_reflection_probe_index_offset - ranges.first_point_light_index_offset;
+    return total * min(1.0, 6.0 / f32(max(lamps_here, 1u)));
 }
 
 /// Fetches directional shadow visibility and smoothly fades it to `1.0` over

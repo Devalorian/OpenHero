@@ -754,8 +754,7 @@ impl Collision {
     }
 
     /// The same, leaving out every face whose material is named in
-    /// `passable` (a `PolyType` of `Ignore` or `None`: the game walks
-    /// through those surfaces).
+    /// `passable` (a `PolyType` of `Ignore`: portal cards, leaves).
     pub fn from_placed_refs_skipping(
         placed: &[&Placed],
         passable: &std::collections::HashSet<String>,

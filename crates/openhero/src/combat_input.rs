@@ -2163,6 +2163,9 @@ pub(crate) fn step(
                     walk.jump();
                 }
                 walk.step_with_cast_state(delta, time.delta_secs(), casting_or_channeling);
+                if std::env::var_os("OPENHERO_WALK_LOG").is_some() && delta.length() > 0.0001 {
+                    info!("walklog sim {here:?} feet {:?} delta {delta:?}", walk.motion.feet);
+                }
                 if walk.motion.unstuck_triggered {
                     walk.motion.velocity_y = 0.0;
                     walk.motion.velocity_xz = [0.0, 0.0];

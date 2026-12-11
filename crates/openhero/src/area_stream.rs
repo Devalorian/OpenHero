@@ -2183,8 +2183,8 @@ pub(crate) fn walk_collision(
         })
         .map(|(_, p)| p)
         .collect();
-    // Surfaces whose material is `PolyType` Ignore or None (door portal
-    // cards, prop shells, leaves) are walked through, as the game does.
+    // Surfaces whose material is `PolyType` Ignore (door portal cards,
+    // leaves, no-collision prop shells) are walked through, as the game does.
     let mut passable: std::collections::HashSet<String> = Default::default();
     let mut seen: std::collections::HashSet<*const fmt_swtor::gr2::Model> = Default::default();
     let mut known: std::collections::HashMap<&str, bool> = Default::default();
