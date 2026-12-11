@@ -846,6 +846,7 @@ fn run(
     let mut global_scale: Option<f64> = None;
     let mut dock_state = crate::PrefsDockState::default();
     let mut input_to_draw = Duration::ZERO;
+    let mut probe_at = Instant::now();
     loop {
         let mut discrete_event = false;
         let mut any_command = false;
@@ -1064,6 +1065,18 @@ fn run(
             let dt = elapsed.min(Duration::from_millis(250));
             last_tick = now;
             hud.tick(dt);
+            // `OPENHERO_HUD_PROBE=path|name;…`: each named ActionScript
+            // value, logged once a second (debugging the movie's state).
+            if let Ok(spec) = std::env::var("OPENHERO_HUD_PROBE")
+                && probe_at.elapsed() >= Duration::from_secs(1)
+            {
+                probe_at = Instant::now();
+                for item in spec.split(';') {
+                    if let Some((path, name)) = item.split_once('|') {
+                        eprintln!("hud probe: {path}.{name} = {:?}", hud.get(path, name));
+                    }
+                }
+            }
             if hud.stage() == Stage::Ready {
                 if let Some(cfg) = pending_menubar.take()
                     && !hud.apply_menubar(&cfg)
@@ -1129,9 +1142,9 @@ fn run(
                             true,
                         )
                     }),
-                    None => hud
-                        .render_to_gpu()
-                        .map(|(width, height, texture, view)| (width, height, texture, view, false)),
+                    None => hud.render_to_gpu().map(|(width, height, texture, view)| {
+                        (width, height, texture, view, false)
+                    }),
                 };
                 if let Some((width, height, texture, view, in_image)) = drawn {
                     let drawn_at = Instant::now();

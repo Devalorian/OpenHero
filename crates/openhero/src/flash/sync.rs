@@ -363,7 +363,16 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
             );
         }
         if let Some(c) = &unit.cast {
-            let left_ms = (c.ends - clock.0).max(0) as u64;
+            let left_ms = (c.ends - clock.0).clamp(0, c.length.max(0)) as u64;
+            // The movie's cast data (`CharacterData.onCastTick`) counts a
+            // cast's time up from what it is given to its length, and a
+            // channel's down to 0: a cast gets the time it has run, not the
+            // time it has left (given that, its bar ended at once).
+            let shown_ms = if c.channel {
+                left_ms
+            } else {
+                (c.length.max(0) as u64).saturating_sub(left_ms)
+            };
             thread.set_cast_timer(
                 id as u32,
                 Some(flash_hud::game::Timer {
@@ -379,7 +388,7 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
                     Value::String(c.name.clone()),
                     Value::String(c.icon.clone()),
                     n(c.length as f64 / 1000.0),
-                    n(left_ms as f64 / 1000.0),
+                    n(shown_ms as f64 / 1000.0),
                     Value::Bool(c.channel),
                 ],
             );

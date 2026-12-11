@@ -563,3 +563,199 @@ fn dump_clik_button_layout() {
         }
     }
 }
+
+/// Starts a 5.5 s cast on the player's frame and prints every clip whose
+/// name has `castbar`/`CastBar` in it with its visibility, the chain of its
+/// parents' visibility, and where it sits; saves a picture to
+/// `OPENHERO_CAST_PNG` (default `cast_check.png`).
+#[test]
+#[ignore]
+fn dump_player_cast_bar() {
+    use ruffle_core::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
+    let root = tor_vfs::Install::find().expect("no SWTOR install found");
+    let install = tor_vfs::Install::open(&root).unwrap();
+    let mut hud = FlashHud::new(install, 1280, 720).unwrap();
+    let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+    let mut seen = false;
+    for i in 0..360 {
+        hud.tick(dt);
+        let w = "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_playerCastBar";
+        let mc = hud.get(w, "m_movieClip");
+        let here = mc.as_deref().is_some_and(|v| v.contains("resolves"));
+        if here != seen || (i % 60 == 0) {
+            println!(
+                "TICK {i}: mc={mc:?} parent={:?} pdepthvar={:?} main={:?} ctl1={:?}",
+                hud.get(&format!("{w}.m_movieClip._parent"), "_name"),
+                hud.get(&format!("{w}.m_movieClip"), "_visible"),
+                hud.get(w, "m_mainDepth"),
+                hud.get(&format!("{w}.m_movieClip._parent._parent"), "_name"),
+            );
+            for prop in ["_visible", "_x", "_y", "_alpha", "_xscale", "_target"] {
+                println!(
+                    "   parent.{prop} = {:?}",
+                    hud.get(&format!("{w}.m_movieClip._parent"), prop)
+                );
+            }
+            seen = here;
+        }
+    }
+    hud.invoke_function("setPlayerId", vec![Value::Number(1.0)]);
+    hud.invoke(
+        "setCharacterName",
+        vec![Value::Number(1.0), Value::String("Hero".into())],
+    );
+    for _ in 0..10 {
+        hud.tick(dt);
+    }
+    hud.invoke(
+        "setCharacterCast",
+        vec![
+            Value::Number(1.0),
+            Value::Number(999_001.0),
+            Value::String("Dynamic Signal Jammer".into()),
+            Value::String(String::new()),
+            Value::Number(5.5),
+            Value::Number(0.0),
+            Value::Bool(false),
+        ],
+    );
+    // In real time, as the game's HUD thread ticks.
+    let cd = "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_playerCastBar.m_characterData";
+    for k in 0..30 {
+        std::thread::sleep(dt);
+        hud.tick(dt);
+        if k < 4 || k % 10 == 0 {
+            println!(
+                "RT {k}: remaining={:?} casting={:?} prev={:?}",
+                hud.get(cd, "m_castTimeRemaining"),
+                hud.get(cd, "m_castingID"),
+                hud.get(
+                    "_global.as.Event.OnTickCallBackManager.m_onTickCallBackManager",
+                    "m_previousTime"
+                )
+            );
+        }
+    }
+    let mut p = hud.player.lock().unwrap();
+    p.mutate_with_update_context(|ctx| {
+        fn walk<'gc>(d: DisplayObject<'gc>, chain: &str) {
+            let name = d.name().map(|n| n.to_string()).unwrap_or_default();
+            let here = format!(
+                "{chain}/{name}{}",
+                if d.visible() { "" } else { "(hidden)" }
+            );
+            if name.to_ascii_lowercase().contains("castbar") {
+                let m = d.local_to_global_matrix();
+                println!(
+                    "{here} alpha={:.2} at=({:.0},{:.0})",
+                    d.alpha(),
+                    m.tx.to_pixels(),
+                    m.ty.to_pixels()
+                );
+            }
+            if let Some(c) = d.as_container() {
+                for ch in c.iter_render_list() {
+                    walk(ch, &here);
+                }
+            }
+        }
+        walk(ctx.stage.into(), "");
+        // Every child of the root with its depth.
+        if let Some(root) = ctx.stage.root_clip()
+            && let Some(c) = root.as_container()
+        {
+            for ch in c.iter_render_list() {
+                println!(
+                    "ROOT {} depth={} vis={}",
+                    ch.name().map(|n| n.to_string()).unwrap_or_default(),
+                    ch.depth(),
+                    ch.visible()
+                );
+            }
+        }
+    });
+    drop(p);
+    let m = "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance";
+    for (path, name) in [
+        (m, "m_playerCastBar"),
+        (m, "m_castBarsMap"),
+        (m, "m_targetCastBar"),
+        (
+            "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_castBarsMap",
+            "0",
+        ),
+        (
+            "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_castBarsMap",
+            "1",
+        ),
+    ] {
+        println!("AS {path}.{name} = {:?}", hud.get(path, name));
+    }
+    for bar in ["m_playerCastBar", "m_targetCastBar"] {
+        let path = format!("{m}.{bar}");
+        for name in [
+            "m_Id",
+            "m_isShown",
+            "m_loaded",
+            "m_loading",
+            "m_visible",
+            "m_enabled",
+            "m_characterData",
+            "m_movieClip",
+            "m_filterTypes",
+            "m_depth",
+            "m_depthContainerID",
+            "m_windowDepth",
+            "m_layerDepth",
+            "m_mainDepth",
+        ] {
+            println!("AS {bar}.{name} = {:?}", hud.get(&path, name));
+        }
+    }
+    for (path, names) in [
+        (
+            "_level0.CastBarContainer0",
+            &[
+                "_visible", "_x", "_y", "_alpha", "_parent", "_name", "_width",
+            ][..],
+        ),
+        (
+            "_level0.CastBarContainer0.CastBarContainer",
+            &["_visible", "_x", "_y", "_alpha"][..],
+        ),
+        (
+            "_level0.CastBarContainer0.CastBarContainer.mc_castBar",
+            &["_visible", "_alpha", "_x", "_y"][..],
+        ),
+        (
+            "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_playerCastBar.m_characterData",
+            &[
+                "m_castingID",
+                "m_castTime",
+                "m_castTimeRemaining",
+                "m_id",
+                "m_castName",
+            ][..],
+        ),
+        (
+            "_global.as.UI.Managers.CharacterDataManager.m_characterDataManagerInstance.m_playerCastBar.m_castBar",
+            &[
+                "m_castingID",
+                "m_castTime",
+                "m_castTimeRemaining",
+                "m_isChannelled",
+                "visible",
+                "m_castName",
+            ][..],
+        ),
+    ] {
+        for name in names {
+            println!("AS {path}.{name} = {:?}", hud.get(path, name));
+        }
+    }
+    if let Some((w, h, rgba)) = hud.render() {
+        let out = std::env::var("OPENHERO_CAST_PNG").unwrap_or_else(|_| "cast_check.png".into());
+        let _ = image::save_buffer(&out, &rgba, w, h, image::ColorType::Rgba8);
+        println!("SAVED {out} ({w}x{h})");
+    }
+}
