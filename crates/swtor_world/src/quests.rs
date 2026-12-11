@@ -127,6 +127,9 @@ pub struct Mission {
     pub steps: Vec<MissionStep>,
     /// Every variable the quest declares, by id, with its name.
     pub variables: Vec<(u64, String)>,
+    /// The variables that start at a value, by id, with the value
+    /// ([`fmt_swtor::qst::Quest::defaults`]): its constants.
+    pub defaults: Vec<(u64, i64)>,
     /// The areas its tasks point the player to, first first.
     pub areas: Vec<u64>,
     /// Its difficulty (`qstDifficulty`: 4 is normal), which scales its
@@ -146,6 +149,14 @@ impl Mission {
             .as_deref()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(&self.name)
+    }
+
+    /// The value variable `id` starts at, if it is given one.
+    pub fn starting_value(&self, id: u64) -> Option<i64> {
+        self.defaults
+            .iter()
+            .find(|(v, _)| *v == id)
+            .map(|(_, value)| *value)
     }
 
     pub fn step(&self, number: i64) -> Option<&MissionStep> {
@@ -1239,6 +1250,7 @@ impl Missions {
             hidden: quest.hidden,
             steps,
             variables: quest.variables,
+            defaults: quest.defaults,
             areas: quest.areas,
             difficulty: quest.difficulty,
             credits_row: quest.credits,

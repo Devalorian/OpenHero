@@ -126,6 +126,12 @@ pub const VARIABLE_LISTS: [u64; 6] = [
     0x4000_0007_ad64_005b,
 ];
 pub const VARIABLE_ID: u64 = 0x4000_0034_b21e_56a4;
+/// A variable's starting value, which it holds until something sets it
+/// (stored as an id-typed number). The Consular's hologram quest declares
+/// `const_northeast` 1, `const_northwest` 2, `const_southeast` 3 and
+/// `const_southwest` 4, which its masters' talks compare
+/// `most_recently_used_holo` against.
+pub const VARIABLE_DEFAULT: u64 = 0x4000_004e_3b39_9738;
 /// An area a task points the player to (a map location's area id), found
 /// anywhere inside the quest's tasks. "Take a Speeder to the Gnarls" names
 /// Tython's.
@@ -243,6 +249,9 @@ pub struct Quest {
     pub branches: Vec<Branch>,
     /// Every variable the quest declares: its id and name.
     pub variables: Vec<(u64, String)>,
+    /// The variables that start at a value ([`VARIABLE_DEFAULT`]): id and
+    /// value.
+    pub defaults: Vec<(u64, i64)>,
     /// The areas its tasks point to, first seen first, without repeats.
     pub areas: Vec<u64>,
     /// Its prerequisite ([`PREREQUISITE`]), as compiled tokens.
@@ -276,6 +285,14 @@ impl Quest {
             .iter()
             .find(|(id, _)| *id == variable)
             .map(|(_, name)| name.as_str())
+    }
+
+    /// The value a variable starts at, if the quest gives it one.
+    pub fn default_of(&self, variable: u64) -> Option<i64> {
+        self.defaults
+            .iter()
+            .find(|(id, _)| *id == variable)
+            .map(|(_, v)| *v)
     }
 
     /// Whether any task of the quest carries `state`.
@@ -501,6 +518,18 @@ pub fn read(fields: &Fields) -> Option<Quest> {
             .iter()
             .flat_map(|list| objects(get(&fields.fields, *list)))
             .filter_map(|v| Some((ref_id(get(v, VARIABLE_ID))?, text(get(v, TASK_VARIABLE))?)))
+            .collect(),
+        defaults: VARIABLE_LISTS
+            .iter()
+            .flat_map(|list| objects(get(&fields.fields, *list)))
+            .filter_map(|v| {
+                let value = match get(v, VARIABLE_DEFAULT)? {
+                    Value::Ref(n) | Value::Ref2(n) => *n as i64,
+                    Value::Int(n) => *n,
+                    _ => return None,
+                };
+                Some((ref_id(get(v, VARIABLE_ID))?, value))
+            })
             .collect(),
         prerequisite: match get(&fields.fields, PREREQUISITE) {
             Some(Value::List(items)) => items

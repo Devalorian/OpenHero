@@ -40,6 +40,7 @@ pub fn start(
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
             .or_else(|| quest_term(r, quests, log, 0))
+            .or_else(|| starting_value(r, quests))
     };
     c.start_with(
         &|q| match log.progress(q)? {
@@ -80,6 +81,7 @@ pub fn offers(
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
             .or_else(|| quest_term(r, quests, log, 0))
+            .or_else(|| starting_value(r, quests))
     };
     // A variable this conversation sets but the character hasn't is 0, as
     // in `Conversation::start_with`.
@@ -180,6 +182,14 @@ pub fn quest_term(
     })
 }
 
+/// The value a quest variable starts at, as its quest in `quests`
+/// declares it ([`fmt_swtor::qst::Quest::defaults`]).
+pub fn starting_value(variable: u64, quests: &HashMap<u64, Quest>) -> Option<i64> {
+    quests
+        .get(&quest_of_variable(variable))?
+        .default_of(variable)
+}
+
 /// The quest a quest variable belongs to: the variable's id is the quest's
 /// without its top 16 bits, shifted up 16, plus the variable's number.
 pub fn quest_of_variable(variable: u64) -> u64 {
@@ -200,6 +210,12 @@ pub struct Walk {
     /// the saved ones it started with ([`Walk::know`]) and what the nodes it
     /// has entered set since. Branches are weighed against them.
     pub known: HashMap<u64, i64>,
+    /// The starting values ([`fmt_swtor::qst::Quest::defaults`]) of the
+    /// variables its conditions read: what one holds while the character
+    /// hasn't set it. A quest's constants are never set (the Consular's
+    /// hologram talks branch on `most_recently_used_holo` equalling
+    /// `const_northeast` 1 to `const_southwest` 4).
+    pub starting: HashMap<u64, i64>,
     /// Nodes whose line says nothing: the string is empty (the player's
     /// unspoken replies, "Goodbye." or "[Attack]" on the wheel, whose only
     /// text is the wheel's paraphrase) or the install lacks it. Nothing is
@@ -242,32 +258,62 @@ impl Walk {
             at: Some(start),
             entered: vec![start],
             known: HashMap::new(),
+            starting: HashMap::new(),
             mute: Default::default(),
         };
         walk.note_action(start);
         walk
     }
 
-    /// Takes in the quest variables `log` holds for every variable this
-    /// conversation's conditions read, so its branches follow the choices
-    /// the character saved.
-    pub fn know(&mut self, log: &sim::quests::Log) {
-        let read: Vec<u64> = self
-            .conversation
+    /// The same conversation played again from `start`, knowing what `log`
+    /// holds; its starting values and silent lines are kept.
+    pub fn restart_at(&mut self, start: i64, log: &sim::quests::Log) {
+        let starting = std::mem::take(&mut self.starting);
+        let mute = std::mem::take(&mut self.mute);
+        let conversation = std::mem::take(&mut self.conversation);
+        *self = Walk::new(conversation, start);
+        self.starting = starting;
+        self.mute = mute;
+        self.know(log);
+    }
+
+    /// The quest variables this conversation's conditions read.
+    fn read_variables(&self) -> Vec<u64> {
+        self.conversation
             .nodes
             .iter()
             .flat_map(|n| n.condition.iter().copied())
             .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
-            .collect();
+            .collect()
+    }
+
+    /// Takes in the quest variables `log` holds for every variable this
+    /// conversation's conditions read, so its branches follow the choices
+    /// the character saved; one it doesn't hold has its starting value
+    /// ([`Walk::know_starting_values`]).
+    pub fn know(&mut self, log: &sim::quests::Log) {
         let none = HashMap::new();
-        for r in read {
+        for r in self.read_variables() {
             // A saved variable, else whether a quest is held or completed.
             if let Some(v) = log
                 .variable(quest_of_variable(r), r)
                 .or_else(|| quest_term(r, &none, log, 0))
+                .or_else(|| self.starting.get(&r).copied())
             {
                 self.known.insert(r, v);
             }
+        }
+    }
+
+    /// Takes in the starting values `quests` declare for the variables this
+    /// conversation's conditions read, for those not known already.
+    pub fn know_starting_values(&mut self, quests: &HashMap<u64, Quest>) {
+        for r in self.read_variables() {
+            let Some(v) = starting_value(r, quests) else {
+                continue;
+            };
+            self.starting.insert(r, v);
+            self.known.entry(r).or_insert(v);
         }
     }
 
@@ -279,7 +325,10 @@ impl Walk {
         };
         if let Some(&variable) = expression.first() {
             let before = self.known.get(&variable).copied().unwrap_or(0);
-            let after = crate::story::expression_result(&expression, before);
+            let (known, starting) = (&self.known, &self.starting);
+            let after = crate::story::expression_result_with(&expression, before, &|v| {
+                known.get(&v).or_else(|| starting.get(&v)).copied()
+            });
             self.known.insert(variable, after);
         }
     }
@@ -1589,6 +1638,74 @@ mod tests {
         let mut later = Walk::new(conv, 2);
         later.know(&log);
         assert_eq!(first(&later), 18, "saved: the peaceful branch");
+    }
+
+    #[test]
+    fn a_hologram_talk_branches_on_the_statue_used() {
+        // Garon Jard's node 20: four branches, each crediting one statue,
+        // gated on `most_recently_used_holo` equalling one of the quest's
+        // constants (`const_northeast` 1, `const_northwest` 2,
+        // `const_southeast` 3, `const_southwest` 4).
+        let quest = 0xe000_aadd_c631_3899;
+        const USED: u64 = 0xaadd_c631_3899_027f;
+        let consts = [
+            0xaadd_c631_3899_0280_u64,
+            0xaadd_c631_3899_0281,
+            0xaadd_c631_3899_034a,
+            0xaadd_c631_3899_0283,
+        ];
+        let wizard = fmt_swtor::cnv::CLASS_REF_JEDI_WIZARD;
+        let branch = |id: i64, c: u64| Node {
+            id,
+            speaker: Some(1),
+            condition: vec![1, 1, wizard, 1, 11, USED, c, 12, 8, 8, 8],
+            ..Default::default()
+        };
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 20,
+                    next: vec![45, 46, 47, 48],
+                    ..Default::default()
+                },
+                branch(45, consts[0]),
+                branch(46, consts[1]),
+                branch(47, consts[2]),
+                branch(48, consts[3]),
+            ],
+            root: vec![20],
+            ..Default::default()
+        };
+        let mut quests = HashMap::new();
+        quests.insert(
+            quest,
+            Quest {
+                defaults: consts.iter().copied().zip(1..=4).collect(),
+                ..Default::default()
+            },
+        );
+        for (used, want) in [(1, 45), (2, 46), (3, 47), (4, 48)] {
+            let mut log = sim::quests::Log::default();
+            log.set_variable(quest, USED, used);
+            let mut w = Walk::new(conv.clone(), 20);
+            w.know(&log);
+            w.know_starting_values(&quests);
+            assert_eq!(
+                w.options_for("jedi_wizard", false)[0].id,
+                want,
+                "statue {used}"
+            );
+            // Played again from the start, it still knows the constants.
+            w.restart_at(20, &log);
+            assert_eq!(w.options_for("jedi_wizard", false)[0].id, want);
+        }
+        // Without the constants every branch is open: the first one played,
+        // crediting the northeast statue whichever was used.
+        let mut log = sim::quests::Log::default();
+        log.set_variable(quest, USED, 4);
+        let mut w = Walk::new(conv, 20);
+        w.know(&log);
+        assert_eq!(w.options_for("jedi_wizard", false)[0].id, 45);
     }
 
     #[test]

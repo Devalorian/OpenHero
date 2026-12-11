@@ -329,8 +329,15 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
         && let Some(variable) = expression.first().copied()
     {
         // Kept whether or not a task owns it: it is the choice's memory.
-        let before = log.variable(*q, variable).unwrap_or(0);
-        let after = expression_result(expression, before);
+        let before = log
+            .variable(*q, variable)
+            .or_else(|| missions.get(*q)?.starting_value(variable))
+            .unwrap_or(0);
+        let after = expression_result_with(expression, before, &|v| {
+            let quest = crate::talk::quest_of_variable(v);
+            log.variable(quest, v)
+                .or_else(|| missions.get(quest)?.starting_value(v))
+        });
         log.set_variable(*q, variable, after);
         if after != 0 {
             events.extend(set_variable(missions, log, *q, variable));
@@ -369,16 +376,31 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
 /// A node action's compiled expression `[variable, operand, operator]`
 /// applied to the variable's current value. Across the install's
 /// conversations the operator is 11 (set, 8,677 actions), 14 (add, 460),
-/// 15 (subtract, 71) or 12 (1,183, its meaning unknown); the operand is a
-/// small literal. An unknown operator or operand sets the variable to 1,
-/// the "this happened" a choice leaves behind.
+/// 15 (subtract, 71) or 12 (set from another variable, 1,183: 1,021 of
+/// them one of the quest's constants, as conditions compare with 12); the
+/// operand is a small literal or a variable. An unknown operator or
+/// operand sets the variable to 1, the "this happened" a choice leaves
+/// behind.
 pub fn expression_result(expression: &[u64], current: i64) -> i64 {
-    let operand = expression
-        .get(1)
-        .filter(|v| **v < 0x1000)
-        .map(|v| *v as i64);
-    match (expression.get(2), operand) {
-        (Some(11), Some(v)) => v,
+    expression_result_with(expression, current, &|_| None)
+}
+
+/// [`expression_result`] with `operand` giving a variable operand's value
+/// (what the character holds, else its starting value).
+pub fn expression_result_with(
+    expression: &[u64],
+    current: i64,
+    operand: &dyn Fn(u64) -> Option<i64>,
+) -> i64 {
+    let value = expression.get(1).and_then(|&v| {
+        if v < 0x1000 {
+            Some(v as i64)
+        } else {
+            operand(v)
+        }
+    });
+    match (expression.get(2), value) {
+        (Some(11 | 12), Some(v)) => v,
         (Some(14), Some(v)) => current + v,
         (Some(15), Some(v)) => current - v,
         _ => 1,
@@ -685,8 +707,19 @@ mod tests {
         assert_eq!(super::expression_result(&[var, 0, 11], 1), 0);
         assert_eq!(super::expression_result(&[var, 1, 14], 2), 3);
         assert_eq!(super::expression_result(&[var, 1, 15], 2), 1);
-        // An operator not read yet leaves "it happened".
-        assert_eq!(super::expression_result(&[var, 1, 12], 0), 1);
+        // Set from a variable: its value, else "it happened".
+        let constant = 0xa9cb_998f_eba9_00d0;
+        let known = |v: u64| (v == constant).then_some(4);
+        assert_eq!(
+            super::expression_result_with(&[var, constant, 12], 0, &known),
+            4
+        );
+        assert_eq!(
+            super::expression_result_with(&[var, constant, 14], 1, &known),
+            5
+        );
+        assert_eq!(super::expression_result(&[var, constant, 12], 0), 1);
+        assert_eq!(super::expression_result(&[var, 3, 12], 0), 3);
         assert_eq!(super::expression_result(&[var], 0), 1);
     }
 
