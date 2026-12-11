@@ -48,6 +48,13 @@ pub const ACTION_QUEST: u64 = 0x4000_0034_b21f_4106;
 /// variable: the quest id's low 48 bits shifted up 16, with the variable's
 /// number in the low 16 bits.
 pub const ACTION_EXPRESSION: u64 = 0x4000_0034_bc12_6752;
+/// The quest hook a node fires as it plays: a task whose hook id
+/// (`qstHookId`) it is takes the count beside it
+/// ([`NODE_HOOK_COUNT`]). The quest is the node's [`ACTION_QUEST`]. The
+/// Consular's hologram conversations credit "Recover the Northeast
+/// Hologram" (or the one the statue used was) this way.
+pub const NODE_HOOK: u64 = 0x4000_004d_0336_685a;
+pub const NODE_HOOK_COUNT: u64 = 0x4000_004d_0336_685b;
 /// The quest whose reward the node hands out (`cnvRewardQuest`).
 pub const REWARD_QUEST: u64 = 0x4000_0030_6f48_5733;
 /// A flag on start nodes, almost never with quest conditions (9,410 have
@@ -711,6 +718,8 @@ pub struct Node {
     /// The quest this node's action changes, and the action's compiled
     /// expression ([`ACTION_EXPRESSION`]).
     pub action: Option<(u64, Vec<u64>)>,
+    /// The quest hook it fires ([`NODE_HOOK`]): (quest, hook id, count).
+    pub hook: Option<(u64, i64, i64)>,
     /// The quest whose reward this node hands out.
     pub reward_quest: Option<u64>,
     pub plain_start: bool,
@@ -1483,11 +1492,23 @@ fn node(fields: &[Field]) -> Option<Node> {
         };
         (q, expr)
     });
+    let hook = match (as_ref(get(fields, ACTION_QUEST)), get(fields, NODE_HOOK)) {
+        (Some(q), Some(Value::Int(h))) if *h != 0 => Some((
+            q,
+            *h,
+            match get(fields, NODE_HOOK_COUNT) {
+                Some(Value::Int(n)) => *n,
+                _ => 1,
+            },
+        )),
+        _ => None,
+    };
     let (timelines, other_conditions) = parse_timelines(get(fields, TIMELINES));
     Some(Node {
         grants: quest_set(QUEST_GRANTS),
         ends: quest_set(QUEST_ENDS),
         action,
+        hook,
         reward_quest: as_ref(get(fields, REWARD_QUEST)),
         camera: camera_actions(fields),
         timelines,

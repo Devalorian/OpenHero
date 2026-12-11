@@ -369,10 +369,19 @@ pub fn open_conversation_with(
         .get(game.menu.gameplay.loadout)
         .map(|(key, _)| *key)
         .unwrap_or("jedi_knight");
-    let class: String = viewer::run_env::var("OPENHERO_CLASS")
+    // The class as conversations name it: a run started as
+    // `jedi_consular` is the data's `jedi_wizard` (the Consular's hologram
+    // talks gate every node on it).
+    let class: String = match viewer::run_env::var("OPENHERO_CLASS")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
+    {
+        Some(c) if matches!(c.as_str(), "jedi_consular" | "sith_inquisitor" | "agent") => {
+            conversation_class_for_loadout(&c).into()
+        }
+        Some(c) => c,
+        None => conversation_class_for_loadout(active_loadout).into(),
+    };
     let female = player_female();
     match viewer::talk::start(&c, quests, &game.world.quests, &class, female) {
         Some(id) => {

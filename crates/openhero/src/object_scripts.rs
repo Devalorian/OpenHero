@@ -42,9 +42,15 @@ pub(crate) fn run_on_use(
     let Some(script) = program_of(catalog, install, record) else {
         return false;
     };
-    let Some(on_use) = script.event_named("On Use") else {
+    // An object a group uses together runs "On Party Gathered" once all
+    // are at it; alone, the player is the whole party.
+    let Some(on_use) = script
+        .event_named("On Use")
+        .or_else(|| script.event_named("On Party Gathered"))
+    else {
         return false;
     };
+    missions.mend_done_variables(&mut g.world.quests);
     let log = &g.world.quests;
     let value = |t: &hydra::Term| hydra::quest_value(t, log);
     let test = |c: &hydra::Condition| hydra::test_condition(&script, c, &value);
@@ -61,6 +67,20 @@ pub(crate) fn run_on_use(
             .map(|a| format!("{} {}", a.name, a.arg))
             .collect::<Vec<_>>()
     );
+    // Its quest variable assignments first: the conversation it plays
+    // reads them (which hologram statue was used).
+    let assigned = {
+        let log = &g.world.quests;
+        group.assignments(|id| {
+            log.variable(swtor_world::talk::quest_of_variable(id), id)
+                .unwrap_or(0)
+        })
+    };
+    for (id, value) in assigned {
+        g.world
+            .quests
+            .set_variable(swtor_world::talk::quest_of_variable(id), id, value);
+    }
     for (quest, variable) in group.sets() {
         let changes = missions.record_hook(&mut g.world.quests, &quest, &variable);
         if !changes.is_empty() {

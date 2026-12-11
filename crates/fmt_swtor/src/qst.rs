@@ -33,6 +33,12 @@ pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
 /// Journal entry string IDs for a step (`qstStepJournalEntryStringIdList`).
 pub const STEP_JOURNAL_ENTRIES: u64 = 0x4000_0034_c8b8_9fb1;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
+/// The quest variables a task or a step sets when it is done (a list of
+/// variable ids). The Consular's "Recover the Northeast Hologram" sets
+/// `qm_used_northeast_holo`, which its statue's script then answers with
+/// "already used"; "Take the Taxi to the Gnarls" sets
+/// `qm_gnarls_arrival_triggered`, which lets the first statue play.
+pub const DONE_SETS: u64 = 0x4000_0034_c8b8_9fb0;
 /// A step's phasing: spawners and encounters (by record id) the step shows
 /// or hides, each an object carrying [`PHASE_SHOWN`] or [`PHASE_HIDDEN`].
 /// One the step doesn't name keeps the state an earlier step gave it.
@@ -190,6 +196,8 @@ pub struct Task {
     pub holocall: bool,
     /// What the map marks for it ([`TASK_MAP_TARGETS`]), as stored.
     pub map_targets: Vec<String>,
+    /// The quest variables it sets when done ([`DONE_SETS`]).
+    pub done_sets: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -203,6 +211,8 @@ pub struct Step {
     pub phases: Vec<(u64, bool)>,
     /// The branches it leads to ([`STEP_NEXT_BRANCHES`]).
     pub next_branches: Vec<i64>,
+    /// The quest variables it sets when done ([`DONE_SETS`]).
+    pub done_sets: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -414,6 +424,21 @@ fn task(fields: &[Field]) -> Task {
                 .collect(),
             _ => vec![],
         },
+        done_sets: ref_list(get(fields, DONE_SETS)),
+    }
+}
+
+/// A list of record or variable ids.
+fn ref_list(v: Option<&Value>) -> Vec<u64> {
+    match v {
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(|v| match *v {
+                Value::Ref(id) | Value::Ref2(id) if id != 0 => Some(id),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -449,6 +474,7 @@ pub fn read(fields: &Fields) -> Option<Quest> {
                             }
                             _ => Vec::new(),
                         },
+                        done_sets: ref_list(get(s, DONE_SETS)),
                     }
                 })
                 .collect(),

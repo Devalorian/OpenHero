@@ -1672,6 +1672,20 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `tp:x,y,z`: puts the player at that spot (metres, as `tor
+        // spawners` prints places), for tests that visit several objects.
+        "tp" => {
+            let v: Vec<f32> = arg
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            if let [x, y, z] = v[..]
+                && let Ok(mut tp) = crate::combat_input::SCRIPT_TP.lock()
+            {
+                *tp = Some(viewer::from_bevy(Vec3::new(x, y + 0.5, z)).map(|c| c.round() as i32));
+            }
+            *until = now + 1.0;
+        }
         // `interact`: the Interact action, as its key does.
         "interact" => {
             if let Some(g) = game.as_mut() {

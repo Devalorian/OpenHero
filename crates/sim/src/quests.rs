@@ -73,6 +73,9 @@ impl Log {
     pub fn abandon(&mut self, quest: u64) {
         self.quests.remove(&quest);
         self.tasks.remove(&quest);
+        // Its variables go with it: taken again (or reset), it starts
+        // clean (the Consular's hologram statues read theirs).
+        self.variables.remove(&quest);
     }
 
     pub fn progress(&self, quest: u64) -> Option<Progress> {
@@ -271,6 +274,15 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abandoned_quest_forgets_its_variables() {
+        let mut log = Log::default();
+        log.take(Q);
+        log.set_variable(Q, 0xdde9_0a0f_0005, 1);
+        log.abandon(Q);
+        assert_eq!(log.variable(Q, 0xdde9_0a0f_0005), None);
+    }
 
     #[test]
     fn choices_survive_a_save_and_load() {
