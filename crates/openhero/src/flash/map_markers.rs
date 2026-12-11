@@ -544,6 +544,8 @@ mod tests {
             taxi: Some(7),
             link_area: None,
             link_map: None,
+            metadata_int: None,
+            metadata_id: None,
         }
     }
 

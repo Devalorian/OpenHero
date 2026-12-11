@@ -73,6 +73,9 @@ pub struct PlaceableInfo {
     /// The hydra script the placeable runs (`plcHydraScript`), read.
     /// Placeables that share a script share one copy.
     pub script: Option<Arc<crate::hydra::Script>>,
+    /// The elevator package the placeable belongs to (`wnkPackageID`): an
+    /// elevator panel's floors ([`crate::elevators`]).
+    pub elevator_package: Option<i64>,
 }
 
 /// Extracts interactive placeable metadata from area spawners and `plc.` GOM
@@ -144,7 +147,8 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 })
             })
         });
-        if has_interact_ability || is_door || category.is_some() {
+        let elevator_package = crate::elevators::package_of(fields);
+        if has_interact_ability || is_door || category.is_some() || elevator_package.is_some() {
             out.push(PlaceableInfo {
                 record: rec_name.clone(),
                 position: spawner.position,
@@ -158,6 +162,7 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 use_ability,
                 use_ability_id: ability_id.filter(|_| ability.is_some()),
                 script,
+                elevator_package,
             });
         }
     }

@@ -60,6 +60,7 @@ struct SkinMaterialUniform {
     flags: u32,
     wrinkle_mult1: vec4<f32>,
     wrinkle_mult2: vec4<f32>,
+    normal_strength: f32,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100)
@@ -150,6 +151,9 @@ fn fragment(
     }
 
     var N = normalize(pbr_input.N);
+    if skin_ext.normal_strength != 1.0 {
+        N = normalize(geom_N + (N - geom_N) * skin_ext.normal_strength);
+    }
     var age_b: f32 = 1.0;
 #ifdef VERTEX_UVS
     if (skin_ext.flags & 3u) != 0u {

@@ -665,9 +665,15 @@ pub(crate) fn sync_character_texture_options(
     mut skins: ResMut<Assets<viewer::skin::SkinMaterial>>,
     mut hairs: ResMut<Assets<viewer::hair::HairMaterial>>,
     mut garments: ResMut<Assets<viewer::garment::GarmentMaterial>>,
+    mut skin_normal_strength: ResMut<viewer::skin::SkinNormalStrength>,
     mut upscaled_cache: Local<std::collections::HashMap<AssetId<Image>, Handle<Image>>>,
     mut last_upscale: Local<Option<bool>>,
 ) {
+    let desired_skin_normal = game.menu.subtitle.skin_normal_strength_value();
+    if (skin_normal_strength.0 - desired_skin_normal).abs() > f32::EPSILON {
+        skin_normal_strength.0 = desired_skin_normal;
+    }
+
     if let Some(builder) = builder.as_deref_mut()
         && !builder.library.upscale_pairs.is_empty()
         && let Some(pairs) = pairs.as_deref_mut()

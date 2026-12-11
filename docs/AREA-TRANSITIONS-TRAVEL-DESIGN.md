@@ -89,6 +89,8 @@ When an area loads, each placeable is checked in this order:
 
 The ship abilities decide before the script, because the hidden hangar doors' shared script names the Sith Warrior's ship for every class.
 
+A placeable with an elevator package of two or more floors is an elevator instead of an exit, when its floor events move the player. Using it opens the HUD's elevator window, and each of its stops is a floor. `docs/ELEVATOR-PANELS-SPEC.md` describes elevators.
+
 ### What using an exit does
 
 The player uses an exit with the interact key or a right-click, the same way as any other placeable. Using it takes no time.

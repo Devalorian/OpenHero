@@ -28,6 +28,7 @@ pub mod cutscene;
 pub mod detail;
 pub mod driver;
 pub mod effect_program;
+pub mod elevators;
 pub mod encounter;
 pub mod face;
 pub mod fx;

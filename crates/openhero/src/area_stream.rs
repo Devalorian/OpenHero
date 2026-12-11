@@ -2348,6 +2348,23 @@ pub(crate) fn show_area(
                 let class = viewer::run_env::var("OPENHERO_CLASS").ok();
                 let exits =
                     crate::area_exits::read(&install, &catalog, &id, class.as_deref(), &infos);
+                // Elevator panels, whose floors open the HUD's elevator
+                // window. A shuttle with an elevator package is an
+                // elevator first: its floors are its stops.
+                let panels = crate::elevators::read(
+                    &install,
+                    &catalog,
+                    &id,
+                    parsed_area.as_deref().map(|p| &*p.0),
+                    &infos,
+                );
+                let panel_indexes: std::collections::HashSet<usize> =
+                    panels.iter().map(|(i, _)| *i).collect();
+                let exits: Vec<_> = exits
+                    .into_iter()
+                    .filter(|(i, _)| !panel_indexes.contains(i))
+                    .collect();
+                let use_ms: Vec<Option<u64>> = infos.iter().map(|i| i.use_ms).collect();
                 info!("area exits: {}", exits.len());
                 game.interactables = infos
                     .into_iter()
@@ -2412,6 +2429,12 @@ pub(crate) fn show_area(
                     &mut game.interactables,
                     FIRST_PLACEABLE_ID,
                     exits,
+                );
+                crate::elevators::install_panels(
+                    &mut game.interactables,
+                    FIRST_PLACEABLE_ID,
+                    panels,
+                    &use_ms,
                 );
                 let area_paths = if let Some(parsed) = parsed_area.as_deref()
                     && parsed.0.area_id == id

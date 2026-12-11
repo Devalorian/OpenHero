@@ -72,6 +72,8 @@ pub enum Row {
     ConversationSharpen,
     /// Opt-in CPU-side 2x deposterize + bicubic upscaling on character textures.
     CharacterUpscale2x,
+    /// Skin normal map strength multiplier (`Off`, `2x`, `4x`).
+    SkinNormalStrength,
     /// A binding: the action on the keyboard, the action on the pad
     /// (bars are numbered differently on each), and its label.
     Bind(Action, Action, &'static str),
@@ -109,6 +111,7 @@ pub const ROWS: &[Row] = &[
     Row::SpeakerColour,
     Row::ConversationSharpen,
     Row::CharacterUpscale2x,
+    Row::SkinNormalStrength,
     Row::Bind(Action::Attack, Action::Attack, "Attack (hold)"),
     Row::Bind(Action::Block, Action::Block, "Block (hold)"),
     Row::Bind(Action::Dodge, Action::Dodge, "Dodge"),
@@ -749,7 +752,16 @@ pub struct SubtitleStyle {
     pub conversation_sharpen: bool,
     /// Opt-in CPU-side 2x character texture upscaling.
     pub character_upscale_2x: bool,
+    /// Index into [`SKIN_NORMAL_STRENGTH`].
+    pub skin_normal_strength: usize,
 }
+
+/// Skin normal map strength multipliers: `("Off", 1.0)`, `("2x", 2.0)`, `("4x", 4.0)`.
+pub const SKIN_NORMAL_STRENGTH: [(&str, f32); 3] = [
+    ("Off", 1.0),
+    ("2x", 2.0),
+    ("4x", 4.0),
+];
 
 impl Default for SubtitleStyle {
     fn default() -> Self {
@@ -760,6 +772,7 @@ impl Default for SubtitleStyle {
             speaker: 0,
             conversation_sharpen: false,
             character_upscale_2x: false,
+            skin_normal_strength: 0,
         }
     }
 }
@@ -773,16 +786,31 @@ impl SubtitleStyle {
         SPEAKER_COLOURS[self.speaker.min(SPEAKER_COLOURS.len() - 1)].1
     }
 
+    pub fn skin_normal_strength_name(self) -> &'static str {
+        SKIN_NORMAL_STRENGTH[self
+            .skin_normal_strength
+            .min(SKIN_NORMAL_STRENGTH.len() - 1)]
+        .0
+    }
+
+    pub fn skin_normal_strength_value(self) -> f32 {
+        SKIN_NORMAL_STRENGTH[self
+            .skin_normal_strength
+            .min(SKIN_NORMAL_STRENGTH.len() - 1)]
+        .1
+    }
+
     /// One line per setting, for the `subtitles.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\nconversation_sharpen {}\ncharacter_upscale_2x {}\n",
+            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\nconversation_sharpen {}\ncharacter_upscale_2x {}\nskin_normal_strength {}\n",
             u8::from(self.above),
             self.scale,
             self.background,
             self.speaker,
             u8::from(self.conversation_sharpen),
             u8::from(self.character_upscale_2x),
+            self.skin_normal_strength,
         )
     }
 
@@ -817,6 +845,11 @@ impl SubtitleStyle {
                 }
                 "character_upscale_2x" => {
                     out.character_upscale_2x = value == "1" || value == "true";
+                }
+                "skin_normal_strength" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        out.skin_normal_strength = v.min(SKIN_NORMAL_STRENGTH.len() - 1);
+                    }
                 }
                 _ => {}
             }
@@ -1138,6 +1171,16 @@ impl Menu {
                             "Character 2x texture upscale off.".into()
                         };
                     }
+                    Row::SkinNormalStrength => {
+                        let n = SKIN_NORMAL_STRENGTH.len();
+                        self.subtitle.skin_normal_strength =
+                            (self.subtitle.skin_normal_strength as isize + sign as isize)
+                                .rem_euclid(n as isize) as usize;
+                        self.note = format!(
+                            "Skin normal strength: {}.",
+                            self.subtitle.skin_normal_strength_name()
+                        );
+                    }
                     _ => return Outcome::Stay,
                 }
                 self.dirty = true;
@@ -1164,7 +1207,8 @@ impl Menu {
                 | Row::GodMode
                 | Row::Autoplay
                 | Row::ConversationSharpen
-                | Row::CharacterUpscale2x => {
+                | Row::CharacterUpscale2x
+                | Row::SkinNormalStrength => {
                     return self.nav(Nav::Right, profiles);
                 }
                 Row::PlayerModel if !self.players.is_empty() => {
@@ -1341,6 +1385,10 @@ impl Menu {
             Row::CharacterUpscale2x => (
                 "Character 2x upscale".into(),
                 on_off(self.subtitle.character_upscale_2x).into(),
+            ),
+            Row::SkinNormalStrength => (
+                "Skin normal strength".into(),
+                self.subtitle.skin_normal_strength_name().into(),
             ),
             Row::HudLayout => ("HUD layout".into(), self.hud_layout_name().into()),
             Row::HudScale => (
@@ -1682,6 +1730,7 @@ mod tests {
             speaker: 2,
             conversation_sharpen: true,
             character_upscale_2x: true,
+            skin_normal_strength: 2,
         };
         assert_eq!(SubtitleStyle::from_text(&style.to_text()), style);
         let repaired = SubtitleStyle::from_text("scale nope\nspeaker 99");

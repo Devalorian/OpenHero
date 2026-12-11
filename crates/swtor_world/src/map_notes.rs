@@ -16,6 +16,12 @@ use crate::catalog::{PrototypeCatalog, as_id, field};
 
 /// The field of a taxi pad's `mpn.*` record naming its `tax.*` terminal.
 const MPN_TAXI: u64 = 0x4000_0030_6768_8080;
+/// A record's number for the thing it marks (`mpnMetadataInt`): an
+/// elevator's note holds the elevator's package id (`wnkPackageID`).
+const MPN_METADATA_INT: u64 = 0x4000_0030_6768_8082;
+/// A record's id for the thing it marks (`mpnMetadataID`): an elevator's
+/// note holds the instance id of the floor panel it stands beside.
+const MPN_METADATA_ID: u64 = 0x4000_0030_6768_8083;
 /// A record's localized strings: a map whose entry holds the string id
 /// ([`STRING_ID`]) in the table it names (`str.mpn`).
 const STRINGS: u64 = 0x4000_0013_a787_ee87;
@@ -55,6 +61,12 @@ pub struct AreaNote {
     pub link_area: Option<u64>,
     /// The map page a map link opens (`mapLinkMapNameSId`), as a page id.
     pub link_map: Option<u64>,
+    /// The record's number for what it marks (`mpnMetadataInt`). An
+    /// elevator's note (icon `Wonkavator`) holds the elevator's package id.
+    pub metadata_int: Option<i64>,
+    /// The record's id for what it marks (`mpnMetadataID`). An elevator's
+    /// note holds the instance id of the floor panel it stands beside.
+    pub metadata_id: Option<u64>,
 }
 
 impl AreaNote {
@@ -179,6 +191,14 @@ pub fn load(
             taxi,
             link_area: mpn.link_area_id,
             link_map: mpn.link_map,
+            metadata_int: fields.as_ref().and_then(|f| match field(f, MPN_METADATA_INT) {
+                Some(fmt_swtor::gom::fields::Value::Int(n)) => Some(*n),
+                _ => None,
+            }),
+            metadata_id: fields
+                .as_ref()
+                .and_then(|f| field(f, MPN_METADATA_ID))
+                .and_then(as_id),
         });
     }
     out
@@ -316,6 +336,8 @@ mod tests {
             taxi: None,
             link_area: None,
             link_map: None,
+            metadata_int: None,
+            metadata_id: None,
         };
         assert_eq!(note.class(), Some("jedi_wizard"));
         assert_eq!(class_folder("jedi_consular"), "jedi_wizard");

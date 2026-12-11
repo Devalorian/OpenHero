@@ -880,7 +880,12 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
     } else {
         g.talk.as_ref().map(Talk::scene)
     };
-    m.fade_alpha = g.talk.as_ref().map_or(0.0, Talk::fade_alpha);
+    // A conversation's fades, and an elevator's.
+    m.fade_alpha = g
+        .talk
+        .as_ref()
+        .map_or(0.0, Talk::fade_alpha)
+        .max(crate::elevators::fade_alpha());
     m.subtitle = g.menu.subtitle;
     m.menu = g.menu.open.then(|| hud::Menu {
         rows: g.menu.lines(&g.mapper.profiles),

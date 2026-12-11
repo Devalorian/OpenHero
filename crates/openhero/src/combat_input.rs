@@ -2338,6 +2338,19 @@ pub(crate) fn step(
         let from = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
         crate::area_exits::ask(id, from);
     }
+    // An elevator panel used: its window opens next frame.
+    if let Some(id) = g.used_object
+        && crate::elevators::ask(id)
+    {
+        g.used_object = None;
+        let name = g
+            .interactables
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        g.log.push(format!("used {name}"));
+    }
     if let Some(id) = g.used_object.take()
         && let Some(n) = g.interactables.iter().position(|i| i.id == id)
     {

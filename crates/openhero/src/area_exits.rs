@@ -129,14 +129,14 @@ fn is_use_event(name: &str) -> bool {
 }
 
 /// Whether area `id` is in the install.
-fn area_exists(install: &tor_vfs::Install, id: &str) -> bool {
+pub(crate) fn area_exists(install: &tor_vfs::Install, id: &str) -> bool {
     install
         .locate(&format!("{}/area.dat", swtor_world::areas::area_folder(id)))
         .is_some()
 }
 
 /// Whether an action moves the player to another area.
-fn is_travel(name: &str) -> bool {
+pub(crate) fn is_travel(name: &str) -> bool {
     name.eq_ignore_ascii_case("Travel To") || name.eq_ignore_ascii_case("Travel to via Path")
 }
 
@@ -186,6 +186,28 @@ fn trip_from(
         }
     }
     None
+}
+
+/// The trip a travel action's argument names (`<area id>;<path>`, or an
+/// area's internal name), resolving a name to its area's id.
+pub(crate) fn trip_of(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    arg: &str,
+) -> Option<Trip> {
+    let name_to_id = |name: &str| area_ids(install, catalog).get(name).cloned();
+    parse_trip(arg, &name_to_id)
+}
+
+/// A trip a script started outside any exit (an elevator's shuttle stop),
+/// waiting for [`travel_when_asked`].
+static SCRIPTED_TRIP: Mutex<Option<Trip>> = Mutex::new(None);
+
+/// Asks for `trip` to be made at the next frame, as a door's would be.
+pub(crate) fn ask_trip(trip: Trip) {
+    if let Ok(mut t) = SCRIPTED_TRIP.lock() {
+        *t = Some(trip);
+    }
 }
 
 /// The class folder a ship placeable's record names, if any: a ship's
@@ -404,6 +426,31 @@ fn destination(
 /// leads, remembers where they boarded their ship, then loads the
 /// destination area through the loading screen.
 pub(crate) fn travel_when_asked(world: &mut World) {
+    if let Some(trip) = SCRIPTED_TRIP.lock().ok().and_then(|mut t| t.take()) {
+        let spawn = match (
+            world.get_resource::<viewer::SharedInstall>(),
+            trip.path.as_deref(),
+        ) {
+            (Some(install), Some(path)) => path_point(&install.0, &trip.area, path),
+            _ => None,
+        };
+        info!(
+            "area exit: a script travels to {}, arriving at {}",
+            trip.area,
+            spawn
+                .as_ref()
+                .map_or_else(|| "the area's arrival point".to_string(), |p| p.name.clone())
+        );
+        crate::area_switch::switch_area(
+            world,
+            crate::area_stream::AreaChoice {
+                id: trip.area,
+                spawn,
+            },
+            None,
+        );
+        return;
+    }
     let Some((exit, from)) = ASKED.lock().ok().and_then(|mut a| a.take()) else {
         return;
     };
@@ -463,6 +510,7 @@ mod tests {
             }),
             op: "==".into(),
             value: "true".into(),
+            negated: false,
         };
         Script {
             name: "hyd.location.ship.planet_transition.inst_shuttle_coruscant".into(),
@@ -573,6 +621,7 @@ mod tests {
             use_ability: ability.map(str::to_string),
             use_ability_id: None,
             script: None,
+            elevator_package: None,
         }
     }
 

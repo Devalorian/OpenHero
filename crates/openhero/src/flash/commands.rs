@@ -652,6 +652,14 @@ pub(super) fn drain_hud_commands(
                     "openhero_char_upscale" => {
                         game.menu.subtitle.character_upscale_2x = val == "true" || val == "1";
                     }
+                    "openhero_skin_normal_strength" => {
+                        if let Some(idx) = input::options::SKIN_NORMAL_STRENGTH
+                            .iter()
+                            .position(|(name, _)| *name == val)
+                        {
+                            game.menu.subtitle.skin_normal_strength = idx;
+                        }
+                    }
                     "FlyText_Enabled" => {
                         flytext.enabled = val == "true" || val == "1";
                     }
@@ -808,6 +816,10 @@ pub(super) fn drain_hud_commands(
             // The taxi window: a terminal clicked, and the window closed.
             ("cmdTakeTaxiRoute", Some(n)) if n >= 1.0 => crate::taxi::pick(n as u32),
             ("hideTaxiMap", _) => crate::taxi::close(),
+            // The elevator window: a floor clicked (its number, from 1),
+            // and the window closed.
+            ("cmdElevatorGoToFloor", Some(n)) if n >= 1.0 => crate::elevators::pick(n as u32),
+            ("cmdElevatorBoardWindowClosed", _) => crate::elevators::close(),
             // A window of the movie's own opened (1) or closed (2): the game
             // options (5) and the preferences (2), so Escape knows them.
             ("cmdWindowStatusCallback", _) => {

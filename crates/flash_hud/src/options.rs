@@ -34,6 +34,7 @@ pub struct OpenHeroOptions {
     pub speaker_colour: String,
     pub cnv_sharpen: bool,
     pub char_upscale: bool,
+    pub skin_normal_strength: String,
 }
 
 impl Default for OpenHeroOptions {
@@ -64,6 +65,7 @@ impl Default for OpenHeroOptions {
             speaker_colour: "gold".to_string(),
             cnv_sharpen: false,
             char_upscale: false,
+            skin_normal_strength: "Off".to_string(),
         }
     }
 }
@@ -534,6 +536,17 @@ pub(crate) fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -
         "CPU-side 2x character texture upscaling.",
         false,
         opts.char_upscale,
+    );
+    push_enum(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_skin_normal_strength",
+        "Skin Normal Strength",
+        "Amplifies character skin normal map detail (Off, 2x, 4x).",
+        "Off",
+        &opts.skin_normal_strength,
+        &["Off", "2x", "4x"],
     );
 
     // Menubar page (docked Bevy drag-and-drop panel covers this area)

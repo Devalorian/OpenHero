@@ -38,6 +38,9 @@ const TOOLBOX_REF: u64 = 0x4000_0002_080c_e2f1;
 const GROUP_CONDITIONS: u64 = 0x4000_0001_e52e_4395;
 const CONDITION_LIST: u64 = 0x4000_0002_9e1f_7013;
 const CONDITION_JOIN: u64 = 0x4000_0002_9e1f_7025;
+/// A condition's negation: the text `not` turns its test round
+/// ("not Has Tag …is_polymorphed…": the player is not polymorphed).
+const CONDITION_NOT: u64 = 0x4000_0002_9014_4511;
 /// What an action or a condition is about, as a toolbox key (the
 /// variable a condition tests, the spawner an ambush plays on).
 const SUBJECT: u64 = 0x4000_001c_ed10_e6a4;
@@ -77,6 +80,8 @@ pub struct Condition {
     /// "==", "!=", "<", … or a named test ("Is Phase Owner").
     pub op: String,
     pub value: String,
+    /// The test is turned round: it holds when `subject op value` does not.
+    pub negated: bool,
 }
 
 /// One group of an event: its actions and the conditions that let it run.
@@ -267,6 +272,8 @@ pub fn read(name: &str, fields: &[Field]) -> Script {
                             subject: subject(test),
                             op: op.trim().to_string(),
                             value: resolve(str_of(get(test, ACTION_ARG)).unwrap_or("")),
+                            negated: str_of(get(test, CONDITION_NOT))
+                                .is_some_and(|n| n.trim().eq_ignore_ascii_case("not")),
                         });
                     }
                 }
@@ -330,8 +337,18 @@ impl Script {
 /// The truth of a condition, with `value_of` giving a toolbox entry's
 /// value (`None` when it can't be told). A value that is no literal
 /// (`true`, `False`, a number) is another entry of the script's toolbox.
-/// Named tests ("Is Phase Owner") and unreadable sides are unknown.
+/// Named tests ("Is Phase Owner") and unreadable sides are unknown. A
+/// negated condition's known truth is turned round; an unknown one stays
+/// unknown.
 pub fn test_condition(
+    script: &Script,
+    c: &Condition,
+    value_of: &dyn Fn(&Term) -> Option<i64>,
+) -> Option<bool> {
+    test_unnegated(script, c, value_of).map(|holds| holds != c.negated)
+}
+
+fn test_unnegated(
     script: &Script,
     c: &Condition,
     value_of: &dyn Fn(&Term) -> Option<i64>,
@@ -614,6 +631,78 @@ mod tests {
         let value = |t: &Term| quest_value(t, &log);
         let test = |c: &Condition| test_condition(&s, c, &value);
         assert!(on_use.first_group(test).unwrap().conversations().is_empty());
+    }
+
+    #[test]
+    fn a_negated_condition_holds_when_its_test_fails() {
+        // As the Iokath docking ring's floors: "not Has Tag …polymorphed",
+        // and a quest test written with `not`.
+        let test = |key: i64, op: &str, value: &str, not: bool| {
+            let mut fields = vec![
+                f(ACTION_NAME, Value::Str(op.into())),
+                f(ACTION_ARG, Value::Str(value.into())),
+                f(SUBJECT, Value::Int(key)),
+            ];
+            if not {
+                fields.push(f(CONDITION_NOT, Value::Str("not".into())));
+            }
+            Value::Object(fields)
+        };
+        let fields = vec![
+            f(
+                EVENTS,
+                Value::Map(vec![(
+                    Value::Str("On Custom:Floor_1".into()),
+                    Value::Object(vec![f(
+                        GROUPS,
+                        Value::List(vec![Value::Object(vec![f(
+                            GROUP_CONDITIONS,
+                            Value::Object(vec![
+                                f(
+                                    CONDITION_LIST,
+                                    Value::List(vec![
+                                        test(NO_SUBJECT, "Has Tag", "tag.x.is_polymorphed", true),
+                                        test(1, "==", "true", true),
+                                        test(1, "==", "false", false),
+                                    ]),
+                                ),
+                                f(CONDITION_JOIN, Value::Str("and".into())),
+                            ]),
+                        )])]),
+                    )]),
+                )]),
+            ),
+            f(
+                TOOLBOX,
+                Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Object(vec![
+                        f(TOOLBOX_NAME, Value::Str("qst.a.is_on_quest".into())),
+                        f(TOOLBOX_REF, Value::Ref(0xa1)),
+                    ]),
+                )]),
+            ),
+        ];
+        let s = read("hyd.x.inst_wonka", &fields);
+        let floor = s.event_named("On Custom:Floor_1").unwrap();
+        let conds = &floor.groups[0].conditions;
+        assert_eq!(
+            conds.iter().map(|c| c.negated).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        // The quest is not held: "not is_on_quest == true" holds, and so
+        // does "is_on_quest == false". The named test stays unknown.
+        let log = sim::quests::Log::default();
+        let value = |t: &Term| quest_value(t, &log);
+        assert_eq!(test_condition(&s, &conds[0], &value), None);
+        assert_eq!(test_condition(&s, &conds[1], &value), Some(true));
+        assert_eq!(test_condition(&s, &conds[2], &value), Some(true));
+        // Held: both quest tests now fail.
+        let mut log = sim::quests::Log::default();
+        log.take(crate::talk::quest_of_variable(0xa1));
+        let value = |t: &Term| quest_value(t, &log);
+        assert_eq!(test_condition(&s, &conds[1], &value), Some(false));
+        assert_eq!(test_condition(&s, &conds[2], &value), Some(false));
     }
 
     #[test]

@@ -1,0 +1,1115 @@
+//! SWTOR's elevator panels. Using a panel opens the HUD's elevator window
+//! (`UI.Window.ElevatorBoardWindow.ElevatorBoard`, drawn by
+//! `bwaui_elevator_window`) with one button per floor. Picking a floor
+//! (`cmdElevatorGoToFloor`) runs the panel script's event for that floor
+//! ("On Custom:Floor_2"). That event fades the screen to black, moves the
+//! player to the floor's marker with "Teleport To", and fades back in. A
+//! shuttle's floor event uses "Travel To" instead and loads another area.
+//!
+//! The floors come from the panel's elevator package
+//! ([`swtor_world::elevators`]). The game's floor names live in a string
+//! table nobody has found yet, so each floor is named after the map page
+//! its panel stands on. `docs/ELEVATOR-PANELS-SPEC.md` describes the data,
+//! the HUD window and every inference made here.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use bevy::prelude::*;
+use swtor_world::elevators::{self, Marker, Package};
+use swtor_world::hydra::{self, Action, Condition, Script};
+
+use crate::Game;
+
+/// How far a floor's panel may stand from the panel used for that floor
+/// to be the one the player is on, in metres.
+const SAME_PANEL_M: f32 = 10.0;
+/// The longest a floor's sequence may run before it is stopped, in
+/// seconds. The game's own lifts take about 6.
+const LONGEST_RUN_S: f32 = 30.0;
+/// How long the screen takes to come back when a sequence ends while
+/// still black, in seconds.
+const RECOVER_FADE_S: f32 = 0.25;
+
+/// One floor's label and where its panel stands in this area.
+#[derive(Debug, Clone, PartialEq)]
+struct FloorLabel {
+    name: String,
+    /// Where the floor's panel stands, in metres. `None` when the panel is
+    /// in another area (a shuttle stop) or the area does not place it.
+    panel_at: Option<[f32; 3]>,
+}
+
+/// One elevator panel in the loaded area.
+#[derive(Debug, Clone)]
+pub(crate) struct Panel {
+    /// The interactable's id.
+    pub id: u64,
+    pub record: String,
+    /// Where it stands, in metres.
+    pub at: [f32; 3],
+    script: Arc<Script>,
+    title: String,
+    floors: Vec<FloorLabel>,
+}
+
+/// The loaded area's elevator panels.
+static PANELS: Mutex<Vec<Panel>> = Mutex::new(Vec::new());
+/// The loaded area's named markers, by lower-case name: where
+/// "Teleport To" puts the player.
+static MARKERS: OnceLock<Mutex<HashMap<String, Marker>>> = OnceLock::new();
+/// The panel the player used, by interactable id.
+static USED: Mutex<Option<u64>> = Mutex::new(None);
+/// The floor the player clicked in the window (from 1).
+static PICKED: Mutex<Option<u32>> = Mutex::new(None);
+/// The window was closed.
+static CLOSED: Mutex<bool> = Mutex::new(false);
+/// The screen's black, from 0 to 1, as `f32` bits: drawn by the HUD's
+/// cutscene fade.
+static FADE_ALPHA: AtomicU32 = AtomicU32::new(0);
+
+fn markers() -> &'static Mutex<HashMap<String, Marker>> {
+    MARKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Every elevator package in the game, read once.
+fn packages(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+) -> &'static HashMap<i64, Package> {
+    static PACKAGES: OnceLock<HashMap<i64, Package>> = OnceLock::new();
+    PACKAGES.get_or_init(|| {
+        let source = swtor_world::catalog::InstallSource { catalog, install };
+        let all = elevators::read_packages(&source);
+        info!("elevators: {} packages", all.len());
+        all
+    })
+}
+
+/// How black the screen is for an elevator, from 0 to 1.
+pub(crate) fn fade_alpha() -> f32 {
+    f32::from_bits(FADE_ALPHA.load(Ordering::Relaxed))
+}
+
+fn set_fade_alpha(a: f32) {
+    FADE_ALPHA.store(a.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// The player used interactable `id`. When it is an elevator panel, its
+/// window opens at the next frame and this returns true.
+pub(crate) fn ask(id: u64) -> bool {
+    let is_panel = PANELS
+        .lock()
+        .is_ok_and(|panels| panels.iter().any(|p| p.id == id));
+    if is_panel && let Ok(mut used) = USED.lock() {
+        *used = Some(id);
+    }
+    is_panel
+}
+
+/// The player clicked floor `n` (from 1) in the window.
+pub(crate) fn pick(n: u32) {
+    if let Ok(mut p) = PICKED.lock() {
+        *p = Some(n);
+    }
+}
+
+/// The window closed.
+pub(crate) fn close() {
+    if let Ok(mut c) = CLOSED.lock() {
+        *c = true;
+    }
+}
+
+/// A floor's label from its map page: the page's own name, numbered when
+/// two floors share a page, else "Floor" and its number.
+fn label_floors(pages: &[Option<String>]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in pages.iter().flatten() {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    pages
+        .iter()
+        .enumerate()
+        .map(|(i, page)| match page {
+            Some(name) if counts.get(name.as_str()).copied().unwrap_or(0) > 1 => {
+                let n = seen.entry(name.as_str()).or_default();
+                *n += 1;
+                format!("{name} ({n})")
+            }
+            Some(name) => name.clone(),
+            None => format!("Floor {}", i + 1),
+        })
+        .collect()
+}
+
+/// A record's last word as a title: `wonka_raid_entrance` is
+/// "Raid Entrance". The words `wonka`, `wonkavator`, `wnk` and `inst` are
+/// left out.
+fn title_from_record(record: &str) -> String {
+    let stem = record.rsplit('.').next().unwrap_or(record);
+    let words: Vec<String> = stem
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .filter(|w| !matches!(*w, "wonka" | "wonkavator" | "wnk" | "inst"))
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    if words.is_empty() {
+        "Elevator".into()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// The elevator panels among area `here`'s placeables (`infos`, in the
+/// order the area's interactables are made from them), each with its
+/// placeable's index in `infos`. A panel needs a package with at least two
+/// floors and a script. Reads the area's named markers for "Teleport To"
+/// as well.
+pub(crate) fn read(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    here: &str,
+    parsed: Option<&swtor_world::areas::ParsedArea>,
+    infos: &[swtor_world::placeables::PlaceableInfo],
+) -> Vec<(usize, Panel)> {
+    let all = packages(install, catalog);
+    let found: Vec<(usize, &swtor_world::placeables::PlaceableInfo, &Package, Arc<Script>)> = infos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, info)| {
+            let package = all.get(&info.elevator_package?)?;
+            let script = info.script.clone()?;
+            (package.floors.len() >= 2 && moves_the_player(&script))
+                .then_some((i, info, package, script))
+        })
+        .collect();
+    if found.is_empty() {
+        if let Ok(mut m) = markers().lock() {
+            m.clear();
+        }
+        return Vec::new();
+    }
+    let owned;
+    let parsed = match parsed.filter(|p| p.area_id == here) {
+        Some(p) => Some(p),
+        None => {
+            owned = swtor_world::areas::ParsedArea::read(install, here).ok();
+            owned.as_ref()
+        }
+    };
+    // The markers serve any "Teleport To" an elevator's script names:
+    // every named instance, and the instance ids (`wb.<id>`) and map notes
+    // (`mpn.…`) the panels' floor events name.
+    let mut names = parsed.map(elevators::markers).unwrap_or_default();
+    let notes = swtor_world::map_notes::load(install, catalog, here);
+    if let Some(parsed) = parsed {
+        let args: Vec<String> = found
+            .iter()
+            .flat_map(|(_, _, _, script)| floor_teleports(script))
+            .collect();
+        let extra = elevators::resolve_targets(
+            parsed,
+            &names,
+            &notes,
+            args.iter().map(String::as_str),
+        );
+        names.extend(extra);
+    }
+    info!("elevators: {} markers in {here}", names.len());
+    if let Ok(mut m) = markers().lock() {
+        *m = names;
+    }
+    let ids: HashSet<u64> = found
+        .iter()
+        .flat_map(|(_, _, p, _)| p.floors.iter().filter_map(|f| f.panel))
+        .collect();
+    let places = parsed
+        .map(|p| elevators::instance_places(p, &ids))
+        .unwrap_or_default();
+    let maps = here
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| swtor_world::minimap::AreaMaps::load(install, catalog, n));
+    let mut out = Vec::new();
+    for (index, info, package, script) in found {
+        let title = notes
+            .iter()
+            .filter(|n| n.metadata_int == Some(package.id))
+            .find_map(|n| n.text.clone())
+            .unwrap_or_else(|| title_from_record(&info.record));
+        let panel_at: Vec<Option<[f32; 3]>> = package
+            .floors
+            .iter()
+            .map(|f| f.panel.and_then(|id| places.get(&id).copied()))
+            .collect();
+        // A floor is named after the map page its panel stands on, else,
+        // for a shuttle's stop in another area, after that area.
+        let pages: Vec<Option<String>> = panel_at
+            .iter()
+            .enumerate()
+            .map(|(i, at)| {
+                let page = (*at).and_then(|at| {
+                    let maps = maps.as_ref()?;
+                    let page = maps.page_at(fmt_swtor::math::V3::from_array(at), None)?;
+                    maps.pages.get(page)?.display_name.clone()
+                });
+                page.or_else(|| destination_area_name(install, catalog, &script, i + 1, here))
+            })
+            .collect();
+        let floors = label_floors(&pages)
+            .into_iter()
+            .zip(panel_at)
+            .map(|(name, panel_at)| FloorLabel { name, panel_at })
+            .collect();
+        out.push((
+            index,
+            Panel {
+                id: 0,
+                record: info.record.clone(),
+                at: info.position,
+                script,
+                title,
+                floors,
+            },
+        ));
+    }
+    out
+}
+
+/// The names of the areas `data/areas.txt` lists, by id, without the
+/// "(Republic) " or "(Empire) " the list puts before some.
+fn area_names() -> &'static HashMap<String, String> {
+    static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        swtor_world::arealist::listed(&swtor_world::arealist::path())
+            .map(|all| {
+                all.into_iter()
+                    .map(|a| {
+                        let name = a
+                            .name
+                            .strip_prefix("(Republic) ")
+                            .or_else(|| a.name.strip_prefix("(Empire) "))
+                            .unwrap_or(&a.name)
+                            .to_string();
+                        (a.id, name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// The name of the area floor `n`'s event travels to, when one of its
+/// groups travels to another area.
+fn destination_area_name(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    script: &Script,
+    n: usize,
+    here: &str,
+) -> Option<String> {
+    let event = script.event_named(&elevators::floor_event(n))?;
+    event
+        .groups
+        .iter()
+        .flat_map(|g| g.actions.iter())
+        .filter(|a| crate::area_exits::is_travel(&a.name))
+        .filter_map(|a| crate::area_exits::trip_of(install, catalog, &a.arg))
+        .find(|t| t.area != here)
+        .and_then(|t| area_names().get(&t.area).cloned())
+}
+
+/// Whether a script's floor events ever move the player, with
+/// "Teleport To" or a travel action. A cantina jukebox's songs use the same
+/// window and the same floor events, but are no lift.
+fn moves_the_player(script: &Script) -> bool {
+    floor_actions(script).any(|a| {
+        a.name.trim().eq_ignore_ascii_case("Teleport To") || crate::area_exits::is_travel(&a.name)
+    })
+}
+
+/// Every action of every group of a script's floor events.
+fn floor_actions(script: &Script) -> impl Iterator<Item = &Action> {
+    script
+        .events
+        .iter()
+        .filter(|e| elevators::floor_of_event(&e.name).is_some())
+        .flat_map(|e| e.groups.iter().flat_map(|g| g.actions.iter()))
+}
+
+/// The "Teleport To" arguments of a script's floor events.
+fn floor_teleports(script: &Script) -> Vec<String> {
+    floor_actions(script)
+        .filter(|a| a.name.trim().eq_ignore_ascii_case("Teleport To"))
+        .map(|a| a.arg.clone())
+        .collect()
+}
+
+/// Makes the placeables at `panels`' indexes into elevator panels, and the
+/// loaded area's panels these. `first_id` is the interactable id of the
+/// placeable at index 0, and `use_ms` gives each placeable's own use time.
+pub(crate) fn install_panels(
+    interactables: &mut [play::interact::Interactable],
+    first_id: u64,
+    panels: Vec<(usize, Panel)>,
+    use_ms: &[Option<u64>],
+) {
+    let mut kept = Vec::new();
+    for (index, mut panel) in panels {
+        let Some(item) = interactables
+            .iter_mut()
+            .find(|i| i.id == first_id + index as u64)
+        else {
+            continue;
+        };
+        // A panel whose record names a speeder or a taxi is still a panel,
+        // and a terminal's default use time is not its own.
+        item.kind = play::interact::InteractableKind::Terminal;
+        item.channel_ms = use_ms.get(index).copied().flatten().unwrap_or(0);
+        item.name = panel.title.clone();
+        panel.id = item.id;
+        kept.push(panel);
+    }
+    info!("elevators: {} panels", kept.len());
+    if let Ok(mut all) = PANELS.lock() {
+        *all = kept;
+    }
+}
+
+/// Whether the player is a Republic character, from character select.
+fn player_is_republic() -> Option<bool> {
+    let class = viewer::run_env::var("OPENHERO_CLASS").ok()?;
+    Some(crate::charselect::class_info(&class).republic)
+}
+
+/// The truth of a script condition for the player. Quest variables come
+/// from the quest log. "Has Tag" is false, because the player carries no
+/// tags here, and "Is Faction" compares the player's faction. Other named
+/// tests are unknown. A negated condition is turned round.
+fn test_for_player(
+    script: &Script,
+    c: &Condition,
+    log: &sim::quests::Log,
+    republic: Option<bool>,
+) -> Option<bool> {
+    let named = match c.op.trim().to_ascii_lowercase().as_str() {
+        "has tag" => Some(false),
+        "is faction" => {
+            let wants_republic = c.value.trim().eq_ignore_ascii_case("republic");
+            let wants_empire = c.value.trim().eq_ignore_ascii_case("empire")
+                || c.value.trim().eq_ignore_ascii_case("imperial");
+            match republic {
+                Some(r) if wants_republic => Some(r),
+                Some(r) if wants_empire => Some(!r),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(holds) = named {
+        return Some(holds != c.negated);
+    }
+    let value = |t: &hydra::Term| hydra::quest_value(t, log);
+    hydra::test_condition(script, c, &value)
+}
+
+/// The first group of `script`'s event `event` whose conditions hold for
+/// the player.
+fn group_for(
+    script: &Script,
+    event: &str,
+    log: &sim::quests::Log,
+) -> Option<hydra::Group> {
+    let republic = player_is_republic();
+    script
+        .event_named(event)?
+        .first_group(|c| test_for_player(script, c, log, republic))
+        .cloned()
+}
+
+/// The floors (from 1) the panel's "On Use" turns off with
+/// "Disable Wnkavator".
+fn disabled_floors(script: &Script, log: &sim::quests::Log) -> HashSet<usize> {
+    group_for(script, "On Use", log)
+        .map(|g| {
+            g.actions
+                .iter()
+                .filter(|a| a.name.trim().eq_ignore_ascii_case("Disable Wnkavator"))
+                .filter_map(|a| a.arg.trim().parse::<usize>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What the window shows for one floor.
+#[derive(Debug, Clone, PartialEq)]
+struct FloorRow {
+    number: usize,
+    name: String,
+    mission: String,
+    available: bool,
+}
+
+/// The rows of `panel`'s window for the player, and the floor they stand
+/// on (from 1, 0 when none).
+fn rows_for(
+    panel: &Panel,
+    here: &str,
+    log: &sim::quests::Log,
+    missions: Option<&swtor_world::quests::Missions>,
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    marker_names: &HashSet<String>,
+) -> (Vec<FloorRow>, usize) {
+    let at = Vec3::from(panel.at);
+    let current = panel
+        .floors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| Some((i + 1, Vec3::from(f.panel_at?).distance(at))))
+        .filter(|(_, d)| *d < SAME_PANEL_M)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |(n, _)| n);
+    let disabled = disabled_floors(&panel.script, log);
+    let rows = panel
+        .floors
+        .iter()
+        .enumerate()
+        .map(|(i, floor)| {
+            let number = i + 1;
+            let group = group_for(&panel.script, &elevators::floor_event(number), log);
+            // A floor leads somewhere when its event's group can run, and
+            // its marker or its area is there to arrive at.
+            let reachable = group.as_ref().is_some_and(|g| {
+                let goes = g.actions.iter().all(|a| {
+                    if a.name.trim().eq_ignore_ascii_case("Teleport To") {
+                        marker_names.contains(&a.arg.trim().to_ascii_lowercase())
+                    } else if crate::area_exits::is_travel(&a.name) {
+                        crate::area_exits::trip_of(install, catalog, &a.arg).is_some_and(|t| {
+                            t.area == here || crate::area_exits::area_exists(install, &t.area)
+                        })
+                    } else {
+                        true
+                    }
+                });
+                goes
+            });
+            // The mission a floor's ride would move on, as its note.
+            let mission = group
+                .as_ref()
+                .and_then(|g| {
+                    let missions = missions?;
+                    g.sets().into_iter().find_map(|(quest, variable)| {
+                        missions
+                            .waits_on_hook(log, &quest, &variable)
+                            .then(|| missions.find(&quest).and_then(|m| m.title.clone()))
+                            .flatten()
+                    })
+                })
+                .unwrap_or_default();
+            FloorRow {
+                number,
+                name: floor.name.clone(),
+                mission,
+                available: number == current || (reachable && !disabled.contains(&number)),
+            }
+        })
+        .collect();
+    (rows, current)
+}
+
+/// The window open for a panel.
+#[derive(Resource)]
+pub(crate) struct ElevatorWindow {
+    panel: u64,
+    current: usize,
+    available: Vec<bool>,
+    /// The area it was opened in.
+    area: String,
+}
+
+/// Opens the window when the player uses a panel: one button per floor,
+/// the floor they stand on marked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut index: ResMut<crate::QuestIndex>,
+    area: Option<Res<viewer::AreaPlay>>,
+    install: Option<Res<viewer::SharedInstall>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+    #[cfg(feature = "flash_hud")] overlay: Option<Res<crate::flash::Overlay>>,
+    window: Option<Res<ElevatorWindow>>,
+    run: Option<Res<ElevatorRun>>,
+) {
+    let Some(id) = USED.lock().ok().and_then(|mut u| u.take()) else {
+        return;
+    };
+    if window.is_some() || run.is_some() {
+        return;
+    }
+    let (Some(area), Some(install), Some(catalog)) = (area, install, catalog) else {
+        return;
+    };
+    let Some(panel) = PANELS
+        .lock()
+        .ok()
+        .and_then(|all| all.iter().find(|p| p.id == id).cloned())
+    else {
+        return;
+    };
+    let marker_names: HashSet<String> = markers()
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let log = game.world.quests.clone();
+    let (rows, current) = rows_for(
+        &panel,
+        &area.id,
+        &log,
+        index.loaded(),
+        &install.0,
+        &catalog.0,
+        &marker_names,
+    );
+    info!(
+        "elevators: {} ({}) open at floor {current}: {:?}",
+        panel.title,
+        panel.record,
+        rows.iter()
+            .map(|r| format!(
+                "{} {}{}",
+                r.number,
+                r.name,
+                if r.available { "" } else { " (off)" }
+            ))
+            .collect::<Vec<_>>()
+    );
+    #[cfg(feature = "flash_hud")]
+    if let Some(overlay) = overlay {
+        use flash_hud::Value;
+        let mut args = vec![
+            Value::String(panel.title.clone()),
+            Value::Number(current as f64),
+        ];
+        for r in &rows {
+            args.extend([
+                Value::Number(r.number as f64),
+                Value::String(r.name.clone()),
+                Value::String(String::new()),
+                Value::String(r.mission.clone()),
+                Value::Bool(r.available),
+            ]);
+        }
+        overlay.thread.invoke("onChangedElevatorBoardData", args);
+        overlay
+            .thread
+            .invoke("onChangedGuiElevatorBoardEnabled", vec![Value::Bool(true)]);
+        commands.insert_resource(ElevatorWindow {
+            panel: panel.id,
+            current,
+            available: rows.iter().map(|r| r.available).collect(),
+            area: area.id.clone(),
+        });
+        return;
+    }
+    // With no HUD movie to pick from, the next floor that leads somewhere
+    // is taken.
+    let next = (1..=rows.len())
+        .map(|k| (current + k - 1) % rows.len() + 1)
+        .find(|n| *n != current && rows[n - 1].available);
+    match next {
+        Some(n) => {
+            game.log
+                .push(format!("{}: going to {}", panel.title, rows[n - 1].name));
+            start_floor(&mut commands, &panel, n, &log, &area.id);
+        }
+        None => game.log.push(format!("{} goes nowhere now", panel.title)),
+    }
+}
+
+/// Takes the floor the player clicked, or the window's closing.
+pub(crate) fn choose(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    area: Option<Res<viewer::AreaPlay>>,
+    window: Option<Res<ElevatorWindow>>,
+) {
+    let picked = PICKED.lock().ok().and_then(|mut p| p.take());
+    let closed = CLOSED
+        .lock()
+        .map(|mut c| std::mem::take(&mut *c))
+        .unwrap_or(false);
+    let Some(window) = window else { return };
+    let here = area.as_ref().map(|a| a.id.clone()).unwrap_or_default();
+    // A window left behind by an area change goes.
+    if window.area != here {
+        commands.remove_resource::<ElevatorWindow>();
+        return;
+    }
+    if let Some(n) = picked.map(|n| n as usize)
+        && n != window.current
+        && window.available.get(n.wrapping_sub(1)).copied() == Some(true)
+        && let Some(panel) = PANELS
+            .lock()
+            .ok()
+            .and_then(|all| all.iter().find(|p| p.id == window.panel).cloned())
+    {
+        let log = game.world.quests.clone();
+        info!("elevators: {} to floor {n}", panel.title);
+        game.log.push(format!(
+            "{}: going to {}",
+            panel.title,
+            panel.floors[n - 1].name
+        ));
+        start_floor(&mut commands, &panel, n, &log, &here);
+        commands.remove_resource::<ElevatorWindow>();
+        return;
+    }
+    if closed {
+        commands.remove_resource::<ElevatorWindow>();
+    }
+}
+
+/// Closes the window from Escape.
+#[cfg(feature = "flash_hud")]
+pub(crate) fn shut_window(overlay: &crate::flash::Overlay) {
+    overlay.thread.invoke(
+        "onChangedGuiElevatorBoardEnabled",
+        vec![flash_hud::Value::Bool(false)],
+    );
+    close();
+}
+
+/// One line of actions running: a group of a script's event, and the
+/// script it belongs to.
+#[derive(Debug, Clone)]
+struct Thread {
+    actions: Vec<Action>,
+    next: usize,
+    /// The run's clock when it may go on, after a "Wait".
+    wait_until: f32,
+}
+
+/// A fade under way: from one black to another over a time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fade {
+    from: f32,
+    to: f32,
+    start: f32,
+    seconds: f32,
+}
+
+impl Fade {
+    fn alpha(&self, now: f32) -> f32 {
+        if self.seconds <= 0.0 {
+            return self.to;
+        }
+        let k = ((now - self.start) / self.seconds).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * k
+    }
+}
+
+/// A floor's sequence under way.
+#[derive(Resource)]
+pub(crate) struct ElevatorRun {
+    title: String,
+    threads: Vec<Thread>,
+    /// Seconds since the run started.
+    clock: f32,
+    fade: Fade,
+    /// The area it started in.
+    area: String,
+    /// The actions not run, logged once each.
+    skipped: HashSet<String>,
+    /// The run moved the player to another area.
+    left: bool,
+}
+
+/// Starts floor `n`'s event of `panel`'s script.
+fn start_floor(
+    commands: &mut Commands,
+    panel: &Panel,
+    n: usize,
+    log: &sim::quests::Log,
+    here: &str,
+) {
+    let Some(group) = group_for(&panel.script, &elevators::floor_event(n), log) else {
+        info!("elevators: {} floor {n}: no group holds", panel.record);
+        return;
+    };
+    commands.insert_resource(ElevatorRun {
+        title: panel.title.clone(),
+        threads: vec![Thread {
+            actions: group.actions,
+            next: 0,
+            wait_until: 0.0,
+        }],
+        clock: 0.0,
+        fade: Fade {
+            from: 0.0,
+            to: 0.0,
+            start: 0.0,
+            seconds: 0.0,
+        },
+        area: here.to_string(),
+        skipped: HashSet::new(),
+        left: false,
+    });
+}
+
+/// A script read from the install, cached by name.
+fn script_named(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+) -> Option<Arc<Script>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Script>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().ok()?.get(name) {
+        return found.clone();
+    }
+    let read = catalog
+        .fields_by_name(install, name)
+        .ok()
+        .map(|f| Arc::new(hydra::read(name, &f.fields)));
+    cache.lock().ok()?.insert(name.to_string(), read.clone());
+    read
+}
+
+/// Moves the player to `marker`, standing on the floor nearest it and
+/// facing its way, with the camera behind them.
+fn teleport(world: &mut World, marker: &Marker) {
+    let placed = Vec3::from(marker.at);
+    let Some(mut walk) = world.get_resource_mut::<viewer::Walk>() else {
+        return;
+    };
+    let at = viewer::area_to_bevy(
+        walk.collision
+            .spawn_feet(&walk.body, viewer::bevy_to_area(placed)),
+    );
+    walk.motion = viewer::collision::Motion {
+        feet: viewer::bevy_to_area(at),
+        ..Default::default()
+    };
+    let Some(mut game) = world.get_resource_mut::<Game>() else {
+        return;
+    };
+    let nose = Vec3::from(marker.facing);
+    if nose.x.abs() + nose.z.abs() > 1e-3 {
+        let facing = nose.x.atan2(-nose.z).rem_euclid(std::f32::consts::TAU);
+        game.facing = facing;
+        game.body_yaw = facing;
+        game.rig.yaw = facing;
+    }
+    let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
+    if let Some(me) = game
+        .world
+        .units
+        .iter_mut()
+        .find(|u| u.id == sim::demo::PLAYER)
+    {
+        me.position = sim_at;
+    }
+    info!("elevators: teleported to {} at {at:?}", marker.name);
+}
+
+/// Sets a quest variable a floor's event sets, as a mission's own script
+/// would.
+fn set_quest_state(world: &mut World, arg: &str) {
+    let Some((quest, variable)) = hydra::split_variable(arg) else {
+        return;
+    };
+    world.resource_scope(|world, mut index: Mut<crate::QuestIndex>| {
+        let Some(missions) = index.loaded() else {
+            return;
+        };
+        let Some(mut game) = world.get_resource_mut::<Game>() else {
+            return;
+        };
+        let g = &mut *game;
+        let changes = missions.record_hook(&mut g.world.quests, &quest, &variable);
+        if !changes.is_empty() {
+            crate::combat_input::report_mission_changes(g, missions, changes);
+            crate::story::save_quests(g);
+        }
+    });
+}
+
+/// Runs the floor's sequence: each line of actions in turn, waits and all,
+/// with the fades drawn over the screen. The player stands still while it
+/// runs.
+pub(crate) fn run(world: &mut World) {
+    let Some(mut state) = world.remove_resource::<ElevatorRun>() else {
+        if fade_alpha() > 0.0 {
+            set_fade_alpha(0.0);
+        }
+        return;
+    };
+    let dt = world
+        .get_resource::<Time>()
+        .map_or(0.0, |t| t.delta_secs());
+    state.clock += dt;
+    let now = state.clock;
+    let here = world
+        .get_resource::<viewer::AreaPlay>()
+        .map(|a| a.id.clone())
+        .unwrap_or_default();
+    // An area change part way ends it.
+    if here != state.area || state.left {
+        set_fade_alpha(0.0);
+        return;
+    }
+    let (install, catalog) = match (
+        world.get_resource::<viewer::SharedInstall>(),
+        world.get_resource::<viewer::SharedCatalog>(),
+    ) {
+        (Some(i), Some(c)) => (i.0.clone(), c.0.clone()),
+        _ => {
+            set_fade_alpha(0.0);
+            return;
+        }
+    };
+    let republic = player_is_republic();
+    let mut started: Vec<Thread> = Vec::new();
+    let mut threads = std::mem::take(&mut state.threads);
+    for thread in &mut threads {
+        while thread.next < thread.actions.len() && now >= thread.wait_until {
+            let action = thread.actions[thread.next].clone();
+            thread.next += 1;
+            let name = action.name.trim().to_ascii_lowercase();
+            let seconds = || action.arg.trim().parse::<f32>().unwrap_or(0.0).max(0.0);
+            match name.as_str() {
+                "wait" => thread.wait_until = now + seconds(),
+                "fade to black" | "fade from black" => {
+                    state.fade = Fade {
+                        from: state.fade.alpha(now),
+                        to: if name == "fade to black" { 1.0 } else { 0.0 },
+                        start: now,
+                        seconds: seconds(),
+                    };
+                }
+                "teleport to" => {
+                    let marker = markers()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&action.arg.trim().to_ascii_lowercase()).cloned());
+                    match marker {
+                        Some(marker) => teleport(world, &marker),
+                        None => info!(
+                            "elevators: no marker named {} in {here}",
+                            action.arg.trim()
+                        ),
+                    }
+                }
+                "travel to" | "travel to via path" => {
+                    if let Some(trip) = crate::area_exits::trip_of(&install, &catalog, &action.arg)
+                        && trip.area != here
+                        && crate::area_exits::area_exists(&install, &trip.area)
+                    {
+                        info!("elevators: {} travels to {}", state.title, trip.area);
+                        crate::area_exits::ask_trip(trip);
+                        state.left = true;
+                    }
+                }
+                "play sfx" | "play sfx from camera" => {
+                    let event = action.arg.trim().to_string();
+                    if !event.is_empty()
+                        && let Some(mut sounds) =
+                            world.get_resource_mut::<viewer_bodies::fx::FxSoundQueue>()
+                    {
+                        sounds.0.push(viewer_bodies::fx::AttenuatedSoundEvent {
+                            start_event: event,
+                            stop_event: String::new(),
+                            gain: 1.0,
+                            fade_in: 0.0,
+                            fade_out: 0.0,
+                            is_3d: false,
+                            world_pos: None,
+                            source_entity: None,
+                            min_distance: 8.0,
+                            max_distance: 45.0,
+                            cutoff_distance: 55.0,
+                            volume_outside_cones: 1.0,
+                            delay: 0.0,
+                            always_play: true,
+                        });
+                    }
+                }
+                "set quest state" => set_quest_state(world, &action.arg),
+                "execute hydra script" => {
+                    let Some((script, event)) = elevators::script_call(&action.arg) else {
+                        continue;
+                    };
+                    let Some(script) = script_named(&install, &catalog, &script) else {
+                        info!("elevators: no script {script}");
+                        continue;
+                    };
+                    let log = world
+                        .get_resource::<Game>()
+                        .map(|g| g.world.quests.clone())
+                        .unwrap_or_default();
+                    let group = script
+                        .event_named(&event)
+                        .and_then(|e| e.first_group(|c| test_for_player(&script, c, &log, republic)))
+                        .cloned();
+                    // A called event runs beside the caller: the shared
+                    // fade's 4 seconds are the floor event's own "Wait 4".
+                    if let Some(group) = group {
+                        started.push(Thread {
+                            actions: group.actions,
+                            next: 0,
+                            wait_until: now,
+                        });
+                    }
+                }
+                _ => {
+                    if state.skipped.insert(action.name.clone()) {
+                        info!(
+                            "elevators: {} does not run {} {}",
+                            state.title, action.name, action.arg
+                        );
+                    }
+                }
+            }
+            if state.left {
+                break;
+            }
+        }
+    }
+    threads.extend(started);
+    threads.retain(|t| t.next < t.actions.len() || now < t.wait_until);
+    set_fade_alpha(state.fade.alpha(now));
+    if state.left {
+        set_fade_alpha(0.0);
+        return;
+    }
+    let done = threads.is_empty() || now > LONGEST_RUN_S;
+    if done {
+        // A sequence that ends black comes back.
+        if state.fade.alpha(now) > 0.0 && state.fade.to > 0.0 {
+            state.fade = Fade {
+                from: state.fade.alpha(now),
+                to: 0.0,
+                start: now,
+                seconds: RECOVER_FADE_S,
+            };
+            state.threads = vec![Thread {
+                actions: vec![Action {
+                    name: "Wait".into(),
+                    arg: RECOVER_FADE_S.to_string(),
+                    subject: None,
+                }],
+                next: 0,
+                wait_until: 0.0,
+            }];
+            if now <= LONGEST_RUN_S + 1.0 {
+                world.insert_resource(state);
+            } else {
+                set_fade_alpha(0.0);
+            }
+            return;
+        }
+        if state.fade.alpha(now) <= 0.0 || now > LONGEST_RUN_S + 1.0 {
+            set_fade_alpha(0.0);
+            info!("elevators: {} done after {now:.1} s", state.title);
+            return;
+        }
+    }
+    state.threads = threads;
+    world.insert_resource(state);
+}
+
+/// Keeps the player still while a floor's sequence runs.
+pub(crate) fn hold_still(run: Option<Res<ElevatorRun>>, mut game: ResMut<Game>) {
+    if run.is_some() {
+        game.movement = (0.0, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floors_take_their_pages_names_numbered_when_shared() {
+        let pages = vec![
+            Some("Operations Control".to_string()),
+            Some("Public Boss".to_string()),
+            Some("Public Boss".to_string()),
+            None,
+        ];
+        assert_eq!(
+            label_floors(&pages),
+            [
+                "Operations Control",
+                "Public Boss (1)",
+                "Public Boss (2)",
+                "Floor 4"
+            ]
+        );
+    }
+
+    #[test]
+    fn titles_come_from_the_records_last_word() {
+        assert_eq!(
+            title_from_record("plc.daily_area.iokath.wonka_raid_entrance"),
+            "Raid Entrance"
+        );
+        assert_eq!(title_from_record("plc.x.wnk"), "Elevator");
+    }
+
+    #[test]
+    fn has_tag_is_false_for_the_player_and_not_turns_it() {
+        let script = Script {
+            name: "hyd.x".into(),
+            events: vec![],
+            toolbox: vec![],
+        };
+        let tag = |negated| Condition {
+            subject: None,
+            op: "Has Tag".into(),
+            value: "tag.x.is_polymorphed".into(),
+            negated,
+        };
+        let log = sim::quests::Log::default();
+        assert_eq!(test_for_player(&script, &tag(false), &log, None), Some(false));
+        assert_eq!(test_for_player(&script, &tag(true), &log, None), Some(true));
+        let faction = Condition {
+            subject: None,
+            op: "Is Faction".into(),
+            value: "republic".into(),
+            negated: false,
+        };
+        assert_eq!(
+            test_for_player(&script, &faction, &log, Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            test_for_player(&script, &faction, &log, Some(false)),
+            Some(false)
+        );
+        assert_eq!(test_for_player(&script, &faction, &log, None), None);
+    }
+
+    #[test]
+    fn fades_ease_between_their_ends() {
+        let f = Fade {
+            from: 0.0,
+            to: 1.0,
+            start: 1.0,
+            seconds: 0.5,
+        };
+        assert_eq!(f.alpha(0.5), 0.0);
+        assert!((f.alpha(1.25) - 0.5).abs() < 1e-6);
+        assert_eq!(f.alpha(2.0), 1.0);
+    }
+}

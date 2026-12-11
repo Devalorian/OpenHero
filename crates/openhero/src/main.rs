@@ -120,6 +120,7 @@ use viewer_talk::*;
 mod area_exits;
 mod area_stream;
 mod area_switch;
+mod elevators;
 mod armory;
 #[cfg(feature = "flash_hud")]
 mod ccs;
@@ -375,6 +376,10 @@ fn main() {
     )
     .add_systems(Update, area_switch::cycle_for_testing)
     .add_systems(Update, area_exits::travel_when_asked)
+    .add_systems(
+        Update,
+        (elevators::open, elevators::choose, elevators::run).chain(),
+    )
     .add_systems(
         AreaStartup,
         (
@@ -638,7 +643,8 @@ fn main() {
         FixedUpdate,
         step.run_if(not(resource_exists::<AreaLoad>))
             .run_if(not(resource_exists::<Picking>)),
-    );
+    )
+    .add_systems(FixedUpdate, elevators::hold_still.before(step));
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
         .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud))

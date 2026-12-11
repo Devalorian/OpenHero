@@ -32,6 +32,17 @@ pub struct SkinMaterialUniform {
     pub flags: u32,
     pub wrinkle_mult1: Vec4,
     pub wrinkle_mult2: Vec4,
+    pub normal_strength: f32,
+}
+
+/// Global multiplier for skin base normal map strength (`1.0`, `2.0`, or `4.0`).
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct SkinNormalStrength(pub f32);
+
+impl Default for SkinNormalStrength {
+    fn default() -> Self {
+        Self(1.0)
+    }
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -46,6 +57,7 @@ pub struct SkinMaterialExt {
     pub flags: u32,
     pub wrinkle_mult1: Vec4,
     pub wrinkle_mult2: Vec4,
+    pub normal_strength: f32,
     #[texture(101)]
     #[sampler(102)]
     pub ramp_texture: Handle<Image>,
@@ -86,6 +98,7 @@ impl From<&SkinMaterialExt> for SkinMaterialUniform {
             flags: ext.flags,
             wrinkle_mult1: ext.wrinkle_mult1,
             wrinkle_mult2: ext.wrinkle_mult2,
+            normal_strength: ext.normal_strength,
         }
     }
 }
@@ -151,7 +164,8 @@ impl Plugin for SkinPlugin {
         embedded_asset!(app, "skin.wgsl");
         app.add_plugins(MaterialPlugin::<SkinMaterial>::default())
             .init_resource::<UpgradedSkins>()
-            .add_systems(PostUpdate, upgrade_skin_materials)
+            .init_resource::<SkinNormalStrength>()
+            .add_systems(PostUpdate, (upgrade_skin_materials, sync_skin_normal_strength))
             .add_systems(PostUpdate, crate::upgrades::prune::<UpgradedSkins>);
     }
 }
@@ -167,6 +181,7 @@ fn upgrade_skin_materials(
     mut skins: ResMut<Assets<SkinMaterial>>,
     mut cache: ResMut<UpgradedSkins>,
     ramp: Res<SwtorRampTexture>,
+    normal_strength: Res<SkinNormalStrength>,
 ) {
     for (entity, mat, skin) in &query {
         let id = mat.0.id();
@@ -232,6 +247,7 @@ fn upgrade_skin_materials(
                     flags,
                     wrinkle_mult1: Vec4::from_array(skin.wrinkle_mult1),
                     wrinkle_mult2: Vec4::from_array(skin.wrinkle_mult2),
+                    normal_strength: normal_strength.0,
                     ramp_texture: ramp_handle,
                     age_map: skin.age_map.clone(),
                     wrinkle_map: skin.wrinkle_map.clone(),
@@ -255,5 +271,17 @@ fn upgrade_skin_materials(
             .remove::<MeshMaterial3d<StandardMaterial>>()
             .insert(crate::upgrades::SourceMaterial(mat.0.clone()))
             .insert(MeshMaterial3d(skin_handle));
+    }
+}
+
+fn sync_skin_normal_strength(
+    strength: Res<SkinNormalStrength>,
+    mut skins: ResMut<Assets<SkinMaterial>>,
+) {
+    if !strength.is_changed() {
+        return;
+    }
+    for (_, mat) in skins.iter_mut() {
+        mat.extension.normal_strength = strength.0;
     }
 }

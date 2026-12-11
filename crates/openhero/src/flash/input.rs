@@ -363,6 +363,7 @@ pub(super) fn escape(
     mut overlay: ResMut<Overlay>,
     mut game: ResMut<crate::Game>,
     taxi: Option<Res<crate::taxi::TaxiWindow>>,
+    elevator: Option<Res<crate::elevators::ElevatorWindow>>,
 ) {
     if !std::mem::take(&mut game.escape) {
         return;
@@ -389,6 +390,10 @@ pub(super) fn escape(
     o.prefs_open = g.flash_prefs_open;
     if taxi.is_some() {
         crate::taxi::close();
+        closed = true;
+    }
+    if elevator.is_some() {
+        crate::elevators::shut_window(o);
         closed = true;
     }
     if closed {

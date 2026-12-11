@@ -225,6 +225,7 @@ pub(super) fn options_fingerprint(g: &crate::Game, bevy_char_sheet: bool) -> u64
     g.menu.subtitle.speaker_name().hash(&mut h);
     g.menu.subtitle.conversation_sharpen.hash(&mut h);
     g.menu.subtitle.character_upscale_2x.hash(&mut h);
+    g.menu.subtitle.skin_normal_strength_name().hash(&mut h);
     h.finish()
 }
 
@@ -269,6 +270,7 @@ pub(super) fn build_options(g: &crate::Game, bevy_char_sheet: bool) -> flash_hud
         speaker_colour: g.menu.subtitle.speaker_name().to_string(),
         cnv_sharpen: g.menu.subtitle.conversation_sharpen,
         char_upscale: g.menu.subtitle.character_upscale_2x,
+        skin_normal_strength: g.menu.subtitle.skin_normal_strength_name().to_string(),
     }
 }
 
