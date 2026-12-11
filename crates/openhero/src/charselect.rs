@@ -1539,6 +1539,14 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `text:DELETE`: typed into the movie's focused field, a character
+        // at a time, as the keyboard's text arrives.
+        "text" => {
+            for ch in arg.chars() {
+                overlay.thread.key(flash_hud::KeyInput::Text(ch));
+            }
+            *until = now + 0.5;
+        }
         // `ui:<filter>`: the HUD's visible elements whose path holds the
         // filter, with their place and size, to the log.
         "ui" => {
