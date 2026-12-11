@@ -93,9 +93,29 @@ pub fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Optio
         .map(|e| e.text.to_string())
 }
 
+/// The player's generic lines ([`fmt_swtor::cnv::GENERIC_LINES`]), read once.
+fn generic_lines<'a>(
+    catalog: &viewer::talk::PrototypeCatalog,
+    install: &tor_vfs::Install,
+) -> Option<&'a fmt_swtor::cnv::Conversation> {
+    static LINES: std::sync::OnceLock<Option<fmt_swtor::cnv::Conversation>> =
+        std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let fields = catalog
+                .fields_by_name(install, fmt_swtor::cnv::GENERIC_LINES)
+                .ok()?;
+            fmt_swtor::cnv::read(&fields)
+        })
+        .as_ref()
+}
+
 /// Each node's spoken line and optional short dialogue wheel paraphrase from
 /// the install's string tables. Real text is returned only when `show_text`
-/// is true; otherwise a stand-in gives the line's number and length.
+/// is true; otherwise a stand-in gives the line's number and length. A line
+/// whose spoken string is empty (the player's unspoken replies, which carry
+/// only their wheel paraphrase) or that the install lacks gets no spoken
+/// entry: it says nothing ([`viewer::talk::Walk::mute`]).
 pub fn node_lines(
     install: &tor_vfs::Install,
     c: &fmt_swtor::cnv::Conversation,
@@ -140,7 +160,9 @@ pub fn node_lines(
                     } else {
                         format!("(line {id}, {} characters)", spoken.chars().count())
                     };
-                    spoken_out.insert(n.id, shown);
+                    if !spoken.trim().is_empty() {
+                        spoken_out.insert(n.id, shown);
+                    }
                     if let Some(short) = paraphrase.as_deref() {
                         let shown_short = if show_text {
                             short.to_string()
@@ -150,13 +172,9 @@ pub fn node_lines(
                         wheel_out.insert(n.id, shown_short);
                     }
                 }
-                None => {
-                    spoken_out.insert(n.id, format!("(line {id}: not in its table)"));
-                }
+                None => {}
             },
-            _ => {
-                spoken_out.insert(n.id, format!("(line {id}: table not in the install)"));
-            }
+            _ => {}
         }
     }
     (spoken_out, wheel_out)
@@ -392,7 +410,43 @@ pub fn open_conversation_with(
             game.log
                 .push(format!("  starts at node {id}, spoken by {speaker}"));
             let show_text = std::env::var("OPENHERO_CNV_TEXT").is_ok_and(|v| v == "1");
-            let (lines, wheel_lines) = node_lines(install, &c, show_text);
+            let (mut lines, wheel_lines) = node_lines(install, &c, show_text);
+            // Replies the player says with a shared generic line: the
+            // class's wording is the subtitle (unless the reply has its
+            // own) and the class's generic bank holds the voice.
+            let mut generic = std::collections::HashMap::new();
+            let mut generic_bank = None;
+            if c.nodes.iter().any(|n| n.player && n.generic.is_some())
+                && let Some(lines_of) = generic_lines(catalog, install)
+            {
+                let (said_lines, _) = node_lines(install, lines_of, show_text);
+                for n in c.nodes.iter().filter(|n| n.player) {
+                    let Some(number) = n.generic else { continue };
+                    let Some(said) = fmt_swtor::cnv::generic_line(lines_of, number, &class, female)
+                    else {
+                        continue;
+                    };
+                    generic.insert(n.id, said.id);
+                    if !lines.contains_key(&n.id)
+                        && let Some(text) = said_lines.get(&said.id)
+                    {
+                        lines.insert(n.id, text.clone());
+                    }
+                }
+                if !generic.is_empty() {
+                    let path = fmt_swtor::cnv::generic_bank_path(&active_lang(), &class, female);
+                    generic_bank = install.read(&path).and_then(|b| b.ok()).map(|b| b.to_vec());
+                    game.log.push(format!(
+                        "  generic replies: {} ({path}: {})",
+                        generic.len(),
+                        if generic_bank.is_some() {
+                            "found"
+                        } else {
+                            "not in the install"
+                        }
+                    ));
+                }
+            }
             // On-screen names from the install's string tables when text is
             // shown; the internal name's last part otherwise.
             let mut found = 0;
@@ -458,6 +512,12 @@ pub fn open_conversation_with(
                 }
             };
             let mut walk = viewer::talk::Walk::new(c.clone(), id);
+            walk.mute = c
+                .nodes
+                .iter()
+                .filter(|n| n.line.is_some() && !lines.contains_key(&n.id))
+                .map(|n| n.id)
+                .collect();
             walk.know(&game.world.quests);
             walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
@@ -473,6 +533,8 @@ pub fn open_conversation_with(
                 speaker_fqns,
                 lines,
                 wheel_lines,
+                generic,
+                generic_bank,
                 class,
                 female,
                 director: None,
@@ -599,12 +661,28 @@ pub fn speak(
         ..VoiceState::default()
     };
     t.unvoiced = 0.0;
-    if node.line.is_none() {
+    if !t.walk.says_something(node) {
         return;
     }
-    let Some(bank) = &t.bank else { return };
-    if voice_decode.bank_key.0 != t.name || voice_decode.bank_key.1 != bank.len() {
-        voice_decode.bank_key = (t.name.clone(), bank.len());
+    // A reply said with a generic line is voiced from the class's generic
+    // bank; any other line from the conversation's own.
+    let (bank, bank_name, wanted) = match t.generic.get(&node_id) {
+        Some(&said) => (
+            t.generic_bank.as_ref(),
+            format!("{} {} {}", fmt_swtor::cnv::GENERIC_LINES, t.class, t.female),
+            vec![fmt_swtor::cnv::generic_voice_entry(
+                said, &t.class, t.female,
+            )],
+        ),
+        None => (
+            t.bank.as_ref(),
+            t.name.clone(),
+            fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female),
+        ),
+    };
+    let Some(bank) = bank else { return };
+    if voice_decode.bank_key.0 != bank_name || voice_decode.bank_key.1 != bank.len() {
+        voice_decode.bank_key = (bank_name, bank.len());
         voice_decode.bank_index.clear();
         voice_decode.bank_samples.clear();
         voice_decode.bank_unreadable = false;
@@ -631,7 +709,6 @@ pub fn speak(
         println!("voice bank unreadable");
         return g.log.push("voice bank unreadable".into());
     }
-    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female);
     let Some(&(offset, len)) = wanted.iter().find_map(|w| voice_decode.bank_index.get(w)) else {
         let msg = format!(
             "voice: node {node_id} has none (wanted {}, bank has e.g. {:?})",
@@ -1433,7 +1510,8 @@ pub fn film(
                 // done when its voice ends, or after a short reading pause
                 // when the install has no audio for it.
                 let mut line_done = director.node_finished();
-                if director.node_duration <= 0.0 && node.line.is_some() {
+                let says = t.walk.says_something(&node);
+                if director.node_duration <= 0.0 && says {
                     if t.voice.finished == Some(node.id) {
                         line_done = true;
                     } else if !t.voice.playing {
@@ -1442,7 +1520,7 @@ pub fn film(
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
                 } else if line_done
-                    && node.line.is_some()
+                    && says
                     && voice_holds_line(
                         &t.voice,
                         node.id,
@@ -1499,7 +1577,11 @@ pub fn film(
         // after the reading pause when it has none), then the walk moves on,
         // past the last line to the end of the conversation.
         if t.director.is_none()
-            && let Some(node_id) = t.walk.node().filter(|n| n.line.is_some()).map(|n| n.id)
+            && let Some(node_id) = t
+                .walk
+                .node()
+                .filter(|n| t.walk.says_something(n))
+                .map(|n| n.id)
             && !t.walk.is_choice_for(&t.class, t.female)
         {
             let done = if t.voice.finished == Some(node_id) {

@@ -200,6 +200,12 @@ pub struct Walk {
     /// the saved ones it started with ([`Walk::know`]) and what the nodes it
     /// has entered set since. Branches are weighed against them.
     pub known: HashMap<u64, i64>,
+    /// Nodes whose line says nothing: the string is empty (the player's
+    /// unspoken replies, "Goodbye." or "[Attack]" on the wheel, whose only
+    /// text is the wheel's paraphrase) or the install lacks it. Nothing is
+    /// shown or voiced for them; they play their own timeline, if any, and
+    /// pass on like a node with no line ([`Walk::says_something`]).
+    pub mute: std::collections::HashSet<i64>,
 }
 
 /// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
@@ -236,6 +242,7 @@ impl Walk {
             at: Some(start),
             entered: vec![start],
             known: HashMap::new(),
+            mute: Default::default(),
         };
         walk.note_action(start);
         walk
@@ -288,6 +295,12 @@ impl Walk {
 
     pub fn node(&self) -> Option<&fmt_swtor::cnv::Node> {
         self.conversation.node(self.at?)
+    }
+
+    /// Whether node `n` has a line to show and speak: one that is not
+    /// [`Walk::mute`].
+    pub fn says_something(&self, n: &fmt_swtor::cnv::Node) -> bool {
+        n.line.is_some() && !self.mute.contains(&n.id)
     }
 
     /// The nodes that can follow the current one, through link nodes.
@@ -359,14 +372,14 @@ impl Walk {
         }
     }
 
-    /// Steps automatically past pure routing nodes (no spoken line and no
-    /// timed cinematic beat) as long as they do not present a player wheel
+    /// Steps automatically past pure routing nodes (no line that says
+    /// something and no timed cinematic beat) as long as they do not present a player wheel
     /// choice. Stops at the first spoken line, timed silent beat, choice hub,
     /// or conversation end (at most 16 hops so a cycle cannot hang).
     pub fn skip_silent_routing(&mut self, class: &str, female: bool) {
         for _ in 0..16 {
             let Some(node) = self.node() else { break };
-            let has_line = node.line.is_some();
+            let has_line = self.says_something(node);
             let has_beat = node.duration(class, female).is_some();
             if has_line || has_beat || self.is_choice_for(class, female) {
                 break;
@@ -1746,6 +1759,59 @@ mod tests {
             w.is_choice(),
             "one spoken player line: still the player's to pick"
         );
+    }
+
+    #[test]
+    fn an_unspoken_reply_with_no_beat_passes_straight_on() {
+        // Braden's "Let's talk credits.": a wheel reply whose string holds
+        // only the wheel's paraphrase (nothing spoken, no voice) and no
+        // timeline leads on to the NPC's answer at once.
+        let npc = Some(0xe000_0000_0000_0001);
+        let line = |n: u64| Some(("str.cnv.t".to_string(), n));
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2, 3],
+                    speaker: npc,
+                    line: line(1),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    next: vec![4],
+                    player: true,
+                    line: line(2),
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    player: true,
+                    line: line(3),
+                    ..Default::default()
+                },
+                Node {
+                    id: 4,
+                    speaker: npc,
+                    line: line(4),
+                    ..Default::default()
+                },
+            ],
+            root: vec![1],
+            ..Default::default()
+        };
+        let mut w = Walk::new(conv, 1);
+        w.mute.insert(2);
+        assert!(
+            w.is_choice_for("bounty_hunter", false),
+            "still on the wheel"
+        );
+        assert!(w.pick_for("bounty_hunter", false, 0));
+        assert_eq!(w.at, Some(2));
+        assert!(!w.says_something(w.node().unwrap()));
+        w.skip_silent_routing("bounty_hunter", false);
+        assert_eq!(w.at, Some(4), "the NPC answers at once");
+        assert_eq!(w.entered, vec![1, 2, 4], "the reply still counts");
     }
 
     /// A stage with two camera marks, for filming without an install.

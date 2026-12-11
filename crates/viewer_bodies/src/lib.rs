@@ -3710,10 +3710,15 @@ pub fn lip_sync(
     {
         return;
     }
+    // A reply said with a generic line moves the face as that line does.
+    let (conversation, line_node) = match t.generic.get(&node_id) {
+        Some(&said) => (fmt_swtor::cnv::GENERIC_LINES, said),
+        None => (t.name.as_str(), node_id),
+    };
     match swtor_world::face::spoken_line_for(
         &area.install,
-        &t.name,
-        node_id,
+        conversation,
+        line_node,
         &body_type,
         &t.class,
         female,
