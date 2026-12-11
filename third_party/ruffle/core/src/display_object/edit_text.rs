@@ -547,7 +547,11 @@ impl<'gc> EditText<'gc> {
             return;
         }
 
-        if self.is_effectively_html() {
+        // OpenHero patch: SWTOR's text translator hands back every string it
+        // translates as HTML, so `htmlText` holding a `loc:` key is read as
+        // HTML even in a field whose `html` is off (character select's page
+        // counter, "Page 1/3" in coloured `<font>` runs).
+        if self.is_effectively_html() || translated.is_some() {
             self.0.parse_html(text);
             self.relayout(context);
         } else {

@@ -114,6 +114,9 @@ impl ActionClip {
 pub enum Request {
     /// Play an ability's clip.
     Action(ActionClip),
+    /// Play an object use's clip (a placeable's interact ability): on the
+    /// whole body, without entering the combat stance.
+    Use(ActionClip),
     /// Stop a looping action (a cast or a channel ends).
     StopAction,
     /// The body was hit. `crit` picks the critical reaction.
@@ -500,6 +503,14 @@ impl Driver {
                 } else {
                     self.upper = Some(Layer::new(&a));
                 }
+            }
+            Request::Use(mut a) => {
+                if self.stun.is_some() {
+                    return;
+                }
+                self.saber_lock = None;
+                a.full_body = true;
+                self.replace_full(Layer::new(&a));
             }
             Request::StopAction => {
                 for layer in [self.full.as_mut(), self.upper.as_mut()]

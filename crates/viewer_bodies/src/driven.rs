@@ -281,6 +281,9 @@ pub struct CombatSoundQueue(pub Vec<CombatSoundEvent>);
 pub enum Ask {
     /// The body used an ability.
     Ability(play::AbilityId),
+    /// The body uses an object: its interact ability's clips play on the
+    /// whole body, and the weapon stays as it is (no combat stance).
+    Use(play::AbilityId),
     /// The body was hit.
     Hurt { crit: bool },
     /// The body died.
@@ -930,7 +933,7 @@ impl Driven {
         let creature = self.sets.creature;
         // The ability clip this ask plays, whose blow the target waits for.
         let mut chosen: Option<String> = None;
-        if matches!(ask, Ask::Ability(_)) {
+        if matches!(ask, Ask::Ability(_) | Ask::Use(_)) {
             self.strike = None;
             self.fire = None;
             self.ability_clip = None;
@@ -982,7 +985,7 @@ impl Driven {
             Ask::BreakSaberLock => Request::BreakSaberLock,
             Ask::SetCover(on) => Request::SetCover(on),
             Ask::SetStealth(on) => Request::SetStealth(on),
-            Ask::Ability(id) => {
+            Ask::Ability(id) | Ask::Use(id) => {
                 // The ability's own clip comes from its appearance scripts:
                 // the runner has already sent this use's caster animations.
                 // The first one that fits the body's weapon plays, and the
@@ -1018,13 +1021,12 @@ impl Driven {
                             &mut self.last_variant,
                         );
                         chosen = Some(name.clone());
-                        Request::Action(script_clip(
-                            &choice,
-                            name,
-                            length,
-                            creature,
-                            self.activating,
-                        ))
+                        let clip = script_clip(&choice, name, length, creature, self.activating);
+                        if matches!(ask, Ask::Use(_)) {
+                            Request::Use(clip)
+                        } else {
+                            Request::Action(clip)
+                        }
                     }
                     (None, Some(role)) => {
                         match self.arena_clip(role, creature, &present, &mut lengths) {
@@ -1078,7 +1080,7 @@ impl Driven {
         self.driver.request(request, &self.sets, &known);
         // The effects of an ability's appearance wait for its animation.
         match ask {
-            Ask::Ability(id) if chosen.is_some() => {
+            Ask::Ability(id) | Ask::Use(id) if chosen.is_some() => {
                 crate::fx::caster_action_started(play::EntityId(self.id), id);
             }
             Ask::Die | Ask::Stun { .. } | Ask::KnockDown { .. } => {

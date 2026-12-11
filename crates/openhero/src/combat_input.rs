@@ -2043,6 +2043,88 @@ pub(crate) fn corpse_gone(died_at: Option<u64>, now: u64) -> bool {
     died_at.is_some_and(|at| now >= at + CORPSE_UNLOOTED_MS)
 }
 
+/// The player's body while using an object: its interact ability's effect
+/// scripts play as an ability's do (the jammer's `rewire_disable_low` loops
+/// the tool clip `mas_fix_low` with its sound; a statue's
+/// `examine_low_short` plays the inventory-use enter, loop and exit), the
+/// player turns to the object, and the use's end stops them (the scripts'
+/// end parts play then).
+fn use_animation(
+    g: &mut Game,
+    using: &mut Option<play::AbilityId>,
+    asks: &mut driven::Asks,
+    fx_cues: &mut viewer_bodies::fx::FxCues,
+    fx_stops: &mut viewer_bodies::fx::FxStops,
+    install: Option<&viewer::SharedInstall>,
+    catalog: Option<&viewer::SharedCatalog>,
+) {
+    let now = g.interact_channel.and_then(|ch| {
+        let item = g.interactables.iter().find(|i| i.id == ch.target_id)?;
+        Some((item.position, item.use_ability.clone()))
+    });
+    match (&now, *using) {
+        (Some(_), Some(_)) | (None, None) => {}
+        (None, Some(id)) => {
+            *using = None;
+            asks.0.push((PLAYER, driven::Ask::Stop, driven::Wait::Seconds(0.0)));
+            fx_stops.0.push((PLAYER, Some(id)));
+        }
+        (Some((at, ability)), None) => {
+            if let Some(me) = g.world.unit(PLAYER) {
+                let to = |p: [i32; 3]| p.map(|v| v as f32);
+                g.facing = targeting::face_yaw(
+                    to(me.position),
+                    viewer::from_bevy(Vec3::from(*at)),
+                );
+            }
+            let (Some((record_id, name)), Some(install), Some(catalog)) = (ability, install, catalog)
+            else {
+                return;
+            };
+            let id = play::AbilityId(*record_id);
+            static REGISTERED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+                std::sync::Mutex::new(None);
+            static TABLE: std::sync::OnceLock<Option<fmt_swtor::aam::ActionTable>> =
+                std::sync::OnceLock::new();
+            let first = REGISTERED
+                .lock()
+                .map(|mut r| r.get_or_insert_with(Default::default).insert(id.0))
+                .unwrap_or(false);
+            if first {
+                let table = TABLE.get_or_init(|| {
+                    swtor_world::actions::table(&install.0, swtor_world::actions::HUMANOID_ACTIONS)
+                        .ok()
+                });
+                let source = swtor_world::catalog::InstallSource {
+                    catalog: &catalog.0,
+                    install: &install.0,
+                };
+                let clips = crate::armory::register_script_plans(
+                    &install.0,
+                    &catalog.0,
+                    &source,
+                    table.as_ref(),
+                    id,
+                    name,
+                    "Saber",
+                );
+                info!("interact: {name} plays its scripts (clips: {clips})");
+            }
+            *using = Some(id);
+            fx_cues.0.push(viewer_bodies::fx::FxCue {
+                caster: PLAYER,
+                target: None,
+                ability: id,
+                on_hit: false,
+                ground_pos: None,
+                result: None,
+            });
+            asks.0
+                .push((PLAYER, driven::Ask::Use(id), driven::Wait::Seconds(0.0)));
+        }
+    }
+}
+
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
@@ -2060,6 +2142,7 @@ pub(crate) fn step(
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     area_play: Option<Res<AreaPlay>>,
+    mut using: Local<Option<play::AbilityId>>,
 ) {
     if pending.is_some() {
         return;
@@ -2073,6 +2156,13 @@ pub(crate) fn step(
     let (now, busy) = (g.world.now, busy_until(&g.world));
     // Where the sim has the player, to hand the area the step it takes.
     let before = g.world.unit(PLAYER).map(|u| u.position);
+    // A test script's `tp:` moves the player as a teleport (the capsule
+    // follows below).
+    if let Some(to) = SCRIPT_TP.lock().ok().and_then(|mut t| t.take())
+        && let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER)
+    {
+        me.position = to;
+    }
     // And every foe the area placed, for theirs.
     let foes_before: Vec<(EntityId, [i32; 3])> = walk
         .foes
@@ -2209,10 +2299,15 @@ pub(crate) fn step(
             }
         }
     }
-    // Advance any active timed placeable interaction channel.
+    // Advance any active timed placeable interaction channel. Moving,
+    // jumping or taking damage breaks it off, as an object's use does in
+    // SWTOR.
     if let Some(ch) = g.interact_channel {
         let pos = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
-        if ch.broken_by_move(pos) || jumping {
+        let hurt = g.world.events.iter().any(|e| {
+            matches!(e, Event::Hit { on, amount, .. } if *on == PLAYER && *amount > 0)
+        });
+        if ch.broken_by_move(pos) || jumping || hurt {
             g.interact_channel = None;
             g.log.push("interaction cancelled".into());
         } else if ch.finished(g.world.now) {
@@ -2220,6 +2315,15 @@ pub(crate) fn step(
             g.used_object = Some(ch.target_id);
         }
     }
+    use_animation(
+        g,
+        &mut using,
+        &mut asks,
+        &mut fx_cues,
+        &mut fx_stops,
+        shared_install.as_deref(),
+        shared_catalog.as_deref(),
+    );
     // An object used to the end: its use counts for the missions naming
     // it, and one that is destroyed by it is a kill for "Destroy the …"
     // tasks and leaves the scene.
@@ -2992,6 +3096,8 @@ pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
 /// classic camera; `None` once it lets go (`steer:0,0,0`).
 pub(crate) static SCRIPT_STEER: std::sync::Mutex<Option<play::steer::Keys>> =
     std::sync::Mutex::new(None);
+/// Where a test script puts the player (`tp:x,y,z`), in the sim's units.
+pub(crate) static SCRIPT_TP: std::sync::Mutex<Option<[i32; 3]>> = std::sync::Mutex::new(None);
 
 fn scripted_press(key: KeyCode) -> bool {
     #[cfg(feature = "flash_hud")]

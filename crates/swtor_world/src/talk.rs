@@ -40,6 +40,7 @@ pub fn start(
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
             .or_else(|| quest_term(r, quests, log, 0))
+            .or_else(|| starting_value(r, quests))
     };
     c.start_with(
         &|q| match log.progress(q)? {
@@ -80,6 +81,7 @@ pub fn offers(
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
             .or_else(|| quest_term(r, quests, log, 0))
+            .or_else(|| starting_value(r, quests))
     };
     // A variable this conversation sets but the character hasn't is 0, as
     // in `Conversation::start_with`.
@@ -180,6 +182,14 @@ pub fn quest_term(
     })
 }
 
+/// The value a quest variable starts at, as its quest in `quests`
+/// declares it ([`fmt_swtor::qst::Quest::defaults`]).
+pub fn starting_value(variable: u64, quests: &HashMap<u64, Quest>) -> Option<i64> {
+    quests
+        .get(&quest_of_variable(variable))?
+        .default_of(variable)
+}
+
 /// The quest a quest variable belongs to: the variable's id is the quest's
 /// without its top 16 bits, shifted up 16, plus the variable's number.
 pub fn quest_of_variable(variable: u64) -> u64 {
@@ -200,6 +210,18 @@ pub struct Walk {
     /// the saved ones it started with ([`Walk::know`]) and what the nodes it
     /// has entered set since. Branches are weighed against them.
     pub known: HashMap<u64, i64>,
+    /// The starting values ([`fmt_swtor::qst::Quest::defaults`]) of the
+    /// variables its conditions read: what one holds while the character
+    /// hasn't set it. A quest's constants are never set (the Consular's
+    /// hologram talks branch on `most_recently_used_holo` equalling
+    /// `const_northeast` 1 to `const_southwest` 4).
+    pub starting: HashMap<u64, i64>,
+    /// Nodes whose line says nothing: the string is empty (the player's
+    /// unspoken replies, "Goodbye." or "[Attack]" on the wheel, whose only
+    /// text is the wheel's paraphrase) or the install lacks it. Nothing is
+    /// shown or voiced for them; they play their own timeline, if any, and
+    /// pass on like a node with no line ([`Walk::says_something`]).
+    pub mute: std::collections::HashSet<i64>,
 }
 
 /// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
@@ -236,31 +258,62 @@ impl Walk {
             at: Some(start),
             entered: vec![start],
             known: HashMap::new(),
+            starting: HashMap::new(),
+            mute: Default::default(),
         };
         walk.note_action(start);
         walk
     }
 
-    /// Takes in the quest variables `log` holds for every variable this
-    /// conversation's conditions read, so its branches follow the choices
-    /// the character saved.
-    pub fn know(&mut self, log: &sim::quests::Log) {
-        let read: Vec<u64> = self
-            .conversation
+    /// The same conversation played again from `start`, knowing what `log`
+    /// holds; its starting values and silent lines are kept.
+    pub fn restart_at(&mut self, start: i64, log: &sim::quests::Log) {
+        let starting = std::mem::take(&mut self.starting);
+        let mute = std::mem::take(&mut self.mute);
+        let conversation = std::mem::take(&mut self.conversation);
+        *self = Walk::new(conversation, start);
+        self.starting = starting;
+        self.mute = mute;
+        self.know(log);
+    }
+
+    /// The quest variables this conversation's conditions read.
+    fn read_variables(&self) -> Vec<u64> {
+        self.conversation
             .nodes
             .iter()
             .flat_map(|n| n.condition.iter().copied())
             .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
-            .collect();
+            .collect()
+    }
+
+    /// Takes in the quest variables `log` holds for every variable this
+    /// conversation's conditions read, so its branches follow the choices
+    /// the character saved; one it doesn't hold has its starting value
+    /// ([`Walk::know_starting_values`]).
+    pub fn know(&mut self, log: &sim::quests::Log) {
         let none = HashMap::new();
-        for r in read {
+        for r in self.read_variables() {
             // A saved variable, else whether a quest is held or completed.
             if let Some(v) = log
                 .variable(quest_of_variable(r), r)
                 .or_else(|| quest_term(r, &none, log, 0))
+                .or_else(|| self.starting.get(&r).copied())
             {
                 self.known.insert(r, v);
             }
+        }
+    }
+
+    /// Takes in the starting values `quests` declare for the variables this
+    /// conversation's conditions read, for those not known already.
+    pub fn know_starting_values(&mut self, quests: &HashMap<u64, Quest>) {
+        for r in self.read_variables() {
+            let Some(v) = starting_value(r, quests) else {
+                continue;
+            };
+            self.starting.insert(r, v);
+            self.known.entry(r).or_insert(v);
         }
     }
 
@@ -272,7 +325,10 @@ impl Walk {
         };
         if let Some(&variable) = expression.first() {
             let before = self.known.get(&variable).copied().unwrap_or(0);
-            let after = crate::story::expression_result(&expression, before);
+            let (known, starting) = (&self.known, &self.starting);
+            let after = crate::story::expression_result_with(&expression, before, &|v| {
+                known.get(&v).or_else(|| starting.get(&v)).copied()
+            });
             self.known.insert(variable, after);
         }
     }
@@ -288,6 +344,12 @@ impl Walk {
 
     pub fn node(&self) -> Option<&fmt_swtor::cnv::Node> {
         self.conversation.node(self.at?)
+    }
+
+    /// Whether node `n` has a line to show and speak: one that is not
+    /// [`Walk::mute`].
+    pub fn says_something(&self, n: &fmt_swtor::cnv::Node) -> bool {
+        n.line.is_some() && !self.mute.contains(&n.id)
     }
 
     /// The nodes that can follow the current one, through link nodes.
@@ -359,14 +421,14 @@ impl Walk {
         }
     }
 
-    /// Steps automatically past pure routing nodes (no spoken line and no
-    /// timed cinematic beat) as long as they do not present a player wheel
+    /// Steps automatically past pure routing nodes (no line that says
+    /// something and no timed cinematic beat) as long as they do not present a player wheel
     /// choice. Stops at the first spoken line, timed silent beat, choice hub,
     /// or conversation end (at most 16 hops so a cycle cannot hang).
     pub fn skip_silent_routing(&mut self, class: &str, female: bool) {
         for _ in 0..16 {
             let Some(node) = self.node() else { break };
-            let has_line = node.line.is_some();
+            let has_line = self.says_something(node);
             let has_beat = node.duration(class, female).is_some();
             if has_line || has_beat || self.is_choice_for(class, female) {
                 break;
@@ -1450,6 +1512,7 @@ mod tests {
             journal_entries: Vec::new(),
             phases: Vec::new(),
             next_branches: Vec::new(),
+            done_sets: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {
@@ -1575,6 +1638,74 @@ mod tests {
         let mut later = Walk::new(conv, 2);
         later.know(&log);
         assert_eq!(first(&later), 18, "saved: the peaceful branch");
+    }
+
+    #[test]
+    fn a_hologram_talk_branches_on_the_statue_used() {
+        // Garon Jard's node 20: four branches, each crediting one statue,
+        // gated on `most_recently_used_holo` equalling one of the quest's
+        // constants (`const_northeast` 1, `const_northwest` 2,
+        // `const_southeast` 3, `const_southwest` 4).
+        let quest = 0xe000_aadd_c631_3899;
+        const USED: u64 = 0xaadd_c631_3899_027f;
+        let consts = [
+            0xaadd_c631_3899_0280_u64,
+            0xaadd_c631_3899_0281,
+            0xaadd_c631_3899_034a,
+            0xaadd_c631_3899_0283,
+        ];
+        let wizard = fmt_swtor::cnv::CLASS_REF_JEDI_WIZARD;
+        let branch = |id: i64, c: u64| Node {
+            id,
+            speaker: Some(1),
+            condition: vec![1, 1, wizard, 1, 11, USED, c, 12, 8, 8, 8],
+            ..Default::default()
+        };
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 20,
+                    next: vec![45, 46, 47, 48],
+                    ..Default::default()
+                },
+                branch(45, consts[0]),
+                branch(46, consts[1]),
+                branch(47, consts[2]),
+                branch(48, consts[3]),
+            ],
+            root: vec![20],
+            ..Default::default()
+        };
+        let mut quests = HashMap::new();
+        quests.insert(
+            quest,
+            Quest {
+                defaults: consts.iter().copied().zip(1..=4).collect(),
+                ..Default::default()
+            },
+        );
+        for (used, want) in [(1, 45), (2, 46), (3, 47), (4, 48)] {
+            let mut log = sim::quests::Log::default();
+            log.set_variable(quest, USED, used);
+            let mut w = Walk::new(conv.clone(), 20);
+            w.know(&log);
+            w.know_starting_values(&quests);
+            assert_eq!(
+                w.options_for("jedi_wizard", false)[0].id,
+                want,
+                "statue {used}"
+            );
+            // Played again from the start, it still knows the constants.
+            w.restart_at(20, &log);
+            assert_eq!(w.options_for("jedi_wizard", false)[0].id, want);
+        }
+        // Without the constants every branch is open: the first one played,
+        // crediting the northeast statue whichever was used.
+        let mut log = sim::quests::Log::default();
+        log.set_variable(quest, USED, 4);
+        let mut w = Walk::new(conv, 20);
+        w.know(&log);
+        assert_eq!(w.options_for("jedi_wizard", false)[0].id, 45);
     }
 
     #[test]
@@ -1745,6 +1876,59 @@ mod tests {
             w.is_choice(),
             "one spoken player line: still the player's to pick"
         );
+    }
+
+    #[test]
+    fn an_unspoken_reply_with_no_beat_passes_straight_on() {
+        // Braden's "Let's talk credits.": a wheel reply whose string holds
+        // only the wheel's paraphrase (nothing spoken, no voice) and no
+        // timeline leads on to the NPC's answer at once.
+        let npc = Some(0xe000_0000_0000_0001);
+        let line = |n: u64| Some(("str.cnv.t".to_string(), n));
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2, 3],
+                    speaker: npc,
+                    line: line(1),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    next: vec![4],
+                    player: true,
+                    line: line(2),
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    player: true,
+                    line: line(3),
+                    ..Default::default()
+                },
+                Node {
+                    id: 4,
+                    speaker: npc,
+                    line: line(4),
+                    ..Default::default()
+                },
+            ],
+            root: vec![1],
+            ..Default::default()
+        };
+        let mut w = Walk::new(conv, 1);
+        w.mute.insert(2);
+        assert!(
+            w.is_choice_for("bounty_hunter", false),
+            "still on the wheel"
+        );
+        assert!(w.pick_for("bounty_hunter", false, 0));
+        assert_eq!(w.at, Some(2));
+        assert!(!w.says_something(w.node().unwrap()));
+        w.skip_silent_routing("bounty_hunter", false);
+        assert_eq!(w.at, Some(4), "the NPC answers at once");
+        assert_eq!(w.entered, vec![1, 2, 4], "the reply still counts");
     }
 
     /// A stage with two camera marks, for filming without an install.

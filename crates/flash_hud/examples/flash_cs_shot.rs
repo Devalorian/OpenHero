@@ -30,7 +30,7 @@ fn main() -> Result<(), String> {
     flash_hud::set_front_end(flash_hud::FrontEnd {
         legacy: "Thronefulx".into(),
         characters: 2,
-        max_characters: 16,
+        max_characters: 50,
         stories: [
             "jediknight",
             "jediconsular",

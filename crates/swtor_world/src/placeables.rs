@@ -64,8 +64,12 @@ pub struct PlaceableInfo {
     pub destroys: bool,
     /// The interact ability's record name (`plcAbilitySpecOnUse`), such as
     /// `abl.placeables.ship.shipenter` on a spaceport's door to the
-    /// player's ship.
+    /// player's ship. Its effect scripts are what the player's body plays
+    /// while using it (`abl.placeables.rewire.rewire_disable_low`: a
+    /// looping tool clip).
     pub use_ability: Option<String>,
+    /// The interact ability's id, next to [`Self::use_ability`].
+    pub use_ability_id: Option<u64>,
     /// The hydra script the placeable runs (`plcHydraScript`), read.
     /// Placeables that share a script share one copy.
     pub script: Option<Arc<crate::hydra::Script>>,
@@ -92,10 +96,11 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
             _ => None,
         });
         let has_interact_ability = field(fields, PLC_INTERACT_ABILITY).is_some();
-        let ability = match field(fields, PLC_INTERACT_ABILITY) {
-            Some(Value::Ref(id)) => source.fields_and_name_by_id(*id).ok(),
+        let ability_id = match field(fields, PLC_INTERACT_ABILITY) {
+            Some(Value::Ref(id)) => Some(*id),
             _ => None,
         };
+        let ability = ability_id.and_then(|id| source.fields_and_name_by_id(id).ok());
         let use_ms = ability
             .as_ref()
             .and_then(|(_, f)| match field(f, ABL_CASTING_TIME) {
@@ -151,6 +156,7 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 use_ms,
                 destroys,
                 use_ability,
+                use_ability_id: ability_id.filter(|_| ability.is_some()),
                 script,
             });
         }

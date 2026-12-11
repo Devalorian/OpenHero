@@ -65,7 +65,10 @@ pub(crate) fn walk_into_triggers(
                 continue;
             };
             let script = hydra::read(&t.script, &fields.fields);
-            if !script.sets("On Enter").is_empty() {
+            if !script.sets("On Enter").is_empty()
+                || !script.conversations("On Enter").is_empty()
+                || !script.conversations("On Exit").is_empty()
+            {
                 volumes.push((t, script));
             }
         }
@@ -93,6 +96,7 @@ pub(crate) fn walk_into_triggers(
     // What a volume or a stand-in place did: the variable it set and the
     // conversations it plays.
     let mut fire: Vec<(String, String, Vec<String>)> = vec![];
+    let mut scenes: Vec<String> = vec![];
     let mut now_inside = HashSet::new();
     for (i, (volume, script)) in state.volumes.iter().enumerate() {
         if !volume.contains(me) {
@@ -102,17 +106,38 @@ pub(crate) fn walk_into_triggers(
         if state.inside.contains(&i) {
             continue;
         }
+        let mut waited = false;
         for (quest, variable) in script.sets("On Enter") {
             if missions.waits_on_hook(&game.world.quests, &quest, &variable) {
                 info!(
                     "area triggers: entered {} ({quest} {variable})",
                     script.name
                 );
+                waited = true;
                 fire.push((quest, variable, script.conversations("On Enter")));
             }
         }
+        if !waited && let Some(c) = scene_on(&game.world.quests, missions, script, "On Enter") {
+            info!("area triggers: entered {}: its scene {c}", script.name);
+            scenes.push(c);
+        }
+    }
+    // Leaving a volume runs its "On Exit".
+    for &i in state.inside.difference(&now_inside) {
+        let script = &state.volumes[i].1;
+        if let Some(c) = scene_on(&game.world.quests, missions, script, "On Exit") {
+            info!("area triggers: left {}: its scene {c}", script.name);
+            scenes.push(c);
+        }
     }
     state.inside = now_inside;
+    // A volume whose own conditions call for its conversation, with no
+    // task waiting on it.
+    if let Some(c) = scenes.into_iter().next()
+        && game.talk.is_none()
+    {
+        play_scene(&mut game, &c, &install.0, &catalog.0);
+    }
 
     // Waiting tasks no volume of the area does: the place their scripts
     // name instead.
@@ -180,20 +205,7 @@ pub(crate) fn walk_into_triggers(
             continue;
         }
         for c in conversations {
-            let npc = speaker_of(g, &c).map(|n| n.name.clone());
-            info!("area triggers: plays {c} with {npc:?}");
-            match npc {
-                Some(npc) => viewer_talk::open_npc_conversation_with(
-                    g,
-                    &npc,
-                    Some(&c),
-                    Some(&*install.0),
-                    Some(&*catalog.0),
-                ),
-                None => {
-                    viewer_talk::open_conversation_with(g, &c, Some(&*install.0), Some(&*catalog.0))
-                }
-            }
+            play_scene(g, &c, &install.0, &catalog.0);
             if g.talk.is_some() {
                 break;
             }
@@ -207,6 +219,57 @@ pub(crate) fn walk_into_triggers(
         .filter_map(|(m, _, t)| Some((missions.by_index(m)?.name.clone(), t.hook.clone()?)))
         .collect();
     state.fired.retain(|k| open.contains(k));
+}
+
+/// Plays a script's conversation with the one it is with, when shown.
+fn play_scene(
+    g: &mut Game,
+    c: &str,
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+) {
+    let npc = speaker_of(g, c).map(|n| n.name.clone());
+    info!("area triggers: plays {c} with {npc:?}");
+    match npc {
+        Some(npc) => {
+            viewer_talk::open_npc_conversation_with(g, &npc, Some(c), Some(install), Some(catalog))
+        }
+        None => viewer_talk::open_conversation_with(g, c, Some(install), Some(catalog)),
+    }
+}
+
+/// The conversation a volume's `event` ("On Enter", "On Exit") plays for
+/// this character when no task waits on it: its first group whose conditions hold, when every
+/// condition can be told, at least one names a quest variable, and every
+/// quest they name is held (a script of a mission not taken plays nothing;
+/// its unset variables would read as false). Played on its own, so
+/// conditions the client can't tell count as not holding.
+fn scene_on(
+    log: &sim::quests::Log,
+    missions: &swtor_world::quests::Missions,
+    script: &Script,
+    event: &str,
+) -> Option<String> {
+    let event = script.event_named(event)?;
+    let value = |t: &hydra::Term| hydra::quest_value(t, log);
+    let test =
+        |c: &hydra::Condition| Some(hydra::test_condition(script, c, &value).unwrap_or(false));
+    let group = event.first_group(test)?;
+    // A group that does a task is the waiting task's (above).
+    if group.conditions.is_empty() || !group.sets().is_empty() {
+        return None;
+    }
+    let held = group.conditions.iter().all(|c| {
+        c.subject
+            .as_ref()
+            .and_then(|t| hydra::split_variable(&t.name))
+            .and_then(|(quest, _)| missions.find(&quest))
+            .is_some_and(|m| matches!(log.progress(m.id), Some(sim::quests::Progress::At(_))))
+    });
+    if !held {
+        return None;
+    }
+    group.conversations().into_iter().next()
 }
 
 /// Phases a held mission's step puts the player in play their script's

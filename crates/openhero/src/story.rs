@@ -549,8 +549,7 @@ fn open_intro(
         && talk.walk.conversation.resolve(intro.node).is_some()
     {
         let (class, female) = (talk.class.clone(), talk.female);
-        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), intro.node);
-        talk.walk.know(&game.world.quests);
+        talk.walk.restart_at(intro.node, &game.world.quests);
         talk.walk.skip_silent_routing(&class, female);
     }
 }
@@ -586,6 +585,7 @@ pub(crate) fn follow_conversations(
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut talking_to: Local<Option<Option<String>>>,
     mut tested: Local<Vec<(u64, Vec<i64>)>>,
+    mut hooked: Local<Vec<u64>>,
 ) {
     let install = shared_install.as_deref().map(|s| s.0.clone());
     let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
@@ -595,6 +595,11 @@ pub(crate) fn follow_conversations(
     if !tail.is_empty() {
         for n in &tail {
             info!("story: node {} as the conversation closed", n.id);
+            if let Some((q, ..)) = n.hook
+                && !hooked.contains(&q)
+            {
+                hooked.push(q);
+            }
         }
         let nodes: Vec<fmt_swtor::cnv::Node> =
             tail.into_iter().filter(story::node_matters).collect();
@@ -616,6 +621,7 @@ pub(crate) fn follow_conversations(
             game.holocall = None;
             game.holocall_caller = None;
             game.talk_object = None;
+            hooked.clear();
             return;
         }
         // A holocom call played to its end does its mission's call task.
@@ -652,7 +658,14 @@ pub(crate) fn follow_conversations(
         }
         // A "speak to" task the conversation's own lines were gated on is
         // done, before the NPC's record is (which may move the mission on).
-        let tested = std::mem::take(&mut *tested);
+        // Not for a quest whose task the conversation credited itself by
+        // a node's hook: its opening's gate lists every task it can credit
+        // (each hologram talk opens on all four statues' hooks).
+        let hooked = std::mem::take(&mut *hooked);
+        let tested: Vec<(u64, Vec<i64>)> = std::mem::take(&mut *tested)
+            .into_iter()
+            .filter(|(q, _)| !hooked.contains(q))
+            .collect();
         if talking_to.is_some()
             && !tested.is_empty()
             && let Some(missions) = index.loaded()
@@ -705,6 +718,11 @@ pub(crate) fn follow_conversations(
     let entered = std::mem::take(&mut talk.walk.entered);
     for id in &entered {
         let n = talk.walk.conversation.node(*id);
+        if let Some((q, ..)) = n.and_then(|n| n.hook)
+            && !hooked.contains(&q)
+        {
+            hooked.push(q);
+        }
         // The missions (and task states) its lines were gated on.
         for q in n.map_or(&[][..], |n| n.quests.as_slice()) {
             if q.flag != Some(false) && !q.steps.is_empty() {

@@ -2399,6 +2399,7 @@ pub(crate) fn show_area(
                                 },
                             ),
                             destroys: info.destroys,
+                            use_ability: info.use_ability_id.zip(info.use_ability),
                             restricted: false,
                             closed: info.is_door,
                             collider_index: None,

@@ -571,6 +571,7 @@ mod tests {
             use_ms: None,
             destroys: false,
             use_ability: ability.map(str::to_string),
+            use_ability_id: None,
             script: None,
         }
     }
@@ -589,6 +590,7 @@ mod tests {
             closed: true,
             collider_index: None,
             destroys: false,
+            use_ability: None,
         }];
         let exits = vec![(
             0,

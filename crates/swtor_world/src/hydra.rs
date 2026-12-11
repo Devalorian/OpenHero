@@ -120,6 +120,34 @@ impl Group {
             .filter_map(|a| split_variable(&a.arg))
             .collect()
     }
+
+    /// The quest variables the group assigns (`= 1 …most_recently_used_holo`:
+    /// the Consular's hologram statues note which one was used, and the
+    /// conversation they play reads it), as (variable id, its new value
+    /// given the current one). `=`, `+=` and `-=` with a literal number or
+    /// truth.
+    pub fn assignments(&self, current: impl Fn(u64) -> i64) -> Vec<(u64, i64)> {
+        self.actions
+            .iter()
+            .filter_map(|a| {
+                let id = a.subject.as_ref()?.id?;
+                let v = a.arg.trim();
+                let n = if v.eq_ignore_ascii_case("true") {
+                    1
+                } else if v.eq_ignore_ascii_case("false") {
+                    0
+                } else {
+                    v.parse::<i64>().ok()?
+                };
+                Some(match a.name.trim() {
+                    "=" => (id, n),
+                    "+=" => (id, current(id) + n),
+                    "-=" => (id, current(id) - n),
+                    _ => return None,
+                })
+            })
+            .collect()
+    }
 }
 
 /// One event of a script and every action its groups hold.
@@ -586,6 +614,32 @@ mod tests {
         let value = |t: &Term| quest_value(t, &log);
         let test = |c: &Condition| test_condition(&s, c, &value);
         assert!(on_use.first_group(test).unwrap().conversations().is_empty());
+    }
+
+    #[test]
+    fn a_group_assigns_quest_variables() {
+        let set = |name: &str, arg: &str, id: u64| Action {
+            name: name.into(),
+            arg: arg.into(),
+            subject: Some(Term {
+                name: format!("qst.x.v{id}"),
+                id: Some(id),
+            }),
+        };
+        let g = Group {
+            actions: vec![
+                set("=", "2", 0xa),
+                set("+=", "3", 0xb),
+                set("=", "True", 0xc),
+                set("Play Conversation", "cnv.x", 0xd),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            g.assignments(|_| 4),
+            [(0xa, 2), (0xb, 7), (0xc, 1)],
+            "the conversation is no assignment"
+        );
     }
 
     #[test]

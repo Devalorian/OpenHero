@@ -270,6 +270,17 @@ pub(crate) fn apply_phasing(
         for npc in &mut g.npcs {
             npc.phased_out = missions.phase(&npc.record, &log) == Some(false);
         }
+        // `OPENHERO_PHASE_LOG=<text>`: each NPC whose spawner holds the text,
+        // shown or hidden, each time phasing is worked out.
+        if let Ok(wanted) = std::env::var("OPENHERO_PHASE_LOG") {
+            for npc in g.npcs.iter().filter(|n| n.record.contains(wanted.as_str())) {
+                info!(
+                    "phase: {} {}",
+                    npc.record,
+                    if npc.phased_out { "hidden" } else { "shown" }
+                );
+            }
+        }
         // A body knows only its spawner's short name, which unrelated
         // spawners share ("guardian"), and one look placed twice at one
         // spot is drawn once under the first spawner's name (Overseer

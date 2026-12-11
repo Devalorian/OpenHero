@@ -62,8 +62,10 @@ impl TalkScene for viewer::Talk {
             Vec::new()
         };
         // A silent cinematic beat (such as an intro camera move or fade-in)
-        // has no spoken line and hides the subtitle strip.
-        let silent = n.line.is_none() && choices.is_empty();
+        // or a line that says nothing (the player's unspoken replies, such
+        // as "Goodbye." or "[Attack]", whose only text is the wheel's) hides
+        // the subtitle strip: no "You" over an empty line.
+        let silent = !self.walk.says_something(n);
         let speaker = if silent {
             String::new()
         } else {

@@ -48,6 +48,13 @@ pub const ACTION_QUEST: u64 = 0x4000_0034_b21f_4106;
 /// variable: the quest id's low 48 bits shifted up 16, with the variable's
 /// number in the low 16 bits.
 pub const ACTION_EXPRESSION: u64 = 0x4000_0034_bc12_6752;
+/// The quest hook a node fires as it plays: a task whose hook id
+/// (`qstHookId`) it is takes the count beside it
+/// ([`NODE_HOOK_COUNT`]). The quest is the node's [`ACTION_QUEST`]. The
+/// Consular's hologram conversations credit "Recover the Northeast
+/// Hologram" (or the one the statue used was) this way.
+pub const NODE_HOOK: u64 = 0x4000_004d_0336_685a;
+pub const NODE_HOOK_COUNT: u64 = 0x4000_004d_0336_685b;
 /// The quest whose reward the node hands out (`cnvRewardQuest`).
 pub const REWARD_QUEST: u64 = 0x4000_0030_6f48_5733;
 /// A flag on start nodes, almost never with quest conditions (9,410 have
@@ -158,6 +165,23 @@ pub const NODE_ID: u64 = 0x4000_0000_24c9_78e5;
 pub const NEXT: u64 = 0x4000_0000_24c9_78b9;
 /// Who speaks: a game object reference.
 pub const SPEAKER: u64 = 0x4000_000b_ada8_873c;
+/// The conversation's own speaker, on its root object: the NPC whose
+/// lines carry no speaker of their own.
+pub const DEFAULT_SPEAKER: u64 = 0x4000_000b_ada8_873b;
+/// The node is the player's (a reply, spoken or not).
+pub const PLAYER_NODE: u64 = 0x4000_0000_259e_02f8;
+/// The node is empty: nothing is said or shown for it, playback goes on to
+/// what follows without a prompt (a player node so marked is passed through,
+/// not offered on the wheel).
+pub const EMPTY_NODE: u64 = 0x4000_0000_27bb_9cbb;
+/// `cnvGenericNodeNumber`: a player reply spoken with one of the shared
+/// generic lines: the number of a node of [`GENERIC_LINES`] whose children
+/// are that line as each class says it ([`generic_line`]).
+pub const GENERIC_NODE: u64 = 0x4000_0000_3126_72a7;
+/// The conversation holding the player's generic lines ("What's going
+/// on?" as each class words it), voiced per class and gender in
+/// [`generic_bank_path`].
+pub const GENERIC_LINES: &str = "cnv.misc.generic_lines";
 /// The voice bank (`.acb` name) and the sound within it.
 pub const VOICE_BANK: u64 = 0x4000_0004_7332_dbd7;
 pub const SOUND: u64 = 0x4000_0004_7332_dbd6;
@@ -668,6 +692,12 @@ pub struct Node {
     pub id: i64,
     pub next: Vec<i64>,
     pub speaker: Option<u64>,
+    /// Whether the node is the player's ([`PLAYER_NODE`]).
+    pub player: bool,
+    /// Whether the node is an empty one ([`EMPTY_NODE`]).
+    pub empty: bool,
+    /// The node's generic number ([`GENERIC_NODE`]), when it has one.
+    pub generic: Option<i64>,
     /// Who the line is directed to (on player lines and reactions).
     pub listener: Option<u64>,
     pub voice_bank: Option<String>,
@@ -711,6 +741,8 @@ pub struct Node {
     /// The quest this node's action changes, and the action's compiled
     /// expression ([`ACTION_EXPRESSION`]).
     pub action: Option<(u64, Vec<u64>)>,
+    /// The quest hook it fires ([`NODE_HOOK`]): (quest, hook id, count).
+    pub hook: Option<(u64, i64, i64)>,
     /// The quest whose reward this node hands out.
     pub reward_quest: Option<u64>,
     pub plain_start: bool,
@@ -806,6 +838,8 @@ pub struct Conversation {
     pub stage_groups: Vec<StageGroup>,
     /// Camera instructions outside the nodes.
     pub camera: Vec<CameraAction>,
+    /// The conversation's own speaker ([`DEFAULT_SPEAKER`]).
+    pub default_speaker: Option<u64>,
 }
 
 impl Conversation {
@@ -986,6 +1020,45 @@ pub fn voice_bank_path(language: &str, conversation: &str) -> String {
         "/resources/{language}/bnk2/{}.acb",
         conversation.replace('.', "_")
     )
+}
+
+/// The bank of the player's generic lines for one class and gender:
+/// `/resources/<language>/bnk2/cnv_misc_generic_lines_<class>_<m|f>.acb`
+/// (checked: the Smuggler's and the Jedi Knight's, 432 and 434 sounds each).
+pub fn generic_bank_path(language: &str, class: &str, female: bool) -> String {
+    format!(
+        "/resources/{language}/bnk2/{}_{class}_{}.acb",
+        GENERIC_LINES.replace('.', "_"),
+        if female { "f" } else { "m" }
+    )
+}
+
+/// A generic line's sound in [`generic_bank_path`]:
+/// `cnv_misc_generic_lines_<node>_<class>_<m|f>.wem` (Skavak's node 6,
+/// generic 57080 "What's going on?", is the Smuggler's 57084).
+pub fn generic_voice_entry(node: i64, class: &str, female: bool) -> String {
+    format!(
+        "{}_{node}_{class}_{}.wem",
+        GENERIC_LINES.replace('.', "_"),
+        if female { "f" } else { "m" }
+    )
+}
+
+/// The line of [`GENERIC_LINES`] a player of `class` and gender says for
+/// generic number `generic`: the first child of that node the player may
+/// say (each child is one class's wording).
+pub fn generic_line<'a>(
+    generic: &'a Conversation,
+    number: i64,
+    class: &str,
+    female: bool,
+) -> Option<&'a Node> {
+    generic
+        .node(number)?
+        .next
+        .iter()
+        .filter_map(|id| generic.resolve(*id))
+        .find(|n| n.allows(class, female))
 }
 
 /// A node's sound in its conversation's bank, best match first. The
@@ -1238,8 +1311,12 @@ fn decided_by_choice(n: &Node, term: &dyn Fn(u64) -> Option<i64>) -> bool {
 
 /// Evaluates a compiled condition ([`FULL_CONDITION_STREAM`]), postfix.
 /// Across the install's 622k streams the small tokens are the literals 0
-/// and 1, 8 ("and"), 9 ("or"), 11 ("equals") and a few rarer comparisons
-/// (3 to 7, 12) whose meaning isn't settled, read as unknown. Every other
+/// and 1, 8 ("and"), 9 ("or"), 11 ("equals") and 12 ("equals" another
+/// variable: 4,947 of its 5,077 uses compare a variable with one of the
+/// quest's constants, as each Consular hologram talk's four branches
+/// compare `most_recently_used_holo` with `const_northeast` to
+/// `const_southwest`), and a few rarer comparisons (3 to 7) whose meaning
+/// isn't settled, read as unknown. Every other
 /// token is a reference: a class, gender or group term, or a quest
 /// variable (the quest's id without its top 16 bits, shifted up 16, plus
 /// the variable's number), whose value `value` gives (`None`: unknown). A
@@ -1268,7 +1345,7 @@ pub fn eval_condition(tokens: &[u64], value: &dyn Fn(u64) -> Option<i64>) -> Tru
                         (Some(false), Some(false)) => Some(0),
                         _ => None,
                     },
-                    11 => a.zip(b).map(|(a, b)| i64::from(a == b)),
+                    11 | 12 => a.zip(b).map(|(a, b)| i64::from(a == b)),
                     _ => None,
                 });
             }
@@ -1483,11 +1560,23 @@ fn node(fields: &[Field]) -> Option<Node> {
         };
         (q, expr)
     });
+    let hook = match (as_ref(get(fields, ACTION_QUEST)), get(fields, NODE_HOOK)) {
+        (Some(q), Some(Value::Int(h))) if *h != 0 => Some((
+            q,
+            *h,
+            match get(fields, NODE_HOOK_COUNT) {
+                Some(Value::Int(n)) => *n,
+                _ => 1,
+            },
+        )),
+        _ => None,
+    };
     let (timelines, other_conditions) = parse_timelines(get(fields, TIMELINES));
     Some(Node {
         grants: quest_set(QUEST_GRANTS),
         ends: quest_set(QUEST_ENDS),
         action,
+        hook,
         reward_quest: as_ref(get(fields, REWARD_QUEST)),
         camera: camera_actions(fields),
         timelines,
@@ -1517,6 +1606,12 @@ fn node(fields: &[Field]) -> Option<Node> {
         next: ints(get(fields, NEXT)),
         speaker: match get(fields, SPEAKER) {
             Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
+            _ => None,
+        },
+        player: matches!(get(fields, PLAYER_NODE), Some(Value::Bool(true))),
+        empty: matches!(get(fields, EMPTY_NODE), Some(Value::Bool(true))),
+        generic: match get(fields, GENERIC_NODE) {
+            Some(Value::Int(n)) => Some(*n),
             _ => None,
         },
         listener: match get(fields, LISTENER) {
@@ -1608,6 +1703,13 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         Some(Value::Object(f)) => ints(get(f, NEXT)),
         _ => vec![],
     };
+    let default_speaker = match get(&fields.fields, ROOT) {
+        Some(Value::Object(f)) => match get(f, DEFAULT_SPEAKER) {
+            Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
+            _ => None,
+        },
+        _ => None,
+    };
     let stages: Vec<String> = match get(&fields.fields, STAGES) {
         Some(Value::List(items)) => items
             .iter()
@@ -1664,6 +1766,7 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         cast,
         stage_groups,
         camera,
+        default_speaker,
     })
 }
 
@@ -2271,6 +2374,33 @@ mod tests {
         // A comparison not settled yet is unknown, never false.
         let unread = [1, 1, VAR_CD, 0, 3, 8, 8];
         assert_eq!(eval_condition(&unread, &|_| Some(5)), Truth::Unknown);
+        // Garon Jard's branch 46 (the Consular's holograms):
+        // `most_recently_used_holo` equals `const_northwest` (2).
+        const USED: u64 = 0xaadd_c631_3899_027f;
+        const NORTHWEST: u64 = 0xaadd_c631_3899_0281;
+        let branch_46 = [
+            1,
+            1,
+            CLASS_REF_JEDI_WIZARD,
+            1,
+            11,
+            USED,
+            NORTHWEST,
+            12,
+            8,
+            8,
+            8,
+        ];
+        let used = |holo: Option<i64>| {
+            move |r: u64| match r {
+                USED => holo,
+                NORTHWEST => Some(2),
+                _ => player_term(r, "jedi_wizard", false),
+            }
+        };
+        assert_eq!(eval_condition(&branch_46, &used(Some(2))), Truth::True);
+        assert_eq!(eval_condition(&branch_46, &used(Some(1))), Truth::False);
+        assert_eq!(eval_condition(&branch_46, &used(None)), Truth::Unknown);
     }
 
     #[test]
