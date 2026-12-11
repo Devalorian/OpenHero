@@ -644,6 +644,19 @@ pub fn speak(
     voice_decode.pending = Some((node_id, task));
 }
 
+/// How long a line's voice may keep its node open past the node's track:
+/// a guard against a voice that never reports its end.
+const VOICE_OVERRUN_LIMIT_S: f32 = 20.0;
+
+/// Whether node `node`'s voice is still to be heard, `over` seconds after
+/// its track ended: it is playing or being decoded for this node.
+fn voice_holds_line(voice: &viewer::state::VoiceState, node: i64, over: f32) -> bool {
+    voice.node == Some(node)
+        && voice.playing
+        && voice.finished != Some(node)
+        && over < VOICE_OVERRUN_LIMIT_S
+}
+
 /// The clip a conversation actor stands in between gestures.
 const DIALOGUE_IDLE: &str = "dl_idle";
 
@@ -1362,6 +1375,18 @@ pub fn film(
                         line_done =
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
+                } else if line_done
+                    && node.line.is_some()
+                    && voice_holds_line(
+                        &t.voice,
+                        node.id,
+                        director.node_time - director.node_duration,
+                    )
+                {
+                    // A spoken line outlasting its track (or still being
+                    // decoded when a short track ends) is heard to its end:
+                    // the next node would cut it off.
+                    line_done = false;
                 }
                 // The last line (no node follows) ends the conversation the
                 // same way, so control returns to the player on its own.
@@ -2564,8 +2589,26 @@ fn start_late(play: &mut swtor_world::cutscene::Playback, late: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::start_late;
+    use super::{VOICE_OVERRUN_LIMIT_S, start_late, voice_holds_line};
     use swtor_world::cutscene::Playback;
+
+    #[test]
+    fn a_line_is_heard_to_its_end_past_its_track() {
+        let voice = viewer::state::VoiceState {
+            node: Some(103),
+            playing: true,
+            ..Default::default()
+        };
+        assert!(voice_holds_line(&voice, 103, 0.4));
+        // Another node's voice, a voice done, or one that never ends.
+        assert!(!voice_holds_line(&voice, 114, 0.4));
+        let done = viewer::state::VoiceState {
+            finished: Some(103),
+            ..voice
+        };
+        assert!(!voice_holds_line(&done, 103, 0.4));
+        assert!(!voice_holds_line(&voice, 103, VOICE_OVERRUN_LIMIT_S + 1.0));
+    }
 
     #[test]
     fn a_late_clip_starts_as_far_in_as_the_scene_is() {
