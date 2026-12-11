@@ -671,6 +671,29 @@ impl Missions {
         self.tick(log, self.talks(record))
     }
 
+    /// The player has started talking to `record`: the "speak to" tasks
+    /// naming it that no conversation can test (they carry no state value,
+    /// as Attack of the Flesh Raiders' "Speak to Master Satele Shan" in her
+    /// meditation room) are done now, before the conversation picks its
+    /// opening. Such a step leads into the branch the conversation is
+    /// gated on (her talk opens only at branch 2 or 3), so taken at the
+    /// conversation's end it played her one-line greeting instead. Tasks
+    /// with a state are left to the conversation.
+    pub fn record_greeting(&self, log: &mut Log, record: &str) -> Vec<Change> {
+        let objectives: Vec<Objective> = self
+            .talks(record)
+            .iter()
+            .filter(|o| {
+                self.missions[o.mission]
+                    .tasks_at(o.step)
+                    .iter()
+                    .any(|t| t.key == o.key && t.state.is_none() && t.kills.is_empty())
+            })
+            .cloned()
+            .collect();
+        self.tick(log, &objectives)
+    }
+
     pub fn record_interact_by_id(&self, log: &mut Log, id: u64) -> Vec<Change> {
         self.tick(log, self.talks_by_id(id))
     }

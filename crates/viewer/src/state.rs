@@ -100,6 +100,10 @@ pub struct Game {
     /// The NPC calling on that holocom (its record name): only it stands in
     /// the call, projected as a hologram on the player's holocom stage.
     pub holocall_caller: Option<String>,
+    /// The object (its `plc.` record) whose use opened the conversation
+    /// playing: played to its end, the use counts for the missions naming
+    /// it, as the scene moves the mission rather than the click.
+    pub talk_object: Option<String>,
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],

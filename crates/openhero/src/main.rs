@@ -134,6 +134,7 @@ mod hover_glow;
 mod hud_bridge;
 mod loading_screen;
 mod map_givers;
+mod object_scripts;
 mod perf;
 mod scene_setup;
 mod sit;

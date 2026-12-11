@@ -849,11 +849,12 @@ pub(crate) fn mission_objects_usable(
 
 /// Uses the nearest usable object in reach that isn't a door, taxi or the
 /// like: a channel when its use takes time, else at once.
-fn use_near_object(g: &mut Game) {
+fn use_near_object(g: &mut Game, missions: Option<&swtor_world::quests::Missions>) {
     let Some(me) = g.world.unit(PLAYER) else {
         return;
     };
     let at = to_bevy(me.position).to_array();
+    let log = &g.world.quests;
     let found = g
         .interactables
         .iter()
@@ -863,7 +864,10 @@ fn use_near_object(g: &mut Game) {
                 i.kind,
                 play::interact::InteractableKind::MissionObject
                     | play::interact::InteractableKind::Terminal
-            )
+            ) || (i.kind == play::interact::InteractableKind::Door
+                // A door the player's current step has them use (the
+                // council chamber's).
+                && missions.is_some_and(|m| m.current_use_target(log, &i.record)))
         })
         .map(|(n, i)| (n, play::interact::resolve_hover(at, i)))
         .filter(|(_, h)| h.state == play::interact::CursorState::Valid)
@@ -1222,6 +1226,9 @@ pub(crate) fn click_target(
                             }
                             let state = if item.closed { "closed" } else { "opened" };
                             g.log.push(format!("{state} {}", item.name));
+                            // A door a mission names (the council chamber's)
+                            // is used too: its script or its task.
+                            g.used_object = Some(item.id);
                         } else if item.kind == play::interact::InteractableKind::Taxi {
                             // SWTOR's taxi window (`taxi`).
                             #[cfg(feature = "flash_hud")]
@@ -1343,6 +1350,7 @@ impl QuestIndex {
 /// too, because a mission's step is what a conversation's start asks for.
 pub(crate) fn prepare_missions(
     mut index: ResMut<QuestIndex>,
+    mut stories: ResMut<story::StoryIndex>,
     mut game: ResMut<Game>,
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
@@ -1352,8 +1360,12 @@ pub(crate) fn prepare_missions(
         return;
     };
     // The install's missions are read on a worker thread, so the area behind
-    // the loading screen is not waiting on them.
+    // the loading screen is not waiting on them; the story's links too,
+    // which a mission turned in reads for what comes next.
     index.start(install.0.clone(), catalog.0.clone());
+    if index.loaded().is_some() {
+        stories.start(install.0.clone(), catalog.0.clone());
+    }
     if game.world.quests.is_empty() {
         *settled = false;
         if let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok()) {
@@ -1385,7 +1397,9 @@ pub(crate) fn prepare_missions(
     for (quest, step) in &changed {
         let title = missions.get(*quest).map_or("?", |m| m.label());
         let line = match step {
-            Some(step) => format!("quest log: {title} was at its empty first step; now step {step}"),
+            Some(step) => {
+                format!("quest log: {title} was at its empty first step; now step {step}")
+            }
             None => format!("quest log: {title} was never given (empty first step); taken out"),
         };
         info!("{line}");
@@ -1537,7 +1551,7 @@ pub(crate) fn interact(
     let Some(npc) = near_npc(&game).cloned() else {
         // Nobody to talk to: the mission object in reach is used, as the
         // interact key uses one in SWTOR.
-        use_near_object(&mut game);
+        use_near_object(&mut game, index.loaded());
         return;
     };
     // A story intro the player left part way starts over from its
@@ -1549,6 +1563,16 @@ pub(crate) fn interact(
         shared_catalog.as_deref().map(|c| &*c.0),
     ) {
         return;
+    }
+    // A "speak to" task no conversation can test (it has no state) is done
+    // as the talk starts, so the conversation opens at the step it leads to.
+    if let Some(missions) = index.loaded() {
+        let changes = missions.record_greeting(&mut game.world.quests, &npc.record);
+        if !changes.is_empty() {
+            info!("missions: greeted {}: {changes:?}", npc.record);
+            report_mission_changes(&mut game, missions, changes);
+            story::save_quests(&mut game);
+        }
     }
     // The conversation starts from the mission's step before the talk counts:
     // a "speak to" task ticks when it closes (`story::follow_conversations`),
@@ -2196,26 +2220,49 @@ pub(crate) fn step(
     // it, and one that is destroyed by it is a kill for "Destroy the …"
     // tasks and leaves the scene.
     if let Some(id) = g.used_object.take()
-        && let Some(item) = g.interactables.iter_mut().find(|i| i.id == id)
+        && let Some(n) = g.interactables.iter().position(|i| i.id == id)
     {
+        let item = &g.interactables[n];
         let (record, destroys, at) = (item.record.clone(), item.destroys, item.position);
-        g.log.push(format!("completed {}", item.name));
-        if destroys {
-            item.restricted = true;
+        let door = item.kind == play::interact::InteractableKind::Door;
+        if !door {
+            let line = format!("completed {}", item.name);
+            g.log.push(line);
+        }
+        // An object whose record names a script runs its "On Use": a
+        // conversation it plays counts the use when it ends, so the
+        // mission moves with the scene (the council door's scene).
+        let scripted = !destroys
+            && match (
+                index.loaded(),
+                shared_install.as_deref(),
+                shared_catalog.as_deref(),
+            ) {
+                (Some(missions), Some(install), Some(catalog)) => {
+                    crate::object_scripts::run_on_use(g, &record, missions, &install.0, &catalog.0)
+                }
+                _ => false,
+            };
+        if scripted {
+            // Counted as the conversation ends.
+        } else if destroys {
+            g.interactables[n].restricted = true;
             g.destroyed_objects.insert(id);
             g.destroyed_spots.push(at);
         }
         // A destroyed object counts once: as its death where a task has it
         // destroyed (such a task also names it to use), else as its use.
         let as_death = destroys && index.loaded().is_some_and(|m| !m.kills(&record).is_empty());
-        tick_missions(
-            g,
-            &record,
-            !as_death,
-            &mut index,
-            shared_install.as_deref().map(|s| &s.0),
-            shared_catalog.as_deref().map(|c| &c.0),
-        );
+        if !scripted {
+            tick_missions(
+                g,
+                &record,
+                !as_death,
+                &mut index,
+                shared_install.as_deref().map(|s| &s.0),
+                shared_catalog.as_deref().map(|c| &c.0),
+            );
+        }
     }
     // Each placed foe's step goes through its own capsule, so it walks on the
     // floor and around walls instead of through them.
@@ -2327,7 +2374,13 @@ pub(crate) fn step(
                 ability,
                 critical,
                 ..
-            } => Some((by, Some(on), ability, true, Some(if critical { 32 } else { 1 }))),
+            } => Some((
+                by,
+                Some(on),
+                ability,
+                true,
+                Some(if critical { 32 } else { 1 }),
+            )),
             Event::Blocked {
                 by, on, ability, ..
             } => Some((by, Some(on), ability, true, Some(1))),
