@@ -43,6 +43,8 @@ pub struct MissionTask {
     pub holocall: bool,
     /// What the map marks for it while it is open ([`qst::TASK_MAP_TARGETS`]).
     pub map_targets: Vec<MapTarget>,
+    /// The quest variables set when it is done ([`qst::DONE_SETS`]).
+    pub done_sets: Vec<u64>,
 }
 
 /// One thing the map marks for a task.
@@ -89,6 +91,8 @@ pub struct MissionStep {
     pub phases: Vec<(u64, bool)>,
     /// The branches it leads to when done (`qst::STEP_NEXT_BRANCHES`).
     pub next_branches: Vec<i64>,
+    /// The quest variables set when it is done ([`qst::DONE_SETS`]).
+    pub done_sets: Vec<u64>,
 }
 
 /// A holocom call waiting for the player ([`Missions::waiting_calls`]).
@@ -649,6 +653,44 @@ impl Missions {
         changed
     }
 
+    /// Sets the variables the steps a held mission has passed set when done
+    /// ([`qst::DONE_SETS`]), and its done tasks' on the current step: a log
+    /// saved before these were kept (a Consular at the holograms without
+    /// `qm_gnarls_arrival_triggered`) reads as the game would have it.
+    /// Earlier steps of the current step's own branch count as passed.
+    pub fn mend_done_variables(&self, log: &mut Log) {
+        let held: Vec<(u64, i64)> = log
+            .iter()
+            .filter_map(|(q, p)| match p {
+                Progress::At(step) => Some((q, step)),
+                Progress::Done => None,
+            })
+            .collect();
+        for (quest, at) in held {
+            let Some(m) = self.get(quest) else {
+                continue;
+            };
+            let Some(branch) = m.step(at).map(|s| s.branch) else {
+                continue;
+            };
+            let mut ids = vec![];
+            for s in &m.steps {
+                if s.branch == branch && s.number < at {
+                    ids.extend(s.done_sets.iter().copied());
+                    ids.extend(s.tasks.iter().flat_map(|t| t.done_sets.iter().copied()));
+                } else if s.number == at {
+                    ids.extend(
+                        s.tasks
+                            .iter()
+                            .filter(|t| log.task_count(quest, t.key) >= t.count)
+                            .flat_map(|t| t.done_sets.iter().copied()),
+                    );
+                }
+            }
+            set_done_variables(log, ids);
+        }
+    }
+
     /// Puts a held mission back to the start (the mission log's Reset): the
     /// step a grant puts it at, with no task done.
     pub fn reset(&self, log: &mut Log, quest: u64) {
@@ -788,6 +830,43 @@ impl Missions {
     pub fn record_hook(&self, log: &mut Log, quest: &str, variable: &str) -> Vec<Change> {
         let objectives = self.hook_objectives(log, quest, variable);
         self.tick(log, &objectives)
+    }
+
+    /// A conversation node has fired hook `hook` of mission `quest` with
+    /// `count` ([`fmt_swtor::cnv::NODE_HOOK`]): each open task of the held
+    /// mission's current step whose hook id (`qstHookId`, our
+    /// [`MissionTask::state`]) it is takes that count, up to its own. The
+    /// Consular's hologram talks credit the statue's own "Recover the …
+    /// Hologram" and the master's hidden task this way.
+    pub fn record_node_hook(
+        &self,
+        log: &mut Log,
+        quest: u64,
+        hook: i64,
+        count: i64,
+    ) -> Vec<Change> {
+        let (Some(step), Some(&index)) = (log.step(quest), self.by_id.get(&quest)) else {
+            return vec![];
+        };
+        let mut changes = vec![];
+        for t in self.missions[index].tasks_at(step) {
+            let had = log.task_count(quest, t.key);
+            if t.state != Some(hook) || had >= t.count {
+                continue;
+            }
+            let count = log.add_task(quest, t.key, count.clamp(1, t.count - had));
+            changes.push(Change::Tick {
+                mission: index,
+                step,
+                key: t.key,
+                count,
+                needed: t.count,
+            });
+        }
+        if !changes.is_empty() {
+            changes.extend(self.advance(log, index));
+        }
+        changes
     }
 
     /// Whether [`Self::record_hook`] would do a task now.
@@ -1000,8 +1079,20 @@ impl Missions {
         let Some(step) = log.step(m.id) else {
             return vec![];
         };
+        // A task done sets its variables, as the step does when all are.
+        set_done_variables(
+            log,
+            m.tasks_at(step)
+                .iter()
+                .filter(|t| log.task_count(m.id, t.key) >= t.count)
+                .flat_map(|t| t.done_sets.clone())
+                .collect(),
+        );
         if !self.step_done(log, m, step) {
             return vec![];
+        }
+        if let Some(s) = m.step(step) {
+            set_done_variables(log, s.done_sets.clone());
         }
         let intent = choice.flatten().or_else(|| m.choice_intent(log));
         match m.next_step_with(step, intent, choice.is_some()) {
@@ -1095,6 +1186,7 @@ impl Missions {
                             .iter()
                             .filter_map(|r| MapTarget::parse(r))
                             .collect(),
+                        done_sets: t.done_sets.clone(),
                     }
                 })
                 .collect();
@@ -1112,6 +1204,7 @@ impl Missions {
                 journal_text,
                 phases: step.phases.clone(),
                 next_branches: step.next_branches.clone(),
+                done_sets: step.done_sets.clone(),
             });
         }
         Mission {
@@ -1211,6 +1304,17 @@ impl Missions {
         self.talks_by_name = by_name.1;
         self.kills_by_id = by_id.0;
         self.talks_by_id = by_id.1;
+    }
+}
+
+/// Sets each quest variable in `ids` (a variable id names its quest) to
+/// true, as a task or step done does ([`qst::DONE_SETS`]).
+fn set_done_variables(log: &mut Log, ids: Vec<u64>) {
+    for id in ids {
+        let quest = crate::talk::quest_of_variable(id);
+        if log.variable(quest, id).unwrap_or(0) == 0 {
+            log.set_variable(quest, id, 1);
+        }
     }
 }
 
@@ -1418,6 +1522,7 @@ mod tests {
                     journal_text: None,
                     phases: Vec::new(),
                     next_branches: Vec::new(),
+                    done_sets: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -1522,6 +1627,71 @@ mod tests {
         missions.record_hook(&mut log, "qst.test", "hook_go_tremels_office");
         assert_eq!(log.step(Q), Some(2));
         assert!(missions.hooked_tasks(&log).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_hook_credits_the_task_on_it() {
+        // The Path of a Jedi step 4: each hologram's talk credits the
+        // statue used (by its hook) and the master's hidden task.
+        let mut m = mission(
+            Q,
+            "qst.test",
+            &[
+                (4, &[(1, 1, &[]), (2, 1, &[]), (5, 1, &[])]),
+                (5, &[(1, 1, &[])]),
+            ],
+        );
+        for (t, hook) in m.steps[0].tasks.iter_mut().zip([0x41, 0x42, 0x45]) {
+            t.state = Some(hook);
+        }
+        m.steps[0].tasks[1].done_sets = vec![(Q << 16) | 0x28b];
+        m.steps[0].done_sets = vec![(Q << 16) | 0x271];
+        let missions = catalog_with(vec![m]);
+        let mut log = Log::default();
+        log.take(Q);
+        log.set_step(Q, 4);
+        // A hook of no open task, or of another mission, does nothing.
+        assert!(missions.record_node_hook(&mut log, Q, 0x99, 1).is_empty());
+        assert!(missions.record_node_hook(&mut log, K, 0x42, 1).is_empty());
+        missions.record_node_hook(&mut log, Q, 0x42, 1);
+        assert_eq!(log.task_count(Q, task_key(1, 4, 2)), 1);
+        // The task done set its variable; the step isn't done yet.
+        assert_eq!(log.variable(Q, (Q << 16) | 0x28b), Some(1));
+        assert_eq!(log.variable(Q, (Q << 16) | 0x271), None);
+        // Again: done tasks count no further.
+        assert!(missions.record_node_hook(&mut log, Q, 0x42, 1).is_empty());
+        missions.record_node_hook(&mut log, Q, 0x41, 1);
+        let changes = missions.record_node_hook(&mut log, Q, 0x45, 1);
+        assert!(matches!(
+            changes.last(),
+            Some(Change::Advanced { from: 4, to: 5, .. })
+        ));
+        assert_eq!(log.variable(Q, (Q << 16) | 0x271), Some(1));
+    }
+
+    #[test]
+    fn a_log_saved_without_done_variables_is_mended() {
+        let mut m = mission(
+            Q,
+            "qst.test",
+            &[(3, &[(1, 1, &[])]), (4, &[(1, 1, &[]), (2, 1, &[])])],
+        );
+        m.steps[0].done_sets = vec![(Q << 16) | 0x271];
+        m.steps[1].tasks[0].done_sets = vec![(Q << 16) | 0x28a];
+        m.steps[1].tasks[1].done_sets = vec![(Q << 16) | 0x28b];
+        let missions = catalog_with(vec![m]);
+        let mut log = Log::default();
+        log.take(Q);
+        log.set_step(Q, 4);
+        log.add_task(Q, task_key(1, 4, 1), 1);
+        missions.mend_done_variables(&mut log);
+        assert_eq!(
+            log.variable(Q, (Q << 16) | 0x271),
+            Some(1),
+            "the step passed"
+        );
+        assert_eq!(log.variable(Q, (Q << 16) | 0x28a), Some(1), "the task done");
+        assert_eq!(log.variable(Q, (Q << 16) | 0x28b), None, "the task open");
     }
 
     #[test]

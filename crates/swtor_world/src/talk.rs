@@ -1450,6 +1450,7 @@ mod tests {
             journal_entries: Vec::new(),
             phases: Vec::new(),
             next_branches: Vec::new(),
+            done_sets: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {

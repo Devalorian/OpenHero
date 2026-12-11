@@ -295,6 +295,7 @@ pub fn node_matters(node: &Node) -> bool {
     !node.grants.is_empty()
         || !node.ends.is_empty()
         || node.action.is_some()
+        || node.hook.is_some()
         || node.force_reward != fmt_swtor::cnv::ForceReward::None
         || node.has_transaction()
 }
@@ -333,6 +334,27 @@ pub fn apply_node(missions: &Missions, log: &mut Log, node: &Node) -> Vec<Event>
         log.set_variable(*q, variable, after);
         if after != 0 {
             events.extend(set_variable(missions, log, *q, variable));
+        }
+    }
+    // The quest hook it fires: the held step's tasks on that hook.
+    if let Some((q, hook, count)) = node.hook {
+        for change in missions.record_node_hook(log, q, hook, count) {
+            events.push(match change {
+                Change::Tick {
+                    step,
+                    key,
+                    count,
+                    needed,
+                    ..
+                } if count >= needed => Event::TaskDone {
+                    quest: q,
+                    step,
+                    key,
+                },
+                Change::Tick { .. } => continue,
+                Change::Advanced { from, to, .. } => Event::Advanced { quest: q, from, to },
+                Change::Completed { .. } => Event::Completed { quest: q },
+            });
         }
     }
     for q in &node.ends {
@@ -696,6 +718,7 @@ mod tests {
                     journal_text: None,
                     phases: Vec::new(),
                     next_branches: Vec::new(),
+                    done_sets: Vec::new(),
                 })
                 .collect(),
             variables: vec![((id << 16) | 0x99, "go_somewhere".into())],
