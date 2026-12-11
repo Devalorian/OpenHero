@@ -2,6 +2,8 @@
 
 Design plan for reconstructing SWTOR's server-side companion combat roles (Tank / Healer / Damage), stance AI, and Influence-rank stat scaling on top of OpenHero's existing `nco.*` companion roster and looks (Slice 14: *"Companions and groups"*).
 
+> **Superseded in part (2026-12-10).** This plan assumed that no client record named a companion's combat kit. That is wrong. `chrCompanionInfo_Prototype` holds a tank kit, a damage kit and a heal kit for 180 companions, plus a stat package for each role. Section 1 and the six hand-written role kits in section 2 below are therefore out of date. `docs/COMPANIONS.md` records the real data, and `docs/COMPANION-IMPLEMENTATION-PLAN.md` replaces the rollout order.
+
 ---
 
 ## 1. Local Client Data vs. Server-Side Data

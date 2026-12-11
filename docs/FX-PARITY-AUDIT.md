@@ -4,6 +4,10 @@ This audit compares OpenHero's effect and combat-effect pipeline with the way SW
 
 The audit used three sources. The first is the clean-room specifications in this folder. The second is the full set of game files, copied out of the archives with `crates/cli/examples/fx_dump.rs`: 36,804 particle files (`.prt`) and 22,595 effect spec files (`.fxspec`). The third is OpenHero's own source code.
 
+## Status
+
+Items 1 and S1 to S8 were addressed after this audit. Abilities now play their effects through a live appearance script runner, and the server-side sub-effect conditions choose which scripts play. The fixed "use" and "hit" lists, the hand-written name tests and `epp_runtime.rs` are gone. `FX-SCRIPT-RUNNER-PLAN.md` gives the current state and the paths that remain. The rest of this audit describes the program as it was on 2026-12-09.
+
 ## Summary
 
 Most effects look wrong because of the first two stages of the pipeline, not because of the particle math or the shaders.

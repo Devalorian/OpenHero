@@ -49,7 +49,11 @@ fn main() {
     let fields = match name.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()) {
         Some(id) => {
             let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
-            catalog.fields_and_name_by_id(&install, id).expect("record").1
+            {
+                let (n, f) = catalog.fields_and_name_by_id(&install, id).expect("record");
+                eprintln!("record {n}");
+                f
+            }
         }
         None => catalog.fields_by_name(&install, &name).expect("record"),
     };
