@@ -72,6 +72,18 @@ pub const CATEGORY: u64 = 0x4000_0035_0898_6660;
 /// The quest's codex entry, as a codex id (`qstMissionIcon`).
 pub const ICON: u64 = 0x4000_0029_e459_61b0;
 pub const HIDDEN: u64 = 0x4000_0003_bdd6_f0f3;
+/// What the character must have done to be given the quest, compiled the
+/// way a conversation's condition is ([`crate::cnv::eval_condition`]):
+/// A New Master asks for Slaying the Beast's [`QUEST_TERM_COMPLETED`].
+pub const PREREQUISITE: u64 = 0x4000_0034_bc12_6755;
+
+/// The quest terms the game works out rather than stores, named by their
+/// number in a quest's variable space (`quest id << 16 | n`, as a world
+/// script's toolbox names them): `is_on_quest`, `has_completed_quest` and
+/// `is_eligible_for_quest`.
+pub const QUEST_TERM_HELD: u64 = 1;
+pub const QUEST_TERM_COMPLETED: u64 = 2;
+pub const QUEST_TERM_ELIGIBLE: u64 = 4;
 
 /// A task's own number within its step (`qstTaskId`), 1 to 18 seen.
 pub const TASK_NUMBER: u64 = 0x4000_0000_4c85_bfc6;
@@ -223,6 +235,8 @@ pub struct Quest {
     pub variables: Vec<(u64, String)>,
     /// The areas its tasks point to, first seen first, without repeats.
     pub areas: Vec<u64>,
+    /// Its prerequisite ([`PREREQUISITE`]), as compiled tokens.
+    pub prerequisite: Vec<u64>,
 }
 
 impl Quest {
@@ -462,6 +476,17 @@ pub fn read(fields: &Fields) -> Option<Quest> {
             .flat_map(|list| objects(get(&fields.fields, *list)))
             .filter_map(|v| Some((ref_id(get(v, VARIABLE_ID))?, text(get(v, TASK_VARIABLE))?)))
             .collect(),
+        prerequisite: match get(&fields.fields, PREREQUISITE) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Ref(r) | Value::Ref2(r) => Some(*r),
+                    Value::Int(n) => Some(*n as u64),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        },
         areas: {
             let mut areas = vec![];
             for b in objects(get(&fields.fields, BRANCHES)) {
