@@ -39,6 +39,14 @@ pub(crate) fn marker_for<'a>(
         if m.hidden || log.step(m.id) != Some(o.step) {
             continue;
         }
+        // A task with something to defeat names its foe's spawner to use
+        // too ("Defeat Devotek" lists `devotek_armed`): no marker either.
+        if m.tasks_at(o.step)
+            .iter()
+            .any(|t| t.key == o.key && !t.kills.is_empty())
+        {
+            continue;
+        }
         if o.count > 0 && log.task_count(m.id, o.key) >= o.count {
             continue;
         }
@@ -526,5 +534,22 @@ mod tests {
             marker_for(&[talk(0, 4)], &[], at, &log),
             Some(Marker::Talk { class: true })
         );
+        // "Defeat Devotek" names his spawner to use, but its task has him
+        // to kill (by his npc record, not the spawner the marker asks for).
+        let mut duel = mission(10, true);
+        duel.steps = vec![swtor_world::quests::MissionStep {
+            branch: 1,
+            number: 4,
+            tasks: vec![swtor_world::quests::MissionTask {
+                key: 7,
+                count: 1,
+                kills: vec![99],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let duels = [duel];
+        let at = |i: usize| duels.get(i);
+        assert_eq!(marker_for(&[talk(0, 4)], &[], at, &log), None);
     }
 }
