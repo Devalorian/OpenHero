@@ -1303,7 +1303,30 @@ pub(super) fn sync_panels(
                 .unwrap_or_default()
         };
         let level = i64::from(overlay.player_level.max(1));
+        // Where placed things stand, by spawner, encounter and record.
+        let mut spots: Vec<(String, Vec3)> = game
+            .npcs
+            .iter()
+            .filter(|n| !n.phased_out)
+            .map(|n| (n.record.clone(), viewer::to_bevy(n.position)))
+            .collect();
+        for (id, (spawner, encounter)) in &game.foe_spawners {
+            if let Some(u) = game.world.unit(*id).filter(|u| u.alive()) {
+                let at = viewer::to_bevy(u.position);
+                spots.push((spawner.clone(), at));
+                if let Some(e) = encounter {
+                    spots.push((e.clone(), at));
+                }
+            }
+        }
+        spots.extend(
+            game.interactables
+                .iter()
+                .filter(|i| !game.destroyed_objects.contains(&i.id))
+                .map(|i| (i.record.clone(), Vec3::from(i.position))),
+        );
         let live = map_markers::Live {
+            spots,
             offers: &offers,
             level,
             notes,
