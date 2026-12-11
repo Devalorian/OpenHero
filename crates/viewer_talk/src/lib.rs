@@ -364,6 +364,19 @@ pub fn open_conversation_with(
     }
     let mut wanted = checked.clone();
     wanted.extend(c.nodes.iter().filter_map(|n| n.speaker));
+    // The quests whose variables its conditions read, for their starting
+    // values (a quest's constants).
+    let mut read: Vec<u64> = c
+        .nodes
+        .iter()
+        .flat_map(|n| n.condition.iter().copied())
+        .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
+        .map(viewer::talk::quest_of_variable)
+        .filter(|q| !wanted.contains(q))
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    wanted.extend(read);
     let objects = catalog.objects(install, &wanted);
     let (quests, names) = (&objects.quests, &objects.names);
     let short = |id: u64| {
@@ -519,6 +532,7 @@ pub fn open_conversation_with(
                 .map(|n| n.id)
                 .collect();
             walk.know(&game.world.quests);
+            walk.know_starting_values(quests);
             walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
                 walk,

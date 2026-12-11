@@ -1311,8 +1311,12 @@ fn decided_by_choice(n: &Node, term: &dyn Fn(u64) -> Option<i64>) -> bool {
 
 /// Evaluates a compiled condition ([`FULL_CONDITION_STREAM`]), postfix.
 /// Across the install's 622k streams the small tokens are the literals 0
-/// and 1, 8 ("and"), 9 ("or"), 11 ("equals") and a few rarer comparisons
-/// (3 to 7, 12) whose meaning isn't settled, read as unknown. Every other
+/// and 1, 8 ("and"), 9 ("or"), 11 ("equals") and 12 ("equals" another
+/// variable: 4,947 of its 5,077 uses compare a variable with one of the
+/// quest's constants, as each Consular hologram talk's four branches
+/// compare `most_recently_used_holo` with `const_northeast` to
+/// `const_southwest`), and a few rarer comparisons (3 to 7) whose meaning
+/// isn't settled, read as unknown. Every other
 /// token is a reference: a class, gender or group term, or a quest
 /// variable (the quest's id without its top 16 bits, shifted up 16, plus
 /// the variable's number), whose value `value` gives (`None`: unknown). A
@@ -1341,7 +1345,7 @@ pub fn eval_condition(tokens: &[u64], value: &dyn Fn(u64) -> Option<i64>) -> Tru
                         (Some(false), Some(false)) => Some(0),
                         _ => None,
                     },
-                    11 => a.zip(b).map(|(a, b)| i64::from(a == b)),
+                    11 | 12 => a.zip(b).map(|(a, b)| i64::from(a == b)),
                     _ => None,
                 });
             }
@@ -2370,6 +2374,33 @@ mod tests {
         // A comparison not settled yet is unknown, never false.
         let unread = [1, 1, VAR_CD, 0, 3, 8, 8];
         assert_eq!(eval_condition(&unread, &|_| Some(5)), Truth::Unknown);
+        // Garon Jard's branch 46 (the Consular's holograms):
+        // `most_recently_used_holo` equals `const_northwest` (2).
+        const USED: u64 = 0xaadd_c631_3899_027f;
+        const NORTHWEST: u64 = 0xaadd_c631_3899_0281;
+        let branch_46 = [
+            1,
+            1,
+            CLASS_REF_JEDI_WIZARD,
+            1,
+            11,
+            USED,
+            NORTHWEST,
+            12,
+            8,
+            8,
+            8,
+        ];
+        let used = |holo: Option<i64>| {
+            move |r: u64| match r {
+                USED => holo,
+                NORTHWEST => Some(2),
+                _ => player_term(r, "jedi_wizard", false),
+            }
+        };
+        assert_eq!(eval_condition(&branch_46, &used(Some(2))), Truth::True);
+        assert_eq!(eval_condition(&branch_46, &used(Some(1))), Truth::False);
+        assert_eq!(eval_condition(&branch_46, &used(None)), Truth::Unknown);
     }
 
     #[test]
