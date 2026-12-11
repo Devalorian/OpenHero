@@ -93,6 +93,23 @@ pub fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Optio
         .map(|e| e.text.to_string())
 }
 
+/// The player's generic lines ([`fmt_swtor::cnv::GENERIC_LINES`]), read once.
+fn generic_lines<'a>(
+    catalog: &viewer::talk::PrototypeCatalog,
+    install: &tor_vfs::Install,
+) -> Option<&'a fmt_swtor::cnv::Conversation> {
+    static LINES: std::sync::OnceLock<Option<fmt_swtor::cnv::Conversation>> =
+        std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let fields = catalog
+                .fields_by_name(install, fmt_swtor::cnv::GENERIC_LINES)
+                .ok()?;
+            fmt_swtor::cnv::read(&fields)
+        })
+        .as_ref()
+}
+
 /// Each node's spoken line and optional short dialogue wheel paraphrase from
 /// the install's string tables. Real text is returned only when `show_text`
 /// is true; otherwise a stand-in gives the line's number and length. A line
@@ -384,7 +401,43 @@ pub fn open_conversation_with(
             game.log
                 .push(format!("  starts at node {id}, spoken by {speaker}"));
             let show_text = std::env::var("OPENHERO_CNV_TEXT").is_ok_and(|v| v == "1");
-            let (lines, wheel_lines) = node_lines(install, &c, show_text);
+            let (mut lines, wheel_lines) = node_lines(install, &c, show_text);
+            // Replies the player says with a shared generic line: the
+            // class's wording is the subtitle (unless the reply has its
+            // own) and the class's generic bank holds the voice.
+            let mut generic = std::collections::HashMap::new();
+            let mut generic_bank = None;
+            if c.nodes.iter().any(|n| n.player && n.generic.is_some())
+                && let Some(lines_of) = generic_lines(catalog, install)
+            {
+                let (said_lines, _) = node_lines(install, lines_of, show_text);
+                for n in c.nodes.iter().filter(|n| n.player) {
+                    let Some(number) = n.generic else { continue };
+                    let Some(said) = fmt_swtor::cnv::generic_line(lines_of, number, &class, female)
+                    else {
+                        continue;
+                    };
+                    generic.insert(n.id, said.id);
+                    if !lines.contains_key(&n.id)
+                        && let Some(text) = said_lines.get(&said.id)
+                    {
+                        lines.insert(n.id, text.clone());
+                    }
+                }
+                if !generic.is_empty() {
+                    let path = fmt_swtor::cnv::generic_bank_path(&active_lang(), &class, female);
+                    generic_bank = install.read(&path).and_then(|b| b.ok()).map(|b| b.to_vec());
+                    game.log.push(format!(
+                        "  generic replies: {} ({path}: {})",
+                        generic.len(),
+                        if generic_bank.is_some() {
+                            "found"
+                        } else {
+                            "not in the install"
+                        }
+                    ));
+                }
+            }
             // On-screen names from the install's string tables when text is
             // shown; the internal name's last part otherwise.
             let mut found = 0;
@@ -471,6 +524,8 @@ pub fn open_conversation_with(
                 speaker_fqns,
                 lines,
                 wheel_lines,
+                generic,
+                generic_bank,
                 class,
                 female,
                 director: None,
@@ -600,9 +655,25 @@ pub fn speak(
     if !t.walk.says_something(node) {
         return;
     }
-    let Some(bank) = &t.bank else { return };
-    if voice_decode.bank_key.0 != t.name || voice_decode.bank_key.1 != bank.len() {
-        voice_decode.bank_key = (t.name.clone(), bank.len());
+    // A reply said with a generic line is voiced from the class's generic
+    // bank; any other line from the conversation's own.
+    let (bank, bank_name, wanted) = match t.generic.get(&node_id) {
+        Some(&said) => (
+            t.generic_bank.as_ref(),
+            format!("{} {} {}", fmt_swtor::cnv::GENERIC_LINES, t.class, t.female),
+            vec![fmt_swtor::cnv::generic_voice_entry(
+                said, &t.class, t.female,
+            )],
+        ),
+        None => (
+            t.bank.as_ref(),
+            t.name.clone(),
+            fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female),
+        ),
+    };
+    let Some(bank) = bank else { return };
+    if voice_decode.bank_key.0 != bank_name || voice_decode.bank_key.1 != bank.len() {
+        voice_decode.bank_key = (bank_name, bank.len());
         voice_decode.bank_index.clear();
         voice_decode.bank_samples.clear();
         voice_decode.bank_unreadable = false;
@@ -629,7 +700,6 @@ pub fn speak(
         println!("voice bank unreadable");
         return g.log.push("voice bank unreadable".into());
     }
-    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female);
     let Some(&(offset, len)) = wanted.iter().find_map(|w| voice_decode.bank_index.get(w)) else {
         let msg = format!(
             "voice: node {node_id} has none (wanted {}, bank has e.g. {:?})",

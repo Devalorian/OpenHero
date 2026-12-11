@@ -417,6 +417,13 @@ pub struct Talk {
     /// Per node: the short dialogue wheel paraphrase from the string table,
     /// when one is present.
     pub wheel_lines: std::collections::HashMap<i64, String>,
+    /// Player replies spoken with a shared generic line (`cnvGenericNodeNumber`):
+    /// the node of `cnv.misc.generic_lines` this class and gender say for
+    /// each, whose text is the reply's subtitle and whose sound is in
+    /// [`Talk::generic_bank`].
+    pub generic: std::collections::HashMap<i64, i64>,
+    /// The class and gender's generic-lines voice bank, when a reply uses it.
+    pub generic_bank: Option<Vec<u8>>,
     /// The player's class tag (`jedi_knight`, `sith_warrior`, ...), used to
     /// filter class-specific conversation branches and voice lines.
     pub class: String,

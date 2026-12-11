@@ -167,6 +167,14 @@ pub const PLAYER_NODE: u64 = 0x4000_0000_259e_02f8;
 /// what follows without a prompt (a player node so marked is passed through,
 /// not offered on the wheel).
 pub const EMPTY_NODE: u64 = 0x4000_0000_27bb_9cbb;
+/// `cnvGenericNodeNumber`: a player reply spoken with one of the shared
+/// generic lines: the number of a node of [`GENERIC_LINES`] whose children
+/// are that line as each class says it ([`generic_line`]).
+pub const GENERIC_NODE: u64 = 0x4000_0000_3126_72a7;
+/// The conversation holding the player's generic lines ("What's going
+/// on?" as each class words it), voiced per class and gender in
+/// [`generic_bank_path`].
+pub const GENERIC_LINES: &str = "cnv.misc.generic_lines";
 /// The voice bank (`.acb` name) and the sound within it.
 pub const VOICE_BANK: u64 = 0x4000_0004_7332_dbd7;
 pub const SOUND: u64 = 0x4000_0004_7332_dbd6;
@@ -681,6 +689,8 @@ pub struct Node {
     pub player: bool,
     /// Whether the node is an empty one ([`EMPTY_NODE`]).
     pub empty: bool,
+    /// The node's generic number ([`GENERIC_NODE`]), when it has one.
+    pub generic: Option<i64>,
     /// Who the line is directed to (on player lines and reactions).
     pub listener: Option<u64>,
     pub voice_bank: Option<String>,
@@ -1001,6 +1011,45 @@ pub fn voice_bank_path(language: &str, conversation: &str) -> String {
         "/resources/{language}/bnk2/{}.acb",
         conversation.replace('.', "_")
     )
+}
+
+/// The bank of the player's generic lines for one class and gender:
+/// `/resources/<language>/bnk2/cnv_misc_generic_lines_<class>_<m|f>.acb`
+/// (checked: the Smuggler's and the Jedi Knight's, 432 and 434 sounds each).
+pub fn generic_bank_path(language: &str, class: &str, female: bool) -> String {
+    format!(
+        "/resources/{language}/bnk2/{}_{class}_{}.acb",
+        GENERIC_LINES.replace('.', "_"),
+        if female { "f" } else { "m" }
+    )
+}
+
+/// A generic line's sound in [`generic_bank_path`]:
+/// `cnv_misc_generic_lines_<node>_<class>_<m|f>.wem` (Skavak's node 6,
+/// generic 57080 "What's going on?", is the Smuggler's 57084).
+pub fn generic_voice_entry(node: i64, class: &str, female: bool) -> String {
+    format!(
+        "{}_{node}_{class}_{}.wem",
+        GENERIC_LINES.replace('.', "_"),
+        if female { "f" } else { "m" }
+    )
+}
+
+/// The line of [`GENERIC_LINES`] a player of `class` and gender says for
+/// generic number `generic`: the first child of that node the player may
+/// say (each child is one class's wording).
+pub fn generic_line<'a>(
+    generic: &'a Conversation,
+    number: i64,
+    class: &str,
+    female: bool,
+) -> Option<&'a Node> {
+    generic
+        .node(number)?
+        .next
+        .iter()
+        .filter_map(|id| generic.resolve(*id))
+        .find(|n| n.allows(class, female))
 }
 
 /// A node's sound in its conversation's bank, best match first. The
@@ -1536,6 +1585,10 @@ fn node(fields: &[Field]) -> Option<Node> {
         },
         player: matches!(get(fields, PLAYER_NODE), Some(Value::Bool(true))),
         empty: matches!(get(fields, EMPTY_NODE), Some(Value::Bool(true))),
+        generic: match get(fields, GENERIC_NODE) {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        },
         listener: match get(fields, LISTENER) {
             Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
             _ => None,

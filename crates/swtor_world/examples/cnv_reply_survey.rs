@@ -33,7 +33,29 @@ fn main() {
     let install = Install::open(&root).expect("install");
     let catalog = PrototypeCatalog::new(&install);
     let mut names: Vec<String> = vec![];
-    for arg in std::env::args().skip(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--node") {
+        // Which conversations hold a node numbered N (or a generic N).
+        let want: i64 = args[1].parse().expect("a number");
+        for name in catalog.names_starting_with("cnv.") {
+            let Ok(fields) = catalog.fields_by_name(&install, &name) else {
+                continue;
+            };
+            let Some(c) = cnv::read(&fields) else {
+                continue;
+            };
+            for n in &c.nodes {
+                if n.id == want || n.generic == Some(want) {
+                    println!(
+                        "{name} node {} generic {:?} player {}",
+                        n.id, n.generic, n.player
+                    );
+                }
+            }
+        }
+        return;
+    }
+    for arg in args {
         let found = catalog.names_starting_with(&arg);
         if found.is_empty() {
             println!("{arg}: no conversation");
@@ -43,6 +65,13 @@ fn main() {
     names.sort();
     names.dedup();
     let mut totals: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let generic = catalog
+        .fields_by_name(&install, cnv::GENERIC_LINES)
+        .ok()
+        .and_then(|f| cnv::read(&f))
+        .expect("generic lines");
+    let generic_text = lines_of(&install, &generic);
+    let mut banks: HashMap<(String, bool), HashSet<String>> = HashMap::new();
     for name in &names {
         let Ok(fields) = catalog.fields_by_name(&install, name) else {
             continue;
@@ -51,11 +80,82 @@ fn main() {
             continue;
         };
         survey(&install, name, &c, &mut totals);
+        // Generic replies: the line and the voice for each class and gender.
+        let classes: Vec<&str> = class_of(name).map_or(CLASSES.to_vec(), |c| vec![c]);
+        let own = lines_of(&install, &c);
+        for n in c.nodes.iter().filter(|n| n.player) {
+            let Some(number) = n.generic else {
+                if own.get(&n.id).is_some_and(|t| t.is_empty()) {
+                    println!("  no generic, nothing to say: {name} [{}]", n.id);
+                }
+                continue;
+            };
+            for cl in &classes {
+                for female in [false, true] {
+                    if !n.allows(cl, female) {
+                        continue;
+                    }
+                    let bank = banks.entry((cl.to_string(), female)).or_insert_with(|| {
+                        install
+                            .read(&cnv::generic_bank_path("en-us", cl, female))
+                            .and_then(|b| b.ok())
+                            .and_then(|b| {
+                                fmt_swtor::acb::read(&b)
+                                    .ok()
+                                    .map(|s| s.iter().map(|s| s.name.to_string()).collect())
+                            })
+                            .unwrap_or_default()
+                    });
+                    let said = cnv::generic_line(&generic, number, cl, female);
+                    let voiced = said.is_some_and(|s| {
+                        bank.contains(&cnv::generic_voice_entry(s.id, cl, female))
+                    });
+                    let k: &'static str = match (said.is_some(), voiced) {
+                        (true, true) => "generic: line and voice",
+                        (true, false) => "generic: line, no voice",
+                        _ => "generic: no line for the class",
+                    };
+                    *totals.entry(k).or_default() += 1;
+                    if !voiced || std::env::var_os("SHOW_GENERIC").is_some() {
+                        println!(
+                            "  generic {name} [{}] {number} {cl} {}: {:?} {:?} -> {:?}",
+                            n.id,
+                            if female { "f" } else { "m" },
+                            own.get(&n.id).map(String::as_str).unwrap_or(""),
+                            said.map(|s| s.id),
+                            said.and_then(|s| generic_text.get(&s.id)),
+                        );
+                    }
+                }
+            }
+        }
     }
     println!("\n== totals over {} conversations", names.len());
     for (k, v) in &totals {
         println!("{v:6}  {k}");
     }
+}
+
+/// Each node's spoken text (empty when the table's spoken string is).
+fn lines_of(install: &Install, c: &Conversation) -> HashMap<i64, String> {
+    let mut tables: HashMap<String, Option<Vec<(u64, String)>>> = HashMap::new();
+    let mut out = HashMap::new();
+    for n in &c.nodes {
+        let Some((table, id)) = &n.line else { continue };
+        let t = table.strip_prefix("str.").unwrap_or(table).to_string();
+        let entries = tables.entry(t.clone()).or_insert_with(|| {
+            let bytes = install.read(&fmt_swtor::stb::path("en-us", &t))?.ok()?;
+            let e = fmt_swtor::stb::read(&bytes).ok()?;
+            Some(e.iter().map(|e| (e.id, e.text.to_string())).collect())
+        });
+        if let Some(first) = entries
+            .as_ref()
+            .and_then(|e| e.iter().find(|(i, _)| i == id))
+        {
+            out.insert(n.id, first.1.clone());
+        }
+    }
+    out
 }
 
 fn class_of(name: &str) -> Option<&'static str> {
@@ -147,6 +247,16 @@ fn survey(
             (false, false, false) => "no speaker, not player",
         };
         bump(kind, totals);
+        if n.player && n.line.is_some() {
+            let silent = spoken.as_ref().is_some_and(|(s, _)| s.trim().is_empty());
+            let k: &'static str = match (silent, n.generic.is_some()) {
+                (true, true) => "player, empty spoken, generic number",
+                (true, false) => "player, empty spoken, no generic number",
+                (false, true) => "player, spoken, generic number",
+                (false, false) => "player, spoken, no generic number",
+            };
+            bump(k, totals);
+        }
         if n.speaker.is_none() || on_wheel {
             let mut why: Vec<String> = vec![];
             match &spoken {
