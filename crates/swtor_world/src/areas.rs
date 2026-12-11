@@ -410,6 +410,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
         local: Box3,
     }
     let mut solid: HashMap<String, bool> = Default::default();
+    let mut hidden_file: HashMap<String, bool> = Default::default();
     // A model placed many times splits its meshes and bounds its parts once:
     // an area places a few hundred models tens of thousands of times.
     let mut by_model: HashMap<*const gr2::Model, Arc<Vec<ModelPart>>> = Default::default();
@@ -451,7 +452,14 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
                             .material
                             .and_then(|named| p.model.materials.get(named as usize))
                             .cloned();
-                        let hidden = material.as_deref().is_some_and(hidden_material);
+                        // A hidden helper is one by its name or by its own
+                        // `Visibility` (portal cards over doorways).
+                        let hidden = material.as_deref().is_some_and(|name| {
+                            hidden_material(name)
+                                || *hidden_file.entry(name.to_string()).or_insert_with(|| {
+                                    materials::flags(files, name).is_some_and(|f| f.hidden)
+                                })
+                        });
                         parts.push(ModelPart {
                             local: part_bounds(mesh, &part.indices),
                             material,
