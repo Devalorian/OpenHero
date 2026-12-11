@@ -581,6 +581,92 @@ pub fn table_camera_shot(
     })
 }
 
+/// Marks a gesture that is a placeable's state change (`Set State
+/// Idle_Landed`): the rest names the state, and the viewer plays the clip its
+/// rig's folder holds for it ([`placeable_state_clips`]).
+pub const PLACEABLE_STATE: &str = "placeable state:";
+
+/// The clips a rig's folder may hold for a state, best first. A state names
+/// a resting pose (`Idle_Landed` is `mv_landed_idle`, `Idle_Hover` is
+/// `mv_hover`, `Idle_Hidden` is `mv_hidden_idle`, `Idle_Hover_Backward` is
+/// `mv_hover_back`); a state with no clip of its own falls back to the one
+/// its first words name.
+pub fn placeable_state_clips(state: &str) -> Vec<String> {
+    let lower = state.trim().to_ascii_lowercase();
+    let bare = lower.strip_prefix("idle_").unwrap_or(&lower);
+    let words: Vec<String> = bare
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if w == "backward" {
+                "back".into()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    let mut out = Vec::new();
+    for n in (1..=words.len()).rev() {
+        let name = words[..n].join("_");
+        out.push(format!("mv_{name}_idle"));
+        out.push(format!("mv_{name}"));
+        if n > 1 && name.ends_with("_back") {
+            out.push(format!("mv_{}_idle_spun", words[..n - 1].join("_")));
+        }
+    }
+    out
+}
+
+impl Director {
+    /// What a placeable's state change does on top of recording it: the
+    /// placeable is shown or hidden as its rig is drawn in that state (its
+    /// `dyn.` record's own per-state list, in [`Self::prop_states`]), and goes
+    /// to the state's resting clip. A change queued after the current state
+    /// waits for an animation to end; with none yet played on the placeable
+    /// it is the same as a change at once, and otherwise it is left to the
+    /// clips the scene plays.
+    fn placeable_state_effects(&mut self, event: &CutsceneEvent) -> Vec<CutsceneEvent> {
+        let CutsceneEvent::PlaceableState {
+            target: target @ ActorTarget::CastNpc(fqn),
+            state,
+            queued,
+        } = event
+        else {
+            return Vec::new();
+        };
+        if !fqn.starts_with("plc.") {
+            return Vec::new();
+        }
+        let first = !self.props_placed.contains(fqn) && !self.props_stated.contains(fqn);
+        if *queued && !first {
+            return Vec::new();
+        }
+        self.props_stated.insert(fqn.clone());
+        let mut out = Vec::new();
+        let lower = state.trim().to_ascii_lowercase();
+        let shown = self.prop_states.get(fqn).and_then(|states| {
+            states
+                .get(&lower)
+                .or_else(|| states.get(&format!("idle_{lower}")))
+                .copied()
+        });
+        if let Some(shown) = shown {
+            out.push(CutsceneEvent::HideActor {
+                target: target.clone(),
+                hidden: !shown,
+            });
+        }
+        out.push(CutsceneEvent::PlayGesture {
+            target: target.clone(),
+            action: format!("{PLACEABLE_STATE}{}", state.trim()),
+            play: Playback::default(),
+            looping: true,
+            queued: false,
+        });
+        out
+    }
+}
+
 /// Marks a gesture whose clip depends on the actor's weapon
 /// (`Play WeaponType Animation`): the rest of the action names the role.
 pub const WEAPON_ROLE: &str = "weapon role:";
@@ -1142,10 +1228,16 @@ pub struct Director {
     pub cast_poses: HashMap<String, ActorPose>,
     /// Cast placeables (`plc.…`) already stood at their stage's origin.
     pub props_placed: std::collections::HashSet<String>,
+    /// Cast placeables a state change already went to.
+    pub props_stated: std::collections::HashSet<String>,
     /// Where each cast placeable may stand when the area places spawners of
     /// its name, by record: its clips move it from there. The one nearest
     /// the stage of the node that first plays it is used.
     pub prop_anchors: HashMap<String, Vec<ActorPose>>,
+    /// Whether each cast placeable's rig is drawn in each of the states its
+    /// `dyn.` record names (lower case, as `Idle_Hover` is `idle_hover`), by
+    /// record: a scene's state change shows or hides the placeable by it.
+    pub prop_states: HashMap<String, HashMap<String, bool>>,
     /// Placements to make on the first step: cast placeables no action ever
     /// moves, standing at their spawner ([`Self::park_idle_props`]).
     pub parked: Vec<CutsceneEvent>,
@@ -1404,7 +1496,9 @@ impl Director {
             listener_target: None,
             cast_poses: HashMap::new(),
             props_placed: Default::default(),
+            props_stated: Default::default(),
             prop_anchors: HashMap::new(),
+            prop_states: HashMap::new(),
             parked: Vec::new(),
 
             node_stage: None,
@@ -1937,7 +2031,9 @@ impl Director {
                     | "Start Character Foley"
                     | "Stop Character Foley" => {
                         if let Some(ev) = self.apply_action(action) {
+                            let state = self.placeable_state_effects(&ev);
                             events.push(ev);
+                            events.extend(state);
                         }
                     }
                     _ => {}
@@ -1968,8 +2064,10 @@ impl Director {
                 }
                 if let Some(ev) = self.apply_action(action) {
                     let sized = self.hologram_mark_size(action, &ev);
+                    let state = self.placeable_state_effects(&ev);
                     events.push(ev);
                     events.extend(sized);
+                    events.extend(state);
                 }
             }
         }
@@ -2661,6 +2759,88 @@ mod tests {
     use super::*;
     use fmt_swtor::cnv::{Keyframe, StageGroup, StageMarkRef, Timeline};
     use fmt_swtor::stg::{Kind, Mark, Shape, Stage};
+
+    #[test]
+    fn a_state_names_its_resting_clips_best_first() {
+        assert_eq!(
+            placeable_state_clips("Idle_Landed"),
+            ["mv_landed_idle", "mv_landed"]
+        );
+        let back = placeable_state_clips("Idle_Hover_Backward");
+        assert_eq!(back[..2], ["mv_hover_back_idle", "mv_hover_back"]);
+        assert!(back.contains(&"mv_hover_idle_spun".to_string()));
+        assert!(back.contains(&"mv_hover_idle".to_string()));
+        assert_eq!(placeable_state_clips("Hidden")[0], "mv_hidden_idle");
+    }
+
+    #[test]
+    fn a_state_change_shows_or_hides_the_placeable_by_its_rig() {
+        let mut dir = Director::new(
+            vec![],
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let fqn = "plc.x.ship".to_string();
+        dir.prop_states.insert(
+            fqn.clone(),
+            [
+                ("idle_hidden".to_string(), false),
+                ("idle_landed".to_string(), true),
+            ]
+            .into(),
+        );
+        let change = |state: &str, queued| CutsceneEvent::PlaceableState {
+            target: ActorTarget::CastNpc(fqn.clone()),
+            state: state.into(),
+            queued,
+        };
+        let out = dir.placeable_state_effects(&change("Idle_Landed", false));
+        assert!(matches!(
+            out[0],
+            CutsceneEvent::HideActor { hidden: false, .. }
+        ));
+        assert!(
+            matches!(&out[1], CutsceneEvent::PlayGesture { action, looping: true, .. }
+            if action == "placeable state:Idle_Landed")
+        );
+        // Queued after a state it has gone to already: left to the clips.
+        assert!(
+            dir.placeable_state_effects(&change("Idle_Hidden", true))
+                .is_empty()
+        );
+        let out = dir.placeable_state_effects(&change("Idle_Hidden", false));
+        assert!(matches!(
+            out[0],
+            CutsceneEvent::HideActor { hidden: true, .. }
+        ));
+        // A placeable no state change has reached takes a queued one at once.
+        let mut fresh = Director::new(
+            vec![],
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        assert!(
+            !fresh
+                .placeable_state_effects(&change("Idle_Landed", true))
+                .is_empty()
+        );
+    }
 
     fn mark(
         name: &str,
