@@ -1282,7 +1282,8 @@ per-planet coverage report, and the diff between two patches.
 companion records with their class and name, and each wears its dressed
 base look in the viewer. `sim::ai` already gives an enemy an aggro range, a
 leash and an ability list. Open: a follower's brain, companion gear, and
-the party.
+the party. The data behind every companion layer is in `docs/COMPANIONS.md`,
+and the order of work is in `docs/COMPANION-IMPLEMENTATION-PLAN.md`.
 
 **The rest of the game.** Nothing is built.
 

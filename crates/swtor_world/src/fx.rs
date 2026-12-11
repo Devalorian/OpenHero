@@ -1027,8 +1027,6 @@ pub struct ResolvedFx {
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
-    /// Optional timed stop (seconds from cast start) from an `epp` `StopFx` command.
-    pub stop_after: Option<f32>,
     /// Projectile travel speed in metres/sec for cast-time `ServerTravelTime` resolution.
     pub dynamic_travel_speed: Option<f32>,
     /// Fallback travel time in seconds when cast-time distance is unavailable.
@@ -1969,6 +1967,89 @@ pub fn resolve_with_params(
     };
     let mut out = resolve_recursive(fx_name, default_target, 0, params, &mut read_file)?;
     out.apply_params(params);
+    Some(out)
+}
+
+/// A sound dummy (an effect named `audio_…`) resolved as an effect with
+/// only its sound nodes. Its sounds start when it starts and stop when it
+/// ends, like any effect's. The dummy's node binds `@audio` to its resource
+/// (a start event, or a start and stop pair) and `@audiostartdelay` and
+/// `@audiostopdelay` to its delays, so the bindings give the event. A dummy
+/// whose node takes no binding still plays the `@audio` event, with plain
+/// settings.
+pub fn resolve_sound_dummy(
+    install: &tor_vfs::Install,
+    fx_name: &str,
+    on_hit: bool,
+    params: &[(String, String)],
+) -> Option<ResolvedFx> {
+    let default_target = if on_hit {
+        AttachTarget::Target
+    } else {
+        AttachTarget::Caster
+    };
+    let mut read_file = |path: &str| {
+        install
+            .read(path)
+            .and_then(Result::ok)
+            .map(|c| c.into_owned())
+    };
+    let mut out = resolve_recursive(fx_name, default_target, 0, params, &mut read_file)
+        .unwrap_or_else(|| ResolvedFx {
+            name: fx_name.to_string(),
+            ..Default::default()
+        });
+    let audio = params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("@audio"))
+        .map(|(_, v)| v.trim().trim_end_matches(',').trim().to_string())
+        .filter(|v| !v.is_empty());
+    let base = fx_name.rsplit('/').next().unwrap_or(fx_name);
+    if audio.is_none() && base == fmt_swtor::gom::epp::SOUND_FX {
+        // A plain sound command with no event names nothing; the dummy's own
+        // list is not the sound it asked for.
+        return None;
+    }
+    let bound = out.sounds.iter().any(|n| !n.audio_start_event.is_empty());
+    if let Some(event) = audio.filter(|_| !bound) {
+        let (start, stop) = match event.split_once(',') {
+            Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+            None => (event.clone(), String::new()),
+        };
+        let mut node = out.sounds.first().cloned().unwrap_or(ResolvedSound {
+            name: "audio".into(),
+            gate: Default::default(),
+            owner_name: String::new(),
+            audio_start_event: String::new(),
+            audio_stop_event: String::new(),
+            attach_target: default_target,
+            attach_bone: String::new(),
+            when_to_start: FxTrigger::OnFxStart,
+            start_fx_name: String::new(),
+            start_delay: 0.0,
+            when_to_stop: FxTrigger::Never,
+            stop_fx_name: String::new(),
+            stop_delay: 0.0,
+            volume: 1.0,
+            is_3d: true,
+            sound_size: String::new(),
+            listener: String::new(),
+            fade_in_length: 0.0,
+            fade_out_length: 0.0,
+            min_distance: 8.0,
+            max_distance: 45.0,
+            cutoff_distance: 55.0,
+            volume_outside_cones: 1.0,
+        });
+        node.audio_start_event = start;
+        node.audio_stop_event = stop;
+        node.when_to_start = FxTrigger::OnFxStart;
+        node.start_fx_name.clear();
+        out.sounds = vec![node];
+    }
+    if out.sounds.is_empty() {
+        return None;
+    }
     Some(out)
 }
 

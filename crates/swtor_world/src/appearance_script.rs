@@ -39,6 +39,43 @@ pub enum Start {
     /// When the ability's effect lands on its target: an effect names the
     /// script.
     Hit,
+    /// When the effect that names the script is removed: the end of a
+    /// channel or of a buff.
+    End,
+}
+
+/// Where in the ability's effects a script is played, so the runner can
+/// check at play time whether the effects' conditions let it play.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    pub program: Arc<crate::effect_program::EffectProgram>,
+    pub site: crate::effect_program::Site,
+    /// The results the hit needs (`effResult` numbers); empty for any.
+    pub results: Vec<i64>,
+}
+
+impl Gate {
+    /// Whether the plays of a run of the program include this one.
+    pub fn open(&self, plays: &[crate::effect_program::Play], result: Option<i64>) -> bool {
+        plays.iter().any(|p| p.site == self.site && p.results == self.results)
+            && (self.results.is_empty()
+                || result.is_none_or(|r| self.results.iter().any(|w| EffResult(r).matches(*w))))
+    }
+}
+
+/// One clip a script's caster animation can play, with the action table's
+/// flags for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipChoice {
+    pub clip: String,
+    /// It plays on the whole body, not only the upper body.
+    pub full_body: bool,
+    /// The body cannot move while it plays.
+    pub locked: bool,
+    /// It loops until something replaces it (the table's ambient flag).
+    pub looped: bool,
+    pub blend_in: Option<f32>,
+    pub blend_out: Option<f32>,
 }
 
 /// A script with everything it plays resolved once, at load.
@@ -58,6 +95,13 @@ pub struct ScriptPlan {
     pub weapons: Vec<Option<Arc<ResolvedFx>>>,
     /// The weapon types the caster holds, by slot (see [`Context`]).
     pub caster_weapons: Vec<(i64, i64)>,
+    /// For a script an effect plays, where it plays. `None` for a script the
+    /// ability plays itself, which always plays.
+    pub gate: Option<Gate>,
+    /// The clips each entry of [`Script::actions`] can play on the caster,
+    /// in order of preference. Empty for an action on the target and for an
+    /// overlay reaction, which the body does not take from the script.
+    pub action_clips: Vec<Vec<ClipChoice>>,
 }
 
 /// The weapon types (`cbtType`) by slot (`cbtSlot`) for one of OpenHero's

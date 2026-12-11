@@ -48,12 +48,16 @@ static PLAYING: Mutex<Option<HashMap<EntityId, AbilityId>>> = Mutex::new(None);
 /// effects end at once.
 static ENDED: Mutex<Vec<(EntityId, AbilityId, bool)>> = Mutex::new(Vec::new());
 
-/// The body of `caster` started the animation of `ability`. An ability
-/// animation it was still playing ends at once.
+/// The body of `caster` started the animation of `ability`. The animation
+/// of another ability it was still playing ends at once. A later animation
+/// of the same ability, such as a channel's loop after its start, continues
+/// the same hold.
 pub fn caster_action_started(caster: EntityId, ability: AbilityId) {
     let mut playing = PLAYING.lock().unwrap();
     let map = playing.get_or_insert_with(HashMap::new);
-    if let Some(prev) = map.insert(caster, ability) {
+    if let Some(prev) = map.insert(caster, ability)
+        && prev != ability
+    {
         ENDED.lock().unwrap().push((caster, prev, true));
     }
 }
@@ -239,6 +243,23 @@ impl FxAppearances {
         }
     }
 
+    /// The cast or channel of `caster`'s `ability` ended. Every appearance
+    /// of that use begun before this frame that waits on the caster's
+    /// animation lets go, and its effects end in the usual way. An
+    /// appearance begun this frame belongs to the activation's last hit (a
+    /// cast's end) and keeps its own hold.
+    pub(super) fn activation_ended(&mut self, now: f32, caster: EntityId, ability: AbilityId) {
+        for a in self.map.values_mut() {
+            if a.caster == caster
+                && a.ability == ability
+                && a.born < now
+                && matches!(a.animation, Hold::Waiting(_) | Hold::Held)
+            {
+                a.animation = Hold::Done;
+            }
+        }
+    }
+
     /// Moves every hold on by the signals of this frame and returns the
     /// appearances that ended, with whether their effects end at once.
     /// `unstarted` names the appearances with an effect whose step has not
@@ -277,22 +298,13 @@ impl FxAppearances {
                 a.projectile = Hold::Done;
             }
             if let Some((holder, ability, debuff)) = a.buff_holder {
-                let running = game.is_some_and(|g| {
-                    g.world.has_debuff(holder, ability)
-                        || debuff.is_some_and(|d| g.world.has_debuff(holder, d))
-                });
+                let running = game.is_some_and(|g| fight_shows(g, holder, ability, debuff));
                 a.buff = match a.buff {
                     Hold::Waiting(_) | Hold::Held if running => Hold::Held,
                     Hold::Held => Hold::Done,
-                    // The lasting effect never showed in the fight: fall
-                    // back to the recorded buff duration (OpenHero's guess).
-                    Hold::Waiting(until) if now >= until => {
-                        match super::registry::ability_buff(ability) {
-                            Some(d) => Hold::Until(a.born + d),
-                            None => Hold::Done,
-                        }
-                    }
-                    Hold::Until(t) if now >= t => Hold::Done,
+                    // The lasting effect never showed in the fight, so
+                    // nothing holds the appearance.
+                    Hold::Waiting(until) if now >= until => Hold::Done,
                     other => other,
                 };
             }
@@ -309,6 +321,56 @@ impl FxAppearances {
         }
         out
     }
+}
+
+/// Watches each unit's activation (a cast or a channel). When one ends, for
+/// any reason, the body stops its looping ability clip, and the appearances
+/// of that use that wait on the caster's animation let go. A cast's or a
+/// channel's own end script then plays its end clip.
+pub fn watch_activations(
+    time: Res<Time>,
+    game: Option<Res<Game>>,
+    mut last: Local<HashMap<EntityId, AbilityId>>,
+    mut asks: ResMut<crate::driven::Asks>,
+    mut appearances: ResMut<FxAppearances>,
+) {
+    let Some(game) = game else { return };
+    let now = time.elapsed_secs();
+    let mut current: HashMap<EntityId, AbilityId> = HashMap::new();
+    for u in &game.world.units {
+        if let Some(act) = u.caster.activating
+            && let Some(def) = game.world.abilities.get(act.ability as usize)
+        {
+            current.insert(u.id, def.id);
+        }
+    }
+    for (&who, &ability) in last.iter() {
+        if current.get(&who) != Some(&ability) {
+            asks.0.push((
+                who,
+                crate::driven::Ask::Stop,
+                crate::driven::Wait::Seconds(0.0),
+            ));
+            appearances.activation_ended(now, who, ability);
+        }
+    }
+    *last = current;
+}
+
+/// Whether the fight shows `ability`'s lasting effect running on `holder`:
+/// its effect or debuff in the fight's effect list, or the guard, stun or
+/// slow state the ability gives, while that state lasts.
+fn fight_shows(g: &Game, holder: EntityId, ability: AbilityId, debuff: Option<AbilityId>) -> bool {
+    let w = &g.world;
+    if w.has_debuff(holder, ability) || debuff.is_some_and(|d| w.has_debuff(holder, d)) {
+        return true;
+    }
+    let (Some(def), Some(u)) = (w.ability(ability), w.unit(holder)) else {
+        return false;
+    };
+    (def.guard.is_some() && u.guarded.is_some_and(|(_, until)| w.now < until))
+        || (def.stun > 0 && w.now < u.stunned_until)
+        || (def.slow.is_some() && w.now < u.slowed.1)
 }
 
 /// Ends the effects of every appearance that ended this frame.

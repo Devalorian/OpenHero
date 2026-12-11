@@ -19,6 +19,10 @@ pub(super) enum FxEvent {
     TargetComplete(String),
     Stopped(String),
     TimedOut(String),
+    /// A node's `ONEXPIRE` trigger. Nothing raises it: the guessed node
+    /// lifetimes that did were removed, and what raises it in the client
+    /// was not found (audit item G4).
+    #[allow(dead_code)]
     Expired(String),
     TransformStart(String),
     TransformStop(String),
@@ -201,10 +205,6 @@ pub struct FxInstance {
     /// Indices of the sounds this instance has actually started, so ending
     /// the effect stops those and only those.
     pub(super) sounds_started: HashSet<u16>,
-    /// Nodes, in lower case, whose stop event came from a lifetime OpenHero
-    /// guesses (audit item G1) rather than from the effect file. A sound does
-    /// not stop on these, so a guessed lifetime cannot cut a loop short.
-    pub(super) guessed_ends: HashSet<String>,
     pub(super) start_delay: f32,
     pub(super) started: bool,
     pub(super) implicit_applied: bool,
@@ -233,7 +233,10 @@ pub struct FxInstance {
     pub(super) master_destroy_at: Option<f32>,
     /// The authored master timeout has passed.
     pub(super) master_timed_out: bool,
-    pub(super) node_timeouts: Vec<(String, f32)>,
+    /// Set for an effect that no live appearance holds and that has no
+    /// authored timeout. It is removed once it has started and has no
+    /// start action still waiting.
+    pub(super) remove_once_started: bool,
     pub(super) pending: Vec<PendingAction>,
     pub(super) movers: Vec<ActiveMover>,
     pub(super) facing_dummies: Vec<Entity>,
@@ -499,86 +502,25 @@ pub fn spawn_fx(
         return;
     }
     for cue in cues.0.drain(..) {
-        // An ability with scripts plays through the script runner.
+        // Every ability's effects play through the script runner.
         let plans = ability_scripts(cue.ability);
-        if !plans.is_empty() {
-            scripts.cue(
-                &mut commands,
-                now_secs,
-                &cue,
-                &plans,
-                &mut appearances,
-                &mut shake,
-                game.as_deref(),
-                &mut instances,
-            );
+        if plans.is_empty() {
             continue;
         }
-        // The older lists know only plain hits.
-        if cue.result.is_some_and(|r| r != 1 && r != 32) {
-            continue;
-        }
-        let specs = ability_fx(cue.ability, cue.on_hit);
-        if specs.is_empty() {
-            continue;
-        }
-        let channel = ability_channel(cue.ability);
-        let cast_dur = ability_cast(cue.ability);
-        let buff_dur = ability_buff(cue.ability);
-        let cancellable_channel = channel.or_else(|| {
-            if !cue.on_hit {
-                cast_dur.map(|d| (d, d))
-            } else {
-                None
-            }
-        });
-        // A hit is the arrival of the use's projectile.
-        if cue.on_hit {
-            appearances.projectile_arrived(now_secs, cue.caster, cue.ability);
-        }
-        let debuff = game
-            .as_deref()
-            .and_then(|g| g.world.ability(cue.ability))
-            .and_then(|d| d.debuff)
-            .map(|(id, _)| id);
-        // One appearance for each script this cue plays.
-        let mut cue_appearances: HashMap<String, u64> = HashMap::new();
-        for spec in specs {
-            let appearance = spec.appearance_hold.known.then(|| {
-                *cue_appearances
-                    .entry(spec.appearance_script.to_ascii_lowercase())
-                    .or_insert_with(|| {
-                        if std::env::var("OPENHERO_FX_LOG").is_ok() {
-                            let h = spec.appearance_hold;
-                            println!(
-                                "appearance {} ({}): animation {}, projectile {}, buff {}",
-                                spec.appearance_script,
-                                if cue.on_hit { "hit" } else { "use" },
-                                h.animation,
-                                h.projectile,
-                                h.buff
-                            );
-                        }
-                        appearances.begin(now_secs, &cue, spec.appearance_hold, debuff)
-                    })
-            });
-            spawn_cue_effect(
-                &mut commands,
-                spec,
-                &cue,
-                appearance,
-                &mut shake,
-                game.as_deref(),
-                (channel, cast_dur, buff_dur, cancellable_channel),
-            );
-        }
+        scripts.cue(
+            &mut commands,
+            now_secs,
+            &cue,
+            &plans,
+            &mut appearances,
+            &mut shake,
+            game.as_deref(),
+            &mut instances,
+        );
     }
 }
 
-/// Spawns one effect for a cue, under `appearance` when it has one. The
-/// channel, cast and buff durations give the older guessed lifetime of an
-/// effect without an appearance.
-#[allow(clippy::type_complexity)]
+/// Spawns one effect for a cue, under `appearance` when it has one.
 pub(super) fn spawn_cue_effect(
     commands: &mut Commands,
     spec: Arc<ResolvedFx>,
@@ -586,12 +528,6 @@ pub(super) fn spawn_cue_effect(
     appearance: Option<u64>,
     shake: &mut FxCameraShake,
     game: Option<&Game>,
-    (channel, cast_dur, buff_dur, cancellable_channel): (
-        Option<(f32, f32)>,
-        Option<f32>,
-        Option<f32>,
-        Option<(f32, f32)>,
-    ),
 ) -> Entity {
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
@@ -631,44 +567,15 @@ pub(super) fn spawn_cue_effect(
         }
     }
     let start_delay = spec.instance_start_delay.max(0.0);
-    let run_time = if let Some((chan_dur, chan_int)) = channel {
-        if cue.on_hit {
-            chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
-        } else if spec.master_timeout <= 0.0 {
-            chan_dur.clamp(0.5, 16.0)
-        } else {
-            spec.master_timeout.clamp(0.5, 6.0)
-        }
-    } else if !cue.on_hit
-        && let Some(cd) = cast_dur
-        && spec.master_timeout <= 0.0
-    {
-        cd.clamp(0.3, 6.0)
-    } else if let Some(bd) = buff_dur
-        && spec.master_timeout <= 0.0
-    {
-        bd.clamp(0.5, 12.0)
-    } else if spec.master_timeout > 0.0 {
-        spec.master_timeout.clamp(0.5, 6.0)
-    } else if spec.is_looping {
-        spec.stop_after.unwrap_or(10.0).clamp(0.5, 16.0)
-    } else {
-        4.0
-    };
-    // An authored master timeout ends the effect by the client's
-    // rule (see the master timeout check in the step), so the
-    // guessed run time does not cut it short. A timeout OpenHero's
-    // projectile code made up keeps the guessed path.
+    // An effect that a live appearance holds ends with its appearance. One
+    // with an authored master timeout ends by the client's master rule (see
+    // the master timeout check in the step). Any other effect has nothing to
+    // hold it, so it is removed as soon as it has started: its sounds keep
+    // playing, and its visual nodes go with it. These are the voice and
+    // weapon carriers and the effects of a run's end steps.
     let authored_timeout = spec.master_timeout_authored > 0.0
         && spec.master_timeout == spec.master_timeout_authored;
-    let mut max_age = if authored_timeout || appearance.is_some() {
-        f32::INFINITY
-    } else {
-        start_delay + run_time
-    };
-    if let Some(stop_after) = spec.stop_after {
-        max_age = max_age.min(stop_after.max(start_delay + 0.05));
-    }
+    let remove_once_started = appearance.is_none() && !authored_timeout;
     let debris_picks = build_debris_picks(&spec, seed);
     let mut initial_events = Vec::new();
     let started = start_delay <= 0.0;
@@ -696,7 +603,7 @@ pub(super) fn spawn_cue_effect(
         target: fx_target,
         ability: cue.ability,
         on_hit: cue.on_hit,
-        channel: cancellable_channel,
+        channel: None,
         appearance,
         saw_arrival: false,
         anchor_override: None,
@@ -706,13 +613,12 @@ pub(super) fn spawn_cue_effect(
         tick_count: 0,
         oneshot_fired: false,
         sounds_started: HashSet::new(),
-        guessed_ends: HashSet::new(),
         start_delay,
         started,
         implicit_applied: false,
         lost_target_fired: false,
         stopping: false,
-        max_age,
+        max_age: f32::INFINITY,
         target_bone_override,
         nodes: HashMap::new(),
         node_world: HashMap::new(),
@@ -727,7 +633,7 @@ pub(super) fn spawn_cue_effect(
         master_stopped: false,
         master_destroy_at: None,
         master_timed_out: false,
-        node_timeouts: Vec::new(),
+        remove_once_started,
         pending: Vec::new(),
         movers: Vec::new(),
         facing_dummies: Vec::new(),
@@ -973,6 +879,7 @@ pub fn step_fx_instances(
                 live_color,
             );
         }
+        let was_started = inst.started;
         if !inst.started {
             if inst.age < inst.start_delay {
                 continue;
@@ -1010,6 +917,15 @@ pub fn step_fx_instances(
             destroy_now = true;
         }
         if inst.master_destroy_at.is_some_and(|at| inst.age >= at) {
+            destroy_now = true;
+        }
+        // An effect nothing holds goes once its start events have had a
+        // whole frame to run and no start action still waits on its delay.
+        if inst.remove_once_started
+            && was_started
+            && prev_age > inst.start_delay
+            && inst.pending.is_empty()
+        {
             destroy_now = true;
         }
         if destroy_now || inst.age >= inst.max_age {
@@ -1145,24 +1061,6 @@ pub fn step_fx_instances(
         // does not stop the group.
         for g in timed_out {
             inst.events.push(FxEvent::TimedOut(g));
-        }
-
-        // Check timed node expirations so chained `ONFXSTOP` / `ONFXTIMEOUT`
-        // listeners fire when a model, projector, light, beam, or emitter ends.
-        let mut nodes_ended = Vec::new();
-        inst.node_timeouts.retain(|(nname, end_t)| {
-            if now >= *end_t {
-                nodes_ended.push(nname.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for n in nodes_ended {
-            inst.guessed_ends.insert(n.to_ascii_lowercase());
-            inst.events.push(FxEvent::TimedOut(n.clone()));
-            inst.events.push(FxEvent::Expired(n.clone()));
-            inst.events.push(FxEvent::Stopped(n));
         }
 
         // Advance projectile movers (`_fxSpeed > 0`).
@@ -1868,14 +1766,7 @@ pub fn step_fx_instances(
                     // client makes for every node. The stop is not marked as
                     // fired: one that arrives before the sound has started does
                     // nothing, and a later match can still end it.
-                    let guessed = match ev {
-                        FxEvent::Stopped(n) | FxEvent::TimedOut(n) | FxEvent::Expired(n) => {
-                            inst_ref.guessed_ends.contains(&n.to_ascii_lowercase())
-                        }
-                        _ => false,
-                    };
                     if s.when_to_stop != FxTrigger::Never
-                        && !guessed
                         && trigger_matches(
                             s.when_to_stop,
                             &s.stop_fx_name,
@@ -2046,9 +1937,6 @@ pub fn step_fx_instances(
                                 &places,
                             );
                         }
-                        if !m.name.is_empty() && m.duration > 0.0 {
-                            inst.node_timeouts.push((m.name.clone(), now + m.duration));
-                        }
                     }
                     ActionKind::StartEmitter(i) => {
                         let e = &spec.emitters[i];
@@ -2083,9 +1971,6 @@ pub fn step_fx_instances(
                                 &children,
                                 &blades,
                             );
-                        }
-                        if !e.name.is_empty() && e.lifespan > 0.0 {
-                            inst.node_timeouts.push((e.name.clone(), now + e.lifespan));
                         }
                         // An effect that runs until it is stopped (an NPC's
                         // mission marker, a scene's) keeps an emitter emitting
@@ -2155,9 +2040,6 @@ pub fn step_fx_instances(
                                 &blades,
                             );
                         }
-                        if !p.name.is_empty() && p.duration > 0.0 {
-                            inst.node_timeouts.push((p.name.clone(), now + p.duration));
-                        }
                     }
                     ActionKind::StartLight(i) => {
                         let l = &spec.lights[i];
@@ -2174,9 +2056,6 @@ pub fn step_fx_instances(
                             .unwrap_or(Vec3::ZERO);
                         if budget.passes(light_pos, l.range.max(3.0)) {
                             spawn_light_node(&mut commands, &mut inst, l, &bodies, &places);
-                        }
-                        if !l.name.is_empty() && l.duration > 0.0 {
-                            inst.node_timeouts.push((l.name.clone(), now + l.duration));
                         }
                     }
                     ActionKind::StartLightning(i) => {
@@ -2200,10 +2079,6 @@ pub fn step_fx_instances(
                                 &bodies,
                                 &places,
                             );
-                        }
-                        if !ln.name.is_empty() && ln.duration > 0.0 {
-                            inst.node_timeouts
-                                .push((ln.name.clone(), now + ln.duration));
                         }
                     }
                     ActionKind::StartTransformer(i) => {
@@ -2486,8 +2361,6 @@ pub fn step_fx_instances(
                                 });
                             }
                             inst.movers.retain(|m| m.entity != ent);
-                            inst.node_timeouts
-                                .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
                             inst.node_world.remove(&key);
                             inst.node_materials.remove(&key);
                             inst.events.push(FxEvent::Stopped(name));
@@ -2675,7 +2548,6 @@ fn spawn_fx_instance(
             tick_count: 0,
             oneshot_fired: false,
             sounds_started: HashSet::new(),
-            guessed_ends: HashSet::new(),
             start_delay: 0.0,
             started: true,
             implicit_applied: true,
@@ -2696,7 +2568,7 @@ fn spawn_fx_instance(
             master_stopped: false,
             master_destroy_at: None,
             master_timed_out: false,
-            node_timeouts: Vec::new(),
+            remove_once_started: false,
             pending: Vec::new(),
             movers: Vec::new(),
             facing_dummies: Vec::new(),

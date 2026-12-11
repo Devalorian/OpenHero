@@ -80,9 +80,12 @@ Each step builds and runs on its own, so a mistake can be found at the step that
    - the arrival of each projectile, with the 1-second wait after it.
    - the application and removal of each buff and debuff, with the trigger of each of its appearances.
 4. **Master and group rules.** The effect graph follows the master and group rules in section 2. A group timeout no longer stops the group. A stopped master is destroyed after 5 seconds instead of 1.5 seconds. (done). The effect graph now also reads the master's own stop trigger, its stop node, delay and tick. A `ONESHOT` group or master stops itself when its fire-rate timer fires, and a `TICKER` group raises ticks that carry its name. An authored master timeout destroys the effect when it passes. An empty stop trigger now never fires, and an empty timer type now reads as `ONESHOT`. Two legacy paths remain. Masters with a timeout that OpenHero's projectile code made up still end by the guessed run time. Masters without their own timer still get OpenHero's guessed ticks for channels and named control scripts. A group with a fire rate of 0 arms no timer, because what the client does in that case was not read.
-5. **Node rules.** The guessed node lifetimes are removed. The transformer's self-stop and the finish events of the transform arc and the model fader are kept or added. `FADEOUT` emitters are stopped like `NORMAL` emitters.
-6. **`StopFX`.** The script's `StopFX` command removes the effect stored under its handle at once, at the time of its step. It replaces the current timed stop.
-7. **Sound guard.** The guard that keeps guessed lifetimes from cutting looping sounds is removed, because no guessed lifetime remains.
+5. **Node rules.** The guessed node lifetimes are removed. (done). Models, projectors, lights and lightning nodes no longer raise stop, timeout and expire events after their duration, and emitters no longer raise them after their particle lifespan. A node now stops only through its stop trigger. A `HIDE` emitter's particles are removed when it stops, and a `NORMAL` or `FADEOUT` emitter stops spawning while its live particles finish their lifespans. Nothing raises a node's `ONEXPIRE` trigger any more, because what raises it in the client was not found (audit item G4). The transformer's self-stop and the finish events of the transform arc and the model fader were not changed, and they were not re-audited in this step.
+6. **`StopFX`.** The script's `StopFX` command removes the effect stored under its handle at once, at the time of its step. It replaces the current timed stop. (done). The live script runner does this. The timed stop field, which nothing set any more, is removed.
+7. **Sound guard.** The guard that keeps guessed lifetimes from cutting looping sounds is removed, because no guessed lifetime remains. (done).
+8. **Effects that nothing holds.** (done). An effect started by a script always has an appearance while its run is live. The effects without one are the voice and weapon carriers and the effects of a run's end steps. Before, these lived for a guessed run time of 4 seconds, or the master timeout clamped to between 0.5 and 6 seconds. Now an effect with an authored master timeout ends by the master rule. Any other one is removed after its start events have had one whole frame to run and no delayed start action still waits. This is inferred from the rule that an effect without a timeout is removed at once when its appearance ends.
+9. **Buff holds without a guessed duration.** (done). A buff hold now lasts while the fight shows the ability's lasting effect on the holder. The fight shows it through its effect list, and through the guard, stun and slow states while the ability gives that state. The recorded buff duration that the hold fell back on is removed. If the fight never shows the effect within 0.5 seconds, nothing holds the appearance.
+10. **Cast and channel ends.** (done). When a caster's cast or channel ends, for any reason, the appearances of that use begun before that frame that wait on the caster's animation end in the usual way. The body also stops its looping ability clip.
 
 ## 4. Legacy code that this change replaces
 
@@ -90,14 +93,15 @@ Each of these is removed in the step named. Anything not removed is listed in th
 
 | Legacy code | What it does now | Step |
 | --- | --- | --- |
-| The run-time table at effect spawn | Guesses each effect's run time from the cast time, the channel time, the buff time, the master timeout, or 4 seconds. Clamps them to between 0.3 and 16 seconds. | 2 |
+| The run-time table at effect spawn | Guesses each effect's run time from the cast time, the channel time, the buff time, the master timeout, or 4 seconds. Clamps them to between 0.3 and 16 seconds. | 2 and 8 (removed) |
 | The effect's maximum age and the 1.5-second stop grace | Ends an effect when its guessed run time passes. | 2 and 4 |
 | The effect stop list | Removes only channel effects when a cast is broken or interrupted, and every effect when a unit dies. | 3 |
 | The projectile arrival shortcut | Ends a projectile effect 0.15 seconds after its mover arrives. | 3 |
 | Group timeouts that raise a stop event | Stops a group when its timeout passes. | 4 |
-| Node timeouts from model, projector and light durations and from emitter particle lifespans | Ends a node after a guessed time. | 5 |
-| The timed stop from `StopFX` | Stops an effect at a fixed time after the cast starts. | 6 |
-| The guessed-end guard on sound stops | Keeps guessed lifetimes from stopping sounds. | 7 |
+| Node timeouts from model, projector and light durations and from emitter particle lifespans | Ends a node after a guessed time. | 5 (removed) |
+| The timed stop from `StopFX` | Stops an effect at a fixed time after the cast starts. | 6 (removed) |
+| The guessed-end guard on sound stops | Keeps guessed lifetimes from stopping sounds. | 7 (removed) |
+| The recorded buff duration | Holds a buff's effects for the aura time when the fight never shows the buff. | 9 (removed) |
 
 These paths are not changed by G1, and they stay listed as legacy:
 
@@ -105,7 +109,11 @@ These paths are not changed by G1, and they stay listed as legacy:
 - the tick rate guessed for channels, between 0.25 and 1 second;
 - the clamp of an authored fire rate to between 0.08 and 5 seconds;
 - the cutscene stop, which ends an effect as a timeout would;
-- the appearance-script runtime in the `openhero` crate, which no code uses yet.
+- the appearance-script runtime in the `openhero` crate, which no code uses yet (since removed);
+- the projectile arrival shortcut, which still ends a projectile effect 0.15 seconds after its mover arrives;
+- the 1.5-second stop grace for an effect whose guessed maximum age passes, which now applies only to area and cutscene effects and to the projectile arrival shortcut;
+- the effect stop list, which removes channel effects when a cast is broken and every effect when a unit dies;
+- the run time of area and cutscene effects (`spawn_world_fx` and the actor effects), which is not an ability effect and was not changed.
 
 ## 5. Checks before handover
 
