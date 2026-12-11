@@ -76,6 +76,15 @@ const QUEST_TYPE_CLASS_BIT: u32 = 1 << (crate::hsl_enums::QUEST_TYPE_CLASS - 1);
 const QUEST_TYPE_REPEATABLE_BIT: u32 = 1 << (crate::hsl_enums::QUEST_TYPE_REPEATABLE - 1);
 
 impl MissionEntry {
+    /// The task lines the tracker shows: the open ones. As in SWTOR, a
+    /// task done leaves the tracker while the rest of its step stays
+    /// ("Disable Signal Jammer Alpha" goes, Beta and Delta stay); the
+    /// tracker's task renderer has no look for a finished task, and the
+    /// mission log still lists it, ticked.
+    pub fn tracked_tasks(&self) -> impl Iterator<Item = &MissionTask> {
+        self.tasks.iter().filter(|t| !t.is_complete())
+    }
+
     /// Build the exact array `MissionsDataProvider.parseJournalDetails` expects
     /// as the return value of `getsQuestJournalDetails(missionId, ownerId)`.
     pub fn journal_details_value(&self) -> Value {
@@ -199,8 +208,8 @@ pub fn build_tracked_quests_args(missions: &[MissionEntry]) -> Vec<Value> {
         args.push(Value::Number(f64::from(icon))); // questIconType
         args.push(Value::Number(0.0)); // deIndex
         args.push(Value::Number(0.0)); // deLevel
-        args.push(Value::Number(m.tasks.len() as f64)); // numTasks
-        for task in &m.tasks {
+        args.push(Value::Number(m.tracked_tasks().count() as f64)); // numTasks
+        for task in m.tracked_tasks() {
             // A count the line shows after it ("Kill Flesh Raiders: 2/6"),
             // or the line alone.
             let display = if task.max > 1 {
@@ -384,7 +393,7 @@ mod tests {
             is_tracked: false,
             ..Default::default()
         };
-        let args = build_tracked_quests_args(&[speak, hidden]);
+        let args = build_tracked_quests_args(&[speak.clone(), hidden]);
         // 13 fields, then 5 a task; the untracked mission is left out.
         assert_eq!(args.len(), 13 + 2 * 5);
         assert_eq!(args[0], Value::Number(7.0));
@@ -396,6 +405,13 @@ mod tests {
         assert_eq!(args[17], Value::String("Speak to Derrin Weller".into()));
         assert_eq!(&args[19..21], &[Value::Number(2.0), Value::Number(6.0)]);
         assert_eq!(args[21], Value::Number(3.0));
+        // A task done leaves the tracker; the step's others stay.
+        let mut done = speak;
+        done.tasks[0].current = 1;
+        let args = build_tracked_quests_args(&[done]);
+        assert_eq!(args.len(), 13 + 5);
+        assert_eq!(args[12], Value::Number(1.0), "one task left");
+        assert_eq!(args[17], Value::String("Kill Flesh Raiders".into()));
     }
 
     #[test]
