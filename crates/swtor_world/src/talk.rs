@@ -39,6 +39,7 @@ pub fn start(
     let value = |r: u64| {
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
+            .or_else(|| quest_term(r, quests, log, 0))
     };
     c.start_with(
         &|q| match log.progress(q)? {
@@ -78,6 +79,7 @@ pub fn offers(
     let value = |r: u64| {
         fmt_swtor::cnv::player_term(r, class, female)
             .or_else(|| log.variable(quest_of_variable(r), r))
+            .or_else(|| quest_term(r, quests, log, 0))
     };
     // A variable this conversation sets but the character hasn't is 0, as
     // in `Conversation::start_with`.
@@ -129,6 +131,53 @@ pub fn offers(
         }
     }
     out
+}
+
+/// The value of a quest term the game works out rather than saves
+/// (`fmt_swtor::qst::QUEST_TERM_*`): whether the character holds the quest,
+/// has completed it, or may be given it (neither, and its prerequisite
+/// holds). A conversation start that hands out A New Master asks for its
+/// eligibility, which Slaying the Beast's completion gives; taken as
+/// unknown it opened Overseer Tremel's talk at A New Master for a Sith
+/// Warrior still on Arm Yourself. `None` for a variable the quest declares
+/// itself, or a quest not in `quests` when its prerequisite is needed.
+pub fn quest_term(
+    variable: u64,
+    quests: &HashMap<u64, Quest>,
+    log: &sim::quests::Log,
+    depth: u8,
+) -> Option<i64> {
+    use fmt_swtor::qst::{QUEST_TERM_COMPLETED, QUEST_TERM_ELIGIBLE, QUEST_TERM_HELD};
+    let quest = quest_of_variable(variable);
+    let n = variable & 0xffff;
+    if ![QUEST_TERM_HELD, QUEST_TERM_COMPLETED, QUEST_TERM_ELIGIBLE].contains(&n) || depth > 4 {
+        return None;
+    }
+    let record = quests.get(&quest);
+    if record.is_some_and(|q| q.variables.iter().any(|(id, _)| *id == variable)) {
+        return None;
+    }
+    let progress = log.progress(quest);
+    Some(match n {
+        QUEST_TERM_HELD => i64::from(matches!(progress, Some(sim::quests::Progress::At(_)))),
+        QUEST_TERM_COMPLETED => i64::from(progress == Some(sim::quests::Progress::Done)),
+        _ => {
+            if progress.is_some() {
+                0
+            } else {
+                let q = record?;
+                let term = |r: u64| {
+                    log.variable(quest_of_variable(r), r)
+                        .or_else(|| quest_term(r, quests, log, depth + 1))
+                };
+                match fmt_swtor::cnv::eval_condition(&q.prerequisite, &term) {
+                    fmt_swtor::cnv::Truth::True => 1,
+                    fmt_swtor::cnv::Truth::False => 0,
+                    fmt_swtor::cnv::Truth::Unknown => return None,
+                }
+            }
+        }
+    })
 }
 
 /// The quest a quest variable belongs to: the variable's id is the quest's
@@ -203,8 +252,13 @@ impl Walk {
             .flat_map(|n| n.condition.iter().copied())
             .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
             .collect();
+        let none = HashMap::new();
         for r in read {
-            if let Some(v) = log.variable(quest_of_variable(r), r) {
+            // A saved variable, else whether a quest is held or completed.
+            if let Some(v) = log
+                .variable(quest_of_variable(r), r)
+                .or_else(|| quest_term(r, &none, log, 0))
+            {
                 self.known.insert(r, v);
             }
         }
@@ -641,6 +695,40 @@ pub fn view(pose: &CameraPose) -> View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quest_terms_the_game_works_out() {
+        let beast: u64 = 0xe000_bdca_4b3f_b368;
+        let master: u64 = 0xe000_eaf4_516c_a07d;
+        let term = |q: u64, n: u64| ((q & 0xffff_ffff_ffff) << 16) | n;
+        let mut quests = HashMap::new();
+        quests.insert(
+            master,
+            Quest {
+                prerequisite: vec![term(beast, 2)],
+                ..Default::default()
+            },
+        );
+        let mut log = sim::quests::Log::default();
+        let eligible = term(master, fmt_swtor::qst::QUEST_TERM_ELIGIBLE);
+        assert_eq!(
+            quest_term(eligible, &quests, &log, 0),
+            Some(0),
+            "beast not done"
+        );
+        log.take(beast);
+        assert_eq!(quest_term(term(beast, 1), &quests, &log, 0), Some(1));
+        log.finish(beast);
+        assert_eq!(quest_term(term(beast, 2), &quests, &log, 0), Some(1));
+        assert_eq!(quest_term(eligible, &quests, &log, 0), Some(1));
+        log.take(master);
+        assert_eq!(
+            quest_term(eligible, &quests, &log, 0),
+            Some(0),
+            "held already"
+        );
+        assert_eq!(quest_term(term(master, 0x10f), &quests, &log, 0), None);
+    }
+
     use super::*;
     use crate::catalog::{
         CONVERSATION_NAME, ENCOUNTER_SPAWNERS, HYD_ACTION, HYD_ARGUMENT, HYD_EVENT_GROUPS,

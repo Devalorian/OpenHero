@@ -100,6 +100,7 @@ pub(crate) fn sync_mission_markers(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     bodies: Query<(Entity, &viewer_bodies::SkinnedBody)>,
+    aliases: Option<Res<viewer_bodies::SpeakerAliases>>,
     mut since_talk: Local<u8>,
 ) {
     // For a few frames after a conversation closes its "speak to" task has
@@ -136,10 +137,15 @@ pub(crate) fn sync_mission_markers(
         if markers.shown.contains_key(name) {
             continue;
         }
-        // Not dressed yet: the next frame looks again.
+        // Not dressed yet: the next frame looks again. A look placed twice
+        // at one spot is drawn under the first spawner's name.
+        let drawn_as = aliases
+            .as_ref()
+            .and_then(|a| a.0.get(name))
+            .map_or(name, String::as_str);
         let Some((body, skinned)) = bodies
             .iter()
-            .find(|(_, skinned)| skinned.spawner.as_deref() == Some(name))
+            .find(|(_, skinned)| skinned.spawner.as_deref() == Some(drawn_as))
         else {
             continue;
         };
@@ -220,7 +226,8 @@ pub(crate) fn apply_phasing(
         Option<&viewer_bodies::Body>,
         &mut Visibility,
     )>,
-    mut last: Local<Option<(sim::quests::Log, usize, usize)>>,
+    aliases: Option<Res<viewer_bodies::SpeakerAliases>>,
+    mut last: Local<Option<(sim::quests::Log, usize, usize, usize)>>,
     mut hidden: Local<HashSet<String>>,
     mut ours: Local<HashSet<Entity>>,
 ) {
@@ -228,8 +235,9 @@ pub(crate) fn apply_phasing(
         return;
     };
     let g = &mut *game;
-    let same = last.as_ref().is_some_and(|(log, n, f)| {
-        *log == g.world.quests && *n == g.npcs.len() && *f == g.foe_spawners.len()
+    let aliased = aliases.as_ref().map_or(0, |a| a.0.len());
+    let same = last.as_ref().is_some_and(|(log, n, f, a)| {
+        *log == g.world.quests && *n == g.npcs.len() && *f == g.foe_spawners.len() && *a == aliased
     });
     if !same {
         let log = g.world.quests.clone();
@@ -237,19 +245,29 @@ pub(crate) fn apply_phasing(
             npc.phased_out = missions.phase(&npc.record, &log) == Some(false);
         }
         // A body knows only its spawner's short name, which unrelated
-        // spawners share ("guardian"): hide a name only when every NPC
-        // with it is phased out.
-        let shown: HashSet<&str> = g
+        // spawners share ("guardian"), and one look placed twice at one
+        // spot is drawn once under the first spawner's name (Overseer
+        // Tremel's office spawner beside his talking one): hide a body
+        // only when every NPC drawn by it is phased out.
+        let body = |name: &str| -> String {
+            aliases
+                .as_ref()
+                .and_then(|a| a.0.get(name))
+                .cloned()
+                .unwrap_or_else(|| name.to_string())
+        };
+        let shown: HashSet<String> = g
             .npcs
             .iter()
             .filter(|n| !n.phased_out)
-            .map(|n| n.name.as_str())
+            .map(|n| body(&n.name))
             .collect();
         *hidden = g
             .npcs
             .iter()
-            .filter(|n| n.phased_out && !shown.contains(n.name.as_str()))
-            .map(|n| n.name.clone())
+            .filter(|n| n.phased_out)
+            .map(|n| body(&n.name))
+            .filter(|b| !shown.contains(b))
             .collect();
         let out = |id: &play::EntityId| {
             g.foe_spawners.get(id).is_some_and(|(spawner, encounter)| {
@@ -316,7 +334,7 @@ pub(crate) fn apply_phasing(
                 some.join(", ")
             );
         }
-        *last = Some((log, g.npcs.len(), g.foe_spawners.len()));
+        *last = Some((log, g.npcs.len(), g.foe_spawners.len(), aliased));
     }
     if g.talk.is_some() {
         return;

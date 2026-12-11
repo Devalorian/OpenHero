@@ -72,6 +72,18 @@ pub const CATEGORY: u64 = 0x4000_0035_0898_6660;
 /// The quest's codex entry, as a codex id (`qstMissionIcon`).
 pub const ICON: u64 = 0x4000_0029_e459_61b0;
 pub const HIDDEN: u64 = 0x4000_0003_bdd6_f0f3;
+/// What the character must have done to be given the quest, compiled the
+/// way a conversation's condition is ([`crate::cnv::eval_condition`]):
+/// A New Master asks for Slaying the Beast's [`QUEST_TERM_COMPLETED`].
+pub const PREREQUISITE: u64 = 0x4000_0034_bc12_6755;
+
+/// The quest terms the game works out rather than stores, named by their
+/// number in a quest's variable space (`quest id << 16 | n`, as a world
+/// script's toolbox names them): `is_on_quest`, `has_completed_quest` and
+/// `is_eligible_for_quest`.
+pub const QUEST_TERM_HELD: u64 = 1;
+pub const QUEST_TERM_COMPLETED: u64 = 2;
+pub const QUEST_TERM_ELIGIBLE: u64 = 4;
 
 /// A task's own number within its step (`qstTaskId`), 1 to 18 seen.
 pub const TASK_NUMBER: u64 = 0x4000_0000_4c85_bfc6;
@@ -127,6 +139,12 @@ pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
 /// Your Holocom Button" in Attack of the Flesh Raiders names the holo
 /// Derrin Weller, whose record names his conversation).
 pub const TASK_HOLOCALL_NPC: u64 = 0x4000_0000_5d55_1476;
+/// What the map marks for a task, as names: a map note
+/// (`mpn.location.korriban.world.klorslug_infestation.egg_chamber`), a
+/// spawner with the record it places and a number
+/// (`spn.….overseer_tremel;npc.….overseer_tremel;291327631687680`), or an
+/// encounter (`a:enc.….callef`).
+pub const TASK_MAP_TARGETS: u64 = 0x4000_0004_bce1_f1c6;
 /// Set on a task done by answering a holocom call (beside
 /// [`TASK_HOLOCALL_NPC`]).
 pub const TASK_HOLOCALL: u64 = 0x4000_0000_f61a_1708;
@@ -170,6 +188,8 @@ pub struct Task {
     /// Whether this task is done by answering a holocom call
     /// ([`TASK_HOLOCALL`]).
     pub holocall: bool,
+    /// What the map marks for it ([`TASK_MAP_TARGETS`]), as stored.
+    pub map_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -215,6 +235,8 @@ pub struct Quest {
     pub variables: Vec<(u64, String)>,
     /// The areas its tasks point to, first seen first, without repeats.
     pub areas: Vec<u64>,
+    /// Its prerequisite ([`PREREQUISITE`]), as compiled tokens.
+    pub prerequisite: Vec<u64>,
 }
 
 impl Quest {
@@ -382,6 +404,16 @@ fn task(fields: &[Field]) -> Task {
         hook: ref_id(get(fields, TASK_HOOK)),
         holocall_npc: text(get(fields, TASK_HOLOCALL_NPC)).filter(|n| n.starts_with("npc.")),
         holocall: flag(get(fields, TASK_HOLOCALL)),
+        map_targets: match get(fields, TASK_MAP_TARGETS) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Str(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        },
     }
 }
 
@@ -444,6 +476,17 @@ pub fn read(fields: &Fields) -> Option<Quest> {
             .flat_map(|list| objects(get(&fields.fields, *list)))
             .filter_map(|v| Some((ref_id(get(v, VARIABLE_ID))?, text(get(v, TASK_VARIABLE))?)))
             .collect(),
+        prerequisite: match get(&fields.fields, PREREQUISITE) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Ref(r) | Value::Ref2(r) => Some(*r),
+                    Value::Int(n) => Some(*n as u64),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        },
         areas: {
             let mut areas = vec![];
             for b in objects(get(&fields.fields, BRANCHES)) {
