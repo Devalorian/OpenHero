@@ -189,6 +189,15 @@ impl Bridge {
                     .map_or(0.0, |t| t.duration),
             ),
             "getsGCDTimeRemaining" => Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining())),
+            // `GetsGeneral.getsLocalizedString(table, index)`: a string of a
+            // GUI table, such as the word character select's Delete dialog
+            // wants typed (`str.gui.characterselect`, 2: "DELETE").
+            "getsLocalizedString" => match (args.first(), number(1)) {
+                (Some(Value::String(table)), Some(id)) => {
+                    Value::String(self.game.string(table, id as u32).unwrap_or_default())
+                }
+                _ => ext::dispatch_query(&self.game, name, args).unwrap_or(Value::Undefined),
+            },
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
