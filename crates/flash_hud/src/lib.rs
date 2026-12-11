@@ -129,6 +129,9 @@ const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManage
 const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
+/// The HUD mission tracker's list (`as.UI.Window.MissionTracker.MissionTracker`)
+/// inside its window.
+const MISSION_TRACKER: &str = "as.QuestTracker._instance.missionTracker";
 
 /// `CharacterDataManager.STATE_NO_GROUP`: the player is in no group (the
 /// HUD's group states are 0 no group, 1 party, 2 raid).
@@ -263,6 +266,9 @@ pub struct FlashHud {
     fixup_draws: u8,
     /// Whether `_root.onCustomFunctionsReady()` has already been invoked.
     custom_functions_ready: bool,
+    /// The mission tracker was sent missions while it slept and must
+    /// rebuild its list once it is awake again.
+    tracker_stale: bool,
 }
 
 impl FlashHud {
@@ -485,6 +491,7 @@ impl FlashHud {
             warming: None,
             fixup_draws: 0,
             custom_functions_ready,
+            tracker_stale: false,
         })
     }
 
@@ -517,6 +524,16 @@ impl FlashHud {
         }
         self.executor.run();
         self.advance();
+        if self.tracker_stale && self.stage == Stage::Ready && self.tracker_awake() {
+            self.tracker_stale = false;
+            self.call(MISSION_TRACKER, "updateList", Vec::new());
+        }
+    }
+
+    /// Whether the mission tracker is awake (`m_loaded`). It sleeps while
+    /// it is hidden, as during a conversation.
+    fn tracker_awake(&mut self) -> bool {
+        self.get(MISSION_TRACKER, "m_loaded").as_deref() == Some("Bool(true)")
     }
 
     fn advance(&mut self) {
@@ -1128,8 +1145,17 @@ impl FlashHud {
         // The tracker keeps its own list: what leaves it is removed, and
         // every tracked mission is sent whole again, which updates the
         // lines of one it already shows.
-        for (name, args) in panels::tracker_calls(&prev, &missions) {
+        let calls = panels::tracker_calls(&prev, &missions);
+        let sent = !calls.is_empty();
+        for (name, args) in calls {
             self.invoke(name, args);
+        }
+        // A sleeping tracker (hidden during a conversation) keeps what it is
+        // sent but neither redraws nor rebuilds its list, and when it wakes
+        // it keeps the rows it drew before. Once awake it rebuilds the list
+        // from what it holds (`updateList`), as a freshly loaded tracker does.
+        if sent && !self.tracker_awake() {
+            self.tracker_stale = true;
         }
     }
 
