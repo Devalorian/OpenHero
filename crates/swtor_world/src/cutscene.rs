@@ -2776,7 +2776,7 @@ mod tests {
     #[test]
     fn a_state_change_shows_or_hides_the_placeable_by_its_rig() {
         let mut dir = Director::new(
-            vec![],
+            HashMap::new(),
             vec![],
             ActorPose {
                 position: [0.0; 3],
@@ -2823,7 +2823,7 @@ mod tests {
         ));
         // A placeable no state change has reached takes a queued one at once.
         let mut fresh = Director::new(
-            vec![],
+            HashMap::new(),
             vec![],
             ActorPose {
                 position: [0.0; 3],
