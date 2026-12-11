@@ -2119,7 +2119,7 @@ fn use_animation(
                 result: None,
             });
             asks.0
-                .push((PLAYER, driven::Ask::Ability(id), driven::Wait::Seconds(0.0)));
+                .push((PLAYER, driven::Ask::Use(id), driven::Wait::Seconds(0.0)));
         }
     }
 }
