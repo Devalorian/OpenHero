@@ -2393,22 +2393,6 @@ pub(crate) fn step(
                 ground_pos,
                 result,
             });
-            // A defended or resisted attack plays no hit sound.
-            if result.is_some_and(|r| r == 31 || r == 3) {
-                continue;
-            }
-            let unit = if on_hit {
-                target.unwrap_or(caster)
-            } else {
-                caster
-            };
-            if let Some(u) = g.world.unit(unit) {
-                g.sound_cues.push(viewer::SoundCue {
-                    ability,
-                    on_hit,
-                    at: u.position,
-                });
-            }
         }
     }
     for e in g.world.events.clone() {

@@ -86,12 +86,16 @@ impl Plugin for BodiesPlugin {
                     spin,
                     animate_bodies,
                     attach_drivers,
+                    // The script runner starts a use's scripts before the
+                    // bodies take the use, so each body plays the caster
+                    // animation its scripts asked for in the same frame.
+                    fx::spawn_fx,
+                    fx::watch_activations,
                     animate_skinned_bodies,
                     saber_blades,
                     stow_weapons,
                     holster_weapons,
                     fly_bolts,
-                    fx::spawn_fx,
                     fx::end_appearances,
                     fx::step_scripts,
                 )
@@ -4183,6 +4187,9 @@ pub fn animate_skinned_bodies(
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
     let asked = pending.due(std::mem::take(&mut asks.0), time.delta_secs());
+    // The caster animations the script runner asked for. A body that is not
+    // driven this frame drops its own.
+    let script_actions = driven::take_script_actions();
     if bodies.is_empty() {
         return;
     }
@@ -4329,6 +4336,14 @@ pub fn animate_skinned_bodies(
                     atk_yaw - my_yaw,
                 ))
             };
+            d.script_actions = script_actions
+                .iter()
+                .filter(|a| Some(a.who) == id)
+                .cloned()
+                .collect();
+            d.activating = id
+                .and_then(|i| game.world.unit(i))
+                .is_some_and(|u| u.caster.activating.is_some());
             for (who, ask, lands_in) in &asked {
                 if Some(*who) == id
                     && let driven::Ask::Block { by, crit } = *ask
@@ -4618,6 +4633,9 @@ pub fn animate_skinned_bodies(
                     }
                 }
             }
+            // Script animations that no use took this frame: a later step
+            // of a running script.
+            d.play_script_actions(&mut bank, install, &body.set);
             let alive = id
                 .and_then(|id| game.world.unit(id))
                 .is_some_and(|u| u.alive());

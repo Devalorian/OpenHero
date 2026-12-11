@@ -4,7 +4,6 @@
 //! `swtor_main_bnk_audiodata_1.tor` in the live SWTOR install.
 
 use fmt_swtor::aam;
-use fmt_swtor::gom::epp::StepCondition;
 
 use crate::clipset::Weapon;
 
@@ -56,65 +55,6 @@ pub const ALL_COMBAT_EVENTS: &[&str] = &[
     FOOTSTEP_WALK,
     ARMOR_FOLEY,
 ];
-
-/// Combat outcome buckets used to route `epp` script sounds by `IfEffResult`
-/// and `IfDeathBlow` step conditions instead of playing every step unconditionally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OutcomeBucket {
-    /// Unconditional caster/use sound.
-    Cast,
-    /// Normal hit or heal landing sound.
-    Hit,
-    /// Critical hit sound.
-    Crit,
-    /// Melee parry / clash sound.
-    Parry,
-    /// Ranged blaster deflection sound.
-    Deflect,
-    /// Dodge / miss sound.
-    Dodge,
-    /// Force or tech resist / immune sound.
-    Resist,
-    /// Killing blow sound (`IfDeathBlow`).
-    DeathBlow,
-}
-
-/// Classifies an `epp` script step's `effAppearanceConditions` into an
-/// [`OutcomeBucket`]. `default_on_hit` selects between [`OutcomeBucket::Hit`]
-/// and [`OutcomeBucket::Cast`] when no outcome condition is present.
-pub fn outcome_bucket(conds: &[StepCondition], default_on_hit: bool) -> OutcomeBucket {
-    for c in conds {
-        if c.kind == 8 {
-            return OutcomeBucket::DeathBlow;
-        }
-        if c.kind == 17 && !c.int_values.is_empty() {
-            // effResult enum values from client.gom:
-            // 1 = Ok, 3 = Resisted, 10 = Immune, 30 = Miss, 31 = Parry,
-            // 32 = Crit, 53 = Deflect, 62 = Dodge.
-            let has = |id: i64| c.int_values.contains(&id);
-            if has(53) && !has(1) {
-                return OutcomeBucket::Deflect;
-            }
-            if has(31) && !has(1) {
-                return OutcomeBucket::Parry;
-            }
-            if (has(62) || has(30)) && !has(1) {
-                return OutcomeBucket::Dodge;
-            }
-            if (has(3) || has(10)) && !has(1) {
-                return OutcomeBucket::Resist;
-            }
-            if has(32) && !has(1) {
-                return OutcomeBucket::Crit;
-            }
-        }
-    }
-    if default_on_hit {
-        OutcomeBucket::Hit
-    } else {
-        OutcomeBucket::Cast
-    }
-}
 
 /// Returns the Wwise event name and relative gain `(event, gain)` to play for
 /// a discrete clip event from `anim_library.mph` (`am_humanoid.xml` `<events>`).
@@ -176,52 +116,6 @@ pub fn defence_outcome_sounds(
 mod tests {
     use super::*;
 
-    fn cond(kind: i64, int_values: Vec<i64>) -> StepCondition {
-        StepCondition {
-            kind,
-            var_name: None,
-            values: Vec::new(),
-            int_values,
-            float_values: Vec::new(),
-            ints: Vec::new(),
-            int_lists: Vec::new(),
-            bools: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn classifies_epp_outcome_conditions() {
-        assert_eq!(outcome_bucket(&[], false), OutcomeBucket::Cast);
-        assert_eq!(outcome_bucket(&[], true), OutcomeBucket::Hit);
-        assert_eq!(
-            outcome_bucket(&[cond(8, vec![])], true),
-            OutcomeBucket::DeathBlow
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![53])], true),
-            OutcomeBucket::Deflect
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![31])], true),
-            OutcomeBucket::Parry
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![62])], true),
-            OutcomeBucket::Dodge
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![3])], true),
-            OutcomeBucket::Resist
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![32])], true),
-            OutcomeBucket::Crit
-        );
-        assert_eq!(
-            outcome_bucket(&[cond(17, vec![1, 32])], true),
-            OutcomeBucket::Hit
-        );
-    }
 
     #[test]
     fn maps_clip_events_and_defence_outcomes() {

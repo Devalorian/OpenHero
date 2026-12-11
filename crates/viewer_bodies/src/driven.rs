@@ -414,8 +414,9 @@ pub fn shoots(weapon: Weapon) -> bool {
 pub struct PlayerLocked(pub bool);
 
 /// The role a practice-arena ability plays. These abilities are OpenHero's
-/// own, so no game record names their clips; each one takes the body's clip
-/// for a combat role instead.
+/// own, so no game record or appearance script names their clips; each one
+/// takes the body's clip for a combat role instead. A real ability never
+/// uses this.
 fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
     let roles: [(&str, Role, bool); 11] = [
         (sim::demo::BASIC_ATTACK, Role::Attack, false),
@@ -436,58 +437,48 @@ fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
         .map(|(_, role, full)| (*role, *full))
 }
 
-/// The clips each real ability's effect scripts ask its caster to play, by
-/// ability id. Each candidate is a clip name and whether it plays on the
-/// whole body. The action table gives some actions a clip, and the others a
-/// state in an animation network, which is not read yet; for those the
-/// action's own name is offered, because it is usually a clip's name too
-/// (`cb_saber_hilt_strike`). A body plays the first candidate its animation
-/// folder holds that fits its weapon. Filled when an area's abilities are
-/// read.
-/// One ability's clip candidates: a clip name and whether it plays on the
-/// whole body.
-type AbilityClips = Vec<(String, bool)>;
-
-/// The clip candidates read so far, by ability id.
-type ClipTable = HashMap<play::AbilityId, AbilityClips>;
-
-static ABILITY_CLIPS: std::sync::Mutex<Option<ClipTable>> = std::sync::Mutex::new(None);
-
-/// How long each channelled ability runs, in seconds, so the middle part of
-/// its clip repeats for as long as the channel lasts.
-static ABILITY_CHANNELS: std::sync::Mutex<Option<HashMap<play::AbilityId, f32>>> =
-    std::sync::Mutex::new(None);
-
-/// Records how long a channelled ability runs, in seconds.
-pub fn set_ability_channel(id: play::AbilityId, seconds: f32) {
-    if let Ok(mut map) = ABILITY_CHANNELS.lock() {
-        map.get_or_insert_with(Default::default).insert(id, seconds);
-    }
+/// The action clip for a script's clip choice. A creature plays every
+/// ability on its whole body, because it has no upper body to split off. A
+/// looping clip loops only while the body's unit has a cast or channel
+/// running (see [`Driven::activating`]).
+fn script_clip(
+    choice: &swtor_world::appearance_script::ClipChoice,
+    name: String,
+    length: f32,
+    creature: bool,
+    activating: bool,
+) -> ActionClip {
+    let mut clip = ActionClip::once(&name, length);
+    clip.full_body = choice.full_body || creature;
+    clip.locked = choice.locked;
+    clip.looped = choice.looped && activating;
+    clip.blend_in = choice.blend_in;
+    clip.blend_out = choice.blend_out;
+    clip
 }
 
-fn ability_channel(id: play::AbilityId) -> Option<f32> {
-    ABILITY_CHANNELS
-        .lock()
-        .ok()
-        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).copied()))
+/// A caster animation an appearance script asked for: the body, the
+/// ability, and the clips it can play in order of preference.
+#[derive(Debug, Clone)]
+pub struct ScriptAction {
+    pub who: EntityId,
+    pub ability: play::AbilityId,
+    pub choices: Vec<swtor_world::appearance_script::ClipChoice>,
 }
 
-/// A clip's later parts, with the middle part repeated so the whole set
-/// lasts about `channel` seconds (always at least once). `first` is the
-/// length of the first part.
-pub fn fill_channel(
-    first: f32,
-    parts: Vec<(String, f32)>,
-    channel: Option<f32>,
-) -> Vec<(String, f32)> {
-    let (Some(seconds), [middle, end]) = (channel, &parts[..]) else {
-        return parts;
-    };
-    let room = seconds - first - end.1;
-    let repeats = ((room / middle.1.max(0.05)).round() as usize).clamp(1, 40);
-    let mut out = vec![middle.clone(); repeats];
-    out.push(end.clone());
-    out
+/// The caster animations the script runner asked for since the bodies last
+/// looked. The runner runs before the bodies in a frame, so the animations
+/// of a use reach the body with the use itself.
+static SCRIPT_ACTIONS: std::sync::Mutex<Vec<ScriptAction>> = std::sync::Mutex::new(Vec::new());
+
+/// Asks `who`'s body to play a script's caster animation.
+pub fn push_script_action(action: ScriptAction) {
+    SCRIPT_ACTIONS.lock().unwrap().push(action);
+}
+
+/// Takes the caster animations asked for since the last call.
+pub fn take_script_actions() -> Vec<ScriptAction> {
+    std::mem::take(&mut *SCRIPT_ACTIONS.lock().unwrap())
 }
 
 /// The `PlayStunAnim` incapacitation clip family recorded per ability id.
@@ -531,22 +522,6 @@ pub fn ability_knockdown(id: play::AbilityId) -> bool {
         .is_some_and(|set| set.as_ref().is_some_and(|s| s.contains(&id)))
 }
 
-/// Records the clips an ability's scripts ask for (see [`ABILITY_CLIPS`]).
-pub fn set_ability_clips(id: play::AbilityId, clips: Vec<(String, bool)>) {
-    if let Ok(mut map) = ABILITY_CLIPS.lock() {
-        map.get_or_insert_with(Default::default).insert(id, clips);
-    }
-}
-
-/// The candidates recorded for an ability.
-pub fn ability_clips(id: play::AbilityId) -> Vec<(String, bool)> {
-    ABILITY_CLIPS
-        .lock()
-        .ok()
-        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).cloned()))
-        .unwrap_or_default()
-}
-
 /// Whether a clip name fits a weapon: it names that weapon's token, or no
 /// weapon at all. `cb_2saber_sp2_attack_right_12` fits only a double-bladed
 /// saber, and `cb_saber_hilt_strike` only a single saber.
@@ -556,16 +531,17 @@ pub fn clip_fits(name: &str, weapon: Weapon) -> bool {
     names(weapon) || !Weapon::ALL.iter().any(|w| names(*w))
 }
 
-/// The first candidate that fits `weapon` and that `has` finds.
+/// The first choice that fits `weapon` and that `has` finds, with its
+/// length.
 pub fn pick_clip(
-    candidates: &[(String, bool)],
+    choices: &[swtor_world::appearance_script::ClipChoice],
     weapon: Weapon,
     mut has: impl FnMut(&str) -> Option<f32>,
-) -> Option<(String, bool, f32)> {
-    candidates
+) -> Option<(swtor_world::appearance_script::ClipChoice, f32)> {
+    choices
         .iter()
-        .filter(|(name, _)| clip_fits(name, weapon))
-        .find_map(|(name, full)| has(name).map(|length| (name.clone(), *full, length)))
+        .filter(|c| clip_fits(&c.clip, weapon))
+        .find_map(|c| has(&c.clip).map(|length| (c.clone(), length)))
 }
 
 /// How long after a body leaves the combat stance its weapon goes onto its
@@ -737,71 +713,9 @@ fn vary(
     pick
 }
 
-/// The names the later clips of a set may have, after `first`. A start
-/// is followed by its middle part (`mid` or `loop`) and then its end, and a
-/// middle part by its end. Each inner list holds the names to try for one
-/// part, in order. `cb_saber_blade_barrage_start_01` gives
-/// `[[..._mid_01, ..._loop_01], [..._end_01]]`. A name that is no part of a
-/// set gives nothing.
-pub fn later_parts(first: &str) -> Vec<Vec<String>> {
-    for token in ["start", "mid", "loop"] {
-        let marker = format!("_{token}");
-        let Some(at) = first.rfind(&marker) else {
-            continue;
-        };
-        let (head, tail) = (&first[..at], &first[at + marker.len()..]);
-        // The token must end there, or be followed by its number.
-        if !(tail.is_empty() || tail.starts_with('_')) {
-            continue;
-        }
-        let name = |part: &str| format!("{head}_{part}{tail}");
-        let end = vec![name("end")];
-        return if token == "start" {
-            vec![vec![name("mid"), name("loop")], end]
-        } else {
-            vec![end]
-        };
-    }
-    vec![]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_start_clip_names_its_middle_and_end() {
-        assert_eq!(
-            later_parts("cb_saber_blade_barrage_start_01"),
-            vec![
-                vec![
-                    "cb_saber_blade_barrage_mid_01".to_string(),
-                    "cb_saber_blade_barrage_loop_01".to_string()
-                ],
-                vec!["cb_saber_blade_barrage_end_01".to_string()],
-            ]
-        );
-        assert_eq!(
-            later_parts("cb_saber_throw_start")[1],
-            vec!["cb_saber_throw_end".to_string()]
-        );
-        assert_eq!(
-            later_parts("cb_saber_throw_loop"),
-            vec![vec!["cb_saber_throw_end".to_string()]]
-        );
-        assert!(later_parts("cb_saber_hilt_strike").is_empty());
-        assert!(later_parts("cb_saber_startle").is_empty());
-    }
-
-    #[test]
-    fn a_channel_repeats_its_middle_part() {
-        let parts = vec![("mid".to_string(), 0.5), ("end".to_string(), 0.5)];
-        let filled = fill_channel(0.5, parts.clone(), Some(3.0));
-        assert_eq!(filled.len(), 5);
-        assert_eq!(filled.last().unwrap().0, "end");
-        assert_eq!(fill_channel(0.5, parts.clone(), None), parts);
-        assert_eq!(fill_channel(0.5, parts, Some(0.2)).len(), 2);
-    }
 
     #[test]
     fn only_plain_swings_and_shots_have_variants() {
@@ -896,6 +810,13 @@ pub struct Driven {
     pub ability_clip: Option<String>,
     /// The defence variant played last, so the next one differs.
     last_defence: Option<String>,
+    /// The script caster animations sent to this body this frame, not yet
+    /// played.
+    pub script_actions: Vec<ScriptAction>,
+    /// The body's unit has a cast or channel running this frame. A looping
+    /// script clip loops only then; otherwise it plays one pass, because
+    /// nothing in the fight would end it (inferred).
+    pub activating: bool,
     /// Previous clip and sample time for the full-body layer, for clip-event dispatch.
     prev_full_event: Option<(String, f32)>,
     /// Previous clip and sample time for the upper-body layer, for clip-event dispatch.
@@ -942,6 +863,8 @@ impl Driven {
             fire: None,
             ability_clip: None,
             last_defence: None,
+            script_actions: Vec::new(),
+            activating: false,
             prev_full_event: None,
             prev_upper_event: None,
             prev_loco_time: None,
@@ -1021,73 +944,53 @@ impl Driven {
             Ask::BreakSaberLock => Request::BreakSaberLock,
             Ask::SetCover(on) => Request::SetCover(on),
             Ask::SetStealth(on) => Request::SetStealth(on),
-            Ask::Ability(id)
-                if let Some((name, full_body, length)) =
-                    pick_clip(&ability_clips(id), self.driver.weapon, &mut lengths) =>
-            {
-                // The ability's own clip, from its effect scripts. A clip
-                // that is the start of a set plays its middle and end after.
-                let (name, length) = vary(
-                    name,
-                    length,
-                    &present,
-                    &mut lengths,
-                    &mut self.seed,
-                    &mut self.last_variant,
-                );
-                chosen = Some(name.clone());
-                let mut clip = ActionClip::once(&name, length);
-                clip.full_body = full_body || creature;
-                clip.locked = full_body;
-                let parts: Vec<(String, f32)> = later_parts(&name)
-                    .into_iter()
-                    .filter_map(|part| part.into_iter().find_map(|n| lengths(&n).map(|l| (n, l))))
-                    .collect();
-                let channel = ability_channel(id);
-                clip.channel = channel.is_some() && !parts.is_empty();
-                clip.then = fill_channel(length, parts, channel);
-                Request::Action(clip)
-            }
             Ask::Ability(id) => {
-                let (mut role, mut full_body) = arena_role(id).unwrap_or((Role::Attack, false));
-                // A body with a gun has no Force powers or saber charge to
-                // play; it fires its heavy shot instead.
-                let gun = matches!(
-                    self.driver.weapon,
-                    Weapon::Pistol | Weapon::DualPistol | Weapon::Rifle | Weapon::Cannon
-                );
-                if gun && matches!(role, Role::ForcePush | Role::ForceLightning | Role::Charge) {
-                    role = Role::Special1;
-                    full_body = false;
+                // The ability's own clip comes from its appearance scripts:
+                // the runner has already sent this use's caster animations.
+                // The first one that fits the body's weapon plays, and the
+                // rest of this use's step-one animations are dropped.
+                let mine: Vec<ScriptAction> = {
+                    let (mine, rest) = std::mem::take(&mut self.script_actions)
+                        .into_iter()
+                        .partition(|a: &ScriptAction| a.ability == id);
+                    self.script_actions = rest;
+                    mine
+                };
+                let picked = mine.iter().find_map(|a| {
+                    pick_clip(&a.choices, self.driver.weapon, &mut lengths)
+                });
+                match (picked, arena_role(id)) {
+                    (Some((choice, length)), _) => {
+                        let (name, length) = vary(
+                            choice.clip.clone(),
+                            length,
+                            &present,
+                            &mut lengths,
+                            &mut self.seed,
+                            &mut self.last_variant,
+                        );
+                        chosen = Some(name.clone());
+                        Request::Action(script_clip(&choice, name, length, creature, self.activating))
+                    }
+                    (None, Some(role)) => {
+                        match self.arena_clip(role, creature, &present, &mut lengths) {
+                            Some((name, clip)) => {
+                                chosen = Some(name);
+                                Request::Action(clip)
+                            }
+                            None => return,
+                        }
+                    }
+                    (None, None) => {
+                        if driver_log_enabled() {
+                            eprintln!(
+                                "driver #{}: no script clip of ability {} fits a {:?} body",
+                                self.id, id.0, self.driver.weapon
+                            );
+                        }
+                        return;
+                    }
                 }
-                let stance = Stance::Combat(self.driver.weapon);
-                // A role the body has no clip for (a creature has no Force
-                // powers) plays the plain attack.
-                let Some(name) = self
-                    .sets
-                    .clip(stance, role)
-                    .or_else(|| self.sets.clip(stance, Role::Attack))
-                    .map(str::to_string)
-                else {
-                    return;
-                };
-                full_body |= creature;
-                let Some(length) = lengths(&name) else {
-                    return;
-                };
-                let (name, length) = vary(
-                    name,
-                    length,
-                    &present,
-                    &mut lengths,
-                    &mut self.seed,
-                    &mut self.last_variant,
-                );
-                chosen = Some(name.clone());
-                let mut clip = ActionClip::once(&name, length);
-                clip.full_body = full_body;
-                clip.locked = full_body;
-                Request::Action(clip)
             }
         };
         // The driver asks for lengths through a shared reference.
@@ -1135,6 +1038,85 @@ impl Driven {
             self.strike = loaded.as_ref().and_then(|loaded| loaded.strike);
             self.fire = loaded.as_ref().and_then(|loaded| loaded.fire);
         }
+    }
+
+    /// The clip a practice-arena ability plays for its combat role, with
+    /// its name. A body with a gun has no Force powers or saber charge to
+    /// play, so it fires its heavy shot instead. A role the body has no clip
+    /// for (a creature has no Force powers) plays the plain attack.
+    fn arena_clip(
+        &mut self,
+        (mut role, mut full_body): (Role, bool),
+        creature: bool,
+        present: &BTreeSet<String>,
+        lengths: &mut impl FnMut(&str) -> Option<f32>,
+    ) -> Option<(String, ActionClip)> {
+        if shoots(self.driver.weapon)
+            && matches!(role, Role::ForcePush | Role::ForceLightning | Role::Charge)
+        {
+            role = Role::Special1;
+            full_body = false;
+        }
+        let stance = Stance::Combat(self.driver.weapon);
+        let name = self
+            .sets
+            .clip(stance, role)
+            .or_else(|| self.sets.clip(stance, Role::Attack))
+            .map(str::to_string)?;
+        full_body |= creature;
+        let length = lengths(&name)?;
+        let (name, length) = vary(
+            name,
+            length,
+            present,
+            lengths,
+            &mut self.seed,
+            &mut self.last_variant,
+        );
+        let mut clip = ActionClip::once(&name, length);
+        clip.full_body = full_body;
+        clip.locked = full_body;
+        Some((name, clip))
+    }
+
+    /// Plays the script caster animations sent to this body this frame that
+    /// no use took: a later step of a running script, such as a channel's
+    /// loop after its start, or a cast's end. The first one that fits the
+    /// body's weapon plays.
+    pub fn play_script_actions(
+        &mut self,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        set: &AnimationSet,
+    ) {
+        let actions = std::mem::take(&mut self.script_actions);
+        if actions.is_empty() || self.driver.dead() {
+            return;
+        }
+        let folder = set.folder.clone();
+        let skeleton = set.skeleton.clone();
+        let creature = self.sets.creature;
+        let weapon = self.driver.weapon;
+        let picked = actions.iter().find_map(|a| {
+            pick_clip(&a.choices, weapon, |name| {
+                bank.length(install, &folder, &skeleton, name)
+            })
+            .map(|(c, l)| (a.ability, c, l))
+        });
+        let Some((ability, choice, length)) = picked else {
+            if driver_log_enabled() {
+                eprintln!("driver #{}: no later script clip fits a {weapon:?} body", self.id);
+            }
+            return;
+        };
+        let name = choice.clip.clone();
+        let clip = script_clip(&choice, name.clone(), length, creature, self.activating);
+        // The draw clip's length, for a body that is not yet in combat.
+        let bank = std::cell::RefCell::new(bank);
+        let known = |n: &str| bank.borrow_mut().length(install, &folder, &skeleton, n);
+        self.driver.request(Request::Action(clip), &self.sets, &known);
+        crate::fx::caster_action_started(play::EntityId(self.id), ability);
+        self.ability_clip = Some(name);
     }
 
     /// Defends against a blow that lands in `lands_in` seconds.

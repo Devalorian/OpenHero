@@ -597,7 +597,6 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         combat_log_file: open_combat_log_if_enabled(),
         steer_keys: Default::default(),
         picked_npc: None,
-        sound_cues: vec![],
         steered: false,
         turn_rate: 0.0,
         log,

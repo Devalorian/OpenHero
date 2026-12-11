@@ -1,0 +1,856 @@
+//! An ability's effects as the server runs them, reduced to what decides
+//! which appearance scripts play.
+//!
+//! An ability lists its effects by id. Each effect is a list of
+//! sub-effects. A sub-effect has the triggers it runs on, its conditions and
+//! its actions. When an effect runs, its sub-effects run in order:
+//!
+//! - The sub-effect's conditions are checked. The sub-effect's logic list
+//!   combines them, in postfix order, with AND and OR. A sub-effect with no
+//!   logic list needs every condition to pass.
+//! - If the conditions fail and the sub-effect has no actions, the effect
+//!   stops there. These action-less sub-effects are the effect's guard, for
+//!   example "only when another effect calls this one, and the target is
+//!   alive".
+//! - If the conditions pass, the actions run. A play-appearance action plays
+//!   its script. A call-effect action runs another effect of the same
+//!   ability, by its position in the ability's effect list, when the hit's
+//!   result is one of the results it lists.
+//! - An `Else` condition passes only when no sub-effect since the last one
+//!   without `Else` passed. A chain of `Else` sub-effects is an if and
+//!   else-if chain.
+//!
+//! Which effects run first is not in the records. OpenHero runs every
+//! effect when the ability fires, and the ones meant to run only when
+//! another effect calls them stop at their own `IfCalledByEffect` guard.
+//!
+//! The rules and the inferred parts are in `docs/FX-SCRIPT-RUNNER-PLAN.md`.
+
+use fmt_swtor::gom::fields::{Field, Value};
+
+use crate::catalog::PrototypeSource;
+
+const SUB_EFFECTS: u64 = 0x4000_0004_e251_d1b2;
+const ACTIONS: u64 = 0x4000_0004_e251_d1bb;
+const ACTION_KIND: u64 = 0x4000_0004_e251_d1cc;
+const TRIGGERS: u64 = 0x4000_0004_e251_d1c3;
+const TRIGGER_NAME: u64 = 0x4000_0004_e251_d1ce;
+const CONDITIONS: u64 = 0x4000_0040_f104_0f75;
+const CONDITION_KIND: u64 = 0x4000_0004_e251_d1cd;
+const LOGIC: u64 = 0x4000_004c_8cbf_ea50;
+const LOGIC_OPERATOR: u64 = 0x4000_0040_e71e_2f92;
+const LOGIC_OPERAND: u64 = 0x4000_0040_e71f_8f23;
+const BOOLS: u64 = 0x4000_0004_e251_d1d3;
+const STRINGS: u64 = 0x4000_0004_e251_d1d4;
+const INTS: u64 = 0x4000_0004_e251_d1d5;
+const FLOATS: u64 = 0x4000_0004_e251_d1d6;
+const LISTS: u64 = 0x4000_0007_8c98_9d91;
+/// A condition's tag set: the effects it looks for.
+const CONDITION_TAGS: u64 = 0x4000_0004_e251_d1d7;
+/// An effect's own tag set.
+const EFFECT_TAGS: u64 = 0x4000_0004_e7d5_47be;
+
+/// `effAction` numbers.
+const ACTION_PLAY_APPEARANCE: i64 = 3;
+const ACTION_CALL_EFFECT: i64 = 5;
+/// `effParam` numbers.
+const PARAM_SCRIPT: i64 = 8;
+const PARAM_ACTOR: i64 = 9;
+const PARAM_EFFECT_NUMBER: i64 = 15;
+const PARAM_LABEL: i64 = 54;
+const PARAM_MAX: i64 = 66;
+const PARAM_SLOT: i64 = 75;
+const PARAM_TYPE: i64 = 76;
+const PARAM_MIN: i64 = 67;
+const PARAM_PERCENT_CHANCE: i64 = 90;
+const PARAM_RESULTS: i64 = 141;
+const PARAM_NEGATED: i64 = 146;
+/// `effLogicOperand` numbers.
+const LOGIC_AND: i64 = 2;
+const LOGIC_OR: i64 = 3;
+
+/// `effCondition` numbers.
+pub mod kind {
+    pub const IF_CALLED_BY_EFFECT: i64 = 2;
+    pub const IS_ALIVE: i64 = 3;
+    pub const IS_ENEMY: i64 = 4;
+    pub const IF_TOUGHNESS: i64 = 5;
+    pub const HAS_EFFECT: i64 = 6;
+    pub const NOT_HAS_EFFECT: i64 = 7;
+    pub const IS_PARTY_MEMBER: i64 = 8;
+    pub const IS_NOT_PLAYER: i64 = 9;
+    pub const IS_NOT_IN_COMBAT: i64 = 10;
+    pub const IS_PLAYER: i64 = 11;
+    pub const IN_RANGE: i64 = 12;
+    pub const IS_DUAL_WIELDING: i64 = 13;
+    pub const IF_WEAPON_TYPE: i64 = 15;
+    pub const HAS_MELEE_WEAPON: i64 = 19;
+    pub const HAS_RANGED_WEAPON: i64 = 30;
+    pub const IF_NOT_WEAPON_TYPE: i64 = 44;
+    pub const IS_NOT_IN_COVER: i64 = 14;
+    pub const IS_IN_COVER: i64 = 17;
+    pub const ELSE: i64 = 18;
+    pub const IS_IN_COMBAT: i64 = 21;
+    pub const RANDOM_CHANCE: i64 = 22;
+    pub const IS_FRIEND: i64 = 23;
+    pub const IS_NOT_DUAL_WIELDING: i64 = 24;
+    pub const IS_NOT_STEALTHED: i64 = 32;
+    pub const IS_STEALTHED: i64 = 33;
+    pub const IS_DEAD: i64 = 34;
+    pub const IS_COMPANION: i64 = 35;
+    pub const HAS_ABILITY: i64 = 48;
+    pub const IS_OBJECT: i64 = 49;
+    pub const IS_TARGET_CASTER: i64 = 74;
+    pub const HAS_SPECIFIED_RESOURCE_AMOUNT: i64 = 78;
+    pub const IMMUNE_BY_RESOLVE: i64 = 79;
+}
+
+/// `effTrigger` numbers.
+pub mod trigger {
+    pub const ON_TICK: i64 = 2;
+    pub const ON_TRAVEL_COMPLETE: i64 = 3;
+    pub const ON_PRE_REMOVE: i64 = 5;
+    pub const ON_APPLY: i64 = 7;
+    pub const ON_CHANNELING_ENDED: i64 = 9;
+    pub const ON_REMOVE: i64 = 29;
+    pub const ON_REFRESH: i64 = 30;
+}
+
+/// One condition of a sub-effect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
+    /// Its key in the sub-effect's condition map, which the logic list
+    /// refers to.
+    pub key: u64,
+    /// The `effCondition` number.
+    pub kind: i64,
+    /// The condition's result is inverted.
+    pub negated: bool,
+    /// Whom it checks (`cbtActor`: 2 the caster, 3 the target, 4 the
+    /// primary target). Absent on the conditions that check no one.
+    pub actor: Option<i64>,
+    /// The designer's label, which may be empty.
+    pub label: String,
+    pub ints: Vec<(i64, i64)>,
+    pub floats: Vec<(i64, f32)>,
+    /// The tags of the effects a has-effect condition looks for.
+    pub tags: Vec<i64>,
+}
+
+impl Condition {
+    pub fn int(&self, key: i64) -> Option<i64> {
+        self.ints.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub fn float(&self, key: i64) -> Option<f32> {
+        self.floats.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+}
+
+/// One entry of a sub-effect's logic list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Logic {
+    /// Pushes the condition with this key.
+    Condition(u64),
+    And,
+    Or,
+}
+
+/// An action that matters to the appearance scripts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Plays an appearance script.
+    Play(String),
+    /// Runs another effect of the ability, by its position in the ability's
+    /// effect list, when the hit's result is one of `results` (`effResult`
+    /// numbers). An empty list needs no result.
+    Call { effect: usize, results: Vec<i64> },
+    /// Any other action.
+    Other(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SubEffect {
+    /// The `effTrigger` numbers it runs on. Empty means it runs when its
+    /// effect is applied.
+    pub triggers: Vec<i64>,
+    pub conditions: Vec<Condition>,
+    pub logic: Vec<Logic>,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Effect {
+    pub name: String,
+    /// The effect's tags, which has-effect conditions look for.
+    pub tags: Vec<i64>,
+    pub subs: Vec<SubEffect>,
+}
+
+/// An ability's effects, in the order of its effect list.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffectProgram {
+    pub effects: Vec<Effect>,
+}
+
+/// When a script a sub-effect plays starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// When the effect is applied, or on each of its ticks. In OpenHero both
+    /// arrive as the ability's hits.
+    Hit,
+    /// When the effect is removed: the end of a channel or of a debuff.
+    Remove,
+}
+
+impl Phase {
+    /// The phase of a sub-effect with these triggers, or `None` for a
+    /// sub-effect that only reacts to something else (damage taken, a kill,
+    /// a timer and the rest), which OpenHero's fights do not raise.
+    pub fn of(triggers: &[i64]) -> Option<Phase> {
+        use trigger::*;
+        if triggers.is_empty() {
+            return Some(Phase::Hit);
+        }
+        if triggers
+            .iter()
+            .any(|t| matches!(*t, ON_APPLY | ON_TICK | ON_REFRESH | ON_TRAVEL_COMPLETE))
+        {
+            return Some(Phase::Hit);
+        }
+        if triggers
+            .iter()
+            .any(|t| matches!(*t, ON_PRE_REMOVE | ON_REMOVE | ON_CHANNELING_ENDED))
+        {
+            return Some(Phase::Remove);
+        }
+        None
+    }
+}
+
+/// Where a script is played: its effect, sub-effect and action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Site {
+    pub effect: usize,
+    pub sub: usize,
+    pub action: usize,
+}
+
+/// A script a run of the program plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Play {
+    pub script: String,
+    pub site: Site,
+    pub phase: Phase,
+    /// The results the hit needs, from the call that ran the effect. Empty
+    /// means any result.
+    pub results: Vec<i64>,
+}
+
+/// What the conditions can see. Unknown state takes the value a plain fight
+/// has: no talents, no special effects, enough resource, not immune.
+#[derive(Debug, Clone)]
+pub struct State {
+    pub target_exists: bool,
+    pub target_is_caster: bool,
+    pub target_alive: bool,
+    pub target_is_enemy: bool,
+    pub caster_is_player: bool,
+    pub target_is_player: bool,
+    pub caster_alive: bool,
+    pub caster_in_combat: bool,
+    pub caster_in_cover: bool,
+    pub caster_stealthed: bool,
+    pub caster_dual_wielding: bool,
+    /// The weapon type (`cbtType`) in each of the caster's weapon slots
+    /// (`cbtSlot`: 2 primary ranged, 3 secondary melee, 4 secondary ranged,
+    /// 5 primary melee).
+    pub caster_weapons: Vec<(i64, i64)>,
+    /// The distance from the caster to the target, in metres.
+    pub distance: Option<f32>,
+    /// A number from 0 to 1 for random chances.
+    pub random: f32,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            target_exists: true,
+            target_is_caster: false,
+            target_alive: true,
+            target_is_enemy: true,
+            caster_is_player: true,
+            target_is_player: false,
+            caster_alive: true,
+            caster_in_combat: true,
+            caster_in_cover: false,
+            caster_stealthed: false,
+            caster_dual_wielding: false,
+            caster_weapons: Vec::new(),
+            distance: None,
+            random: 0.5,
+        }
+    }
+}
+
+fn enum_key(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(x) | Value::Enum(x) => Some(*x),
+        _ => None,
+    }
+}
+
+fn get<'a>(fields: &'a [Field], id: u64) -> Option<&'a Value> {
+    fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn params(fields: &[Field], id: u64) -> Vec<(i64, &Value)> {
+    match get(fields, id) {
+        Some(Value::Map(m)) => m
+            .iter()
+            .filter_map(|(k, v)| enum_key(k).map(|k| (k, v)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn param<'a>(fields: &'a [Field], id: u64, key: i64) -> Option<&'a Value> {
+    params(fields, id).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+fn read_condition(key: u64, c: &[Field]) -> Condition {
+    Condition {
+        key,
+        kind: get(c, CONDITION_KIND).and_then(enum_key).unwrap_or(1),
+        negated: matches!(param(c, BOOLS, PARAM_NEGATED), Some(Value::Bool(true))),
+        actor: param(c, INTS, PARAM_ACTOR).and_then(enum_key),
+        label: match param(c, STRINGS, PARAM_LABEL) {
+            Some(Value::Str(s)) => s.trim().to_string(),
+            _ => String::new(),
+        },
+        ints: params(c, INTS)
+            .into_iter()
+            .filter_map(|(k, v)| enum_key(v).map(|v| (k, v)))
+            .collect(),
+        floats: params(c, FLOATS)
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                Value::Float(x) => Some((k, *x)),
+                _ => None,
+            })
+            .collect(),
+        tags: tag_set(c, CONDITION_TAGS),
+    }
+}
+
+fn tag_set(fields: &[Field], id: u64) -> Vec<i64> {
+    match get(fields, id) {
+        Some(Value::Map(m)) => m
+            .iter()
+            .filter(|(_, v)| *v == Value::Bool(true))
+            .filter_map(|(k, _)| enum_key(k))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn read_action(a: &[Field]) -> Action {
+    let kind = get(a, ACTION_KIND).and_then(enum_key).unwrap_or(1);
+    match kind {
+        ACTION_PLAY_APPEARANCE => match param(a, STRINGS, PARAM_SCRIPT) {
+            Some(Value::Str(s)) if s.starts_with("epp.") => Action::Play(s.clone()),
+            _ => Action::Other(kind),
+        },
+        ACTION_CALL_EFFECT => match param(a, INTS, PARAM_EFFECT_NUMBER).and_then(enum_key) {
+            Some(n) if n >= 0 => Action::Call {
+                effect: n as usize,
+                results: match param(a, LISTS, PARAM_RESULTS) {
+                    Some(Value::List(l)) => l.iter().filter_map(enum_key).collect(),
+                    _ => Vec::new(),
+                },
+            },
+            _ => Action::Other(kind),
+        },
+        _ => Action::Other(kind),
+    }
+}
+
+fn read_sub_effect(s: &[Field]) -> SubEffect {
+    let triggers = match get(s, TRIGGERS) {
+        Some(Value::List(l)) => l
+            .iter()
+            .filter_map(|t| match t {
+                Value::Object(o) => get(o, TRIGGER_NAME).and_then(enum_key),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let conditions = match get(s, CONDITIONS) {
+        Some(Value::Map(m)) => m
+            .iter()
+            .filter_map(|(k, v)| match (k, v) {
+                (Value::Ref(key), Value::Object(c)) => Some(read_condition(*key, c)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let logic = match get(s, LOGIC) {
+        Some(Value::List(l)) => l
+            .iter()
+            .filter_map(|e| {
+                let Value::Object(e) = e else { return None };
+                match get(e, LOGIC_OPERATOR).and_then(enum_key) {
+                    Some(LOGIC_AND) => Some(Logic::And),
+                    Some(LOGIC_OR) => Some(Logic::Or),
+                    _ => match get(e, LOGIC_OPERAND) {
+                        Some(Value::Ref(r)) => Some(Logic::Condition(*r)),
+                        _ => None,
+                    },
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let actions = match get(s, ACTIONS) {
+        Some(Value::List(l)) => l
+            .iter()
+            .filter_map(|a| match a {
+                Value::Object(a) => Some(read_action(a)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    SubEffect { triggers, conditions, logic, actions }
+}
+
+impl Effect {
+    pub fn from_fields(name: &str, fields: &[Field]) -> Effect {
+        let subs = match get(fields, SUB_EFFECTS) {
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|s| match s {
+                    Value::Object(s) => read_sub_effect(s),
+                    _ => SubEffect::default(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Effect {
+            name: name.to_string(),
+            tags: tag_set(fields, EFFECT_TAGS),
+            subs,
+        }
+    }
+}
+
+/// The deepest chain of effect calls followed. The records seen so far go
+/// three deep.
+const CALL_DEPTH: usize = 8;
+
+impl EffectProgram {
+    /// The program of the effects with these ids, in this order. An effect
+    /// that cannot be read stays in the list, empty, so the positions the
+    /// calls name still line up.
+    pub fn from_ids(effect_ids: &[u64], source: &dyn PrototypeSource) -> EffectProgram {
+        let effects = effect_ids
+            .iter()
+            .map(|id| match source.fields_by_id(*id) {
+                Ok(f) => Effect::from_fields(&format!("{id:#x}"), &f.fields),
+                Err(_) => Effect::default(),
+            })
+            .collect();
+        EffectProgram { effects }
+    }
+
+    /// Every script some run of the program could play, whatever the
+    /// conditions say. Sub-effects that only react to other events are left
+    /// out.
+    pub fn every_play(&self) -> Vec<Play> {
+        let mut out = Vec::new();
+        let mut applied = Vec::new();
+        for start in self.roots() {
+            let mut check = |_: &SubEffect, _: bool, _: bool, _: &[i64]| true;
+            self.walk(start, None, Vec::new(), &mut check, &mut out, &mut applied, &mut Vec::new());
+        }
+        dedup(out)
+    }
+
+    /// The scripts the program plays for this state.
+    pub fn plays(&self, state: &State) -> Vec<Play> {
+        let mut out = Vec::new();
+        // The tags of the effects applied so far in this run.
+        let mut applied = Vec::new();
+        for start in self.roots() {
+            let mut check = |sub: &SubEffect, called: bool, else_ok: bool, applied: &[i64]| {
+                passes(sub, state, called, else_ok, applied)
+            };
+            self.walk(start, None, Vec::new(), &mut check, &mut out, &mut applied, &mut Vec::new());
+        }
+        dedup(out)
+    }
+
+    /// The effects that run when the ability fires: all of them. An effect
+    /// meant to run only when another effect calls it stops at its own
+    /// `IfCalledByEffect` guard. Effects can call each other in a loop, so
+    /// "the effects no other effect calls" would leave real ones out.
+    pub fn roots(&self) -> std::ops::Range<usize> {
+        0..self.effects.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &self,
+        e: usize,
+        caller_phase: Option<Phase>,
+        results: Vec<i64>,
+        check: &mut dyn FnMut(&SubEffect, bool, bool, &[i64]) -> bool,
+        out: &mut Vec<Play>,
+        applied: &mut Vec<i64>,
+        path: &mut Vec<usize>,
+    ) {
+        let Some(effect) = self.effects.get(e) else { return };
+        if path.len() > CALL_DEPTH || path.contains(&e) {
+            return;
+        }
+        path.push(e);
+        let mut guarded_out = false;
+        let called = caller_phase.is_some();
+        // Whether a sub-effect passed since the last one without `Else`.
+        let mut chain_passed = false;
+        for (si, sub) in effect.subs.iter().enumerate() {
+            let has_else = sub.conditions.iter().any(|c| c.kind == kind::ELSE);
+            let else_ok = !chain_passed;
+            let ok = check(sub, called, else_ok, applied);
+            if has_else {
+                chain_passed |= ok;
+            } else {
+                chain_passed = ok;
+            }
+            if !ok {
+                if sub.actions.is_empty() {
+                    guarded_out = true;
+                    break;
+                }
+                continue;
+            }
+            let Some(own) = Phase::of(&sub.triggers) else { continue };
+            // A called effect's sub-effect that runs on apply runs when its
+            // caller's sub-effect does.
+            let phase = match (own, caller_phase) {
+                (Phase::Hit, Some(p)) if sub.triggers.is_empty() => p,
+                _ => own,
+            };
+            for (ai, action) in sub.actions.iter().enumerate() {
+                match action {
+                    Action::Play(script) => out.push(Play {
+                        script: script.clone(),
+                        site: Site { effect: e, sub: si, action: ai },
+                        phase,
+                        results: results.clone(),
+                    }),
+                    Action::Call { effect: callee, results: need } => {
+                        let need = if need.is_empty() { results.clone() } else { need.clone() };
+                        self.walk(*callee, Some(phase), need, check, out, applied, path);
+                    }
+                    Action::Other(_) => {}
+                }
+            }
+        }
+        // An effect that got past its guard is on its target from now on.
+        if !guarded_out {
+            applied.extend(effect.tags.iter().copied());
+        }
+        path.pop();
+    }
+}
+
+fn dedup(plays: Vec<Play>) -> Vec<Play> {
+    let mut out: Vec<Play> = Vec::new();
+    for p in plays {
+        if !out.iter().any(|o| o.site == p.site && o.phase == p.phase && o.results == p.results) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Whether a sub-effect's conditions pass.
+///
+/// `applied` holds the tags of the effects of the same ability applied so
+/// far, which a has-effect condition looks in.
+pub fn passes(sub: &SubEffect, state: &State, called: bool, else_ok: bool, applied: &[i64]) -> bool {
+    let value = |c: &Condition| check(c, state, called, else_ok, applied) != c.negated;
+    if sub.logic.is_empty() {
+        return sub.conditions.iter().all(value);
+    }
+    let mut stack: Vec<bool> = Vec::new();
+    for entry in &sub.logic {
+        match entry {
+            Logic::Condition(key) => {
+                // A key the map does not hold counts as passing.
+                let v = sub
+                    .conditions
+                    .iter()
+                    .find(|c| c.key == *key)
+                    .is_none_or(value);
+                stack.push(v);
+            }
+            Logic::And | Logic::Or => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return sub.conditions.iter().all(value);
+                };
+                stack.push(if matches!(entry, Logic::And) { a && b } else { a || b });
+            }
+        }
+    }
+    // Operands left over are joined with AND.
+    stack.into_iter().all(|v| v)
+}
+
+/// One condition, before its negation.
+fn check(c: &Condition, s: &State, called: bool, else_ok: bool, applied: &[i64]) -> bool {
+    use kind::*;
+    let on_caster = c.actor == Some(2);
+    let alive = if on_caster { s.caster_alive } else { s.target_alive && s.target_exists };
+    let player = if on_caster { s.caster_is_player } else { s.target_is_player };
+    match c.kind {
+        IF_CALLED_BY_EFFECT => called,
+        IS_ALIVE => alive,
+        IS_DEAD => !alive,
+        IS_ENEMY => s.target_exists && !s.target_is_caster && s.target_is_enemy,
+        IS_FRIEND => s.target_is_caster || (s.target_exists && !s.target_is_enemy),
+        IS_PLAYER => player,
+        IS_NOT_PLAYER => !player,
+        IS_IN_COMBAT => s.caster_in_combat,
+        IS_NOT_IN_COMBAT => !s.caster_in_combat,
+        IS_IN_COVER => s.caster_in_cover,
+        IS_NOT_IN_COVER => !s.caster_in_cover,
+        IS_STEALTHED => s.caster_stealthed,
+        IS_NOT_STEALTHED => !s.caster_stealthed,
+        IS_DUAL_WIELDING => s.caster_dual_wielding,
+        IS_NOT_DUAL_WIELDING => !s.caster_dual_wielding,
+        IS_TARGET_CASTER => s.target_is_caster,
+        IF_WEAPON_TYPE | IF_NOT_WEAPON_TYPE => {
+            // The weapon in the slot is of the type; type 1 is any weapon,
+            // and an empty slot fails. Unknown weapons pass.
+            if s.caster_weapons.is_empty() {
+                return true;
+            }
+            let slot = c.int(PARAM_SLOT);
+            let want = c.int(PARAM_TYPE).unwrap_or(1);
+            let held = s
+                .caster_weapons
+                .iter()
+                .any(|(sl, ty)| slot.is_none_or(|x| x == *sl) && (want == 1 || *ty == want));
+            if c.kind == IF_WEAPON_TYPE { held } else { !held }
+        }
+        HAS_MELEE_WEAPON => {
+            s.caster_weapons.is_empty() || s.caster_weapons.iter().any(|(sl, _)| matches!(sl, 3 | 5))
+        }
+        HAS_RANGED_WEAPON => {
+            s.caster_weapons.is_empty() || s.caster_weapons.iter().any(|(sl, _)| matches!(sl, 2 | 4))
+        }
+        IN_RANGE => {
+            // The bounds are in tens of metres, as every distance in the
+            // ability records.
+            let Some(d) = s.distance else { return true };
+            let max = c.float(PARAM_MAX).map(|m| m * 10.0);
+            let min = c.float(PARAM_MIN).map(|m| m * 10.0);
+            max.is_none_or(|m| d <= m) && min.is_none_or(|m| d >= m)
+        }
+        RANDOM_CHANCE => {
+            let chance = c.float(PARAM_PERCENT_CHANCE).unwrap_or(100.0);
+            s.random * 100.0 < chance
+        }
+        ELSE => else_ok,
+        // An effect of the same ability applied earlier in this run counts;
+        // any other effect is taken to be absent.
+        HAS_EFFECT => c.tags.iter().any(|t| applied.contains(t)),
+        NOT_HAS_EFFECT => !c.tags.iter().any(|t| applied.contains(t)),
+        // A plain fight: no talents, enough resource, nobody immune, no
+        // companions, objects or party.
+        HAS_ABILITY => false,
+        HAS_SPECIFIED_RESOURCE_AMOUNT => true,
+        IMMUNE_BY_RESOLVE => false,
+        IS_COMPANION | IS_OBJECT | IS_PARTY_MEMBER => false,
+        IF_TOUGHNESS => true,
+        // Every other kind passes.
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cond(key: u64, kind: i64, negated: bool) -> Condition {
+        Condition {
+            key,
+            kind,
+            negated,
+            actor: Some(3),
+            label: String::new(),
+            ints: vec![],
+            floats: vec![],
+            tags: vec![],
+        }
+    }
+
+    fn range(key: u64, max: f32, min: f32) -> Condition {
+        Condition {
+            floats: vec![(PARAM_MAX, max), (PARAM_MIN, min)],
+            ..cond(key, kind::IN_RANGE, false)
+        }
+    }
+
+    fn play(s: &str) -> Action {
+        Action::Play(s.into())
+    }
+
+    fn sub(conditions: Vec<Condition>, actions: Vec<Action>) -> SubEffect {
+        SubEffect { conditions, actions, ..Default::default() }
+    }
+
+    fn names(p: &[Play]) -> Vec<&str> {
+        p.iter().map(|p| p.script.as_str()).collect()
+    }
+
+    /// The shape of Mortar Volley's tick effect: three distance bands joined
+    /// by `Else`, behind a guard that needs a calling effect.
+    fn mortar() -> EffectProgram {
+        let caller = Effect {
+            name: "caller".into(),
+            tags: vec![],
+            subs: vec![SubEffect {
+                triggers: vec![trigger::ON_TICK],
+                actions: vec![Action::Call { effect: 1, results: vec![] }],
+                ..Default::default()
+            }],
+        };
+        let tick = Effect {
+            name: "tick".into(),
+            tags: vec![],
+            subs: vec![
+                sub(vec![cond(1, kind::IF_CALLED_BY_EFFECT, false)], vec![]),
+                sub(vec![range(2, 10.0, 2.0)], vec![play("long")]),
+                sub(vec![range(3, 2.0, 1.0), cond(4, kind::ELSE, false)], vec![play("mid")]),
+                sub(vec![range(5, 1.0, 0.0), cond(6, kind::ELSE, false)], vec![play("short")]),
+            ],
+        };
+        EffectProgram { effects: vec![caller, tick] }
+    }
+
+    #[test]
+    fn distance_bands_pick_one_variant() {
+        let p = mortar();
+        for (d, want) in [(50.0, "long"), (15.0, "mid"), (5.0, "short")] {
+            let s = State { distance: Some(d), ..Default::default() };
+            assert_eq!(names(&p.plays(&s)), vec![want], "at {d} m");
+        }
+        // Run uncalled, the tick effect stops at its guard; only the call
+        // reaches it.
+        let s = State { distance: Some(5.0), ..Default::default() };
+        assert!(p.plays(&s).iter().all(|x| x.phase == Phase::Hit));
+        assert_eq!(p.every_play().len(), 3);
+    }
+
+    #[test]
+    fn postfix_logic_joins_with_or() {
+        // "has 10 resource, or (has the talent and has 9 resource)": the
+        // talent is missing, the first resource check passes.
+        let s = SubEffect {
+            conditions: vec![
+                cond(1, kind::HAS_SPECIFIED_RESOURCE_AMOUNT, false),
+                cond(2, kind::HAS_ABILITY, false),
+                cond(3, kind::HAS_SPECIFIED_RESOURCE_AMOUNT, false),
+            ],
+            logic: vec![
+                Logic::Condition(1),
+                Logic::Condition(2),
+                Logic::Condition(3),
+                Logic::And,
+                Logic::Or,
+            ],
+            actions: vec![play("x")],
+            ..Default::default()
+        };
+        assert!(passes(&s, &State::default(), false, true, &[]));
+        // Without the logic list the three are joined with AND and fail.
+        let plain = SubEffect { logic: vec![], ..s };
+        assert!(!passes(&plain, &State::default(), false, true, &[]));
+    }
+
+    #[test]
+    fn negated_guard_and_called_results() {
+        // Force Leap's shape: a hit calls the root effect (not immune) or
+        // the slow effect (immune); both play the debuff script.
+        let main = Effect {
+            name: "main".into(),
+            tags: vec![],
+            subs: vec![
+                sub(vec![cond(1, kind::HAS_EFFECT, false)], vec![play("instant")]),
+                sub(
+                    vec![cond(2, kind::ELSE, false)],
+                    vec![
+                        play("leap"),
+                        Action::Call { effect: 1, results: vec![63, 32, 1] },
+                        Action::Call { effect: 2, results: vec![63, 32, 1] },
+                    ],
+                ),
+            ],
+        };
+        let guard = |immune_negated: bool| {
+            sub(
+                vec![
+                    cond(1, kind::IF_CALLED_BY_EFFECT, false),
+                    cond(2, kind::IMMUNE_BY_RESOLVE, immune_negated),
+                ],
+                vec![],
+            )
+        };
+        let root = Effect {
+            name: "root".into(),
+            tags: vec![],
+            subs: vec![guard(true), sub(vec![], vec![play("debuff")])],
+        };
+        let slow = Effect {
+            name: "slow".into(),
+            tags: vec![],
+            subs: vec![guard(false), sub(vec![], vec![play("debuff")])],
+        };
+        let p = EffectProgram { effects: vec![main, root, slow] };
+        let got = p.plays(&State::default());
+        assert_eq!(names(&got), vec!["leap", "debuff"]);
+        assert_eq!(got[1].site.effect, 1);
+        assert_eq!(got[1].results, vec![63, 32, 1]);
+        assert!(got[0].results.is_empty());
+    }
+
+    #[test]
+    fn remove_triggers_play_at_the_end_and_procs_never() {
+        let e = Effect {
+            name: "channel".into(),
+            tags: vec![],
+            subs: vec![
+                SubEffect {
+                    triggers: vec![trigger::ON_PRE_REMOVE],
+                    actions: vec![play("end")],
+                    ..Default::default()
+                },
+                SubEffect {
+                    // On damage taken: a proc OpenHero's fights do not raise.
+                    triggers: vec![4],
+                    actions: vec![play("proc")],
+                    ..Default::default()
+                },
+            ],
+        };
+        let p = EffectProgram { effects: vec![e] };
+        let got = p.plays(&State::default());
+        assert_eq!(names(&got), vec!["end"]);
+        assert_eq!(got[0].phase, Phase::Remove);
+    }
+}

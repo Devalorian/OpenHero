@@ -22,6 +22,9 @@ const EPP_DETAILS: u64 = 0x4000_0002_f5e6_dc5c;
 const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
 const INT_PARAMS: u64 = 0x4000_0004_e251_d1d5;
 const FLOAT_PARAMS: u64 = 0x4000_0004_e251_d1d6;
+const COND_KIND: u64 = 0x4000_0004_e251_d1cd;
+const TRIGGERS: u64 = 0x4000_0004_e251_d1c3;
+const TRIGGER_NAME: u64 = 0x4000_0004_e251_d1ce;
 
 fn get<'a>(o: &'a [Field], id: u64) -> Option<&'a Value> {
     o.iter().find(|f| f.id == id).map(|f| &f.value)
@@ -56,6 +59,7 @@ fn main() {
     let mut params: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut where_: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let (mut subs_with_script, mut gated) = (0usize, 0usize);
+    let mut trig_count: BTreeMap<String, usize> = BTreeMap::new();
     for name in catalog.names_starting_with("abl.") {
         let Ok(fields) = catalog.fields_by_name(&install, &name) else { continue };
         let ab = fmt_swtor::gom::known::Ability::from_fields(&fields);
@@ -77,13 +81,26 @@ fn main() {
             let Some(Value::List(subs)) = get(&ef.fields, SUB_EFFECTS) else { continue };
             for (i, sub) in subs.iter().enumerate() {
                 let Value::Object(sub) = sub else { continue };
-                // The list key is the sub-effect's number, counted from 1 in
-                // the records seen so far; both 0- and 1-based are accepted.
-                let listed = list_keys.contains(&(i as i64)) || list_keys.contains(&(i as i64 + 1));
+                // The list key is the sub-effect's position, counted from 0.
+                let listed = list_keys.contains(&(i as i64));
                 if !plays_script(sub) && !listed {
                     continue;
                 }
                 subs_with_script += 1;
+                let triggers: Vec<i64> = match get(sub, TRIGGERS) {
+                    Some(Value::List(l)) => l
+                        .iter()
+                        .filter_map(|t| match t {
+                            Value::Object(o) => match get(o, TRIGGER_NAME) {
+                                Some(Value::Enum(x)) | Some(Value::Int(x)) => Some(*x),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => vec![],
+                };
+                *trig_count.entry(format!("{triggers:?}")).or_default() += 1;
                 let Some(Value::Map(conds)) = get(sub, COND_MAP) else { continue };
                 if !conds.is_empty() {
                     gated += 1;
@@ -100,6 +117,11 @@ fn main() {
                             .unwrap_or_else(|| "?".into()),
                         _ => "?".into(),
                     };
+                    let kind = match get(c, COND_KIND) {
+                        Some(Value::Enum(k)) | Some(Value::Int(k)) => *k,
+                        _ => 0,
+                    };
+                    let cname = format!("kind {kind:3} ({cname})");
                     *count.entry(cname.clone()).or_default() += 1;
                     let p = params.entry(cname.clone()).or_default();
                     for (label, fid) in [("b", BOOL_PARAMS), ("i", INT_PARAMS), ("f", FLOAT_PARAMS), ("s", STR_PARAMS)] {
@@ -116,6 +138,12 @@ fn main() {
         }
     }
     println!("{} effect records, {subs_with_script} sub-effects play a script, {gated} of them have conditions", seen.len());
+    println!("sub-effects that play a script, by trigger list:");
+    let mut t: Vec<_> = trig_count.into_iter().collect();
+    t.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, v) in &t {
+        println!("  {v:7}  {k}");
+    }
     let mut by: Vec<_> = count.into_iter().collect();
     by.sort_by(|a, b| b.1.cmp(&a.1));
     for (n, c) in by {
