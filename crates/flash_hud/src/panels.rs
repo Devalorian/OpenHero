@@ -227,6 +227,39 @@ pub fn build_tracked_quests_args(missions: &[MissionEntry]) -> Vec<Value> {
     args
 }
 
+/// The calls that bring `MissionTracker` from the missions it was last sent
+/// (`prev`) to `missions`, in order: `onRemoveTrackedQuests` with the ids
+/// of the missions that leave it (finished, abandoned or untracked), then
+/// `onUpdateTrackedQuests` with every tracked mission.
+///
+/// The tracker's update reads a mission it already holds back into the
+/// same entry (`MissionRenderer.parseTrackedMission` fills the entry it
+/// keeps by quest id, and the task list is rebuilt from the new lines), so
+/// a task done, a count going up or a new step all change the mission in
+/// place. A removal is only for a mission that leaves the tracker: removing
+/// one and sending it again in the same frame drops it from the list and
+/// has it rebuilt later, which can leave the old lines or no mission at all.
+pub fn tracker_calls(
+    prev: &[MissionEntry],
+    missions: &[MissionEntry],
+) -> Vec<(&'static str, Vec<Value>)> {
+    let mut calls = Vec::new();
+    let leaving: Vec<Value> = prev
+        .iter()
+        .filter(|old| old.is_tracked)
+        .filter(|old| !missions.iter().any(|m| m.id == old.id && m.is_tracked))
+        .map(|old| Value::Number(f64::from(old.id)))
+        .collect();
+    if !leaving.is_empty() {
+        calls.push(("onRemoveTrackedQuests", leaving));
+    }
+    let tracked = build_tracked_quests_args(missions);
+    if !tracked.is_empty() {
+        calls.push(("onUpdateTrackedQuests", tracked));
+    }
+    calls
+}
+
 /// Current area metadata for `HudWorldMap` (`getsDebugCurrentMapInfo` and `getsRequestMapBounds`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MapInfo {
@@ -412,6 +445,102 @@ mod tests {
         assert_eq!(args.len(), 13 + 5);
         assert_eq!(args[12], Value::Number(1.0), "one task left");
         assert_eq!(args[17], Value::String("Kill Flesh Raiders".into()));
+    }
+
+    #[test]
+    fn a_task_done_updates_the_tracked_mission_in_place_and_only_a_finished_one_leaves() {
+        let task = |text: &str, current, max| MissionTask {
+            text: text.into(),
+            current,
+            max,
+        };
+        let holograms = MissionEntry {
+            id: 9,
+            title: "The Path of a Jedi".into(),
+            is_tracked: true,
+            is_class_quest: true,
+            tasks: ["Northeast", "Northwest", "Southeast", "Southwest"]
+                .iter()
+                .map(|w| task(&format!("Recover the {w} Hologram"), 0, 1))
+                .collect(),
+            ..Default::default()
+        };
+        let raiders = MissionEntry {
+            id: 4,
+            title: "Attack of the Flesh Raiders".into(),
+            is_tracked: true,
+            tasks: vec![task("Kill Flesh Raiders", 2, 6)],
+            ..Default::default()
+        };
+        let lines = |args: &[Value]| -> Vec<String> {
+            args.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) if s.starts_with("Recover") || s.starts_with("Kill") => {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = vec![holograms.clone(), raiders.clone()];
+
+        // One hologram recovered: no removal, the mission comes back with the
+        // other three lines and the other mission stays.
+        let mut one = holograms.clone();
+        one.tasks[0].current = 1;
+        let calls = tracker_calls(&before, &[one.clone(), raiders.clone()]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "onUpdateTrackedQuests");
+        assert_eq!(calls[0].1[0], Value::Number(9.0));
+        assert_eq!(calls[0].1[12], Value::Number(3.0), "three tasks left");
+        assert_eq!(
+            lines(&calls[0].1),
+            [
+                "Recover the Northwest Hologram",
+                "Recover the Southeast Hologram",
+                "Recover the Southwest Hologram",
+                "Kill Flesh Raiders",
+            ]
+        );
+
+        // Three of four: the last line stays, the mission never leaves.
+        let mut three = one.clone();
+        three.tasks[1].current = 1;
+        three.tasks[3].current = 1;
+        let calls = tracker_calls(&[one.clone()], &[three.clone()]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(lines(&calls[0].1), ["Recover the Southeast Hologram"]);
+
+        // The step moves on: the next step's line, still no removal.
+        let mut next = three.clone();
+        next.tasks = vec![task("Report to Master Yuon Par", 0, 1)];
+        let calls = tracker_calls(&[three], &[next.clone()]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].1[17],
+            Value::String("Report to Master Yuon Par".into())
+        );
+
+        // A kill count goes up: the same line with the new count.
+        let mut kill = raiders.clone();
+        kill.tasks[0].current = 3;
+        let calls = tracker_calls(&[next.clone(), raiders], &[next.clone(), kill]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let k = calls[0].1.len() - 5;
+        assert_eq!(
+            &calls[0].1[k + 1..k + 3],
+            &[Value::Number(3.0), Value::Number(6.0)]
+        );
+
+        // Handed in: the mission leaves the tracker and nothing is sent back.
+        let calls = tracker_calls(&[next.clone()], &[]);
+        assert_eq!(calls, [("onRemoveTrackedQuests", vec![Value::Number(9.0)])]);
+
+        // Untracked from the log: it leaves too.
+        let mut untracked = next.clone();
+        untracked.is_tracked = false;
+        let calls = tracker_calls(&[next], &[untracked]);
+        assert_eq!(calls, [("onRemoveTrackedQuests", vec![Value::Number(9.0)])]);
     }
 
     #[test]

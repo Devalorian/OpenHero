@@ -1125,31 +1125,11 @@ impl FlashHud {
         if !updated.is_empty() {
             self.invoke("onUpdateQuests", updated);
         }
-        // The tracker keeps its own list: what was tracked and no longer is
-        // leaves it, and every tracked mission is sent whole again.
-        // A mission that moved to a new step or finished a task (other
-        // task lines) leaves it too and comes back with the lines it shows
-        // now, or the tracker keeps showing the old tasks.
-        let untracked: Vec<Value> = prev
-            .iter()
-            .filter(|old| old.is_tracked)
-            .filter(|old| {
-                !missions.iter().any(|m| {
-                    m.id == old.id
-                        && m.is_tracked
-                        && m.tracked_tasks()
-                            .map(|t| &t.text)
-                            .eq(old.tracked_tasks().map(|t| &t.text))
-                })
-            })
-            .map(|old| Value::Number(f64::from(old.id)))
-            .collect();
-        if !untracked.is_empty() {
-            self.invoke("onRemoveTrackedQuests", untracked);
-        }
-        let tracked = panels::build_tracked_quests_args(&missions);
-        if !tracked.is_empty() {
-            self.invoke("onUpdateTrackedQuests", tracked);
+        // The tracker keeps its own list: what leaves it is removed, and
+        // every tracked mission is sent whole again, which updates the
+        // lines of one it already shows.
+        for (name, args) in panels::tracker_calls(&prev, &missions) {
+            self.invoke(name, args);
         }
     }
 
