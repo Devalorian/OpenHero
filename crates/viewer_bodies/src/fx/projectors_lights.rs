@@ -1,5 +1,6 @@
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
+use fmt_swtor::fxspec::Curve;
 use swtor_world::fx::{ResolvedLight, ResolvedProjector};
 use viewer::state::{SharedInstall, Walk};
 
@@ -90,45 +91,39 @@ pub(super) fn spawn_projector_node(
     if !p.name.is_empty() {
         inst.events.push(FxEvent::Started(p.name.clone()));
     }
+    // A projector with `_fxProjectOnModelsInFxOnly` paints the effect's own
+    // models rather than the world, so the attach node's meshes take the
+    // projector's material. Force Barrier's shield is one of these.
+    if p.project_on_models_in_fx_only {
+        spawn_fx_model_projector(
+            commands,
+            inst,
+            p,
+            install,
+            cache,
+            decal_materials,
+            images,
+            places,
+            children,
+        );
+        return;
+    }
     // UVSPACE and character-only projectors paint rim/hit flashes and energy
     // shields onto character meshes. Render a Fresnel-modulated translucent
-    // decal shell around the target/caster torso with the projector's actual
-    // texture and scroll/tile UVs, paired with a subtle local rim PointLight.
-    if p.projection_shape.eq_ignore_ascii_case("UVSPACE") || !p.project_on_world {
-        let placed = super::place::spawn_placed(commands, inst, &p.name, &p.place, (), bodies, places);
+    // decal shell on the target/caster's own pieces with the projector's
+    // actual texture and scroll/tile UVs.
+    let character_only = p.project_on_characters
+        && !p.project_on_objects
+        && !p.project_on_heightmaps
+        && !p.project_on_models_in_fx_only;
+    if p.projection_shape.eq_ignore_ascii_case("UVSPACE") || character_only {
+        let _placed = super::place::spawn_placed(commands, inst, &p.name, &p.place, (), bodies, places);
         let body = match super::place::resolve_ref(inst, &p.place.attach, bodies) {
             Some(super::place::End::Object(b)) => Some(b),
             _ => None,
         };
         if let Some(body) = body {
             let c0 = p.color.sample(0.5);
-            let lumens = (900.0 * p.color_intensity).clamp(300.0, 2800.0);
-            let parent_ent = placed.entity;
-            let local_tf = Transform::IDENTITY;
-            let ent = commands
-                .spawn((
-                    PointLight {
-                        color: Color::srgb(c0[0].max(0.1), c0[1].max(0.1), c0[2].max(0.1)),
-                        intensity: lumens,
-                        range: 3.2,
-                        shadow_maps_enabled: false,
-                        ..default()
-                    },
-                    local_tf,
-                    FxNode,
-                    bevy::camera::visibility::RenderLayers::layer(2),
-                    FxPointLight {
-                        age: 0.0,
-                        delay: 0.0,
-                        duration: p.duration.clamp(0.12, 0.6),
-                        base_intensity: lumens,
-                        fade_in: p.fade_in.clone(),
-                        fade_out: p.fade_out.clone(),
-                    },
-                ))
-                .id();
-            try_add_child(commands, parent_ent, ent);
-            inst.owned.push(ent);
             let p_scrolling =
                 p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
             let (proj_use_hue, proj_hue0, proj_hue1, proj_hue2) = match p.hue_ramp.as_ref() {
@@ -146,13 +141,19 @@ pub(super) fn spawn_projector_node(
             if let Some(tex) =
                 cache.texture_projector(p.texture.as_deref(), None, p_scrolling, install, images)
             {
+                let (f_edge0, f_face0) = projector_fresnel(
+                    p.fresnel_edge.as_ref(),
+                    p.fresnel_facing.as_ref(),
+                    0.0,
+                    p.duration,
+                );
                 let shell_mat = decal_materials.add(ProjectorDecalMaterial {
                     base: StandardMaterial {
                         base_color: Color::srgba(
-                            c0[0].max(0.05),
-                            c0[1].max(0.05),
-                            c0[2].max(0.05),
-                            (c0[3] * 0.72).clamp(0.05, 0.90),
+                            c0[0].max(0.0),
+                            c0[1].max(0.0),
+                            c0[2].max(0.0),
+                            c0[3].clamp(0.0, 1.0),
                         ),
                         base_color_texture: Some(tex),
                         emissive: LinearRgba::BLACK,
@@ -167,10 +168,10 @@ pub(super) fn spawn_projector_node(
                         ..default()
                     },
                     extension: ProjectorDecalExt {
-                        fresnel_edge: 1.4,
-                        fresnel_facing: 0.25,
+                        fresnel_edge: f_edge0,
+                        fresnel_facing: f_face0,
                         is_additive: u32::from(p.additive),
-                        intensity: p.color_intensity.clamp(0.25, 2.5),
+                        intensity: p.color_intensity,
                         project_two_sided: 1,
                         box_falloff: 0,
                         use_hue_ramp: proj_use_hue,
@@ -187,6 +188,12 @@ pub(super) fn spawn_projector_node(
                         layer1_hue0: Vec4::ONE,
                         layer1_hue1: Vec4::ONE,
                         layer1_hue2: Vec4::ONE,
+                        fresnel1: Vec4::new(1.0, 1.0, 0.0, 0.0),
+                        angle0: angle_vec(p.falloff_angle_start, p.falloff_angle_stop),
+                        angle1: angle_vec(
+                            p.layer1.as_ref().map(|l| l.falloff_angle_start).unwrap_or(0.0),
+                            p.layer1.as_ref().map(|l| l.falloff_angle_stop).unwrap_or(0.0),
+                        ),
                         layer1_texture: None,
                     },
                 });
@@ -220,6 +227,15 @@ pub(super) fn spawn_projector_node(
                     ))
                     .id();
                 inst.owned.push(controller_ent);
+                commands.entity(controller_ent).insert(FxProjectorFresnel {
+                    age: 0.0,
+                    duration: shell_dur,
+                    edge0: p.fresnel_edge.clone(),
+                    facing0: p.fresnel_facing.clone(),
+                    edge1: p.layer1.as_ref().and_then(|l| l.fresnel_edge.clone()),
+                    facing1: p.layer1.as_ref().and_then(|l| l.fresnel_facing.clone()),
+                    material: shell_mat.clone(),
+                });
                 commands.queue(move |world: &mut World| {
                     if world.get_entity(controller_ent).is_err() {
                         return;
@@ -302,21 +318,24 @@ pub(super) fn spawn_projector_node(
     {
         c0 = [c0[0] * rgb[0], c0[1] * rgb[1], c0[2] * rgb[2], c0[3]];
     }
-    let proj_normal = (body_rot * Vec3::Y).normalize_or_zero();
-    let angle_deg = proj_normal
-        .dot(Vec3::Y)
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees();
-    let angle_falloff = if p.falloff_angle_stop > p.falloff_angle_start + 0.5
-        && angle_deg > p.falloff_angle_start
-    {
-        (1.0 - (angle_deg - p.falloff_angle_start) / (p.falloff_angle_stop - p.falloff_angle_start))
-            .clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let ci = p.color_intensity * angle_falloff;
+    let (f_edge0, f_face0) = projector_fresnel(
+        p.fresnel_edge.as_ref(),
+        p.fresnel_facing.as_ref(),
+        0.0,
+        p.duration,
+    );
+    let (l1_edge, l1_face) = p
+        .layer1
+        .as_ref()
+        .map(|l| {
+            projector_fresnel(
+                l.fresnel_edge.as_ref(),
+                l.fresnel_facing.as_ref(),
+                0.0,
+                p.duration,
+            )
+        })
+        .unwrap_or((1.0, 1.0));
     let (l0_use_hue, l0_h0, l0_h1, l0_h2) = match p.hue_ramp.as_ref() {
         Some(ramp) => {
             let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
@@ -346,12 +365,12 @@ pub(super) fn spawn_projector_node(
         Vec3::new(pos.x, ground_y + 0.04, pos.z)
     };
     let base_rot = body_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let base_scale = Vec3::new(
-        p.scale[0].clamp(0.3, 12.0),
-        p.scale[1].clamp(0.3, 12.0),
-        1.0,
+    let base_scale = Vec3::new(p.scale[0].max(0.01), p.scale[1].max(0.01), 1.0);
+    let proj_volume_scale = Vec3::new(
+        base_scale.x * 0.5,
+        base_scale.y * 0.5,
+        p.scale[2].abs().max(0.01),
     );
-    let proj_volume_scale = Vec3::new(base_scale.x * 0.5, base_scale.y * 0.5, 2.0);
     let world_to_proj = Transform::from_translation(base_pos)
         .with_rotation(base_rot)
         .with_scale(proj_volume_scale)
@@ -359,7 +378,12 @@ pub(super) fn spawn_projector_node(
         .inverse();
     let mat = decal_materials.add(ProjectorDecalMaterial {
         base: StandardMaterial {
-            base_color: Color::srgba(c0[0] * ci, c0[1] * ci, c0[2] * ci, c0[3]),
+            base_color: Color::srgba(
+                c0[0] * p.color_intensity,
+                c0[1] * p.color_intensity,
+                c0[2] * p.color_intensity,
+                c0[3],
+            ),
             base_color_texture: Some(tex),
             emissive: LinearRgba::BLACK,
             unlit: true,
@@ -376,8 +400,8 @@ pub(super) fn spawn_projector_node(
             ..default()
         },
         extension: ProjectorDecalExt {
-            fresnel_edge: 1.0,
-            fresnel_facing: 1.0,
+            fresnel_edge: f_edge0,
+            fresnel_facing: f_face0,
             is_additive: u32::from(p.additive),
             intensity: 1.0,
             project_two_sided: u32::from(p.project_two_sided),
@@ -400,6 +424,12 @@ pub(super) fn spawn_projector_node(
             layer1_hue0: Vec4::ONE,
             layer1_hue1: Vec4::ONE,
             layer1_hue2: Vec4::ONE,
+            fresnel1: Vec4::new(l1_edge, l1_face, 0.0, 0.0),
+            angle0: angle_vec(p.falloff_angle_start, p.falloff_angle_stop),
+            angle1: angle_vec(
+                p.layer1.as_ref().map(|l| l.falloff_angle_start).unwrap_or(0.0),
+                p.layer1.as_ref().map(|l| l.falloff_angle_stop).unwrap_or(0.0),
+            ),
             layer1_texture: None,
         },
     });
@@ -481,6 +511,15 @@ pub(super) fn spawn_projector_node(
         try_add_child(commands, parent, ent);
     }
     inst.owned.push(ent);
+    commands.entity(ent).insert(FxProjectorFresnel {
+        age: 0.0,
+        duration: p.duration,
+        edge0: p.fresnel_edge.clone(),
+        facing0: p.fresnel_facing.clone(),
+        edge1: p.layer1.as_ref().and_then(|l| l.fresnel_edge.clone()),
+        facing1: p.layer1.as_ref().and_then(|l| l.fresnel_facing.clone()),
+        material: mat.clone(),
+    });
     if let Some(tr) = &p.transformer {
         inst.transformers.push(ActiveTransformer {
             entity: if is_attached_volume { placed.entity } else { ent },
@@ -633,6 +672,9 @@ pub(super) fn spawn_projector_node(
                 layer1_hue0: Vec4::ONE,
                 layer1_hue1: Vec4::ONE,
                 layer1_hue2: Vec4::ONE,
+                fresnel1: Vec4::new(1.0, 1.0, 0.0, 0.0),
+                angle0: angle_vec(l1.falloff_angle_start, l1.falloff_angle_stop),
+                angle1: angle_vec(l1.falloff_angle_start, l1.falloff_angle_stop),
                 layer1_texture: None,
             },
         });
@@ -692,6 +734,204 @@ pub(super) fn spawn_projector_node(
             .id();
         inst.owned.push(ent1);
     }
+}
+
+/// Samples a projector's `_fxFresnelEdge` and `_fxFresnelFacing` curves.
+fn projector_fresnel(
+    edge: Option<&Curve<f32>>,
+    facing: Option<&Curve<f32>>,
+    age: f32,
+    duration: f32,
+) -> (f32, f32) {
+    let e = edge.map(|c| c.sample_at(age, duration)).unwrap_or(1.0);
+    let f = facing.map(|c| c.sample_at(age, duration)).unwrap_or(1.0);
+    (e, f)
+}
+
+/// The angle falloff as `(on, cos(start), cos(stop), 0)`.
+///
+/// The client takes the cosine of both authored angles and ramps between them
+/// on the surface normal in projector space. A surface facing the projector
+/// inside the start angle keeps full strength, and one past the stop angle
+/// gets nothing. Equal angles mean no falloff.
+fn angle_vec(start: f32, stop: f32) -> Vec4 {
+    if (stop - start).abs() < 0.5 {
+        return Vec4::new(0.0, 0.0, 0.0, 0.0);
+    }
+    Vec4::new(
+        1.0,
+        start.clamp(0.0, 180.0).to_radians().cos(),
+        stop.clamp(0.0, 180.0).to_radians().cos(),
+        0.0,
+    )
+}
+
+/// Paints a `_fxProjectOnModelsInFxOnly` projector onto the effect's own
+/// models: every mesh under the attach node takes a copy of the projector's
+/// material, clipped by the projector's box.
+///
+/// The client gathers these models from the effect node's own model list. The
+/// attach node's children hold the same meshes in OpenHero, so walking them
+/// gives the same set. This is an inference: the client's gathering function
+/// was not read end to end.
+#[allow(clippy::too_many_arguments)]
+fn spawn_fx_model_projector(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    p: &ResolvedProjector,
+    install: Option<&SharedInstall>,
+    cache: &mut FxTextureCache,
+    decal_materials: &mut Assets<ProjectorDecalMaterial>,
+    images: &mut Assets<Image>,
+    places: &Query<&GlobalTransform>,
+    children: &Query<&Children>,
+) {
+    let Some(att) = p
+        .attach_to_node
+        .as_deref()
+        .map(|n| n.to_ascii_lowercase())
+        .and_then(|n| inst.nodes.get(&n).copied())
+    else {
+        return;
+    };
+    let scrolling =
+        p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
+    let Some(tex) = cache.texture_projector(p.texture.as_deref(), None, scrolling, install, images)
+    else {
+        return;
+    };
+    let world = super::place::world_of(inst, att, places);
+    let (_, rot, pos) = world.to_scale_rotation_translation();
+    let c0 = p.color.sample(0.0);
+    let (f_edge0, f_face0) = projector_fresnel(
+        p.fresnel_edge.as_ref(),
+        p.fresnel_facing.as_ref(),
+        0.0,
+        p.duration,
+    );
+    let scale = Vec3::new(
+        p.scale[0].abs().max(0.01),
+        p.scale[1].abs().max(0.01),
+        p.scale[2].abs().max(0.01),
+    );
+    let world_to_proj = Transform::from_translation(pos)
+        .with_rotation(rot)
+        .with_scale(scale)
+        .to_matrix()
+        .inverse();
+    let mat = decal_materials.add(ProjectorDecalMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgba(
+                c0[0] * p.color_intensity,
+                c0[1] * p.color_intensity,
+                c0[2] * p.color_intensity,
+                c0[3],
+            ),
+            base_color_texture: Some(tex),
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: if p.additive {
+                AlphaMode::Add
+            } else {
+                AlphaMode::Blend
+            },
+            cull_mode: if p.project_two_sided {
+                None
+            } else {
+                Some(bevy::render::render_resource::Face::Back)
+            },
+            depth_bias: 0.02,
+            ..default()
+        },
+        extension: ProjectorDecalExt {
+            fresnel_edge: f_edge0,
+            fresnel_facing: f_face0,
+            is_additive: u32::from(p.additive),
+            intensity: 1.0,
+            project_two_sided: u32::from(p.project_two_sided),
+            box_falloff: 2,
+            use_hue_ramp: 0,
+            has_layer1: 0,
+            hue0: Vec4::new(0.0, 0.0, 0.0, 0.0),
+            hue1: Vec4::new(0.5, 0.5, 0.5, 0.5),
+            hue2: Vec4::ONE,
+            world_to_proj,
+            layer1_blend_mode: 0,
+            layer1_use_hue_ramp: 0,
+            layer1_intensity: 1.0,
+            layer1_uv_scale_offset: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            layer1_color: Vec4::ONE,
+            layer1_hue0: Vec4::ONE,
+            layer1_hue1: Vec4::ONE,
+            layer1_hue2: Vec4::ONE,
+            fresnel1: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            angle0: angle_vec(p.falloff_angle_start, p.falloff_angle_stop),
+            angle1: angle_vec(
+                p.layer1.as_ref().map(|l| l.falloff_angle_start).unwrap_or(0.0),
+                p.layer1.as_ref().map(|l| l.falloff_angle_stop).unwrap_or(0.0),
+            ),
+            layer1_texture: None,
+        },
+    });
+    let controller = commands
+        .spawn((
+            FxNode,
+            FxDecalShell {
+                age: 0.0,
+                duration: p.duration,
+                u_scroll: p.u_scroll,
+                v_scroll: p.v_scroll,
+                u_tile: p.u_tile,
+                v_tile: p.v_tile,
+                base_intensity: 1.0,
+                fade_in: p.fade_in.clone(),
+                fade_out: p.fade_out.clone(),
+                material: mat.clone(),
+                overlays: Vec::new(),
+            },
+            FxProjectorFresnel {
+                age: 0.0,
+                duration: p.duration,
+                edge0: p.fresnel_edge.clone(),
+                facing0: p.fresnel_facing.clone(),
+                edge1: None,
+                facing1: None,
+                material: mat.clone(),
+            },
+        ))
+        .id();
+    inst.owned.push(controller);
+    let targets: Vec<Entity> = children.iter_descendants(att).collect();
+    commands.queue(move |world: &mut World| {
+        let mut spawned = Vec::new();
+        for e in targets {
+            let Some(mesh) = world.get::<Mesh3d>(e).cloned() else {
+                continue;
+            };
+            let tf = world.get::<Transform>(e).copied().unwrap_or(Transform::IDENTITY);
+            let parent = world.get::<ChildOf>(e).map(|c| c.parent());
+            let overlay = world
+                .spawn((
+                    mesh,
+                    MeshMaterial3d(mat.clone()),
+                    tf,
+                    NotShadowCaster,
+                    FxNode,
+                    bevy::camera::visibility::RenderLayers::from_layers(&[0, 2]),
+                    FxDecalOverlay(controller),
+                ))
+                .id();
+            if let Some(parent) = parent
+                && let Ok(mut pm) = world.get_entity_mut(parent)
+            {
+                pm.add_child(overlay);
+            }
+            spawned.push(overlay);
+        }
+        if let Some(mut shell) = world.get_mut::<FxDecalShell>(controller) {
+            shell.overlays = spawned;
+        }
+    });
 }
 
 pub(super) fn spawn_light_node(

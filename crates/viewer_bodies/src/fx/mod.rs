@@ -32,8 +32,9 @@ pub use lightning::sync_stealth_and_interact_vfx;
 pub use materials::{
     FxDecalOverlay, FxDecalShell, FxProjectorLayer1Scroll, FxTextureCache,
     IgnoreExternalProjectors, ProjectorDecalExt, ProjectorDecalMaterial, ProjectorDecalUniform,
-    ProjectorSurfaceMask, SoftParticleExt, SoftParticleMaterial, SoftParticleUniform,
-    bloom_hdr_weight, pack_bloom_material_params, step_decal_shells,
+    FxProjectorFresnel, ProjectorSurfaceMask, SoftParticleExt, SoftParticleMaterial,
+    SoftParticleUniform, bloom_hdr_weight, pack_bloom_material_params, step_decal_shells,
+    step_projector_fresnel,
 };
 pub use particles::{FxBeam, FxNode, FxPointLight, FxTimedMesh};
 pub use registry::{

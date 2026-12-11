@@ -881,6 +881,10 @@ pub struct ResolvedProjectorLayer {
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
     pub use_external_hue: bool,
+    /// `_fxFresnelEdge_layer1`, the value at grazing angles.
+    pub fresnel_edge: Option<Curve<f32>>,
+    /// `_fxFresnelFacing_layer1`, the value where the surface faces the projector.
+    pub fresnel_facing: Option<Curve<f32>>,
     pub falloff_angle_start: f32,
     pub falloff_angle_stop: f32,
     pub animated_position: Option<Curve<[f32; 3]>>,
@@ -911,8 +915,18 @@ pub struct ResolvedProjector {
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
     pub use_external_hue: bool,
+    /// `_fxFresnelEdge`, the layer 0 value at grazing angles.
+    pub fresnel_edge: Option<Curve<f32>>,
+    /// `_fxFresnelFacing`, the layer 0 value where the surface faces the projector.
+    pub fresnel_facing: Option<Curve<f32>>,
     pub falloff_angle_start: f32,
     pub falloff_angle_stop: f32,
+    /// `_fxProjectOnModelsInFxOnly`: paint the effect's own models, not the world.
+    pub project_on_models_in_fx_only: bool,
+    /// `_fxProjectOnCharacters`.
+    pub project_on_characters: bool,
+    pub project_on_objects: bool,
+    pub project_on_heightmaps: bool,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
     pub attach_to_node: Option<String>,
@@ -3824,20 +3838,11 @@ where
             .color
             .clone()
             .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
-        let fresnel_boost = p
-            .fresnel_edge
-            .as_ref()
-            .map(|c| c.sample(0.5))
-            .zip(p.fresnel_facing.as_ref().map(|c| c.sample(0.5)))
-            .map(|(e, f)| ((e.abs() + f.abs()) * 0.5).clamp(0.25, 3.0))
-            .unwrap_or(1.0);
-        let color_intensity = (p
+        let color_intensity = p
             .color_intensity
             .as_ref()
             .map(|c| c.sample(0.5).clamp(0.1, 8.0))
-            .unwrap_or(1.0)
-            * fresnel_boost)
-            .clamp(0.1, 8.0);
+            .unwrap_or(1.0);
         let transformer = find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
             place: Placement::from_node(&p.placement, false),
@@ -3848,8 +3853,14 @@ where
             hue_ramp: p.hue_ramp.clone(),
             use_hueing: p.use_hueing,
             use_external_hue: p.use_external_hue,
+            fresnel_edge: p.fresnel_edge.clone(),
+            fresnel_facing: p.fresnel_facing.clone(),
             falloff_angle_start: p.falloff_angle_start,
             falloff_angle_stop: p.falloff_angle_stop,
+            project_on_models_in_fx_only: p.project_on_models_in_fx_only,
+            project_on_characters: p.project_on_characters,
+            project_on_objects: p.project_on_objects,
+            project_on_heightmaps: p.project_on_heightmaps,
             attach_target,
             attach_bone,
             attach_to_node: internal_attach_node(&p.attach_to),
@@ -3921,6 +3932,8 @@ where
                     hue_ramp: l1.hue_ramp.clone(),
                     use_hueing: l1.use_hueing,
                     use_external_hue: l1.use_external_hue,
+                    fresnel_edge: l1.fresnel_edge.clone(),
+                    fresnel_facing: l1.fresnel_facing.clone(),
                     falloff_angle_start: l1.falloff_angle_start,
                     falloff_angle_stop: l1.falloff_angle_stop,
                     animated_position: l1.animated_position.as_ref().map(|c| Curve {

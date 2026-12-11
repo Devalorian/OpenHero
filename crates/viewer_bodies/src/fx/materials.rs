@@ -1,12 +1,18 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{
+    ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+    MeshPipelineKey,
+};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat,
+    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Extent3d,
+    RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension,
+    TextureFormat,
 };
-use bevy::shader::ShaderRef;
+use bevy::shader::{ShaderDefVal, ShaderRef};
 use fmt_swtor::fxspec::Curve;
 use viewer::state::SharedInstall;
 
@@ -464,6 +470,12 @@ pub struct ProjectorDecalUniform {
     pub layer1_hue0: Vec4,
     pub layer1_hue1: Vec4,
     pub layer1_hue2: Vec4,
+    /// Layer 1 `(fresnel_edge, fresnel_facing, cos(start angle), cos(stop angle))`.
+    pub fresnel1: Vec4,
+    /// Layer 0 `(angle term on, cos(start), cos(stop), 0)`.
+    pub angle0: Vec4,
+    /// Layer 1 `(angle term on, cos(start), cos(stop), 0)`.
+    pub angle1: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -489,6 +501,9 @@ pub struct ProjectorDecalExt {
     pub layer1_hue0: Vec4,
     pub layer1_hue1: Vec4,
     pub layer1_hue2: Vec4,
+    pub fresnel1: Vec4,
+    pub angle0: Vec4,
+    pub angle1: Vec4,
     #[texture(102)]
     #[sampler(103)]
     pub layer1_texture: Option<Handle<Image>>,
@@ -518,6 +533,9 @@ impl From<&ProjectorDecalExt> for ProjectorDecalUniform {
             layer1_hue0: ext.layer1_hue0,
             layer1_hue1: ext.layer1_hue1,
             layer1_hue2: ext.layer1_hue2,
+            fresnel1: ext.fresnel1,
+            angle0: ext.angle0,
+            angle1: ext.angle1,
         }
     }
 }
@@ -526,6 +544,59 @@ impl MaterialExtension for ProjectorDecalExt {
     fn fragment_shader() -> ShaderRef {
         "embedded://viewer_bodies/projector_decal.wgsl".into()
     }
+
+    /// Replaces Bevy's additive blend state with the one the client uses.
+    ///
+    /// The client draws an additive projector with a source factor of one and
+    /// a destination factor of one, so the projection adds its colour to the
+    /// scene. Bevy has no alpha mode for that pair: `AlphaMode::Add` draws with
+    /// a source factor of one and a destination factor of one minus source
+    /// alpha, and multiplies the colour by the shader alpha first. The
+    /// projector material still asks for `AlphaMode::Add` so that Bevy sorts
+    /// and draws it in the transparent pass, and the blend state and the
+    /// premultiply are replaced here.
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if !key
+            .mesh_key
+            .contains(MeshPipelineKey::BLEND_PREMULTIPLIED_ALPHA)
+        {
+            return Ok(());
+        }
+        let add = BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        };
+        descriptor.vertex.shader_defs.retain(|def| !is_premultiply_def(def));
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            fragment.shader_defs.retain(|def| !is_premultiply_def(def));
+            if let Some(Some(target)) = fragment.targets.first_mut() {
+                target.blend = Some(BlendState {
+                    color: add,
+                    alpha: add,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a shader definition belongs to Bevy's premultiplied-alpha path.
+///
+/// `BLEND_PREMULTIPLIED_ALPHA` makes the post-lighting step multiply the
+/// colour by the alpha and then write an alpha of zero. A source factor of
+/// one must not carry that, so both definitions are dropped for the projector.
+fn is_premultiply_def(def: &ShaderDefVal) -> bool {
+    matches!(
+        def,
+        ShaderDefVal::Bool(name, true)
+            if name == "PREMULTIPLY_ALPHA" || name == "BLEND_PREMULTIPLIED_ALPHA"
+    )
 }
 
 /// Active Fresnel character-decal shell controller from a `UVSPACE` or character-only projector.
@@ -612,6 +683,48 @@ pub fn step_decal_shells(
                     Vec2::new(shell.u_scroll * shell.age, shell.v_scroll * shell.age),
                 );
             }
+        }
+    }
+}
+
+/// The fresnel curves of a live projector, sampled every frame at its age.
+///
+/// The client evaluates `_fxFresnelFacing` and `_fxFresnelEdge` per frame with
+/// the same clock as every other curve, so a shield whose curves ramp up gets
+/// brighter over its life instead of keeping its first value.
+#[derive(Component)]
+pub struct FxProjectorFresnel {
+    pub(super) age: f32,
+    pub(super) duration: f32,
+    pub(super) edge0: Option<Curve<f32>>,
+    pub(super) facing0: Option<Curve<f32>>,
+    pub(super) edge1: Option<Curve<f32>>,
+    pub(super) facing1: Option<Curve<f32>>,
+    pub(super) material: Handle<ProjectorDecalMaterial>,
+}
+
+fn fresnel_at(c: Option<&Curve<f32>>, age: f32, duration: f32) -> f32 {
+    c.map(|c| c.sample_at(age, duration)).unwrap_or(1.0)
+}
+
+/// Advances every projector's fresnel curves and writes them into its material.
+pub fn step_projector_fresnel(
+    time: Res<Time>,
+    mut decal_materials: ResMut<Assets<ProjectorDecalMaterial>>,
+    mut fresnels: Query<&mut FxProjectorFresnel>,
+) {
+    let dt = time.delta_secs();
+    for mut f in &mut fresnels {
+        f.age += dt;
+        let edge0 = fresnel_at(f.edge0.as_ref(), f.age, f.duration);
+        let face0 = fresnel_at(f.facing0.as_ref(), f.age, f.duration);
+        let edge1 = fresnel_at(f.edge1.as_ref(), f.age, f.duration);
+        let face1 = fresnel_at(f.facing1.as_ref(), f.age, f.duration);
+        if let Some(mut mat) = decal_materials.get_mut(&f.material) {
+            mat.extension.fresnel_edge = edge0;
+            mat.extension.fresnel_facing = face0;
+            mat.extension.fresnel1.x = edge1;
+            mat.extension.fresnel1.y = face1;
         }
     }
 }

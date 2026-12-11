@@ -112,6 +112,7 @@ impl Plugin for BodiesPlugin {
                     fx::step_fx,
                     fx::step_particle_systems,
                     fx::step_decal_shells,
+                    fx::step_projector_fresnel,
                     accum_trails::sync_post_accum_blend,
                 )
                     .chain()

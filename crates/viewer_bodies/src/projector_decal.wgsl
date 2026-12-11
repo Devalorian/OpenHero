@@ -1,16 +1,47 @@
 // Character / UVSPACE, planar, cylindrical, and 3D volume projector decal shader for OpenHero FX.
 //
+// The client's projection effects weight each layer on its own:
+//
+//   layer.rgb = texture * colour * saturate(dot(n, v) * (facing - edge) + edge)
+//                        * box * angle
+//
+// `dot(n, v)` is the signed dot in projector space, so a surface turned away
+// from the projector goes to `edge` and one facing it goes to `facing`. `box`
+// feathers the last quarter of the projector volume, and `angle` ramps on the
+// surface normal's angle to the projector axis.
+//
+// The client combines the two layers in three ways, and each carries its own
+// discard test:
+//
+//   ADD         out   = layer0 + layer1
+//               clip  = luminance(out) < 1/128
+//   ALPHABLEND  a1    = alpha1 * weight1
+//               out   = layer0 * (1 - a1) + layer1 * a1
+//               out.a = alpha0 * (1 - a1) + a1
+//               clip  = out.a < 1/128
+//   MULT        out   = layer0 * layer1
+//               clip  = out.a < 1/128
+//
+// `layerN` already carries its own geometric weight. The layer alpha carries
+// that weight but not the layer intensity, because the client keeps its
+// intensity in the layer colour.
+//
+// The draw's blend state is a separate setting. An additive projector draws
+// with a source factor of one and a destination factor of one, so the shader
+// alpha does not scale its colour. An alpha-blend projector draws with source
+// alpha and inverse source alpha. The material's `specialize` sets the first
+// pair, because Bevy's own additive mode multiplies the colour by the alpha
+// and feathers the scene away by it instead.
+//
 // Supports:
-// - Fresnel rim-vs-facing intensity modulation and optional two-sided normal test
+// - Per-layer fresnel and angle weights (`Projection_StaticCube_Planar_ADD`)
 // - Smooth outer-25% edge falloff:
-//   - `box_falloff == 1u`: 2D UV planar bounds (`saturate(abs(local_xy) * -4.0 + 4.0)`)
-//   - `box_falloff == 2u`: 3D inverse-projection box (`world_to_proj * world_pos`,
-//     feathering X, Y, Z with `saturate(abs(local_xyz) * -4.0 + 4.0)`)
-//   - `box_falloff == 3u`: 3D cylindrical volume (`Projection_Cylinder`, feathering
-//     radial XZ distance and Y height over the outer 25% of the cylinder)
-// - Optional 3-stop GPU hue ramp using (0.33, 0.34, 0.33) luminance weights
-// - Single-pass dual-layer compositing (`Projection_Dual_Planar_ADD`, `ALPHABLEND`, `MULT`)
-// - Luminance / alpha discard threshold (1/128 = 0.0078125)
+//   - `box_falloff == 1u`: 2D UV planar bounds
+//   - `box_falloff == 2u`: 3D inverse-projection box
+//   - `box_falloff == 3u`: 3D cylindrical volume
+// - Optional 3-stop GPU hue ramp
+// - Dual-layer compositing (`Projection_Dual_Planar_ADD`, `ALPHABLEND`, `MULT`)
+// - Luminance / alpha discard threshold (1/128)
 
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
@@ -41,6 +72,9 @@ struct ProjectorDecalUniform {
     layer1_hue0: vec4<f32>,
     layer1_hue1: vec4<f32>,
     layer1_hue2: vec4<f32>,
+    fresnel1: vec4<f32>,
+    angle0: vec4<f32>,
+    angle1: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(101)
@@ -62,6 +96,22 @@ fn eval_hue_3stop(rgb: vec3<f32>, h0: vec4<f32>, h1: vec4<f32>, h2: vec4<f32>) -
     return mix(low, h2.rgb, t1);
 }
 
+/// Feather over the outer quarter of the projector volume.
+fn box_term(local: vec3<f32>) -> f32 {
+    let e = clamp(abs(local) * -4.0 + vec3<f32>(4.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    return e.x * e.y * e.z;
+}
+
+/// `angle = (on, cos(start), cos(stop), 0)`; `nz` is the surface normal along
+/// the projector axis, absolute when the projector is two-sided.
+fn angle_term(angle: vec4<f32>, nz: f32) -> f32 {
+    let span = angle.y - angle.z;
+    if angle.x == 0.0 || abs(span) < 0.0001 {
+        return 1.0;
+    }
+    return clamp((nz - angle.z) / span, 0.0, 1.0);
+}
+
 @fragment
 fn fragment(
     vertex_output: VertexOutput,
@@ -71,15 +121,46 @@ fn fragment(
     var out: FragmentOutput;
     out.color = pbr_input.material.base_color;
 
-    if proj_ext.use_hue_ramp != 0u {
-        out.color = vec4<f32>(
-            eval_hue_3stop(out.color.rgb, proj_ext.hue0, proj_ext.hue1, proj_ext.hue2),
-            out.color.a,
-        );
+    let n = normalize(vertex_output.world_normal);
+    let v = normalize(view.world_position - vertex_output.world_position.xyz);
+    let ndv = dot(n, v);
+
+    // Surface normal along the projector axis, absolute when two-sided.
+    let n_proj = (proj_ext.world_to_proj * vec4<f32>(n, 0.0)).xyz;
+    let nz = select(n_proj.z, abs(n_proj.z), proj_ext.project_two_sided != 0u);
+
+    // Volume feather, and the planar form measured in sprite UVs.
+    var box = 1.0;
+    if proj_ext.box_falloff == 1u {
+        let local_xy = vertex_output.uv * 2.0 - vec2<f32>(1.0, 1.0);
+        let edge = clamp(abs(local_xy) * -4.0 + vec2<f32>(4.0), vec2<f32>(0.0), vec2<f32>(1.0));
+        box = edge.x * edge.y;
+    } else if proj_ext.box_falloff == 2u {
+        let local = (proj_ext.world_to_proj * vec4<f32>(vertex_output.world_position.xyz, 1.0)).xyz;
+        box = box_term(local);
+    } else if proj_ext.box_falloff == 3u {
+        let local = (proj_ext.world_to_proj * vec4<f32>(vertex_output.world_position.xyz, 1.0)).xyz;
+        let radial = length(local.xz);
+        let edge_r = clamp((1.0 - radial) * 4.0, 0.0, 1.0);
+        let edge_y = clamp((1.0 - abs(local.y)) * 4.0, 0.0, 1.0);
+        box = edge_r * edge_y;
     }
 
+    // Layer 0.
+    let fres0 = clamp(ndv * (proj_ext.fresnel_facing - proj_ext.fresnel_edge) + proj_ext.fresnel_edge, 0.0, 1.0);
+    var layer0 = out.color.rgb;
+    if proj_ext.use_hue_ramp != 0u {
+        layer0 = eval_hue_3stop(layer0, proj_ext.hue0, proj_ext.hue1, proj_ext.hue2);
+    }
+    let weight0 = fres0 * box * angle_term(proj_ext.angle0, nz) * proj_ext.intensity;
+    layer0 = layer0 * weight0;
+
+    // Layer 1.
+    var layer1 = vec3<f32>(0.0);
+    var layer1_alpha = 0.0;
     if proj_ext.has_layer1 != 0u {
-        let uv1 = vertex_output.uv * proj_ext.layer1_uv_scale_offset.xy + proj_ext.layer1_uv_scale_offset.zw;
+        let uv1 = vertex_output.uv * proj_ext.layer1_uv_scale_offset.xy
+            + proj_ext.layer1_uv_scale_offset.zw;
         var s1 = textureSample(layer1_tex, layer1_sampler, uv1);
         if proj_ext.layer1_use_hue_ramp != 0u {
             s1 = vec4<f32>(
@@ -87,59 +168,46 @@ fn fragment(
                 s1.a,
             );
         }
-        s1 = vec4<f32>(s1.rgb * proj_ext.layer1_color.rgb * proj_ext.layer1_intensity, s1.a * proj_ext.layer1_color.a);
+        let fres1 = clamp(ndv * (proj_ext.fresnel1.y - proj_ext.fresnel1.x) + proj_ext.fresnel1.x, 0.0, 1.0);
+        let geom1 = fres1 * box * angle_term(proj_ext.angle1, nz);
+        layer1 = s1.rgb * proj_ext.layer1_color.rgb * geom1 * proj_ext.layer1_intensity;
+        layer1_alpha = s1.a * proj_ext.layer1_color.a * geom1;
+    }
+
+    // The three client permutations differ only in this step and in the
+    // discard test below it.
+    var clip_on_luma = false;
+    if proj_ext.has_layer1 != 0u {
         if proj_ext.layer1_blend_mode == 0u {
-            // ADD
-            out.color = vec4<f32>(out.color.rgb + s1.rgb * s1.a, max(out.color.a, s1.a));
+            // ADD: the two weighted layers sum, and the output is clipped by
+            // luminance rather than alpha.
+            out.color = vec4<f32>(layer0 + layer1, max(out.color.a, layer1_alpha));
+            clip_on_luma = true;
         } else if proj_ext.layer1_blend_mode == 1u {
-            // ALPHABLEND
-            out.color = vec4<f32>(mix(out.color.rgb, s1.rgb, s1.a), max(out.color.a, s1.a));
+            // ALPHABLEND: layer 1 goes over the weighted layer 0 by its
+            // weighted alpha, in colour and in alpha.
+            out.color = vec4<f32>(
+                mix(layer0, layer1, layer1_alpha),
+                mix(out.color.a, 1.0, layer1_alpha),
+            );
         } else {
-            // MULT
-            out.color = vec4<f32>(out.color.rgb * s1.rgb, out.color.a * s1.a);
+            // MULT: the two weighted layers multiply, alpha included, so the
+            // layer stays where both of them are lit.
+            out.color = vec4<f32>(layer0 * layer1, out.color.a * layer1_alpha);
         }
+    } else {
+        out.color = vec4<f32>(layer0, out.color.a);
     }
 
-    let n = normalize(vertex_output.world_normal);
-    let v = normalize(view.world_position - vertex_output.world_position.xyz);
-    let ndv = clamp(abs(dot(n, v)), 0.0, 1.0);
-    let fresnel_weight = mix(proj_ext.fresnel_edge, proj_ext.fresnel_facing, ndv);
-    // Projector-space surface-normal falloff (`projectTwoSided` toggles `abs(n.z)` vs `n.z`).
-    let proj_n = (proj_ext.world_to_proj * vec4<f32>(n, 0.0)).xyz;
-    let proj_nz = select(
-        clamp(proj_n.z, 0.0, 1.0),
-        clamp(abs(proj_n.z), 0.0, 1.0),
-        proj_ext.project_two_sided != 0u,
-    );
-    let surf_falloff = select(1.0, proj_nz, proj_ext.box_falloff >= 2u);
-    var gain = clamp(fresnel_weight * surf_falloff * proj_ext.intensity, 0.0, 4.0);
-
-    // Planar, 3D box, or 3D cylinder projector edge falloff.
-    if proj_ext.box_falloff == 1u {
-        let local_xy = vertex_output.uv * 2.0 - vec2<f32>(1.0, 1.0);
-        let edge = clamp(abs(local_xy) * -4.0 + vec2<f32>(4.0, 4.0), vec2<f32>(0.0), vec2<f32>(1.0));
-        gain *= edge.x * edge.y;
-    } else if proj_ext.box_falloff == 2u {
-        let local_p = (proj_ext.world_to_proj * vec4<f32>(vertex_output.world_position.xyz, 1.0)).xyz;
-        let edge3 = clamp(abs(local_p) * -4.0 + vec3<f32>(4.0, 4.0, 4.0), vec3<f32>(0.0), vec3<f32>(1.0));
-        gain *= edge3.x * edge3.y * edge3.z;
-    } else if proj_ext.box_falloff == 3u {
-        let local_p = (proj_ext.world_to_proj * vec4<f32>(vertex_output.world_position.xyz, 1.0)).xyz;
-        let radial = length(local_p.xz);
-        let edge_r = clamp((1.0 - radial) * 4.0, 0.0, 1.0);
-        let edge_y = clamp((1.0 - abs(local_p.y)) * 4.0, 0.0, 1.0);
-        gain *= edge_r * edge_y;
-    }
-
-    if proj_ext.is_additive != 0u {
-        out.color = vec4<f32>(out.color.rgb * gain, out.color.a);
+    if clip_on_luma {
         let luma = out.color.r * 0.299 + out.color.g * 0.587 + out.color.b * 0.114;
         if luma < 0.0078125 {
             discard;
         }
     } else {
-        out.color = vec4<f32>(out.color.rgb, clamp(out.color.a * gain, 0.0, 1.0));
-        if out.color.a < 0.0078125 {
+        let alpha = clamp(out.color.a, 0.0, 1.0);
+        out.color = vec4<f32>(out.color.rgb, alpha);
+        if alpha < 0.0078125 {
             discard;
         }
     }
