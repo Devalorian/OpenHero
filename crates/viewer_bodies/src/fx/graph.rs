@@ -669,6 +669,7 @@ pub fn step_fx_instances(
         }
     }
     let quad = cache.quad_mesh(&mut meshes);
+    let volume = cache.volume_mesh(&mut meshes);
 
     for (inst_entity, mut inst, stop_now) in &mut instances {
         let prev_age = inst.age;
@@ -1687,6 +1688,7 @@ pub fn step_fx_instances(
                                 &mut inst,
                                 p,
                                 &quad,
+                                &volume,
                                 install.as_deref(),
                                 walk.as_deref(),
                                 &mut cache,

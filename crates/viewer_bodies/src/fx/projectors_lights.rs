@@ -76,6 +76,7 @@ pub(super) fn spawn_projector_node(
     inst: &mut FxInstance,
     p: &ResolvedProjector,
     quad: &Handle<Mesh>,
+    volume: &Handle<Mesh>,
     install: Option<&SharedInstall>,
     walk: Option<&Walk>,
     cache: &mut FxTextureCache,
@@ -364,13 +365,35 @@ pub(super) fn spawn_projector_node(
         }
         Vec3::new(pos.x, ground_y + 0.04, pos.z)
     };
-    let base_rot = body_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let base_scale = Vec3::new(p.scale[0].max(0.01), p.scale[1].max(0.01), 1.0);
-    let proj_volume_scale = Vec3::new(
-        base_scale.x * 0.5,
-        base_scale.y * 0.5,
-        p.scale[2].abs().max(0.01),
-    );
+    // A ground projector lies flat on the floor. An attached CUBE projector
+    // fills its node's box instead, so its faces take the node's own rotation
+    // and all three of the box's extents.
+    let flush_rot = body_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let base_rot = if is_attached_volume {
+        body_rot
+    } else {
+        flush_rot
+    };
+    let base_scale = if is_attached_volume {
+        Vec3::new(
+            p.scale[0].abs().max(0.01),
+            p.scale[1].abs().max(0.01),
+            p.scale[2].abs().max(0.01),
+        )
+    } else {
+        Vec3::new(p.scale[0].max(0.01), p.scale[1].max(0.01), 1.0)
+    };
+    // The box's half extents. A ground drape keeps its old depth, which only
+    // the drape's own flat plane ever touches.
+    let proj_volume_scale = if is_attached_volume {
+        base_scale * 0.5
+    } else {
+        Vec3::new(
+            base_scale.x * 0.5,
+            base_scale.y * 0.5,
+            p.scale[2].abs().max(0.01),
+        )
+    };
     let world_to_proj = Transform::from_translation(base_pos)
         .with_rotation(base_rot)
         .with_scale(proj_volume_scale)
@@ -392,9 +415,12 @@ pub(super) fn spawn_projector_node(
             } else {
                 AlphaMode::Blend
             },
-            cull_mode: if p.project_two_sided {
+            cull_mode: if p.project_two_sided && !is_attached_volume {
                 None
             } else {
+                // A closed box keeps only the faces nearest the camera, since
+                // its far faces would stack a second copy of the same glow
+                // behind them.
                 Some(bevy::render::render_resource::Face::Back)
             },
             ..default()
@@ -434,17 +460,43 @@ pub(super) fn spawn_projector_node(
         },
     });
     let ground_mesh = if is_attached_volume {
-        quad.clone()
+        volume.clone()
     } else {
         build_terrain_projector_mesh(base_pos, base_rot, base_scale, walk, quad, meshes)
     };
     let attached_parent = is_attached_volume.then_some(placed.entity);
+    // A ground drape is a world-space sheet at its own size. An attached
+    // volume is a child of the projector node, and that node's transform
+    // already carries `_fxScale`, so the child divides that scale back out to
+    // sit at the box's own half extents.
+    let node_scale = placed.world.compute_transform().scale;
+    let inv_scale = Vec3::new(
+        if node_scale.x.abs() > 1e-6 {
+            1.0 / node_scale.x
+        } else {
+            1.0
+        },
+        if node_scale.y.abs() > 1e-6 {
+            1.0 / node_scale.y
+        } else {
+            1.0
+        },
+        if node_scale.z.abs() > 1e-6 {
+            1.0 / node_scale.z
+        } else {
+            1.0
+        },
+    );
+    let mesh_scale = if attached_parent.is_some() {
+        proj_volume_scale * inv_scale
+    } else {
+        base_scale
+    };
     let (spawn_tf, tm_base_pos, tm_base_rot) = if attached_parent.is_some() {
         (
-            Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
-                .with_scale(base_scale),
+            Transform::from_scale(mesh_scale),
             Vec3::ZERO,
-            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Quat::IDENTITY,
         )
     } else {
         (
@@ -480,7 +532,7 @@ pub(super) fn spawn_projector_node(
                 delay: 0.0,
                 duration: p.duration,
                 base_pos: tm_base_pos,
-                base_scale,
+                base_scale: mesh_scale,
                 velocity: Vec3::ZERO,
                 delta_rot_3d: Vec3::ZERO,
                 delta_rot_local: false,
@@ -644,7 +696,11 @@ pub(super) fn spawn_projector_node(
                 } else {
                     AlphaMode::Blend
                 },
-                cull_mode: None,
+                cull_mode: if is_attached_volume {
+                    Some(bevy::render::render_resource::Face::Back)
+                } else {
+                    None
+                },
                 ..default()
             },
             extension: ProjectorDecalExt {
@@ -678,13 +734,30 @@ pub(super) fn spawn_projector_node(
                 layer1_texture: None,
             },
         });
+        // The second layer's shell follows the first one: a world sheet just
+        // above the ground, or the same box under the projector node.
+        let (l1_tf, l1_pos, l1_scale, l1_rot) = if attached_parent.is_some() {
+            (
+                Transform::from_scale(mesh_scale),
+                Vec3::ZERO,
+                mesh_scale,
+                Quat::IDENTITY,
+            )
+        } else {
+            (
+                Transform::from_translation(base_pos + Vec3::Y * 0.006)
+                    .with_rotation(base_rot)
+                    .with_scale(base_scale),
+                base_pos + Vec3::Y * 0.006,
+                base_scale,
+                base_rot,
+            )
+        };
         let ent1 = commands
             .spawn((
                 Mesh3d(ground_mesh),
                 MeshMaterial3d(mat1.clone()),
-                Transform::from_translation(base_pos + Vec3::Y * 0.006)
-                    .with_rotation(base_rot)
-                    .with_scale(base_scale),
+                l1_tf,
                 Visibility::Visible,
                 NotShadowCaster,
                 FxNode,
@@ -692,8 +765,8 @@ pub(super) fn spawn_projector_node(
                     age: 0.0,
                     delay: 0.0,
                     duration: p.duration,
-                    base_pos: base_pos + Vec3::Y * 0.006,
-                    base_scale,
+                    base_pos: l1_pos,
+                    base_scale: l1_scale,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
                     delta_rot_local: true,
@@ -715,7 +788,7 @@ pub(super) fn spawn_projector_node(
                         .animated_full_rotation_deg
                         .clone()
                         .or_else(|| p.animated_full_rotation_deg.clone()),
-                    base_rot,
+                    base_rot: l1_rot,
                     fade_in: p.fade_in.clone(),
                     fade_out: p.fade_out.clone(),
                     color: Some(l1.color.clone()),
@@ -732,6 +805,9 @@ pub(super) fn spawn_projector_node(
                 },
             ))
             .id();
+        if let Some(parent) = attached_parent {
+            try_add_child(commands, parent, ent1);
+        }
         inst.owned.push(ent1);
     }
 }

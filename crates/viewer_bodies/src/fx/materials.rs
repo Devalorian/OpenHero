@@ -23,7 +23,16 @@ pub struct FxTextureCache {
     #[allow(clippy::type_complexity)]
     pub(super) models: HashMap<String, Option<Vec<(String, Handle<Mesh>)>>>,
     pub(super) quad: Option<Handle<Mesh>>,
+    /// The six faces an attached `*CUBE*` projector draws its volume with.
+    pub(super) volume: Option<Handle<Mesh>>,
 }
+
+/// How far inside the projection volume's boundary the box's faces sit.
+///
+/// The client feathers the last quarter of the volume to nothing, so a face
+/// drawn on the boundary would fade out along its whole width. The inset puts
+/// the faces inside that band, which leaves a visible face with a soft rim.
+const PROJECTOR_VOLUME_INSET: f32 = 0.92;
 
 pub(super) fn hash_ramp(ramp: Option<&Curve<[f32; 4]>>) -> u64 {
     let Some(ramp) = ramp else {
@@ -53,6 +62,20 @@ impl FxTextureCache {
     pub(super) fn quad_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
         self.quad
             .get_or_insert_with(|| meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))))
+            .clone()
+    }
+
+    /// A unit box for an attached `*CUBE*` projector's volume, with half
+    /// extents of `PROJECTOR_VOLUME_INSET` and one texture repeat per face.
+    /// The box carries its own normals and winding, so the near faces survive
+    /// back-face culling and the shader's angle term sees the face normal the
+    /// client would see on a surface lying in the same plane.
+    pub(super) fn volume_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        self.volume
+            .get_or_insert_with(|| {
+                let side = 2.0 * PROJECTOR_VOLUME_INSET;
+                meshes.add(Mesh::from(Cuboid::new(side, side, side)))
+            })
             .clone()
     }
 
