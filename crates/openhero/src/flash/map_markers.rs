@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use swtor_world::map_notes::{AreaNote, fits};
-use swtor_world::quests::{Mission, MissionTask, Missions};
+use swtor_world::quests::{MapTarget, Mission, MissionTask, Missions};
 
 use super::panel_data::MapMarker;
 
@@ -78,6 +78,10 @@ pub(crate) struct Live<'a> {
     pub offers: &'a dyn Fn(&viewer::Npc) -> Vec<u64>,
     /// The character's level, for the missions they can take.
     pub level: i64,
+    /// Where the area's placed things stand (metres), by the spawner or
+    /// encounter that places them and by their own record, for the
+    /// targets a task names ([`MapTarget`]).
+    pub spots: Vec<(String, Vec3)>,
 }
 
 /// A mission giver's frame: a class mission's story variant, a repeatable
@@ -134,11 +138,20 @@ fn held<'a>(missions: &'a Missions, log: &sim::quests::Log) -> Vec<Held<'a>> {
     out
 }
 
-/// The open task a mission note belongs to: the one whose line shares the
-/// most words with the note's name.
+/// The open task a mission note belongs to: one that names the note among
+/// its map targets, else, among the tasks that name no targets at all, the
+/// one whose line shares the most words with the note's name.
 fn task_of<'a>(note: &AreaNote, h: &Held<'a>) -> Option<&'a MissionTask> {
+    if let Some(t) = h.open.iter().find(|t| {
+        t.map_targets
+            .iter()
+            .any(|m| matches!(m, MapTarget::Note(n) if n.eq_ignore_ascii_case(&note.record)))
+    }) {
+        return Some(t);
+    }
     h.open
         .iter()
+        .filter(|t| t.map_targets.is_empty())
         .filter_map(|t| {
             let line = t.text.as_deref()?;
             let score = fits(note.stem(), line);
@@ -248,6 +261,20 @@ pub(crate) fn collect_with_npcs(
     // A held mission's notes fitting its open tasks, with the task.
     let mut shown: Vec<(&AreaNote, &Held<'_>, &MissionTask)> = Vec::new();
     for note in &on_page {
+        // A task may name a note of another mission's folder ("Return to
+        // the Jedi Temple" names `multi_new.jedi_temple`).
+        let targeted = held.iter().find_map(|h| {
+            let t = h.open.iter().find(|t| {
+                t.map_targets.iter().any(
+                    |m| matches!(m, MapTarget::Note(n) if n.eq_ignore_ascii_case(&note.record)),
+                )
+            })?;
+            Some((h, *t))
+        });
+        if let Some((h, task)) = targeted {
+            shown.push((note, h, task));
+            continue;
+        }
         let Some(mission) = note.mission() else {
             continue;
         };
@@ -385,6 +412,56 @@ pub(crate) fn collect_with_npcs(
         );
     }
 
+    // The placed spawners and encounters an open task names, where no NPC
+    // icon already stands (a speak-to target has one).
+    let mut next = NPC_MARKER_IDS + 50_000;
+    for h in &held {
+        for task in &h.open {
+            for target in &task.map_targets {
+                let names: Vec<&str> = match target {
+                    MapTarget::Note(_) => continue,
+                    MapTarget::Spawner { spawner, record } => {
+                        vec![spawner.as_str(), record.as_str()]
+                    }
+                    MapTarget::Encounter(e) => vec![e.as_str()],
+                };
+                let Some(at) = names.iter().find_map(|n| {
+                    live.spots
+                        .iter()
+                        .find(|(s, _)| !n.is_empty() && s.eq_ignore_ascii_case(n))
+                        .map(|(_, p)| *p)
+                }) else {
+                    continue;
+                };
+                if npcs.iter().any(|m| m.pos.distance(at) < 1.5) {
+                    continue;
+                }
+                let story = if h.mission.class_quest { "Story" } else { "" };
+                let (frame, radius) = if task.kills.is_empty() {
+                    (format!("QuestNpcEnd{story}"), 0.0)
+                } else {
+                    let radius = live.missions.map_or(HUNTING_RADIUS_DEFAULT_M, |m| {
+                        hunting_radius(at, task, h, m, &live.foes)
+                    });
+                    (format!("QuestArea{story}"), radius)
+                };
+                next += 1;
+                push(
+                    MapMarker {
+                        id: next,
+                        pos: at,
+                        icon_frame: frame,
+                        arrow_if_offscreen: true,
+                        note_type: 0,
+                        hunting_area: radius,
+                        quests: vec![(h.mission.id as u32).max(1)],
+                    },
+                    true,
+                );
+            }
+        }
+    }
+
     // NPCs a held mission sends the player to talk to, and those who would
     // offer one.
     for marker in npcs {
@@ -497,6 +574,7 @@ mod tests {
             class: Some("jedi_knight"),
             offers: &offers,
             level: 1,
+            spots: Vec::new(),
         };
         let (world, mini) = collect(&live);
         let frames: Vec<&str> = world.iter().map(|m| m.icon_frame.as_str()).collect();

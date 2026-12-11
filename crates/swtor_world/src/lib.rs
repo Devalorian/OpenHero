@@ -31,6 +31,7 @@ pub mod effect_program;
 pub mod encounter;
 pub mod face;
 pub mod fx;
+pub mod hydra;
 pub mod lighting;
 pub mod lights;
 pub mod loading;

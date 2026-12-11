@@ -72,7 +72,7 @@ pub(crate) struct StoryIndex {
 }
 
 impl StoryIndex {
-    fn start(
+    pub(crate) fn start(
         &mut self,
         install: Arc<tor_vfs::Install>,
         catalog: Arc<swtor_world::catalog::PrototypeCatalog>,
@@ -88,13 +88,18 @@ impl StoryIndex {
         self.pending = Some(Mutex::new(waiting));
     }
 
-    /// The links, waiting for the worker when it has not finished.
-    fn story(&mut self) -> Option<Arc<Story>> {
-        if self.story.is_none()
-            && let Some(pending) = self.pending.take()
-            && let Ok(waiting) = pending.into_inner()
-        {
-            self.story = waiting.recv().ok().map(Arc::new);
+    /// The links when the worker has them, never waiting: read cold they
+    /// took 47 s, a frozen window as a mission was turned in.
+    fn ready(&mut self) -> Option<Arc<Story>> {
+        if self.story.is_none() {
+            let got = self
+                .pending
+                .as_ref()
+                .and_then(|p| p.lock().ok()?.try_recv().ok());
+            if let Some(story) = got {
+                self.story = Some(Arc::new(story));
+                self.pending = None;
+            }
         }
         self.story.clone()
     }
@@ -495,7 +500,6 @@ pub(crate) fn play_intro(
         opening.elapsed().as_secs_f64() * 1000.0
     );
     if game.talk.is_some()
-
         && let Ok(mut held) = INTRO.lock()
     {
         *held = Some(intro);
@@ -611,6 +615,7 @@ pub(crate) fn follow_conversations(
             tested.clear();
             game.holocall = None;
             game.holocall_caller = None;
+            game.talk_object = None;
             return;
         }
         // A holocom call played to its end does its mission's call task.
@@ -664,6 +669,19 @@ pub(crate) fn follow_conversations(
             crate::tick_missions(
                 &mut game,
                 &npc,
+                true,
+                &mut index,
+                install.as_ref(),
+                catalog.as_ref(),
+            );
+            save_quests(&mut game);
+        }
+        // The object whose use opened it: the use counts now.
+        if let Some(record) = game.talk_object.take() {
+            info!("story: used {record}, its scene played to the end");
+            crate::tick_missions(
+                &mut game,
+                &record,
                 true,
                 &mut index,
                 install.as_ref(),
@@ -815,7 +833,7 @@ fn apply_nodes(
         if let (Some(install), Some(catalog)) = (install, catalog) {
             stories.start(install.clone(), catalog.clone());
         }
-        if let Some(story) = stories.story() {
+        if let Some(story) = stories.ready() {
             for quest in done {
                 let next: Vec<String> = story
                     .next_after(quest)

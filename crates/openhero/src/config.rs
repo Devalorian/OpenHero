@@ -608,6 +608,7 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         revive_choice: None,
         holocall: None,
         holocall_caller: None,
+        talk_object: None,
         return_to,
         med_centers: vec![],
         orbit: false,

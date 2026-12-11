@@ -1929,6 +1929,29 @@ pub fn surface(files: &dyn Files, name: &str) -> Option<Surface> {
     surface_at(files, &mat::install_path(name)?)
 }
 
+/// What a material says about drawing and walking, read from its `.mat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flags {
+    /// `Visibility` is `Hidden`: never drawn.
+    pub hidden: bool,
+    /// `PolyType` is anything but `Ignore`: walking and the camera meet it.
+    /// (`None` is left solid: speeder vans and crates carry it, and nothing
+    /// shows the game walks through those.) A material the file does not
+    /// name, or that cannot be read, collides.
+    pub collides: bool,
+}
+
+/// The material's [`Flags`], or `None` when its file cannot be read.
+pub fn flags(files: &dyn Files, name: &str) -> Option<Flags> {
+    let path = mat::install_path(name)?;
+    let bytes = files.read(&path)?.ok()?;
+    let material = Material::read(std::str::from_utf8(&bytes).ok()?).ok()?;
+    Some(Flags {
+        hidden: material.hidden,
+        collides: !material.poly_type.eq_ignore_ascii_case("ignore"),
+    })
+}
+
 /// The same, at an install path.
 pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
     let bytes = files.read(path)?.ok()?;
@@ -1940,6 +1963,10 @@ pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
             Alpha::Add
         } else if material.multiply() {
             Alpha::Multiply
+        } else if material.is(&["OpacityFade"]) {
+            // Drawn blended (clear up close, never fully opaque): a card
+            // over a doorway hides nothing and stops no one.
+            Alpha::Blend
         } else {
             alpha(&look)
         },
@@ -2835,6 +2862,9 @@ mod tests {
         let fade = library.named(&files, r"\art\fade").unwrap();
         assert_eq!(fade.shader, ShaderKind::OpacityFade);
         assert_eq!(fade.opacity_fade, Some([2.0, 25.0, 0.0, 0.75]));
+        // It is blended, so it neither hides props nor blocks walking.
+        let surface = surface(&files, r"\art\fade").unwrap();
+        assert!(!surface.solid());
     }
 
     #[test]

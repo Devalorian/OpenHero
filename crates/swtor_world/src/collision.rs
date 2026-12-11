@@ -750,6 +750,15 @@ impl Collision {
     /// Builds two-level BVH collision from placed model references without
     /// cloning `Placed` structs, building per-model local BVHs in parallel.
     pub fn from_placed_refs(placed: &[&Placed]) -> Self {
+        Self::from_placed_refs_skipping(placed, &Default::default())
+    }
+
+    /// The same, leaving out every face whose material is named in
+    /// `passable` (a `PolyType` of `Ignore`: portal cards, leaves).
+    pub fn from_placed_refs_skipping(
+        placed: &[&Placed],
+        passable: &std::collections::HashSet<String>,
+    ) -> Self {
         let mut unique: Vec<&gr2::Model> = Vec::new();
         let mut index_of: HashMap<*const gr2::Model, usize> = HashMap::default();
         for p in placed {
@@ -768,7 +777,7 @@ impl Collision {
         let model_bvhs: Vec<Option<ModelBvh>> = if workers <= 1 || n <= 4 {
             unique
                 .iter()
-                .map(|m| ModelBvh::build(from_model(m)))
+                .map(|m| ModelBvh::build(from_model_skipping(m, passable)))
                 .collect()
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -785,7 +794,7 @@ impl Collision {
                             if i >= n {
                                 break;
                             }
-                            out.push((i, ModelBvh::build(from_model(unique[i]))));
+                            out.push((i, ModelBvh::build(from_model_skipping(unique[i], passable))));
                         }
                         out
                     }));
@@ -1730,22 +1739,50 @@ const PUSHES: usize = 4;
 /// with triangles, whether or not it has normals (positions are all this
 /// needs).
 pub fn from_model(model: &gr2::Model) -> Vec<Triangle> {
+    from_model_skipping(model, &Default::default())
+}
+
+/// [`from_model`] without the faces whose material is in `passable`.
+pub fn from_model_skipping(
+    model: &gr2::Model,
+    passable: &std::collections::HashSet<String>,
+) -> Vec<Triangle> {
     let mut out = Vec::new();
     for mesh in &model.meshes {
         if mesh.indices.is_empty() || mesh.vertices.is_empty() {
             continue;
         }
+        let skipped: Vec<Vec<u16>>;
+        let indices: Vec<&[u16]> = if passable.is_empty() {
+            vec![&mesh.indices]
+        } else {
+            skipped = mesh
+                .submeshes()
+                .into_iter()
+                .filter(|part| {
+                    !part
+                        .material
+                        .and_then(|at| model.materials.get(at as usize))
+                        .is_some_and(|name| passable.contains(name))
+                })
+                .map(|part| part.indices)
+                .collect();
+            skipped.iter().map(|v| v.as_slice()).collect()
+        };
         let vertex = |i: u16| {
             mesh.vertices
                 .get(i as usize)
                 .map(|v| V3::from_array(v.position) * GR2_TO_METRES)
         };
-        for face in mesh.indices.as_chunks::<3>().0 {
-            let (Some(a), Some(b), Some(c)) = (vertex(face[0]), vertex(face[1]), vertex(face[2]))
-            else {
-                continue;
-            };
-            out.push(Triangle::new(a, b, c));
+        for list in indices {
+            for face in list.as_chunks::<3>().0 {
+                let (Some(a), Some(b), Some(c)) =
+                    (vertex(face[0]), vertex(face[1]), vertex(face[2]))
+                else {
+                    continue;
+                };
+                out.push(Triangle::new(a, b, c));
+            }
         }
     }
     out
@@ -1827,6 +1864,29 @@ mod tests {
             Triangle::new(v(-half, bottom), v(half, bottom), v(half, top)),
             Triangle::new(v(-half, bottom), v(half, top), v(-half, top)),
         ]
+    }
+
+    #[test]
+    fn passable_materials_leave_no_collision() {
+        let mut model = floor_model();
+        model.materials = vec!["solid".into(), "portal".into()];
+        model.meshes[0].pieces = vec![
+            gr2::Piece {
+                first_face: 0,
+                faces: 1,
+                material: Some(0),
+                bounds: Default::default(),
+            },
+            gr2::Piece {
+                first_face: 1,
+                faces: 1,
+                material: Some(1),
+                bounds: Default::default(),
+            },
+        ];
+        assert_eq!(from_model(&model).len(), 2);
+        let passable: std::collections::HashSet<String> = ["portal".to_string()].into();
+        assert_eq!(from_model_skipping(&model, &passable).len(), 1);
     }
 
     #[test]

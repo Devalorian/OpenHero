@@ -90,6 +90,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
+mod area_triggers;
 mod cast;
 #[cfg(test)]
 mod character_shader_tests;
@@ -133,6 +134,7 @@ mod hover_glow;
 mod hud_bridge;
 mod loading_screen;
 mod map_givers;
+mod object_scripts;
 mod perf;
 mod scene_setup;
 mod sit;
@@ -474,6 +476,7 @@ fn main() {
     )
     .add_systems(Update, mission_markers::apply_phasing.after(sync))
     .add_systems(Update, mission_markers::arrive_on_pages.after(sync))
+    .add_systems(Update, area_triggers::walk_into_triggers.after(sync))
     .add_systems(
         PostUpdate,
         mission_markers::face_mission_markers

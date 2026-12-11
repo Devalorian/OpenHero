@@ -328,6 +328,13 @@ pub struct Material {
     /// The cut-off of a tested material. The game's default is 0.5.
     pub alpha_test: f32,
     pub two_sided: bool,
+    /// `PolyType`: what the surface does to walking. `Collide` blocks,
+    /// `Walk` is a floor, `Ignore` is passed through. Empty when
+    /// the file names none.
+    pub poly_type: String,
+    /// `Visibility` is `Hidden`: the surface is never drawn (portal cards,
+    /// collision shells).
+    pub hidden: bool,
     pub inputs: Vec<Input>,
 }
 
@@ -430,6 +437,10 @@ impl Material {
             alpha_mode,
             alpha_test,
             two_sided,
+            poly_type: root.child_text("PolyType").unwrap_or("").to_string(),
+            hidden: root
+                .child_text("Visibility")
+                .is_some_and(|v| v.eq_ignore_ascii_case("hidden")),
             inputs,
         })
     }
@@ -1539,5 +1550,17 @@ mod tests {
             Some("resources/art/shaders/materials/loose_name.mat".into())
         );
         assert_eq!(install_path("  "), None);
+    }
+
+    #[test]
+    fn poly_type_and_visibility() {
+        let m = Material::read(
+            "<Material><PolyType>Ignore</PolyType><Visibility>Hidden</Visibility></Material>",
+        )
+        .unwrap();
+        assert_eq!(m.poly_type, "Ignore");
+        assert!(m.hidden);
+        let plain = Material::read("<Material><Derived>Uber</Derived></Material>").unwrap();
+        assert!(plain.poly_type.is_empty() && !plain.hidden);
     }
 }

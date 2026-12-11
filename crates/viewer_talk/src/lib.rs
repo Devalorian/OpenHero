@@ -644,6 +644,64 @@ pub fn speak(
     voice_decode.pending = Some((node_id, task));
 }
 
+/// The cast (lower-case `npc.` names) the nodes reachable from `from` use:
+/// their speakers and listeners, the actors their tracks act on and the
+/// members of their stage groups.
+fn reachable_cast(
+    c: &fmt_swtor::cnv::Conversation,
+    from: Vec<i64>,
+    speakers: &std::collections::HashMap<u64, String>,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from(from);
+    while let Some(id) = queue.pop_front() {
+        if seen.len() > 4000 || !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = c.resolve(id) else {
+            continue;
+        };
+        for who in [n.speaker, n.listener].into_iter().flatten() {
+            if let Some(f) = speakers.get(&who) {
+                out.insert(f.to_ascii_lowercase());
+            }
+        }
+        for a in n
+            .timelines
+            .iter()
+            .flat_map(|t| &t.keyframes)
+            .flat_map(|k| &k.actions)
+        {
+            if let Some(f) = c.cast_fqn(a.actor) {
+                out.insert(f.to_ascii_lowercase());
+            }
+        }
+        if let Some(g) = n.stage_group.and_then(|g| c.stage_group(g)) {
+            for (npc, _) in &g.npcs {
+                if let Some(f) = speakers.get(npc) {
+                    out.insert(f.to_ascii_lowercase());
+                }
+            }
+        }
+        queue.extend(n.next.iter().copied());
+    }
+    out
+}
+
+/// How long a line's voice may keep its node open past the node's track:
+/// a guard against a voice that never reports its end.
+const VOICE_OVERRUN_LIMIT_S: f32 = 20.0;
+
+/// Whether node `node`'s voice is still to be heard, `over` seconds after
+/// its track ended: it is playing or being decoded for this node.
+fn voice_holds_line(voice: &viewer::state::VoiceState, node: i64, over: f32) -> bool {
+    voice.node == Some(node)
+        && voice.playing
+        && voice.finished != Some(node)
+        && over < VOICE_OVERRUN_LIMIT_S
+}
+
 /// The clip a conversation actor stands in between gestures.
 const DIALOGUE_IDLE: &str = "dl_idle";
 
@@ -968,6 +1026,18 @@ pub fn film(
                     candidate_fqns.push(fqn.clone());
                 }
             }
+            // Only those the scene can reach from where it starts: a
+            // conversation holding a story's every scene (Master Orgus
+            // Din's, 16 cast) dressed them all at once, a 21 s freeze as
+            // the council door's scene opened.
+            let reach = reachable_cast(
+                &t.walk.conversation,
+                t.walk.at.into_iter().collect(),
+                &t.speaker_fqns,
+            );
+            if !reach.is_empty() {
+                candidate_fqns.retain(|f| reach.contains(&f.to_ascii_lowercase()));
+            }
             if let Some(caller) = caller_short.as_deref() {
                 candidate_fqns.retain(|f| norm(f.rsplit('.').next().unwrap_or(f)) == caller);
                 if candidate_fqns.is_empty()
@@ -1283,6 +1353,32 @@ pub fn film(
                     }
                 }
             }
+            // Which states of each cast placeable draw its rig, for the
+            // scene's state changes.
+            for (_, fqn) in &t.walk.conversation.cast {
+                if !fqn.starts_with("plc.") {
+                    continue;
+                }
+                let read = |catalog: &viewer::talk::PrototypeCatalog| {
+                    swtor_world::placeables::rig_state_shows(
+                        &swtor_world::catalog::InstallSource {
+                            catalog,
+                            install: &area.install,
+                        },
+                        fqn,
+                    )
+                };
+                let states = if let Some(b) = builder.as_deref() {
+                    read(&b.catalog)
+                } else if let Some(cat) = shared_catalog.as_deref() {
+                    read(&cat.0)
+                } else {
+                    read(&viewer::talk::PrototypeCatalog::new(&area.install))
+                };
+                if !states.is_empty() {
+                    director.prop_states.insert(fqn.clone(), states);
+                }
+            }
             director.park_idle_props();
             t.director = Some(director);
         }
@@ -1336,6 +1432,18 @@ pub fn film(
                         line_done =
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
+                } else if line_done
+                    && node.line.is_some()
+                    && voice_holds_line(
+                        &t.voice,
+                        node.id,
+                        director.node_time - director.node_duration,
+                    )
+                {
+                    // A spoken line outlasting its track (or still being
+                    // decoded when a short track ends) is heard to its end:
+                    // the next node would cut it off.
+                    line_done = false;
                 }
                 // The last line (no node follows) ends the conversation the
                 // same way, so control returns to the player on its own.
@@ -1812,14 +1920,37 @@ pub fn film(
                         .as_deref_mut()
                         .map(|b| &mut b.clip_names)
                         .unwrap_or(&mut local_names);
-                    let loaded = load_gesture_clip(
-                        &mut gestures,
-                        &area.install,
-                        names_ref,
-                        &folder,
-                        &skeleton,
-                        &action,
-                    );
+                    // A placeable's state change plays the resting clip its
+                    // folder holds for the state.
+                    let (action, loaded) = if let Some(state) =
+                        action.strip_prefix(swtor_world::cutscene::PLACEABLE_STATE)
+                    {
+                        let mut found = (action.clone(), None);
+                        for name in swtor_world::cutscene::placeable_state_clips(state) {
+                            if let Some(clip) = load_gesture_clip(
+                                &mut gestures,
+                                &area.install,
+                                names_ref,
+                                &folder,
+                                &skeleton,
+                                &name,
+                            ) {
+                                found = (name, Some(clip));
+                                break;
+                            }
+                        }
+                        found
+                    } else {
+                        let loaded = load_gesture_clip(
+                            &mut gestures,
+                            &area.install,
+                            names_ref,
+                            &folder,
+                            &skeleton,
+                            &action,
+                        );
+                        (action, loaded)
+                    };
                     // An action that names no clip may set the body's
                     // control parameters instead: the dropship's `RampDown`
                     // eases its `ad_ramp` pose in.
@@ -2515,8 +2646,75 @@ fn start_late(play: &mut swtor_world::cutscene::Playback, late: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::start_late;
+    use super::{VOICE_OVERRUN_LIMIT_S, reachable_cast, start_late, voice_holds_line};
     use swtor_world::cutscene::Playback;
+
+    #[test]
+    fn a_scene_dresses_only_the_cast_its_nodes_reach() {
+        use fmt_swtor::cnv::{Conversation, Keyframe, Node, Timeline, TimelineAction};
+        let acting = |actor: i64| Timeline {
+            keyframes: vec![Keyframe {
+                time: 0.0,
+                actions: vec![TimelineAction {
+                    kind: "Play Animation".into(),
+                    arg: String::new(),
+                    actor,
+                    params: String::new(),
+                    flag: None,
+                }],
+            }],
+            ..Default::default()
+        };
+        let c = Conversation {
+            nodes: vec![
+                Node {
+                    id: 738,
+                    next: vec![118],
+                    speaker: Some(1),
+                    ..Default::default()
+                },
+                Node {
+                    id: 118,
+                    timelines: vec![acting(7)],
+                    ..Default::default()
+                },
+                // Another chapter's scene, not reachable from 738.
+                Node {
+                    id: 564,
+                    speaker: Some(2),
+                    timelines: vec![acting(8)],
+                    ..Default::default()
+                },
+            ],
+            cast: vec![(7, "npc.x.t7".into()), (8, "npc.x.kira".into())],
+            ..Default::default()
+        };
+        let speakers = [(1, "npc.x.Orgus".to_string()), (2, "npc.x.bela".into())]
+            .into_iter()
+            .collect();
+        let reach = reachable_cast(&c, vec![738], &speakers);
+        let mut got: Vec<_> = reach.into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["npc.x.orgus", "npc.x.t7"]);
+    }
+
+    #[test]
+    fn a_line_is_heard_to_its_end_past_its_track() {
+        let voice = viewer::state::VoiceState {
+            node: Some(103),
+            playing: true,
+            ..Default::default()
+        };
+        assert!(voice_holds_line(&voice, 103, 0.4));
+        // Another node's voice, a voice done, or one that never ends.
+        assert!(!voice_holds_line(&voice, 114, 0.4));
+        let done = viewer::state::VoiceState {
+            finished: Some(103),
+            ..voice
+        };
+        assert!(!voice_holds_line(&done, 103, 0.4));
+        assert!(!voice_holds_line(&voice, 103, VOICE_OVERRUN_LIMIT_S + 1.0));
+    }
 
     #[test]
     fn a_late_clip_starts_as_far_in_as_the_scene_is() {
