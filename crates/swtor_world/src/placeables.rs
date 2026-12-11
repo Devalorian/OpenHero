@@ -62,6 +62,10 @@ pub struct PlaceableInfo {
     /// `abl.placeables.destroy.*` ability): a mission's "destroy" task
     /// counts it, and it goes to its destroyed state.
     pub destroys: bool,
+    /// Its interact ability (`abl.placeables.…`): its id and name. Its
+    /// effect scripts are what the player's body plays while using it
+    /// (`abl.placeables.rewire.rewire_disable_low`: a looping tool clip).
+    pub use_ability: Option<(u64, String)>,
 }
 
 /// Extracts interactive placeable metadata from area spawners and `plc.` GOM
@@ -84,10 +88,11 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
             _ => None,
         });
         let has_interact_ability = field(fields, PLC_INTERACT_ABILITY).is_some();
-        let ability = match field(fields, PLC_INTERACT_ABILITY) {
-            Some(Value::Ref(id)) => source.fields_and_name_by_id(*id).ok(),
+        let ability_id = match field(fields, PLC_INTERACT_ABILITY) {
+            Some(Value::Ref(id)) => Some(*id),
             _ => None,
         };
+        let ability = ability_id.and_then(|id| source.fields_and_name_by_id(id).ok());
         let use_ms = ability
             .as_ref()
             .and_then(|(_, f)| match field(f, ABL_CASTING_TIME) {
@@ -131,6 +136,7 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 string_id,
                 use_ms,
                 destroys,
+                use_ability: ability_id.zip(ability.as_ref().map(|(name, _)| name.clone())),
             });
         }
     }

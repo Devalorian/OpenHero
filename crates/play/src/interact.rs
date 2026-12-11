@@ -92,6 +92,9 @@ pub struct Interactable {
     pub collider_index: Option<usize>,
     /// Using it destroys it (a mission's "Destroy the …" object).
     pub destroys: bool,
+    /// Its interact ability's record id and name, whose scripts the
+    /// player's body plays while using it.
+    pub use_ability: Option<(u64, String)>,
 }
 
 /// Resolved cursor hover result for one interactive object.
@@ -180,6 +183,7 @@ mod tests {
             closed: true,
             collider_index: Some(0),
             destroys: false,
+            use_ability: None,
         }
     }
 
