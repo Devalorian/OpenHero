@@ -1048,6 +1048,11 @@ pub(crate) fn shot(
     }
 }
 
+/// How many characters the account may have on this server ("15/50
+/// Active Characters"). The movie turns away Create at this many and pages
+/// the list six at a time.
+const MAX_CHARACTERS: u32 = 50;
+
 /// The account as the movie is told it: the legacy is named after the
 /// first character made, as SWTOR asks for it then.
 fn front_end(toons: &[Toon]) -> flash_hud::FrontEnd {
@@ -1058,7 +1063,7 @@ fn front_end(toons: &[Toon]) -> flash_hud::FrontEnd {
     flash_hud::FrontEnd {
         legacy,
         characters: toons.len() as u32,
-        max_characters: 16,
+        max_characters: MAX_CHARACTERS,
         stories: CLASSES
             .iter()
             .map(|c| (c.icon.to_string(), false))
@@ -1077,17 +1082,30 @@ fn send_roster(overlay: &Overlay, toons: &[Toon]) {
     );
     overlay.thread.invoke("guiLocaleStringTableLoaded", vec![]);
     let shown = SHOWN.lock().ok().and_then(|s| *s);
-    if let Some(id) = shown {
+    if let Some((index, id, gone)) = selection(toons, shown) {
         // The list shows a page of characters at a time: turn to the one
         // that holds the character shown, so its row is the lit one.
-        if let Some(index) = toons.iter().position(|t| t.id == id) {
-            for _ in 0..index / PER_PAGE {
-                overlay.thread.call(SELECTION_PANEL, "onNextPage", vec![]);
-            }
+        for _ in 0..index / PER_PAGE {
+            overlay.thread.call(SELECTION_PANEL, "onNextPage", vec![]);
         }
-        overlay
-            .thread
-            .invoke("setSelectedCharacter", vec![Value::Number(f64::from(id))]);
+        // When the character shown was deleted the first one is picked in
+        // their place, and the movie says so (`cssSelect`) so they stand
+        // there instead.
+        overlay.thread.invoke(
+            "setSelectedCharacter",
+            vec![Value::Number(f64::from(id)), Value::Bool(gone)],
+        );
+    }
+}
+
+/// Which row of `toons` is lit after the list is sent: the character
+/// `shown`, else (they were deleted) the first one, which is then picked
+/// (`true`). `None` when nothing is shown or the list is empty.
+fn selection(toons: &[Toon], shown: Option<u32>) -> Option<(usize, u32, bool)> {
+    let shown = shown?;
+    match toons.iter().position(|t| t.id == shown) {
+        Some(index) => Some((index, shown, false)),
+        None => toons.first().map(|t| (0, t.id, true)),
     }
 }
 
@@ -1518,6 +1536,14 @@ pub(crate) fn script(
                 };
                 overlay.thread.key(flash_hud::KeyInput::Down(key));
                 overlay.thread.key(flash_hud::KeyInput::Up(key));
+            }
+            *until = now + 0.5;
+        }
+        // `text:DELETE`: typed into the movie's focused field, a character
+        // at a time, as the keyboard's text arrives.
+        "text" => {
+            for ch in arg.chars() {
+                overlay.thread.key(flash_hud::KeyInput::Text(ch));
             }
             *until = now + 0.5;
         }
@@ -2120,6 +2146,38 @@ fn spawn_ally(w: &mut sim::World) {
 #[cfg(test)]
 mod origin_tests {
     use super::*;
+
+    fn toon(id: u32) -> Toon {
+        Toon {
+            id,
+            name: format!("T{id}"),
+            class: "jedi_knight".into(),
+            level: 1,
+            xp: 0,
+            planet: "Tython".into(),
+            look: None,
+            played: 0,
+            area: None,
+            at: None,
+            kit: None,
+        }
+    }
+
+    #[test]
+    fn the_shown_character_stays_lit_and_a_deleted_one_gives_way_to_the_first() {
+        let toons: Vec<Toon> = (1..=9).map(toon).collect();
+        assert_eq!(selection(&toons, Some(8)), Some((7, 8, false)));
+        assert_eq!(selection(&toons, Some(42)), Some((0, 1, true)));
+        assert_eq!(selection(&toons, None), None);
+        assert_eq!(selection(&[], Some(3)), None);
+    }
+
+    #[test]
+    fn the_account_holds_fifty_characters() {
+        let toons: Vec<Toon> = (1..=20).map(toon).collect();
+        let front = front_end(&toons);
+        assert_eq!((front.characters, front.max_characters), (20, 50));
+    }
 
     #[test]
     fn a_class_key_names_its_origin_whatever_kit_is_worn() {
