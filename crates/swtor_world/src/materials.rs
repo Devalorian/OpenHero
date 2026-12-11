@@ -1940,6 +1940,10 @@ pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
             Alpha::Add
         } else if material.multiply() {
             Alpha::Multiply
+        } else if material.is(&["OpacityFade"]) {
+            // Drawn blended (clear up close, never fully opaque): a card
+            // over a doorway hides nothing and stops no one.
+            Alpha::Blend
         } else {
             alpha(&look)
         },
@@ -2835,6 +2839,9 @@ mod tests {
         let fade = library.named(&files, r"\art\fade").unwrap();
         assert_eq!(fade.shader, ShaderKind::OpacityFade);
         assert_eq!(fade.opacity_fade, Some([2.0, 25.0, 0.0, 0.75]));
+        // It is blended, so it neither hides props nor blocks walking.
+        let surface = surface(&files, r"\art\fade").unwrap();
+        assert!(!surface.solid());
     }
 
     #[test]

@@ -383,6 +383,48 @@ pub fn area_models_with_placeables(
     Ok((area, placed, problems))
 }
 
+/// Whether a placeable's rig (the visual that is a character spec, as a
+/// ship's is) is drawn in each state its `dyn.` record names, by lower-case
+/// state name. A cutscene's state change (`Set State Idle_Hidden`) shows or
+/// hides the placeable by it. Empty when the record has no such visual.
+pub fn rig_state_shows(
+    source: &dyn PrototypeSource,
+    record: &str,
+) -> std::collections::HashMap<String, bool> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(plc) = source.fields_by_name(record) else {
+        return out;
+    };
+    let Some(model) = field(&plc, PLC_MODEL)
+        .and_then(as_text)
+        .filter(|m| m.starts_with("dyn."))
+    else {
+        return out;
+    };
+    let Ok(dynamic) = source.fields_by_name(model) else {
+        return out;
+    };
+    let Some(list) = field(&dynamic, DYN_OBJECT_LIST) else {
+        return out;
+    };
+    let rig = rows(list).into_iter().find(|object| {
+        object_field(object, DYN_VISUAL)
+            .and_then(as_text)
+            .is_some_and(|path| path.to_ascii_lowercase().ends_with(".mag"))
+    });
+    if let Some(Value::Map(states)) = rig.and_then(|o| object_field(o, DYN_OBJECT_STATES)) {
+        for (key, entry) in states {
+            if let Some(name) = as_text(key) {
+                out.insert(
+                    name.to_ascii_lowercase(),
+                    matches!(entry, Value::Object(fields) if !fields.is_empty()),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Whether a visual shows in a state. A visual with no state list shows in
 /// every state. Otherwise it shows in a state whose entry holds a visual
 /// state number; an empty entry hides it.

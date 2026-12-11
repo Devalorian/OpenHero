@@ -1283,6 +1283,32 @@ pub fn film(
                     }
                 }
             }
+            // Which states of each cast placeable draw its rig, for the
+            // scene's state changes.
+            for (_, fqn) in &t.walk.conversation.cast {
+                if !fqn.starts_with("plc.") {
+                    continue;
+                }
+                let read = |catalog: &viewer::talk::PrototypeCatalog| {
+                    swtor_world::placeables::rig_state_shows(
+                        &swtor_world::catalog::InstallSource {
+                            catalog,
+                            install: &area.install,
+                        },
+                        fqn,
+                    )
+                };
+                let states = if let Some(b) = builder.as_deref() {
+                    read(&b.catalog)
+                } else if let Some(cat) = shared_catalog.as_deref() {
+                    read(&cat.0)
+                } else {
+                    read(&viewer::talk::PrototypeCatalog::new(&area.install))
+                };
+                if !states.is_empty() {
+                    director.prop_states.insert(fqn.clone(), states);
+                }
+            }
             director.park_idle_props();
             t.director = Some(director);
         }
@@ -1812,14 +1838,37 @@ pub fn film(
                         .as_deref_mut()
                         .map(|b| &mut b.clip_names)
                         .unwrap_or(&mut local_names);
-                    let loaded = load_gesture_clip(
-                        &mut gestures,
-                        &area.install,
-                        names_ref,
-                        &folder,
-                        &skeleton,
-                        &action,
-                    );
+                    // A placeable's state change plays the resting clip its
+                    // folder holds for the state.
+                    let (action, loaded) = if let Some(state) =
+                        action.strip_prefix(swtor_world::cutscene::PLACEABLE_STATE)
+                    {
+                        let mut found = (action.clone(), None);
+                        for name in swtor_world::cutscene::placeable_state_clips(state) {
+                            if let Some(clip) = load_gesture_clip(
+                                &mut gestures,
+                                &area.install,
+                                names_ref,
+                                &folder,
+                                &skeleton,
+                                &name,
+                            ) {
+                                found = (name, Some(clip));
+                                break;
+                            }
+                        }
+                        found
+                    } else {
+                        let loaded = load_gesture_clip(
+                            &mut gestures,
+                            &area.install,
+                            names_ref,
+                            &folder,
+                            &skeleton,
+                            &action,
+                        );
+                        (action, loaded)
+                    };
                     // An action that names no clip may set the body's
                     // control parameters instead: the dropship's `RampDown`
                     // eases its `ad_ramp` pose in.
