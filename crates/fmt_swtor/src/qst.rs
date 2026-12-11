@@ -127,6 +127,12 @@ pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
 /// Your Holocom Button" in Attack of the Flesh Raiders names the holo
 /// Derrin Weller, whose record names his conversation).
 pub const TASK_HOLOCALL_NPC: u64 = 0x4000_0000_5d55_1476;
+/// What the map marks for a task, as names: a map note
+/// (`mpn.location.korriban.world.klorslug_infestation.egg_chamber`), a
+/// spawner with the record it places and a number
+/// (`spn.….overseer_tremel;npc.….overseer_tremel;291327631687680`), or an
+/// encounter (`a:enc.….callef`).
+pub const TASK_MAP_TARGETS: u64 = 0x4000_0004_bce1_f1c6;
 /// Set on a task done by answering a holocom call (beside
 /// [`TASK_HOLOCALL_NPC`]).
 pub const TASK_HOLOCALL: u64 = 0x4000_0000_f61a_1708;
@@ -170,6 +176,8 @@ pub struct Task {
     /// Whether this task is done by answering a holocom call
     /// ([`TASK_HOLOCALL`]).
     pub holocall: bool,
+    /// What the map marks for it ([`TASK_MAP_TARGETS`]), as stored.
+    pub map_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -382,6 +390,16 @@ fn task(fields: &[Field]) -> Task {
         hook: ref_id(get(fields, TASK_HOOK)),
         holocall_npc: text(get(fields, TASK_HOLOCALL_NPC)).filter(|n| n.starts_with("npc.")),
         holocall: flag(get(fields, TASK_HOLOCALL)),
+        map_targets: match get(fields, TASK_MAP_TARGETS) {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Str(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        },
     }
 }
 

@@ -41,6 +41,41 @@ pub struct MissionTask {
     pub holocall_npc: Option<String>,
     /// Done by answering a holocom call ("Click On Your Holocom Button").
     pub holocall: bool,
+    /// What the map marks for it while it is open ([`qst::TASK_MAP_TARGETS`]).
+    pub map_targets: Vec<MapTarget>,
+}
+
+/// One thing the map marks for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapTarget {
+    /// A map note, by its record's name (`mpn.…`).
+    Note(String),
+    /// A placed spawner (`spn.…`) and the record it places.
+    Spawner { spawner: String, record: String },
+    /// A placed encounter (`enc.…`).
+    Encounter(String),
+}
+
+impl MapTarget {
+    /// One entry as the quest stores it: `mpn.…`, `spn.…;npc.…;<number>`
+    /// or `a:enc.…`.
+    pub fn parse(raw: &str) -> Option<MapTarget> {
+        let raw = raw.trim();
+        if let Some(enc) = raw.strip_prefix("a:") {
+            return enc
+                .starts_with("enc.")
+                .then(|| MapTarget::Encounter(enc.to_string()));
+        }
+        if raw.starts_with("mpn.") {
+            return Some(MapTarget::Note(raw.to_string()));
+        }
+        let mut parts = raw.split(';');
+        let spawner = parts.next().filter(|p| p.starts_with("spn."))?;
+        Some(MapTarget::Spawner {
+            spawner: spawner.to_string(),
+            record: parts.next().unwrap_or("").to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -325,6 +360,9 @@ pub struct Missions {
     phased_by_name: HashMap<String, Vec<usize>>,
     /// A phased record's id, by its name.
     phase_ids: HashMap<String, u64>,
+    /// The records some step of some mission shows: they exist only while
+    /// a mission shows them ([`Missions::phase`]).
+    phased_in: std::collections::HashSet<u64>,
     /// Records whose fields did not decode, or held no branch list.
     pub unreadable: usize,
     /// Quests whose title the string table did not hold.
@@ -481,32 +519,64 @@ impl Missions {
         self.talks_by_id.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// How many distinct records a kill ticks, and how many an interaction
-    /// ticks.
     /// Whether the player's missions show (`Some(true)`) or hide
     /// (`Some(false)`) the spawner or encounter `record`, or leave it alone
-    /// (`None`: no mission phases it). A mission the player holds or has
-    /// done decides over one not taken yet; among those, hidden wins.
+    /// (`None`: no mission phases it). Each held mission's steps up to the
+    /// one it is at decide, the last step naming the record winning; a done
+    /// mission leaves its last step's states. Held missions decide over
+    /// done ones, and among either, hidden wins. A mission not taken decides
+    /// nothing. When none decides, a record some step anywhere shows is
+    /// hidden: it exists only for a character whose mission shows it (the
+    /// Sith Warrior's other Overseer Tremels, Overseer Tremel's fight), while
+    /// one steps only ever hide stays (an ambient Tremel talking).
     pub fn phase(&self, record: &str, log: &Log) -> Option<bool> {
         let missions = self.phased_by_name.get(record)?;
         let id = *self.phase_ids.get(record)?;
-        let (mut held, mut other) = (None, None);
+        let (mut held, mut done) = (None, None);
         for &i in missions {
             let m = &self.missions[i];
             let progress = log.progress(m.id);
-            let Some(shown) = phase_at(m, id, progress) else {
-                continue;
+            let slot = match progress {
+                Some(Progress::At(_)) => &mut held,
+                Some(Progress::Done) => &mut done,
+                None => continue,
             };
-            let slot = if progress.is_some() {
-                &mut held
-            } else {
-                &mut other
-            };
-            *slot = Some(slot.unwrap_or(true) && shown);
+            if let Some(shown) = phase_at(m, id, progress) {
+                *slot = Some(slot.unwrap_or(true) && shown);
+            }
         }
-        held.or(other)
+        held.or(done)
+            .or_else(|| self.phased_in.contains(&id).then_some(false))
     }
 
+    /// Indexes the phasing of missions given by [`Missions::from_list`],
+    /// with the names of the records their steps phase (the install's
+    /// missions are indexed from the catalog).
+    pub fn index_phases(&mut self, names: &[(u64, &str)]) {
+        for (index, mission) in self.missions.iter().enumerate() {
+            for &(id, name) in names {
+                let named: Vec<bool> = mission
+                    .steps
+                    .iter()
+                    .flat_map(|s| s.phases.iter().filter(|p| p.0 == id).map(|p| p.1))
+                    .collect();
+                if named.is_empty() {
+                    continue;
+                }
+                if named.contains(&true) {
+                    self.phased_in.insert(id);
+                }
+                self.phased_by_name
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(index);
+                self.phase_ids.insert(name.to_string(), id);
+            }
+        }
+    }
+
+    /// How many distinct records a kill ticks, and how many an interaction
+    /// ticks.
     pub fn objective_records(&self) -> (usize, usize) {
         (self.kills_by_name.len(), self.talks_by_name.len())
     }
@@ -683,6 +753,63 @@ impl Missions {
         self.tick(log, &objectives)
     }
 
+    /// The quest variable `variable` of mission `quest` (by name) has been
+    /// set by a world script ("Set Quest State" as the player walks into a
+    /// volume): the held mission's open task on its current step that waits
+    /// on that variable (its [`MissionTask::hook`], "Report to Overseer
+    /// Tremel's New Location" waiting on `hook_go_tremels_office`) is done.
+    pub fn record_hook(&self, log: &mut Log, quest: &str, variable: &str) -> Vec<Change> {
+        let objectives = self.hook_objectives(log, quest, variable);
+        self.tick(log, &objectives)
+    }
+
+    /// Whether [`Self::record_hook`] would do a task now.
+    pub fn waits_on_hook(&self, log: &Log, quest: &str, variable: &str) -> bool {
+        !self.hook_objectives(log, quest, variable).is_empty()
+    }
+
+    fn hook_objectives(&self, log: &Log, quest: &str, variable: &str) -> Vec<Objective> {
+        let Some(&index) = self.by_name.get(quest) else {
+            return vec![];
+        };
+        let m = &self.missions[index];
+        let Some(step) = log.step(m.id) else {
+            return vec![];
+        };
+        m.tasks_at(step)
+            .iter()
+            .filter(|t| {
+                t.hook
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(variable))
+                    && log.task_count(m.id, t.key) < t.count
+            })
+            .map(|t| Objective {
+                mission: index,
+                step,
+                key: t.key,
+                count: t.count,
+            })
+            .collect()
+    }
+
+    /// The open tasks of held missions' current steps that wait on a quest
+    /// variable a script sets, as (mission index, step, the task).
+    pub fn hooked_tasks<'a>(&'a self, log: &Log) -> Vec<(usize, i64, &'a MissionTask)> {
+        let mut out = vec![];
+        for (quest, _) in log.iter() {
+            let (Some(step), Some(&index)) = (log.step(quest), self.by_id.get(&quest)) else {
+                continue;
+            };
+            for t in self.missions[index].tasks_at(step) {
+                if t.hook.is_some() && log.task_count(quest, t.key) < t.count {
+                    out.push((index, step, t));
+                }
+            }
+        }
+        out
+    }
+
     /// A conversation has been played to its end, and its nodes tested the
     /// missions in `tested` (quest, the task states a node required it at):
     /// a held mission's "speak to" task on its current step whose state one
@@ -793,6 +920,10 @@ impl Missions {
                 continue;
             };
             if log.step(mission.id) != Some(objective.step) {
+                continue;
+            }
+            // A task done counts no further ("Kill K'lor'slugs: 6/6").
+            if log.task_count(mission.id, objective.key) >= objective.count {
                 continue;
             }
             let count = log.add_task(mission.id, objective.key, 1);
@@ -932,6 +1063,11 @@ impl Missions {
                         }),
                         holocall_npc: t.holocall_npc.clone(),
                         holocall: t.holocall,
+                        map_targets: t
+                            .map_targets
+                            .iter()
+                            .filter_map(|r| MapTarget::parse(r))
+                            .collect(),
                     }
                 })
                 .collect();
@@ -1028,6 +1164,13 @@ impl Missions {
             ids.sort_unstable();
             ids.dedup();
             for id in ids {
+                if mission
+                    .steps
+                    .iter()
+                    .any(|s| s.phases.iter().any(|&(p, shown)| p == id && shown))
+                {
+                    self.phased_in.insert(id);
+                }
                 if let Some(name) = phased.get(&id) {
                     self.phased_by_name
                         .entry(name.clone())
@@ -1045,40 +1188,37 @@ impl Missions {
 }
 
 /// Whether one mission shows `record` with the player at `progress`: the
-/// flag of the last step up to the player's that names it, in the order the
-/// branch lists its steps. Before the first step that names it (or with the
-/// mission not taken) only a record a later step first shows is hidden (the
-/// captured Benor Unaw); one the first step shows is there to offer the
-/// mission, and one a step hides is there until then. A finished mission
-/// leaves its last step's states. `None` when no step names it.
+/// flag of the last step up to the player's that names it. A step's states
+/// last until a later step names the record again (Derrin Weller, shown at
+/// the first step, stays until step 5 hides him). A step of another branch
+/// follows the first branch up to the step leading into it. A finished
+/// mission leaves its first branch's last states; one not taken decides
+/// nothing. `None` when no step so far names it.
 pub fn phase_at(m: &Mission, record: u64, progress: Option<Progress>) -> Option<bool> {
-    let branch = match progress {
-        Some(Progress::At(s)) => m.step(s).map_or(1, |st| st.branch),
-        _ => 1,
-    };
-    let steps: Vec<&MissionStep> = m.steps.iter().filter(|s| s.branch == branch).collect();
     let flag = |s: &MissionStep| s.phases.iter().find(|(id, _)| *id == record).map(|p| p.1);
-    let (at, first) = steps
-        .iter()
-        .enumerate()
-        .find_map(|(i, s)| flag(s).map(|f| (i, f)))?;
-    // Before it is named: hidden only when a later step first shows it.
-    let before = !(first && at > 0);
-    let upto = match progress {
-        Some(Progress::At(at)) => steps.iter().position(|s| s.number == at),
-        Some(Progress::Done) => steps.len().checked_sub(1),
-        None => None,
+    let path: Vec<&MissionStep> = match progress? {
+        Progress::At(at) => {
+            let here = m.step(at)?;
+            let mut path: Vec<&MissionStep> = vec![];
+            if here.branch != 1 {
+                for s in m.steps.iter().filter(|s| s.branch == 1) {
+                    path.push(s);
+                    if s.next_branches.contains(&here.branch) {
+                        break;
+                    }
+                }
+            }
+            for s in m.steps.iter().filter(|s| s.branch == here.branch) {
+                path.push(s);
+                if s.number == at {
+                    break;
+                }
+            }
+            path
+        }
+        Progress::Done => m.steps.iter().filter(|s| s.branch == 1).collect(),
     };
-    let Some(upto) = upto else {
-        return Some(before);
-    };
-    Some(
-        steps[..=upto]
-            .iter()
-            .rev()
-            .find_map(|s| flag(s))
-            .unwrap_or(before),
-    )
+    path.iter().rev().find_map(|s| flag(s))
 }
 
 /// The `str.qst` table, keyed both ways a string id can arrive: exactly,
@@ -1232,6 +1372,7 @@ mod tests {
         };
         for (index, mission) in out.missions.iter().enumerate() {
             out.by_id.insert(mission.id, index);
+            out.by_name.insert(mission.name.clone(), index);
             for step in &mission.steps {
                 for task in &step.tasks {
                     let objective = Objective {
@@ -1281,6 +1422,71 @@ mod tests {
         );
         assert_eq!(log.progress(Q), Some(sim::quests::Progress::Done));
         assert!(missions.record_kill_by_id(&mut log, K).is_empty(), "done");
+    }
+
+    #[test]
+    fn map_targets_read_as_the_quest_stores_them() {
+        assert_eq!(
+            MapTarget::parse("mpn.location.korriban.world.klorslug_infestation.egg_chamber"),
+            Some(MapTarget::Note(
+                "mpn.location.korriban.world.klorslug_infestation.egg_chamber".into()
+            ))
+        );
+        assert_eq!(
+            MapTarget::parse("spn.a.overseer_tremel;npc.b.overseer_tremel;291327631687680"),
+            Some(MapTarget::Spawner {
+                spawner: "spn.a.overseer_tremel".into(),
+                record: "npc.b.overseer_tremel".into()
+            })
+        );
+        assert_eq!(
+            MapTarget::parse("a:enc.location.tython.callef"),
+            Some(MapTarget::Encounter("enc.location.tython.callef".into()))
+        );
+        assert_eq!(MapTarget::parse("something else"), None);
+    }
+
+    #[test]
+    fn a_script_setting_a_task_s_hook_does_the_task() {
+        let mut m = mission(Q, "qst.test", &[(1, &[(1, 1, &[])]), (2, &[(1, 1, &[K])])]);
+        m.steps[0].tasks[0].hook = Some("hook_go_tremels_office".into());
+        let missions = catalog_with(vec![m]);
+        let mut log = Log::default();
+        log.take(Q);
+        assert!(missions.waits_on_hook(&log, "qst.test", "hook_go_tremels_office"));
+        assert!(!missions.waits_on_hook(&log, "qst.test", "hook_other"));
+        assert!(
+            missions
+                .record_hook(&mut log, "qst.other", "hook_go_tremels_office")
+                .is_empty()
+        );
+        missions.record_hook(&mut log, "qst.test", "hook_go_tremels_office");
+        assert_eq!(log.step(Q), Some(2));
+        assert!(missions.hooked_tasks(&log).is_empty());
+    }
+
+    #[test]
+    fn a_done_task_counts_no_further() {
+        // K'lor'slug Infestation: six kills and the explosives on one step;
+        // kills past six leave the count at six.
+        let other = 0xe000_0000_0000_0022;
+        let missions = catalog_with(vec![mission(
+            Q,
+            "qst.test",
+            &[
+                (1, &[(1, 2, &[K]), (2, 1, &[other])]),
+                (2, &[(1, 1, &[other])]),
+            ],
+        )]);
+        let mut log = Log::default();
+        log.take(Q);
+        missions.record_kill_by_id(&mut log, K);
+        missions.record_kill_by_id(&mut log, K);
+        assert!(missions.record_kill_by_id(&mut log, K).is_empty());
+        assert_eq!(log.task_count(Q, task_key(1, 1, 1)), 2);
+        assert_eq!(log.step(Q), Some(1), "the explosives are still to do");
+        missions.record_kill_by_id(&mut log, other);
+        assert_eq!(log.step(Q), Some(2));
     }
 
     #[test]
@@ -1451,14 +1657,73 @@ mod tests {
         let at = |s| Some(Progress::At(s));
         assert_eq!(phase_at(&m, derrin, at(2)), Some(true));
         assert_eq!(phase_at(&m, derrin, at(6)), Some(false));
-        assert_eq!(phase_at(&m, benor, at(2)), Some(false), "not yet");
+        assert_eq!(phase_at(&m, benor, at(2)), None, "not named yet");
         assert_eq!(phase_at(&m, benor, at(6)), Some(true));
         assert_eq!(phase_at(&m, benor, Some(Progress::Done)), Some(false));
-        // Not taken: before the first step that names it. Derrin, shown
-        // from the first step, is there to offer the mission.
-        assert_eq!(phase_at(&m, benor, None), Some(false));
-        assert_eq!(phase_at(&m, derrin, None), Some(true));
+        // Not taken: it decides nothing.
+        assert_eq!(phase_at(&m, benor, None), None);
+        assert_eq!(phase_at(&m, derrin, None), None);
         assert_eq!(phase_at(&m, 3, at(6)), None, "never named");
+    }
+
+    #[test]
+    fn a_record_a_step_shows_exists_only_while_a_mission_shows_it() {
+        // Overseer Tremel's spots: the intro one (shown at steps 1-2, hidden
+        // from 3), his new one (shown from 3), the judging one another
+        // mission shows, and one talking that steps only ever hide.
+        let (intro, new, judge, talking) = (1u64, 2u64, 3u64, 4u64);
+        let step = |number: i64, phases: Vec<(u64, bool)>| MissionStep {
+            branch: 1,
+            number,
+            phases,
+            tasks: vec![MissionTask {
+                count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let arm = Mission {
+            id: 10,
+            name: "qst.arm".into(),
+            steps: vec![
+                step(1, vec![(intro, true)]),
+                step(2, vec![]),
+                step(3, vec![(intro, false), (new, true)]),
+                step(6, vec![(talking, false)]),
+            ],
+            ..Default::default()
+        };
+        let beast = Mission {
+            id: 11,
+            name: "qst.beast".into(),
+            steps: vec![step(1, vec![(judge, true)]), step(2, vec![(judge, false)])],
+            ..Default::default()
+        };
+        let mut missions = Missions::from_list(vec![arm, beast]);
+        missions.index_phases(&[
+            (intro, "spn.intro"),
+            (new, "spn.new"),
+            (judge, "spn.judge"),
+            (talking, "spn.talking"),
+        ]);
+        let mut log = Log::default();
+        // A character no mission shows them to sees none of them.
+        assert_eq!(missions.phase("spn.intro", &log), Some(false));
+        assert_eq!(missions.phase("spn.judge", &log), Some(false));
+        assert_eq!(missions.phase("spn.talking", &log), None);
+        assert_eq!(missions.phase("spn.other", &log), None);
+        log.take(10);
+        log.set_step(10, 2);
+        assert_eq!(missions.phase("spn.intro", &log), Some(true));
+        assert_eq!(missions.phase("spn.new", &log), Some(false));
+        log.set_step(10, 6);
+        assert_eq!(missions.phase("spn.intro", &log), Some(false));
+        assert_eq!(missions.phase("spn.new", &log), Some(true));
+        assert_eq!(missions.phase("spn.talking", &log), Some(false));
+        assert_eq!(missions.phase("spn.judge", &log), Some(false), "not taken");
+        log.finish(10);
+        assert_eq!(missions.phase("spn.new", &log), Some(true), "left shown");
+        assert_eq!(missions.phase("spn.talking", &log), Some(false));
     }
 
     #[test]
