@@ -148,6 +148,13 @@ fn main() {
             let by_step = |id: u64| -> Option<bool> {
                 here(id).or_else(|| records.get(&id).and_then(|r| r.default))
             };
+            // Sticky hides: the current step's flag, else hidden if an
+            // earlier step (branch 1) last named it hidden, else the default.
+            let sticky = |id: u64| -> Option<bool> {
+                here(id)
+                    .or_else(|| (s.branch == 1 && carried(id) == Some(false)).then_some(false))
+                    .or_else(|| records.get(&id).and_then(|r| r.default))
+            };
             let mut diffs = vec![];
             for &id in &named {
                 let (c, n) = (carried(id), by_step(id));
@@ -174,6 +181,15 @@ fn main() {
                         println!("  s{} target {spawner} hidden (carried)", s.number);
                     }
                 }
+                if s.branch == 1 && sticky(id) == Some(false) {
+                    bump("target hidden, sticky".into());
+                    if carried(id) != Some(false) && !m.name.starts_with("qst.test") {
+                        println!("  STICKY {} s{} target {spawner} hidden", m.name, s.number);
+                    }
+                }
+                if s.branch == 1 && by_step(id) == Some(false) {
+                    bump("target hidden, step, branch 1".into());
+                }
                 if by_step(id) == Some(false) {
                     bump("target hidden, step".into());
                     if show || !m.name.starts_with("qst.test") && carried(id) != Some(false) {
@@ -182,13 +198,17 @@ fn main() {
                 }
             }
             // Two shown spawners placing one NPC.
-            for (label, rule) in [("carried", 0), ("step", 1)] {
-                if rule == 0 && s.branch != 1 {
+            for (label, rule) in [("carried", 0), ("step", 1), ("sticky", 2)] {
+                if rule != 1 && s.branch != 1 {
                     continue;
                 }
                 let mut by_npc: HashMap<&str, Vec<&str>> = HashMap::new();
                 for &id in &named {
-                    let shown = if rule == 0 { carried(id) } else { by_step(id) };
+                    let shown = match rule {
+                        0 => carried(id),
+                        1 => by_step(id),
+                        _ => sticky(id),
+                    };
                     if shown != Some(true) {
                         continue;
                     }
@@ -200,7 +220,10 @@ fn main() {
                 }
                 for (npc, spawners) in by_npc.iter().filter(|(_, v)| v.len() > 1) {
                     bump(format!("two of one npc shown, {label}"));
-                    let new_here = label == "step"
+                    if s.branch == 1 {
+                        bump(format!("two of one npc shown, {label}, branch 1"));
+                    }
+                    let new_here = label == "sticky"
                         && !spawners.iter().all(|sp| {
                             records
                                 .iter()

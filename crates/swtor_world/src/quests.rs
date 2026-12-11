@@ -526,30 +526,44 @@ impl Missions {
 
     /// Whether the player's missions show (`Some(true)`) or hide
     /// (`Some(false)`) the spawner or encounter `record`, or leave it alone
-    /// (`None`: no mission phases it). A step's list is the whole state of
-    /// the records its mission phases: the current step of each held
-    /// mission decides the records it names (hidden wins between two), and
-    /// a record no current step names is in its own default state
-    /// ([`Missions::set_phase_defaults`]): a spawner that starts by itself
-    /// is there, any other only while a step shows it. Designers repeat a
-    /// record on every step it should keep (Landing Party lists the ship and
-    /// Skavak on each), and one a step leaves out goes back to its default:
-    /// Corso Riggs's no-conversation spawner, shown at step 4 only, is gone
-    /// when step 5 shows the one the player speaks to; Overseer Tremel's
-    /// office spawner is empty from step 4 to 7 while his intro one stands.
-    /// Done missions and missions not taken decide nothing. A record whose
-    /// default is not known is hidden when some step anywhere shows it.
+    /// (`None`: no mission phases it). The current step of each held
+    /// mission decides the records it names (hidden wins between two). A
+    /// record no current step names stays hidden if a step the player has
+    /// been through, in a held or a done mission, last named it hidden: a
+    /// hide holds (AFR's captured Benor Unaw, hidden from step 8 and not
+    /// named after step 10, is not in the Gnarls cave again; the armory's
+    /// warblade, taken at Arm Yourself 6, is not back on its rack). A show
+    /// lasts only while its step is current: otherwise the record is in its
+    /// own default state ([`Missions::set_phase_defaults`]), so a spawner
+    /// that starts by itself is there and any other is not. Designers repeat
+    /// a record on every step it should stay shown (Landing Party lists
+    /// Skavak and the ship on each), so Corso Riggs's no-conversation
+    /// spawner, shown at step 4 only, is gone when step 5 shows the one the
+    /// player speaks to, and Overseer Tremel's office spawner is empty from
+    /// Arm Yourself 4 to 7 while his intro one stands. Missions not taken
+    /// decide nothing. A record whose default is not known is hidden when
+    /// some step anywhere shows it.
     pub fn phase(&self, record: &str, log: &Log) -> Option<bool> {
         let missions = self.phased_by_name.get(record)?;
         let id = *self.phase_ids.get(record)?;
-        let mut held = None;
+        let (mut current, mut hidden) = (None, false);
         for &i in missions {
             let m = &self.missions[i];
-            if let Some(shown) = phase_at(m, id, log.progress(m.id)) {
-                held = Some(held.unwrap_or(true) && shown);
+            let walked: Vec<i64> = log
+                .tasks_of(m.id)
+                .map(|(key, _)| i64::from(key >> 20))
+                .collect();
+            match phase_at(m, id, log.progress(m.id), &walked) {
+                Some(StepPhase::Current(shown)) => {
+                    current = Some(current.unwrap_or(true) && shown);
+                }
+                Some(StepPhase::HiddenEarlier) => hidden = true,
+                None => {}
             }
         }
-        held.or_else(|| self.phase_defaults.get(&id).copied())
+        current
+            .or(hidden.then_some(false))
+            .or_else(|| self.phase_defaults.get(&id).copied())
             .or_else(|| self.phased_in.contains(&id).then_some(false))
     }
 
@@ -1272,18 +1286,100 @@ fn phase_defaults(
     out
 }
 
-/// Whether one mission's current step shows (`Some(true)`) or hides
-/// (`Some(false)`) `record`; `None` when the mission is not held or its
-/// step doesn't name the record (a done mission's steps no longer apply).
-pub fn phase_at(m: &Mission, record: u64, progress: Option<Progress>) -> Option<bool> {
-    let Some(Progress::At(at)) = progress else {
-        return None;
+/// What one mission says of a phased record ([`phase_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepPhase {
+    /// Its current step shows (`true`) or hides (`false`) the record.
+    Current(bool),
+    /// No current step names it, and the last step the player went through
+    /// that did hid it.
+    HiddenEarlier,
+}
+
+/// What mission `m` says of `record` with the player at `progress`:
+/// the current step's flag when it names the record, else
+/// [`StepPhase::HiddenEarlier`] when the last step walked that named it hid
+/// it (a done mission: the last of all its walked steps), else `None`.
+/// `walked` lists the branches the log has done tasks in.
+pub fn phase_at(
+    m: &Mission,
+    record: u64,
+    progress: Option<Progress>,
+    walked: &[i64],
+) -> Option<StepPhase> {
+    let flag = |s: &MissionStep| s.phases.iter().find(|(id, _)| *id == record).map(|p| p.1);
+    let path = walked_steps(m, progress?, walked)?;
+    if let Some(Progress::At(at)) = progress
+        && let Some(shown) = m.step(at).and_then(|s| flag(s))
+    {
+        return Some(StepPhase::Current(shown));
+    }
+    let before = match progress? {
+        Progress::At(_) => &path[..path.len().saturating_sub(1)],
+        Progress::Done => &path[..],
     };
-    m.step(at)?
-        .phases
-        .iter()
-        .find(|(id, _)| *id == record)
-        .map(|p| p.1)
+    (before.iter().rev().find_map(|s| flag(s)) == Some(false)).then_some(StepPhase::HiddenEarlier)
+}
+
+/// The steps the player has been through in mission `m`, in order, the
+/// current one last. Held: the branches walked to the current step, back
+/// to branch 1, each the one whose step leads into the next (a branch the
+/// log has done tasks in first; Judge and Executioner's second judgement
+/// follows the first's). Done: branch 1 and every branch walked.
+fn walked_steps<'a>(
+    m: &'a Mission,
+    progress: Progress,
+    walked: &[i64],
+) -> Option<Vec<&'a MissionStep>> {
+    match progress {
+        Progress::At(at) => {
+            let here = m.step(at)?;
+            let mut chain = vec![here.branch];
+            while let Some(&last) = chain.last()
+                && last != 1
+                && chain.len() < 16
+            {
+                let into = |s: &&MissionStep| s.next_branches.contains(&last);
+                let from = m
+                    .steps
+                    .iter()
+                    .filter(into)
+                    .map(|s| s.branch)
+                    .filter(|b| !chain.contains(b))
+                    .min_by_key(|b| (!walked.contains(b), *b == 1));
+                match from {
+                    Some(b) => chain.push(b),
+                    None => {
+                        chain.push(1);
+                        break;
+                    }
+                }
+            }
+            chain.reverse();
+            let mut path: Vec<&MissionStep> = vec![];
+            for pair in chain.windows(2) {
+                for s in m.steps.iter().filter(|s| s.branch == pair[0]) {
+                    path.push(s);
+                    if s.next_branches.contains(&pair[1]) {
+                        break;
+                    }
+                }
+            }
+            for s in m.steps.iter().filter(|s| s.branch == here.branch) {
+                path.push(s);
+                if s.number == at {
+                    break;
+                }
+            }
+            Some(path)
+        }
+        Progress::Done => Some(
+            m.steps
+                .iter()
+                .filter(|s| s.branch == 1 || walked.contains(&s.branch))
+                .collect(),
+        ),
+    }
 }
 
 /// The `str.qst` table, keyed both ways a string id can arrive: exactly,
@@ -1698,42 +1794,73 @@ mod tests {
     }
 
     #[test]
-    fn the_current_step_alone_names_a_record_s_state() {
+    fn a_show_lasts_its_step_and_a_hide_holds() {
         // Landing Party: Corso Riggs's no-conversation spawner is shown at
         // step 4 only; step 5 shows the one the player speaks to and leaves
-        // the first out, so it is gone. A later branch's step decides on
-        // its own (Judge and Executioner's 4001 shows the caged Solentz).
-        let (nc, battle, solentz) = (1u64, 2u64, 3u64);
-        let step = |branch: i64, number: i64, phases: Vec<(u64, bool)>| MissionStep {
-            branch,
-            number,
-            phases,
-            ..Default::default()
-        };
+        // the first out, so it is gone. Attack of the Flesh Raiders: the
+        // captured Benor is hidden at step 8 and not named at 11: he stays
+        // hidden, also once the mission is done. A later branch's step
+        // decides on its own (Judge and Executioner's 4001 shows the caged
+        // Solentz the first judgement's 2002 hid).
+        let (nc, battle, benor, solentz) = (1u64, 2u64, 3u64, 4u64);
+        let step =
+            |branch: i64, number: i64, phases: Vec<(u64, bool)>, next: Vec<i64>| MissionStep {
+                branch,
+                number,
+                phases,
+                next_branches: next,
+                ..Default::default()
+            };
         let m = Mission {
             id: 9,
             steps: vec![
-                step(1, 3, vec![]),
-                step(1, 4, vec![(nc, true)]),
-                step(1, 5, vec![(battle, true)]),
-                step(2, 2002, vec![(solentz, false)]),
-                step(4, 4001, vec![(solentz, true)]),
+                step(1, 3, vec![(benor, true)], vec![]),
+                step(1, 4, vec![(nc, true)], vec![]),
+                step(1, 5, vec![(battle, true)], vec![]),
+                step(1, 8, vec![(benor, false)], vec![]),
+                step(1, 11, vec![], vec![2, 4]),
+                step(2, 2002, vec![(solentz, false)], vec![]),
+                step(2, 2003, vec![], vec![4]),
+                step(4, 4001, vec![(solentz, true)], vec![]),
+                step(4, 4002, vec![], vec![]),
             ],
             ..Default::default()
         };
         let at = |s| Some(Progress::At(s));
-        assert_eq!(phase_at(&m, nc, at(4)), Some(true));
-        assert_eq!(phase_at(&m, nc, at(5)), None, "left out: its default");
-        assert_eq!(phase_at(&m, battle, at(5)), Some(true));
-        assert_eq!(phase_at(&m, nc, at(3)), None);
-        assert_eq!(phase_at(&m, solentz, at(2002)), Some(false));
-        assert_eq!(phase_at(&m, solentz, at(4001)), Some(true));
-        assert_eq!(phase_at(&m, battle, Some(Progress::Done)), None, "done");
-        assert_eq!(phase_at(&m, battle, None), None, "not taken");
+        let (shown, hidden) = (
+            Some(StepPhase::Current(true)),
+            Some(StepPhase::Current(false)),
+        );
+        let earlier = Some(StepPhase::HiddenEarlier);
+        assert_eq!(phase_at(&m, nc, at(4), &[]), shown);
+        assert_eq!(
+            phase_at(&m, nc, at(5), &[]),
+            None,
+            "a show ends: its default"
+        );
+        assert_eq!(phase_at(&m, battle, at(5), &[]), shown);
+        assert_eq!(phase_at(&m, benor, at(5), &[]), None);
+        assert_eq!(phase_at(&m, benor, at(8), &[]), hidden);
+        assert_eq!(phase_at(&m, benor, at(11), &[]), earlier);
+        assert_eq!(phase_at(&m, benor, Some(Progress::Done), &[]), earlier);
+        assert_eq!(
+            phase_at(&m, battle, Some(Progress::Done), &[]),
+            None,
+            "done"
+        );
+        assert_eq!(phase_at(&m, battle, None, &[]), None, "not taken");
+        assert_eq!(phase_at(&m, solentz, at(2003), &[1, 2]), earlier);
+        assert_eq!(phase_at(&m, solentz, at(4001), &[1, 2]), shown);
+        assert_eq!(
+            phase_at(&m, solentz, at(4002), &[1, 2]),
+            None,
+            "shown last: default"
+        );
+        assert_eq!(phase_at(&m, solentz, at(4002), &[1]), None, "from branch 1");
     }
 
     #[test]
-    fn a_record_no_current_step_names_is_in_its_own_default_state() {
+    fn a_record_no_step_holds_is_in_its_own_default_state() {
         // Overseer Tremel's spots: the intro one starts by itself (shown at
         // steps 1-2, hidden at 3, shown again at 4); his office one is there
         // only while a step shows it (3, then 8); a judging one another
@@ -1799,15 +1926,30 @@ mod tests {
             Some(false),
             "one Tremel"
         );
+        log.set_step(10, 5);
+        assert_eq!(
+            missions.phase("spn.intro", &log),
+            Some(true),
+            "shown at 4: default"
+        );
         log.set_step(10, 6);
         assert_eq!(missions.phase("spn.office", &log), Some(false));
         assert_eq!(missions.phase("spn.talking", &log), Some(false));
         log.set_step(10, 8);
         assert_eq!(missions.phase("spn.office", &log), Some(true));
-        assert_eq!(missions.phase("spn.intro", &log), Some(true), "its default");
+        assert_eq!(
+            missions.phase("spn.intro", &log),
+            Some(false),
+            "hidden at 6"
+        );
         log.finish(10);
         assert_eq!(missions.phase("spn.office", &log), Some(false), "done");
-        assert_eq!(missions.phase("spn.talking", &log), Some(true));
+        assert_eq!(
+            missions.phase("spn.talking", &log),
+            Some(false),
+            "hidden at 8"
+        );
+        assert_eq!(missions.phase("spn.intro", &log), Some(false));
     }
 
     #[test]
