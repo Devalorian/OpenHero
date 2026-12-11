@@ -16,7 +16,7 @@ mod script;
 mod spawn_nodes;
 mod step;
 
-pub use attach::NAMEPLATE_HEIGHT;
+pub use attach::{ABOVE_NAMEPLATE, NAMEPLATE_HEIGHT};
 pub use graph::{
     FxId, FxInstance, FxStopNow, actor_fx_id, mirror_body_ids, spawn_actor_fx, spawn_actor_fx_at,
     spawn_fx, spawn_world_fx, step_fx_instances, stop_world_fx,

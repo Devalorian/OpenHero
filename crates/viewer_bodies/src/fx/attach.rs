@@ -84,7 +84,7 @@ pub const NAMEPLATE_HEIGHT: f32 = 2.15;
 
 /// How far above the nameplate an effect on the `nameplate` bone hangs: SWTOR
 /// draws its mission markers there, over the name.
-const ABOVE_NAMEPLATE: f32 = 0.75;
+pub const ABOVE_NAMEPLATE: f32 = 0.75;
 
 pub(super) fn find_attach(
     target: AttachTarget,
