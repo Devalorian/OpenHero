@@ -62,12 +62,20 @@ pub struct PlaceableInfo {
     /// `abl.placeables.destroy.*` ability): a mission's "destroy" task
     /// counts it, and it goes to its destroyed state.
     pub destroys: bool,
+    /// The interact ability's record name (`plcAbilitySpecOnUse`), such as
+    /// `abl.placeables.ship.shipenter` on a spaceport's door to the
+    /// player's ship.
+    pub use_ability: Option<String>,
+    /// The hydra script the placeable runs (`plcHydraScript`), read.
+    /// Placeables that share a script share one copy.
+    pub script: Option<Arc<crate::hydra::Script>>,
 }
 
 /// Extracts interactive placeable metadata from area spawners and `plc.` GOM
 /// prototypes (doors, terminals, consoles, mission objects).
 pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Vec<PlaceableInfo> {
     let mut out = Vec::new();
+    let mut scripts: HashMap<u64, Option<Arc<crate::hydra::Script>>> = HashMap::new();
     for spawner in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
         let Ok(records) = spawned_records_from(source, spawner) else {
             continue;
@@ -100,6 +108,17 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
             || field(fields, PLC_KIND_NAME)
                 .and_then(as_text)
                 .is_some_and(|k| k.to_ascii_lowercase().contains("destroy"));
+        let use_ability = ability.as_ref().map(|(name, _)| name.clone());
+        let script = match field(fields, crate::catalog::PLACEABLE_PROGRAM) {
+            Some(Value::Ref(id)) => scripts
+                .entry(*id)
+                .or_insert_with(|| {
+                    let (name, fields) = source.fields_and_name_by_id(*id).ok()?;
+                    Some(Arc::new(crate::hydra::read(&name, &fields.fields)))
+                })
+                .clone(),
+            _ => None,
+        };
         let string_id = field(fields, PLC_LOCALIZED_NAME).and_then(|v| {
             let Value::Map(entries) = v else {
                 return None;
@@ -131,6 +150,8 @@ pub fn placeable_infos(source: &dyn PrototypeSource, spawners: &[Spawner]) -> Ve
                 string_id,
                 use_ms,
                 destroys,
+                use_ability,
+                script,
             });
         }
     }

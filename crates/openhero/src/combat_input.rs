@@ -864,6 +864,7 @@ fn use_near_object(g: &mut Game, missions: Option<&swtor_world::quests::Missions
                 i.kind,
                 play::interact::InteractableKind::MissionObject
                     | play::interact::InteractableKind::Terminal
+                    | play::interact::InteractableKind::AreaExit
             ) || (i.kind == play::interact::InteractableKind::Door
                 // A door the player's current step has them use (the
                 // council chamber's).
@@ -2222,6 +2223,17 @@ pub(crate) fn step(
     // An object used to the end: its use counts for the missions naming
     // it, and one that is destroyed by it is a kill for "Destroy the …"
     // tasks and leaves the scene.
+    // An area exit used: its trip starts next frame, and it counts for
+    // no mission.
+    if let Some(id) = g.used_object
+        && g.interactables
+            .iter()
+            .any(|i| i.id == id && i.kind == play::interact::InteractableKind::AreaExit)
+    {
+        g.used_object = None;
+        let from = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+        crate::area_exits::ask(id, from);
+    }
     if let Some(id) = g.used_object.take()
         && let Some(n) = g.interactables.iter().position(|i| i.id == id)
     {

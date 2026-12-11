@@ -753,6 +753,16 @@ fn scene_sound(event: &str, stop: bool) -> viewer_bodies::fx::AttenuatedSoundEve
     }
 }
 
+/// A sound dummy that a cutscene plays on no actor and no mark. Its sounds
+/// play without a position, as the scene's own sound commands do, so they
+/// are heard wherever the camera is.
+fn unplaced_sound(mut spec: swtor_world::fx::ResolvedFx) -> swtor_world::fx::ResolvedFx {
+    for sound in &mut spec.sounds {
+        sound.is_3d = false;
+    }
+    spec
+}
+
 /// `Play_cine_custom_ship_idle` is ended by `Stop_cine_custom_ship_idle`.
 fn stop_event_of(event: &str) -> String {
     match event.get(..5) {
@@ -1749,9 +1759,6 @@ pub fn film(
                         }
                         keep
                     });
-                    for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
-                        fx_sounds.0.push(scene_sound(&stop_event_of(&event), true));
-                    }
                     continue;
                 }
                 // The actor it plays on: its nodes sit on that actor's bones
@@ -1774,16 +1781,15 @@ pub fn film(
                     }
                     _ => None,
                 };
-                // An effect that draws starts its own sounds when its nodes
-                // start. One that cannot be built, such as a sound dummy
-                // (`Cinematics/audio_dummies/…`), carries only a sound list,
-                // so its events start here.
-                let spec = swtor_world::fx::resolve(&area.install, &fx, false);
-                if spec.is_none() {
-                    for event in swtor_world::sfx::fxspec_sounds(&area.install, &fx) {
-                        fx_sounds.0.push(scene_sound(&event, false));
-                    }
-                }
+                // An effect starts its own sounds when its nodes start. A
+                // sound dummy (`Cinematics/audio_dummies/…`) has no effect
+                // graph, so it plays as an effect that holds only its sound
+                // node. Stopping the effect plays the node's stop event.
+                let spec = if swtor_world::sfx::is_sound_dummy(&fx) {
+                    swtor_world::fx::resolve_sound_dummy(&area.install, &fx, false, &[])
+                } else {
+                    swtor_world::fx::resolve(&area.install, &fx, false)
+                };
                 if let Some(spec) = spec {
                     let effect = match (on, at) {
                         (Some(id), _) => {
@@ -1796,6 +1802,14 @@ pub fn film(
                                 at.x, at.y, at.z
                             );
                             Some(viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at))
+                        }
+                        (None, None) if swtor_world::sfx::is_sound_dummy(&fx) => {
+                            println!("cutscene sound dummy: {fx}, with no place");
+                            Some(viewer_bodies::fx::spawn_world_fx(
+                                &mut commands,
+                                unplaced_sound(spec),
+                                Vec3::ZERO,
+                            ))
                         }
                         (None, None) => None,
                     };
@@ -2339,28 +2353,36 @@ pub fn film(
                         .map(|(_, _, _, tr, _)| tr.translation + Vec3::Y),
                 };
                 for fx in &parsed.effects {
-                    let mut drawn = false;
-                    if let Some(at) = at
-                        && let Some(spec) = swtor_world::fx::resolve_with_params(
+                    // A sound dummy has no effect graph of its own: it plays
+                    // as an effect that holds only its sound node, with the
+                    // dummy's distances, delays and stop event.
+                    let spec = if swtor_world::sfx::is_sound_dummy(&fx.fx) {
+                        swtor_world::fx::resolve_sound_dummy(
                             &area.install,
                             &fx.fx,
                             false,
                             &fx.params,
                         )
-                    {
+                    } else {
+                        swtor_world::fx::resolve_with_params(
+                            &area.install,
+                            &fx.fx,
+                            false,
+                            &fx.params,
+                        )
+                    };
+                    let placed = match (at, spec) {
+                        (Some(at), Some(spec)) => Some((spec, at)),
+                        (None, Some(spec)) if swtor_world::sfx::is_sound_dummy(&fx.fx) => {
+                            Some((unplaced_sound(spec), Vec3::ZERO))
+                        }
+                        _ => None,
+                    };
+                    if let Some((spec, at)) = placed {
                         let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
                         cutscene
                             .effects
                             .push((format!("{target:?}|{script}"), effect));
-                        drawn = true;
-                    }
-                    // An effect that draws starts its own sounds. One that does
-                    // not, such as a sound dummy, has only its event, and that
-                    // starts here.
-                    if !drawn {
-                        for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
-                            fx_sounds.0.push(scene_sound(&event, false));
-                        }
                     }
                 }
                 for shake in &parsed.camera_shakes {

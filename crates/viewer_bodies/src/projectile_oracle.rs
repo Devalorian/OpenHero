@@ -53,6 +53,10 @@ pub struct TrackedProjectile {
     pub age: f32,
     pub timeout_secs: f32,
     pub near_fired: bool,
+    /// Whether the oracle's own target lookup moves the destination. A
+    /// launched effect projectile sets its destination itself (see
+    /// [`ProjectileOracle::set_destination`]).
+    pub track_target: bool,
 }
 
 /// Central registry tracking active combat projectiles by transaction ID.
@@ -100,9 +104,55 @@ impl ProjectileOracle {
                 age: 0.0,
                 timeout_secs: timeout_secs.clamp(0.1, 15.0),
                 near_fired: false,
+                track_target: true,
             },
         );
         tx_id
+    }
+
+    /// Registers an effect projectile launched the client's way. Its
+    /// destination is set each frame by its carrier (the destination bone).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch(
+        &mut self,
+        caster: EntityId,
+        target: Option<EntityId>,
+        ability: AbilityId,
+        projectile_name: impl Into<String>,
+        start_pos: Vec3,
+        target_pos: Vec3,
+        speed_m: f32,
+        near_distance_m: f32,
+        timeout_secs: f32,
+    ) -> ProjectileTransactionId {
+        let tx = self.register(
+            caster,
+            target,
+            ability,
+            projectile_name,
+            start_pos,
+            target_pos,
+            speed_m,
+            near_distance_m,
+            timeout_secs,
+        );
+        if let Some(p) = self.active.get_mut(&tx) {
+            p.track_target = false;
+            p.speed_m = speed_m.max(0.01);
+        }
+        tx
+    }
+
+    /// Moves a launched projectile's destination.
+    pub fn set_destination(&mut self, tx_id: ProjectileTransactionId, pos: Vec3) {
+        if let Some(p) = self.active.get_mut(&tx_id) {
+            p.target_pos = pos;
+        }
+    }
+
+    /// A live projectile's position and destination.
+    pub fn flight(&self, tx_id: ProjectileTransactionId) -> Option<(Vec3, Vec3)> {
+        self.active.get(&tx_id).map(|p| (p.position, p.target_pos))
     }
 
     /// Reassigns a live projectile to a new target entity and destination point.
@@ -151,7 +201,8 @@ impl ProjectileOracle {
         let mut finished = Vec::new();
         for (&tx_id, proj) in &mut self.active {
             proj.age += dt;
-            if let Some(tid) = proj.target
+            if proj.track_target
+                && let Some(tid) = proj.target
                 && let Some(live_pos) = lookup_target(tid)
             {
                 proj.target_pos = live_pos;

@@ -439,30 +439,15 @@ pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
     out
 }
 
-/// When a script's sound plays, by its step's trigger. Trigger 12 is the
-/// hit in every script read (Force Leap, Slash), 49 is Force Leap's landing
-/// and 65 Slash's second hit. The rest, such as the swings on 18 and 64,
-/// are played when the ability is used. This split is read from those two
-/// scripts, not from a table of triggers.
-pub fn plays_on_hit(trigger: Option<u32>) -> bool {
-    matches!(trigger, Some(12 | 49 | 65))
-}
-
 /// True when an effect is a sound dummy: a name that starts with `audio_`.
 ///
 /// A `PLAY_SOUND` command names `audio_ability_general_dummy` and puts its
-/// event in the `@audio` parameter. Cutscenes place sound dummies too. The
-/// effect graph never builds one: `fx::resolve_with_params` refuses every
-/// name that starts with `audio_`, and there is no effect file to draw.
+/// event in the `@audio` parameter. Cutscenes place sound dummies too. A
+/// dummy has no effect graph of its own, so `fx::resolve_with_params`
+/// refuses it, and `fx::resolve_sound_dummy` resolves it to an effect that
+/// holds only its sound node.
 pub fn is_sound_dummy(fx: &str) -> bool {
     fx.rsplit('/').next().unwrap_or(fx).starts_with("audio_")
-}
-
-/// The events a sound dummy plays, read from its effect file's sound list.
-///
-/// A real effect returns nothing, because its graph starts its own sounds.
-pub fn sound_dummy_events(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
-    caller_started_events(fx, None, || fxspec_sounds(install, fx))
 }
 
 /// Every event an effect can play, whoever starts it: the event its
@@ -481,90 +466,9 @@ pub fn all_effect_events(
     out
 }
 
-/// The sound events an effect script's effect plays.
-///
-/// The effect graph starts the sounds of every effect it builds, and on such
-/// an effect the `@audio` parameter is bound to the sound node that lists it,
-/// so the graph starts that event as well. Only a sound dummy's event is
-/// started by the caller, because the graph never builds a dummy. Starting a
-/// real effect's sounds here too played each of them twice (audit item L7).
-pub fn effect_sounds(install: &tor_vfs::Install, fx: &fmt_swtor::gom::epp::PlayFx) -> Vec<String> {
-    caller_started_events(&fx.fx, fx.sound(), || fxspec_sounds(install, &fx.fx))
-}
-
-/// The events a caller starts itself for an effect: a sound dummy's `@audio`
-/// event, or else the sound list of its effect file. Any other effect returns
-/// nothing, because its graph starts its sounds.
-fn caller_started_events(
-    fx: &str,
-    audio: Option<&str>,
-    sound_list: impl FnOnce() -> Vec<String>,
-) -> Vec<String> {
-    if !is_sound_dummy(fx) {
-        return vec![];
-    }
-    if let Some(event) = audio {
-        return vec![event.to_string()];
-    }
-    // A `PLAY_SOUND` command with no event names nothing; the dummy's own
-    // list is not the sound it asked for.
-    if fx.rsplit('/').next().unwrap_or(fx) == fmt_swtor::gom::epp::SOUND_FX {
-        return vec![];
-    }
-    sound_list()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_hit_triggers_play_on_the_hit() {
-        assert!(plays_on_hit(Some(12)));
-        assert!(!plays_on_hit(Some(18)));
-        assert!(!plays_on_hit(None));
-    }
-
-    #[test]
-    fn a_real_effect_leaves_its_sounds_to_the_effect_graph() {
-        // The graph starts these, including the event `@audio` binds, so the
-        // caller must not start them as well.
-        assert!(
-            caller_started_events("abilities/jedi_consular/force_slam", None, || vec![
-                "Play_graph".into()
-            ])
-            .is_empty()
-        );
-        assert!(
-            caller_started_events(
-                "abilities/sith_inquisitor/lightning_drain",
-                Some("Play_bound"),
-                Vec::new
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_sound_dummy_plays_the_event_it_names() {
-        assert_eq!(
-            caller_started_events(
-                "audio_ability_general_dummy",
-                Some("Play_force_leap"),
-                Vec::new
-            ),
-            vec!["Play_force_leap"]
-        );
-        // A `PLAY_SOUND` with no event names nothing at all.
-        assert!(caller_started_events("audio_ability_general_dummy", None, Vec::new).is_empty());
-        // A placed dummy carries its event in its own sound list.
-        assert_eq!(
-            caller_started_events("cinematics/audio_dummies/audio_holocall", None, || vec![
-                "Play_holo".into()
-            ]),
-            vec!["Play_holo"]
-        );
-    }
 
     #[test]
     fn sound_dummies_are_the_effects_named_audio() {

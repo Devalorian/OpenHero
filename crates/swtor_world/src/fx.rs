@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use fmt_swtor::fxlightning as fxspec_lightning;
 use fmt_swtor::fxspec::{self, Curve, FxSpec, FxSpecXml, Interp, Keyframe, Range};
 
 /// Billboard orientation mode from `.OrientationAxis`.
@@ -19,6 +20,147 @@ pub enum OrientationAxis {
     Z,
     None,
 }
+/// An object a node names: the effect's caster, its target, another node
+/// of the effect, or nothing.
+///
+/// The client compares these names by an exact-case hash, so `CASTER` and
+/// `TARGET` are the only spellings that mean the caster and the target.
+/// Empty, `DEFAULT`, `NOTHING` and `NOTARGET` name nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NodeRef {
+    #[default]
+    None,
+    Caster,
+    Target,
+    Node(String),
+}
+
+impl NodeRef {
+    /// Reads a name as the client does.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "" | "DEFAULT" | "NOTHING" | "NOTARGET" => NodeRef::None,
+            "CASTER" => NodeRef::Caster,
+            "TARGET" => NodeRef::Target,
+            other => NodeRef::Node(other.to_string()),
+        }
+    }
+
+    /// The node name, when this names a node.
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            NodeRef::Node(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// An emitter's mover: it flies a free emitter toward a destination.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NodeMover {
+    /// Metres per second.
+    pub speed: f32,
+    pub target: NodeRef,
+    /// The destination bone list, in the order the client tries them.
+    pub target_bones: Vec<String>,
+    /// Metres, in the destination bone's own space.
+    pub offset: [f32; 3],
+    /// Turn the node's +Z toward the destination.
+    pub facing: bool,
+}
+
+/// Where a node sits, converted to metres but otherwise exactly as the
+/// effect file states it. `docs/FX-PLACEMENT-SPEC.md` describes how the
+/// client uses each field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    pub attach: NodeRef,
+    /// The attach bone list, in the order the client tries them.
+    pub attach_bones: Vec<String>,
+    /// Metres, in the bone's (or parent's) own space.
+    pub attach_position: [f32; 3],
+    /// Degrees: x pitch, y yaw, z roll.
+    pub attach_rotation: [f32; 3],
+    pub start: NodeRef,
+    pub start_bones: Vec<String>,
+    /// Metres, in world space.
+    pub start_offset: [f32; 3],
+    /// `_fxRotation`, degrees. A free emitter starts with it.
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub use_group_scale: bool,
+    /// The emitter's `_fxExpiredPosition` (metres) when
+    /// `_fxUseExpiredPosition` is set.
+    pub expired_position: Option<[f32; 3]>,
+    /// Emitters only.
+    pub mover: Option<NodeMover>,
+    /// Lightning only: the bolt's far end.
+    pub bolt_end: NodeRef,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Placement {
+            attach: NodeRef::None,
+            attach_bones: Vec::new(),
+            attach_position: [0.0; 3],
+            attach_rotation: [0.0; 3],
+            start: NodeRef::None,
+            start_bones: Vec::new(),
+            start_offset: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            use_group_scale: false,
+            expired_position: None,
+            mover: None,
+            bolt_end: NodeRef::None,
+        }
+    }
+}
+
+/// Splits a bone list as the client does: by commas, keeping the order.
+pub fn bone_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl Placement {
+    /// The placement of a scene node. `emitter` turns on the mover fields,
+    /// which only the client's emitter class has.
+    pub fn from_node(p: &fxspec::NodePlacement, emitter: bool) -> Self {
+        let m = |v: [f32; 3]| mul_scale3(v, FX_TO_METRES);
+        let target = NodeRef::parse(&p.target_name);
+        // The client builds an emitter's mover when it has a speed and a
+        // target. A facing emitter with a target but no speed only turns
+        // toward the target when it starts.
+        let mover = (emitter && (p.speed > 0.0 || p.facing) && target != NodeRef::None).then(|| NodeMover {
+            speed: p.speed.max(0.0) * FX_TO_METRES,
+            target: target.clone(),
+            target_bones: bone_list(&p.target_bone_name),
+            offset: m(p.offset),
+            facing: p.facing,
+        });
+        Placement {
+            attach: NodeRef::parse(&p.attach_to),
+            attach_bones: bone_list(&p.attach_bone),
+            attach_position: m(p.attach_position),
+            attach_rotation: p.attach_rotation,
+            start: NodeRef::parse(&p.start_loc),
+            start_bones: bone_list(&p.start_loc_bone),
+            start_offset: m(p.start_loc_offset),
+            rotation: p.rotation,
+            scale: p.scale,
+            use_group_scale: p.use_group_scale,
+            expired_position: (emitter && p.use_expired_position).then(|| m(p.expired_position)),
+            mover,
+            bolt_end: if emitter { NodeRef::None } else { target },
+        }
+    }
+}
+
 /// Which combatant an effect node attaches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AttachTarget {
@@ -274,6 +416,8 @@ fn parse_follow_axis_mode(raw: &str) -> FollowAxisMode {
 /// A resolved live dummy scene-graph node (`DUMMY_EMITTER` or `fxtemplate_dummy_*.prt`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDummy {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -352,34 +496,20 @@ pub struct ResolvedModelFader {
     pub reverse_curve: Option<TransformCurve>,
 }
 
-/// A periodic sub-`.fxspec` spawner from a `.prt` with `.ParticleType=FXSPEC`
-/// or `.DoChildEmitter=true` pointing at a nested `.EmitFXSpec` (e.g. Force Storm
-/// sky-to-ground lightning strikes across an AoE radius).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedSubFxSpawner {
-    pub name: String,
-    /// The node's start conditions, checked when it starts.
-    pub gate: fxspec::StartGate,
-    pub owner_name: String,
-    pub attach_target: AttachTarget,
-    pub attach_bone: String,
-    pub attach_to_node: Option<String>,
-    pub when_to_start: FxTrigger,
-    pub start_fx_name: String,
-    pub when_to_stop: FxTrigger,
-    pub stop_fx_name: String,
-    pub start_delay: f32,
-    pub stop_delay: f32,
-    pub start_tick: u32,
-    pub stop_tick: u32,
-    pub emit_frequency: f32,
-    pub radius: [f32; 3],
-    pub group_timeout: f32,
-    pub sub_fx: Box<ResolvedFx>,
-}
 /// A resolved billboard particle burst or emitter from `_fxEmitterList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedEmitter {
+    /// The emitter's particle file and the chain of particle files its
+    /// `EmitSpec` names, read the way the client reads them.
+    pub tree: Option<std::sync::Arc<ParticleTree>>,
+    /// The effect a nested-effect particle starts, from its `EmitFXSpec`.
+    pub particle_fx: Option<std::sync::Arc<ResolvedFx>>,
+    /// The materials of a model particle's model.
+    pub particle_model_materials: Vec<ResolvedModelMaterial>,
+    /// The node's `_fxTintColor`, which multiplies every particle's colour.
+    pub tint: [f32; 4],
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -421,6 +551,9 @@ pub struct ResolvedEmitter {
     pub lifespan_range_unmodified: Range,
     /// The `_fxParticleLifeSpanModifier` the lifespan above was resolved with.
     pub lifespan_modifier: f32,
+    /// The emitter's `_fxTrailDecayModifier`. The particle simulation
+    /// multiplies each trail's `TrailDecay` by it.
+    pub trail_decay_modifier: f32,
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
     pub source_blend: u32,
@@ -678,6 +811,8 @@ impl Default for ResolvedModelMaterial {
 /// A resolved 3D `.gr2` effect model from `_fxModelList` or a `GRANNY` `.prt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -766,6 +901,8 @@ pub struct ResolvedProjectorLayer {
 /// A resolved surface/ground decal projector from `_fxProjectorList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedProjector {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -818,6 +955,8 @@ pub struct ResolvedProjector {
 /// A resolved temporary point light from `_fxLightList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLight {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -860,16 +999,12 @@ pub struct ResolvedLight {
 /// A resolved lightning arc from `_fxLightningList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLightning {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
     pub owner_name: String,
-    pub source_node: Option<String>,
-    pub source_target: AttachTarget,
-    pub source_bone: String,
-    pub dest_node: Option<String>,
-    pub dest_target: AttachTarget,
-    pub dest_bone: String,
     pub when_to_start: FxTrigger,
     pub start_fx_name: String,
     pub when_to_stop: FxTrigger,
@@ -878,46 +1013,11 @@ pub struct ResolvedLightning {
     pub stop_delay: f32,
     pub start_tick: u32,
     pub stop_tick: u32,
-    pub duration: f32,
+    /// The texture's resource path, or `None` when the node names none. The
+    /// client draws nothing for a lightning node without a texture.
     pub texture: Option<String>,
-    pub hue_ramp: Option<Curve<[f32; 4]>>,
-    pub width: f32,
-    pub min_width: f32,
-    pub max_width: f32,
-    pub width_shape: Option<Curve<f32>>,
-    pub color: Curve<[f32; 4]>,
-    pub color_ramp_start: f32,
-    pub color_range: f32,
-    pub dynamic_color: Option<Curve<[f32; 4]>>,
-    pub reset_dynamic_color_on_regen: bool,
-    pub use_alpha_blend: bool,
-    pub tile_dist: f32,
-    pub envelope_min_radius: f32,
-    pub envelope_max_radius: f32,
-    pub envelope_length: f32,
-    pub envelope_shape: Option<Curve<f32>>,
-    pub cpoint_tension: f32,
-    pub tessellation_dist: f32,
-    pub cpoint_spacing: f32,
-    pub cpoint_recreate_time: f32,
-    pub cpoint_rise_per_sec: f32,
-    pub cpoint_rotate_deg_per_sec: f32,
-    pub cpoint_travel_dist_per_sec: f32,
-    pub cpoint_simulation_influence: Option<Curve<f32>>,
-    pub random_width_percent: f32,
-    pub random_initial_uv: bool,
-    pub animate_texture: bool,
-    pub texture_anim_timer: f32,
-    pub envelope_width_amt: f32,
-    pub envelope_height_amt: f32,
-    pub envelope_depth_amt: f32,
-    pub light_name: Option<String>,
-    pub additional_light_range: f32,
-    pub eval_random_width_per_frame: bool,
-    pub eval_uv_scroll_per_frame: bool,
-    pub eval_cpoint_rotate_per_frame: bool,
-    pub uv_scroll_rate: f32,
-    pub bloom_boost: f32,
+    /// The node's look and motion properties, in effect file units.
+    pub spec: fxspec_lightning::LightningSpec,
 }
 
 /// What the appearance (one run of an ability's appearance script) that
@@ -951,6 +1051,8 @@ pub enum FxTimerType {
 /// A resolved 3D sound cue from `_fx3DSoundList` or `_fxSoundList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSound {
+    /// Where the node sits (see [`Placement`]).
+    pub place: Placement,
     pub name: String,
     /// The node's start conditions, checked when it starts.
     pub gate: fxspec::StartGate,
@@ -1011,7 +1113,6 @@ pub struct ResolvedFx {
     pub master_stop_tick: u32,
     pub master_timer_type: FxTimerType,
     pub master_fire_rate: f32,
-    pub master_control_script: Option<String>,
     pub master_clone_start_delay: f32,
     pub master_clone_start_method: String,
     pub chained_multi_target: bool,
@@ -1048,7 +1149,6 @@ pub struct ResolvedFx {
     pub arcs: Vec<ResolvedArc>,
     pub attachers: Vec<ResolvedAttacher>,
     pub model_faders: Vec<ResolvedModelFader>,
-    pub sub_spawners: Vec<ResolvedSubFxSpawner>,
     pub sounds: Vec<ResolvedSound>,
     /// Camera shake cues `(magnitude, duration_sec, actor_role_id)` from `epp::CAMERA_SHAKE`.
     /// `actor_role_id`: `2 = Global`, `3 = Caster`, `4 = Target`.
@@ -1096,7 +1196,6 @@ impl ResolvedFx {
     pub fn apply_runtime_binding(&mut self, key: &str, value: &str) -> usize {
         let secs = fxspec::parse_duration(value).or_else(|| value.trim().parse::<f32>().ok());
         let mut set = 0usize;
-        let mut control_script = false;
         let mut group_timeouts: Vec<(String, f32)> = Vec::new();
         let delays = |gate: &fxspec::StartGate, start: &mut f32, stop: &mut f32| -> usize {
             match gate.bound_field(key) {
@@ -1146,10 +1245,9 @@ impl ResolvedFx {
                         set += 1;
                     }
                 }
-                Some("_fxControlScript") => {
-                    control_script = true;
-                    set += 1;
-                }
+                // The client accepts this field on the master and ignores
+                // it, so a parameter bound to it changes nothing.
+                Some("_fxControlScript") => set += 1,
                 _ => {}
             }
         }
@@ -1198,9 +1296,6 @@ impl ResolvedFx {
         for f in &mut self.model_faders {
             set += start_only(&f.gate, &mut f.start_delay);
         }
-        for s in &mut self.sub_spawners {
-            set += delays(&s.gate, &mut s.start_delay, &mut s.stop_delay);
-        }
         for tr in &mut self.transformers {
             set += bind_transformer_fields(tr, key, secs);
         }
@@ -1214,14 +1309,6 @@ impl ResolvedFx {
                     e.group_timeout = d;
                 }
             }
-            for s in &mut self.sub_spawners {
-                if s.owner_name == name {
-                    s.group_timeout = d;
-                }
-            }
-        }
-        if control_script {
-            self.master_control_script = Some(value.to_string());
         }
         set
     }
@@ -1512,6 +1599,7 @@ pub fn resolve_projectile_fallback(
         ..Default::default()
     };
     out.dummies.push(ResolvedDummy {
+        place: Placement { attach: NodeRef::Caster, attach_bones: bone_list(source_bone), ..Placement::default() },
         gate: fxspec::StartGate::default(),
         name: "epp_proj".to_string(),
         owner_name: "epp_proj_master".to_string(),
@@ -1569,6 +1657,11 @@ pub fn resolve_projectile_fallback(
         });
     }
     out.emitters.push(ResolvedEmitter {
+        tree: None,
+        particle_fx: None,
+        particle_model_materials: Vec::new(),
+        tint: [1.0; 4],
+        place: Placement { attach: NodeRef::Node("epp_proj".to_string()), ..Placement::default() },
         gate: fxspec::StartGate::default(),
         name: "epp_proj_glow".to_string(),
         owner_name: "epp_proj_master".to_string(),
@@ -1607,6 +1700,7 @@ pub fn resolve_projectile_fallback(
         lifespan_unmodified: 0.14,
         lifespan_range_unmodified: Range::fixed(0.14),
         lifespan_modifier: 1.0,
+        trail_decay_modifier: 1.0,
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
         source_blend: 5,
@@ -1760,180 +1854,6 @@ pub fn resolve_projectile_fallback(
     out
 }
 
-impl ResolvedFx {
-    /// Wraps a `PlayProjectile` companion `.fxspec` that has no internal mover
-    /// or arc (such as `dynamic_standard_blaster_bolt`, `tr_high_impact_projectile`,
-    /// or `sp_distraction_projectile`) in a moving `epp_proj` dummy so the
-    /// visual flies from `source_bone` on the caster to `target_bone` on the target.
-    pub fn attach_projectile_mover(
-        &mut self,
-        source_bone: &str,
-        target_bone: &str,
-        speed: f32,
-        arc: f32,
-    ) {
-        let speed_m = (speed * FX_TO_METRES).clamp(10.0, 90.0);
-        // Case A: `.fxspec` already has a `NewFxTransformArc` (e.g. thrown grenades)
-        // whose authored fallback `Duration` (often 2.0s) should be overridden by
-        // the `PlayProjectile` speed.
-        if !self.arcs.is_empty() {
-            let arc_dur = (10.0 / speed_m).clamp(0.45, 0.58);
-            let mut arc_asset_name: Option<String> = None;
-            for a in &mut self.arcs {
-                if a.duration > arc_dur {
-                    a.duration = arc_dur;
-                }
-                if arc_asset_name.is_none() && !a.asset_name.is_empty() {
-                    arc_asset_name = Some(a.asset_name.clone());
-                }
-            }
-            if let Some(ref asset) = arc_asset_name {
-                for m in &mut self.models {
-                    if m.attach_to_node
-                        .as_deref()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(asset))
-                    {
-                        m.when_to_stop = FxTrigger::OnTargetComplete;
-                        m.stop_fx_name = asset.clone();
-                        m.duration = m.duration.min(arc_dur + 0.15);
-                    }
-                }
-            }
-            if self.master_timeout <= 0.0 || self.master_timeout > arc_dur + 0.25 {
-                self.master_timeout = arc_dur + 0.25;
-            }
-            return;
-        }
-        // Case B: `.fxspec` already has a moving root dummy (e.g. `dum_root_attachment`
-        // on `jc_disturbance_projectile`). Override its launch bone, speed, and
-        // offset with the `PlayProjectile` parameters and clear redundant motion
-        // on child dummies.
-        let has_mover = self.dummies.iter().any(|d| d.speed > 0.01);
-        if has_mover {
-            let mut root_mover: Option<String> = None;
-            for d in &mut self.dummies {
-                if d.attach_to_node.is_none() && d.speed > 0.01 {
-                    d.start_loc = AttachTarget::Caster;
-                    d.attach_bone = source_bone.to_string();
-                    d.target_bone = target_bone.to_string();
-                    d.offset = [0.0; 3];
-                    d.speed = speed_m.clamp(15.0, 60.0);
-                    root_mover = Some(d.name.clone());
-                }
-            }
-            if let Some(ref rm) = root_mover {
-                for d in &mut self.dummies {
-                    if d.attach_to_node
-                        .as_deref()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(rm))
-                    {
-                        d.offset = [0.0; 3];
-                        d.speed = 0.0;
-                    }
-                }
-                if self.master_timeout <= 0.0 || self.master_timeout > 1.5 {
-                    self.master_timeout = 1.5;
-                }
-            }
-            return;
-        }
-        let travel = (12.0 / speed_m).clamp(0.15, 1.5);
-        let master = if self.master_name.is_empty() {
-            "epp_proj_master".to_string()
-        } else {
-            self.master_name.clone()
-        };
-        if self.master_name.is_empty() {
-            self.master_name = master.clone();
-        }
-        self.dummies.insert(
-            0,
-            ResolvedDummy {
-                gate: fxspec::StartGate::default(),
-                name: "epp_proj".to_string(),
-                owner_name: master.clone(),
-                attach_target: AttachTarget::Caster,
-                attach_bone: source_bone.to_string(),
-                attach_to_node: None,
-                start_loc: AttachTarget::Caster,
-                start_loc_node: None,
-                target_node: "TARGET".to_string(),
-                target_bone: target_bone.to_string(),
-                speed: speed_m,
-                tolerance: 0.35,
-                move_speed: [0.0; 3],
-                move_mode_none: [false; 3],
-                move_modes: [FollowAxisMode::VelocityFollow; 3],
-                max_drift_distance: [0.0; 3],
-                drift_min: [0.0; 3],
-                drift_max: [0.0; 3],
-                rotation_mode_none: false,
-                rot_modes: [FollowAxisMode::VelocityFollow; 3],
-                velocity_curve: None,
-                velocity_curves: [None; 3],
-                velocity_curve_radius: 0.0,
-                velocity_curve_radii: [0.0; 3],
-                rotation_speed: 0.0,
-                offset: [0.0; 3],
-                rotation: [0.0; 3],
-                scale: [1.0; 3],
-                facing: true,
-                when_to_start: FxTrigger::OnFxStart,
-                start_fx_name: master.clone(),
-                when_to_stop: FxTrigger::OnTargetComplete,
-                stop_fx_name: "epp_proj".to_string(),
-                start_delay: 0.0,
-                stop_delay: 0.0,
-                start_tick: 0,
-                stop_tick: 0,
-            },
-        );
-        if arc > 0.01 {
-            self.arcs.push(ResolvedArc {
-                gate: fxspec::StartGate::default(),
-                name: "epp_proj_arc".to_string(),
-                owner_name: master.clone(),
-                asset_name: "epp_proj".to_string(),
-                when_to_start: FxTrigger::OnFxStart,
-                start_fx_name: "epp_proj".to_string(),
-                start_delay: 0.0,
-                duration: travel,
-                target_loc: AttachTarget::Target,
-                target_loc_node: None,
-                target_loc_bone: target_bone.to_string(),
-                target_offset: [0.0; 3],
-                arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
-                rotate_with_arc: true,
-            });
-        }
-        // Re-parent all top-level dummies, emitters, and models to `epp_proj`
-        // so the entire projectile visual travels with the mover and stops on impact.
-        for d in self.dummies.iter_mut().skip(1) {
-            if d.attach_to_node.is_none() {
-                d.attach_to_node = Some("epp_proj".to_string());
-                d.when_to_stop = FxTrigger::OnTargetComplete;
-                d.stop_fx_name = "epp_proj".to_string();
-            }
-        }
-        for e in &mut self.emitters {
-            if e.attach_to_node.is_none() {
-                e.attach_to_node = Some("epp_proj".to_string());
-                e.offset = e.local_offset;
-            }
-            e.when_to_stop = FxTrigger::OnTargetComplete;
-            e.stop_fx_name = "epp_proj".to_string();
-        }
-        for m in &mut self.models {
-            if m.attach_to_node.is_none() {
-                m.attach_to_node = Some("epp_proj".to_string());
-            }
-            m.when_to_stop = FxTrigger::OnTargetComplete;
-            m.stop_fx_name = "epp_proj".to_string();
-        }
-        self.master_timeout = travel + 0.5;
-    }
-}
-
 /// Convenience wrapper over [`tor_vfs::Install`].
 pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Option<ResolvedFx> {
     resolve_with_params(install, fx_name, on_hit, &[])
@@ -2017,6 +1937,7 @@ pub fn resolve_sound_dummy(
             None => (event.clone(), String::new()),
         };
         let mut node = out.sounds.first().cloned().unwrap_or(ResolvedSound {
+            place: Placement::default(),
             name: "audio".into(),
             gate: Default::default(),
             owner_name: String::new(),
@@ -2053,7 +1974,7 @@ pub fn resolve_sound_dummy(
     Some(out)
 }
 
-const FX_TO_METRES: f32 = 10.0;
+pub const FX_TO_METRES: f32 = 10.0;
 
 #[derive(Clone)]
 struct Anchor<'a> {
@@ -2510,6 +2431,43 @@ fn parse_radius_vec(spec: &FxSpec, shape: EmitterShape) -> [f32; 3] {
     }
 }
 
+/// One particle file and the file its `EmitSpec` names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleTree {
+    pub path: String,
+    pub spec: fmt_swtor::fxparticle::ParticleSpec,
+    pub child: Option<std::sync::Arc<ParticleTree>>,
+}
+
+/// Reads a particle file and follows its `EmitSpec` chain. The chain stops at
+/// a file that cannot be read, at a file already in the chain, or after 6
+/// files.
+pub fn read_particle_tree<F>(path: &str, read_file: &mut F) -> Option<std::sync::Arc<ParticleTree>>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    fn go<F: FnMut(&str) -> Option<Vec<u8>>>(
+        path: &str,
+        read_file: &mut F,
+        seen: &mut Vec<String>,
+    ) -> Option<std::sync::Arc<ParticleTree>> {
+        let norm = fxspec::normalize_fx_path(path, "/resources/art/fx/particles")?;
+        if seen.len() >= 6 || seen.contains(&norm) {
+            return None;
+        }
+        seen.push(norm.clone());
+        let bytes = read_file(&norm)?;
+        let file = fxspec::read(&bytes).ok()?;
+        let spec = fmt_swtor::fxparticle::ParticleSpec::from_properties(&file.properties);
+        let child = match (&spec.particle_type, &spec.emit_spec) {
+            (fmt_swtor::fxparticle::ParticleType::BasicEmitter, Some(next)) => go(next, read_file, seen),
+            _ => None,
+        };
+        Some(std::sync::Arc::new(ParticleTree { path: norm, spec, child }))
+    }
+    go(path, read_file, &mut Vec::new())
+}
+
 fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
@@ -2517,32 +2475,6 @@ where
     let norm = fxspec::normalize_fx_path(path, "/resources/art/fx/particles")?;
     let bytes = read_file(&norm)?;
     fxspec::read(&bytes).ok()
-}
-
-/// Follows `.EmitSpec` / `.DoChildEmitter` chains up to 4 levels deep to find
-/// a nested `.ParticleType=FXSPEC` `.EmitFXSpec` reference (used by Force Storm,
-/// Mortar Volley, Orbital Strike, and other bombardment AoEs).
-fn find_nested_fxspec<F>(prt: &FxSpec, depth: usize, read_file: &mut F) -> Option<String>
-where
-    F: FnMut(&str) -> Option<Vec<u8>>,
-{
-    if depth > 4 {
-        return None;
-    }
-    if prop(prt, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("FXSPEC"))
-        && let Some(sub) = prop(prt, ".EmitFXSpec")
-    {
-        return Some(sub.to_string());
-    }
-    let follow = prop(prt, ".DoChildEmitter").is_some_and(|s| s.eq_ignore_ascii_case("true"))
-        || prop(prt, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
-    if follow
-        && let Some(next_path) = prop(prt, ".EmitSpec")
-        && let Some(next_prt) = read_prt(next_path, read_file)
-    {
-        return find_nested_fxspec(&next_prt, depth + 1, read_file);
-    }
-    None
 }
 
 fn resolve_xml<F>(
@@ -2618,8 +2550,6 @@ where
         master_stop_tick: xml.master_stop_tick,
         master_timer_type,
         master_fire_rate: xml.master_fire_rate,
-        master_control_script: (!xml.master_control_script.is_empty())
-            .then(|| xml.master_control_script.clone()),
         master_clone_start_delay: xml.master_clone_start_delay,
         master_clone_start_method: xml.master_clone_start_method.clone(),
         chained_multi_target: xml.master_multi_target_chained,
@@ -2801,6 +2731,7 @@ where
                         raw_local_pos
                     };
                 out.dummies.push(ResolvedDummy {
+                    place: Placement::from_node(&e.placement, true),
                     gate: e.gate.clone(),
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
@@ -2845,50 +2776,21 @@ where
         let Some(emitter_prt) = emitter_prt else {
             continue;
         };
-        if let Some(sub_name) = find_nested_fxspec(&emitter_prt, 0, read_file) {
-            let fx_lower = fx_name.to_ascii_lowercase();
-            let sub_target = if default_target == AttachTarget::Target
-                || e.attach_to.eq_ignore_ascii_case("TARGET")
-                || fx_lower.contains("targetarea")
-                || fx_lower.contains("aoe")
+        let tree = read_particle_tree(&e.resource, read_file);
+        let mut particle_fx = None;
+        let mut particle_model_materials = Vec::new();
+        if let Some(t) = tree.as_ref().and_then(|t| t.child.as_ref()) {
+            if let Some(sub) = t.spec.emit_fx_spec.as_deref()
+                && t.spec.particle_type == fmt_swtor::fxparticle::ParticleType::FxSpec
             {
-                AttachTarget::Target
-            } else {
-                attach_target
-            };
-            if let Some(nested) = resolve_recursive(&sub_name, sub_target, depth + 1, &[], read_file) {
-                let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint().max(0.0))
-                    .unwrap_or(0.0);
-                let sub_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-                let radius = mul_scale3(parse_radius_vec(&emitter_prt, sub_shape), FX_TO_METRES);
-                let group_timeout = group_timeouts
-                    .get(e.owner_name.as_str())
-                    .copied()
-                    .unwrap_or(xml.master_timeout);
-                out.sub_spawners.push(ResolvedSubFxSpawner {
-                    gate: e.gate.clone(),
-                    name: e.name.clone(),
-                    owner_name: e.owner_name.clone(),
-                    attach_target: sub_target,
-                    attach_bone,
-                    attach_to_node,
-                    when_to_start,
-                    start_fx_name: e.start_fx_name.clone(),
-                    when_to_stop,
-                    stop_fx_name: e.stop_fx_name.clone(),
-                    start_delay: e.start_delay,
-                    stop_delay: e.stop_delay,
-                    start_tick: e.start_tick,
-                    stop_tick: e.stop_tick,
-                    emit_frequency,
-                    radius,
-                    group_timeout,
-                    sub_fx: Box::new(nested),
-                });
+                particle_fx = resolve_recursive(sub, attach_target, depth + 1, &[], read_file).map(std::sync::Arc::new);
             }
-            continue;
+            if let Some(g) = t.spec.granny_file.as_deref()
+                && t.spec.particle_type == fmt_swtor::fxparticle::ParticleType::Granny
+                && let Some(norm) = fxspec::normalize_fx_path(g, "/resources")
+            {
+                particle_model_materials = model_materials_info(&norm, read_file);
+            }
         }
 
         let mut leaf_prt = emitter_prt.clone();
@@ -2902,163 +2804,7 @@ where
             leaf_prt = next_prt;
         }
         let particle = &leaf_prt;
-        let child_type = prop(particle, ".ParticleType").unwrap_or("");
 
-        if child_type.eq_ignore_ascii_case("GRANNY") {
-            if let Some(granny) = prop(particle, ".GrannyFileName")
-                && let Some(norm) = fxspec::normalize_fx_path(granny, "/resources")
-            {
-                let duration = prop(particle, ".LifeSpan")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint().clamp(0.1, 5.0))
-                    .unwrap_or(0.8);
-                let u_scale = prop(particle, ".UniformScale3D")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0);
-                let s3 = prop(particle, ".Scale3D")
-                    .and_then(fxspec::parse_vec3)
-                    .unwrap_or([1.0; 3]);
-                let materials = model_materials_info(&norm, read_file);
-                let mut primary = materials
-                    .iter()
-                    .find(|mm| mm.diffuse_texture.is_some())
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(amb) = prop(particle, ".AmbientColor")
-                    .and_then(fxspec::parse_color_curve)
-                    .map(|c| c.sample(0.25))
-                {
-                    primary.tint = [
-                        primary.tint[0] * amb[0],
-                        primary.tint[1] * amb[1],
-                        primary.tint[2] * amb[2],
-                        primary.tint[3] * amb[3],
-                    ];
-                }
-                let transformer =
-                    find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
-                let arc = arcs_by_asset
-                    .get(e.name.as_str())
-                    .map(|a| resolve_arc_entry(a));
-                let burst_count = prop(&emitter_prt, ".NumberToEmit")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint().round().clamp(1.0, 10.0) as u32)
-                    .unwrap_or(1);
-                let g_initial_speed = prop(&emitter_prt, ".InitialParticleVelocity")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint() * FX_TO_METRES)
-                    .unwrap_or(0.0);
-                let g_shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt, g_shape), FX_TO_METRES);
-                let mut g_initial_rot_3d = prop(particle, ".InitialRotation3D")
-                    .or_else(|| prop(&emitter_prt, ".InitialRotation3D"))
-                    .and_then(parse_vec3_ranges)
-                    .unwrap_or([Range::fixed(0.0); 3]);
-                if prop(particle, ".UseRandomInitialRotation3D")
-                    .or_else(|| prop(&emitter_prt, ".UseRandomInitialRotation3D"))
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-                    && let Some(mins) = prop(particle, ".MinInitialRotation3D")
-                        .or_else(|| prop(&emitter_prt, ".MinInitialRotation3D"))
-                        .and_then(fxspec::parse_vec3)
-                {
-                    for i in 0..3 {
-                        let mx = g_initial_rot_3d[i].max;
-                        g_initial_rot_3d[i] = Range {
-                            min: mins[i],
-                            max: mx,
-                            mid: (mins[i] + mx) * 0.5,
-                            bias: 0.0,
-                        };
-                    }
-                }
-                let mut g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
-                    .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
-                    .and_then(fxspec::parse_vec3)
-                    .unwrap_or([0.0; 3]);
-                if prop(particle, ".UseRandomDeltaRotation3D")
-                    .or_else(|| prop(&emitter_prt, ".UseRandomDeltaRotation3D"))
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-                    && let Some(mins) = prop(particle, ".MinDeltaRotation3D")
-                        .or_else(|| prop(&emitter_prt, ".MinDeltaRotation3D"))
-                        .and_then(fxspec::parse_vec3)
-                {
-                    for i in 0..3 {
-                        g_delta_rot_3d[i] = (mins[i] + g_delta_rot_3d[i]) * 0.5;
-                    }
-                }
-                let g_delta_rot_local = prop(particle, ".DeltaRotationUseLocalSpace")
-                    .or_else(|| prop(&emitter_prt, ".DeltaRotationUseLocalSpace"))
-                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-                let g_cast_shadows = prop(particle, ".DirectionalShadowCastingStyle")
-                    .or_else(|| prop(particle, ".OmniShadowCastingStyle"))
-                    .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS"));
-                // Buoyancy neutral is 1.0: accel = (1.0 - buoyancy) * (-5.0 m/s²).
-                let g_buoyancy = prop(particle, ".Buoyancy")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| ((r.midpoint() - 1.0) * 5.0).clamp(-30.0, 30.0))
-                    .unwrap_or(0.0);
-                let g_drag = prop(particle, ".Drag")
-                    .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint().clamp(0.0, 10.0))
-                    .unwrap_or(0.0);
-                out.models.push(ResolvedModel {
-                    gate: e.gate.clone(),
-                    name: e.name.clone(),
-                    owner_name: e.owner_name.clone(),
-                    resource: norm,
-                    diffuse_texture: primary.diffuse_texture,
-                    mask_texture: primary.mask_texture,
-                    tint: primary.tint,
-                    uv_scroll: primary.uv_scroll,
-                    blend: primary.blend,
-                    materials,
-                    attach_target,
-                    attach_bone,
-                    attach_to_node,
-                    when_to_start,
-                    start_fx_name: e.start_fx_name.clone(),
-                    when_to_stop,
-                    stop_fx_name: e.stop_fx_name.clone(),
-                    start_delay: e.start_delay,
-                    stop_delay: e.stop_delay,
-                    start_tick: e.start_tick,
-                    stop_tick: e.stop_tick,
-                    fade_in: 0.0,
-                    fade_out: 0.0,
-                    fade_in_curve: TransformCurve::Linear,
-                    fade_out_curve: TransformCurve::Linear,
-                    duration,
-                    offset: chained_offset,
-                    local_offset: raw_local_pos,
-                    rotation: chained_rot,
-                    local_rotation: raw_local_rot,
-                    scale: [
-                        e.scale[0] * s3[0] * u_scale,
-                        e.scale[1] * s3[1] * u_scale,
-                        e.scale[2] * s3[2] * u_scale,
-                    ],
-                    offset_scale_influence: e.offset_scale_influence,
-                    uniform_offset_scale: e.uniform_offset_scale,
-                    use_body_type_scale: e.use_body_type_scale,
-                    use_group_scale: e.use_group_scale,
-                    ignore_external_projectors: true,
-                    facing,
-                    cast_shadows: g_cast_shadows,
-                    color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
-                    transformer,
-                    arc,
-                    burst_count,
-                    initial_speed: g_initial_speed,
-                    emitter_radius: g_radius,
-                    initial_rot_3d: g_initial_rot_3d,
-                    delta_rot_3d: g_delta_rot_3d,
-                    delta_rot_local: g_delta_rot_local,
-                    buoyancy: g_buoyancy,
-                    drag: g_drag,
-                });
-            }
-            continue;
-        }
 
         let count_range = prop(&emitter_prt, ".NumberToEmit")
             .and_then(fxspec::parse_range)
@@ -3738,6 +3484,11 @@ where
             e.scale
         };
         out.emitters.push(ResolvedEmitter {
+            tree,
+            particle_fx,
+            particle_model_materials,
+            tint: e.tint_color.unwrap_or([1.0; 4]),
+            place: Placement::from_node(&e.placement, true),
             gate: e.gate.clone(),
             name: e.name.clone(),
             owner_name: e.owner_name.clone(),
@@ -3776,6 +3527,7 @@ where
             lifespan_unmodified,
             lifespan_range_unmodified,
             lifespan_modifier,
+            trail_decay_modifier: e.trail_decay_modifier,
             texture,
             mask_texture,
             source_blend,
@@ -3975,6 +3727,7 @@ where
             .get(m.name.as_str())
             .map(|a| resolve_arc_entry(a));
         out.models.push(ResolvedModel {
+            place: Placement::from_node(&m.placement, false),
             gate: m.gate.clone(),
             name: m.name.clone(),
             owner_name: m.owner_name.clone(),
@@ -4087,6 +3840,7 @@ where
             .clamp(0.1, 8.0);
         let transformer = find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
+            place: Placement::from_node(&p.placement, false),
             gate: p.gate.clone(),
             name: p.name.clone(),
             owner_name: p.owner_name.clone(),
@@ -4294,6 +4048,7 @@ where
             0.35
         };
         out.lights.push(ResolvedLight {
+            place: Placement::from_node(&l.placement, false),
             gate: l.gate.clone(),
             name: l.name.clone(),
             owner_name: l.owner_name.clone(),
@@ -4338,57 +4093,11 @@ where
         if when_to_start == FxTrigger::Never {
             continue;
         }
-        let (source_target, source_bone, _, _, _) = resolve_chain(
-            &zap.attach_to,
-            &zap.attach_bone,
-            [0.0; 3],
-            [0.0; 3],
-            false,
-            &anchors,
-            default_target,
-        );
-        let (dest_target, dest_bone, _, _, _) = resolve_chain(
-            &zap.target_name,
-            &zap.target_bone_name,
-            [0.0; 3],
-            [0.0; 3],
-            false,
-            &anchors,
-            AttachTarget::Target,
-        );
-        let texture = fxspec::normalize_fx_path(&zap.texture, "/resources/art/fx/texture");
-        let hue_ramp = if zap.use_texture_hueing {
-            zap.hue_ramp.clone()
-        } else {
-            None
-        };
-        let has_hue_ramp = hue_ramp.is_some();
-        let color = zap
-            .color
-            .clone()
-            .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
-        let group_dur = group_timeouts
-            .get(zap.owner_name.as_str())
-            .copied()
-            .unwrap_or(xml.master_timeout);
-        let duration = if zap.stop_delay > 0.0 {
-            zap.stop_delay
-        } else if group_dur > 0.0 {
-            group_dur.min(2.5)
-        } else {
-            1.2
-        };
         out.lightning.push(ResolvedLightning {
+            place: Placement::from_node(&zap.placement, false),
             gate: zap.gate.clone(),
             name: zap.name.clone(),
             owner_name: zap.owner_name.clone(),
-            source_node: internal_attach_node(&zap.attach_to)
-                .or_else(|| internal_attach_node(&zap.start_loc)),
-            source_target,
-            source_bone,
-            dest_node: internal_attach_node(&zap.target_name),
-            dest_target,
-            dest_bone,
             when_to_start,
             start_fx_name: zap.start_fx_name.clone(),
             when_to_stop: parse_stop_trigger(&zap.when_to_stop),
@@ -4397,92 +4106,8 @@ where
             stop_delay: zap.stop_delay,
             start_tick: zap.start_tick,
             stop_tick: zap.stop_tick,
-            duration,
-            texture,
-            hue_ramp,
-            width: (zap.min_width + zap.max_width) * 0.5,
-            min_width: zap.min_width * FX_TO_METRES,
-            max_width: zap.max_width * FX_TO_METRES,
-            width_shape: zap.width_shape.clone(),
-            color,
-            color_ramp_start: zap
-                .color_ramp_start
-                .as_ref()
-                .map(|c| c.sample(0.5))
-                .unwrap_or(0.0),
-            color_range: zap
-                .color_range
-                .as_ref()
-                .map(|c| c.sample(0.5))
-                .filter(|&v| v.abs() > 1e-4)
-                .unwrap_or(1.0),
-            dynamic_color: zap.dynamic_color.clone(),
-            reset_dynamic_color_on_regen: zap.reset_dynamic_color_on_regen,
-            use_alpha_blend: zap.use_alpha_blend,
-            tile_dist: if zap.tile_texture {
-                zap.texture_tile_dist
-            } else {
-                0.0
-            },
-            envelope_min_radius: zap.envelope_min_radius * FX_TO_METRES,
-            envelope_max_radius: zap.envelope_max_radius * FX_TO_METRES,
-            envelope_length: (zap.envelope_length * FX_TO_METRES).max(0.0),
-            envelope_shape: zap.envelope_shape.clone(),
-            cpoint_tension: zap.cpoint_tension.clamp(0.0, 10.0),
-            tessellation_dist: (zap.tessellation_dist * FX_TO_METRES).clamp(0.15, 5.0),
-            cpoint_spacing: (zap.cpoint_spacing * FX_TO_METRES).clamp(0.25, 10.0),
-            cpoint_recreate_time: zap
-                .cpoint_recreate_time
-                .map(|r| r.midpoint())
-                .filter(|&v| v > 0.005)
-                .map(|v| v.clamp(0.03, 2.0))
-                .unwrap_or(0.06),
-            cpoint_rise_per_sec: zap.cpoint_rise_per_sec * FX_TO_METRES,
-            cpoint_rotate_deg_per_sec: zap
-                .cpoint_rotate_deg_per_sec
-                .map(|r| r.midpoint())
-                .unwrap_or(0.0),
-            cpoint_travel_dist_per_sec: zap.cpoint_travel_dist_per_sec * FX_TO_METRES,
-            cpoint_simulation_influence: zap.cpoint_simulation_influence.clone(),
-            random_width_percent: zap
-                .random_width_percent
-                .map(|r| r.midpoint().clamp(0.0, 1.0))
-                .unwrap_or(0.0),
-            random_initial_uv: zap.random_initial_uv,
-            animate_texture: zap.animate_texture,
-            texture_anim_timer: zap
-                .texture_anim_timer
-                .map(|r| r.midpoint())
-                .filter(|&v| v > 0.01)
-                .unwrap_or(0.1),
-            envelope_width_amt: zap.envelope_width_amt.clamp(0.0, 4.0),
-            envelope_height_amt: zap.envelope_height_amt.clamp(0.0, 4.0),
-            envelope_depth_amt: zap.envelope_depth_amt.clamp(0.0, 4.0),
-            light_name: {
-                let ln = zap.light_name.trim();
-                (!ln.is_empty() && !ln.eq_ignore_ascii_case("NONE")).then(|| ln.to_string())
-            },
-            additional_light_range: zap.additional_light_size.into_iter().fold(0.0f32, f32::max)
-                * FX_TO_METRES,
-            eval_random_width_per_frame: zap.eval_random_width_per_frame,
-            eval_uv_scroll_per_frame: zap.eval_uv_scroll_per_frame,
-            eval_cpoint_rotate_per_frame: zap.eval_cpoint_rotate_per_frame,
-            uv_scroll_rate: zap.uv_scroll_rate.map(|r| r.midpoint()).unwrap_or(0.0),
-            bloom_boost: match zap.bloom_mode.trim().to_ascii_uppercase().as_str() {
-                "GLOWONLY" => 2.5,
-                "HIGH" => 2.2,
-                "FULLBASE_MEDIUM" => 1.8,
-                "MEDIUM" => 1.5,
-                "LOW" => 1.2,
-                "NONE" => 1.0,
-                _ => {
-                    if has_hue_ramp {
-                        1.5
-                    } else {
-                        2.5
-                    }
-                }
-            },
+            texture: fxspec::normalize_fx_path(&zap.spec.texture, "/resources/art/fx/texture"),
+            spec: zap.spec.clone(),
         });
     }
 
@@ -4518,6 +4143,7 @@ where
             f.name.clone()
         };
         out.dummies.push(ResolvedDummy {
+            place: Placement { attach: NodeRef::parse(&f.attach_to), attach_bones: bone_list(&f.attach_bone), start: NodeRef::parse(&f.start_loc), start_bones: bone_list(&f.start_loc_bone), ..Placement::default() },
             gate: f.gate.clone(),
             name: dummy_name,
             owner_name: f.owner_name.clone(),
@@ -4634,6 +4260,7 @@ where
             continue;
         }
         out.sounds.push(ResolvedSound {
+            place: Placement::from_node(&s.placement, false),
             gate: s.gate.clone(),
             name: s.name.clone(),
             owner_name: s.owner_name.clone(),
@@ -4978,8 +4605,11 @@ mod tests {
         assert!((l.outer_angle - 45.0).abs() < 1e-5);
 
         let z = &resolved.lightning[0];
-        assert!((z.uv_scroll_rate - 2.0).abs() < 1e-5);
-        assert!((z.bloom_boost - 2.2).abs() < 1e-5);
+        assert!(matches!(
+            z.spec.uv_scroll_rate,
+            Some(fmt_swtor::fxparam::ScalarParam::Value(r)) if r.min == 1.0 && r.max == 3.0
+        ));
+        assert_eq!(z.spec.bloom_mode, 3);
 
         let tr = &resolved.transformers[0];
         assert_eq!(tr.forward_curve, TransformCurve::Square);
@@ -5053,8 +4683,8 @@ mod tests {
                             assert!(s0.is_finite(), "non-finite size on {abl_name}:{}", cmd.fx);
                         }
                         for z in &resolved.lightning {
-                            assert!(z.min_width.is_finite() && z.max_width.is_finite());
-                            assert!(z.cpoint_spacing.is_finite() && z.cpoint_spacing > 0.0);
+                            assert!(z.spec.min_width.is_finite() && z.spec.max_width.is_finite());
+                            assert!(z.spec.spacing.is_some());
                         }
                         for l in &resolved.lights {
                             assert!(l.range.is_finite() && l.intensity.is_finite());

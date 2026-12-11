@@ -58,7 +58,7 @@ fn main() {
                 match res {
                     Some(r) => {
                         println!(
-                            "    step={} trig={:?} hit={} fx={:?} caster={:?}/{:?} target={:?}/{:?} conds=[{}] => emit={} mod={} proj={} light={} zap={} dummy={} tr={} arc={} sub={} timeout={:.2}",
+                            "    step={} trig={:?} hit={} fx={:?} caster={:?}/{:?} target={:?}/{:?} conds=[{}] => emit={} mod={} proj={} light={} zap={} dummy={} tr={} arc={} timeout={:.2}",
                             fx.step,
                             fx.trigger,
                             fx.on_projectile_hit,
@@ -76,7 +76,6 @@ fn main() {
                             r.dummies.len(),
                             r.transformers.len(),
                             r.arcs.len(),
-                            r.sub_spawners.len(),
                             r.master_timeout,
                         );
                         for e in &r.emitters {

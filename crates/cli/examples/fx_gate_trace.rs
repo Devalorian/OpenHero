@@ -119,7 +119,6 @@ fn main() {
         nodes!(dummies, "dummy");
         nodes!(models, "model");
         nodes!(emitters, "emitter");
-        nodes!(sub_spawners, "subspawn");
         nodes!(projectors, "projector");
         nodes!(lights, "light");
         nodes!(lightning, "lightning");

@@ -64,6 +64,10 @@ pub(crate) fn path_pose(points: &[([f32; 3], [f32; 3])], t: f32) -> (Vec3, Quat)
 /// spawner and still be its own (a `dyn.` record's visuals sit about it).
 const DESTROYABLE_REACH_M: f32 = 2.5;
 
+/// The interactable id of an area's first placeable; the others follow in
+/// order.
+const FIRST_PLACEABLE_ID: u64 = 1_000_000;
+
 /// Moves every [`PathMover`] to where its loop has it now.
 pub(crate) fn move_on_paths(time: Res<Time>, mut movers: Query<(&PathMover, &mut Transform)>) {
     let t = time.elapsed_secs();
@@ -2341,6 +2345,10 @@ pub(crate) fn show_area(
                     .filter(|i| i.destroys)
                     .map(|i| Vec3::from(i.position))
                     .collect();
+                let class = viewer::run_env::var("OPENHERO_CLASS").ok();
+                let exits =
+                    crate::area_exits::read(&install, &catalog, &id, class.as_deref(), &infos);
+                info!("area exits: {}", exits.len());
                 game.interactables = infos
                     .into_iter()
                     .enumerate()
@@ -2374,7 +2382,7 @@ pub(crate) fn show_area(
                             .unwrap_or(&info.record)
                             .replace('_', " ");
                         play::interact::Interactable {
-                            id: 1_000_000 + idx as u64,
+                            id: FIRST_PLACEABLE_ID + idx as u64,
                             name: short,
                             record: info.record,
                             kind,
@@ -2397,6 +2405,13 @@ pub(crate) fn show_area(
                         }
                     })
                     .collect();
+                // The placeables that lead into another area: shuttles,
+                // hangar doors and the ship's own door.
+                crate::area_exits::install_exits(
+                    &mut game.interactables,
+                    FIRST_PLACEABLE_ID,
+                    exits,
+                );
                 let area_paths = if let Some(parsed) = parsed_area.as_deref()
                     && parsed.0.area_id == id
                 {

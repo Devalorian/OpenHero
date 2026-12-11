@@ -86,7 +86,7 @@ pub const KEY_PRIORITY: i64 = 9;
 pub const KEY_HIT_NOTE: i64 = 10;
 pub const KEY_ACTION: i64 = 11;
 pub const KEY_OVERLAY: i64 = 12;
-pub const KEY_WHO: i64 = 13; // effAppParam_IsCasterRanged (0=target/melee, 1=caster, 2=both)
+pub const KEY_WHO: i64 = 13; // effAppParam_IsCasterRanged (0, 1 or 2); not who plays an animation
 pub const KEY_PRIORITY_CLASS: i64 = 17;
 pub const KEY_INTERRUPTING: i64 = 20;
 pub const KEY_FX: i64 = 21;
@@ -356,19 +356,20 @@ pub struct HitNote {
 pub struct PlayAction {
     /// The action's name in the action table.
     pub action: String,
-    /// True for an overlay reaction (string key 12), false for an action
-    /// played outright (string key 11).
+    /// True for the target's animation (`effAppParam_TargetAnim`, string
+    /// key 12), false for the caster's (`effAppParam_CasterAnim`, key 11).
     pub overlay: bool,
     pub who: Who,
     /// The step it sits in, counted from 1.
     pub step: usize,
     /// The trigger number that starts its step, or `None` for step 1.
     pub trigger: Option<u32>,
-    /// Caster clip start time in seconds (`effAppParam_casterClipStart`, key 87).
+    /// Clip start time in seconds: the caster's (key 87) or the target's
+    /// (key 89), by `who`.
     pub float_87: Option<f32>,
-    /// Caster clip end time in seconds (`effAppParam_casterClipEnd`, key 88).
+    /// Clip end time in seconds: key 88 or key 90.
     pub clip_end: Option<f32>,
-    /// Clip playback speed multiplier (`effAppParam_casterClipSpeed`, key 103).
+    /// Clip playback speed multiplier: key 103 or key 104.
     pub clip_speed: Option<f32>,
 }
 
@@ -1172,37 +1173,35 @@ pub fn read(fields: &[Field]) -> Script {
                     });
                 }
                 Some(PLAY_ACTION) => {
-                    let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
-                        (Some(a), _) => (a, false),
-                        (None, Some(o)) => (o, true),
-                        (None, None) => continue,
-                    };
-                    let who = match map_get(c, COMMAND_INTS, KEY_WHO).and_then(key) {
-                        Some(0) => Who::Target,
-                        _ => Who::Caster,
-                    };
-                    let float_87 = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_START) {
-                        Some(Value::Float(x)) if *x >= 0.0 => Some(*x),
+                    // One command can animate both sides: the caster plays
+                    // `effAppParam_CasterAnim` (key 11) with the caster clip
+                    // times, and the target plays `effAppParam_TargetAnim`
+                    // (key 12) with the target clip times. Key 13 is
+                    // `effAppParam_IsCasterRanged` and does not say who.
+                    let float = |k: i64, open_zero: bool| match map_get(c, COMMAND_FLOATS, k) {
+                        Some(Value::Float(x)) if *x > 0.0 || (open_zero && *x >= 0.0) => Some(*x),
                         _ => None,
                     };
-                    let clip_end = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_END) {
-                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
-                        _ => None,
-                    };
-                    let clip_speed = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_SPEED) {
-                        Some(Value::Float(x)) if *x > 0.0 && (*x - 1.0).abs() > 1e-4 => Some(*x),
-                        _ => None,
-                    };
-                    script.actions.push(PlayAction {
-                        action,
-                        overlay,
-                        who,
-                        step: number,
-                        trigger: None,
-                        float_87,
-                        clip_end,
-                        clip_speed,
-                    });
+                    let speed = |k: i64| float(k, false).filter(|x| (x - 1.0).abs() > 1e-4);
+                    let sides = [
+                        (KEY_ACTION, Who::Caster, KEY_CASTER_CLIP_START, KEY_CASTER_CLIP_END, KEY_CASTER_CLIP_SPEED),
+                        (KEY_OVERLAY, Who::Target, KEY_TARGET_CLIP_START, KEY_TARGET_CLIP_END, KEY_TARGET_CLIP_SPEED),
+                    ];
+                    for (anim, who, start, end, rate) in sides {
+                        let Some(action) = text(anim) else {
+                            continue;
+                        };
+                        script.actions.push(PlayAction {
+                            action,
+                            overlay: who == Who::Target,
+                            who,
+                            step: number,
+                            trigger: None,
+                            float_87: float(start, true),
+                            clip_end: float(end, false),
+                            clip_speed: speed(rate),
+                        });
+                    }
                 }
                 Some(PLAY_STUN_ANIM) => {
                     if let Some(anim) = text(KEY_STUN_ANIM) {
@@ -1451,12 +1450,18 @@ mod tests {
                     ]),
                     step(vec![command(6, vec![(21, "a_sound")], None, None)]),
                     step(vec![command(5, vec![(12, "hurtOverlay")], Some(0), None)]),
+                    step(vec![command(5, vec![(11, "Attack"), (12, "Flinch")], Some(0), None)]),
                 ]),
             ),
         ];
         let s = read(&fields);
-        assert_eq!(s.steps, 3);
-        assert_eq!(s.actions.len(), 2);
+        assert_eq!(s.steps, 4);
+        assert_eq!(s.actions.len(), 4);
+        // A melee attack (`IsCasterRanged` 0) is still the caster's, and the
+        // same command's target animation is the target's.
+        let both: Vec<_> = s.actions.iter().filter(|a| a.step == 4).collect();
+        assert_eq!((both[0].action.as_str(), both[0].who), ("Attack", Who::Caster));
+        assert_eq!((both[1].action.as_str(), both[1].who), ("Flinch", Who::Target));
         let swing = &s.actions[0];
         assert_eq!(
             (swing.action.as_str(), swing.overlay, swing.who, swing.step),

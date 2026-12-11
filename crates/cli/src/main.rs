@@ -3054,15 +3054,11 @@ fn main() {
                 };
                 println!("  {script}");
                 for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
-                    let when = if swtor_world::sfx::plays_on_hit(fx.trigger) {
-                        "on the hit"
-                    } else {
-                        "when used"
-                    };
                     for event in swtor_world::sfx::all_effect_events(&install, &fx) {
                         let sets = banks.event(&event);
                         println!(
-                            "    {event} ({when}): {} sounds, choices {:?}",
+                            "    {event} (step {}): {} sounds, choices {:?}",
+                            fx.step,
                             sets.len(),
                             sets.iter().map(Vec::len).collect::<Vec<_>>()
                         );

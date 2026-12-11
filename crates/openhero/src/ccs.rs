@@ -2540,20 +2540,19 @@ pub(crate) fn preview(
         };
         for fx in &script.effects {
             let t = noted(fx.trigger).unwrap_or_else(|| when(fx.step));
-            match fx.params.iter().find(|(k, _)| k == "@audio") {
-                Some((_, event)) => {
-                    let event = event.split(',').next().unwrap_or("").trim();
+            // A sound dummy plays the start event of its resolved sound node,
+            // the same node an ability's script would play.
+            if swtor_world::sfx::is_sound_dummy(&fx.fx) {
+                let dummy =
+                    swtor_world::fx::resolve_sound_dummy(install, &fx.fx, false, &fx.params);
+                for node in dummy.iter().flat_map(|d| d.sounds.iter()) {
+                    let event = node.audio_start_event.trim();
                     if !event.is_empty() {
                         showing.events.push((t, Cue::Sound(event.to_string())));
                     }
                 }
-                // A sound-only effect: the sounds its effect file lists.
-                None if swtor_world::sfx::is_sound_dummy(&fx.fx) => {
-                    for event in swtor_world::sfx::sound_dummy_events(install, &fx.fx) {
-                        showing.events.push((t, Cue::Sound(event)));
-                    }
-                }
-                None => showing.events.push((t, Cue::Fx(fx.fx.clone()))),
+            } else {
+                showing.events.push((t, Cue::Fx(fx.fx.clone())));
             }
         }
         showing.effects = showing
@@ -2615,17 +2614,12 @@ pub(crate) fn preview(
                     if std::env::var_os("OPENHERO_CCS_DEBUG").is_some() {
                         for z in &resolved.lightning {
                             eprintln!(
-                                "  arc {}: from {:?}/{:?}/{} to {:?}/{:?}/{} start {:?}+{} for {}",
+                                "  arc {}: from {:?} to {:?} start {:?}+{}",
                                 z.name,
-                                z.source_node,
-                                z.source_target,
-                                z.source_bone,
-                                z.dest_node,
-                                z.dest_target,
-                                z.dest_bone,
+                                z.place.attach,
+                                z.place.bolt_end,
                                 z.when_to_start,
                                 z.start_delay,
-                                z.duration
                             );
                         }
                     }

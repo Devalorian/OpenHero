@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use play::{AbilityId, EntityId};
-use swtor_world::fx::{
+use swtor_world::fx::{NodeRef, 
     AttachTarget, FxTimerType, FxTrigger, ResolvedArc, ResolvedFx, ResolvedModelFader,
-    ResolvedTransformer, TransformCurve,
+    ResolvedTransformer,
 };
 use viewer::state::{Game, SharedInstall, Walk};
 
@@ -44,7 +44,6 @@ pub(super) enum ActionKind {
     StartModel(usize),
     StartProjector(usize),
     StartEmitter(usize),
-    StartSubFxSpawner(usize),
     StartLight(usize),
     StartLightning(usize),
     StartAttacher(usize),
@@ -67,7 +66,6 @@ impl ActionKind {
             ActionKind::StartModel(i) => &spec.models.get(i)?.gate,
             ActionKind::StartProjector(i) => &spec.projectors.get(i)?.gate,
             ActionKind::StartEmitter(i) => &spec.emitters.get(i)?.gate,
-            ActionKind::StartSubFxSpawner(i) => &spec.sub_spawners.get(i)?.gate,
             ActionKind::StartLight(i) => &spec.lights.get(i)?.gate,
             ActionKind::StartLightning(i) => &spec.lightning.get(i)?.gate,
             ActionKind::StartAttacher(i) => &spec.attachers.get(i)?.gate,
@@ -88,7 +86,6 @@ impl ActionKind {
             ActionKind::StartModel(_) => 2,
             ActionKind::StartProjector(_) => 3,
             ActionKind::StartEmitter(_) => 4,
-            ActionKind::StartSubFxSpawner(_) => 4,
             ActionKind::StartLight(_) => 5,
             ActionKind::StartLightning(_) => 6,
             ActionKind::StartAttacher(_) => 7,
@@ -113,7 +110,6 @@ pub(super) const FIRED_STOP_GRP: u8 = 1;
 pub(super) const FIRED_DUM: u8 = 2;
 pub(super) const FIRED_MOD: u8 = 3;
 pub(super) const FIRED_EMT: u8 = 4;
-pub(super) const FIRED_SUB: u8 = 5;
 pub(super) const FIRED_PRJ: u8 = 6;
 pub(super) const FIRED_LGT: u8 = 7;
 pub(super) const FIRED_ZAP: u8 = 8;
@@ -123,6 +119,15 @@ pub(super) const FIRED_ATT: u8 = 11;
 pub(super) const FIRED_MF: u8 = 12;
 pub(super) const FIRED_SND: u8 = 13;
 
+/// The next deadline of a repeating fire-rate timer that has fired. The
+/// client moves the deadline to the first whole period after the current
+/// time, so a long frame drops the periods it skipped instead of firing
+/// them all.
+fn next_fire(deadline: f32, now: f32, period: f32) -> f32 {
+    let late = now - deadline;
+    deadline + late + (period - late % period)
+}
+
 pub(super) fn build_group_names(spec: &ResolvedFx) -> HashSet<String> {
     spec.groups
         .iter()
@@ -131,26 +136,6 @@ pub(super) fn build_group_names(spec: &ResolvedFx) -> HashSet<String> {
         .collect()
 }
 
-pub(super) struct ActiveMover {
-    pub(super) name: String,
-    pub(super) entity: Entity,
-    pub(super) target_kind: AttachTarget,
-    pub(super) target_bone: String,
-    pub(super) cached_target: Option<Entity>,
-    pub(super) fallback_pos: Vec3,
-    pub(super) speed: f32,
-    pub(super) tolerance: f32,
-    pub(super) move_speed: [f32; 3],
-    pub(super) move_modes: [swtor_world::fx::FollowAxisMode; 3],
-    pub(super) max_drift_distance: [f32; 3],
-    pub(super) drift_min: [f32; 3],
-    pub(super) drift_max: [f32; 3],
-    pub(super) rot_modes: [swtor_world::fx::FollowAxisMode; 3],
-    pub(super) velocity_curves: [Option<TransformCurve>; 3],
-    pub(super) velocity_curve_radii: [f32; 3],
-    pub(super) rotation_speed: f32,
-    pub(super) prev_dest: Option<Vec3>,
-}
 
 pub(super) struct ActiveTransformer {
     pub(super) entity: Entity,
@@ -184,13 +169,11 @@ pub(super) struct ActiveFader {
 #[derive(Component)]
 pub struct FxInstance {
     pub(super) spec: Arc<ResolvedFx>,
-    /// Original ability caster for channel cancellation matching.
+    /// The ability's caster, even when the effect sits on another body.
     pub(super) owner_caster: EntityId,
     pub(super) caster: EntityId,
     pub(super) target: Option<EntityId>,
     pub(super) ability: AbilityId,
-    pub(super) on_hit: bool,
-    pub(super) channel: Option<(f32, f32)>,
     /// The appearance that played this effect, when its script is known.
     /// Its end decides when this effect ends.
     pub(super) appearance: Option<u64>,
@@ -199,7 +182,9 @@ pub struct FxInstance {
     pub(super) anchor_override: Option<Vec3>,
     pub(super) ground_pos: Option<Vec3>,
     pub(super) age: f32,
-    pub(super) tick_accum: f32,
+    /// When the master's fire-rate timer fires next, in effect age. NaN
+    /// until the master starts.
+    pub(super) master_next_fire: f32,
     pub(super) tick_count: u32,
     pub(super) oneshot_fired: bool,
     /// Indices of the sounds this instance has actually started, so ending
@@ -209,12 +194,25 @@ pub struct FxInstance {
     pub(super) started: bool,
     pub(super) implicit_applied: bool,
     pub(super) lost_target_fired: bool,
-    pub(super) stopping: bool,
     pub(super) max_age: f32,
     pub(super) target_bone_override: Option<String>,
+    /// The script's caster bone override (the client's caster block bone).
+    pub(super) caster_bone_override: Option<String>,
+    /// The flying projectile this effect rides on. When set, it is both the
+    /// effect's `CASTER` and its `TARGET`, as in the client.
+    pub(super) carrier: Option<Entity>,
+    /// The carrier's flight in the projectile oracle, and the destination
+    /// bone (or body) it flies toward.
+    /// A projectile launch the script asked for, done on the effect's first
+    /// step (see [`super::place::LaunchOrder`]).
+    pub(super) launch: Option<super::place::LaunchOrder>,
+    pub(super) carrier_flight: Option<(crate::projectile_oracle::ProjectileTransactionId, Option<Entity>)>,
+    /// World transforms of nodes spawned this frame, whose
+    /// `GlobalTransform` is not computed yet. Cleared every frame.
+    pub(super) spawn_world: HashMap<Entity, GlobalTransform>,
+    /// The continuous spawner of each emitter node, by node name.
+    pub(super) node_emitters: HashMap<String, Entity>,
     pub(super) nodes: HashMap<String, Entity>,
-    /// Cached world `(pos, rot, prefer_over_places)` for newly spawned or just-arrived nodes.
-    pub(super) node_world: HashMap<String, (Vec3, Quat, bool)>,
     pub(super) node_materials: HashMap<String, Handle<StandardMaterial>>,
     pub(super) fired: HashSet<(u8, u16)>,
     pub(super) group_names: HashSet<String>,
@@ -238,8 +236,7 @@ pub struct FxInstance {
     /// start action still waiting.
     pub(super) remove_once_started: bool,
     pub(super) pending: Vec<PendingAction>,
-    pub(super) movers: Vec<ActiveMover>,
-    pub(super) facing_dummies: Vec<Entity>,
+    pub(super) movers: Vec<super::place::PlacedMover>,
     pub(super) transformers: Vec<ActiveTransformer>,
     pub(super) arcs: Vec<ActiveArc>,
     pub(super) faders: Vec<ActiveFader>,
@@ -275,34 +272,10 @@ impl FxInstance {
         self.movers.len()
     }
     pub fn stopping(&self) -> bool {
-        self.stopping
+        self.master_stopped
     }
     pub fn owned_count(&self) -> usize {
         self.owned.len()
-    }
-    pub(super) fn effective_bone<'a>(&'a self, target: AttachTarget, bone: &'a str) -> &'a str {
-        if bone.is_empty() && target == AttachTarget::Target {
-            self.target_bone_override.as_deref().unwrap_or(bone)
-        } else {
-            bone
-        }
-    }
-
-    /// Returns `self.ground_pos` only when a node actually targets an external
-    /// ground location (not a caster-retargeted FX like a GroundAoE muzzle
-    /// flash, and not a named non-ground skeleton bone like `fx_muzzle`).
-    pub(super) fn use_ground_pos(&self, target: AttachTarget, bone: &str) -> Option<Vec3> {
-        if target != AttachTarget::Target {
-            return None;
-        }
-        if self.target == Some(self.caster) {
-            return None;
-        }
-        let eff = self.effective_bone(target, bone);
-        if !eff.is_empty() && !is_ground_bone(eff) && !eff.eq_ignore_ascii_case("bip01") {
-            return None;
-        }
-        self.ground_pos
     }
 }
 
@@ -424,8 +397,8 @@ pub(super) fn build_debris_picks(spec: &ResolvedFx, seed: u32) -> HashMap<(Strin
     picks
 }
 
-/// Spawns queued ability visual effects as live [`FxInstance`] node graphs,
-/// and cancels active channeled FX when `FxStops` receives a break or death.
+/// Starts the script runs of this frame's ability cues, and ends the caster
+/// animation holds of a failed activation or a death (`FxStops`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_fx(
     mut commands: Commands,
@@ -437,65 +410,15 @@ pub fn spawn_fx(
         ResMut<super::FxScripts>,
     ),
     mut shake: ResMut<FxCameraShake>,
-    mut sound_queue: ResMut<FxSoundQueue>,
     game: Option<Res<Game>>,
     mut instances: Query<(Entity, &mut FxInstance)>,
-    beams: Query<(Entity, &FxBeam)>,
-    cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
-    sub_spawners: Query<(Entity, &FxSubSpawner)>,
 ) {
     let now_secs = time.elapsed_secs();
     if !stops.0.is_empty() {
         for (caster, ability) in stops.0.drain(..) {
-            // An effect with an appearance ends with it: a failed activation
-            // or a death ends the caster's animation holds at once.
+            // A failed activation or a death ends the caster's animation
+            // holds at once, and the effects of those appearances with them.
             appearances.cut(caster, ability);
-            for (ent, mut inst) in &mut instances {
-                if inst.appearance.is_none()
-                    && inst.owner_caster == caster
-                    && (inst.channel.is_some() || ability.is_none())
-                    && ability.is_none_or(|a| a == inst.ability)
-                {
-                    for i in inst.sounds_started.iter().copied().collect::<Vec<_>>() {
-                        if let Some(snd) = inst.spec.sounds.get(i as usize)
-                            && !snd.audio_stop_event.is_empty()
-                        {
-                            sound_queue.0.push(AttenuatedSoundEvent::stop_only(
-                                snd.audio_stop_event.clone(),
-                                snd.fade_out_length,
-                            ));
-                        }
-                    }
-                    for child in inst.owned.drain(..) {
-                        commands.entity(child).try_despawn();
-                    }
-                    commands.entity(ent).try_despawn();
-                }
-            }
-            for (ent, beam) in &beams {
-                if beam.caster_id == caster
-                    && beam.is_channel
-                    && ability.is_none_or(|a| a == beam.ability)
-                {
-                    commands.entity(ent).try_despawn();
-                }
-            }
-            for (ent, ce) in &cont_emitters {
-                if ce.caster_id == caster
-                    && ce.is_channel
-                    && ability.is_none_or(|a| a == ce.ability)
-                {
-                    commands.entity(ent).try_despawn();
-                }
-            }
-            for (ent, sp) in &sub_spawners {
-                if sp.caster_id == caster
-                    && sp.is_channel
-                    && ability.is_none_or(|a| a == sp.ability)
-                {
-                    commands.entity(ent).try_despawn();
-                }
-            }
         }
     }
     if cues.0.is_empty() {
@@ -602,14 +525,12 @@ pub(super) fn spawn_cue_effect(
         caster: fx_caster,
         target: fx_target,
         ability: cue.ability,
-        on_hit: cue.on_hit,
-        channel: None,
         appearance,
         saw_arrival: false,
         anchor_override: None,
         ground_pos: cue.ground_pos,
         age: 0.0,
-        tick_accum: 0.0,
+        master_next_fire: f32::NAN,
         tick_count: 0,
         oneshot_fired: false,
         sounds_started: HashSet::new(),
@@ -617,11 +538,15 @@ pub(super) fn spawn_cue_effect(
         started,
         implicit_applied: false,
         lost_target_fired: false,
-        stopping: false,
         max_age: f32::INFINITY,
         target_bone_override,
         nodes: HashMap::new(),
-        node_world: HashMap::new(),
+        caster_bone_override: None,
+        carrier: None,
+        carrier_flight: None,
+        launch: None,
+        spawn_world: HashMap::new(),
+        node_emitters: HashMap::new(),
         node_materials: HashMap::new(),
         fired: HashSet::new(),
         group_names,
@@ -636,7 +561,6 @@ pub(super) fn spawn_cue_effect(
         remove_once_started,
         pending: Vec::new(),
         movers: Vec::new(),
-        facing_dummies: Vec::new(),
         transformers: Vec::new(),
         arcs: Vec::new(),
         faders: Vec::new(),
@@ -644,30 +568,6 @@ pub(super) fn spawn_cue_effect(
         debris_picks,
     })
     .id()
-}
-
-pub(super) fn is_stop_or_timeout(t: FxTrigger) -> bool {
-    matches!(t, FxTrigger::OnFxStop | FxTrigger::OnFxTimeout)
-}
-
-pub(super) fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<(u8, u16)>) -> bool {
-    spec.groups.iter().enumerate().any(|(i, g)| {
-        is_stop_or_timeout(g.when_to_start) && !fired.contains(&(FIRED_GRP, i as u16))
-    }) || spec.dummies.iter().enumerate().any(|(i, d)| {
-        is_stop_or_timeout(d.when_to_start) && !fired.contains(&(FIRED_DUM, i as u16))
-    }) || spec.models.iter().enumerate().any(|(i, m)| {
-        is_stop_or_timeout(m.when_to_start) && !fired.contains(&(FIRED_MOD, i as u16))
-    }) || spec.emitters.iter().enumerate().any(|(i, e)| {
-        is_stop_or_timeout(e.when_to_start) && !fired.contains(&(FIRED_EMT, i as u16))
-    }) || spec.projectors.iter().enumerate().any(|(i, p)| {
-        is_stop_or_timeout(p.when_to_start) && !fired.contains(&(FIRED_PRJ, i as u16))
-    }) || spec.lights.iter().enumerate().any(|(i, l)| {
-        is_stop_or_timeout(l.when_to_start) && !fired.contains(&(FIRED_LGT, i as u16))
-    }) || spec.lightning.iter().enumerate().any(|(i, ln)| {
-        is_stop_or_timeout(ln.when_to_start) && !fired.contains(&(FIRED_ZAP, i as u16))
-    }) || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
-        is_stop_or_timeout(s.when_to_start) && !fired.contains(&(FIRED_SUB, i as u16))
-    })
 }
 
 /// Steps all active [`FxInstance`] node graphs (events, dummies, movers,
@@ -683,9 +583,8 @@ pub fn step_fx_instances(
         Option<Res<Walk>>,
         Option<Res<Game>>,
     ),
-    (mut cache, mut particle_batches, mut budget, mut oracle, mut blaster_sys): (
+    (mut cache, mut budget, mut oracle, _blaster_sys): (
         ResMut<FxTextureCache>,
-        ResMut<FxParticleBatches>,
         ResMut<crate::fx_budget::FxRelevanceBudget>,
         ResMut<crate::projectile_oracle::ProjectileOracle>,
         ResMut<crate::blaster::BlasterBatchSystem>,
@@ -773,13 +672,29 @@ pub fn step_fx_instances(
 
     for (inst_entity, mut inst, stop_now) in &mut instances {
         let prev_age = inst.age;
+        // Nodes spawned last frame have their `GlobalTransform` now.
+        inst.spawn_world.clear();
+        if let Some(order) = inst.launch.take() {
+            super::place::launch_carrier(&mut commands, &mut inst, order, &bodies, &places, &mut oracle);
+        }
         inst.age += dt;
-        // `stop_world_fx`: end it now, as a timeout would, so its stop
-        // effects and sounds play and its pieces go with it.
+        // `stop_world_fx` stops the effect's master group, as the client's
+        // root stop does. The stop event starts the effect's stop nodes, and
+        // the effect is destroyed 5 seconds later unless its timeout is
+        // still pending.
+        // An effect with no master group, such as a sound dummy built
+        // without an effect file, has nothing to stop and is removed at once.
         if stop_now {
             commands.entity(inst_entity).remove::<FxStopNow>();
-            if !inst.stopping {
-                inst.max_age = inst.max_age.min(inst.age);
+            let master = inst.spec.master_name.clone();
+            if master.is_empty() {
+                inst.max_age = inst.age;
+            } else {
+                let at = inst.age;
+                inst.pending.push(PendingAction {
+                    fire_at: at,
+                    kind: ActionKind::StopGroup(master),
+                });
             }
         }
         // Fire mid-ability `epp` weapon draw/stow/toggle events at their scheduled delay.
@@ -929,96 +844,54 @@ pub fn step_fx_instances(
             destroy_now = true;
         }
         if destroy_now || inst.age >= inst.max_age {
-            if !destroy_now
-                && !inst.stopping
-                && has_unfired_stop_or_timeout(&inst.spec, &inst.fired)
-            {
-                inst.stopping = true;
-                let master = inst.spec.master_name.clone();
-                inst.events.push(FxEvent::TimedOut(master.clone()));
-                inst.events.push(FxEvent::Stopped(master));
-                inst.max_age = inst.age + 1.5;
-            } else {
-                for i in inst.sounds_started.iter().copied().collect::<Vec<_>>() {
-                    if let Some(snd) = inst.spec.sounds.get(i as usize)
-                        && !snd.audio_stop_event.is_empty()
-                    {
-                        sound_queue.0.push(AttenuatedSoundEvent::stop_only(
-                            snd.audio_stop_event.clone(),
-                            snd.fade_out_length,
-                        ));
-                    }
-                }
-                for e in inst.owned.drain(..) {
-                    commands.entity(e).try_despawn();
-                }
-                commands.entity(inst_entity).try_despawn();
-                continue;
-            }
+            super::appearance::remove_instance(
+                &mut commands,
+                inst_entity,
+                &mut inst,
+                &mut sound_queue,
+            );
+            continue;
         }
 
-        // Emit `ONFXTICK` events driven by `_fxMasterGroup` (`_fxTimerType`,
-        // `_fxFireRate`, `_fxControlScript`) or active channel ticks.
-        let ctrl = inst.spec.master_control_script.as_deref().unwrap_or("");
-        let ctrl_rate = match ctrl {
-            "LightsaberSparks" => Some(0.1),
-            "Hatred" | "effFxControlScript" => Some(0.5),
-            _ => None,
-        };
-        let authored_rate = if inst.spec.master_fire_rate > 0.0 {
-            Some(inst.spec.master_fire_rate.clamp(0.08, 5.0))
-        } else {
-            ctrl_rate
-        };
+        // The master's fire-rate timer. It runs only for a `ONESHOT` or
+        // `TICKER` master with a fire rate above 0, from the master's start
+        // until it stops. A `ONESHOT` master stops itself when the timer
+        // fires. A `TICKER` master raises a tick each time it fires. The
+        // client ignores `_fxControlScript`, so it plays no part.
         let master = inst.spec.master_name.clone();
-        let mut legacy_ticks = false;
-        match inst.spec.master_timer_type {
-            // The client: a `ONESHOT` master stops itself when its fire-rate
-            // timer fires. It raises no tick.
-            FxTimerType::OneShot if inst.spec.master_fire_rate > 0.0 => {
-                if !inst.oneshot_fired
-                    && inst.started
-                    && (inst.age - inst.start_delay) >= inst.spec.master_fire_rate
-                {
+        let rate = inst.spec.master_fire_rate;
+        let armed = rate > 0.0
+            && matches!(
+                inst.spec.master_timer_type,
+                FxTimerType::OneShot | FxTimerType::Ticker
+            )
+            && inst.started
+            && !inst.master_stopped
+            && !inst.oneshot_fired;
+        if armed {
+            if inst.master_next_fire.is_nan() {
+                inst.master_next_fire = inst.start_delay + rate;
+            }
+            if inst.age >= inst.master_next_fire {
+                inst.master_next_fire = next_fire(inst.master_next_fire, inst.age, rate);
+                if inst.spec.master_timer_type == FxTimerType::OneShot {
                     inst.oneshot_fired = true;
                     let at = inst.age;
                     inst.pending.push(PendingAction {
                         fire_at: at,
                         kind: ActionKind::StopGroup(master.clone()),
                     });
-                }
-            }
-            FxTimerType::Ticker => {
-                let tick_period = authored_rate
-                    .or_else(|| inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)))
-                    .unwrap_or(0.5);
-                inst.tick_accum += dt;
-                if inst.tick_accum >= tick_period {
-                    inst.tick_accum -= tick_period;
+                } else {
                     inst.tick_count = inst.tick_count.saturating_add(1);
                     let tc = inst.tick_count;
                     inst.events.push(FxEvent::Tick(master.clone(), tc));
                 }
             }
-            _ => legacy_ticks = true,
-        }
-        // Legacy: OpenHero's guessed ticks for channels and named control
-        // scripts, on masters that do not tick by their own timer.
-        if legacy_ticks
-            && let Some(tick_period) =
-                inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).or(ctrl_rate)
-        {
-            inst.tick_accum += dt;
-            if inst.tick_accum >= tick_period {
-                inst.tick_accum -= tick_period;
-                inst.tick_count = inst.tick_count.saturating_add(1);
-                let tc = inst.tick_count;
-                inst.events.push(FxEvent::Tick(master.clone(), tc));
-            }
         }
 
         // Group fire-rate timers. A `ONESHOT` group stops itself when its
-        // timer fires; a `TICKER` group raises a tick each time.
+        // timer fires; a `TICKER` group raises a tick each time, at most once
+        // a frame.
         let now_age = inst.age;
         let mut fired_groups = Vec::new();
         for (name, next, rate, kind, count) in inst.group_fire.iter_mut() {
@@ -1026,7 +899,7 @@ pub fn step_fx_instances(
                 match kind {
                     FxTimerType::Ticker => {
                         *count = count.saturating_add(1);
-                        *next += *rate;
+                        *next = next_fire(*next, now_age, *rate);
                         fired_groups.push((name.clone(), Some(*count)));
                     }
                     _ => fired_groups.push((name.clone(), None)),
@@ -1063,91 +936,46 @@ pub fn step_fx_instances(
             inst.events.push(FxEvent::TimedOut(g));
         }
 
-        // Advance projectile movers (`_fxSpeed > 0`).
-        let mut arrived = Vec::new();
-        let mut mover_idx = 0;
-        let caster_id = inst.caster;
-        let target_id = inst.target;
-        while mover_idx < inst.movers.len() {
-            let m = &mut inst.movers[mover_idx];
-            let dest = if let Some(ent) = m.cached_target
-                && let Ok(xf) = places.get(ent)
+        // Move the projectile carrier along its flight, with its +X along
+        // the flight, as the client's projectile object.
+        if let (Some(c), Some((tx, dest))) = (inst.carrier, inst.carrier_flight) {
+            if let Some(d) = dest.and_then(|d| places.get(d).ok()) {
+                oracle.set_destination(tx, d.translation());
+            }
+            if let Some((pos, to)) = oracle.flight(tx)
+                && let Ok(mut tf) = node_transforms.get_mut(c)
             {
-                xf.translation()
-            } else if let Some((p, joint, body, _)) = find_attach(
-                m.target_kind,
-                &m.target_bone,
-                caster_id,
-                target_id,
-                &bodies,
-                &places,
-            ) {
-                m.cached_target = Some(joint.unwrap_or(body));
-                p
-            } else {
-                m.cached_target = None;
-                m.fallback_pos
+                let v = to - pos;
+                tf.translation = pos;
+                if v.length_squared() > 1e-8 {
+                    tf.rotation = super::place::projectile_rotation(v);
+                }
+            }
+        }
+
+        // Step the movers: turn toward the destination and fly a free
+        // node there (see `place::step_mover`).
+        let mut arrived = Vec::new();
+        let mut movers = std::mem::take(&mut inst.movers);
+        movers.retain_mut(|m| {
+            let Ok(pos) = places.get(m.node).map(GlobalTransform::translation) else {
+                return false;
             };
-
-            let mut done = false;
-            let mut arrived_rot = Quat::IDENTITY;
-            if let Ok(mut tf) = node_transforms.get_mut(m.entity) {
-                let res = crate::fx_eval::eval_mover_step(
-                    tf.translation,
-                    tf.rotation,
-                    dest,
-                    m.prev_dest,
-                    m.speed,
-                    m.tolerance,
-                    m.move_modes,
-                    m.velocity_curves,
-                    m.velocity_curve_radii,
-                    m.move_speed,
-                    m.max_drift_distance,
-                    m.rot_modes,
-                    m.rotation_speed,
-                    m.drift_min,
-                    m.drift_max,
-                    dt,
-                );
-                m.prev_dest = Some(dest);
-                tf.translation = res.pos;
-                tf.rotation = res.rot;
-                if res.arrived {
-                    arrived_rot = res.rot;
-                    done = true;
-                }
-            } else {
-                done = true;
+            let dest_world = m.dest.and_then(|e| places.get(e).ok().copied());
+            if let Ok(mut tf) = node_transforms.get_mut(m.node)
+                && super::place::step_mover(m, &mut tf, pos, dest_world, dt)
+            {
+                arrived.push(m.name.clone());
             }
-            if done {
-                let removed = inst.movers.swap_remove(mover_idx);
-                if !removed.name.is_empty() {
-                    inst.node_world
-                        .insert(removed.name.to_ascii_lowercase(), (dest, arrived_rot, true));
-                }
-                arrived.push(removed.name);
-            } else {
-                mover_idx += 1;
-            }
-        }
+            true
+        });
+        inst.movers = movers;
+        // An arrival raises the target-complete event (inferred: the client
+        // reads `_fxTolerance` into the mover, but its arrival event was not
+        // traced).
         for name in arrived {
-            let is_proj_mover = inst.spec.dynamic_travel_speed.is_some()
-                && (name.eq_ignore_ascii_case("epp_proj")
-                    || name.eq_ignore_ascii_case("dum_root_attachment"));
-            inst.events.push(FxEvent::TargetComplete(name));
-            if is_proj_mover {
-                inst.max_age = inst.max_age.min(now + 0.15);
-            }
-        }
-
-        // Keep stationary `_fxFacing=true` dummies (e.g. Telekinetic Throw `d_BaseLookAt`)
-        // aimed toward their live target throughout channeled abilities.
-        let facing_list = inst.facing_dummies.clone();
-        for f_ent in facing_list {
-            if let Ok(mut tf) = node_transforms.get_mut(f_ent) {
-                let wp = tf.translation;
-                tf.rotation = facing_toward_target(wp, &inst, &bodies, &places, tf.rotation);
+            if !name.is_empty() {
+                inst.events.push(FxEvent::TargetComplete(name));
             }
         }
 
@@ -1510,43 +1338,6 @@ pub fn step_fx_instances(
                         });
                     }
                 }
-                for (i, sp) in spec.sub_spawners.iter().enumerate() {
-                    let key = (FIRED_SUB, i as u16);
-                    if !inst_ref.fired.contains(&key)
-                        && trigger_matches(
-                            sp.when_to_start,
-                            &sp.start_fx_name,
-                            &sp.owner_name,
-                            ev,
-                            master_name,
-                            group_names,
-                            sp.start_tick,
-                        )
-                    {
-                        inst_ref.fired.insert(key);
-                        inst_ref.pending.push(PendingAction {
-                            fire_at: now + sp.start_delay,
-                            kind: ActionKind::StartSubFxSpawner(i),
-                        });
-                    }
-                    if sp.when_to_stop != FxTrigger::Never
-                        && !sp.name.is_empty()
-                        && trigger_matches(
-                            sp.when_to_stop,
-                            &sp.stop_fx_name,
-                            &sp.owner_name,
-                            ev,
-                            master_name,
-                            group_names,
-                            sp.stop_tick,
-                        )
-                    {
-                        inst_ref.pending.push(PendingAction {
-                            fire_at: now + sp.stop_delay,
-                            kind: ActionKind::StopNode(sp.name.clone()),
-                        });
-                    }
-                }
                 for (i, p) in spec.projectors.iter().enumerate() {
                     let key = (FIRED_PRJ, i as u16);
                     if !inst_ref.fired.contains(&key)
@@ -1815,8 +1606,9 @@ pub fn step_fx_instances(
                                 inst.group_timeouts.push((g.name.clone(), now + g.time_out));
                             }
                             // `ONESHOT` and `TICKER` groups arm their
-                            // fire-rate timer. A rate of 0 is not armed,
-                            // because what the client does then was not read.
+                            // fire-rate timer. The client never arms a timer
+                            // whose period is 0, so such a group neither
+                            // ticks nor stops itself.
                             if g.fire_rate > 0.0
                                 && matches!(g.timer_type, FxTimerType::OneShot | FxTimerType::Ticker)
                             {
@@ -1832,95 +1624,15 @@ pub fn step_fx_instances(
                         }
                     }
                     ActionKind::StartDummy(i) => {
+                        // A dummy with a speed is an emitter with a mover: it
+                        // flies, but it is not a projectile. Projectiles come
+                        // from the script (see `script::launch_projectile`).
                         let d = &spec.dummies[i];
-                        if d.speed > 0.0 && !d.target_node.is_empty() {
-                            let start_pos = find_attach(
-                                d.start_loc,
-                                inst.effective_bone(d.start_loc, &d.attach_bone),
-                                inst.caster,
-                                inst.target,
-                                &bodies,
-                                &places,
-                            )
-                            .map(|(p, _, _, _)| p)
-                            .or_else(|| {
-                                bodies
-                                    .iter()
-                                    .find(|(_, b, _, _)| b.0 == inst.caster)
-                                    .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
-                            })
-                            .unwrap_or(Vec3::ZERO);
-                            let target_pos = find_attach(
-                                AttachTarget::Target,
-                                inst.effective_bone(AttachTarget::Target, &d.target_bone),
-                                inst.caster,
-                                inst.target,
-                                &bodies,
-                                &places,
-                            )
-                            .map(|(p, _, _, _)| p)
-                            .or_else(|| {
-                                inst.target.and_then(|tid| {
-                                    bodies
-                                        .iter()
-                                        .find(|(_, b, _, _)| b.0 == tid)
-                                        .map(|(_, _, _, xf)| xf.translation() + Vec3::Y * 1.1)
-                                })
-                            })
-                            .or(inst.ground_pos)
-                            .unwrap_or(start_pos + Vec3::Z * 10.0);
-                            let proj_name = inst
-                                .spec
-                                .projectile_name
-                                .as_deref()
-                                .unwrap_or(&d.name)
-                                .to_string();
-                            if inst.spec.is_blaster_bolt {
-                                let cfg_id = crate::blaster::config_id_from_name(&inst.spec.name);
-                                blaster_sys.fire_bolt(
-                                    cfg_id,
-                                    None,
-                                    start_pos,
-                                    target_pos,
-                                    0.0,
-                                    Some(d.speed),
-                                    Some((
-                                        inst.owner_caster,
-                                        inst.target,
-                                        inst.ability,
-                                        inst.spec.projectile_near_distance,
-                                    )),
-                                    Some(&mut oracle),
-                                );
-                            } else {
-                                oracle.register(
-                                    inst.owner_caster,
-                                    inst.target,
-                                    inst.ability,
-                                    proj_name,
-                                    start_pos,
-                                    target_pos,
-                                    d.speed,
-                                    inst.spec.projectile_near_distance,
-                                    inst.max_age.max(1.0),
-                                );
-                            }
-                        }
                         spawn_dummy_node(&mut commands, &mut inst, d, &bodies, &places);
                     }
                     ActionKind::StartModel(i) => {
                         let m = &spec.models[i];
-                        let model_pos = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| {
-                                b.0 == match m.attach_target {
-                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                                    AttachTarget::Caster => inst.caster,
-                                }
-                            })
-                            .map(|(_, _, _, xf)| xf.translation())
-                            .or(inst.ground_pos)
-                            .unwrap_or(Vec3::ZERO);
+                        let model_pos = super::place::rough_position(&inst, &m.place, &bodies, &places);
                         let est_radius = m.scale.iter().copied().fold(1.5f32, f32::max).max(1.5);
                         if budget.passes(model_pos, est_radius) {
                             spawn_model_node(
@@ -1940,28 +1652,15 @@ pub fn step_fx_instances(
                     }
                     ActionKind::StartEmitter(i) => {
                         let e = &spec.emitters[i];
-                        let emitter_pos = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| {
-                                b.0 == match e.attach_target {
-                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                                    AttachTarget::Caster => inst.caster,
-                                }
-                            })
-                            .map(|(_, _, _, xf)| xf.translation())
-                            .or(inst.ground_pos)
-                            .unwrap_or(Vec3::ZERO);
+                        let emitter_pos = super::place::rough_position(&inst, &e.place, &bodies, &places);
                         let est_radius = e.scale.iter().copied().fold(1.5f32, f32::max).max(1.5);
                         if budget.passes(emitter_pos, est_radius) {
                             spawn_emitter_node(
                                 &mut commands,
                                 &mut inst,
                                 e,
-                                &quad,
-                                cam_pos,
                                 install.as_deref(),
                                 &mut cache,
-                                &mut particle_batches,
                                 &mut meshes,
                                 &mut materials,
                                 &mut soft_materials,
@@ -1973,53 +1672,14 @@ pub fn step_fx_instances(
                             );
                         }
                         // An effect that runs until it is stopped (an NPC's
-                        // mission marker, a scene's) keeps an emitter emitting
-                        // at its own interval while it lives. The marker's
-                        // layers emit one particle every 3.5 to 5 s that lives
-                        // about as long, which the continuous path (meant for
-                        // intervals under 1.5 s) would never emit again.
-                        if inst.max_age.is_infinite()
-                            && inst.channel.is_none()
-                            && !inst.stopping
-                            && e.emit_frequency >= 1.5
-                        {
-                            inst.pending.push(PendingAction {
-                                fire_at: now + e.emit_frequency,
-                                kind: ActionKind::StartEmitter(i),
-                            });
-                        }
-                    }
-                    ActionKind::StartSubFxSpawner(i) => {
-                        let sp = &spec.sub_spawners[i];
-                        let sp_pos = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| {
-                                b.0 == match sp.attach_target {
-                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                                    AttachTarget::Caster => inst.caster,
-                                }
-                            })
-                            .map(|(_, _, _, xf)| xf.translation())
-                            .or(inst.ground_pos)
-                            .unwrap_or(Vec3::ZERO);
-                        let est_radius = sp.radius.iter().copied().fold(2.0f32, f32::max).max(2.0);
-                        if budget.passes(sp_pos, est_radius) {
-                            spawn_sub_fx_spawner(&mut commands, &mut inst, sp, &bodies, &places);
-                        }
+                        // mission marker, a scene's) keeps its emitters
+                        // emitting at their own interval while it lives. The
+                        // particle simulation does this itself: an emitter
+                        // emits until its node is stopped.
                     }
                     ActionKind::StartProjector(i) => {
                         let p = &spec.projectors[i];
-                        let proj_pos = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| {
-                                b.0 == match p.attach_target {
-                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                                    AttachTarget::Caster => inst.caster,
-                                }
-                            })
-                            .map(|(_, _, _, xf)| xf.translation())
-                            .or(inst.ground_pos)
-                            .unwrap_or(Vec3::ZERO);
+                        let proj_pos = super::place::rough_position(&inst, &p.place, &bodies, &places);
                         let est_radius = p.scale.iter().copied().fold(2.0f32, f32::max).max(2.0);
                         if budget.passes(proj_pos, est_radius) {
                             spawn_projector_node(
@@ -2043,17 +1703,7 @@ pub fn step_fx_instances(
                     }
                     ActionKind::StartLight(i) => {
                         let l = &spec.lights[i];
-                        let light_pos = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| {
-                                b.0 == match l.attach_target {
-                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                                    AttachTarget::Caster => inst.caster,
-                                }
-                            })
-                            .map(|(_, _, _, xf)| xf.translation())
-                            .or(inst.ground_pos)
-                            .unwrap_or(Vec3::ZERO);
+                        let light_pos = super::place::rough_position(&inst, &l.place, &bodies, &places);
                         if budget.passes(light_pos, l.range.max(3.0)) {
                             spawn_light_node(&mut commands, &mut inst, l, &bodies, &places);
                         }
@@ -2074,7 +1724,7 @@ pub fn step_fx_instances(
                                 install.as_deref(),
                                 &mut cache,
                                 &mut meshes,
-                                &mut materials,
+                                &mut soft_materials,
                                 &mut images,
                                 &bodies,
                                 &places,
@@ -2104,34 +1754,23 @@ pub fn step_fx_instances(
                         let arc = spec.arcs[i].clone();
                         if let Some(&entity) = inst.nodes.get(&arc.asset_name.to_ascii_lowercase())
                         {
-                            let target_bone = if arc.target_loc_bone.is_empty() {
-                                "vfx_aim01"
-                            } else {
-                                arc.target_loc_bone.as_str()
+                            // The arc ends at its target node, or at the
+                            // caster's or target's bone. An empty bone uses
+                            // the character default, `Bip01`.
+                            let r = match arc.target_loc_node.as_deref() {
+                                Some(n) => NodeRef::parse(n),
+                                None if arc.target_loc == AttachTarget::Caster => NodeRef::Caster,
+                                None => NodeRef::Target,
                             };
-                            let end_base = arc
-                                .target_loc_node
-                                .as_deref()
-                                .and_then(|n| resolve_node_world(&inst, n, &places).map(|(p, _)| p))
-                                .or_else(|| {
-                                    find_attach(
-                                        arc.target_loc,
-                                        target_bone,
-                                        inst.caster,
-                                        inst.target,
-                                        &bodies,
-                                        &places,
-                                    )
-                                    .map(|(p, _, _, _)| p)
-                                });
-                            if let Some(base_end) = end_base {
+                            let bones = swtor_world::fx::bone_list(&arc.target_loc_bone);
+                            if let Some(w) = super::place::ref_world(&inst, &r, &bones, &bodies, &places) {
                                 if !arc.name.is_empty() {
                                     inst.events.push(FxEvent::Started(arc.name.clone()));
                                     inst.events.push(FxEvent::TransformStart(arc.name.clone()));
                                 }
                                 inst.arcs.push(ActiveArc {
                                     entity,
-                                    end_pos: base_end + Vec3::from_array(arc.target_offset),
+                                    end_pos: w.translation() + Vec3::from_array(arc.target_offset),
                                     arc,
                                     age: 0.0,
                                     apex_fired: false,
@@ -2142,74 +1781,54 @@ pub fn step_fx_instances(
                         }
                     }
                     ActionKind::StartAttacher(i) => {
+                        // An attacher re-parents a node: to nothing (it keeps
+                        // its world place), or to the caster's or target's
+                        // bone, or to another node. Without AttachRelative
+                        // the node takes the attach position and rotation in
+                        // the parent's space; with it, it keeps its world
+                        // transform.
                         let att = &spec.attachers[i];
                         let child_key = att.attach_this.to_ascii_lowercase();
-                        let parent_key = att.attach_to.trim().to_ascii_lowercase();
                         if let Some(&child_ent) = inst.nodes.get(&child_key) {
-                            let child_world = resolve_node_world(&inst, &child_key, &places);
-                            let target_parent = if parent_key.is_empty()
-                                || parent_key == "default"
-                                || parent_key == "nothing"
-                            {
+                            let child_world = super::place::world_of(&inst, child_ent, &places);
+                            let r = NodeRef::parse(att.attach_to.trim());
+                            let bones = swtor_world::fx::bone_list(&att.attach_bone);
+                            let new_tf = if r == NodeRef::None {
                                 commands.entity(child_ent).remove_parent_in_place();
                                 None
-                            } else if parent_key == "caster" || parent_key == "target" {
-                                let tgt = if parent_key == "target" {
-                                    AttachTarget::Target
+                            } else if let Some(parent) =
+                                super::place::ref_entity(&inst, &r, &bones, &bodies)
+                            {
+                                try_add_child(&mut commands, parent, child_ent);
+                                let pw = super::place::world_of(&inst, parent, &places);
+                                Some(if att.attach_relative {
+                                    child_world.reparented_to(&pw)
                                 } else {
-                                    AttachTarget::Caster
-                                };
-                                find_attach(
-                                    tgt,
-                                    &att.attach_bone,
-                                    inst.caster,
-                                    inst.target,
-                                    &bodies,
-                                    &places,
-                                )
-                                .map(|(p, j, b, r)| (j.unwrap_or(b), Some((p, r))))
+                                    Transform::from_translation(Vec3::from_array(att.attach_position))
+                                        .with_rotation(rot_deg_yxz(att.attach_rotation))
+                                        .with_scale(child_world.compute_transform().scale)
+                                })
                             } else {
-                                inst.nodes
-                                    .get(&parent_key)
-                                    .copied()
-                                    .map(|pe| (pe, resolve_node_world(&inst, &parent_key, &places)))
+                                None
                             };
-                            if let Some((parent_ent, parent_world)) = target_parent {
-                                try_add_child(&mut commands, parent_ent, child_ent);
-                                let new_tf = if !att.attach_relative {
-                                    Some((
-                                        Vec3::from_array(att.attach_position),
-                                        rot_deg_yxz(att.attach_rotation),
-                                    ))
-                                } else if let (Some((cw, cr)), Some((pw, pr))) =
-                                    (child_world, parent_world)
-                                {
-                                    let inv = pr.inverse();
-                                    Some((inv * (cw - pw), inv * cr))
-                                } else {
-                                    None
-                                };
-                                if let Some((new_pos, new_rot)) = new_tf {
-                                    if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
-                                        tf.translation = new_pos;
-                                        tf.rotation = new_rot;
-                                        for at in &mut inst.transformers {
-                                            if at.entity == child_ent {
-                                                at.base_pos = tf.translation;
-                                                at.base_rot = tf.rotation;
-                                                at.base_scale = tf.scale;
-                                            }
-                                        }
-                                    } else {
-                                        commands.queue(move |world: &mut World| {
-                                            if let Ok(mut e) = world.get_entity_mut(child_ent)
-                                                && let Some(mut tf) = e.get_mut::<Transform>()
-                                            {
-                                                tf.translation = new_pos;
-                                                tf.rotation = new_rot;
-                                            }
-                                        });
+                            if let Some(t) = new_tf {
+                                for at in &mut inst.transformers {
+                                    if at.entity == child_ent {
+                                        at.base_pos = t.translation;
+                                        at.base_rot = t.rotation;
+                                        at.base_scale = t.scale;
                                     }
+                                }
+                                if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
+                                    *tf = t;
+                                } else {
+                                    commands.queue(move |world: &mut World| {
+                                        if let Ok(mut e) = world.get_entity_mut(child_ent)
+                                            && let Some(mut tf) = e.get_mut::<Transform>()
+                                        {
+                                            *tf = t;
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -2231,15 +1850,24 @@ pub fn step_fx_instances(
                     }
                     ActionKind::StartSound(i) => {
                         let snd = &spec.sounds[i];
-                        let src_id = match snd.attach_target {
-                            AttachTarget::Target => inst.target.unwrap_or(inst.caster),
-                            AttachTarget::Caster => inst.caster,
+                        // A sound node is placed like any other node; the
+                        // sound plays from it.
+                        let placed = super::place::spawn_placed(
+                            &mut commands,
+                            &mut inst,
+                            &snd.name,
+                            &snd.place,
+                            (),
+                            &bodies,
+                            &places,
+                        );
+                        let src_xf = Some(placed.world);
+                        let src_pos = Some(placed.world.translation());
+                        // The body the sound belongs to, for the mixer.
+                        let src_id = match snd.place.attach {
+                            NodeRef::Target => inst.target.unwrap_or(inst.caster),
+                            _ => inst.caster,
                         };
-                        let src_xf = bodies
-                            .iter()
-                            .find(|(_, b, _, _)| b.0 == src_id)
-                            .map(|(_, _, _, xf)| *xf);
-                        let src_pos = src_xf.map(|xf| xf.translation());
                         let mut gain = snd.volume.clamp(0.0, 2.0);
                         if snd.is_3d
                             && !snd.listener.eq_ignore_ascii_case("CAMERA")
@@ -2344,24 +1972,36 @@ pub fn step_fx_instances(
                             .find(|e| e.name.eq_ignore_ascii_case(&name))
                             .map(|e| e.hide_on_stop)
                             .unwrap_or(true);
+                        let emitter = inst.node_emitters.remove(&key);
                         if let Some(ent) = inst.nodes.remove(&key) {
                             if hide_on_stop {
                                 commands.entity(ent).try_despawn();
-                            } else {
-                                // `NORMAL` emitter stop: halt further continuous spawning
-                                // while allowing living particles to finish their lifespan.
+                                if let Some(ce) = emitter {
+                                    commands.entity(ce).try_despawn();
+                                }
+                            } else if let Some(ce_ent) = emitter {
+                                // A `NORMAL` emitter stop pauses spawning. Live
+                                // particles finish their lifespan, and the node
+                                // stays where it is.
                                 commands.queue(move |world: &mut World| {
-                                    if let Ok(mut e) = world.get_entity_mut(ent) {
-                                        if let Some(mut ce) = e.get_mut::<FxContinuousEmitter>() {
-                                            ce.duration = ce.age;
+                                    if let Ok(mut e) = world.get_entity_mut(ce_ent) {
+                                        if let Some(mut ps) =
+                                            e.get_mut::<super::particle_sim::FxParticleSystem>()
+                                        {
+                                            ps.stopped = true;
                                         } else {
+                                            // An emitter that makes no
+                                            // particles is a bare node.
                                             e.despawn();
                                         }
                                     }
                                 });
+                            } else {
+                                commands.entity(ent).try_despawn();
                             }
-                            inst.movers.retain(|m| m.entity != ent);
-                            inst.node_world.remove(&key);
+                            // A stopped emitter is paused, and a paused
+                            // particle system's mover does not run.
+                            inst.movers.retain(|m| m.node != ent);
                             inst.node_materials.remove(&key);
                             inst.events.push(FxEvent::Stopped(name));
                         }
@@ -2378,9 +2018,10 @@ pub fn step_fx_instances(
 ///
 /// An effect whose master group has no timeout runs until it is stopped
 /// ([`stop_world_fx`]): the holocom's loop and a ship's engine wash play
-/// for as long as the scene keeps them. One with a timeout keeps it whole.
+/// for as long as the scene keeps them. One with a timeout is destroyed
+/// when the timeout passes.
 pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Entity {
-    let run_time = until_stopped(&fx);
+    let run_time = f32::INFINITY;
     spawn_fx_instance(
         commands,
         Arc::new(fx),
@@ -2390,15 +2031,6 @@ pub fn spawn_world_fx(commands: &mut Commands, fx: ResolvedFx, at: Vec3) -> Enti
         at,
         run_time,
     )
-}
-
-/// How long a scene's effect runs: its master timeout, or until stopped.
-fn until_stopped(fx: &ResolvedFx) -> f32 {
-    if fx.master_timeout > 0.0 {
-        fx.master_timeout
-    } else {
-        f32::INFINITY
-    }
 }
 
 /// The id an effect finds a body by: every [`Body`]'s sim id
@@ -2468,7 +2100,7 @@ fn spawn_on_actor(
     actor: EntityId,
     target: Option<EntityId>,
 ) -> Entity {
-    let run_time = until_stopped(&fx);
+    let run_time = f32::INFINITY;
     let entity = spawn_fx_instance(
         commands,
         Arc::new(fx),
@@ -2498,23 +2130,18 @@ pub fn stop_world_fx(commands: &mut Commands, effect: Entity) {
     commands.entity(effect).try_insert(FxStopNow);
 }
 
-pub(super) fn spawn_sub_fx_instance(
-    commands: &mut Commands,
-    sub_fx: Arc<ResolvedFx>,
-    caster: EntityId,
-    target: Option<EntityId>,
-    ability: AbilityId,
-    anchor: Vec3,
-) -> Entity {
-    let run_time = if sub_fx.master_timeout > 0.0 {
-        sub_fx.master_timeout.clamp(0.5, 4.0)
-    } else {
-        1.5
-    };
-    spawn_fx_instance(commands, sub_fx, caster, target, ability, anchor, run_time)
+/// Stops an effect instance's root group now. The client stops a nested
+/// effect this way when the particle that started it dies.
+pub(super) fn request_stop(inst: &mut FxInstance) {
+    if inst.spec.master_name.is_empty() {
+        inst.max_age = inst.age;
+        return;
+    }
+    let name = inst.spec.master_name.clone();
+    inst.pending.push(PendingAction { fire_at: inst.age, kind: ActionKind::StopGroup(name) });
 }
 
-fn spawn_fx_instance(
+pub(super) fn spawn_fx_instance(
     commands: &mut Commands,
     sub_fx: Arc<ResolvedFx>,
     caster: EntityId,
@@ -2537,14 +2164,12 @@ fn spawn_fx_instance(
             caster,
             target,
             ability,
-            on_hit: false,
-            channel: None,
             appearance: None,
             saw_arrival: false,
             anchor_override: Some(anchor),
             ground_pos: Some(anchor),
             age: 0.0,
-            tick_accum: 0.0,
+            master_next_fire: f32::NAN,
             tick_count: 0,
             oneshot_fired: false,
             sounds_started: HashSet::new(),
@@ -2552,11 +2177,15 @@ fn spawn_fx_instance(
             started: true,
             implicit_applied: true,
             lost_target_fired: false,
-            stopping: false,
             max_age: run_time,
             target_bone_override: None,
             nodes: HashMap::new(),
-            node_world: HashMap::new(),
+            caster_bone_override: None,
+            carrier: None,
+            carrier_flight: None,
+            launch: None,
+            spawn_world: HashMap::new(),
+            node_emitters: HashMap::new(),
             node_materials: HashMap::new(),
             fired: HashSet::new(),
             group_names,
@@ -2571,7 +2200,6 @@ fn spawn_fx_instance(
             remove_once_started: false,
             pending: Vec::new(),
             movers: Vec::new(),
-            facing_dummies: Vec::new(),
             transformers: Vec::new(),
             arcs: Vec::new(),
             faders: Vec::new(),
@@ -2579,4 +2207,19 @@ fn spawn_fx_instance(
             debris_picks,
         })
         .id()
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::next_fire;
+
+    #[test]
+    fn a_repeating_timer_moves_to_the_next_whole_period() {
+        // Fired on time: the next deadline is one period later.
+        assert!((next_fire(1.0, 1.0, 0.5) - 1.5).abs() < 1e-5);
+        // A frame that ran 0.2 s late keeps the timer on its grid.
+        assert!((next_fire(1.0, 1.2, 0.5) - 1.5).abs() < 1e-5);
+        // A frame that skipped two whole periods fires once and drops them.
+        assert!((next_fire(1.0, 2.1, 0.5) - 2.5).abs() < 1e-5);
+    }
 }

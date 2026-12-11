@@ -1,0 +1,1717 @@
+//! Billboard particles, simulated the way the client simulates them.
+//!
+//! An emitter node runs its particle file chain. The emitter file decides
+//! when, how many and where particles are born. The particle file it names
+//! decides how each particle lives, moves and looks. The rules are in
+//! `docs/FX-PARTICLE-SPEC.md`.
+//!
+//! The simulation runs in the effect files' own units (a tenth of a world
+//! metre) and converts to metres only for drawing.
+
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use fmt_swtor::fxparticle::{Orientation, ParticleSpec, Shape};
+use fmt_swtor::fxspec::lcg_next;
+use swtor_world::fx::ParticleTree;
+
+use super::lightning::Ribbon;
+use super::particle_trail::{ParticleState, Trail};
+
+const FX_TO_METRES: f32 = 10.0;
+/// The most particles one emission makes.
+const MAX_PER_EMISSION: u32 = 50;
+/// The client kills a particle beyond this distance from the camera when the
+/// file sets no maximum distance. In effect units.
+const DEFAULT_MAX_DISTANCE: f32 = 20.0;
+
+/// One live particle. Positions and velocities are in effect units. A linked
+/// particle keeps them in its emitter's frame.
+#[derive(Debug, Clone)]
+struct Particle {
+    birth: f64,
+    life: f32,
+    pos: Vec3,
+    vel: Vec3,
+    /// Vertical speed gathered from buoyancy.
+    vy: f32,
+    rot: f32,
+    drot: Option<f32>,
+    size: Option<f32>,
+    pivot: Option<(f32, f32)>,
+    frame: u32,
+    next_frame: u32,
+    frame_timer: f32,
+    frame_blend: f32,
+    dead: bool,
+    /// The particle's number within its system.
+    id: u64,
+    /// A model particle's rotation in radians, as pitch, yaw and roll.
+    rot3: Vec3,
+    /// A model particle's constant spin, drawn once.
+    drot3: Option<Vec3>,
+    /// A model particle's constant `Scale3D` and `UniformScale3D`.
+    scale3: Vec3,
+    uscale: f32,
+}
+
+/// What each particle of a system is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticleKind {
+    Billboard,
+    Model,
+    Effect,
+}
+
+impl ParticleKind {
+    pub fn of(tree: &ParticleTree) -> Option<Self> {
+        use fmt_swtor::fxparticle::ParticleType;
+        // The client picks the particle maker by the particle file's type,
+        // and makes none when that file has no lifespan.
+        let child = &tree.child.as_ref()?.spec;
+        if child.life_span.is_none() {
+            return None;
+        }
+        match child.particle_type {
+            ParticleType::BillboardPoint => Some(Self::Billboard),
+            ParticleType::Granny => Some(Self::Model),
+            ParticleType::FxSpec => Some(Self::Effect),
+            _ => None,
+        }
+    }
+}
+
+/// One model particle's pose and colour for this frame, in world metres.
+pub struct ModelDraw {
+    pub id: u64,
+    pub transform: Transform,
+    /// `DiffuseColor`, with its alpha multiplied by the distance fade.
+    pub color: [f32; 4],
+}
+
+/// One emitter node's particle system.
+pub struct EmitterSim {
+    tree: Arc<ParticleTree>,
+    start: f64,
+    acc: f32,
+    started: bool,
+    next_emit: f64,
+    carry: f32,
+    last_pos: Vec3,
+    seed: u32,
+    /// The node's `_fxParticleLifeSpanModifier`.
+    life_mod: f32,
+    /// The node's `_fxTintColor`.
+    tint: [f32; 4],
+    /// The shared draw of a constant scale pair.
+    scale_cache: Option<(f32, f32)>,
+    parts: Vec<Particle>,
+    kind: ParticleKind,
+    next_id: u64,
+    /// Particles born since the last call to [`EmitterSim::take_events`],
+    /// with their offset in the emitter's frame.
+    born: Vec<(u64, Vec3)>,
+    /// Particles that died since the last call.
+    died: Vec<u64>,
+    /// The trails of live particles and the fading trails of dead ones.
+    trails: Vec<Trail>,
+    /// The node's `_fxTrailDecayModifier`.
+    trail_decay_mod: f32,
+}
+
+/// The emitter's frame in effect units.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub scale: Vec3,
+}
+
+impl Frame {
+    pub fn from_world(world: &GlobalTransform) -> Self {
+        let (scale, rot, pos) = world.to_scale_rotation_translation();
+        Self { pos: pos / FX_TO_METRES, rot, scale }
+    }
+}
+
+impl EmitterSim {
+    pub fn new(tree: Arc<ParticleTree>, clock: f64, seed: u32, life_mod: f32, tint: [f32; 4]) -> Self {
+        Self {
+            start: clock,
+            acc: 0.0,
+            started: false,
+            next_emit: clock,
+            carry: 0.0,
+            last_pos: Vec3::ZERO,
+            seed: seed | 1,
+            life_mod,
+            tint,
+            scale_cache: None,
+            parts: Vec::new(),
+            kind: ParticleKind::of(&tree).unwrap_or(ParticleKind::Billboard),
+            next_id: 0,
+            born: Vec::new(),
+            died: Vec::new(),
+            trails: Vec::new(),
+            trail_decay_mod: 1.0,
+            tree,
+        }
+    }
+
+    /// Sets the node's `_fxTrailDecayModifier`.
+    pub fn with_trail_decay_modifier(mut self, m: f32) -> Self {
+        self.trail_decay_mod = m;
+        self
+    }
+
+    /// True while particles live or trails still fade.
+    pub fn busy(&self) -> bool {
+        !self.parts.is_empty() || !self.trails.is_empty()
+    }
+
+    /// Hands over the births and deaths since the last call.
+    pub fn take_events(&mut self) -> (Vec<(u64, Vec3)>, Vec<u64>) {
+        (std::mem::take(&mut self.born), std::mem::take(&mut self.died))
+    }
+
+    fn emitter(&self) -> &ParticleSpec {
+        &self.tree.spec
+    }
+
+    /// The file that describes each particle. An emitter file with no
+    /// `EmitSpec` describes its own particles.
+    fn particle(&self) -> &ParticleSpec {
+        self.tree.child.as_ref().map_or(&self.tree.spec, |c| &c.spec)
+    }
+
+    #[cfg(test)]
+    pub fn live_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    fn rand(&mut self) -> f32 {
+        lcg_next(&mut self.seed)
+    }
+
+    /// Advances the system by `dt` seconds. A stopped emitter only moves its
+    /// live particles.
+    pub fn update(&mut self, dt: f32, clock: f64, frame: Frame, cam: Vec3, stopped: bool) {
+        let cam = cam / FX_TO_METRES;
+        if self.start.is_nan() {
+            // The system starts on its first step.
+            self.start = clock - f64::from(dt);
+            self.next_emit = self.start;
+        }
+        self.acc += dt;
+        let step = dt.max(self.emitter().update_rate);
+        if self.started && step > self.acc {
+            self.update_trails(clock, frame, &[]);
+            return;
+        }
+        let mut c = clock - f64::from(self.acc);
+        if !self.started {
+            if !stopped {
+                self.emit(c, frame, cam);
+            }
+            self.next_emit = c + f64::from(self.interval(c, frame, cam));
+            self.started = true;
+        }
+        while self.acc >= step {
+            self.step_particles(step, c, frame, cam);
+            if !stopped {
+                self.emit(c, frame, cam);
+            }
+            c += f64::from(step);
+            self.acc -= step;
+        }
+        let mut gone = Vec::new();
+        self.parts.retain(|p| {
+            if p.dead {
+                gone.push(p.id);
+            }
+            !p.dead
+        });
+        self.update_trails(clock, frame, &gone);
+        self.died.extend(gone);
+    }
+
+    /// Makes, moves, detaches and expires the particles' trails. The client
+    /// runs this with each particle's update, on the frame clock.
+    fn update_trails(&mut self, clock: f64, frame: Frame, gone: &[u64]) {
+        let tree = self.tree.clone();
+        let p = tree.child.as_ref().map_or(&tree.spec, |c| &c.spec);
+        for t in &mut self.trails {
+            if t.owner.is_some_and(|o| gone.contains(&o)) {
+                t.detach(clock);
+            }
+        }
+        if p.do_trail {
+            let link = tree.spec.link_children;
+            let axes = [
+                frame.rot * Vec3::X * frame.scale.x,
+                frame.rot * Vec3::Y * frame.scale.y,
+                frame.rot * Vec3::Z * frame.scale.z,
+            ];
+            let count = 1 + usize::from(p.do_secondary_trail);
+            let mut seed = self.seed;
+            for part in &self.parts {
+                let state = ParticleState {
+                    pos: if link { frame.pos + frame.rot * part.pos } else { part.pos },
+                    vel: if link { frame.rot * part.vel } else { part.vel },
+                    age: (clock - part.birth) as f32,
+                    life: part.life,
+                    emitter_axes: axes,
+                };
+                for k in 0..count {
+                    let secondary = k == 1;
+                    let idx = match self
+                        .trails
+                        .iter()
+                        .position(|t| t.owner == Some(part.id) && t.is_secondary() == secondary)
+                    {
+                        Some(i) => i,
+                        None => {
+                            self.trails
+                                .push(Trail::new(part.id, secondary, p.do_secondary_trail, clock, part.life));
+                            self.trails.len() - 1
+                        }
+                    };
+                    self.trails[idx].update(p, Some(&state), self.trail_decay_mod, clock, &mut seed);
+                }
+            }
+            self.seed = seed;
+        } else {
+            // DoTrail off detaches every trail.
+            for t in &mut self.trails {
+                if t.owner.is_some() {
+                    t.detach(clock);
+                }
+            }
+        }
+        let mut seed = self.seed;
+        for t in &mut self.trails {
+            if t.owner.is_none() {
+                t.update(p, None, self.trail_decay_mod, clock, &mut seed);
+            }
+        }
+        self.trails.retain(|t| !t.is_dead());
+    }
+
+    /// Writes every trail's strip into `out`, in world metres.
+    pub fn draw_trails(&self, clock: f64, out: &mut Ribbon) {
+        out.clear();
+        let p = self.particle();
+        for t in &self.trails {
+            t.draw(p, self.tint, clock, out);
+        }
+    }
+
+    fn interval(&mut self, c: f64, frame: Frame, cam: Vec3) -> f32 {
+        let age = (c - self.start) as f32;
+        let mut seed = self.seed;
+        let e = self.emitter();
+        let mut v = e
+            .emit_frequency
+            .as_ref()
+            .map_or(0.0, |p| p.read_ranged(age, 0.0, 0.0, &mut seed, c as f32));
+        let max = e.max_distance_from_camera;
+        let min = e.min_distance_from_camera;
+        let d = (frame.pos - cam).length();
+        if max != 0.0 && d > min {
+            let u = (d - min) / (max - min);
+            let f = (1.0 + (e.distance_rate_adjustment - 1.0) * u * u).max(1e-30);
+            v /= f;
+        }
+        self.seed = seed;
+        v
+    }
+
+    fn emit(&mut self, c: f64, frame: Frame, cam: Vec3) {
+        if self.started && c < self.next_emit {
+            return;
+        }
+        if self.started {
+            self.next_emit = c + f64::from(self.interval(c, frame, cam));
+        }
+        let e = self.emitter();
+        let sub_frame = e.sub_frame;
+        let mppm = e.min_particles_per_meter;
+        let max_active = e.max_active_emissions;
+        let mut count = e.number_to_emit.min(MAX_PER_EMISSION).max(u32::from(!sub_frame));
+        if mppm > 0.0 {
+            let moved = (frame.pos - self.last_pos).length() * FX_TO_METRES;
+            self.carry += (MAX_PER_EMISSION as f32 / mppm).min(moved);
+            let mut n = (self.carry * mppm) as i32;
+            if !self.started {
+                self.carry = 0.0;
+                n = n.min(1);
+            }
+            count = count.max(n.max(0) as u32);
+            self.carry = (self.carry - count as f32 / mppm).max(0.0);
+        }
+        if max_active != 0 {
+            let live = self.parts.len() as u32;
+            if live + count > max_active {
+                count = max_active.saturating_sub(live);
+            }
+        }
+        for i in 0..count {
+            let (p, off) = self.new_particle(c, i, count, frame);
+            self.born.push((p.id, off));
+            self.parts.push(p);
+        }
+        if sub_frame || mppm > 0.0 {
+            self.last_pos = frame.pos;
+        }
+    }
+
+    /// Picks a birth offset and a birth velocity from the emitter's shape,
+    /// both in the emitter's frame.
+    fn shape_sample(&mut self, age: f32) -> (Vec3, Vec3) {
+        let mut seed = self.seed;
+        let clk = age;
+        let tree = self.tree.clone();
+        let e = &tree.spec;
+        let read = |p: &Option<fmt_swtor::fxparam::ScalarParam>, default: f32, seed: &mut u32| {
+            p.as_ref().map_or(default, |p| p.read_ranged(age, 0.0, 0.0, seed, clk))
+        };
+        let speed = read(&e.initial_particle_velocity, 0.0, &mut seed);
+        let shell = read(&e.shell_thickness, 1.0, &mut seed).clamp(0.0, 1.0);
+        self.seed = seed;
+        let (off, vel) = match e.shape {
+            Shape::Point => {
+                let r = e
+                    .emitter_radius
+                    .as_ref()
+                    .map_or([0.0; 3], |v| v.read_ranged(age, 0.0, 0.0, &mut self.seed, clk));
+                let off = Vec3::new(
+                    (self.rand() - 0.5) * r[0],
+                    (self.rand() - 0.5) * r[1],
+                    (self.rand() - 0.5) * r[2],
+                );
+                let dir = if off == Vec3::ZERO {
+                    Vec3::new(
+                        self.rand() * 2.0 - 1.0,
+                        self.rand() * 2.0 - 1.0,
+                        self.rand() * 2.0 - 1.0,
+                    )
+                    .normalize_or_zero()
+                } else {
+                    off.normalize()
+                };
+                (off, dir * speed)
+            }
+            Shape::Box => {
+                let s = e
+                    .box_size
+                    .as_ref()
+                    .map_or([1.0; 3], |v| v.read_ranged(age, 0.0, 0.0, &mut self.seed, clk));
+                let mut u = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
+                if shell < 1.0 {
+                    // Push one axis into the outer band of the box.
+                    let axis = ((self.rand() * 3.0) as usize).min(2);
+                    let band = 0.5 * (1.0 - self.rand() * shell);
+                    u[axis] = if u[axis] < 0.0 { -band } else { band };
+                }
+                let off = u * Vec3::from_array(s);
+                (off, off.normalize_or_zero() * speed)
+            }
+            Shape::Ellipsoid => {
+                let r = e
+                    .ellipsoid_radii
+                    .as_ref()
+                    .map_or([1.0; 3], |v| v.read_ranged(age, 0.0, 0.0, &mut self.seed, clk));
+                let dir = self.unit_vector();
+                let k = 1.0 - self.rand() * shell;
+                (dir * k * Vec3::from_array(r), dir * speed)
+            }
+            Shape::Capsule => {
+                let mut seed = self.seed;
+                let radius = read(&e.capsule_radius, 0.0, &mut seed);
+                let height = read(&e.height, 0.0, &mut seed);
+                self.seed = seed;
+                let a = self.rand() * std::f32::consts::TAU;
+                let k = 1.0 - self.rand() * shell;
+                let radial = Vec3::new(a.cos(), 0.0, a.sin());
+                let y = (self.rand() - 0.5) * height;
+                (radial * radius * k + Vec3::Y * y, radial * speed)
+            }
+            Shape::Spray => {
+                let mut seed = self.seed;
+                let angle = read(&e.spray_angle, 0.0, &mut seed).to_radians();
+                self.seed = seed;
+                let theta = (1.0 - self.rand() * shell) * angle;
+                let phi = self.rand() * std::f32::consts::TAU;
+                let dir = Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin());
+                (Vec3::ZERO, dir * speed)
+            }
+        };
+        (off, vel)
+    }
+
+    fn unit_vector(&mut self) -> Vec3 {
+        let z = self.rand() * 2.0 - 1.0;
+        let a = self.rand() * std::f32::consts::TAU;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        Vec3::new(r * a.cos(), z, r * a.sin())
+    }
+
+    fn new_particle(&mut self, c: f64, i: u32, count: u32, frame: Frame) -> (Particle, Vec3) {
+        let age_e = (c - self.start) as f32;
+        let (off, shape_vel) = self.shape_sample(age_e);
+        let link = self.emitter().link_children;
+        let tree = self.tree.clone();
+        let p = tree.child.as_ref().map_or(&tree.spec, |c| &c.spec);
+        let mut seed = self.seed;
+        let clk = c as f32;
+        let traj = p
+            .trajectory
+            .as_ref()
+            .map_or(Vec3::ZERO, |v| Vec3::from_array(v.get(clk, &mut seed, clk)));
+        let life = p.life_span.as_ref().map_or(0.0, |s| s.get(0.0, &mut seed, clk)) * self.life_mod;
+        let life_for_rot = p.life_span.as_ref().map_or(0.0, |s| s.get(0.0, &mut seed, clk));
+        let rot = p
+            .initial_rotation_2d
+            .as_ref()
+            .map_or(0.0, |s| s.read_ranged(age_e, 0.0, life_for_rot, &mut seed, clk))
+            .to_radians();
+        self.seed = seed;
+        let (pos, vel) = if link {
+            (off, traj + shape_vel)
+        } else {
+            let base = if self.started && count > 1 && self.emitter().sub_frame {
+                let f = (i + 1) as f32 / count as f32;
+                self.last_pos * f + frame.pos * (1.0 - f)
+            } else {
+                frame.pos
+            };
+            (base + frame.rot * off, frame.rot * traj + frame.rot * shape_vel)
+        };
+        let frames = p.row_size * p.column_size;
+        let (frame_no, next) = if frames > 1 {
+            let start = if p.start_frame < 0 {
+                (self.rand() * frames as f32) as i32
+            } else {
+                p.start_frame
+            };
+            let f = (start.max(0) as u32).min(frames - 1);
+            (f, self.next_frame_of(f))
+        } else {
+            (0, 0)
+        };
+        let (rot3, scale3, uscale) = if self.kind == ParticleKind::Model {
+            self.model_init(p)
+        } else {
+            (Vec3::ZERO, Vec3::ONE, 1.0)
+        };
+        self.next_id += 1;
+        let part = Particle {
+            birth: c,
+            life,
+            pos,
+            vel,
+            vy: 0.0,
+            rot,
+            drot: None,
+            size: None,
+            pivot: None,
+            frame: frame_no,
+            next_frame: next,
+            frame_timer: 0.0,
+            frame_blend: 0.0,
+            dead: false,
+            id: self.next_id,
+            rot3,
+            drot3: None,
+            scale3,
+            uscale,
+        };
+        // A nested effect starts at the emitter, moved by the particle's
+        // offset only when the emitter links its particles.
+        (part, if link { off } else { Vec3::ZERO })
+    }
+
+    /// A model particle's starting rotation and constant scales. The
+    /// rotation is `InitialRotation3D` in degrees, plus a random turn about
+    /// the axes `OrientationAxis` names. `LieFlat` keeps the rotation at zero.
+    fn model_init(&mut self, p: &ParticleSpec) -> (Vec3, Vec3, f32) {
+        let mut seed = self.seed;
+        let clk = 0.0;
+        let scale3 = match &p.scale_3d {
+            Some(v) if v.is_value() => Vec3::from_array(v.read_ranged(0.0, 0.0, 0.0, &mut seed, clk)),
+            _ => Vec3::ONE,
+        };
+        let uscale = match &p.uniform_scale_3d {
+            Some(v) if v.is_value() => v.read_ranged(0.0, 0.0, 0.0, &mut seed, clk),
+            _ => 1.0,
+        };
+        self.seed = seed;
+        let mut rot = Vec3::ZERO;
+        if !p.lie_flat {
+            let mut seed = self.seed;
+            rot = p
+                .initial_rotation_3d
+                .as_ref()
+                .map_or(Vec3::ZERO, |v| Vec3::from_array(v.read_ranged(0.0, 0.0, 0.0, &mut seed, clk)))
+                * 0.017_453_3;
+            self.seed = seed;
+            let tau = std::f32::consts::TAU;
+            match p.orientation {
+                Orientation::None => {
+                    rot.x += self.rand() * tau;
+                    rot.y += self.rand() * tau;
+                    rot.z += self.rand() * tau;
+                }
+                Orientation::X => rot.x += self.rand() * tau,
+                Orientation::Y => rot.y += self.rand() * tau,
+                Orientation::Z => rot.z += self.rand() * tau,
+                Orientation::Xyz => {}
+            }
+            rot = wrap_tau(rot);
+        }
+        (rot, scale3, uscale)
+    }
+
+    /// Every model particle's pose and colour for this frame.
+    pub fn models(&mut self, clock: f64, frame: Frame, cam_pos: Vec3, out: &mut Vec<ModelDraw>) {
+        out.clear();
+        let tree = self.tree.clone();
+        let p = tree.child.as_ref().map_or(&tree.spec, |c| &c.spec);
+        let link = tree.spec.link_children;
+        let cam = cam_pos / FX_TO_METRES;
+        let clk = clock as f32;
+        let mut seed = self.seed;
+        for part in &self.parts {
+            let age = (clock - part.birth) as f32;
+            let color = p
+                .diffuse_color
+                .as_ref()
+                .map_or([1.0; 4], |c| c.read_ranged(age, 0.0, part.life));
+            let world = if link { frame.pos + frame.rot * part.pos } else { part.pos };
+            let d = (world - cam).length();
+            let alpha = alpha_falloff(p, d) * color[3];
+            if alpha < 0.0 {
+                continue;
+            }
+            let s3 = match &p.scale_3d {
+                Some(v) if !v.is_value() => Vec3::from_array(v.read_ranged(age, 0.0, part.life, &mut seed, clk)),
+                Some(_) => part.scale3,
+                None => Vec3::ONE,
+            };
+            let u = match &p.uniform_scale_3d {
+                Some(v) if !v.is_value() => v.read_ranged(age, 0.0, part.life, &mut seed, clk),
+                _ => part.uscale,
+            };
+            let scale = s3 * u * distance_scale(p, d);
+            let r = part.rot3;
+            let rotation = Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z);
+            out.push(ModelDraw {
+                id: part.id,
+                transform: Transform { translation: world * FX_TO_METRES, rotation, scale },
+                color: [color[0], color[1], color[2], alpha],
+            });
+        }
+        self.seed = seed;
+    }
+
+    /// The flipbook frame after `cur`. A move direction of 0 picks a random
+    /// different frame.
+    fn next_frame_of(&mut self, cur: u32) -> u32 {
+        let p = self.particle();
+        let frames = (p.row_size * p.column_size) as i32;
+        let dir = p.frame_move_direction;
+        if frames <= 1 {
+            return 0;
+        }
+        if dir == 0 {
+            loop {
+                let f = (self.rand() * frames as f32) as i32;
+                if f != cur as i32 {
+                    return f.rem_euclid(frames) as u32;
+                }
+            }
+        }
+        (cur as i32 + dir).rem_euclid(frames) as u32
+    }
+
+    fn step_particles(&mut self, dt: f32, c: f64, frame: Frame, cam: Vec3) {
+        let tree = self.tree.clone();
+        let p = tree.child.as_ref().map_or(&tree.spec, |c| &c.spec);
+        let e = &tree.spec;
+        let link = e.link_children;
+        let age_e = (c - self.start) as f32;
+        let max_d = if p.max_distance_from_camera == 0.0 {
+            DEFAULT_MAX_DISTANCE
+        } else {
+            p.max_distance_from_camera
+        };
+        let min_d = p.min_distance_from_camera;
+        let mut seed = self.seed;
+        let clk = c as f32;
+        let strength = e
+            .attractor_strength
+            .as_ref()
+            .map_or(0.0, |s| s.read_ranged(age_e, 0.0, 0.0, &mut seed, clk));
+        let attractor_local = e
+            .attractor_position
+            .as_ref()
+            .map_or(Vec3::ZERO, |v| Vec3::from_array(v.read_ranged(age_e, 0.0, 0.0, &mut seed, clk)));
+        for part in &mut self.parts {
+            let age = (c - part.birth) as f32;
+            if part.life > 0.0 && age > part.life {
+                part.dead = true;
+                continue;
+            }
+            let world = if link { frame.pos + frame.rot * part.pos } else { part.pos };
+            let d2 = (world - cam).length_squared();
+            if (d2 != 0.0 && d2 > max_d * max_d) || d2 < min_d * min_d {
+                part.dead = true;
+                continue;
+            }
+            if self.kind == ParticleKind::Model && !p.lie_flat {
+                let rate = match &p.delta_rotation_3d {
+                    Some(v) if v.is_value() => *part
+                        .drot3
+                        .get_or_insert_with(|| Vec3::from_array(v.read_ranged(age, 0.0, part.life, &mut seed, clk))),
+                    Some(v) => Vec3::from_array(v.read_ranged(age, 0.0, part.life, &mut seed, clk)),
+                    None => Vec3::ZERO,
+                };
+                part.rot3 = wrap_tau(part.rot3 + rate * dt);
+            }
+            if self.kind == ParticleKind::Billboard
+                && let Some(dr) = &p.delta_rotation_2d
+            {
+                let rate = if dr.is_value() {
+                    *part.drot.get_or_insert_with(|| dr.read_ranged(0.0, 0.0, 0.0, &mut seed, clk))
+                } else {
+                    dr.read_ranged(age, 0.0, part.life, &mut seed, clk)
+                };
+                part.rot += dt * rate;
+            }
+            let f = 1.0 - p.drag.as_ref().map_or(0.0, |s| s.read_ranged(age, 0.0, part.life, &mut seed, clk));
+            if f == 0.0 {
+                continue;
+            }
+            let bv = (1.0 - p.buoyancy.as_ref().map_or(0.0, |s| s.read_ranged(age, 0.0, part.life, &mut seed, clk))) * -0.5;
+            if bv != 0.0 {
+                part.vy += bv * dt;
+            }
+            if strength != 0.0 {
+                let a = if link { attractor_local } else { frame.pos + frame.rot * attractor_local };
+                let diff = a - part.pos;
+                part.vel += strength / diff.length_squared().max(1e-5) * diff * dt;
+            }
+            let motion = p
+                .motion
+                .as_ref()
+                .map_or(Vec3::ZERO, |v| Vec3::from_array(v.read_ranged(age, 0.0, part.life, &mut seed, clk)));
+            let mut delta = (part.vel + motion) * dt * f;
+            delta.y += part.vy * dt * f;
+            let old = part.pos;
+            part.pos += delta;
+            if e.collide_with_attractor && strength != 0.0 {
+                let a = if link { attractor_local } else { frame.pos + frame.rot * attractor_local };
+                let seg = part.pos - old;
+                let t = if seg.length_squared() > 0.0 { (a - old).dot(seg) / seg.length_squared() } else { -1.0 };
+                if (a - part.pos).length_squared() < 0.01 || (0.0..=0.1).contains(&t) {
+                    part.dead = true;
+                }
+            }
+        }
+        self.seed = seed;
+    }
+
+    /// Writes every live particle's quad into `out`, in world metres.
+    pub fn draw(&mut self, dt: f32, clock: f64, frame: Frame, cam_pos: Vec3, cam_rot: Quat, out: &mut Ribbon) {
+        out.clear();
+        let tree = self.tree.clone();
+        let p = tree.child.as_ref().map_or(&tree.spec, |c| &c.spec);
+        let link = tree.spec.link_children;
+        let cam = cam_pos / FX_TO_METRES;
+        let cam_right = cam_rot * Vec3::X;
+        let cam_up = cam_rot * Vec3::Y;
+        let clk = clock as f32;
+        let mut seed = self.seed;
+        // A pair of constant scales is drawn once and shared.
+        let scale_pair = match (&p.x_scale_2d, &p.y_scale_2d) {
+            (Some(x), Some(y)) if x.is_value() && y.is_value() => Some(*self.scale_cache.get_or_insert_with(|| {
+                (x.read_ranged(0.0, 0.0, 0.0, &mut seed, clk), y.read_ranged(0.0, 0.0, 0.0, &mut seed, clk))
+            })),
+            _ => None,
+        };
+        let frames = p.row_size * p.column_size;
+        let animate = p.animation_speed > 0.0 && frames > 1;
+        let mut next_frames: Vec<(usize, u32)> = Vec::new();
+        for (idx, part) in self.parts.iter_mut().enumerate() {
+            let age = (clock - part.birth) as f32;
+            let world = if link { frame.pos + frame.rot * part.pos } else { part.pos };
+            let d = (world - cam).length();
+            // Size.
+            let size = if p.resize_each_update || part.size.is_none() {
+                let s = p.size_2d.as_ref().map_or(0.01, |s| s.read_ranged(age, 0.0, part.life, &mut seed, clk));
+                let s = if s < 1e-5 { 0.0 } else if s > 1000.0 { 1.0 } else { s };
+                part.size = Some(s);
+                s
+            } else {
+                part.size.unwrap_or(0.0)
+            };
+            let (xs, ys) = match (&p.x_scale_2d, &p.y_scale_2d, scale_pair) {
+                (_, _, Some(pair)) => pair,
+                (Some(x), Some(y), None) => (
+                    x.read_ranged(age, 0.0, part.life, &mut seed, clk),
+                    y.read_ranged(age, 0.0, part.life, &mut seed, clk),
+                ),
+                _ => (1.0, 1.0),
+            };
+            let ds = distance_scale(p, d);
+            let w = size * xs * ds * frame.scale.x;
+            let h = size * ys * ds * frame.scale.y;
+            if w <= 0.0 && h <= 0.0 {
+                continue;
+            }
+            // Colour.
+            let mut col = p
+                .diffuse_color
+                .as_ref()
+                .map_or([1.0; 4], |c| c.read_ranged(age, 0.0, part.life));
+            if !p.fast {
+                let a = alpha_falloff(p, d);
+                if a <= 0.001 {
+                    continue;
+                }
+                col[3] *= a;
+                if col[3] <= 0.001 {
+                    continue;
+                }
+            }
+            for i in 0..4 {
+                col[i] *= self.tint[i];
+            }
+            let col = col.map(|c| {
+                if c >= 1.0 {
+                    1.0
+                } else if c <= 0.0 {
+                    0.0
+                } else {
+                    ((c * 255.0 + 0.5) as u32) as f32 / 255.0
+                }
+            });
+            // Flipbook.
+            if animate {
+                part.frame_timer += dt;
+                while part.frame_timer > p.animation_speed {
+                    next_frames.push((idx, part.next_frame));
+                    part.frame = part.next_frame;
+                    part.frame_timer -= p.animation_speed;
+                }
+                part.frame_blend = (part.frame_timer / p.animation_speed).clamp(0.0, 1.0);
+            }
+            let (pu, pv) = match part.pivot {
+                Some(pp) => pp,
+                None => {
+                    let u = p.u_pivot.as_ref().map_or(0.0, |s| s.read_ranged(age, 0.0, part.life, &mut seed, clk));
+                    let v = p.v_pivot.as_ref().map_or(0.0, |s| s.read_ranged(age, 0.0, part.life, &mut seed, clk));
+                    if p.u_pivot.as_ref().is_none_or(|s| s.is_value()) && p.v_pivot.as_ref().is_none_or(|s| s.is_value()) {
+                        part.pivot = Some((u, v));
+                    }
+                    (u, v)
+                }
+            };
+            // Facing.
+            let (mut r, mut u) = match p.orientation {
+                Orientation::None => (cam_right, cam_up),
+                Orientation::Xyz => {
+                    if p.lie_flat {
+                        (frame.rot * Vec3::X, frame.rot * Vec3::Z)
+                    } else {
+                        (frame.rot * Vec3::X, frame.rot * Vec3::Y)
+                    }
+                }
+                axis => {
+                    let a = match axis {
+                        Orientation::X => frame.rot * Vec3::X,
+                        Orientation::Y => frame.rot * Vec3::Y,
+                        _ => frame.rot * Vec3::Z,
+                    };
+                    let to_cam = (cam - world).normalize_or(Vec3::Z);
+                    let side = a.cross(to_cam).normalize_or(cam_right);
+                    (side, a)
+                }
+            };
+            let mut angle = part.rot;
+            if p.align_to_trajectory {
+                let v = if link { frame.rot * part.vel } else { part.vel };
+                let sx = v.dot(cam_right);
+                let sy = v.dot(cam_up);
+                if sx != 0.0 || sy != 0.0 {
+                    angle = sy.atan2(sx) + angle.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+                }
+            }
+            if angle != 0.0 {
+                let (s, c) = angle.sin_cos();
+                let (r0, u0) = (r, u);
+                r = r0 * c + u0 * s;
+                u = u0 * c - r0 * s;
+            }
+            let rw = r * w;
+            let uh = u * h;
+            let (u0, v0, u1, v1) = frame_rect(part.frame, p.row_size, p.column_size);
+            let base = out.positions.len() as u32;
+            let normal = (cam - world).normalize_or(Vec3::Y).to_array();
+            for (cx, cy, uv) in [
+                (-1.0, -1.0, [u0, v1]),
+                (1.0, -1.0, [u1, v1]),
+                (1.0, 1.0, [u1, v0]),
+                (-1.0, 1.0, [u0, v0]),
+            ] {
+                let corner = world + rw * (pu + cx) + uh * (pv + cy);
+                out.positions.push((corner * FX_TO_METRES).to_array());
+                out.normals.push(normal);
+                out.uvs.push(uv);
+                out.colors.push(col);
+            }
+            out.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        self.seed = seed;
+        for (idx, cur) in next_frames {
+            let nf = self.next_frame_of(cur);
+            if let Some(part) = self.parts.get_mut(idx) {
+                part.next_frame = nf;
+            }
+        }
+    }
+}
+
+/// What a model particle system draws with: the model's meshes, one
+/// material per mesh, and the blend mode.
+struct ModelParts {
+    meshes: Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+}
+
+/// What a nested-effect particle system starts.
+struct EffectParts {
+    fx: Arc<swtor_world::fx::ResolvedFx>,
+    caster: play::EntityId,
+    target: Option<play::EntityId>,
+    ability: play::AbilityId,
+}
+
+/// An emitter node's particle system.
+#[derive(Component)]
+pub struct FxParticleSystem {
+    sim: EmitterSim,
+    /// The emitter's scene node.
+    node: Entity,
+    /// The billboard mesh, rebuilt every frame.
+    mesh: Handle<Mesh>,
+    vert_count: usize,
+    model: Option<ModelParts>,
+    effect: Option<EffectParts>,
+    /// The entities of live model particles and the instances of live
+    /// nested effects, by particle number.
+    live: std::collections::HashMap<u64, (Entity, Vec<Handle<StandardMaterial>>)>,
+    /// The particles' trails, drawn as one mesh on their own entity.
+    trail: Option<TrailDraw>,
+    /// A stopped emitter makes no new particles. It is removed once its
+    /// particles are gone.
+    pub(super) stopped: bool,
+}
+
+impl FxParticleSystem {
+    /// The particles alive now.
+    pub fn particle_count(&self) -> usize {
+        self.sim.parts.len()
+    }
+
+    /// The trails drawn now, fading ones included.
+    pub fn trail_count(&self) -> usize {
+        self.sim.trails.len()
+    }
+}
+
+/// The entity and mesh that draw a system's trails.
+struct TrailDraw {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    vert_count: usize,
+}
+
+/// Marks a nested effect started by a particle system. When the system is
+/// gone, the effect is stopped.
+#[derive(Component)]
+pub struct FxParticleEffect {
+    system: Entity,
+    stop_sent: bool,
+}
+
+/// The kind of particle this emitter makes, when the particle simulation
+/// handles it.
+pub(super) fn simulated_kind(tree: &ParticleTree) -> Option<ParticleKind> {
+    ParticleKind::of(tree)
+}
+
+/// The blend mode the client gives a model particle for its source and
+/// destination blend pair.
+fn model_alpha_mode(src: u32, dst: u32) -> AlphaMode {
+    match (src, dst) {
+        // ONE and ZERO.
+        (2, 1) => AlphaMode::Opaque,
+        // ONE and ONE, or SRCALPHA and ONE.
+        (2, 2) | (5, 2) => AlphaMode::Add,
+        // SRCALPHA and INVSRCALPHA.
+        (5, 6) => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    }
+}
+
+/// Starts an emitter node's particle system on its placed node.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_particle_system(
+    commands: &mut Commands,
+    inst: &mut super::FxInstance,
+    e: &swtor_world::fx::ResolvedEmitter,
+    tree: &Arc<ParticleTree>,
+    node: Entity,
+    weapon_color: Option<&str>,
+    install: Option<&viewer::state::SharedInstall>,
+    cache: &mut super::FxTextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    soft_materials: &mut Assets<super::SoftParticleMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let log = super::attach::fx_log_enabled();
+    let Some(kind) = simulated_kind(tree) else {
+        if log {
+            println!("fx[{}] emitter '{}' makes no particles", inst.spec.name, e.name);
+        }
+        return;
+    };
+    let Some(child) = tree.child.as_ref() else {
+        return;
+    };
+    let p = &child.spec;
+    let mesh = meshes.add(super::lightning::empty_ribbon_mesh());
+    let mut model = None;
+    let mut effect = None;
+    let mut billboard_material = None;
+    match kind {
+        ParticleKind::Billboard => {
+            let texture_path = by_weapon_color(&e.weapon_color_textures, weapon_color).or_else(|| {
+                p.texture
+                    .as_deref()
+                    .and_then(|t| fmt_swtor::fxspec::normalize_fx_path(t, "/resources/art/fx/texture"))
+            });
+            let Some(texture) = cache.texture_addressed(texture_path.as_deref(), false, install, images) else {
+                if log {
+                    println!("fx[{}] emitter '{}' skipped: texture {texture_path:?} did not load", inst.spec.name, e.name);
+                }
+                return;
+            };
+            billboard_material = Some(billboard_material_for(p, e.hue_ramp.is_some(), texture, soft_materials));
+        }
+        ParticleKind::Model => {
+            let Some(path) = p
+                .granny_file
+                .as_deref()
+                .and_then(|g| fmt_swtor::fxspec::normalize_fx_path(g, "/resources"))
+            else {
+                return;
+            };
+            let Some(list) = cache.model_meshes(&path, install, meshes) else {
+                if log {
+                    println!("fx[{}] emitter '{}' skipped: model {path} did not load", inst.spec.name, e.name);
+                }
+                return;
+            };
+            let alpha_mode = model_alpha_mode(p.source_blend, p.dest_blend);
+            let mut parts = Vec::new();
+            for (slot, handle) in list {
+                let info = e
+                    .particle_model_materials
+                    .iter()
+                    .find(|m| m.material_name.eq_ignore_ascii_case(&slot))
+                    .or_else(|| e.particle_model_materials.first());
+                let tex = cache.texture_masked(
+                    info.and_then(|m| m.diffuse_texture.as_deref()),
+                    info.and_then(|m| m.mask_texture.as_deref()),
+                    install,
+                    images,
+                );
+                let opaque = alpha_mode == AlphaMode::Opaque;
+                let mat = materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: tex,
+                    unlit: !opaque,
+                    alpha_mode,
+                    cull_mode: if opaque { Some(bevy::render::render_resource::Face::Back) } else { None },
+                    ..default()
+                });
+                parts.push((handle, mat));
+            }
+            model = Some(ModelParts { meshes: parts });
+        }
+        ParticleKind::Effect => {
+            let Some(fx) = e.particle_fx.clone() else {
+                return;
+            };
+            effect = Some(EffectParts {
+                fx,
+                caster: inst.owner_caster,
+                target: inst.target,
+                ability: inst.ability,
+            });
+        }
+    }
+    // The trails draw with the trail texture and the particle's own blend
+    // and hueing (inferred: the client's trail batch material was not read).
+    let trail_material = if p.do_trail {
+        let path = by_weapon_color(&e.weapon_color_trail_textures, weapon_color).or_else(|| {
+            p.trail_texture
+                .as_deref()
+                .and_then(|t| fmt_swtor::fxspec::normalize_fx_path(t, "/resources/art/fx/texture"))
+        });
+        cache
+            .texture_addressed(path.as_deref(), false, install, images)
+            .map(|t| billboard_material_for(p, e.hue_ramp.is_some(), t, soft_materials))
+    } else {
+        None
+    };
+    let seed = super::CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let trail = trail_material.map(|m| {
+        let mesh = meshes.add(super::lightning::empty_ribbon_mesh());
+        let entity = commands
+            .spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(m),
+                Transform::IDENTITY,
+                Visibility::Hidden,
+                bevy::light::NotShadowCaster,
+                bevy::camera::visibility::NoFrustumCulling,
+                super::FxNode,
+            ))
+            .id();
+        inst.owned.push(entity);
+        TrailDraw { entity, mesh, vert_count: 0 }
+    });
+    let mut ent = commands.spawn((
+        Mesh3d(mesh.clone()),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        bevy::light::NotShadowCaster,
+        bevy::camera::visibility::NoFrustumCulling,
+        super::FxNode,
+    ));
+    if let Some(m) = billboard_material {
+        ent.insert(MeshMaterial3d(m));
+    }
+    ent.insert(FxParticleSystem {
+        sim: EmitterSim::new(tree.clone(), f64::NAN, seed, e.lifespan_modifier, e.tint)
+            .with_trail_decay_modifier(e.trail_decay_modifier),
+        node,
+        mesh,
+        vert_count: 0,
+        model,
+        effect,
+        live: std::collections::HashMap::new(),
+        trail,
+        stopped: false,
+    });
+    let ent = ent.id();
+    if log {
+        println!("fx[{}] emitter '{}' started a {kind:?} particle system {ent:?} on node {node:?}", inst.spec.name, e.name);
+    }
+    inst.owned.push(ent);
+    if !e.name.is_empty() {
+        inst.node_emitters.insert(e.name.to_ascii_lowercase(), ent);
+    }
+}
+
+/// The texture a particle file lists for a weapon colour, if it lists one
+/// per colour and the caster has a weapon colour.
+fn by_weapon_color(list: &[(String, String)], color: Option<&str>) -> Option<String> {
+    let color = color?;
+    list.iter().find(|(k, _)| k.eq_ignore_ascii_case(color)).map(|(_, p)| p.clone())
+}
+
+/// `emitter_hue` is true when the emitter's `_fxUseHue` turns hueing on. The
+/// particle file's own `UseParticleHueing` turns it on whatever the emitter
+/// says.
+fn billboard_material_for(
+    p: &ParticleSpec,
+    emitter_hue: bool,
+    texture: Handle<Image>,
+    soft_materials: &mut Assets<super::SoftParticleMaterial>,
+) -> Handle<super::SoftParticleMaterial> {
+    let additive = p.dest_blend == 2;
+    let [h0, h1, h2, _] = super::client_hue_stops(p.particle_hue_colors.as_ref());
+    let mut seed = 1u32;
+    let soft_depth = if p.use_soft_particles {
+        p.soft_max_depth.as_ref().map_or(0.0, |s| s.get(0.0, &mut seed, 0.0)) * FX_TO_METRES
+    } else {
+        0.0
+    };
+    let sharpness = p.soft_sharpness.as_ref().map_or(0.0, |s| s.get(0.0, &mut seed, 0.0));
+    soft_materials.add(super::SoftParticleMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(texture),
+            unlit: true,
+            alpha_mode: if additive { AlphaMode::Add } else { AlphaMode::Blend },
+            cull_mode: None,
+            double_sided: true,
+            ..default()
+        },
+        extension: super::SoftParticleExt {
+            max_depth: soft_depth,
+            is_additive: u32::from(additive),
+            sharpness,
+            blur_factor: 0.0,
+            normal_curvature: 0.0,
+            reflect_strength: 0.0,
+            has_mask: 0,
+            tex2_atlassed: 0,
+            mask_uv_scale: Vec2::ONE,
+            mask_uv_offset: Vec2::ZERO,
+            hue0: h0,
+            hue1: h1,
+            hue2: h2,
+            hue3: Vec4::new(0.0, 0.0, 0.0, h2.w - 1.0),
+            use_hue_ramp: u32::from(p.use_particle_hueing || emitter_hue),
+            bloom_gain: super::bloom_hdr_weight(p.bloom_mode, true),
+            erode_threshold: 0.0,
+            lit_intensity: 0.0,
+            mask_texture: None,
+        },
+    })
+}
+
+/// Steps every particle system, draws its particles and starts or stops its
+/// nested effects.
+#[allow(clippy::too_many_arguments)]
+pub fn step_particle_systems(
+    mut commands: Commands,
+    time: Res<Time>,
+    cameras: Query<(&GlobalTransform, Has<viewer::MainCamera>), With<Camera3d>>,
+    nodes: Query<&GlobalTransform, Without<FxParticleSystem>>,
+    mut systems: Query<(Entity, &mut FxParticleSystem)>,
+    mut instances: Query<(&mut super::FxInstance, Option<&mut FxParticleEffect>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut scratch: Local<Ribbon>,
+    mut model_scratch: Local<Vec<ModelDraw>>,
+) {
+    let dt = time.delta_secs();
+    let clock = time.elapsed_secs_f64();
+    let (cam_pos, cam_rot) = super::view_camera(cameras.iter())
+        .map(|c| {
+            let (_, r, t) = c.to_scale_rotation_translation();
+            (t, r)
+        })
+        .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
+    for (entity, mut sys) in &mut systems {
+        let sys = &mut *sys;
+        // A removed node stops its emitter where it was.
+        let frame = match nodes.get(sys.node) {
+            Ok(g) => Frame::from_world(g),
+            Err(_) => {
+                sys.stopped = true;
+                Frame { pos: sys.sim.last_pos, rot: Quat::IDENTITY, scale: Vec3::ONE }
+            }
+        };
+        sys.sim.update(dt, clock, frame, cam_pos, sys.stopped);
+        let (born, died) = sys.sim.take_events();
+        for id in died {
+            let Some((e, mats)) = sys.live.remove(&id) else {
+                continue;
+            };
+            if sys.effect.is_some() {
+                if let Ok((mut inst, _)) = instances.get_mut(e) {
+                    super::graph::request_stop(&mut inst);
+                }
+            } else {
+                commands.entity(e).try_despawn();
+                for m in mats {
+                    materials.remove(&m);
+                }
+            }
+        }
+        for (id, off) in born {
+            if let Some(fx) = &sys.effect {
+                let anchor = (frame.pos + frame.rot * off) * FX_TO_METRES;
+                let e = super::graph::spawn_fx_instance(
+                    &mut commands,
+                    fx.fx.clone(),
+                    fx.caster,
+                    fx.target,
+                    fx.ability,
+                    anchor,
+                    f32::INFINITY,
+                );
+                commands.entity(e).insert(FxParticleEffect { system: entity, stop_sent: false });
+                sys.live.insert(id, (e, Vec::new()));
+            } else if let Some(model) = &sys.model {
+                let mut mats = Vec::new();
+                let root = commands
+                    .spawn((Transform::IDENTITY, Visibility::Hidden, super::FxNode, ChildOf(entity)))
+                    .id();
+                for (mesh, template) in &model.meshes {
+                    let m = materials.get(template).cloned().map(|m| materials.add(m));
+                    let Some(m) = m else {
+                        continue;
+                    };
+                    commands.spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(m.clone()),
+                        Transform::IDENTITY,
+                        bevy::light::NotShadowCaster,
+                        ChildOf(root),
+                    ));
+                    mats.push(m);
+                }
+                sys.live.insert(id, (root, mats));
+            }
+        }
+        if sys.stopped && !sys.sim.busy() {
+            if let Some(t) = &sys.trail {
+                commands.entity(t.entity).try_despawn();
+            }
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        if let Some(t) = &mut sys.trail {
+            sys.sim.draw_trails(clock, &mut scratch);
+            upload_ribbon(&mut commands, &mut meshes, t.entity, &mut t.mesh, &mut t.vert_count, &scratch);
+        }
+        if sys.model.is_some() {
+            sys.sim.models(clock, frame, cam_pos, &mut model_scratch);
+            for d in model_scratch.iter() {
+                let Some((root, mats)) = sys.live.get(&d.id) else {
+                    continue;
+                };
+                commands.entity(*root).try_insert((d.transform, Visibility::Visible));
+                for m in mats {
+                    if let Some(mut mat) = materials.get_mut(m) {
+                        mat.base_color = Color::srgba(d.color[0], d.color[1], d.color[2], d.color[3]);
+                    }
+                }
+            }
+            continue;
+        }
+        if sys.effect.is_some() {
+            continue;
+        }
+        sys.sim.draw(dt, clock, frame, cam_pos, cam_rot, &mut scratch);
+        upload_ribbon(&mut commands, &mut meshes, entity, &mut sys.mesh, &mut sys.vert_count, &scratch);
+    }
+    // A nested effect whose system is gone stops, as the client stops it
+    // when it destroys the particle.
+    for (mut inst, owner) in &mut instances {
+        if let Some(mut owner) = owner
+            && !owner.stop_sent
+            && !systems.contains(owner.system)
+        {
+            owner.stop_sent = true;
+            super::graph::request_stop(&mut inst);
+        }
+    }
+}
+
+/// Puts a ribbon on an entity's mesh, or hides the entity when the ribbon is
+/// empty. A mesh whose vertex count changes is replaced, since Bevy keeps a
+/// mesh's buffers at their first size.
+fn upload_ribbon(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    entity: Entity,
+    handle: &mut Handle<Mesh>,
+    vert_count: &mut usize,
+    ribbon: &Ribbon,
+) {
+    if ribbon.indices.is_empty() {
+        commands.entity(entity).try_insert(Visibility::Hidden);
+        return;
+    }
+    let count = ribbon.positions.len();
+    if count != *vert_count {
+        let mut mesh = super::lightning::empty_ribbon_mesh();
+        super::lightning::fill_ribbon_mesh(&mut mesh, ribbon);
+        *handle = meshes.add(mesh);
+        *vert_count = count;
+        commands.entity(entity).try_insert((Mesh3d(handle.clone()), Visibility::Visible));
+    } else if let Some(mut mesh) = meshes.get_mut(&*handle) {
+        super::lightning::fill_ribbon_mesh(&mut mesh, ribbon);
+        commands.entity(entity).try_insert(Visibility::Visible);
+    }
+}
+
+/// Wraps each angle into 0 to 2π.
+fn wrap_tau(v: Vec3) -> Vec3 {
+    let tau = std::f32::consts::TAU;
+    let w = |a: f32| {
+        let r = a % tau;
+        if r < 0.0 { r + tau } else { r }
+    };
+    Vec3::new(w(v.x), w(v.y), w(v.z))
+}
+
+/// The client's distance scale.
+fn distance_scale(p: &ParticleSpec, d: f32) -> f32 {
+    let clamp = p.scale_clamp_distance;
+    let max = p.max_distance_from_camera;
+    let start = clamp.max(p.min_distance_from_camera);
+    let mut scale = 1.0;
+    if max > 0.0 {
+        if d > max {
+            scale = 0.0;
+        } else if d >= start && max > start {
+            let u = (d - start) / (max - start);
+            scale = 1.0 + (p.distance_scale_adjustment - 1.0) * u * u;
+        }
+    }
+    if d < clamp { (d / clamp).min(scale) } else { scale }
+}
+
+/// The client's near and far alpha fade.
+fn alpha_falloff(p: &ParticleSpec, d: f32) -> f32 {
+    let mut a = 1.0;
+    let max = p.max_distance_from_camera;
+    let far = p.far_alpha_falloff;
+    if far > 0.0 && max > far {
+        let start = (max - far).max(0.0);
+        if d > start {
+            a -= (d - start) / (max - start);
+        }
+        if a <= 0.0 {
+            return 0.0;
+        }
+    }
+    if p.alpha_falloff > 0.0 {
+        let de = d - p.min_distance_from_camera;
+        if de < 0.0 {
+            a = 0.0;
+        } else if de < p.alpha_falloff {
+            a *= de / p.alpha_falloff;
+        }
+    }
+    a
+}
+
+/// The texture rectangle of flipbook frame `k`. `RowSize` frames run across.
+fn frame_rect(k: u32, rows: u32, cols: u32) -> (f32, f32, f32, f32) {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let du = 1.0 / rows as f32;
+    let dv = 1.0 / cols as f32;
+    let u0 = (k % rows) as f32 * du;
+    let v0 = (k / rows) as f32 * dv;
+    (u0, v0, u0 + du, v0 + dv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn tree(emitter: &[(&str, &str)], particle: &[(&str, &str)]) -> Arc<ParticleTree> {
+        let child = ParticleSpec::read(&particle.iter().copied().collect::<BTreeMap<_, _>>());
+        let mut e: BTreeMap<&str, &str> = emitter.iter().copied().collect();
+        e.insert("EmitSpec", "child.prt");
+        Arc::new(ParticleTree {
+            path: "e".into(),
+            spec: ParticleSpec::read(&e),
+            child: Some(Arc::new(ParticleTree { path: "c".into(), spec: child, child: None })),
+        })
+    }
+
+    fn frame() -> Frame {
+        Frame { pos: Vec3::ZERO, rot: Quat::IDENTITY, scale: Vec3::ONE }
+    }
+
+    #[test]
+    fn emits_at_the_update_rate_and_expires_by_lifespan() {
+        let t = tree(
+            &[("NumberToEmit", "2"), ("EmitFrequency", "0.1")],
+            &[("ParticleType", "BILLBOARD_POINT"), ("LifeSpan", "0.25"), ("Size2D", "0.1")],
+        );
+        let mut sim = EmitterSim::new(t, 0.0, 1, 1.0, [1.0; 4]);
+        let mut clock = 0.0;
+        for _ in 0..60 {
+            clock += 1.0 / 60.0;
+            sim.update(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+        }
+        // Two particles every 0.1 s, each living 0.25 s.
+        assert!((4..=8).contains(&sim.live_count()), "{}", sim.live_count());
+    }
+
+    /// Runs the trails of real abilities' particles and prints what they
+    /// draw. Skipped without a SWTOR install.
+    #[test]
+    fn live_ability_trails_draw() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = swtor_world::catalog::InstallSource { install: &install, catalog: &catalog };
+        let table = swtor_world::actions::table_for_body(&install, "bfnnew").unwrap_or_default();
+        let mut fxs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for abl_name in [
+            "abl.jedi_knight.force_leap",
+            "abl.jedi_knight.blade_storm",
+            "abl.jedi_knight.blade_barrage",
+            "abl.jedi_consular.telekinetic_throw",
+            "abl.jedi_consular.force_wave",
+            "abl.sith_warrior.ravage",
+            "abl.trooper.full_auto",
+            "abl.trooper.mortar_volley",
+            "abl.bounty_hunter.tracer_missile",
+            "abl.smuggler.charged_burst",
+        ] {
+            let Ok(fields) = catalog.fields_by_name(&install, abl_name) else {
+                eprintln!("{abl_name}: not in the catalog");
+                continue;
+            };
+            let abl = swtor_world::abilities::Ability::from_record(abl_name, &fields).with_effects(&source);
+            for p in swtor_world::actions::plays(&install, &catalog, &abl.scripts, &table, None) {
+                for cmd in &p.effects {
+                    fxs.push((cmd.fx.clone(), cmd.params.clone()));
+                }
+            }
+        }
+        fxs.sort();
+        fxs.dedup();
+        let mut trailed = 0;
+        for (fx, params) in &fxs {
+            let Some(resolved) = swtor_world::fx::resolve_with_params(&install, fx, false, params) else {
+                continue;
+            };
+            for e in &resolved.emitters {
+                let Some(tree) = &e.tree else { continue };
+                let Some(c) = tree.child.as_ref().map(|c| &c.spec) else { continue };
+                if !c.do_trail || simulated_kind(tree).is_none() {
+                    continue;
+                }
+                let mut sim = EmitterSim::new(tree.clone(), 0.0, 7, e.lifespan_modifier, e.tint)
+                    .with_trail_decay_modifier(e.trail_decay_modifier);
+                let mut r = Ribbon::default();
+                let (mut peak, mut max_a, mut max_len) = (0usize, 0.0f32, 0.0f32);
+                let mut clock = 0.0;
+                let mut f = frame();
+                for _ in 0..90 {
+                    clock += 1.0 / 60.0;
+                    // The node moves 3 m a second, as a thrown or flying node does.
+                    f.pos.z += 0.3 / 60.0;
+                    sim.update(1.0 / 60.0, clock, f, Vec3::new(0.0, 0.0, 30.0), false);
+                    sim.draw_trails(clock, &mut r);
+                    peak = peak.max(r.positions.len() / 4);
+                    for c in &r.colors {
+                        max_a = max_a.max(c[3]);
+                    }
+                    if let (Some(a), Some(b)) = (r.positions.first(), r.positions.last()) {
+                        max_len = max_len.max(Vec3::from(*a).distance(Vec3::from(*b)));
+                    }
+                }
+                eprintln!(
+                    "{fx} / {}: {} -> {} colour trail textures, trail tex {:?}, decay {:?}, add {} s, secondary {}, modifier {}: peak {peak} quads, longest {max_len:.2} m, alpha {max_a:.2}",
+                    e.name, c.name, e.weapon_color_trail_textures.len(), c.trail_texture, c.trail_decay.as_ref().map(|d| d.read_ranged(0.0, 0.0, 1.0, &mut 1, 0.0)),
+                    c.trail_add_rate, c.do_secondary_trail, e.trail_decay_modifier
+                );
+                trailed += usize::from(peak > 0);
+            }
+        }
+        eprintln!("{trailed} trailed emitters drew");
+    }
+
+    #[test]
+    fn trails_follow_the_particle_then_fade_after_it_dies() {
+        let t = tree(
+            &[("NumberToEmit", "1"), ("EmitFrequency", "100"), ("LinkChildren", "true")],
+            &[
+                ("ParticleType", "BILLBOARD_POINT"),
+                ("Buoyancy", "1"),
+                ("LifeSpan", "1"),
+                ("DoTrail", "true"),
+                ("TrailDecay", "0.25"),
+                ("TrailAddRate", "0"),
+                ("TrailVertex1", "(0.01,0,0)"),
+                ("TrailVertex2", "(-0.01,0,0)"),
+                ("TrailColor1", "#1,0,0,0"),
+                ("TrailColor2", "#1,0,0,0"),
+                ("TrailColor3", "#0,0,1,1"),
+                ("TrailColor4", "#0,0,1,1"),
+            ],
+        );
+        let mut sim = EmitterSim::new(t, 0.0, 1, 1.0, [1.0; 4]);
+        let mut r = Ribbon::default();
+        let mut clock = 0.0;
+        let mut f = frame();
+        for _ in 0..30 {
+            clock += 1.0 / 60.0;
+            f.pos.z += 1.0 / 60.0;
+            sim.update(1.0 / 60.0, clock, f, Vec3::new(0.0, 0.0, 30.0), false);
+        }
+        sim.draw_trails(clock, &mut r);
+        // The trail keeps the last 0.25 s of points, about 15 pairs, plus the
+        // head pair at the particle.
+        let pairs = r.positions.len() / 4 + 1;
+        assert!((14..=19).contains(&pairs), "{pairs} pairs");
+        // The head is at the particle and coloured TrailColor3; the tail has
+        // faded toward TrailColor1.
+        let head = r.colors[r.colors.len() - 1];
+        assert!(head[2] > 0.99 && head[0] < 0.01, "{head:?}");
+        let tail = r.colors[0];
+        assert!(tail[0] > 0.5 && tail[3] < 0.5, "{tail:?}");
+        let last = Vec3::from(r.positions[r.positions.len() - 2]);
+        assert!((last.z - f.pos.z * FX_TO_METRES).abs() < 1e-3 && (last.x - 0.1).abs() < 1e-3, "{last:?}");
+        // The particle dies at 1 s. Its trail stays behind, fading, until its
+        // points expire (0.25 s) or 1.5 s pass, whichever is first.
+        while clock < 1.08 {
+            clock += 1.0 / 60.0;
+            f.pos.z += 1.0 / 60.0;
+            sim.update(1.0 / 60.0, clock, f, Vec3::new(0.0, 0.0, 30.0), true);
+        }
+        assert_eq!(sim.live_count(), 0);
+        assert!(sim.busy());
+        while clock < 2.7 {
+            clock += 1.0 / 60.0;
+            sim.update(1.0 / 60.0, clock, f, Vec3::new(0.0, 0.0, 30.0), true);
+        }
+        assert!(!sim.busy());
+    }
+
+    #[test]
+    fn a_lifespan_of_zero_never_expires() {
+        // A buoyancy of 1 floats, so the particle stays near the camera.
+        let t = tree(
+            &[("NumberToEmit", "1"), ("EmitFrequency", "100")],
+            &[("ParticleType", "BILLBOARD_POINT"), ("Buoyancy", "1")],
+        );
+        let mut sim = EmitterSim::new(t, 0.0, 1, 1.0, [1.0; 4]);
+        let mut clock = 0.0;
+        for _ in 0..600 {
+            clock += 1.0 / 60.0;
+            sim.update(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+        }
+        assert_eq!(sim.live_count(), 1);
+    }
+
+    #[test]
+    fn quads_are_twice_the_size_wide() {
+        let t = tree(&[], &[("ParticleType", "BILLBOARD_POINT"), ("Size2D", "0.1"), ("LifeSpan", "1")]);
+        let mut sim = EmitterSim::new(t, 0.0, 1, 1.0, [1.0; 4]);
+        sim.update(0.05, 0.05, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+        let mut r = Ribbon::default();
+        sim.draw(0.05, 0.05, frame(), Vec3::new(0.0, 0.0, 30.0), Quat::IDENTITY, &mut r);
+        // The first step emits once on start and once in the step loop.
+        assert_eq!(r.positions.len(), 8);
+        let width = r.positions[1][0] - r.positions[0][0];
+        // Size 0.1 effect units is a half-width of 1 metre.
+        assert!((width - 2.0).abs() < 1e-4, "{width}");
+    }
+    /// Runs the emitters of real abilities through the particle simulation
+    /// and prints what each one draws. It does nothing when no SWTOR install
+    /// is found.
+    #[test]
+    fn live_ability_emitters_draw_particles() {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let install = tor_vfs::Install::open(&root).expect("open live SWTOR install");
+        let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+        let source = swtor_world::catalog::InstallSource { install: &install, catalog: &catalog };
+        let table = swtor_world::actions::table_for_body(&install, "bfnnew").unwrap_or_default();
+        let mut fxs: Vec<(String, Vec<(String, String)>)> =
+            vec![("abilities/sith_inquisitor/si_electrocute_target_01".into(), Vec::new())];
+        for abl_name in [
+            "abl.sith_inquisitor.force_storm",
+            "abl.sith_inquisitor.force_barrier",
+            "abl.jedi_knight.saber_ward",
+            "abl.jedi_consular.disturbance",
+            "abl.sith_warrior.saber_ward",
+        ] {
+            let Ok(fields) = catalog.fields_by_name(&install, abl_name) else {
+                eprintln!("{abl_name}: not in the catalog");
+                continue;
+            };
+            let abl = swtor_world::abilities::Ability::from_record(abl_name, &fields).with_effects(&source);
+            for p in swtor_world::actions::plays(&install, &catalog, &abl.scripts, &table, None) {
+                for cmd in &p.effects {
+                    fxs.push((cmd.fx.clone(), cmd.params.clone()));
+                }
+            }
+        }
+        let mut drawn = 0;
+        for (fx, params) in &fxs {
+            let Some(resolved) = swtor_world::fx::resolve_with_params(&install, fx, false, params) else {
+                eprintln!("{fx}: does not resolve");
+                continue;
+            };
+            for e in &resolved.emitters {
+                let Some(tree) = &e.tree else {
+                    eprintln!("{fx} / {}: no particle file", e.name);
+                    continue;
+                };
+                let kind = tree.child.as_ref().map(|c| format!("{:?}", c.spec.particle_type));
+                match simulated_kind(tree) {
+                    Some(ParticleKind::Billboard) => {}
+                    Some(ParticleKind::Model) => {
+                        let mut sim = EmitterSim::new(tree.clone(), 0.0, 7, e.lifespan_modifier, e.tint);
+                        let mut out = Vec::new();
+                        let (mut peak, mut clock) = (0usize, 0.0);
+                        for _ in 0..120 {
+                            clock += 1.0 / 60.0;
+                            sim.update(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+                            sim.models(clock, frame(), Vec3::new(0.0, 0.0, 30.0), &mut out);
+                            peak = peak.max(out.len());
+                        }
+                        eprintln!("{fx} / {}: {} -> model particles, peak {peak}, {} materials", e.name, tree.path, e.particle_model_materials.len());
+                        drawn += usize::from(peak > 0);
+                        continue;
+                    }
+                    Some(ParticleKind::Effect) => {
+                        let mut sim = EmitterSim::new(tree.clone(), 0.0, 7, e.lifespan_modifier, e.tint);
+                        let (mut born, mut clock) = (0usize, 0.0);
+                        for _ in 0..120 {
+                            clock += 1.0 / 60.0;
+                            sim.update(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+                            born += sim.take_events().0.len();
+                        }
+                        eprintln!("{fx} / {}: {} -> nested effect started {born} times, resolved {}", e.name, tree.path, e.particle_fx.is_some());
+                        continue;
+                    }
+                    None => {
+                        eprintln!("{fx} / {}: {} -> {kind:?}, not simulated", e.name, tree.path);
+                        continue;
+                    }
+                }
+                let mut sim = EmitterSim::new(tree.clone(), 0.0, 7, e.lifespan_modifier, e.tint);
+                let mut r = Ribbon::default();
+                let (mut peak, mut max_w, mut max_a) = (0usize, 0.0f32, 0.0f32);
+                let mut clock = 0.0;
+                for _ in 0..120 {
+                    clock += 1.0 / 60.0;
+                    sim.update(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), false);
+                    sim.draw(1.0 / 60.0, clock, frame(), Vec3::new(0.0, 0.0, 30.0), Quat::IDENTITY, &mut r);
+                    peak = peak.max(r.positions.len() / 4);
+                    for q in r.positions.chunks(4) {
+                        max_w = max_w.max(Vec3::from(q[0]).distance(Vec3::from(q[1])));
+                    }
+                    for c in &r.colors {
+                        max_a = max_a.max(c[3]);
+                    }
+                }
+                let c = &tree.child.as_ref().unwrap().spec;
+                eprintln!(
+                    "{fx} / {}: {} -> {}: peak {peak} quads, widest {max_w:.2} m, alpha {max_a:.2}, tex {:?}, orient {:?}, lieflat {}",
+                    e.name, tree.path, c.name, c.texture, c.orientation, c.lie_flat
+                );
+                if peak > 0 {
+                    drawn += 1;
+                }
+            }
+        }
+        assert!(drawn > 0, "no emitter drew a particle");
+    }
+
+}

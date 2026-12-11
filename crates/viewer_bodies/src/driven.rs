@@ -437,6 +437,23 @@ fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
         .map(|(_, role, full)| (*role, *full))
 }
 
+/// The stock clip role for an action that names an attack state of the
+/// animation network instead of a clip (`Attack`, `Attack4`, `KillBlow`,
+/// `RangeShoot`, `RangeFireBig`). Legacy, until the networks' states can
+/// be read.
+fn network_attack(action: &str) -> Option<Role> {
+    let numbered = |prefix: &str| {
+        action
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+    };
+    (numbered("Attack")
+        || action == "KillBlow"
+        || action.starts_with("RangeShoot")
+        || action.starts_with("RangeFire"))
+    .then_some(Role::Attack)
+}
+
 /// The action clip for a script's clip choice. A creature plays every
 /// ability on its whole body, because it has no upper body to split off. A
 /// looping clip loops only while the body's unit has a cast or channel
@@ -718,6 +735,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_attack_states_play_the_stock_attack() {
+        for name in [
+            "Attack",
+            "Attack4",
+            "KillBlow",
+            "RangeShoot",
+            "RangeFireBig",
+        ] {
+            assert_eq!(network_attack(name), Some(Role::Attack), "{name}");
+        }
+        for name in [
+            "Parry",
+            "OverlayDamage",
+            "AttackSpecial",
+            "cb_saber_attack_right_1",
+        ] {
+            assert_eq!(network_attack(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn only_plain_swings_and_shots_have_variants() {
         assert_eq!(
             variant_family("cb_saber_attack_right_3"),
@@ -956,10 +994,20 @@ impl Driven {
                     self.script_actions = rest;
                     mine
                 };
-                let picked = mine.iter().find_map(|a| {
-                    pick_clip(&a.choices, self.driver.weapon, &mut lengths)
+                let picked = mine
+                    .iter()
+                    .find_map(|a| pick_clip(&a.choices, self.driver.weapon, &mut lengths));
+                // Legacy: an action that names a state of the animation
+                // network, such as the NPC flurry's `Attack`, has no clip
+                // OpenHero can read yet, so it plays the weapon's stock
+                // attack instead.
+                let stock = arena_role(id).or_else(|| {
+                    mine.iter()
+                        .flat_map(|a| a.choices.iter())
+                        .find_map(|c| network_attack(&c.clip))
+                        .map(|role| (role, false))
                 });
-                match (picked, arena_role(id)) {
+                match (picked, stock) {
                     (Some((choice, length)), _) => {
                         let (name, length) = vary(
                             choice.clip.clone(),
@@ -970,7 +1018,13 @@ impl Driven {
                             &mut self.last_variant,
                         );
                         chosen = Some(name.clone());
-                        Request::Action(script_clip(&choice, name, length, creature, self.activating))
+                        Request::Action(script_clip(
+                            &choice,
+                            name,
+                            length,
+                            creature,
+                            self.activating,
+                        ))
                     }
                     (None, Some(role)) => {
                         match self.arena_clip(role, creature, &present, &mut lengths) {
@@ -1105,7 +1159,10 @@ impl Driven {
         });
         let Some((ability, choice, length)) = picked else {
             if driver_log_enabled() {
-                eprintln!("driver #{}: no later script clip fits a {weapon:?} body", self.id);
+                eprintln!(
+                    "driver #{}: no later script clip fits a {weapon:?} body",
+                    self.id
+                );
             }
             return;
         };
@@ -1114,7 +1171,8 @@ impl Driven {
         // The draw clip's length, for a body that is not yet in combat.
         let bank = std::cell::RefCell::new(bank);
         let known = |n: &str| bank.borrow_mut().length(install, &folder, &skeleton, n);
-        self.driver.request(Request::Action(clip), &self.sets, &known);
+        self.driver
+            .request(Request::Action(clip), &self.sets, &known);
         crate::fx::caster_action_started(play::EntityId(self.id), ability);
         self.ability_clip = Some(name);
     }

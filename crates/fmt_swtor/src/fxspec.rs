@@ -1061,9 +1061,109 @@ pub fn normalize_fx_path(raw: &str, default_dir: &str) -> Option<String> {
     }
 }
 
+/// Where a scene node sits, exactly as an `_FxSpec` node stores it.
+///
+/// The fields are the client's shared scene-node fields plus the emitter's
+/// mover fields. Distances are in world units (10 metres each) and angles
+/// in degrees, as in the file. Nothing is interpreted here: see
+/// `docs/FX-PLACEMENT-SPEC.md` for how the client uses each field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodePlacement {
+    /// `_fxAttachTo`: empty, `DEFAULT`, `NOTHING`, `CASTER`, `TARGET` or
+    /// another node's name.
+    pub attach_to: String,
+    /// `_fxAttachBone`: a bone name or a comma-separated list of them.
+    pub attach_bone: String,
+    pub attach_position: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub attach_relative: bool,
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub start_loc_offset: [f32; 3],
+    /// `_fxRotation`.
+    pub rotation: [f32; 3],
+    /// `_fxScale`.
+    pub scale: [f32; 3],
+    pub use_body_type_scale: bool,
+    pub use_group_scale: bool,
+    pub use_expired_position: bool,
+    pub expired_position: [f32; 3],
+    /// `_fxSpeed` (emitters only): the mover's speed in world units per second.
+    pub speed: f32,
+    /// `_fxTargetName`: the mover's destination (emitters) or the bolt's end
+    /// (lightning).
+    pub target_name: String,
+    pub target_bone_name: String,
+    /// `_fxOffset` (emitters only): the mover's destination offset, in the
+    /// destination bone's own space.
+    pub offset: [f32; 3],
+    pub facing: bool,
+    pub tolerance: f32,
+}
+
+impl Default for NodePlacement {
+    fn default() -> Self {
+        Self {
+            attach_to: String::new(),
+            attach_bone: String::new(),
+            attach_position: [0.0; 3],
+            attach_rotation: [0.0; 3],
+            attach_relative: false,
+            start_loc: String::new(),
+            start_loc_bone: String::new(),
+            start_loc_offset: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            use_body_type_scale: false,
+            use_group_scale: false,
+            use_expired_position: false,
+            expired_position: [0.0; 3],
+            speed: 0.0,
+            target_name: String::new(),
+            target_bone_name: String::new(),
+            offset: [0.0; 3],
+            facing: false,
+            tolerance: 0.0,
+        }
+    }
+}
+
+impl NodePlacement {
+    /// Reads the placement fields of one node's field map.
+    pub fn read(m: &BTreeMap<&str, &str>) -> Self {
+        let v3 = |k: &str, d: [f32; 3]| m.get(k).and_then(|s| parse_vec3(s)).unwrap_or(d);
+        let f = |k: &str| m.get(k).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        let b = |k: &str| m.get(k).is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
+        Self {
+            attach_to: str_field(m, "_fxAttachTo"),
+            attach_bone: str_field(m, "_fxAttachBone"),
+            attach_position: v3("_fxAttachPosition", [0.0; 3]),
+            attach_rotation: v3("_fxAttachRotation", [0.0; 3]),
+            attach_relative: b("_fxAttachRelative"),
+            start_loc: str_field(m, "_fxStartLoc"),
+            start_loc_bone: str_field(m, "_fxStartLocBone"),
+            start_loc_offset: v3("_fxStartLocOffset", [0.0; 3]),
+            rotation: v3("_fxRotation", [0.0; 3]),
+            scale: v3("_fxScale", [1.0; 3]),
+            use_body_type_scale: b("_fxUseBodyTypeScale"),
+            use_group_scale: b("_fxUseGroupScale"),
+            use_expired_position: b("_fxUseExpiredPosition"),
+            expired_position: v3("_fxExpiredPosition", [0.0; 3]),
+            speed: f("_fxSpeed"),
+            target_name: str_field(m, "_fxTargetName"),
+            target_bone_name: str_field(m, "_fxTargetBoneName"),
+            offset: v3("_fxOffset", [0.0; 3]),
+            facing: b("_fxFacing"),
+            tolerance: f("_fxTolerance"),
+        }
+    }
+}
+
 /// An emitter entry in `_fxEmitterList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxEmitter {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1113,6 +1213,8 @@ pub struct FxEmitter {
 /// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxLight {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1157,6 +1259,8 @@ pub struct FxLight {
 /// A lightning/arc entry in `_fxLightningList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxLightning {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1174,54 +1278,15 @@ pub struct FxLightning {
     pub stop_delay: f32,
     pub start_tick: u32,
     pub stop_tick: u32,
-    pub texture: String,
-    pub min_width: f32,
-    pub max_width: f32,
-    pub color: Option<Curve<[f32; 4]>>,
-    pub color_ramp_start: Option<Curve<f32>>,
-    pub color_range: Option<Curve<f32>>,
-    pub dynamic_color: Option<Curve<[f32; 4]>>,
-    pub reset_dynamic_color_on_regen: bool,
-    pub hue_ramp: Option<Curve<[f32; 4]>>,
-    pub use_texture_hueing: bool,
-    pub use_alpha_blend: bool,
-    pub width_shape: Option<Curve<f32>>,
-    pub bloom_mode: String,
-    pub tile_texture: bool,
-    pub texture_tile_dist: f32,
-    pub envelope_min_radius: f32,
-    pub envelope_max_radius: f32,
-    pub envelope_shape: Option<Curve<f32>>,
-    pub envelope_length: f32,
-    pub tessellation_dist: f32,
-    pub cpoint_spacing: f32,
-    pub cpoint_recreate_time: Option<Range>,
-    pub cpoint_rise_per_sec: f32,
-    pub cpoint_rotate_deg_per_sec: Option<Range>,
-    pub cpoint_travel_dist_per_sec: f32,
-    pub cpoint_simulation_influence: Option<Curve<f32>>,
-    pub cpoint_tension: f32,
-    pub random_width_percent: Option<Range>,
-    pub random_initial_uv: bool,
-    pub animate_texture: bool,
-    pub texture_anim_timer: Option<Range>,
-    pub envelope_width_amt: f32,
-    pub envelope_height_amt: f32,
-    pub envelope_depth_amt: f32,
-    pub envelope_width_curve: Option<Curve<f32>>,
-    pub envelope_height_curve: Option<Curve<f32>>,
-    pub envelope_depth_curve: Option<Curve<f32>>,
-    pub eval_uv_scroll_per_frame: bool,
-    pub eval_random_width_per_frame: bool,
-    pub eval_cpoint_rotate_per_frame: bool,
-    pub light_name: String,
-    pub additional_light_size: [f32; 3],
-    pub uv_scroll_rate: Option<Range>,
+    /// The node's look and motion properties.
+    pub spec: crate::fxlightning::LightningSpec,
 }
 
 /// A 3D `.gr2` model entry in `_fxModelList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxModel {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1295,6 +1360,8 @@ pub struct FxProjectorLayer {
 /// A projected decal entry in `_fxProjectorList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxProjector {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1501,6 +1568,8 @@ pub struct FxGroup {
 /// A sound entry in `_fx3DSoundList` or `_fxSoundList` inside an `_FxSpec`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxSound {
+    /// The node's placement fields, as stored.
+    pub placement: NodePlacement,
     pub name: String,
     /// The node's `_fxStartIF` table and `_fxCheckDynData` flag.
     pub gate: StartGate,
@@ -1795,6 +1864,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                 for e in &field.children {
                     let m = field_map(e);
                     out.emitters.push(FxEmitter {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
@@ -1926,6 +1996,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                 for e in &field.children {
                     let m = field_map(e);
                     out.lights.push(FxLight {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
@@ -2012,6 +2083,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                 for e in &field.children {
                     let m = field_map(e);
                     out.lightning.push(FxLightning {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
@@ -2040,157 +2112,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                             .get("_fxStopTick")
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(0),
-                        texture: str_field(&m, "_fxTextureName"),
-                        min_width: m
-                            .get("_fxLightningMinWidth")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(0.1),
-                        max_width: m
-                            .get("_fxLightningMaxWidth")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(0.2),
-                        color: m
-                            .get("_fxLightningLengthColor")
-                            .and_then(|s| parse_color_curve(s)),
-                        color_ramp_start: m
-                            .get("_fxLightningLengthColorRampStart")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        color_range: m
-                            .get("_fxLightningLengthColorRange")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        dynamic_color: m
-                            .get("_fxLightningDynamicColor")
-                            .and_then(|s| parse_color_curve(s)),
-                        reset_dynamic_color_on_regen: m
-                            .get("_fxResetDynamicColorAtCPointRegenerate")
-                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
-                        hue_ramp: m
-                            .get("_fxTextureHueRamp")
-                            .and_then(|s| parse_color_curve(s)),
-                        use_texture_hueing: m
-                            .get("_fxUseTextureHueing")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        use_alpha_blend: m
-                            .get("_fxUseAlphaBlend")
-                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
-                        width_shape: m
-                            .get("_fxLightningShape")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        bloom_mode: str_field(&m, "_fxBloomMode"),
-                        tile_texture: m
-                            .get("_fxTileTexture")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        texture_tile_dist: m
-                            .get("_fxTextureTileDist")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .filter(|&v| v > 0.0)
-                            .unwrap_or(1.0),
-                        envelope_min_radius: m
-                            .get("_fxEnvelopeMinRadius")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(0.0),
-                        envelope_max_radius: m
-                            .get("_fxEnvelopeMaxRadius")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(0.25),
-                        envelope_shape: m
-                            .get("_fxEnvelopeShape")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        envelope_length: m
-                            .get("_fxEnvelopeLength")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(1.0),
-                        tessellation_dist: m
-                            .get("_fxTessellationDist")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .filter(|&v| v > 0.0)
-                            .unwrap_or(0.1),
-                        cpoint_spacing: m
-                            .get("_fxCPointSpacing")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .filter(|&v| v > 0.0)
-                            .unwrap_or(0.5),
-                        cpoint_recreate_time: m
-                            .get("_fxCPointRecreateTime")
-                            .and_then(|s| parse_range(s)),
-                        cpoint_rise_per_sec: m
-                            .get("_fxCPointRisePerSec")
-                            .and_then(|s| parse_range(s))
-                            .map(|r| r.midpoint())
-                            .unwrap_or(0.0),
-                        cpoint_rotate_deg_per_sec: m
-                            .get("_fxCPointRotateDegPerSec")
-                            .and_then(|s| parse_range(s)),
-                        cpoint_travel_dist_per_sec: m
-                            .get("_fxCPointTravelDistPerSec")
-                            .and_then(|s| parse_range(s))
-                            .map(|r| r.midpoint())
-                            .unwrap_or(0.0),
-                        cpoint_simulation_influence: m
-                            .get("_fxCPointSimulationInfluence")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        cpoint_tension: m
-                            .get("_fxCPointTension")
-                            .and_then(|s| s.parse::<f32>().ok())
-                            .unwrap_or(1.0),
-                        random_width_percent: m
-                            .get("_fxLightningRandomWidthPercent")
-                            .and_then(|s| parse_range(s)),
-                        random_initial_uv: m
-                            .get("_fxRandomInitialUV")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        animate_texture: m
-                            .get("_fxAnimateTexture")
-                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
-                        texture_anim_timer: m
-                            .get("_fxTextureAnimationTimer")
-                            .and_then(|s| parse_range(s)),
-                        envelope_width_amt: m
-                            .get("_fxEnvelopeWidthAmt")
-                            .and_then(|s| parse_scalar_curve(s))
-                            .map(|c| c.sample(0.5))
-                            .unwrap_or(1.0),
-                        envelope_height_amt: m
-                            .get("_fxEnvelopeHeightAmt")
-                            .and_then(|s| parse_scalar_curve(s))
-                            .map(|c| c.sample(0.5))
-                            .unwrap_or(1.0),
-                        envelope_depth_amt: m
-                            .get("_fxEnvelopeDepthAmt")
-                            .and_then(|s| parse_scalar_curve(s))
-                            .map(|c| c.sample(0.5))
-                            .unwrap_or(1.0),
-                        envelope_width_curve: m
-                            .get("_fxEnvelopeWidthAmt")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        envelope_height_curve: m
-                            .get("_fxEnvelopeHeightAmt")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        envelope_depth_curve: m
-                            .get("_fxEnvelopeDepthAmt")
-                            .and_then(|s| parse_scalar_curve(s)),
-                        eval_uv_scroll_per_frame: m
-                            .get("_fxEvalUVScrollRatePerFrame")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        eval_random_width_per_frame: m
-                            .get("_fxEvalLightningRandomWidthPerFrame")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        eval_cpoint_rotate_per_frame: m
-                            .get("_fxEvalCPointRotatePerFrame")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
-                        light_name: str_field(&m, "_fxLightName"),
-                        additional_light_size: [
-                            m.get("_fxAdditionalLightWidth")
-                                .and_then(|s| s.parse::<f32>().ok())
-                                .unwrap_or(0.0),
-                            m.get("_fxAdditionalLightHeight")
-                                .and_then(|s| s.parse::<f32>().ok())
-                                .unwrap_or(0.0),
-                            m.get("_fxAdditionalLightLength")
-                                .and_then(|s| s.parse::<f32>().ok())
-                                .unwrap_or(0.0),
-                        ],
-                        uv_scroll_rate: m.get("_fxUVScrollRate").and_then(|s| parse_range(s)),
+                        spec: crate::fxlightning::LightningSpec::read(&m),
                     });
                 }
             }
@@ -2198,6 +2120,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                 for e in &field.children {
                     let m = field_map(e);
                     out.models.push(FxModel {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
@@ -2365,6 +2288,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                         .get("_fxProjectorUseHueing")
                         .is_some_and(|s| s.eq_ignore_ascii_case("true"));
                     out.projectors.push(FxProjector {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
@@ -3113,6 +3037,7 @@ pub fn read_fxspec_xml_with(bytes: &[u8], params: &[(String, String)]) -> Result
                 for e in &field.children {
                     let m = field_map(e);
                     out.sounds.push(FxSound {
+                        placement: NodePlacement::read(&m),
                         gate: StartGate::read(e),
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),

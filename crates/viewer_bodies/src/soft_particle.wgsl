@@ -118,7 +118,12 @@ fn fragment(
 #ifdef VERTEX_UVS_A
         let uv = (material.uv_transform * vec3<f32>(vertex_output.uv, 1.0)).xy;
         let texel = textureSample(base_color_texture, base_color_sampler, uv);
-        let ramped = eval_particle_hue(texel.rgb) * material.base_color.rgb;
+        var ramped = eval_particle_hue(texel.rgb) * material.base_color.rgb;
+#ifdef VERTEX_COLORS
+        // SWTOR's hue shader multiplies the ramp by the vertex colour, which
+        // carries each simulated particle's colour and its node's tint.
+        ramped = ramped * vertex_output.color.rgb;
+#endif
 #else
         let ramped = eval_particle_hue(out.color.rgb);
 #endif
