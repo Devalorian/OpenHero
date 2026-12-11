@@ -898,15 +898,17 @@ pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
         d2 <= reach * reach
     };
     // The one the player clicked goes first, when it is in reach.
+    // One a mission's step has phased out isn't there to talk to.
     if let Some(n) = g.picked_npc.and_then(|i| g.npcs.get(i))
         && n.conversation.is_some()
+        && !n.phased_out
         && within(n)
     {
         return Some(n);
     }
     g.npcs
         .iter()
-        .filter(|n| n.conversation.is_some())
+        .filter(|n| n.conversation.is_some() && !n.phased_out)
         .filter_map(|n| {
             let dx = i64::from(n.position[0]) - i64::from(me.position[0]);
             let dy = i64::from(n.position[1]) - i64::from(me.position[1]);
