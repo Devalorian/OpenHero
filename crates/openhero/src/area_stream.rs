@@ -2140,6 +2140,7 @@ pub(crate) fn reveal_area(
 /// non-blocking placeables, design helpers, phase barriers, and purely
 /// translucent meshes.
 pub(crate) fn walk_collision(
+    files: &dyn swtor_world::materials::Files,
     placed: &[viewer::model::Placed],
     parts: &[swtor_world::areas::PlacedPart],
     is_sky: &dyn Fn(&str) -> bool,
@@ -2182,7 +2183,25 @@ pub(crate) fn walk_collision(
         })
         .map(|(_, p)| p)
         .collect();
-    viewer::collision::Collision::from_placed_refs(&walkable)
+    // Surfaces whose material is `PolyType` Ignore or None (door portal
+    // cards, prop shells, leaves) are walked through, as the game does.
+    let mut passable: std::collections::HashSet<String> = Default::default();
+    let mut seen: std::collections::HashSet<*const fmt_swtor::gr2::Model> = Default::default();
+    let mut known: std::collections::HashMap<&str, bool> = Default::default();
+    for p in &walkable {
+        if !seen.insert(std::sync::Arc::as_ptr(&p.model)) {
+            continue;
+        }
+        for name in &p.model.materials {
+            let collides = *known.entry(name.as_str()).or_insert_with(|| {
+                swtor_world::materials::flags(files, name).is_none_or(|f| f.collides)
+            });
+            if !collides {
+                passable.insert(name.clone());
+            }
+        }
+    }
+    viewer::collision::Collision::from_placed_refs_skipping(&walkable, &passable)
 }
 
 /// and placed as the game places them, with each placement's rotation.
@@ -2455,7 +2474,7 @@ pub(crate) fn show_area(
             let (collision, terrain_collided) = match made_collision {
                 Some(made) => made,
                 None => (
-                    walk_collision(&placed, &parts, &|room| sky_anchors.contains_key(room)),
+                    walk_collision(&*install, &placed, &parts, &|room| sky_anchors.contains_key(room)),
                     false,
                 ),
             };

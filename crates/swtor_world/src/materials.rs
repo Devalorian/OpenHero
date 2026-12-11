@@ -1929,6 +1929,28 @@ pub fn surface(files: &dyn Files, name: &str) -> Option<Surface> {
     surface_at(files, &mat::install_path(name)?)
 }
 
+/// What a material says about drawing and walking, read from its `.mat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flags {
+    /// `Visibility` is `Hidden`: never drawn.
+    pub hidden: bool,
+    /// `PolyType` is `Collide` or `Walk`: walking meets it. A material the
+    /// file does not name, or that cannot be read, collides.
+    pub collides: bool,
+}
+
+/// The material's [`Flags`], or `None` when its file cannot be read.
+pub fn flags(files: &dyn Files, name: &str) -> Option<Flags> {
+    let path = mat::install_path(name)?;
+    let bytes = files.read(&path)?.ok()?;
+    let material = Material::read(std::str::from_utf8(&bytes).ok()?).ok()?;
+    Some(Flags {
+        hidden: material.hidden,
+        collides: !(material.poly_type.eq_ignore_ascii_case("ignore")
+            || material.poly_type.eq_ignore_ascii_case("none")),
+    })
+}
+
 /// The same, at an install path.
 pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
     let bytes = files.read(path)?.ok()?;
