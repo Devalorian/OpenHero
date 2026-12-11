@@ -644,6 +644,51 @@ pub fn speak(
     voice_decode.pending = Some((node_id, task));
 }
 
+/// The cast (lower-case `npc.` names) the nodes reachable from `from` use:
+/// their speakers and listeners, the actors their tracks act on and the
+/// members of their stage groups.
+fn reachable_cast(
+    c: &fmt_swtor::cnv::Conversation,
+    from: Vec<i64>,
+    speakers: &std::collections::HashMap<u64, String>,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from(from);
+    while let Some(id) = queue.pop_front() {
+        if seen.len() > 4000 || !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = c.resolve(id) else {
+            continue;
+        };
+        for who in [n.speaker, n.listener].into_iter().flatten() {
+            if let Some(f) = speakers.get(&who) {
+                out.insert(f.to_ascii_lowercase());
+            }
+        }
+        for a in n
+            .timelines
+            .iter()
+            .flat_map(|t| &t.keyframes)
+            .flat_map(|k| &k.actions)
+        {
+            if let Some(f) = c.cast_fqn(a.actor) {
+                out.insert(f.to_ascii_lowercase());
+            }
+        }
+        if let Some(g) = n.stage_group.and_then(|g| c.stage_group(g)) {
+            for (npc, _) in &g.npcs {
+                if let Some(f) = speakers.get(npc) {
+                    out.insert(f.to_ascii_lowercase());
+                }
+            }
+        }
+        queue.extend(n.next.iter().copied());
+    }
+    out
+}
+
 /// How long a line's voice may keep its node open past the node's track:
 /// a guard against a voice that never reports its end.
 const VOICE_OVERRUN_LIMIT_S: f32 = 20.0;
@@ -980,6 +1025,18 @@ pub fn film(
                 if !fqn.is_empty() && !candidate_fqns.iter().any(|c| c.eq_ignore_ascii_case(fqn)) {
                     candidate_fqns.push(fqn.clone());
                 }
+            }
+            // Only those the scene can reach from where it starts: a
+            // conversation holding a story's every scene (Master Orgus
+            // Din's, 16 cast) dressed them all at once, a 21 s freeze as
+            // the council door's scene opened.
+            let reach = reachable_cast(
+                &t.walk.conversation,
+                t.walk.at.into_iter().collect(),
+                &t.speaker_fqns,
+            );
+            if !reach.is_empty() {
+                candidate_fqns.retain(|f| reach.contains(&f.to_ascii_lowercase()));
             }
             if let Some(caller) = caller_short.as_deref() {
                 candidate_fqns.retain(|f| norm(f.rsplit('.').next().unwrap_or(f)) == caller);
@@ -2589,8 +2646,57 @@ fn start_late(play: &mut swtor_world::cutscene::Playback, late: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{VOICE_OVERRUN_LIMIT_S, start_late, voice_holds_line};
+    use super::{VOICE_OVERRUN_LIMIT_S, reachable_cast, start_late, voice_holds_line};
     use swtor_world::cutscene::Playback;
+
+    #[test]
+    fn a_scene_dresses_only_the_cast_its_nodes_reach() {
+        use fmt_swtor::cnv::{Conversation, Keyframe, Node, Timeline, TimelineAction};
+        let acting = |actor: i64| Timeline {
+            keyframes: vec![Keyframe {
+                time: 0.0,
+                actions: vec![TimelineAction {
+                    kind: "Play Animation".into(),
+                    arg: String::new(),
+                    actor,
+                    params: String::new(),
+                    flag: None,
+                }],
+            }],
+            ..Default::default()
+        };
+        let c = Conversation {
+            nodes: vec![
+                Node {
+                    id: 738,
+                    next: vec![118],
+                    speaker: Some(1),
+                    ..Default::default()
+                },
+                Node {
+                    id: 118,
+                    timelines: vec![acting(7)],
+                    ..Default::default()
+                },
+                // Another chapter's scene, not reachable from 738.
+                Node {
+                    id: 564,
+                    speaker: Some(2),
+                    timelines: vec![acting(8)],
+                    ..Default::default()
+                },
+            ],
+            cast: vec![(7, "npc.x.t7".into()), (8, "npc.x.kira".into())],
+            ..Default::default()
+        };
+        let speakers = [(1, "npc.x.Orgus".to_string()), (2, "npc.x.bela".into())]
+            .into_iter()
+            .collect();
+        let reach = reachable_cast(&c, vec![738], &speakers);
+        let mut got: Vec<_> = reach.into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["npc.x.orgus", "npc.x.t7"]);
+    }
 
     #[test]
     fn a_line_is_heard_to_its_end_past_its_track() {
