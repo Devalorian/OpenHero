@@ -541,7 +541,11 @@ impl Missions {
                 Some(Progress::Done) => &mut done,
                 None => continue,
             };
-            if let Some(shown) = phase_at(m, id, progress) {
+            let walked: Vec<i64> = log
+                .tasks_of(m.id)
+                .map(|(key, _)| i64::from(key >> 20))
+                .collect();
+            if let Some(shown) = phase_at(m, id, progress, &walked) {
                 *slot = Some(slot.unwrap_or(true) && shown);
             }
         }
@@ -669,6 +673,29 @@ impl Missions {
     /// A mission's interaction ticks `record` counts towards.
     pub fn record_interact(&self, log: &mut Log, record: &str) -> Vec<Change> {
         self.tick(log, self.talks(record))
+    }
+
+    /// The player has started talking to `record`: the "speak to" tasks
+    /// naming it that no conversation can test (they carry no state value,
+    /// as Attack of the Flesh Raiders' "Speak to Master Satele Shan" in her
+    /// meditation room) are done now, before the conversation picks its
+    /// opening. Such a step leads into the branch the conversation is
+    /// gated on (her talk opens only at branch 2 or 3), so taken at the
+    /// conversation's end it played her one-line greeting instead. Tasks
+    /// with a state are left to the conversation.
+    pub fn record_greeting(&self, log: &mut Log, record: &str) -> Vec<Change> {
+        let objectives: Vec<Objective> = self
+            .talks(record)
+            .iter()
+            .filter(|o| {
+                self.missions[o.mission]
+                    .tasks_at(o.step)
+                    .iter()
+                    .any(|t| t.key == o.key && t.state.is_none() && t.kills.is_empty())
+            })
+            .cloned()
+            .collect();
+        self.tick(log, &objectives)
     }
 
     pub fn record_interact_by_id(&self, log: &mut Log, id: u64) -> Vec<Change> {
@@ -1194,16 +1221,48 @@ impl Missions {
 /// follows the first branch up to the step leading into it. A finished
 /// mission leaves its first branch's last states; one not taken decides
 /// nothing. `None` when no step so far names it.
-pub fn phase_at(m: &Mission, record: u64, progress: Option<Progress>) -> Option<bool> {
+pub fn phase_at(
+    m: &Mission,
+    record: u64,
+    progress: Option<Progress>,
+    walked: &[i64],
+) -> Option<bool> {
     let flag = |s: &MissionStep| s.phases.iter().find(|(id, _)| *id == record).map(|p| p.1);
     let path: Vec<&MissionStep> = match progress? {
         Progress::At(at) => {
             let here = m.step(at)?;
+            // The branches walked to get here, back to branch 1: each the
+            // one whose step leads into the next, a branch the log has done
+            // tasks in first (Judge and Executioner's second judgement
+            // follows the first's, not branch 1 alone: Solentz executed
+            // stood there again).
+            let mut chain = vec![here.branch];
+            while let Some(&last) = chain.last()
+                && last != 1
+                && chain.len() < 16
+            {
+                let into = |s: &&MissionStep| s.next_branches.contains(&last);
+                let from = m
+                    .steps
+                    .iter()
+                    .filter(into)
+                    .map(|s| s.branch)
+                    .filter(|b| !chain.contains(b))
+                    .min_by_key(|b| (!walked.contains(b), *b == 1));
+                match from {
+                    Some(b) => chain.push(b),
+                    None => {
+                        chain.push(1);
+                        break;
+                    }
+                }
+            }
+            chain.reverse();
             let mut path: Vec<&MissionStep> = vec![];
-            if here.branch != 1 {
-                for s in m.steps.iter().filter(|s| s.branch == 1) {
+            for pair in chain.windows(2) {
+                for s in m.steps.iter().filter(|s| s.branch == pair[0]) {
                     path.push(s);
-                    if s.next_branches.contains(&here.branch) {
+                    if s.next_branches.contains(&pair[1]) {
                         break;
                     }
                 }
@@ -1655,15 +1714,46 @@ mod tests {
             ..Default::default()
         };
         let at = |s| Some(Progress::At(s));
-        assert_eq!(phase_at(&m, derrin, at(2)), Some(true));
-        assert_eq!(phase_at(&m, derrin, at(6)), Some(false));
-        assert_eq!(phase_at(&m, benor, at(2)), None, "not named yet");
-        assert_eq!(phase_at(&m, benor, at(6)), Some(true));
-        assert_eq!(phase_at(&m, benor, Some(Progress::Done)), Some(false));
+        assert_eq!(phase_at(&m, derrin, at(2), &[]), Some(true));
+        assert_eq!(phase_at(&m, derrin, at(6), &[]), Some(false));
+        assert_eq!(phase_at(&m, benor, at(2), &[]), None, "not named yet");
+        assert_eq!(phase_at(&m, benor, at(6), &[]), Some(true));
+        assert_eq!(phase_at(&m, benor, Some(Progress::Done), &[]), Some(false));
         // Not taken: it decides nothing.
-        assert_eq!(phase_at(&m, benor, None), None);
-        assert_eq!(phase_at(&m, derrin, None), None);
-        assert_eq!(phase_at(&m, 3, at(6)), None, "never named");
+        assert_eq!(phase_at(&m, benor, None, &[]), None);
+        assert_eq!(phase_at(&m, derrin, None, &[]), None);
+        assert_eq!(phase_at(&m, 3, at(6), &[]), None, "never named");
+    }
+
+    #[test]
+    fn a_later_branch_follows_the_branches_walked_to_reach_it() {
+        // Judge and Executioner: step 3 leads to the first judgement
+        // (branch 2, Solentz executed at 2002) or straight on (branch 4);
+        // branch 2's last step leads to branch 4 as well.
+        let solentz = 1u64;
+        let step =
+            |branch: i64, number: i64, phases: Vec<(u64, bool)>, next: Vec<i64>| MissionStep {
+                branch,
+                number,
+                phases,
+                next_branches: next,
+                ..Default::default()
+            };
+        let m = Mission {
+            id: 9,
+            steps: vec![
+                step(1, 2, vec![(solentz, true)], vec![]),
+                step(1, 3, vec![], vec![2, 4]),
+                step(2, 2001, vec![], vec![]),
+                step(2, 2002, vec![(solentz, false)], vec![]),
+                step(2, 2003, vec![], vec![4]),
+                step(4, 4001, vec![], vec![]),
+            ],
+            ..Default::default()
+        };
+        let at = Some(Progress::At(4001));
+        assert_eq!(phase_at(&m, solentz, at, &[1, 2]), Some(false));
+        assert_eq!(phase_at(&m, solentz, at, &[1]), Some(true));
     }
 
     #[test]

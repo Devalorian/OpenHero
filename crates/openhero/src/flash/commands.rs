@@ -784,8 +784,15 @@ pub(super) fn drain_hud_commands(
                     Value::Number(n) => Some(*n as usize),
                     _ => None,
                 });
+                // The node the wheel was shown for: a request for another
+                // (one sent before the walk moved on) picks nothing.
+                let node = match args.first() {
+                    Some(Value::Number(n)) => Some(*n as i64),
+                    _ => None,
+                };
                 if let (Some(t), Some(idx)) = (game.talk.as_mut(), choice_idx)
                     && idx >= 1
+                    && node.is_none_or(|n| t.walk.at == Some(n))
                     && t.walk.pick_for(&t.class, t.female, idx - 1)
                 {
                     t.walk.skip_silent_routing(&t.class, t.female);
@@ -793,16 +800,11 @@ pub(super) fn drain_hud_commands(
                     t.stop_voice = true;
                 }
             }
-            ("cmdConversationSkip", _) => {
-                if let Some(t) = game.talk.as_mut()
-                    && !t.wheel_visible()
-                {
-                    t.stop_voice = true;
-                    if t.walk.pick_for(&t.class, t.female, 0) {
-                        t.walk.skip_silent_routing(&t.class, t.female);
-                    }
-                }
-            }
+            // The movie sends this for the skip key the host forwards to it
+            // (`onConvoSkip`, after the host's own conversation keys took
+            // the press): skipping here too moved on a second line, so
+            // the player's reply after a skipped line was never heard.
+            ("cmdConversationSkip", _) => {}
             // The taxi window: a terminal clicked, and the window closed.
             ("cmdTakeTaxiRoute", Some(n)) if n >= 1.0 => crate::taxi::pick(n as u32),
             ("hideTaxiMap", _) => crate::taxi::close(),

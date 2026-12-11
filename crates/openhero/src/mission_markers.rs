@@ -39,6 +39,14 @@ pub(crate) fn marker_for<'a>(
         if m.hidden || log.step(m.id) != Some(o.step) {
             continue;
         }
+        // A task with something to defeat names its foe's spawner to use
+        // too ("Defeat Devotek" lists `devotek_armed`): no marker either.
+        if m.tasks_at(o.step)
+            .iter()
+            .any(|t| t.key == o.key && !t.kills.is_empty())
+        {
+            continue;
+        }
         if o.count > 0 && log.task_count(m.id, o.key) >= o.count {
             continue;
         }
@@ -67,12 +75,10 @@ impl Marker {
     }
 }
 
-/// How wide the marker is, in metres, and how far above the `nameplate`
-/// bone its centre sits.
+/// How wide the marker is, in metres.
 const MARKER_SIZE: f32 = 0.48;
-const MARKER_RISE: f32 = 1.12;
 
-/// One marker on show: the quad, the joint it sits over, its NPC.
+/// One marker on show: the quad and the body it stands over.
 #[derive(Component)]
 pub(crate) struct MarkerQuad {
     over: Entity,
@@ -99,7 +105,12 @@ pub(crate) fn sync_mission_markers(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    bodies: Query<(Entity, &viewer_bodies::SkinnedBody)>,
+    bodies: Query<(
+        Entity,
+        &viewer_bodies::SkinnedBody,
+        &GlobalTransform,
+        &Visibility,
+    )>,
     aliases: Option<Res<viewer_bodies::SpeakerAliases>>,
     mut since_talk: Local<u8>,
 ) {
@@ -110,7 +121,7 @@ pub(crate) fn sync_mission_markers(
     }
     let talking = *since_talk > 0;
     *since_talk = since_talk.saturating_sub(1);
-    let mut wanted: HashMap<&str, Marker> = HashMap::new();
+    let mut wanted: HashMap<&str, (Marker, Vec3)> = HashMap::new();
     if !talking && let Some(missions) = index.loaded() {
         for npc in game.npcs.iter().filter(|n| !n.phased_out) {
             if let Some(marker) = marker_for(
@@ -119,12 +130,12 @@ pub(crate) fn sync_mission_markers(
                 |i| missions.by_index(i),
                 &game.world.quests,
             ) {
-                wanted.insert(npc.name.as_str(), marker);
+                wanted.insert(npc.name.as_str(), (marker, crate::to_bevy(npc.position)));
             }
         }
     }
     markers.shown.retain(|name, (marker, quad)| {
-        let keep = wanted.get(name.as_str()) == Some(marker);
+        let keep = wanted.get(name.as_str()).map(|w| w.0) == Some(*marker);
         if !keep {
             commands.entity(*quad).try_despawn();
         }
@@ -133,30 +144,45 @@ pub(crate) fn sync_mission_markers(
     let Some(install) = install else {
         return;
     };
-    for (name, marker) in wanted {
+    for (name, (marker, at)) in wanted {
         if markers.shown.contains_key(name) {
             continue;
         }
         // Not dressed yet: the next frame looks again. A look placed twice
-        // at one spot is drawn under the first spawner's name.
+        // at one spot is drawn under the first spawner's name. Of the bodies
+        // drawn under that name, the one shown standing nearest the NPC's
+        // spawner: another spawner's body drawn under the same name (the
+        // Sith Warrior's other Overseer Tremels, hidden by phasing) put the
+        // marker beside him.
         let drawn_as = aliases
             .as_ref()
             .and_then(|a| a.0.get(name))
             .map_or(name, String::as_str);
-        let Some((body, skinned)) = bodies
+        let Some((body, _, _, _)) = bodies
             .iter()
-            .find(|(_, skinned)| skinned.spawner.as_deref() == Some(drawn_as))
+            .filter(|(_, skinned, _, _)| skinned.spawner.as_deref() == Some(drawn_as))
+            .min_by(|a, b| {
+                let rank = |(_, _, place, shown): &(
+                    Entity,
+                    &viewer_bodies::SkinnedBody,
+                    &GlobalTransform,
+                    &Visibility,
+                )| {
+                    let hidden = matches!(**shown, Visibility::Hidden);
+                    (hidden, place.translation().distance(at))
+                };
+                let (ha, da) = rank(a);
+                let (hb, db) = rank(b);
+                ha.cmp(&hb).then(da.total_cmp(&db))
+            })
         else {
             continue;
         };
-        let over = skinned
-            .set
-            .skeleton
-            .skeleton
-            .iter()
-            .position(|b| b.name.eq_ignore_ascii_case("nameplate"))
-            .and_then(|i| skinned.joints.get(i).copied())
-            .unwrap_or(body);
+        // Upright over the body, above its name, where the game hangs its
+        // `nameplate` effects: the `NamePlate` bone itself hangs from the
+        // hips and swings aside with a pose (Overseer Tremel's arms-crossed
+        // stance put the marker about 2 m off him).
+        let over = body;
         let Some(material) = markers
             .materials
             .entry(marker)
@@ -420,7 +446,11 @@ pub(crate) fn face_mission_markers(
             *shown = Visibility::Hidden;
             continue;
         };
-        let centre = over.translation() + Vec3::Y * MARKER_RISE;
+        let (scale, _, feet) = over.to_scale_rotation_translation();
+        let centre = feet
+            + Vec3::Y
+                * (viewer_bodies::fx::NAMEPLATE_HEIGHT + viewer_bodies::fx::ABOVE_NAMEPLATE)
+                * scale.y;
         // Square on to the camera, tilting with it, as SWTOR's billboard
         // particle (`OrientationAxis=XYZ`) does.
         *at = Transform::from_translation(centre)
@@ -504,5 +534,22 @@ mod tests {
             marker_for(&[talk(0, 4)], &[], at, &log),
             Some(Marker::Talk { class: true })
         );
+        // "Defeat Devotek" names his spawner to use, but its task has him
+        // to kill (by his npc record, not the spawner the marker asks for).
+        let mut duel = mission(10, true);
+        duel.steps = vec![swtor_world::quests::MissionStep {
+            branch: 1,
+            number: 4,
+            tasks: vec![swtor_world::quests::MissionTask {
+                key: 7,
+                count: 1,
+                kills: vec![99],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let duels = [duel];
+        let at = |i: usize| duels.get(i);
+        assert_eq!(marker_for(&[talk(0, 4)], &[], at, &log), None);
     }
 }

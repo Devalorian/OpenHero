@@ -34,6 +34,11 @@ pub(crate) struct Triggers {
     scripts_for: HashMap<(String, String), Vec<Script>>,
     /// The (quest, variable) pairs done by a stand-in place at this log.
     fired: HashSet<(String, String)>,
+    /// Each held mission's phase scripts that play a conversation as the
+    /// phase spins up, read once per mission.
+    spinups: HashMap<String, Vec<Script>>,
+    /// Those that played, while their conditions still hold.
+    spun: HashSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,6 +199,7 @@ pub(crate) fn walk_into_triggers(
             }
         }
     }
+    spin_up_phases(&mut game, missions, &install.0, &catalog.0, &mut state, me);
     // A new step can wait on a variable a stand-in place did before.
     let open: HashSet<(String, String)> = missions
         .hooked_tasks(&game.world.quests)
@@ -201,6 +207,128 @@ pub(crate) fn walk_into_triggers(
         .filter_map(|(m, _, t)| Some((missions.by_index(m)?.name.clone(), t.hook.clone()?)))
         .collect();
     state.fired.retain(|k| open.contains(k));
+}
+
+/// Phases a held mission's step puts the player in play their script's
+/// "On Spinup" as the player arrives: Attack of the Flesh Raiders'
+/// `phase_satele_cnv` plays Master Satele Shan's talk in her meditation
+/// room once her call is done (`spoke_to_satele_via_holo`) and until it
+/// has been had (`spoke_to_satele_meditation_room`). The phase's region is
+/// the server's; the place is the spawner the ambush plays on, reached
+/// within [`STAND_IN_REACH_M`]. Before it opens, the step's own "speak to"
+/// that no conversation tests is done, as talking to her would.
+fn spin_up_phases(
+    game: &mut Game,
+    missions: &swtor_world::quests::Missions,
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    state: &mut Triggers,
+    me: [f32; 3],
+) {
+    if game.talk.is_some() {
+        return;
+    }
+    let held: Vec<String> = game
+        .world
+        .quests
+        .iter()
+        .filter(|(_, p)| matches!(p, sim::quests::Progress::At(_)))
+        .filter_map(|(q, _)| Some(missions.get(q)?.name.clone()))
+        .collect();
+    let mut play: Option<(String, String, String)> = None;
+    let mut holding = HashSet::new();
+    for quest in held {
+        let scripts = state
+            .spinups
+            .entry(quest.clone())
+            .or_insert_with(|| spinup_scripts(catalog, install, &quest));
+        for script in scripts.iter() {
+            let Some(event) = script.event_named("On Spinup") else {
+                continue;
+            };
+            let log = &game.world.quests;
+            let value = |t: &hydra::Term| hydra::quest_value(t, log);
+            // Played on its own, so only on conditions that can be told.
+            let test = |c: &hydra::Condition| {
+                Some(hydra::test_condition(script, c, &value).unwrap_or(false))
+            };
+            let Some(group) = event.first_group(test) else {
+                continue;
+            };
+            let Some(action) = group
+                .actions
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("Play Ambush Conversation"))
+            else {
+                continue;
+            };
+            holding.insert(script.name.clone());
+            if state.spun.contains(&script.name) || play.is_some() {
+                continue;
+            }
+            let Some(spawner) = action.subject.as_ref().map(|t| t.name.clone()) else {
+                continue;
+            };
+            let near = game.npcs.iter().find(|n| {
+                !n.phased_out
+                    && n.record.eq_ignore_ascii_case(&spawner)
+                    && Vec3::from(me).distance(crate::to_bevy(n.position)) <= STAND_IN_REACH_M
+            });
+            if let Some(n) = near {
+                play = Some((script.name.clone(), action.arg.clone(), n.name.clone()));
+            }
+        }
+    }
+    state.spun.retain(|s| holding.contains(s));
+    let Some((script, conversation, npc)) = play else {
+        return;
+    };
+    state.spun.insert(script.clone());
+    let record = game
+        .npcs
+        .iter()
+        .find(|n| n.name == npc)
+        .map(|n| n.record.clone())
+        .unwrap_or_default();
+    let changes = missions.record_greeting(&mut game.world.quests, &record);
+    if !changes.is_empty() {
+        crate::combat_input::report_mission_changes(game, missions, changes);
+        crate::story::save_quests(game);
+    }
+    info!("area triggers: {script} spins up: plays {conversation} with {npc}");
+    viewer_talk::open_npc_conversation_with(
+        game,
+        &npc,
+        Some(&conversation),
+        Some(install),
+        Some(catalog),
+    );
+}
+
+/// A mission folder's scripts that play a conversation when their phase
+/// spins up.
+fn spinup_scripts(
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+    quest: &str,
+) -> Vec<Script> {
+    let Some(path) = quest.strip_prefix("qst.") else {
+        return vec![];
+    };
+    catalog
+        .names_starting_with(&format!("hyd.{path}."))
+        .into_iter()
+        .filter_map(|name| {
+            let fields = catalog.fields_by_name(install, &name).ok()?;
+            let script = hydra::read(&name, &fields.fields);
+            script
+                .event_named("On Spinup")?
+                .actions
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case("Play Ambush Conversation"))
+                .then_some(script)
+        })
+        .collect()
 }
 
 /// The scripts in a mission's own folder (`hyd.<its path>.…`) whose "On
@@ -232,7 +360,7 @@ fn scripts_setting(
 
 /// The shown NPC a conversation is with: one whose own conversation it is,
 /// else one whose name is the conversation's (`vemrin2` is Vemrin's).
-fn speaker_of<'a>(game: &'a Game, conversation: &str) -> Option<&'a viewer::Npc> {
+pub(crate) fn speaker_of<'a>(game: &'a Game, conversation: &str) -> Option<&'a viewer::Npc> {
     let shown = || game.npcs.iter().filter(|n| !n.phased_out);
     if let Some(n) = shown().find(|n| n.conversation.as_deref() == Some(conversation)) {
         return Some(n);
