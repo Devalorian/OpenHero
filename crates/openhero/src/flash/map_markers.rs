@@ -542,6 +542,8 @@ mod tests {
             breadcrumb_only: false,
             text: None,
             taxi: Some(7),
+            link_area: None,
+            link_map: None,
         }
     }
 

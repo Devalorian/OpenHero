@@ -218,6 +218,10 @@ fn swtor_evaluate_local_lights(
     );
     let ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
     var total = vec3<f32>(0.0);
+    // How many lamps reach this pixel, each counted by its falloff here
+    // (1 at the lamp, 0 at the edge of its range), for the fill-lamp cap
+    // below.
+    var reach: f32 = 0.0;
 
     // Point lights.
     for (var i: u32 = ranges.first_point_light_index_offset;
@@ -235,6 +239,7 @@ fn swtor_evaluate_local_lights(
         if atten < 0.0078125 {
             continue;
         }
+        reach = reach + atten;
         let L = to_light * inverseSqrt(max(dist_sq, 1e-6));
         var shadow: f32 = 1.0;
         if (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
@@ -281,6 +286,7 @@ fn swtor_evaluate_local_lights(
         if atten < 0.0078125 {
             continue;
         }
+        reach = reach + atten;
 
         var shadow: f32 = 1.0;
         if (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
@@ -305,8 +311,13 @@ fn swtor_evaluate_local_lights(
     // Temple's atrium holds nineteen, each meant as a soft fill) is not lit by
     // their plain sum: past six lamps on one pixel their share is scaled so
     // the sum stays that of six. [verify] against the game's own lamp cap.
-    let lamps_here = ranges.first_reflection_probe_index_offset - ranges.first_point_light_index_offset;
-    return total * min(1.0, 6.0 / f32(max(lamps_here, 1u)));
+    //
+    // The count is the lamps that reach this pixel, weighted by their
+    // falloff, not the lamps listed for the pixel's light cluster. A
+    // cluster's list holds every lamp whose range touches any part of the
+    // cluster's screen tile, so it changes from tile to tile, and scaling by
+    // it drew the tile grid as bright and dark squares on interior walls.
+    return total * min(1.0, 6.0 / max(reach, 1.0));
 }
 
 /// Fetches directional shadow visibility and smoothly fades it to `1.0` over

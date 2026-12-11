@@ -1825,14 +1825,6 @@ pub(crate) fn ability_script_plans(
             resolved.is_looping = fx.is_looping;
             resolved.appearance_script = script_name.clone();
             resolved.appearance_hold = hold;
-            if let Some(spd) = fx.projectile_speed.filter(|&s| s > 0.01) {
-                resolved.attach_projectile_mover(
-                    caster_bone.unwrap_or("fx_muzzle"),
-                    target_bone.unwrap_or("vfx_aim01"),
-                    spd,
-                    fx.projectile_arc.unwrap_or(0.0),
-                );
-            }
             resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
             resolved.projectile_near_distance =
                 (fx.projectile_near_distance.unwrap_or(0.0) * 10.0).clamp(0.0, 40.0);

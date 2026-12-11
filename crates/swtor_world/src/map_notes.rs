@@ -47,6 +47,14 @@ pub struct AreaNote {
     pub text: Option<String>,
     /// A taxi pad's terminal (`tax.*` record id).
     pub taxi: Option<u64>,
+    /// The area whose map a map link opens (`mapLinkAreaId`). A map link
+    /// is an arrow on the map window that opens another map page, such as
+    /// a building's interior. It is not a travel destination: the area is
+    /// usually the note's own area, and copies of a planet keep the
+    /// original planet's id here.
+    pub link_area: Option<u64>,
+    /// The map page a map link opens (`mapLinkMapNameSId`), as a page id.
+    pub link_map: Option<u64>,
 }
 
 impl AreaNote {
@@ -169,6 +177,8 @@ pub fn load(
                 .and_then(string_id)
                 .and_then(|id| texts.get(&id).cloned()),
             taxi,
+            link_area: mpn.link_area_id,
+            link_map: mpn.link_map,
         });
     }
     out
@@ -304,6 +314,8 @@ mod tests {
             breadcrumb_only: false,
             text: None,
             taxi: None,
+            link_area: None,
+            link_map: None,
         };
         assert_eq!(note.class(), Some("jedi_wizard"));
         assert_eq!(class_folder("jedi_consular"), "jedi_wizard");

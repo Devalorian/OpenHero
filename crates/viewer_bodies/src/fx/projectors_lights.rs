@@ -1,6 +1,6 @@
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use swtor_world::fx::{AttachTarget, ResolvedLight, ResolvedProjector};
+use swtor_world::fx::{ResolvedLight, ResolvedProjector};
 use viewer::state::{SharedInstall, Walk};
 
 use super::*;
@@ -95,26 +95,16 @@ pub(super) fn spawn_projector_node(
     // decal shell around the target/caster torso with the projector's actual
     // texture and scroll/tile UVs, paired with a subtle local rim PointLight.
     if p.projection_shape.eq_ignore_ascii_case("UVSPACE") || !p.project_on_world {
-        if let Some((pos, joint, body, _)) = find_attach(
-            p.attach_target,
-            if p.attach_bone.is_empty() {
-                "vfx_aim01"
-            } else {
-                &p.attach_bone
-            },
-            inst.caster,
-            inst.target,
-            bodies,
-            places,
-        ) {
+        let placed = super::place::spawn_placed(commands, inst, &p.name, &p.place, (), bodies, places);
+        let body = match super::place::resolve_ref(inst, &p.place.attach, bodies) {
+            Some(super::place::End::Object(b)) => Some(b),
+            _ => None,
+        };
+        if let Some(body) = body {
             let c0 = p.color.sample(0.5);
             let lumens = (900.0 * p.color_intensity).clamp(300.0, 2800.0);
-            let parent_ent = joint.unwrap_or(body);
-            let local_tf = if joint.is_some() {
-                Transform::from_translation(Vec3::Y * 0.15)
-            } else {
-                Transform::from_translation(pos + Vec3::Y * 0.15)
-            };
+            let parent_ent = placed.entity;
+            let local_tf = Transform::IDENTITY;
             let ent = commands
                 .spawn((
                     PointLight {
@@ -137,13 +127,8 @@ pub(super) fn spawn_projector_node(
                     },
                 ))
                 .id();
-            if joint.is_some() {
-                try_add_child(commands, parent_ent, ent);
-            }
+            try_add_child(commands, parent_ent, ent);
             inst.owned.push(ent);
-            if !p.name.is_empty() {
-                inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
-            }
             let p_scrolling =
                 p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
             let (proj_use_hue, proj_hue0, proj_hue1, proj_hue2) = match p.hue_ramp.as_ref() {
@@ -300,27 +285,10 @@ pub(super) fn spawn_projector_node(
     else {
         return;
     };
-    let (pos, body_rot, offset) = if let Some(parent_name) = p.attach_to_node.as_deref()
-        && let Some((pp, pr)) = resolve_node_world(inst, parent_name, places)
-    {
-        (pp, pr, pr * Vec3::from_array(p.local_offset))
-    } else if let Some(anchor) = inst.anchor_override {
-        (anchor, Quat::IDENTITY, Vec3::from_array(p.offset))
-    } else if let Some(gp) = inst.use_ground_pos(p.attach_target, &p.attach_bone) {
-        (gp, Quat::IDENTITY, Vec3::from_array(p.offset))
-    } else {
-        let Some((pos, _, _, body_rot)) = find_attach(
-            p.attach_target,
-            inst.effective_bone(p.attach_target, &p.attach_bone),
-            inst.caster,
-            inst.target,
-            bodies,
-            places,
-        ) else {
-            return;
-        };
-        (pos, body_rot, body_rot * Vec3::from_array(p.offset))
-    };
+    // The projector's node goes where the client puts it. Its rotation
+    // already holds `_fxRotation` (free) or the attach rotation (attached).
+    let placed = super::place::spawn_placed(commands, inst, &p.name, &p.place, (), bodies, places);
+    let (_, body_rot, pos) = placed.world.to_scale_rotation_translation();
     let mut c0 = p.color.sample(0.0);
     if p.use_external_hue
         && let Some(rgb) = bodies
@@ -334,7 +302,7 @@ pub(super) fn spawn_projector_node(
     {
         c0 = [c0[0] * rgb[0], c0[1] * rgb[1], c0[2] * rgb[2], c0[3]];
     }
-    let proj_normal = (body_rot * rot_deg_yxz(p.rotation) * Vec3::Y).normalize_or_zero();
+    let proj_normal = (body_rot * Vec3::Y).normalize_or_zero();
     let angle_deg = proj_normal
         .dot(Vec3::Y)
         .clamp(-1.0, 1.0)
@@ -362,42 +330,22 @@ pub(super) fn spawn_projector_node(
         ),
     };
     let is_attached_volume =
-        p.attach_to_node.is_some() && p.projection_shape.to_ascii_uppercase().contains("CUBE");
+        placed.attached && p.projection_shape.to_ascii_uppercase().contains("CUBE");
     let base_pos = if is_attached_volume {
-        pos + offset
+        pos
     } else {
-        let mut ground_y = inst
-            .anchor_override
-            .or_else(|| {
-                (p.attach_target == AttachTarget::Target)
-                    .then_some(inst.ground_pos)
-                    .flatten()
-            })
-            .map(|a| a.y)
-            .or_else(|| {
-                find_attach(
-                    p.attach_target,
-                    "root",
-                    inst.caster,
-                    inst.target,
-                    bodies,
-                    places,
-                )
-                .map(|(rp, _, _, _)| rp.y)
-            })
-            .unwrap_or(pos.y);
+        // A ground projector paints the floor under its node.
+        let mut ground_y = pos.y;
         if let Some(w) = walk
-            && let Some(fy) = w.collision.floor_y_near(
-                viewer::bevy_to_area(Vec3::new(pos.x + offset.x, ground_y, pos.z + offset.z)),
-                2.5,
-            )
+            && let Some(fy) = w
+                .collision
+                .floor_y_near(viewer::bevy_to_area(Vec3::new(pos.x, pos.y, pos.z)), 2.5)
         {
             ground_y = fy;
         }
-        Vec3::new(pos.x + offset.x, ground_y + 0.04, pos.z + offset.z)
+        Vec3::new(pos.x, ground_y + 0.04, pos.z)
     };
-    let base_rot =
-        body_rot * rot_deg_yxz(p.rotation) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let base_rot = body_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
     let base_scale = Vec3::new(
         p.scale[0].clamp(0.3, 12.0),
         p.scale[1].clamp(0.3, 12.0),
@@ -460,22 +408,13 @@ pub(super) fn spawn_projector_node(
     } else {
         build_terrain_projector_mesh(base_pos, base_rot, base_scale, walk, quad, meshes)
     };
-    let attached_parent = if is_attached_volume {
-        p.attach_to_node
-            .as_deref()
-            .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied())
-    } else {
-        None
-    };
+    let attached_parent = is_attached_volume.then_some(placed.entity);
     let (spawn_tf, tm_base_pos, tm_base_rot) = if attached_parent.is_some() {
-        let lpos = Vec3::from_array(p.local_offset);
-        let lrot = rot_deg_yxz(p.rotation);
         (
-            Transform::from_translation(lpos)
-                .with_rotation(lrot)
+            Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
                 .with_scale(base_scale),
-            lpos,
-            lrot,
+            Vec3::ZERO,
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
         )
     } else {
         (
@@ -544,7 +483,7 @@ pub(super) fn spawn_projector_node(
     inst.owned.push(ent);
     if let Some(tr) = &p.transformer {
         inst.transformers.push(ActiveTransformer {
-            entity: ent,
+            entity: if is_attached_volume { placed.entity } else { ent },
             tr: tr.clone(),
             age: 0.0,
             last_cycle: 0,
@@ -554,13 +493,10 @@ pub(super) fn spawn_projector_node(
             initialized: false,
         });
     }
-    if !p.name.is_empty() {
-        inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
-    }
     let shape_upper = p.projection_shape.to_ascii_uppercase();
     if shape_upper == "DUAL_PLANAR" || shape_upper == "CYLINDER" {
         let vert_pos = base_pos + Vec3::Y * (base_scale.y * 0.35);
-        let vert_rot = body_rot * rot_deg_yxz(p.rotation);
+        let vert_rot = body_rot;
         let vert_ent = commands
             .spawn((
                 Mesh3d(quad.clone()),
@@ -765,27 +701,7 @@ pub(super) fn spawn_light_node(
     bodies: &Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
-    let pos = if let Some(parent_name) = l.attach_to_node.as_deref()
-        && let Some((pp, _)) = resolve_node_world(inst, parent_name, places)
-    {
-        pp
-    } else if let Some(anchor) = inst.anchor_override {
-        anchor + Vec3::Y * 0.5
-    } else if let Some(gp) = inst.use_ground_pos(l.attach_target, &l.attach_bone) {
-        gp + Vec3::Y * 0.5
-    } else {
-        let Some((pos, _, _, _)) = find_attach(
-            l.attach_target,
-            &l.attach_bone,
-            inst.caster,
-            inst.target,
-            bodies,
-            places,
-        ) else {
-            return;
-        };
-        pos
-    };
+    let node = super::place::spawn_placed(commands, inst, &l.name, &l.place, (), bodies, places).entity;
     let light_eval = crate::fx_eval::eval_light_params(
         l.intensity,
         l.range,
@@ -819,26 +735,9 @@ pub(super) fn spawn_light_node(
     let ent = if l.is_spot {
         let outer = light_eval.outer_angle_rad;
         let inner = light_eval.inner_angle_rad;
-        let spot_rot = find_attach(
-            AttachTarget::Target,
-            "vfx_aim01",
-            inst.caster,
-            inst.target,
-            bodies,
-            places,
-        )
-        .map(|(to, _, _, _)| (to - pos).normalize_or_zero())
-        .filter(|dir| dir.length_squared() > 1e-4)
-        .map(|dir| {
-            Transform::from_translation(pos)
-                .looking_to(dir, Vec3::Y)
-                .rotation
-        })
-        .unwrap_or_else(|| {
-            Transform::from_translation(pos)
-                .looking_to(Vec3::NEG_Y, Vec3::Z)
-                .rotation
-        });
+        // A light shines along its node's +Z, the way the client's facing
+        // turns a node (inferred). Bevy's spot light shines along its -Z.
+        let spot_rot = Quat::from_rotation_y(std::f32::consts::PI);
         let mut ec = commands.spawn((
             SpotLight {
                 color,
@@ -850,7 +749,7 @@ pub(super) fn spawn_light_node(
                 shadow_maps_enabled: false,
                 ..default()
             },
-            Transform::from_translation(pos).with_rotation(spot_rot),
+            Transform::from_rotation(spot_rot),
             FxNode,
             light_comp,
         ));
@@ -868,7 +767,7 @@ pub(super) fn spawn_light_node(
                 shadow_maps_enabled: false,
                 ..default()
             },
-            Transform::from_translation(pos),
+            Transform::IDENTITY,
             FxNode,
             light_comp,
         ));
@@ -877,9 +776,9 @@ pub(super) fn spawn_light_node(
         }
         ec.id()
     };
+    try_add_child(commands, node, ent);
     inst.owned.push(ent);
     if !l.name.is_empty() {
-        inst.nodes.insert(l.name.to_ascii_lowercase(), ent);
         inst.events.push(FxEvent::Started(l.name.clone()));
     }
 }

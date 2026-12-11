@@ -63,8 +63,6 @@ impl Plugin for BodiesPlugin {
             .init_resource::<driven::CombatSoundQueue>()
             .init_resource::<saberlock::SaberLocks>()
             .init_resource::<blaster::BlasterBatchSystem>()
-            .init_resource::<fx_batches::FxTrailBatches>()
-            .init_resource::<fx_batches::FxLightningBatches>()
             .init_resource::<fx_batches::FxModelBatches>()
             .init_resource::<fx_batches::FxAccumTrailState>()
             .init_resource::<fx_budget::FxRelevanceBudget>()
@@ -77,7 +75,6 @@ impl Plugin for BodiesPlugin {
             .init_resource::<fx::FxAreaWind>()
             .init_resource::<fx::FxSoundQueue>()
             .init_resource::<fx::FxTextureCache>()
-            .init_resource::<fx::FxParticleBatches>()
             .init_resource::<ClipClock>()
             .init_resource::<GestureCache>()
             .add_systems(
@@ -113,6 +110,7 @@ impl Plugin for BodiesPlugin {
                     fx::step_fx_instances,
                     fx::sync_stealth_and_interact_vfx,
                     fx::step_fx,
+                    fx::step_particle_systems,
                     fx::step_decal_shells,
                     accum_trails::sync_post_accum_blend,
                 )

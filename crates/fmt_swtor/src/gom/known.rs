@@ -2615,6 +2615,8 @@ pub const MPN_DO_NOT_DISPLAY: u64 = 0x4000_0007_d852_e845;
 pub const MPN_ASSET_ID: u64 = 0x4000_0009_5ec2_ff39;
 pub const MPN_MAP_LINK: u64 = 0x4000_001c_e455_7d07;
 pub const MAP_LINK_AREA_ID: u64 = 0x4000_001c_e455_7d03;
+/// `mapLinkMapNameSId`: the id of the map page a map link opens.
+pub const MAP_LINK_MAP_NAME: u64 = 0x4000_001c_e455_7d04;
 pub const MPN_DO_NOT_DISPLAY_ON_MINIMAP: u64 = 0x4000_0034_e7e4_5c30;
 pub const MPN_VISIBILITY_CONDITION: u64 = 0x4000_0043_9b7e_5300;
 
@@ -2624,6 +2626,9 @@ pub struct MapNoteRecord {
     pub icon_asset: Option<String>,
     pub asset_id: Option<i64>,
     pub link_area_id: Option<u64>,
+    /// The map page the link opens ([`MAP_LINK_MAP_NAME`]), a page id as
+    /// a `world.*` record's map pages give it.
+    pub link_map: Option<u64>,
     pub visibility_condition: Option<u64>,
     pub hidden: bool,
     pub hidden_on_minimap: bool,
@@ -2644,6 +2649,13 @@ impl MapNoteRecord {
                         .and_then(|x| ref_id(&x.value))
                     {
                         out.link_area_id = Some(id);
+                    }
+                    if let Some(map) = inner
+                        .iter()
+                        .find(|x| x.id == MAP_LINK_MAP_NAME)
+                        .and_then(|x| int_value(&x.value))
+                    {
+                        out.link_map = Some(map as u64);
                     }
                 }
                 (MPN_VISIBILITY_CONDITION, v) => out.visibility_condition = ref_id(v),

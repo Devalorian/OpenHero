@@ -104,6 +104,56 @@ impl FxTextureCache {
         decoded
     }
 
+    /// Loads an effect texture with no baked hue and the given address mode.
+    /// A lightning node's texture repeats when the node tiles its texture,
+    /// and clamps at its edges otherwise.
+    pub(super) fn texture_addressed(
+        &mut self,
+        path: Option<&str>,
+        repeat: bool,
+        install: Option<&SharedInstall>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let path = path?;
+        let key = (path.to_string(), if repeat { 0x5245_5045_4154u64 } else { 0x434c_414d_50u64 });
+        if let Some(cached) = self.by_key.get(&key) {
+            return cached.clone();
+        }
+        let mode = if repeat {
+            bevy::image::ImageAddressMode::Repeat
+        } else {
+            bevy::image::ImageAddressMode::ClampToEdge
+        };
+        let decoded = install
+            .and_then(|s| s.0.read(path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+            .map(|dds| {
+                let mut image = Image::new(
+                    Extent3d {
+                        width: dds.width,
+                        height: dds.height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    dds.rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    bevy::asset::RenderAssetUsages::RENDER_WORLD,
+                );
+                image.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+                    address_mode_u: mode,
+                    address_mode_v: mode,
+                    mag_filter: bevy::image::ImageFilterMode::Linear,
+                    min_filter: bevy::image::ImageFilterMode::Linear,
+                    mipmap_filter: bevy::image::ImageFilterMode::Linear,
+                    ..default()
+                });
+                images.add(image)
+            });
+        self.by_key.insert(key, decoded.clone());
+        decoded
+    }
+
     /// Loads a ground projector texture and bakes an optional hue ramp using
     /// the `(0.33, 0.34, 0.33)` luminance weights. Edge falloff is executed
     /// in `projector_decal.wgsl` rather than baked on the CPU.
@@ -212,57 +262,6 @@ impl FxTextureCache {
     }
 }
 
-pub(super) fn flipbook_uv(
-    grid: [u32; 2],
-    texture_number: u32,
-    start_frame: f32,
-    frame_move_dir: i8,
-    anim_speed: f32,
-    elapsed: f32,
-    t: f32,
-) -> bevy::math::Affine2 {
-    let cols = grid[0].max(1);
-    let rows = grid[1].max(1);
-    if cols == 1 && rows == 1 {
-        return bevy::math::Affine2::IDENTITY;
-    }
-    let total = cols * rows;
-    let dir = if frame_move_dir < 0 { -1.0 } else { 1.0 };
-    let frame = if texture_number > 0 {
-        // HeroEngine `TextureNumber` is a cell bitmask on 2x2/4x4 sheets (e.g. 15 = 0b1111).
-        if total <= 16 && texture_number >= total && (texture_number & ((1u32 << total) - 1)) != 0 {
-            let mask = texture_number & ((1u32 << total) - 1);
-            let mut choices = [0u32; 16];
-            let mut count = 0usize;
-            for bit in 0..total {
-                if (mask & (1u32 << bit)) != 0 {
-                    choices[count] = bit;
-                    count += 1;
-                }
-            }
-            let pick = (start_frame.max(0.0) as usize) % count.max(1);
-            choices[pick]
-        } else {
-            (texture_number - 1) % total
-        }
-    } else if anim_speed > 0.0 {
-        let raw = (start_frame + dir * elapsed * anim_speed).floor() as i64;
-        raw.rem_euclid(total as i64) as u32
-    } else {
-        let frac = ((start_frame / total as f32) + dir * t.clamp(0.0, 0.9999)).rem_euclid(1.0);
-        (frac * total as f32).floor() as u32 % total
-    };
-    let col = frame % cols;
-    let row = frame / cols;
-    let sx = 1.0 / cols as f32;
-    let sy = 1.0 / rows as f32;
-    bevy::math::Affine2::from_scale_angle_translation(
-        Vec2::new(sx, sy),
-        0.0,
-        Vec2::new(col as f32 * sx, row as f32 * sy),
-    )
-}
-
 /// Packs HeroEngine's `bloomMaterialParams` (`GetBloomMaterialParams`) for all
 /// six `BloomMode` values (`0=NONE, 1=LOW, 2=MEDIUM, 3=HIGH, 4=GLOWONLY, 5=FULLBASE_MEDIUM`).
 /// When `bloom_enabled` is false, folds `0.25 * out.y` into `out.x` and zeroes `out.y`.
@@ -292,45 +291,45 @@ pub fn bloom_hdr_weight(bloom_mode: u8, bloom_enabled: bool) -> f32 {
     (base + bloom * 1.25).max(0.05)
 }
 
-/// Maps D3D9 particle blend states (`SourceBlend`, `DestBlend`) to a Bevy
-/// `AlphaMode` and compact batch key tag (`0=Blend, 1=Add, 2=Premultiplied, 3=Multiply`).
-#[inline]
-pub(super) fn particle_alpha_mode(
-    source_blend: u32,
-    dest_blend: u32,
-    additive: bool,
-    src_one: bool,
-) -> (AlphaMode, u8) {
-    if (source_blend == 9 && dest_blend == 1) || (source_blend == 1 && dest_blend == 3) {
-        (AlphaMode::Multiply, 3)
-    } else if additive {
-        (AlphaMode::Add, 1)
-    } else if src_one {
-        (AlphaMode::Premultiplied, 2)
-    } else {
-        (AlphaMode::Blend, 0)
+/// Packs a hue ramp into the four `ParticleHue` shader stops the way the
+/// client does for a lightning node. Each stop is an RGB colour with its
+/// position along the brightness scale in `w`.
+///
+/// The client reads the ramp's first four keys, or keys two to five when the
+/// ramp has more than four. The first stop's position must be above -1, or it
+/// becomes -0.999. Each later position must be above the one before it, or it
+/// becomes the one before it plus 0.001. A missing key repeats the last colour.
+/// A ramp that is not a keyed colour curve gives the stops 0, 0.25, 0.5 and
+/// 0.75 in grey, each placed at its own value.
+pub(super) fn client_hue_stops(ramp: Option<&fmt_swtor::fxparam::ColorParam>) -> [Vec4; 4] {
+    let Some(fmt_swtor::fxparam::ColorParam::Tv(tv)) = ramp else {
+        return [Vec4::ZERO, Vec4::splat(0.25), Vec4::splat(0.5), Vec4::splat(0.75)];
+    };
+    let skip = usize::from(tv.keys.len() > 4);
+    let mut keys = tv.keys.iter().skip(skip);
+    let mut rgb = [1.0f32; 3];
+    let mut out = [Vec4::ZERO; 4];
+    let mut w = match keys.next() {
+        Some(k) => {
+            rgb = [k.value[0], k.value[1], k.value[2]];
+            if -1.0 < k.t { k.t } else { -0.999 }
+        }
+        None => -0.999,
+    };
+    out[0] = Vec4::new(rgb[0], rgb[1], rgb[2], w);
+    for stop in out.iter_mut().skip(1) {
+        let mut t = w;
+        if let Some(k) = keys.next() {
+            rgb = [k.value[0], k.value[1], k.value[2]];
+            t = k.t;
+        }
+        if w >= t {
+            t = (f64::from(w) + 0.001) as f32;
+        }
+        *stop = Vec4::new(rgb[0], rgb[1], rgb[2], t);
+        w = t;
     }
-}
-
-/// Samples a four-component colour curve into up to four GPU hue-ramp stops
-/// (`xyz` = RGB colour, `w` = authored luminance stop position).
-/// When the curve has fewer than four keys, `hue3` is `Vec4::ZERO` so the
-/// shader evaluates the three-stop path.
-pub(super) fn curve_to_four_hue_stops(ramp: &Curve<[f32; 4]>) -> (Vec4, Vec4, Vec4, Vec4) {
-    if ramp.keys.len() >= 4 {
-        let k0 = ramp.keys[0];
-        let k1 = ramp.keys[ramp.keys.len() / 3];
-        let k2 = ramp.keys[(ramp.keys.len() * 2) / 3];
-        let k3 = ramp.keys[ramp.keys.len() - 1];
-        return (
-            Vec4::new(k0.value[0], k0.value[1], k0.value[2], k0.t),
-            Vec4::new(k1.value[0], k1.value[1], k1.value[2], k1.t),
-            Vec4::new(k2.value[0], k2.value[1], k2.value[2], k2.t),
-            Vec4::new(k3.value[0], k3.value[1], k3.value[2], k3.t),
-        );
-    }
-    let (h0, h1, h2) = curve_to_three_hue_stops(ramp);
-    (h0, h1, h2, Vec4::ZERO)
+    out
 }
 
 /// Samples a four-component colour curve into three GPU hue-ramp stops
@@ -548,11 +547,6 @@ pub struct FxDecalShell {
 /// Tag placed on skinned decal overlay entities pointing back to their [`FxDecalShell`] controller.
 #[derive(Component)]
 pub struct FxDecalOverlay(pub(super) Entity);
-
-pub(super) enum BillboardMat {
-    Standard(Handle<StandardMaterial>),
-    Soft(Handle<SoftParticleMaterial>),
-}
 
 /// Marker component for FX models that opt out of external surface projectors.
 #[derive(Component)]

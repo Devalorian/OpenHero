@@ -48,6 +48,9 @@ pub enum InteractableKind {
     Taxi,
     Mailbox,
     CargoHold,
+    /// A way into another area: a shuttle, a hangar door to the player's
+    /// ship, or the ship's own door.
+    AreaExit,
 }
 
 impl InteractableKind {
@@ -58,7 +61,9 @@ impl InteractableKind {
             InteractableKind::FriendlyNpc => CursorAction::Talk,
             InteractableKind::LootCorpse => CursorAction::Loot,
             InteractableKind::Door => CursorAction::Open,
-            InteractableKind::Terminal | InteractableKind::MissionObject => CursorAction::Interact,
+            InteractableKind::Terminal
+            | InteractableKind::MissionObject
+            | InteractableKind::AreaExit => CursorAction::Interact,
             InteractableKind::Vendor => CursorAction::Vendor,
             InteractableKind::Taxi => CursorAction::Taxi,
             InteractableKind::Mailbox => CursorAction::Mail,

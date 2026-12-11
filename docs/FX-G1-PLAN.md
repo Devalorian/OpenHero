@@ -36,6 +36,11 @@ These rules come from the audit. Each one is observed in the client unless it is
 **Groups.**
 
 - A group's timer type decides what its fire rate does. A `NEVERFIRE` group never fires. A `ONESHOT` group stops itself when its fire-rate timer fires. A `TICKER` group raises a tick event each time its fire-rate timer fires.
+- The fire-rate timer starts when the group starts, and it first fires one fire-rate period later. The master group follows the same rule.
+- A group whose fire rate is 0 never starts its fire-rate timer. A `TICKER` group with a fire rate of 0 never ticks, and a `ONESHOT` group with a fire rate of 0 never stops itself.
+- A `TICKER` timer fires at most once per frame. After it fires, its next time is the first whole period after the current time, so a long frame drops the ticks it skipped instead of replaying them.
+- The fire rate is used as written. The client does not clamp it.
+- The client ignores the master's `_fxControlScript` field. A control script never starts, stops or times a tick.
 - A group's timeout only raises the timeout event. It does not stop the group, and it does not stop the group's children.
 - Stopping a group raises its stop event and cancels its fire-rate timer. It does not stop its children, and it does not cancel its timeout.
 
@@ -103,17 +108,33 @@ Each of these is removed in the step named. Anything not removed is listed in th
 | The guessed-end guard on sound stops | Keeps guessed lifetimes from stopping sounds. | 7 (removed) |
 | The recorded buff duration | Holds a buff's effects for the aura time when the fight never shows the buff. | 9 (removed) |
 
-These paths are not changed by G1, and they stay listed as legacy:
+These paths were left by G1 and have since been replaced:
 
-- the tick rates guessed from control script names (`LightsaberSparks`, `Hatred` and `effFxControlScript`);
-- the tick rate guessed for channels, between 0.25 and 1 second;
-- the clamp of an authored fire rate to between 0.08 and 5 seconds;
-- the cutscene stop, which ends an effect as a timeout would;
-- the appearance-script runtime in the `openhero` crate, which no code uses yet (since removed);
-- the projectile arrival shortcut, which still ends a projectile effect 0.15 seconds after its mover arrives;
-- the 1.5-second stop grace for an effect whose guessed maximum age passes, which now applies only to area and cutscene effects and to the projectile arrival shortcut;
-- the effect stop list, which removes channel effects when a cast is broken and every effect when a unit dies;
-- the run time of area and cutscene effects (`spawn_world_fx` and the actor effects), which is not an ability effect and was not changed.
+- The tick rates guessed from control script names (`LightsaberSparks`, `Hatred` and `effFxControlScript`) are removed. The client ignores the control script.
+- The tick rate guessed for channels, between 0.25 and 1 second, is removed. So are the 0.5-second default tick for a `TICKER` master with a fire rate of 0, and the clamp of an authored fire rate to between 0.08 and 5 seconds.
+- The cutscene stop now stops the effect's master group. The effect's stop nodes start, and the effect is destroyed 5 seconds later unless its timeout is still pending. That the cutscene command uses the master's stop is inferred.
+- The projectile arrival shortcut is removed. A projectile's effects end with its appearance, 1 second after the projectile arrives.
+- The made-up master timeouts that the projectile adapter wrote for `PlayProjectile` effects are removed. The authored timeout stays.
+- The 1.5-second stop grace is removed.
+- The effect stop list now only ends the caster's appearance holds. A failed activation or a death ends those appearances at once, and their effects with them.
+- Area, cutscene and actor effects run until their master timeout passes or until they are stopped. They no longer have a separate run time.
+- The guessed run times of continuous emitters, sub-effect spawners and lightning beams during channels are removed. These nodes now run until their stop trigger fires or their effect is removed.
+
+- The lightning renderer is rewritten from the client (`docs/FX-LIGHTNING-SPEC.md`). These old lightning paths are removed: the guessed beam duration, the smoke texture special case, the guessed HDR boost per bloom mode, the clamps on width, spacing, tessellation, recreate time, segment count and tile count, the sine envelope used when the envelope shape was missing, the light range change, and the extra bolts to nearby bodies. The old resolver fields that read curves at their midpoint or at one fixed time are removed too.
+
+- Billboard particles from a `BASIC_EMITTER` file whose `EmitSpec` is a `BILLBOARD_POINT` file now use the client's emitter step, emission, motion, flipbook and colour rules (`docs/FX-PARTICLE-SPEC.md`). For these emitters, the old count limit of 24, the 0.01 to 30 second lifespan clamp, the suppression and wind colour formulas, the fixed sub-frame step, the half-life run-up, the depth bias formula, the black texture skip and the saber lifespan skip are no longer used.
+
+These paths remain legacy:
+- The old emitter path in `spawn_emitter_node` and the batched particle stepping in `step.rs` still serve `GRANNY`, `FXSPEC` and other non-billboard particle files, and nested emitters. Its resolver fields in `ResolvedEmitter` (lifespan, size, colour, trajectory and the rest) are still filled with clamped midpoint values for that path.
+- Saber and particle trails use the old trail code.
+
+- A sub-effect started by a particle's `EmitFXSpec` runs for its master timeout limited to between 0.5 and 4 seconds, or for 1.5 seconds without a timeout. The client's rule for these effects was not read.
+- A sub-effect spawner and a continuous emitter clamp their emit interval. The spawner uses 0.08 to 2 seconds, and the emitter uses 0.033 to 1.5 seconds. An emitter counts as continuous only when its frequency is below 1.5 seconds. The client's emitter loop was not read.
+- The projectile adapter's arc time is 12 metres of travel at the launch speed, limited to between 0.15 and 1.5 seconds.
+- A projectile's tracker gives up after the effect's run time limited to between 0.1 and 15 seconds. An ability effect has no run time, so the limit is 15 seconds.
+- The made-up projectile effect that `resolve_projectile_fallback` builds when a `PlayProjectile` names no effect file keeps its 1.5-second master timeout.
+- A sub-effect spawner picks the target as its anchor when the effect name contains `targetarea` or `aoe`.
+- A particle whose alpha-test curve follows its emitter's lifespan samples that curve over the longer of the emitter's group timeout and the particle file's lifespan. The client's emitter lifespan was not read.
 
 ## 5. Checks before handover
 

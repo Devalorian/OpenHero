@@ -9,7 +9,10 @@ mod attach;
 mod graph;
 mod lightning;
 mod materials;
+mod particle_sim;
+mod particle_trail;
 mod particles;
+mod place;
 mod projectors_lights;
 mod registry;
 mod script;
@@ -32,16 +35,14 @@ pub use materials::{
     ProjectorSurfaceMask, SoftParticleExt, SoftParticleMaterial, SoftParticleUniform,
     bloom_hdr_weight, pack_bloom_material_params, step_decal_shells,
 };
-pub use particles::{
-    FxBeam, FxBillboard, FxContinuousEmitter, FxNode, FxParticleBatches, FxPointLight,
-    FxSubSpawner, FxTimedMesh, FxTrail,
-};
+pub use particles::{FxBeam, FxNode, FxPointLight, FxTimedMesh};
 pub use registry::{
     ActiveShake, AttenuatedSoundEvent, FxAreaWind, FxCameraShake, FxCue, FxCues, FxSoundQueue,
     FxStops, apply_camera_shake, push_body_notes, set_ability_scripts,
 };
 pub use script::{FxScripts, step_scripts};
 pub use step::step_fx;
+pub use particle_sim::{FxParticleSystem, step_particle_systems};
 
 /// The camera the scene is drawn for: the one marked [`viewer::MainCamera`]
 /// when there is one (portraits and previews film with 3D cameras of their
@@ -59,22 +60,15 @@ pub(crate) fn view_camera<T>(cameras: impl IntoIterator<Item = (T, bool)>) -> Op
 
 // Internal cross-submodule re-exports (not part of the public crate API).
 use attach::*;
-use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_cue_effect, spawn_sub_fx_instance};
-use lightning::{spawn_lightning_node, step_lightning_node};
-use materials::{
-    BillboardMat, curve_to_four_hue_stops, curve_to_three_hue_stops, flipbook_uv,
-    particle_alpha_mode,
-};
-use particles::{
-    BatchedParticle, BatchedParticleStyle, DeathBurst, LightningCPoint, spawn_death_burst_at,
-    step_particle_batches,
-};
+use graph::{ActiveTransformer, FxEvent, spawn_cue_effect};
+use lightning::spawn_lightning_node;
+use materials::{client_hue_stops, curve_to_three_hue_stops};
 use projectors_lights::{spawn_light_node, spawn_projector_node};
 use registry::{
     CAST_COUNTER, ability_scripts,
     take_body_notes,
 };
-use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner};
+use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node};
 
 #[cfg(test)]
 mod view_camera_tests {

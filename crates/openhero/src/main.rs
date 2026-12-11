@@ -117,6 +117,7 @@ use viewer_lighting::*;
 use viewer_music::*;
 use viewer_talk::*;
 
+mod area_exits;
 mod area_stream;
 mod area_switch;
 mod armory;
@@ -373,6 +374,7 @@ fn main() {
         ),
     )
     .add_systems(Update, area_switch::cycle_for_testing)
+    .add_systems(Update, area_exits::travel_when_asked)
     .add_systems(
         AreaStartup,
         (

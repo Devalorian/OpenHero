@@ -113,6 +113,17 @@ struct Effects<'a, 'w, 's> {
     game: Option<&'a Game>,
 }
 
+/// The bone a weapon role launches from when the command names none
+/// (inferred: the weapon's muzzle or blade).
+fn weapon_bone(role: Option<fmt_swtor::gom::epp::ActorRole>) -> Option<&'static str> {
+    use fmt_swtor::gom::epp::ActorRole;
+    match role? {
+        ActorRole::CasterPrimaryMelee => Some("fx_saber"),
+        ActorRole::CasterPrimaryRanged => Some("fx_muzzle"),
+        _ => None,
+    }
+}
+
 fn log_on() -> bool {
     std::env::var("OPENHERO_FX_LOG").is_ok()
 }
@@ -361,6 +372,44 @@ fn apply(
                     fx.shake,
                     fx.game
                 );
+                // A projectile command launches a carrier that the effect
+                // rides on. Any other command's bones go into the effect's
+                // caster and target blocks, where they override the nodes'
+                // own bones.
+                let is_projectile =
+                    cmd.projectile_speed.is_some() || cmd.projectile_constant_time.is_some();
+                let to_m = swtor_world::fx::FX_TO_METRES;
+                let launch = is_projectile.then(|| super::place::LaunchOrder {
+                    name: cmd.projectile_name.clone().unwrap_or_default(),
+                    caster_bones: swtor_world::fx::bone_list(
+                        cmd.caster_bone
+                            .as_deref()
+                            .filter(|b| !b.trim().is_empty())
+                            .or_else(|| weapon_bone(cmd.fx_caster_role))
+                            .unwrap_or(""),
+                    ),
+                    target_bones: swtor_world::fx::bone_list(cmd.target_bone.as_deref().unwrap_or("")),
+                    speed: cmd.projectile_speed.unwrap_or(0.0) * to_m,
+                    constant_time: cmd.projectile_constant_time,
+                    start_offset: cmd.projectile_start_offset * to_m,
+                    near_distance: cmd.projectile_near_distance.unwrap_or(0.0) * to_m,
+                });
+                let (cb, tb) = if is_projectile {
+                    (None, None)
+                } else {
+                    (cmd.caster_bone.clone(), cmd.target_bone.clone())
+                };
+                fx.commands.queue(move |world: &mut World| {
+                    if let Some(mut inst) = world.get_mut::<FxInstance>(ent) {
+                        inst.launch = launch;
+                        if cb.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                            inst.caster_bone_override = cb;
+                        }
+                        if tb.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                            inst.target_bone_override = tb;
+                        }
+                    }
+                });
                 if let Some(h) = cmd.handle.as_deref().filter(|h| !h.is_empty()) {
                     r.handles.entry(h.to_ascii_lowercase()).or_default().push(ent);
                 }

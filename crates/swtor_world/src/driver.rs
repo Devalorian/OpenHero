@@ -87,9 +87,6 @@ pub struct ActionClip {
     /// with their lengths: the loop and end parts of an ability whose
     /// animation comes in parts, such as a saber throw.
     pub then: Vec<(String, f32)>,
-    /// A channel's clips: when the channel stops early, the parts still to
-    /// come are dropped and the last one (the end) plays at once.
-    pub channel: bool,
     /// Where in the clip it starts, in seconds. A defence that starts late
     /// skips its opening so its moment of contact still meets the blow.
     pub start: f32,
@@ -107,7 +104,6 @@ impl ActionClip {
             blend_in: None,
             blend_out: None,
             then: Vec::new(),
-            channel: false,
             start: 0.0,
         }
     }
@@ -220,8 +216,6 @@ struct Layer {
     /// get-up after a knockdown, or an ability's loop and end parts), with
     /// their lengths, in the order they play.
     then: std::collections::VecDeque<(String, f32)>,
-    /// Whether a stop skips to the last part (a channel's end).
-    channel: bool,
     /// Whether a defence may cut it off: a hit reaction, a defence or the
     /// weapon's draw. The body's own abilities may not be cut off.
     yields: bool,
@@ -240,7 +234,6 @@ impl Layer {
             leaving: None,
             holds: false,
             then: a.then.iter().cloned().collect(),
-            channel: a.channel,
             yields: false,
         }
     }
@@ -526,17 +519,6 @@ impl Driver {
                 {
                     if layer.looped {
                         layer.leave();
-                    } else if layer.channel
-                        && let Some((end, length)) = layer.then.pop_back()
-                    {
-                        // The channel broke: its end plays now.
-                        layer.then.clear();
-                        if layer.clip != end {
-                            layer.clip = end;
-                            layer.length = length.max(0.001);
-                            layer.time = 0.0;
-                            layer.blend_in = 0.0;
-                        }
                     }
                 }
             }
@@ -1391,24 +1373,6 @@ mod tests {
         assert_eq!(clip(&mut d, 0.2).as_deref(), Some("cb_saber_throw_start"));
         assert_eq!(clip(&mut d, 0.5).as_deref(), Some("cb_saber_throw_loop"));
         assert_eq!(clip(&mut d, 0.5).as_deref(), Some("cb_saber_throw_end"));
-    }
-
-    #[test]
-    fn a_broken_channel_skips_to_its_end() {
-        let s = sets();
-        let mut d = settled(Weapon::Saber, &s);
-        let mut barrage = ActionClip::once("cb_saber_blade_barrage_start_01", 0.5);
-        barrage.channel = true;
-        barrage.then = vec![
-            ("cb_saber_blade_barrage_mid_01".into(), 0.5),
-            ("cb_saber_blade_barrage_mid_01".into(), 0.5),
-            ("cb_saber_blade_barrage_end_01".into(), 0.5),
-        ];
-        d.request(Request::Action(barrage), &s, &lengths);
-        run(&mut d, 0.6, Motion::default(), &s);
-        d.request(Request::StopAction, &s, &lengths);
-        let pose = run(&mut d, 0.1, Motion::default(), &s);
-        assert_eq!(pose.upper.unwrap().clip, "cb_saber_blade_barrage_end_01");
     }
 
     #[test]
