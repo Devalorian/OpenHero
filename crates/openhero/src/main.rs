@@ -98,6 +98,8 @@ mod control;
 mod creator;
 mod cursor_art;
 #[allow(dead_code)]
+mod experience;
+mod mission_markers;
 mod portrait;
 mod spawner;
 mod story;
@@ -127,12 +129,21 @@ mod config;
 mod flash;
 mod grass;
 mod harness;
+mod hover_glow;
 mod hud_bridge;
 mod loading_screen;
+mod map_givers;
 mod perf;
 mod scene_setup;
+mod sit;
+mod target_ring;
+mod window_brand;
 #[cfg(feature = "flash_hud")]
 mod taxi;
+mod uploads;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub(crate) use area_stream::*;
 pub(crate) use armory::*;
@@ -249,9 +260,20 @@ fn main() {
     );
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    // The loading screen's workers run on the async compute pool below the
+    // frame's own threads: at the same priority they took the cores from the
+    // render and frame systems, and loading-screen frames ran 100-400 ms.
+    let task_pools = {
+        let mut options = bevy::app::TaskPoolOptions::default();
+        options.async_compute.on_thread_spawn =
+            Some(std::sync::Arc::new(tor_vfs::priority::background));
+        bevy::app::TaskPoolPlugin {
+            task_pool_options: options,
+        }
+    };
+    app.add_plugins(DefaultPlugins.set(task_pools).set(WindowPlugin {
         primary_window: Some(Window {
-            title: "OpenHero viewer".into(),
+            title: window_brand::title().into(),
             // The shape the occlusion pass judges from as well: `ASPECT`
             // says how wide over tall, so the window and the report agree.
             resolution: window_resolution.into(),
@@ -264,7 +286,9 @@ fn main() {
     }))
     .insert_resource(player_run)
     .insert_resource(display_cfg)
+    .add_plugins(window_brand::WindowBrandPlugin)
     .add_plugins(viewer::crash::DeviceLostPlugin)
+    .add_plugins(viewer::blit_warmup::BlitWarmupPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
@@ -280,6 +304,7 @@ fn main() {
     .add_plugins(viewer::glass::GlassPlugin)
     .add_plugins(viewer::ice::IcePlugin)
     .add_plugins(viewer::skydome::SkydomePlugin)
+    .add_plugins(viewer::opacity_fade::OpacityFadePlugin)
     .add_plugins(viewer::water::WaterPlugin)
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::animated_uv::AnimatedUvPlugin)
@@ -331,6 +356,8 @@ fn main() {
     .init_resource::<area_switch::AreaGeneration>()
     .init_resource::<QuestIndex>()
     .init_resource::<story::StoryIndex>()
+    .init_resource::<mission_markers::MissionMarkers>()
+    .init_resource::<map_givers::MissionGivers>()
     .init_resource::<StartupClock>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
@@ -380,14 +407,24 @@ fn main() {
             .in_set(Stage::Loading)
             .after(tick_loading_screen),
     )
+    .init_resource::<uploads::StagedUploads>()
+    .add_systems(
+        Update,
+        uploads::drain_staged
+            .in_set(Stage::Loading)
+            .after(tick_loading_screen)
+            .before(reveal_area),
+    )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (finish_catalog_build, finish_clips_build, start_arm_build, finish_arm_build).chain().in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, area_stream::start_lighting_prefetch.in_set(Stage::Loading).before(run_area_startup))
     .add_systems(Update, (start_pending_sounds, finish_sounds_build))
-    .add_systems(Update, (finish_spawner_walk, finish_look_prefetch).in_set(Stage::Loading).before(show_area))
+    .add_systems(Update, (finish_spawner_walk, finish_look_prefetch, finish_area_geometry).in_set(Stage::Loading).before(show_area))
     .add_systems(
         Update,
         (
-            (show_area, show_conversation, finish_loading_screen)
+            show_area_people.run_if(resource_exists::<AreaPeople>),
+            (show_area, show_conversation)
                 .chain()
                 .run_if(area_build_ready),
             tick_loading_screen,
@@ -423,6 +460,25 @@ fn main() {
             .after(interact)
             .in_set(Stage::Input),
     )
+    .add_systems(
+        Update,
+        mission_markers::sync_mission_markers
+            .after(story::story_shots)
+            .in_set(Stage::Input),
+    )
+    .add_systems(
+        Update,
+        map_givers::update_mission_givers
+            .after(story::story_shots)
+            .in_set(Stage::Input),
+    )
+    .add_systems(Update, mission_markers::apply_phasing.after(sync))
+    .add_systems(Update, mission_markers::arrive_on_pages.after(sync))
+    .add_systems(
+        PostUpdate,
+        mission_markers::face_mission_markers
+            .after(bevy::transform::TransformSystems::Propagate),
+    )
     .add_systems(Update, sync.in_set(Stage::World))
     .add_systems(
         Update,
@@ -441,12 +497,17 @@ fn main() {
             stream_area_npcs,
             assign_npc_room_lighting,
             track_npc_rooms.after(assign_npc_room_lighting),
+            armory::wake_mission_targets,
             armory::arm_area_enemies,
+            combat_input::mission_objects_usable,
+            combat_input::hide_destroyed,
         )
             .after(sync)
             .in_set(Stage::World),
     )
     .add_systems(Last, log_hitches.run_if(viewer_bodies::hitch_log))
+    .add_systems(Last, perf::record_frame_times.run_if(perf::frame_log_path_set))
+    .add_systems(Last, perf::log_shadow_casters.run_if(fps_log_enabled))
     .add_systems(First, stage_mark_start.run_if(fps_log_enabled))
     .add_systems(
         Update,
@@ -524,6 +585,13 @@ fn main() {
     )
     .add_systems(
         Update,
+        (experience::load_toon_progress, follow_player_level)
+            .chain()
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
         swap_player_model
             .run_if(resource_exists::<PlayerModelRequest>)
             .in_set(Stage::World)
@@ -544,6 +612,9 @@ fn main() {
             .before(sync),
     )
     .add_systems(Startup, cursor_art::setup)
+    .add_plugins(hover_glow::HoverGlowPlugin)
+    .add_plugins(target_ring::TargetRingPlugin)
+    .add_systems(Update, sit::sit.after(read_input).before(sync))
     .add_systems(
         Update,
         handle_open_picker
@@ -585,6 +656,7 @@ fn main() {
                 .in_set(Stage::Hud),
         )
         .add_systems(Update, ccs::film.before(sync))
+        .add_systems(Update, ccs::wheel)
         .add_systems(Update, ccs::preview.before(sync))
         .add_systems(Update, ccs::crawl)
         .add_systems(Update, ccs::scene_tint)

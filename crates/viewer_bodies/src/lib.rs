@@ -33,6 +33,13 @@ use viewer::*;
 /// character creator.
 pub const CREATED_LABEL: &str = "Your character";
 
+/// The longest step a cutscene takes in one frame, in seconds. The
+/// timeline and the actors' cutscene clips both step by it, so a long
+/// frame (an NPC dressed mid-scene) leaves them together: with the clips on
+/// the whole frame and the timeline on this, the Knight's arriving dropship
+/// ran ahead of its camera shots and was out of frame when they cut to it.
+pub const CUTSCENE_MAX_STEP: f32 = 0.1;
+
 /// Adds the resources the body systems read and write, and the systems.
 pub struct BodiesPlugin;
 
@@ -1343,8 +1350,8 @@ impl AreaLook {
     /// [`prefetch_look_materials`] can read before the look is built. A
     /// material's groups can wear different maps (a head's eyes are its
     /// second group), so each group's choice is named.
-    pub fn material_jobs(&self) -> Vec<(String, Option<viewer::materials::Dye>)> {
-        let mut jobs: Vec<(String, Option<viewer::materials::Dye>)> = Vec::new();
+    pub fn material_jobs(&self) -> Vec<MaterialJob> {
+        let mut jobs: Vec<MaterialJob> = Vec::new();
         for part in &self.outfit.parts {
             let is_hair_slot = part.slot == "hair"
                 || (part.slot == "facehair"
@@ -1361,6 +1368,11 @@ impl AreaLook {
                 self.dyes.get(&part.slot).copied()
             };
             let eye_dye = self.dyes.get("eyes").copied();
+            // The hair dye a hair slot's pieces are dressed with, as
+            // `outfit_assets` asks for them.
+            let hair = is_hair_slot
+                .then(|| self.dyes.get("hair").copied())
+                .flatten();
             for group in [None, Some(0), Some(1), Some(2), Some(3)] {
                 let Some(path) = viewer::appearance::chosen_material(
                     group,
@@ -1374,17 +1386,20 @@ impl AreaLook {
                 } else {
                     part_dye
                 };
-                if !jobs.iter().any(|(other, had)| other == path && *had == dye) {
-                    jobs.push((path.to_string(), dye));
+                if !jobs
+                    .iter()
+                    .any(|(other, had, had_hair)| other == path && *had == dye && *had_hair == hair)
+                {
+                    jobs.push((path.to_string(), dye, hair));
                 }
             }
         }
         for path in &self.weapon_materials {
             if !jobs
                 .iter()
-                .any(|(other, had)| other == path && had.is_none())
+                .any(|(other, had, hair)| other == path && had.is_none() && hair.is_none())
             {
-                jobs.push((path.clone(), None));
+                jobs.push((path.clone(), None, None));
             }
         }
         jobs
@@ -1527,7 +1542,7 @@ pub fn read_area_look(
 /// look is eight parts.
 pub fn prefetch_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
     library: &mut viewer::materials::Library,
 ) -> usize {
     let mut read = 0;
@@ -1538,12 +1553,20 @@ pub fn prefetch_look_materials(
     read
 }
 
+/// A material a look's dressing will ask for: its install path, the dye
+/// over it, and the hair dye a hair slot's pieces wear.
+pub type MaterialJob = (
+    String,
+    Option<viewer::materials::Dye>,
+    Option<viewer::materials::Dye>,
+);
+
 /// The decoding half of [`prefetch_look_materials`]: each worker thread's
 /// library of decoded maps and how many it read, for a library to absorb.
 /// No Bevy assets are touched, so it can run off the main thread.
 pub fn decode_look_materials(
     install: &tor_vfs::Install,
-    jobs: &[(String, Option<viewer::materials::Dye>)],
+    jobs: &[MaterialJob],
 ) -> Vec<(swtor_world::materials::Library, usize)> {
     if jobs.is_empty() {
         return Vec::new();
@@ -1553,26 +1576,29 @@ pub fn decode_look_materials(
         .unwrap_or(4)
         .min(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
+                tor_vfs::priority::inherit(prio);
                 let mut mine = swtor_world::materials::Library::with_budget(
                     viewer::materials::TEXEL_BUDGET * 4,
                 );
                 let mut read = 0;
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((path, dye)) = jobs.get(i) else {
+                    let Some((path, dye, hair)) = jobs.get(i) else {
                         break;
                     };
                     if mine
-                        .capped_maps_dyed(
+                        .capped_maps_dyed_hair(
                             install,
                             path,
                             viewer::materials::HEAD_MAX_SIDE,
                             swtor_world::materials::Maps::All,
                             *dye,
+                            *hair,
                         )
                         .is_some()
                     {
@@ -1887,21 +1913,243 @@ pub fn body_set(
     clip_names: &mut Option<String>,
     body_type: &str,
 ) -> Option<std::sync::Arc<AnimationSet>> {
+    let _ = clip_names;
     sets.entry(body_type.to_string())
-        .or_insert_with(|| {
-            // The clip names come from the install's own animation lists,
-            // read the first time a body type is needed.
-            let names =
-                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
-            match body_type_set(install, names, body_type) {
-                Ok(set) => Some(std::sync::Arc::new(set)),
-                Err(e) => {
-                    game.log.push(format!("look: body type {body_type}: {e}"));
-                    None
-                }
+        .or_insert_with(|| match cached_body_set(install, body_type) {
+            Ok(set) => Some(set),
+            Err(e) => {
+                game.log.push(format!("look: body type {body_type}: {e}"));
+                None
             }
         })
         .clone()
+}
+
+/// The install's clip names ([`swtor_world::clips::game_clip_names`]): a
+/// walk of the whole archive index, done once for the run.
+pub fn cached_clip_names(install: &tor_vfs::Install) -> &'static str {
+    static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| swtor_world::clips::game_clip_names(install))
+}
+
+/// One body type's animation set ([`body_type_set`]), built once for the
+/// run and shared by every area after it: the set only depends on the
+/// install. A loading screen's worker can build it ahead
+/// ([`prefetch_body_sets`]); a caller that asks while that build runs waits
+/// for it rather than building it again.
+pub fn cached_body_set(
+    install: &tor_vfs::Install,
+    body_type: &str,
+) -> Result<std::sync::Arc<AnimationSet>, String> {
+    type Slot = std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<AnimationSet>, String>>>;
+    static SETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Slot>>> =
+        std::sync::LazyLock::new(Default::default);
+    let slot = SETS
+        .lock()
+        .map(|mut sets| sets.entry(body_type.to_string()).or_default().clone())
+        .map_err(|_| "body set cache poisoned".to_string())?;
+    slot.get_or_init(|| {
+        body_type_set(install, cached_clip_names(install), body_type).map(std::sync::Arc::new)
+    })
+    .clone()
+}
+
+/// Builds the animation sets of `body_types` into the run's cache, one
+/// worker each, so a loading screen pays for them instead of the frame that
+/// dresses the first character of each body type.
+pub fn prefetch_body_sets(install: std::sync::Arc<tor_vfs::Install>, body_types: Vec<String>) {
+    let pool = bevy::tasks::AsyncComputeTaskPool::get();
+    for body_type in body_types {
+        let install = install.clone();
+        BODY_SETS_BUILDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pool.spawn(async move {
+            let _ = cached_body_set(&install, &body_type);
+            BODY_SETS_BUILDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+    }
+}
+
+/// How many [`prefetch_body_sets`] builds are still running.
+static BODY_SETS_BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether animation sets a loading screen asked for are still being built,
+/// so it can keep showing until they are.
+pub fn body_sets_building() -> bool {
+    BODY_SETS_BUILDING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// The body type of the look the player wears when it is the saved
+/// character (`character.look`); `None` for any other player choice.
+/// The saved character's look, read off the main thread with the colours
+/// [`dress_unit`] dresses it in, so a worker can decode its materials and
+/// paint its skin before the arrival asks for them.
+pub fn saved_player_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<AreaLook> {
+    let path = character_file().filter(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let appearance = fmt_swtor::appearance::parse(&text)
+        .ok()?
+        .appearance()
+        .ok()?;
+    Some(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: vec![],
+        weapons: Default::default(),
+        outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
+    })
+}
+
+/// A look's materials decoded, skins painted and images built on a worker:
+/// what [`dress_env_player`] takes before it dresses the player.
+#[derive(Default)]
+pub struct PlayerPrefetch {
+    pub libraries: Vec<swtor_world::materials::Library>,
+    pub images: Vec<((usize, bool), Image)>,
+    pub skins: Vec<viewer::materials::PreparedSkin>,
+}
+
+/// [`PlayerPrefetch`] for the saved character, on the calling (worker)
+/// thread; `None` without a saved character.
+pub fn prefetch_saved_player(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<PlayerPrefetch> {
+    let look = saved_player_look(install, catalog)?;
+    let libraries: Vec<_> = decode_look_materials(install, &look.material_jobs())
+        .into_iter()
+        .map(|(lib, _)| lib)
+        .collect();
+    let maps: Vec<_> = libraries.iter().flat_map(|lib| lib.maps()).collect();
+    Some(PlayerPrefetch {
+        images: viewer::materials::prebuild_images(&maps),
+        skins: prepare_look_skins(install, &look),
+        libraries,
+    })
+}
+
+pub fn saved_player_body_type(install: &tor_vfs::Install) -> Option<String> {
+    let path = character_file().filter(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let appearance = fmt_swtor::appearance::parse(&text)
+        .ok()?
+        .appearance()
+        .ok()?;
+    Some(viewer::appearance::outfit_for_appearance(install, &appearance).body_type)
+}
+
+/// A cutscene-only cast member's look, read from its record the way
+/// [`dress_cutscene_actor`] reads it.
+fn record_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    record_fqn: &str,
+) -> Option<AreaLook> {
+    let appearance =
+        viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
+    Some(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
+        dyes: viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        weapon_materials: vec![],
+        weapons: Default::default(),
+        outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+        scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
+    })
+}
+
+/// Cutscene-only cast looks made ahead, by lower-case record name.
+static CAST_PREFETCH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PlayerPrefetch>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many [`prefetch_cast_looks`] workers are still running.
+static CAST_PREFETCH_RUNNING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes the looks of cast members a conversation will dress on its own
+/// (a holocall's caller, whose body stands elsewhere in the area) on a
+/// worker: materials decoded, skins painted, images built and the body
+/// type's animation set read, so [`dress_cutscene_actor`] only adds the
+/// Bevy assets. The opening scene's frame paid ~1.3 s for this.
+///
+/// `records` are the conversation's cast and `speakers` its speakers' ids
+/// (named on the worker); a record whose short name one of `skip` contains
+/// (an NPC standing near, a body already dressed) is left out, as the
+/// conversation will not dress it.
+pub fn prefetch_cast_looks(
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<viewer::talk::PrototypeCatalog>,
+    mut records: Vec<String>,
+    speakers: Vec<u64>,
+    skip: Vec<String>,
+) {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    CAST_PREFETCH_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    bevy::tasks::AsyncComputeTaskPool::get()
+        .spawn(async move {
+            if !speakers.is_empty() {
+                records.extend(catalog.objects(&install, &speakers).names.into_values());
+            }
+            records.retain(|fqn| {
+                let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
+                fqn.starts_with("npc.")
+                    && !fqn.contains(".utility.")
+                    && !short.is_empty()
+                    && !skip.iter().any(|s| s.contains(&short))
+            });
+            records.sort_by_key(|r| r.to_ascii_lowercase());
+            records.dedup_by_key(|r| r.to_ascii_lowercase());
+            for record in records {
+                let key = record.to_ascii_lowercase();
+                if CAST_PREFETCH
+                    .lock()
+                    .is_ok_and(|ready| ready.contains_key(&key))
+                {
+                    continue;
+                }
+                let Some(look) = record_look(&install, &catalog, &record) else {
+                    continue;
+                };
+                let _ = cached_body_set(&install, &look.outfit.body_type);
+                let libraries: Vec<_> = decode_look_materials(&install, &look.material_jobs())
+                    .into_iter()
+                    .map(|(lib, _)| lib)
+                    .collect();
+                let maps: Vec<_> = libraries.iter().flat_map(|lib| lib.maps()).collect();
+                let made = PlayerPrefetch {
+                    images: viewer::materials::prebuild_images(&maps),
+                    skins: prepare_look_skins(&install, &look),
+                    libraries,
+                };
+                if let Ok(mut ready) = CAST_PREFETCH.lock() {
+                    ready.insert(key, made);
+                }
+                bevy::log::info!("cutscene cast: {record}'s look made ahead");
+            }
+            CAST_PREFETCH_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+}
+
+/// Whether cast looks asked for by [`prefetch_cast_looks`] are still being
+/// made.
+pub fn cast_looks_building() -> bool {
+    CAST_PREFETCH_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// The player wears `name`'s whole look, skinned to its body type and
@@ -1968,6 +2216,35 @@ pub fn pick_player(list: &str, saved: Option<std::path::PathBuf>) -> String {
     DEFAULT_PLAYER_MODEL.to_string()
 }
 
+/// Whether the character played is a woman, from its saved look's body
+/// (`body bfa`): the run's `OPENHERO_PLAYER` look, else the creator's
+/// `character.look`. `None` when the player is not a saved look (a test
+/// model). Conversations pick the player's voice and gender-gated lines
+/// by it, as the game picks them by the character's body type.
+pub fn player_look_female() -> Option<bool> {
+    let list = viewer::run_env::var("OPENHERO_PLAYER").unwrap_or_else(|_| "character".into());
+    let name = pick_player(&list, character_file());
+    let path = name.strip_prefix(LOOK_PREFIX)?;
+    look_is_female(&std::fs::read_to_string(path).ok()?)
+}
+
+/// A look file's body line (`body bfa`) read as female or not.
+pub fn look_is_female(text: &str) -> Option<bool> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("body "))
+        .map(|b| b.trim().starts_with("bf"))
+}
+
+#[cfg(test)]
+mod look_gender_tests {
+    #[test]
+    fn a_look_s_body_line_gives_its_gender() {
+        assert_eq!(super::look_is_female("key player\nbody bfa\n"), Some(true));
+        assert_eq!(super::look_is_female("body bmn"), Some(false));
+        assert_eq!(super::look_is_female("key player"), None);
+    }
+}
+
 /// What a player record name starts with when it names a saved look file
 /// rather than a record in the install.
 pub const LOOK_PREFIX: &str = "look:";
@@ -2031,6 +2308,16 @@ pub fn dress_cutscene_actor(
     record_fqn: &str,
     at: Vec3,
 ) -> Option<Entity> {
+    let mut step = DressSteps::new(record_fqn);
+    // Its maps, skins and images, when a worker made them ahead.
+    let prefetched = CAST_PREFETCH
+        .lock()
+        .ok()
+        .and_then(|mut ready| ready.remove(&record_fqn.to_ascii_lowercase()));
+    if let Some(prefetched) = prefetched {
+        library.absorb_with_images(prefetched.libraries, prefetched.images);
+        library.add_prepared(prefetched.skins);
+    }
     let appearance =
         viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
@@ -2038,7 +2325,9 @@ pub fn dress_cutscene_actor(
     let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
     let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
+    step.mark("outfit, skin, dyes, face");
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
+    step.mark("body set");
     let assets = outfit_assets(
         install,
         &outfit,
@@ -2052,6 +2341,7 @@ pub fn dress_cutscene_actor(
         materials,
         images,
     );
+    step.mark("outfit assets");
     if assets.parts.is_empty() {
         return None;
     }
@@ -2102,6 +2392,7 @@ pub fn dress_unit(
         println!("{line}");
         game.log.push(line);
     };
+    let mut step = DressSteps::new(&who);
     let appearance = appearance.clone();
     let mut outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     outfit.player = id == PLAYER;
@@ -2109,7 +2400,9 @@ pub fn dress_unit(
     let skin_palette = viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance);
     let dyes = viewer::appearance::look_dyes_with_catalog(install, catalog, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
+    step.mark("outfit, skin, dyes, face");
     let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
+    step.mark("body set");
     let mut assets = outfit_assets(
         install,
         &outfit,
@@ -2123,6 +2416,7 @@ pub fn dress_unit(
         materials,
         images,
     );
+    step.mark("outfit assets");
     // The player carries the loadout's weapon, not the worn record's.
     let weapon_record = match (&game.player_weapons, id == PLAYER) {
         (Some(record), true) => record.clone(),
@@ -2257,6 +2551,7 @@ pub fn dress_unit(
             Tint(paint, colour),
         ))
         .id();
+    step.mark("weapon");
     if !assets.cloth_inverse_binds.is_empty() {
         say(
             game,
@@ -2274,6 +2569,7 @@ pub fn dress_unit(
         false,
         (outfit.body_type.as_str(), None),
     );
+    step.mark("attach");
     say(
         game,
         format!(
@@ -2300,6 +2596,31 @@ pub fn dress_unit(
     Some(root)
 }
 
+/// With `OPENHERO_HITCHES=1`, the steps of dressing one unit that took over
+/// 20 ms, so a slow area load names the part of a look that costs it.
+struct DressSteps<'a> {
+    who: &'a str,
+    last: std::time::Instant,
+}
+
+impl<'a> DressSteps<'a> {
+    fn new(who: &'a str) -> Self {
+        DressSteps {
+            who,
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn mark(&mut self, what: &str) {
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        if ms > 20.0 && hitch_log() {
+            eprintln!("slow: dressing {}: {what} took {ms:.0} ms", self.who);
+        }
+        self.last = now;
+    }
+}
+
 /// Builds the player named by `OPENHERO_PLAYER`, when one is set, and lists
 /// the models the options screen can build later. Nothing else is decoded
 /// here, so an area load costs what it did before the menu rows existed. The
@@ -2316,6 +2637,7 @@ pub fn dress_env_player(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
+    prefetched: Option<PlayerPrefetch>,
 ) -> viewer::materials::Library {
     let from_env = match viewer::run_env::var("OPENHERO_PLAYER") {
         Ok(name) => {
@@ -2360,6 +2682,13 @@ pub fn dress_env_player(
     }
     let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
     library.track_upscale = true;
+    // The saved character's maps, skins and images, made on the loading
+    // screen's worker: dressing the player took about a second of the
+    // arrival's frame otherwise.
+    if let Some(prefetched) = prefetched {
+        library.absorb_with_images(prefetched.libraries, prefetched.images);
+        library.add_prepared(prefetched.skins);
+    }
     let mut active = None;
     if let Some(name) = &from_env
         && let Some(entity) = dress_player(
@@ -3220,12 +3549,17 @@ pub fn bind_skins(
     for body in &bodies {
         let handle = bindposes.add(body.inverse_bind.clone());
         for piece in &body.pieces {
-            commands
-                .entity(*piece)
-                .insert(bevy::mesh::skinning::SkinnedMesh {
+            // The culling box is worked out each frame from where the joints
+            // are, not left where the piece was placed: a body a clip moves
+            // (a cutscene's actor walking to a mark, a close-up of one who
+            // turned) was culled while in plain view.
+            commands.entity(*piece).insert((
+                bevy::mesh::skinning::SkinnedMesh {
                     inverse_bindposes: handle.clone(),
                     joints: body.joints.clone(),
-                });
+                },
+                bevy::camera::visibility::DynamicSkinnedMeshBounds,
+            ));
         }
     }
 }
@@ -3300,9 +3634,57 @@ pub fn lip_sync(
         };
         (entity, body.body_type.clone(), "player".to_string(), female)
     } else {
-        let found = cutscene
-            .primary_npc
-            .and_then(|e| bodies.get(e).ok())
+        // In a scene with several NPCs the line is said by the node's own
+        // speaker, which need not be the conversation's NPC. Read from the
+        // node itself: the director may not have entered it yet this frame,
+        // and its speaker would still be the last line's.
+        let speaker = node
+            .speaker
+            .and_then(|id| t.director.as_ref().and_then(|d| d.named_target(id)));
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let cast_body = match &speaker {
+            Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) => {
+                let short = norm(fqn.rsplit('.').next().unwrap_or(fqn));
+                // The body of exactly that name first, as the scene places
+                // it (`corso_riggs`, not `corso_riggs_nc` elsewhere).
+                let named = |exact: bool| {
+                    bodies.iter().find(|(_, body, _, vis)| {
+                        !matches!(**vis, Visibility::Hidden)
+                            && body.spawner.as_deref().is_some_and(|s| {
+                                let s = norm(s);
+                                if exact { s == short } else { s.contains(&short) }
+                            })
+                    })
+                };
+                (!short.is_empty())
+                    .then(|| named(true).or_else(|| named(false)))
+                    .flatten()
+                    .or_else(|| {
+                        cutscene
+                            .spawned_cast
+                            .iter()
+                            .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
+                            .and_then(|(_, e)| bodies.get(*e).ok())
+                    })
+            }
+            _ => None,
+        };
+        // Another cast member's line is never put on the conversation's
+        // NPC (Corso Riggs's lines on Skavak): with no body for that
+        // speaker, no face moves.
+        if cast_body.is_none()
+            && let Some(swtor_world::cutscene::ActorTarget::CastNpc(fqn)) = &speaker
+        {
+            println!("face: no body for {fqn} (node {node_id})");
+            return;
+        }
+        let found = cast_body
+            .or_else(|| cutscene.primary_npc.and_then(|e| bodies.get(e).ok()))
             .or_else(|| {
                 let npc = t.npc.as_deref()?;
                 let resolved = aliases
@@ -3668,7 +4050,18 @@ pub fn attach_drivers(
     if *DRIVER_OFF.get_or_init(|| std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0")) {
         return;
     }
-    for (entity, body, sim) in &bodies {
+    // An area's arrival brings every body at once, and the first body of a
+    // type reads its clips: 1.2 s in one frame on Tython. The bodies are
+    // given drivers over several frames instead, the player first, stopping
+    // once a frame has spent its share.
+    const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    let started = std::time::Instant::now();
+    let mut order: Vec<_> = bodies.iter().collect();
+    order.sort_by_key(|(_, _, sim)| sim.0 != PLAYER);
+    for (entity, body, sim) in order {
+        if started.elapsed() > FRAME_BUDGET {
+            break;
+        }
         // Humanoid folders end in `new` (`bfnnew`). A creature's or droid's
         // folder names its combat clips `cb_ready_<n>` and `cb_attack_<n>`,
         // and it fights with no weapon. Other bodies (the protocol droid,
@@ -4420,8 +4813,9 @@ pub fn animate_skinned_bodies(
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }
-        // Step any active cutscene posture, outgoing crossfade, and gesture.
-        body.cutscene_anim.step(dt);
+        // Step any active cutscene posture, outgoing crossfade, and gesture,
+        // on the cutscene timeline's own clock.
+        body.cutscene_anim.step(dt.min(CUTSCENE_MAX_STEP));
         let weights = body.weights;
         let speaks = keys.is_some()
             && match speaker {
@@ -4642,7 +5036,9 @@ pub fn animate_skinned_bodies(
         if !body.cloth.is_empty() {
             // The options screen's setting, which `OPENHERO_CLOTH_PHYSICS=0`
             // sets for one run.
-            let cloth_physics = game.menu.gameplay.cloth_physics;
+            // A scene can hold cloth still (`Set Global Cloth Simulation
+            // OFF`) on top of the player's own setting.
+            let cloth_physics = game.menu.gameplay.cloth_physics && !cutscene.cloth_off;
             let dt = time.delta_secs();
             let world_rot = swtor_world::cloth::Quat::from_xyzw(
                 transform.rotation.x,
@@ -5560,7 +5956,12 @@ pub fn load_gesture_clip(
     if let Some(hit) = cache.clips.get(&key) {
         return hit.clone();
     }
-    let names_list = clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+    // The run's one clip list ([`cached_clip_names`]): a caller with no list
+    // of its own (the dialogue idle's, every conversation) walked the archive
+    // index for one, ~0.7 s on the frame a scene opened.
+    let _ = clip_names;
+    let names_list = cached_clip_names(install);
+
     let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
     let mut loaded = None;
     // The folder's own clip library holds clips the lists leave out, such

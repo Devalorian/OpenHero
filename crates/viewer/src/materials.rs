@@ -196,6 +196,7 @@ pub struct Library {
     glass_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     ice_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     skydome_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
+    opacity_fades: HashMap<AssetId<StandardMaterial>, [f32; 4]>,
     images: HashMap<(usize, bool), Handle<Image>>,
     gpu_images: HashMap<(usize, bool), Handle<Image>>,
     /// A head's normal map with a face's scar worked in, by the normal map
@@ -230,6 +231,7 @@ impl Default for Library {
             glass_materials: std::collections::HashSet::new(),
             ice_materials: std::collections::HashSet::new(),
             skydome_materials: std::collections::HashSet::new(),
+            opacity_fades: HashMap::new(),
             images: HashMap::new(),
             gpu_images: HashMap::new(),
             scarred: HashMap::new(),
@@ -797,7 +799,10 @@ impl Library {
                     .wrinkle_mask
                     .as_ref()
                     .map(|m| self.image(m, images, true, None));
-                let gloss_map = if let Some(pal) = skin_palette
+                let gloss_map = if let Some(gloss) = prepared.as_mut().and_then(|p| p.gloss.take()) {
+                    // Recoloured on the worker that painted the skin.
+                    Some(add_image(gloss, images, None))
+                } else if let Some(pal) = skin_palette
                     && let Some(tinted_gloss) = resolved.skin_gloss_palette(pal)
                 {
                     Some(into_image_with_policy(
@@ -993,6 +998,8 @@ impl Library {
                 || resolved.skydome
             {
                 self.skydome_materials.insert(handle.id());
+            } else if let Some(fade) = resolved.opacity_fade {
+                self.opacity_fades.insert(handle.id(), fade);
             }
             // World shaders (`Uber`, glass, ice and the rest) read the raw
             // `_s` gloss map: colour in RGB and the specular exponent in
@@ -1136,6 +1143,12 @@ impl Library {
         self.ice_materials.contains(&material.id())
     }
 
+    /// The distance fade of a material built from an `OpacityFade` `.mat`:
+    /// (min distance, max distance, opacity at the min, opacity at the max).
+    pub fn opacity_fade(&self, material: &Handle<StandardMaterial>) -> Option<[f32; 4]> {
+        self.opacity_fades.get(&material.id()).copied()
+    }
+
     /// Whether `material` was built from a `Skydome` `.mat`.
     pub fn is_skydome(&self, material: &Handle<StandardMaterial>) -> bool {
         self.skydome_materials.contains(&material.id())
@@ -1254,6 +1267,9 @@ pub struct PreparedSkin {
     key: String,
     base: Option<Image>,
     scarred: Option<Image>,
+    /// A `SkinB` head's gloss map recoloured with its skin palette (about
+    /// 100 ms a head on the main thread otherwise).
+    gloss: Option<Image>,
 }
 
 /// What [`Library::at_dressed`] paints for `path` in `dress`, done with a
@@ -1320,10 +1336,16 @@ pub fn prepare_skin(
             .map(|scar| swtor_world::materials::scarred_normal(normal, &scar)),
         _ => None,
     };
+    let gloss = dress
+        .skin_palette
+        .filter(|_| is_skin)
+        .and_then(|pal| resolved.skin_gloss_palette(pal))
+        .map(|d| build_image_with_policy(&d, true, MipPolicy::LinearData));
     Some(PreparedSkin {
         key: material_key(path, max_side, &dress),
         base: base.map(|d| build_image_with_policy(&d, true, MipPolicy::CharacterColor)),
         scarred: scarred.map(|d| build_image_with_policy(&d, true, MipPolicy::Normal)),
+        gloss,
     })
 }
 

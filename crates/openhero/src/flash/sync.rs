@@ -67,33 +67,38 @@ pub(super) fn send(
                     Value::String(text.clone()),
                 ],
             );
-            if text.ends_with(" was defeated.") && !text.starts_with("You ") {
-                overlay.player_xp += 150;
-                let needed = overlay.player_level * 1000;
-                if overlay.player_xp >= needed {
-                    overlay.player_xp -= needed;
-                    overlay.player_level += 1;
-                    overlay.thread.invoke_function(
-                        "setPlayerLevel",
-                        vec![Value::Number(f64::from(overlay.player_level))],
-                    );
-                    overlay.thread.invoke(
-                        "setCharacterLevel",
-                        vec![
-                            Value::Number(PLAYER_ID),
-                            Value::Number(f64::from(overlay.player_level)),
-                        ],
-                    );
-                }
-                overlay.thread.invoke_function(
-                    "setPlayerXp",
-                    vec![Value::Number(f64::from(overlay.player_xp))],
-                );
-                overlay.thread.invoke_function(
-                    "setPlayerXpNeeded",
-                    vec![Value::Number(f64::from(overlay.player_level * 1000))],
+        }
+    }
+    // The experience bar and level are the played character's
+    // (`crate::experience`): sent whenever they change, after the HUD has
+    // its player.
+    if let Some(g) = game.as_deref()
+        && overlay.sent.player.is_some()
+    {
+        let level = u32::from(g.player_level.max(1));
+        if overlay.player_level != level
+            || overlay.player_xp != g.player_xp
+            || overlay.player_xp_needed != g.player_xp_needed
+        {
+            if overlay.player_level != level {
+                overlay
+                    .thread
+                    .invoke_function("setPlayerLevel", vec![Value::Number(f64::from(level))]);
+                overlay.thread.invoke(
+                    "setCharacterLevel",
+                    vec![Value::Number(PLAYER_ID), Value::Number(f64::from(level))],
                 );
             }
+            overlay.thread.invoke_function(
+                "setPlayerXpNeeded",
+                vec![Value::Number(f64::from(g.player_xp_needed))],
+            );
+            overlay
+                .thread
+                .invoke_function("setPlayerXp", vec![Value::Number(f64::from(g.player_xp))]);
+            overlay.player_level = level;
+            overlay.player_xp = g.player_xp;
+            overlay.player_xp_needed = g.player_xp_needed;
         }
     }
     if *feed == overlay.sent {
@@ -142,7 +147,7 @@ pub(super) fn send(
             );
             thread.invoke_function(
                 "setPlayerXpNeeded",
-                vec![Value::Number(f64::from(overlay.player_level * 1000))],
+                vec![Value::Number(f64::from(overlay.player_xp_needed))],
             );
             thread.invoke_function("setPlayerRestXp", vec![Value::Number(0.0)]);
         }
@@ -157,6 +162,12 @@ pub(super) fn send(
     match (&feed.target, &before.target) {
         (Some(target), old) => {
             let changed_target = old.as_ref().is_none_or(|o| o.sim_id != target.sim_id);
+            // The frame colours the target's level by how far it is from the
+            // player's, read when the level arrives: set it first.
+            if changed_target || old.as_ref().is_some_and(|o| o.level != target.level) {
+                let player_level = feed.player.as_ref().map_or(1, |p| p.level);
+                thread.set_target_level_gap(Some(target.level as i32 - player_level as i32));
+            }
             if changed_target {
                 thread.invoke("onChangedTargetId", vec![Value::Number(target_id(target))]);
             }
@@ -170,7 +181,10 @@ pub(super) fn send(
                 thread.invoke("onChangedTargetRange", vec![Value::Number(d)]);
             }
         }
-        (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
+        (None, Some(_)) => {
+            thread.set_target_level_gap(None);
+            thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]);
+        }
         (None, None) => {}
     }
     match (&feed.target_of_target, &before.target_of_target) {
@@ -249,8 +263,37 @@ pub(super) fn send(
             None => thread.set_gcd(None),
         }
     }
+    if feed.procs != before.procs {
+        send_procs(thread, &feed.procs, &before.procs);
+    }
     // Field by field, so the strings `sent` already holds are reused.
     overlay.sent.copy_from(&feed);
+}
+
+/// The bar's proc glows (`as.EffectProcs`): each call takes groups of an
+/// effect's number, how many abilities it lights, and their numbers. The
+/// ones that went out first, then the ones that came on.
+fn send_procs(thread: &HudThread, now: &[(u32, u32)], old: &[(u32, u32)]) {
+    let groups = |pairs: Vec<(u32, u32)>| {
+        let mut out: Vec<Value> = vec![];
+        let mut effects: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+        effects.dedup();
+        for e in effects {
+            let abilities: Vec<u32> = pairs.iter().filter(|p| p.0 == e).map(|p| p.1).collect();
+            out.push(Value::Number(f64::from(e)));
+            out.push(Value::Number(abilities.len() as f64));
+            out.extend(abilities.into_iter().map(|a| Value::Number(f64::from(a))));
+        }
+        out
+    };
+    let gone: Vec<(u32, u32)> = old.iter().filter(|p| !now.contains(p)).copied().collect();
+    let new: Vec<(u32, u32)> = now.iter().filter(|p| !old.contains(p)).copied().collect();
+    if !gone.is_empty() {
+        thread.invoke("setEffectProcVisualsInactive", groups(gone));
+    }
+    if !new.is_empty() {
+        thread.invoke("setEffectProcVisualsActive", groups(new));
+    }
 }
 
 fn send_bar(thread: &HudThread, bar: &[Slot], old: &[Slot]) {
@@ -348,6 +391,9 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
     if old.is_none_or(|o| o.npc != unit.npc) {
         thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);
     }
+    if old.is_none_or(|o| o.toughness != unit.toughness) {
+        thread.invoke("setCharacterToughness", vec![n(id), n(unit.toughness)]);
+    }
     for (event, get) in [
         (
             "setCharacterLevel",
@@ -416,7 +462,7 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
                 n(SLOT_EFFECT),
                 n(f64::from(eff.id)),
                 n(duration_s),
-                n(f64::from(eff.stacks.max(1))),
+                n(f64::from(eff.quantity)),
                 Value::Bool(false),
                 n(id),
                 n(caster_id),
@@ -439,8 +485,16 @@ pub(super) fn sync_nameplates(
     mut overlay: ResMut<Overlay>,
     game: Res<crate::Game>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    // The player's view: portraits film with cameras of their own.
+    cameras: Query<(&Camera, &GlobalTransform), With<viewer::MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    walk: Option<Res<viewer::Walk>>,
+    bodies: Query<(
+        &viewer_bodies::SkinnedBody,
+        &GlobalTransform,
+        &InheritedVisibility,
+    )>,
+    units: Query<(&viewer_bodies::Body, &InheritedVisibility)>,
 ) {
     if !overlay.shown {
         return;
@@ -470,23 +524,54 @@ pub(super) fn sync_nameplates(
     let cam_pos = cam_gt.translation();
     let selected_id = game.world.unit(crate::PLAYER).and_then(|me| me.target);
     let max_dist = overlay.thread.nameplate_max_distance();
+    // A nameplate shows only while its character can be seen: none through
+    // a wall or the ground.
+    let seen = |head: Vec3| {
+        walk.as_deref().is_none_or(|w| {
+            let v = |p: Vec3| fmt_swtor::math::V3::new(p.x, p.y, p.z);
+            !w.collision.segment_blocked(v(cam_pos), v(head))
+        })
+    };
+    // Where a plate goes on screen, and whether it shows: behind the camera
+    // or a wall it is kept but hidden, so it is not made again each time it
+    // comes back into view.
+    let placed = |head: Vec3| match camera.world_to_viewport(cam_gt, head) {
+        Ok(at) if seen(head) => (at, true),
+        Ok(at) => (at, false),
+        Err(_) => (Vec2::ZERO, false),
+    };
+    // Where each dressed area NPC stands, by its spawner name.
+    let standing: std::collections::HashMap<&str, (Vec3, f32)> = bodies
+        .iter()
+        .filter(|(_, _, shown)| shown.get())
+        .filter_map(|(skinned, at, _)| {
+            let (scale, _, feet) = at.to_scale_rotation_translation();
+            Some((skinned.spawner.as_deref()?, (feet, scale.y)))
+        })
+        .collect();
+    // The sim's units that have a body on show (the practice droids are
+    // units with none in most areas).
+    let embodied: std::collections::HashSet<play::EntityId> = units
+        .iter()
+        .filter(|(_, shown)| shown.get())
+        .map(|(body, _)| body.0)
+        .collect();
+    let mut plated = std::collections::HashSet::new();
     let mut changed = false;
     let mut count = 0usize;
     // One name to write into, kept across the loop, so a plate whose name has
     // not changed is not allocated again.
     let mut name = String::new();
     for u in &game.world.units {
-        if u.id == crate::PLAYER || !u.alive() {
+        if u.id == crate::PLAYER || !u.alive() || !embodied.contains(&u.id) {
             continue;
         }
-        let head = crate::to_bevy(u.position) + Vec3::Y * 2.15;
+        let head = crate::to_bevy(u.position) + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT;
         let distance = cam_pos.distance(head);
         if distance > max_dist {
             continue;
         }
-        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
-            continue;
-        };
+        let (viewport_pos, visible) = placed(head);
         let health_ratio = if u.max_hp > 0 {
             (u.hp as f32 / u.max_hp as f32).clamp(0.0, 1.0)
         } else {
@@ -502,34 +587,68 @@ pub(super) fn sync_nameplates(
             viewport_pos.x * sx,
             viewport_pos.y * sy,
             distance,
-            u.hostile,
-            Some(u.id) == selected_id,
+            PlateLook {
+                hostile: u.hostile,
+                neutral: u.hostile && u.brain.as_ref().is_some_and(|b| b.aggro <= 0),
+                selected: Some(u.id) == selected_id,
+                visible,
+            },
         );
         count += 1;
     }
+    // Spawners whose fighter is up: its plate comes from its sim unit above,
+    // so its dressed body gets no second one.
+    let fighting: std::collections::HashSet<&str> = game
+        .foe_spawners
+        .iter()
+        .filter(|(id, _)| game.world.unit(**id).is_some_and(|u| u.alive()))
+        .map(|(_, (spawner, _))| spawner.as_str())
+        .collect();
     for (idx, npc) in game.npcs.iter().enumerate() {
-        if npc.name.is_empty() {
+        if fighting.contains(npc.record.as_str()) {
             continue;
         }
-        let head = crate::to_bevy(npc.position) + Vec3::Y * 2.15;
+        // A placeable (a terminal, a seed point) carries no nameplate, nor an
+        // NPC whose record names nobody.
+        let Some(name) = npc.screen_name.as_deref() else {
+            continue;
+        };
+        // Over the body where one is dressed and shown: a spawner with none
+        // in the scene (another story phase, one not streamed in yet) gets
+        // no nameplate.
+        let Some(&(feet, scale)) = standing.get(npc.name.as_str()) else {
+            continue;
+        };
+        // Two spawners of one NPC (a story's and the area's) stand as one body.
+        if !plated.insert(npc.name.as_str()) {
+            continue;
+        }
+        let head = feet + Vec3::Y * viewer_bodies::fx::NAMEPLATE_HEIGHT * scale;
         let distance = cam_pos.distance(head);
         if distance > max_dist {
             continue;
         }
-        let Ok(viewport_pos) = camera.world_to_viewport(cam_gt, head) else {
-            continue;
-        };
+        let (viewport_pos, visible) = placed(head);
+        let (hostile, aggressive) = game
+            .npc_attitudes
+            .get(&npc.record)
+            .copied()
+            .unwrap_or((false, false));
         changed |= set_plate(
             &mut overlay.nameplates,
             count,
             crate::hud_bridge::NPC_TARGET_ID_BASE + idx as u64,
-            &npc.name,
+            name,
             1.0,
             viewport_pos.x * sx,
             viewport_pos.y * sy,
             distance,
-            false,
-            selected_id.is_none() && game.picked_npc == Some(idx),
+            PlateLook {
+                hostile,
+                neutral: hostile && !aggressive,
+                selected: selected_id.is_none() && game.picked_npc == Some(idx),
+                visible,
+            },
         );
         count += 1;
     }
@@ -557,6 +676,16 @@ fn metres(v: f32) -> f32 {
     (v * 20.0).round() / 20.0
 }
 
+/// How a plate is drawn: its colour (hostile, or hostile but only fighting
+/// back), whether it is the target, and whether it can be seen at all.
+#[derive(Clone, Copy)]
+struct PlateLook {
+    hostile: bool,
+    neutral: bool,
+    selected: bool,
+    visible: bool,
+}
+
 /// Write one plate into `plates` at `index`, growing the list when the plate
 /// is new, and answer whether anything the movie draws has changed.
 #[allow(clippy::too_many_arguments)]
@@ -569,9 +698,14 @@ fn set_plate(
     screen_x: f32,
     screen_y: f32,
     distance: f32,
-    hostile: bool,
-    selected: bool,
+    look: PlateLook,
 ) -> bool {
+    let PlateLook {
+        hostile,
+        neutral,
+        selected,
+        visible,
+    } = look;
     let (screen_x, screen_y) = (px(screen_x), px(screen_y));
     let (health_ratio, distance) = (percent(health_ratio), metres(distance));
     if index >= plates.len() {
@@ -584,8 +718,9 @@ fn set_plate(
             screen_y,
             distance,
             hostile,
+            neutral,
             selected,
-            visible: true,
+            visible,
         });
         return true;
     }
@@ -620,8 +755,16 @@ fn set_plate(
         plate.hostile = hostile;
         changed = true;
     }
+    if plate.neutral != neutral {
+        plate.neutral = neutral;
+        changed = true;
+    }
     if plate.selected != selected {
         plate.selected = selected;
+        changed = true;
+    }
+    if plate.visible != visible {
+        plate.visible = visible;
         changed = true;
     }
     changed

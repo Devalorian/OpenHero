@@ -44,6 +44,10 @@ pub struct Brain {
     pub ready_at: Ms,
     /// Deterministic threat table: `(entity, threat_points)`.
     pub threat: Vec<(EntityId, i64)>,
+    /// A taunt's hold: this unit attacks `.0` until `.1`, whatever the
+    /// threat table says (SWTOR's taunts force their target for their
+    /// effect's duration, 6 s).
+    pub forced: Option<(EntityId, Ms)>,
 }
 
 impl Brain {
@@ -60,6 +64,7 @@ impl Brain {
             aggro_group: None,
             ready_at: 0,
             threat: vec![],
+            forced: None,
         }
     }
 
@@ -84,6 +89,7 @@ impl Brain {
             aggro_group,
             ready_at: 0,
             threat: vec![],
+            forced: None,
         }
     }
 
@@ -99,8 +105,10 @@ impl Brain {
         }
     }
 
-    /// Raises `source` to 110% of the highest threat on the table (minimum 100).
-    pub fn taunt(&mut self, source: EntityId) {
+    /// Raises `source` to 110% of the highest threat on the table (minimum
+    /// 100) and makes this unit attack it until `until`.
+    pub fn taunt(&mut self, source: EntityId, until: Ms) {
+        self.forced = Some((source, until));
         let top = self.threat.iter().map(|(_, t)| *t).max().unwrap_or(0);
         let target_threat = (top * 110 / 100).max(100);
         if let Some(entry) = self.threat.iter_mut().find(|(id, _)| *id == source) {
@@ -185,7 +193,7 @@ fn turn(w: &mut World, idx: usize) {
             me.max_hp,
             me.target,
             me.hostile,
-            me.speed_at(now),
+            w.speed_of(me.id),
             me.caster.activating.is_some(),
             b.home,
             b.leash,
@@ -205,11 +213,43 @@ fn turn(w: &mut World, idx: usize) {
         w.unit(tid)
             .is_some_and(|u| u.alive() && u.hostile != hostile && leashed(u.position))
     };
-    let keep = w.units[idx]
+    // A taunt holds the unit on its taunter while it lasts.
+    let forced = w.units[idx]
         .brain
         .as_ref()
-        .and_then(|b| b.highest_threat_target(current_target, is_valid_foe))
-        .or_else(|| current_target.filter(|t| is_valid_foe(*t)));
+        .and_then(|b| b.forced)
+        .filter(|&(by, until)| now < until && is_valid_foe(by))
+        .map(|(by, _)| by);
+    let keep = forced.or_else(|| {
+        w.units[idx]
+            .brain
+            .as_ref()
+            .and_then(|b| b.highest_threat_target(current_target, is_valid_foe))
+            .or_else(|| current_target.filter(|t| is_valid_foe(*t)))
+    });
+    // A switch from one living foe to another is the threat table's (or a
+    // taunt's) doing: it is reported with both foes' threat.
+    if let (Some(from), Some(to)) = (current_target, keep)
+        && from != to
+        && is_valid_foe(from)
+        && let Some(b) = w.units[idx].brain.as_ref()
+    {
+        let of = |who: EntityId| {
+            b.threat
+                .iter()
+                .find(|(id, _)| *id == who)
+                .map_or(0, |(_, t)| *t)
+        };
+        let event = crate::Event::ThreatSwitch {
+            who: id,
+            from,
+            to,
+            from_threat: of(from),
+            to_threat: of(to),
+            taunted: forced == Some(to),
+        };
+        w.events.push(event);
+    }
     let target = keep.or_else(|| {
         if aggro <= 0 {
             return None;
@@ -231,15 +271,32 @@ fn turn(w: &mut World, idx: usize) {
     });
     let Some(t) = target else {
         // Nothing to fight: clear threat, go home, and heal on disengage/arrival.
+        // A target still alive that it lets go of is past its leash.
+        let gave_up = current_target.is_some_and(|t| w.unit(t).is_some_and(|u| u.alive()));
         let u = &mut w.units[idx];
         u.target = None;
+        let hp = u.hp;
         if let Some(b) = &mut u.brain {
             b.ready_at = 0;
             b.threat.clear();
         }
+        if gave_up {
+            w.events.push(crate::Event::Leashed {
+                who: id,
+                hp,
+                max_hp,
+            });
+        }
         if dist2(position, home) > 100 * 100 {
             step_toward(w, id, position, home, speed);
         } else {
+            if hp < max_hp {
+                w.events.push(crate::Event::ReturnedHome {
+                    who: id,
+                    hp,
+                    max_hp,
+                });
+            }
             w.units[idx].hp = max_hp;
         }
         return;
@@ -328,5 +385,34 @@ mod tests {
         assert!(threshold_allows(50, 50, 100));
         assert!(threshold_allows(50, 49, 100));
         assert!(!threshold_allows(50, 51, 100));
+    }
+
+    #[test]
+    fn a_new_top_threat_takes_over_only_past_110_percent() {
+        use super::Brain;
+        use play::EntityId;
+        let (tank, dps) = (EntityId(1), EntityId(2));
+        let mut b = Brain::new([0, 0, 0], vec![], 200);
+        b.add_threat(tank, 1_000);
+        b.add_threat(dps, 1_090);
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |_| true),
+            Some(tank),
+            "109%: the current target keeps it"
+        );
+        b.add_threat(dps, 10);
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |_| true),
+            Some(dps),
+            "110%: the switch"
+        );
+        assert_eq!(
+            b.highest_threat_target(Some(tank), |id| id != dps),
+            Some(tank),
+            "a top that cannot be chased (dead or past the leash) is passed over"
+        );
+        b.taunt(tank, 6_000);
+        assert_eq!(b.highest_threat_target(Some(dps), |_| true), Some(tank));
+        assert_eq!(b.forced, Some((tank, 6_000)), "the taunt holds for its 6 s");
     }
 }

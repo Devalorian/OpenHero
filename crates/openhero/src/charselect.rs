@@ -230,6 +230,8 @@ pub(crate) struct Toon {
     pub name: String,
     pub class: String,
     pub level: u32,
+    /// Experience towards their next level.
+    pub xp: u32,
     pub planet: String,
     pub look: Option<PathBuf>,
     pub played: u64,
@@ -282,6 +284,9 @@ impl Toon {
             "name {}\nclass {}\nlevel {}\nplanet {}\nplayed {}\n",
             self.name, self.class, self.level, self.planet, self.played
         );
+        if self.xp > 0 {
+            out.push_str(&format!("xp {}\n", self.xp));
+        }
         if let Some(look) = &self.look {
             out.push_str(&format!("look {}\n", look.display()));
         }
@@ -300,6 +305,7 @@ impl Toon {
             name: String::new(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: String::new(),
             look: None,
             played: 0,
@@ -318,6 +324,7 @@ impl Toon {
                 "name" => toon.name = value.to_string(),
                 "class" => toon.class = value.to_string(),
                 "level" => toon.level = value.parse().unwrap_or(1),
+                "xp" => toon.xp = value.parse().unwrap_or(0),
                 "planet" => toon.planet = value.to_string(),
                 "look" if !value.is_empty() => toon.look = Some(PathBuf::from(value)),
                 "played" => toon.played = value.parse().unwrap_or(0),
@@ -382,19 +389,7 @@ pub(crate) fn roster() -> Vec<Toon> {
     let Some(dir) = roster_dir() else {
         return vec![];
     };
-    let mut toons: Vec<Toon> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
-                return None;
-            }
-            let id: u32 = path.file_stem()?.to_str()?.parse().ok()?;
-            Toon::read(id, &std::fs::read_to_string(&path).ok()?)
-        })
-        .collect();
+    let mut toons = listed(&dir);
     if toons.is_empty()
         && let Some(look) = viewer_bodies::character_file().filter(|p| p.is_file())
     {
@@ -403,6 +398,7 @@ pub(crate) fn roster() -> Vec<Toon> {
             name: "Hero".into(),
             class: "jedi_knight".into(),
             level: 1,
+            xp: 0,
             planet: "Tython".into(),
             look: Some(look),
             played: now(),
@@ -415,6 +411,53 @@ pub(crate) fn roster() -> Vec<Toon> {
     }
     toons.sort_by(|a, b| b.played.cmp(&a.played).then(a.id.cmp(&b.id)));
     toons
+}
+
+/// The characters saved in `dir`, as they are on disk.
+fn listed(dir: &Path) -> Vec<Toon> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
+                return None;
+            }
+            let id: u32 = path.file_stem()?.to_str()?.parse().ok()?;
+            Toon::read(id, &std::fs::read_to_string(&path).ok()?)
+        })
+        .collect()
+}
+
+/// The name of the character a run plays when no character was picked at
+/// character select: the listed one it names (`OPENHERO_TOON`), else the
+/// one wearing the creator's own `character.look` (the look such a run
+/// wears), else "Hero", the name the roster gives that look.
+pub(crate) fn unpicked_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let toons = roster_dir().map(|d| listed(&d)).unwrap_or_default();
+        let picked = crate::story::current_toon().and_then(|id| toons.iter().find(|t| t.id == id));
+        // A settings folder may be a copy: its characters keep the paths
+        // they were saved with, so the creator's look is known by its name
+        // and by not living among the characters' own looks.
+        let creator_look = || {
+            toons.iter().find(|t| {
+                t.look.as_ref().is_some_and(|look| {
+                    look.file_name().is_some_and(|n| n == "character.look")
+                        && look
+                            .parent()
+                            .and_then(Path::file_name)
+                            .is_none_or(|d| d != "characters")
+                })
+            })
+        };
+        picked
+            .or_else(creator_look)
+            .map_or_else(|| "Hero".to_string(), |t| t.name.clone())
+    })
+    .clone()
 }
 
 fn toon_path(id: u32) -> Option<PathBuf> {
@@ -478,6 +521,7 @@ pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
         name,
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: info.planet.to_string(),
         look: Some(look),
         played: now(),
@@ -553,6 +597,12 @@ fn save_place(
         game.menu.gameplay.loadout,
         game.menu.gameplay.discipline,
     ));
+    // Their level and experience are their own (read back as they start:
+    // `crate::experience::load_toon_progress`).
+    if game.progress_toon == Some(id) {
+        toon.level = u32::from(game.player_level.max(1));
+        toon.xp = game.player_xp;
+    }
     toon.played = now();
     save(&toon);
 }
@@ -729,9 +779,30 @@ pub(crate) fn play_id(commands: &mut Commands, id: u32) {
 /// Sorcerer, as in SWTOR).
 static ORIGIN: Mutex<Option<&'static str>> = Mutex::new(None);
 
-/// The played character's origin, for what names their class.
+/// The played character's origin, for what names their class. With no
+/// listed character played (a run started straight into an area), the run's
+/// story class, else its `OPENHERO_CLASS`: a Jedi Knight story played with a
+/// Sith Warrior kit is still a Jedi Knight.
 pub(crate) fn origin_label() -> Option<&'static str> {
-    ORIGIN.lock().ok().and_then(|o| *o)
+    if let Some(origin) = ORIGIN.lock().ok().and_then(|o| *o) {
+        return Some(origin);
+    }
+    let class =
+        crate::story::requested_class().or_else(|| viewer::run_env::var("OPENHERO_CLASS").ok())?;
+    origin_of_class(&class)
+}
+
+/// The played character's origin as a data class name (`jedi_knight`):
+/// [`origin_label`]'s.
+pub(crate) fn origin_key() -> Option<&'static str> {
+    let label = origin_label()?;
+    CLASSES.iter().find(|c| c.label == label).map(|c| c.key)
+}
+
+/// The origin label (`Jedi Knight`) of a data class name (`jedi_knight`).
+pub(crate) fn origin_of_class(class: &str) -> Option<&'static str> {
+    let class = class.trim().to_ascii_lowercase();
+    CLASSES.iter().find(|c| c.key == class).map(|c| c.label)
 }
 
 /// Character select is no longer up: its systems stop, and its room is
@@ -1075,6 +1146,7 @@ pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> R
         name: name.to_string(),
         class: class.to_string(),
         level: 1,
+        xp: 0,
         planet: class_info(class).planet.to_string(),
         look: Some(path.clone()),
         played: now(),
@@ -1311,6 +1383,31 @@ pub(crate) fn script(
     let Some(cmd) = steps.get(*step) else { return };
     *step += 1;
     let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+    // `node:N`: lets a conversation play (each wheel takes its first reply)
+    // until it reaches node N, for a shot of that line in tests; gives up
+    // after 300 s.
+    static NODE_SINCE: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+    if verb == "node"
+        && let Ok(want) = arg.trim().parse::<i64>()
+        && let Ok(mut since) = NODE_SINCE.lock()
+    {
+        let started = *since.get_or_insert(now);
+        let talk = game.as_mut().and_then(|g| g.talk.as_mut());
+        if now - started < 300.0 && talk.as_ref().is_none_or(|t| t.walk.at != Some(want)) {
+            if let Some(t) = talk
+                && t.wheel_visible()
+                && t.walk.pick_for(&t.class, t.female, 0)
+            {
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+                t.stop_voice = true;
+            }
+            *step -= 1;
+            *until = now + 0.05;
+            return;
+        }
+        *since = None;
+    }
     eprintln!("character select script: {cmd}");
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
@@ -1434,10 +1531,279 @@ pub(crate) fn script(
         }
         // `taxi:open` uses the taxi pad the player stands at; `taxi:pick:N`
         // clicks the window's terminal N.
+        // `mouse:x,y`: the game's hover pointer at that fraction of the
+        // window (the real one does not move).
+        "mouse" => {
+            let v: Vec<f32> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if let [x, y] = v[..]
+                && let Ok(mut p) = crate::combat_input::SCRIPT_POINTER.lock()
+            {
+                *p = Some(Vec2::new(x, y));
+            }
+            *until = now + 0.5;
+        }
+        // `pick`: targets what the hover pointer is over, as a click does.
+        "pick" => {
+            if let Some(g) = game.as_mut() {
+                match crate::combat_input::hovered() {
+                    Some(crate::combat_input::Pick::Npc(i)) => {
+                        g.picked_npc = Some(i);
+                        g.queued.push(play::Intent::SetTarget(None));
+                    }
+                    Some(crate::combat_input::Pick::Unit(id)) => {
+                        g.picked_npc = None;
+                        g.queued.push(play::Intent::SetTarget(Some(id)));
+                    }
+                    _ => {}
+                }
+            }
+            *until = now + 0.5;
+        }
+        // `keypress:KeyZ`: a key pressed and let go in the game, through
+        // the player's key bindings (Bevy's key names). Escape reaches the
+        // HUD's movie too, as a real one does.
+        "keypress" => {
+            if let Some(g) = game.as_mut() {
+                // In a conversation Escape leaves it, as `read_input` does.
+                if arg == "Escape" && g.talk.is_some() {
+                    g.close_talk(true);
+                } else {
+                    g.mapper.press(input::Source::Key(arg.to_string()));
+                    g.mapper.release(input::Source::Key(arg.to_string()));
+                }
+            }
+            if arg == "Escape" {
+                let key = flash_hud::KeyDescriptor {
+                    physical_key: flash_hud::PhysicalKey::Escape,
+                    logical_key: flash_hud::LogicalKey::Named(flash_hud::NamedKey::Escape),
+                    key_location: flash_hud::KeyLocation::Standard,
+                };
+                overlay.thread.key(flash_hud::KeyInput::Down(key));
+                overlay.thread.key(flash_hud::KeyInput::Up(key));
+            }
+            *until = now + 0.5;
+        }
+        // `steer:-1,0,0`: holds the classic camera's movement keys (forward,
+        // turn, strafe; -1 backs up) until the next `steer:`; `steer:0,0,0`
+        // lets go.
+        "steer" => {
+            let v: Vec<f32> = arg
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            if let [forward, turn, strafe] = v[..]
+                && let Ok(mut held) = crate::combat_input::SCRIPT_STEER.lock()
+            {
+                *held =
+                    (forward != 0.0 || turn != 0.0 || strafe != 0.0).then_some(play::steer::Keys {
+                        forward,
+                        turn,
+                        strafe,
+                    });
+            }
+            *until = now + 0.5;
+        }
+        // `choose:1`: picks reply 1 (from the top) on an open conversation
+        // wheel, as a click would. Nothing happens while no wheel shows.
+        "choose" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && let Ok(n) = arg.parse::<usize>()
+                && n >= 1
+                && t.wheel_visible()
+                && t.walk.pick_for(&t.class, t.female, n - 1)
+            {
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
+        // `next`: Space in a conversation: the line playing ends, and a
+        // wheel waiting takes its first reply (stories played through in
+        // tests). Nothing happens outside a conversation.
+        "node" => {}
+        "next" => {
+            if let Some(g) = game.as_mut()
+                && let Some(t) = g.talk.as_mut()
+                && !t.walk.ended()
+            {
+                if t.walk.is_choice_for(&t.class, t.female) {
+                    if t.wheel_visible() {
+                        t.walk.pick_for(&t.class, t.female, 0);
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                        t.selected = 0;
+                    } else if let Some(director) = t.director.as_mut() {
+                        let _ = director.skip_to_end();
+                    }
+                } else {
+                    t.walk.pick_for(&t.class, t.female, 0);
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                }
+                t.stop_voice = true;
+            }
+            *until = now + 0.5;
+        }
+        // `press:L`: a HUD window's key, as if pressed: L (mission log),
+        // C (character sheet), B (inventory) or M (map); also the defeat
+        // window's H (revive here), Enter and Space (medical center).
+        "press" => {
+            #[cfg(feature = "flash_hud")]
+            {
+                let key = match arg.to_ascii_lowercase().as_str() {
+                    "l" => Some(KeyCode::KeyL),
+                    "c" => Some(KeyCode::KeyC),
+                    "b" => Some(KeyCode::KeyB),
+                    "m" => Some(KeyCode::KeyM),
+                    "h" => Some(KeyCode::KeyH),
+                    "enter" => Some(KeyCode::Enter),
+                    "space" => Some(KeyCode::Space),
+                    _ => None,
+                };
+                if let Some(key) = key
+                    && let Ok(mut keys) = crate::flash::input::SCRIPTED_KEYS.lock()
+                {
+                    keys.insert(key);
+                }
+            }
+            *until = now + 0.5;
+        }
         // `interact`: the Interact action, as its key does.
         "interact" => {
             if let Some(g) = game.as_mut() {
                 g.interact = true;
+            }
+            *until = now + 0.5;
+        }
+        // Threat test steps. `level:12`: the player fights at that level
+        // (its kit and health follow).
+        "level" => {
+            if let (Some(g), Ok(level)) = (game.as_mut(), arg.trim().parse::<u8>()) {
+                g.player_level = level.max(1);
+            }
+            *until = now + 1.0;
+        }
+        // `nearest`: targets the closest living enemy, as Tab does.
+        "nearest" => {
+            if let Some(g) = game.as_mut() {
+                let me = g.world.unit(crate::PLAYER).map(|u| u.position);
+                let foe = me.and_then(|at| {
+                    g.world
+                        .units
+                        .iter()
+                        .filter(|u| u.hostile && u.alive() && u.brain.is_some())
+                        .min_by_key(|u| {
+                            let d = [
+                                u.position[0] - at[0],
+                                u.position[1] - at[1],
+                                u.position[2] - at[2],
+                            ];
+                            d.iter().map(|c| i64::from(*c).pow(2)).sum::<i64>()
+                        })
+                        .map(|u| u.id)
+                });
+                eprintln!("nearest enemy: {:?}", foe.map(|f| f.0));
+                if let Some(me) = g.world.units.iter_mut().find(|u| u.id == crate::PLAYER) {
+                    me.target = foe;
+                }
+                g.queued.push(play::Intent::SetTarget(foe));
+            }
+            *until = now + 0.5;
+        }
+        // `ally`: a friendly fighter beside the player, a copy of the
+        // player's target (its attacks and damage, with a hundred times its
+        // health), that fights that target. A stand-in for a companion.
+        "ally" => {
+            if let Some(g) = game.as_mut() {
+                spawn_ally(&mut g.world);
+            }
+            *until = now + 0.5;
+        }
+        // `allytaunt`: the ally uses the player's taunt on its target.
+        "allytaunt" => {
+            if let Some(g) = game.as_mut() {
+                let taunt = g
+                    .bar
+                    .iter()
+                    .copied()
+                    .find(|id| g.world.ability(*id).is_some_and(|d| d.taunt));
+                let target = g.world.unit(ALLY).and_then(|u| u.target);
+                if let (Some(taunt), Some(target)) = (taunt, target) {
+                    // The ally's own attacks take every global cooldown, so
+                    // its taunt goes between them.
+                    if let Some(ally) = g.world.units.iter_mut().find(|u| u.id == ALLY) {
+                        ally.gcd_until = 0;
+                    }
+                    let used = g.world.use_ability(ALLY, taunt, play::Aim::Target(target));
+                    eprintln!("ally taunts #{}: {used:?}", target.0);
+                }
+            }
+            *until = now + 0.5;
+        }
+        // `cast:taunt`: the player uses the bar ability whose name holds
+        // the text on their target, or else one of the kit's other
+        // abilities (the spares the bar has no room for).
+        "cast" => {
+            if let Some(g) = game.as_mut() {
+                let want = arg.trim().to_ascii_lowercase();
+                let named = |id: &play::AbilityId| {
+                    crate::armory::name_of(*id)
+                        .to_ascii_lowercase()
+                        .contains(&want)
+                };
+                let ability = g.bar.iter().copied().find(named).or_else(|| {
+                    g.world
+                        .abilities
+                        .iter()
+                        .map(|d| d.id)
+                        .find(|id| named(id) && g.world.cooldown_of(crate::PLAYER, *id).is_none())
+                });
+                let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
+                if let (Some(ability), Some(target)) = (ability, target) {
+                    g.queued.push(play::Intent::Use {
+                        ability,
+                        aim: play::Aim::Target(target),
+                    });
+                }
+            }
+            *until = now + 0.5;
+        }
+        // `sturdy:20`: the player's target gets that many times its health,
+        // so a test fight lasts long enough to watch its debuffs.
+        "sturdy" => {
+            if let Some(g) = game.as_mut() {
+                let times = arg.trim().parse::<i64>().unwrap_or(10).max(1);
+                let target = g.world.unit(crate::PLAYER).and_then(|u| u.target);
+                if let Some(u) = target.and_then(|t| g.world.units.iter_mut().find(|u| u.id == t)) {
+                    u.max_hp *= times;
+                    u.hp = u.max_hp;
+                    eprintln!("sturdy #{}: {} health", u.id.0, u.max_hp / 100);
+                }
+            }
+            *until = now + 0.2;
+        }
+        // `cancel:ward`: the player right-clicks off their buff whose name
+        // holds the text, as the buff tray sends it (`cmdRemoveEffect`).
+        "cancel" => {
+            if let Some(g) = game.as_mut() {
+                let want = arg.trim().to_ascii_lowercase();
+                let slot = g
+                    .world
+                    .auras_on(crate::PLAYER)
+                    .filter(|a| a.def.positive && !a.def.hidden && !a.def.permanent())
+                    .find(|a| {
+                        crate::armory::effect_text(a.def.id)
+                            .name
+                            .to_ascii_lowercase()
+                            .contains(&want)
+                    })
+                    .map(|a| crate::hud_bridge::aura_slot_id(a.def.id, a.source, crate::PLAYER));
+                eprintln!("cancel {want}: slot {slot:?}");
+                g.hud_cancel_effects.extend(slot);
             }
             *until = now + 0.5;
         }
@@ -1689,5 +2055,63 @@ pub(crate) fn logout_after(mut commands: Commands, time: Res<Time>, mut done: Lo
     if time.elapsed_secs() > after {
         *done = true;
         commands.insert_resource(BackToSelect);
+    }
+}
+
+/// The `ally` script step's unit.
+const ALLY: play::EntityId = play::EntityId(9_001);
+
+/// A friendly copy of the player's target beside the player, fighting it:
+/// the threat test's second foe for an enemy to choose between. The target
+/// gets twenty times its health for the test.
+fn spawn_ally(w: &mut sim::World) {
+    let Some(me) = w.unit(crate::PLAYER) else {
+        return;
+    };
+    let (position, target) = (me.position, me.target);
+    let Some(foe) = target
+        .and_then(|t| w.unit(t))
+        .filter(|u| u.hostile && u.brain.is_some())
+    else {
+        eprintln!("ally: target an enemy first");
+        return;
+    };
+    let mut ally = foe.clone();
+    ally.id = ALLY;
+    ally.hostile = false;
+    ally.position = [position[0] + 150, position[1], position[2]];
+    ally.max_hp = foe.max_hp * 100;
+    ally.hp = ally.max_hp;
+    ally.target = target;
+    if let Some(brain) = &mut ally.brain {
+        brain.home = ally.position;
+        brain.threat.clear();
+        brain.forced = None;
+        brain.aggro_group = None;
+        brain.ready_at = 0;
+    }
+    // The foe gets twenty times its health, so the fight lasts long enough
+    // for threat to build up.
+    if let Some(t) = target
+        && let Some(foe) = w.units.iter_mut().find(|u| u.id == t)
+    {
+        foe.max_hp *= 20;
+        foe.hp = foe.max_hp;
+    }
+    w.units.retain(|u| u.id != ALLY);
+    w.units.push(ally);
+    eprintln!("ally #{} fights #{}", ALLY.0, target.map_or(0, |t| t.0));
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_class_key_names_its_origin_whatever_kit_is_worn() {
+        assert_eq!(origin_of_class("jedi_knight"), Some("Jedi Knight"));
+        assert_eq!(origin_of_class(" Sith_Sorcerer "), Some("Sith Inquisitor"));
+        assert_eq!(origin_of_class("spy"), Some("Imperial Agent"));
+        assert_eq!(origin_of_class("nobody"), None);
     }
 }

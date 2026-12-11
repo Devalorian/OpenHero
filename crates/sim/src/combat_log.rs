@@ -19,7 +19,7 @@ pub fn format_timestamp(ms: Ms) -> String {
 }
 
 /// Formats one simulation event into a combat log line, returning `None` for
-/// UI-only refusals that do not belong in a combat parse.
+/// UI-only events that do not belong in a combat parse.
 pub fn format_event(
     now: Ms,
     event: &Event,
@@ -41,10 +41,20 @@ pub fn format_event(
             amount,
             critical,
             shielded,
+            absorbed,
         } => {
             let dmg = amount / 100;
             let star = if critical { "*" } else { "" };
-            let tag = if shielded { " -absorbed" } else { "" };
+            // As SWTOR's log has it: a shield roll, then what an absorb
+            // took.
+            let mut tag = if shielded {
+                " -shield".to_string()
+            } else {
+                String::new()
+            };
+            if absorbed > 0 {
+                tag.push_str(&format!(" ({} absorbed)", absorbed / 100));
+            }
             format!(
                 "[{ts}] [{}] [{}] [{}] [ApplyEffect: Damage] ({dmg}{star}{tag})",
                 unit_name(by),
@@ -137,6 +147,39 @@ pub fn format_event(
             unit_name(who),
             ability_name(ability)
         ),
+        Event::ThreatHeld {
+            who,
+            on,
+            by,
+            held_threat,
+            by_threat,
+        } => format!(
+            "[{ts}] [{}] [{}] [] [Event: TargetKept] ({} {} over {} {}, {}%)",
+            unit_name(who),
+            unit_name(on),
+            unit_name(on),
+            held_threat,
+            unit_name(by),
+            by_threat,
+            by_threat * 100 / held_threat.max(1)
+        ),
+        Event::ThreatSwitch {
+            who,
+            from,
+            to,
+            from_threat,
+            to_threat,
+            taunted,
+        } => format!(
+            "[{ts}] [{}] [{}] [] [Event: TargetChanged] ({} {} -> {} {}{})",
+            unit_name(who),
+            unit_name(to),
+            unit_name(from),
+            from_threat,
+            unit_name(to),
+            to_threat,
+            if taunted { ", taunted" } else { "" }
+        ),
         Event::StealthChanged { who, stealthed } => format!(
             "[{ts}] [{}] [{}] [Stealth] [{}] ()",
             unit_name(who),
@@ -157,7 +200,69 @@ pub fn format_event(
                 "RemoveEffect: Cover"
             }
         ),
-        Event::Refused { .. } | Event::Whiffed { .. } | Event::Staggered { .. } => return None,
+        Event::LeftCombat { who } => {
+            format!("[{ts}] [{}] [] [] [Event: ExitCombat] ()", unit_name(who))
+        }
+        // Its health as a number, so a leash can be read from the log.
+        Event::Leashed { who, hp, max_hp } => format!(
+            "[{ts}] [{}] [] [] [Event: Leash] ({}/{} health)",
+            unit_name(who),
+            hp / 100,
+            max_hp / 100
+        ),
+        Event::ReturnedHome { who, hp, max_hp } => format!(
+            "[{ts}] [{}] [] [] [Event: ReturnedHome] ({}/{} health -> {}/{})",
+            unit_name(who),
+            hp / 100,
+            max_hp / 100,
+            max_hp / 100,
+            max_hp / 100
+        ),
+        // A refused use is kept with its reason, so a parse can tell range,
+        // facing, cost and target apart when a press does nothing.
+        Event::Refused { by, ability, why } => format!(
+            "[{ts}] [{}] [{}] [{}] [Event: AbilityRefused] ({why:?})",
+            unit_name(by),
+            unit_name(by),
+            ability_name(ability)
+        ),
+        // As SWTOR logs a buff or debuff: the effect's own name, with
+        // its stacks and how long it holds.
+        Event::AuraApplied {
+            who,
+            by,
+            aura,
+            stacks,
+            until,
+        } => {
+            let name = ability_name(aura);
+            // A passive holds for good: no time.
+            let time = if until >= crate::aura::PERMANENT {
+                "passive".to_string()
+            } else {
+                format!("{:.1} s", until.saturating_sub(now) as f64 / 1000.0)
+            };
+            format!(
+                "[{ts}] [{}] [{}] [{name}] [ApplyEffect: {name}] ({stacks} stack{}, {time})",
+                unit_name(by),
+                unit_name(who),
+                if stacks == 1 { "" } else { "s" },
+            )
+        }
+        Event::AuraRemoved { who, aura } => {
+            let name = ability_name(aura);
+            format!(
+                "[{ts}] [{}] [{}] [{name}] [RemoveEffect: {name}] ()",
+                unit_name(who),
+                unit_name(who)
+            )
+        }
+        Event::ResolveFull { who, until } => format!(
+            "[{ts}] [{}] [] [] [Event: ResolveFull] (immune {:.1} s)",
+            unit_name(who),
+            until.saturating_sub(now) as f64 / 1000.0
+        ),
+        Event::Whiffed { .. } | Event::Staggered { .. } => return None,
     };
     Some(line)
 }
@@ -175,6 +280,7 @@ mod tests {
             amount: 123_400,
             critical: true,
             shielded: false,
+            absorbed: 0,
         };
         let line = format_event(
             3_661_250,

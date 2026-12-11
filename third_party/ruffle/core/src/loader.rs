@@ -3021,6 +3021,38 @@ pub static SCALEFORM_LOAD_ORDER: std::sync::atomic::AtomicBool =
 pub static SCALEFORM_VISIBLE_BOUNDS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Instance names of clips measured as [`SCALEFORM_VISIBLE_BOUNDS`] measures
+/// every clip, while that switch is off: the clips a movie lays out by
+/// Scaleform's measure where the rest of it keeps Flash's.
+static SCALEFORM_VISIBLE_BOUNDS_CLIPS: std::sync::RwLock<Vec<Vec<u8>>> =
+    std::sync::RwLock::new(Vec::new());
+static SCALEFORM_VISIBLE_BOUNDS_ANY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the clips [`SCALEFORM_VISIBLE_BOUNDS_CLIPS`] names.
+pub fn set_scaleform_visible_bounds_clips(names: &[&str]) {
+    if let Ok(mut list) = SCALEFORM_VISIBLE_BOUNDS_CLIPS.write() {
+        *list = names.iter().map(|n| n.as_bytes().to_vec()).collect();
+        SCALEFORM_VISIBLE_BOUNDS_ANY.store(!list.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a clip of this instance name leaves its hidden children out of
+/// its bounds.
+pub(crate) fn measures_visible_only(name: Option<&ruffle_wstr::WStr>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SCALEFORM_VISIBLE_BOUNDS.load(Relaxed) {
+        return true;
+    }
+    let Some(name) = name.filter(|_| SCALEFORM_VISIBLE_BOUNDS_ANY.load(Relaxed)) else {
+        return false;
+    };
+    SCALEFORM_VISIBLE_BOUNDS_CLIPS.read().is_ok_and(|list| {
+        list.iter()
+            .any(|n| name == ruffle_wstr::WStr::from_units(n.as_slice()))
+    })
+}
+
 /// When set, a cached (filtered) group whose content all blends additively
 /// is composited additively, as Scaleform draws it. Off by default, which is
 /// Flash Player's way: the group is laid over the scene normally.

@@ -19,6 +19,85 @@ pub(crate) fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Loc
     }
 }
 
+/// The file `OPENHERO_FRAME_LOG` names, if any: every frame's length goes
+/// there, one line each, so averages and 1% lows can be read off a run.
+fn frame_log_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("OPENHERO_FRAME_LOG").map(Into::into))
+        .as_deref()
+}
+
+pub(crate) fn frame_log_path_set() -> bool {
+    frame_log_path().is_some()
+}
+
+/// Writes `seconds_since_start frame_ms` for every frame to the
+/// `OPENHERO_FRAME_LOG` file, flushed once a second.
+pub(crate) fn record_frame_times(
+    time: Res<Time<Real>>,
+    mut out: Local<Option<std::io::BufWriter<std::fs::File>>>,
+    mut last_flush: Local<f64>,
+) {
+    use std::io::Write;
+    let Some(path) = frame_log_path() else {
+        return;
+    };
+    if out.is_none() {
+        *out = std::fs::File::create(path)
+            .ok()
+            .map(std::io::BufWriter::new);
+    }
+    let Some(file) = out.as_mut() else {
+        return;
+    };
+    let now = time.elapsed_secs_f64();
+    let _ = writeln!(file, "{now:.3} {:.2}", time.delta_secs_f64() * 1000.0);
+    if now - *last_flush >= 1.0 {
+        let _ = file.flush();
+        *last_flush = now;
+    }
+}
+
+/// Every five seconds with `OPENHERO_FPS_LOG`: how many lights of each kind
+/// draw shadow maps, and how many shadow views that makes (a point light
+/// draws six, a directional light one per cascade).
+pub(crate) fn log_shadow_casters(
+    time: Res<Time<Real>>,
+    mut last: Local<f32>,
+    directional: Query<(&DirectionalLight, Option<&bevy::light::CascadeShadowConfig>)>,
+    points: Query<&PointLight>,
+    spots: Query<&SpotLight>,
+) {
+    let now = time.elapsed_secs();
+    if now - *last < 5.0 {
+        return;
+    }
+    *last = now;
+    let mut views = 0usize;
+    let (mut d, mut p, mut s) = (0usize, 0usize, 0usize);
+    for (light, cascades) in &directional {
+        if light.shadow_maps_enabled {
+            d += 1;
+            views += cascades.map_or(4, |c| c.bounds.len());
+        }
+    }
+    for light in &points {
+        if light.shadow_maps_enabled {
+            p += 1;
+            views += 6;
+        }
+    }
+    for light in &spots {
+        if light.shadow_maps_enabled {
+            s += 1;
+            views += 1;
+        }
+    }
+    println!(
+        "shadows: {d} directional, {p} point, {s} spot lights cast shadows ({views} shadow views)"
+    );
+}
+
 /// Every five seconds with `OPENHERO_RENDER_STATS=1`: how many meshes the
 /// frame can see, and how many distinct meshes, materials and (mesh,
 /// material) pairs they use. Bevy batches draws of one pair, so the pair

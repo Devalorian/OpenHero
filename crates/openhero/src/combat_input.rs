@@ -75,6 +75,11 @@ pub(crate) fn read_input(
     if g.flash_prefs_open || charselect::active() {
         g.mapper.release_all();
         let released = g.mapper.finish(0.0);
+        // Escape closes the preferences window, as SWTOR's does.
+        let escape = keys.just_pressed(KeyCode::Escape) || released.pressed.contains(&Action::Menu);
+        if escape && g.flash_prefs_open && !charselect::active() {
+            g.flash_prefs_open = false;
+        }
         act(
             g,
             &Frame {
@@ -91,8 +96,13 @@ pub(crate) fn read_input(
     }
     if let Some(t) = &mut g.talk {
         let closed = talk_input(t, &keys, &pads);
-        if closed || keys.just_pressed(KeyCode::Escape) {
-            g.talk = None;
+        // A conversation that has reached its end closes on its own, as
+        // Escape would, and hands the camera and keys back to the player.
+        // Played to its end it counts as spoken to (the "speak to" task);
+        // left part way, it doesn't.
+        let ended = t.walk.ended();
+        if closed || keys.just_pressed(KeyCode::Escape) || ended {
+            g.close_talk(!ended);
         }
         return;
     }
@@ -157,6 +167,12 @@ pub(crate) fn read_input(
         }) {
             g.steer_keys = held;
         }
+        // A test script's `steer:` step holds them the same way, until the next.
+        if let Ok(held) = SCRIPT_STEER.lock()
+            && let Some(held) = *held
+        {
+            g.steer_keys = held;
+        }
         g.mapper.key_movement(0.0, 0.0);
     } else {
         g.steer_keys = play::steer::Keys::default();
@@ -217,6 +233,18 @@ pub(crate) fn read_input(
     for slot in std::mem::take(&mut g.hud_clicks) {
         if let Some(id) = g.bar.get(slot as usize).copied() {
             press(g, Press::Ability(id));
+        }
+    }
+    // A buff right-clicked in the player's tray comes off, as SWTOR lets
+    // the player cancel their own buffs (`cmdRemoveEffect`).
+    for slot in std::mem::take(&mut g.hud_cancel_effects) {
+        let found = g
+            .world
+            .auras_on(PLAYER)
+            .find(|a| crate::hud_bridge::aura_slot_id(a.def.id, a.source, PLAYER) == slot)
+            .map(|a| a.def.id);
+        if let Some(id) = found {
+            g.world.cancel_aura(PLAYER, id);
         }
     }
     steer(g, &frame, time.delta_secs());
@@ -757,6 +785,108 @@ fn near_taxi_droid(g: &Game) -> Option<&Npc> {
 }
 
 /// The nearest conversational spawner anchor within interaction reach.
+/// A destroyable object's model, by its spawner's place (metres): hidden
+/// once the player has destroyed it ([`hide_destroyed`]).
+#[derive(Component)]
+pub(crate) struct DestroyablePart(pub Vec3);
+
+/// Takes the models of the objects the player destroyed out of the scene
+/// (their `dyn.` record's `Destroyed` state shows no base model).
+pub(crate) fn hide_destroyed(
+    game: Res<Game>,
+    mut parts: Query<(&DestroyablePart, &mut Visibility)>,
+    mut seen: Local<usize>,
+) {
+    if game.destroyed_spots.len() == *seen {
+        return;
+    }
+    *seen = game.destroyed_spots.len();
+    for (part, mut vis) in &mut parts {
+        if game
+            .destroyed_spots
+            .iter()
+            .any(|s| Vec3::from(*s).distance(part.0) < 0.5)
+        {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+/// Mission objects are usable only while a held mission's current step has
+/// the player use or destroy them, as SWTOR offers them only then; one
+/// destroyed stays out of use. Looked at again when the log or the area's
+/// objects change.
+pub(crate) fn mission_objects_usable(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    mut last: Local<Option<(sim::quests::Log, usize)>>,
+) {
+    if last
+        .as_ref()
+        .is_some_and(|(l, n)| *l == game.world.quests && *n == game.interactables.len())
+    {
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    let g = &mut *game;
+    *last = Some((g.world.quests.clone(), g.interactables.len()));
+    let log = &g.world.quests;
+    for item in &mut g.interactables {
+        if g.destroyed_objects.contains(&item.id) {
+            item.restricted = true;
+            continue;
+        }
+        let mission_object =
+            !missions.talks(&item.record).is_empty() || !missions.kills(&item.record).is_empty();
+        if mission_object {
+            item.restricted = !(missions.current_use_target(log, &item.record)
+                || missions.current_kill_target(log, &item.record));
+        }
+    }
+}
+
+/// Uses the nearest usable object in reach that isn't a door, taxi or the
+/// like: a channel when its use takes time, else at once.
+fn use_near_object(g: &mut Game) {
+    let Some(me) = g.world.unit(PLAYER) else {
+        return;
+    };
+    let at = to_bevy(me.position).to_array();
+    let found = g
+        .interactables
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            matches!(
+                i.kind,
+                play::interact::InteractableKind::MissionObject
+                    | play::interact::InteractableKind::Terminal
+            )
+        })
+        .map(|(n, i)| (n, play::interact::resolve_hover(at, i)))
+        .filter(|(_, h)| h.state == play::interact::CursorState::Valid)
+        .min_by(|a, b| a.1.distance_m.total_cmp(&b.1.distance_m))
+        .map(|(n, _)| n);
+    let Some(n) = found else {
+        return;
+    };
+    let item = &g.interactables[n];
+    if item.channel_ms > 0 {
+        g.interact_channel = Some(play::interact::InteractChannel::start(
+            item.id,
+            g.world.now,
+            item.channel_ms,
+            at,
+        ));
+        g.log.push(format!("activating {}...", item.name));
+        info!("interact: using {} for {} ms", item.name, item.channel_ms);
+    } else {
+        g.used_object = Some(item.id);
+    }
+}
+
 pub(crate) fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
     // The sim counts in centimetres.
@@ -834,12 +964,19 @@ pub(crate) fn click_target(
         || g.creating
     {
         g.hover = None;
+        set_hovered(None);
         return;
     }
     let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    // A test script's pointer (`mouse:x,y`), as a fraction of the window.
+    let scripted = SCRIPT_POINTER
+        .lock()
+        .ok()
+        .and_then(|p| *p)
+        .map(|f| f * Vec2::new(window.width(), window.height()));
+    let Some(cursor) = scripted.or_else(|| window.cursor_position()) else {
         return;
     };
     let Ok(ray) = camera.viewport_to_world(at, cursor) else {
@@ -909,6 +1046,9 @@ pub(crate) fn click_target(
         }
     }
     for (i, n) in g.npcs.iter().enumerate() {
+        if n.phased_out {
+            continue;
+        }
         let feet = to_bevy(n.position);
         offer_capsule(
             feet + Vec3::Y * 0.15,
@@ -929,6 +1069,7 @@ pub(crate) fn click_target(
 
     // Update contextual mouseover cursor hover state every frame.
     let player_pos = walk.feet(&g.world).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+    set_hovered(best.map(|(_, _, pick)| pick));
     g.hover = best.map(|(_, _, pick)| match pick {
         Pick::Unit(id) => {
             let pos = g
@@ -1035,6 +1176,8 @@ pub(crate) fn click_target(
             }
         }
         Some(Pick::Npc(i)) => {
+            // As SWTOR: a click targets, a click on the target talks to it.
+            let again = left_clicked && g.picked_npc == Some(i);
             g.picked_npc = Some(i);
             g.soft.current = None;
             g.soft.locked = false;
@@ -1043,7 +1186,7 @@ pub(crate) fn click_target(
                 let line = format!("targeted {}", n.name);
                 g.log.push(line);
             }
-            if right_clicked {
+            if right_clicked || again {
                 g.interact = true;
             }
         }
@@ -1069,6 +1212,7 @@ pub(crate) fn click_target(
                                 player_pos,
                             ));
                             g.log.push(format!("activating {}...", item.name));
+                            info!("interact: using {} for {} ms", item.name, item.channel_ms);
                         } else if item.kind == play::interact::InteractableKind::Door {
                             item.closed = !item.closed;
                             if let Some(col_idx) = item.collider_index {
@@ -1082,7 +1226,7 @@ pub(crate) fn click_target(
                             crate::taxi::use_pad(item.position);
                             g.log.push(format!("used {}", item.name));
                         } else {
-                            g.log.push(format!("used {}", item.name));
+                            g.used_object = Some(item.id);
                         }
                     }
                 }
@@ -1103,8 +1247,27 @@ pub(crate) fn click_target(
     }
 }
 
+/// Where a test script puts the pointer for hovering, as a fraction of the
+/// window (`OPENHERO_CHARSELECT_SCRIPT`'s `mouse:x,y`), without moving the
+/// real one.
+pub(crate) static SCRIPT_POINTER: std::sync::Mutex<Option<Vec2>> = std::sync::Mutex::new(None);
+
+/// What the mouse is over, for the hover glow (`hover_glow`).
+static HOVERED: std::sync::Mutex<Option<Pick>> = std::sync::Mutex::new(None);
+
+fn set_hovered(pick: Option<Pick>) {
+    if let Ok(mut h) = HOVERED.lock() {
+        *h = pick;
+    }
+}
+
+/// What the mouse is over now.
+pub(crate) fn hovered() -> Option<Pick> {
+    HOVERED.lock().ok().and_then(|h| *h)
+}
+
 /// What a click picked.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Pick {
     Unit(EntityId),
     Corpse(EntityId),
@@ -1138,6 +1301,22 @@ impl QuestIndex {
         self.missions.as_ref()
     }
 
+    /// The install's missions once the background read has finished, without
+    /// waiting for it.
+    pub(crate) fn loaded(&mut self) -> Option<&swtor_world::quests::Missions> {
+        if self.missions.is_none() {
+            let read = self
+                .pending
+                .as_ref()
+                .and_then(|p| p.lock().ok().and_then(|r| r.try_recv().ok()));
+            if read.is_some() {
+                self.missions = read;
+                self.pending = None;
+            }
+        }
+        self.missions.as_ref()
+    }
+
     /// Starts reading the install's missions on a worker thread, once.
     pub(crate) fn start(
         &mut self,
@@ -1165,6 +1344,7 @@ pub(crate) fn prepare_missions(
     mut game: ResMut<Game>,
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
+    mut settled: Local<bool>,
 ) {
     let (Some(install), Some(catalog)) = (install, catalog) else {
         return;
@@ -1172,15 +1352,43 @@ pub(crate) fn prepare_missions(
     // The install's missions are read on a worker thread, so the area behind
     // the loading screen is not waiting on them.
     index.start(install.0.clone(), catalog.0.clone());
-    if game.world.quests.is_empty()
-        && let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok())
-    {
-        let (log, bad) = sim::quests::Log::from_text(&text);
-        game.world.quests = log;
-        for line in bad {
-            game.log.push(format!("quests.txt: can't read {line:?}"));
+    if game.world.quests.is_empty() {
+        *settled = false;
+        if let Some(text) = story::quests_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let (log, bad) = sim::quests::Log::from_text(&text);
+            game.world.quests = log;
+            for line in bad {
+                game.log.push(format!("quests.txt: can't read {line:?}"));
+            }
         }
     }
+    // Once per log, as soon as the missions are read: a character's log
+    // saved with missions at their empty first step is mended. Not in a
+    // demo run, whose quest-step setting puts them there on purpose.
+    if *settled || game.world.quests.is_empty() {
+        return;
+    }
+    if viewer_talk::quest_step_override().is_some() {
+        *settled = true;
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    *settled = true;
+    let changed = missions.settle(&mut game.world.quests);
+    if changed.is_empty() {
+        return;
+    }
+    for (quest, step) in &changed {
+        let title = missions.get(*quest).map_or("?", |m| m.label());
+        let line = match step {
+            Some(step) => format!("quest log: {title} was at its empty first step; now step {step}"),
+            None => format!("quest log: {title} was never given (empty first step); taken out"),
+        };
+        info!("{line}");
+    }
+    story::save_quests(&mut game);
 }
 
 /// One death or interaction applied to the player's quest log, with a line
@@ -1218,11 +1426,40 @@ pub(crate) fn tick_missions(
     if waited > 0.05 {
         info!("perf: missions waited for {:.1} ms", waited * 1000.0);
     }
+    if interaction {
+        let objectives = missions.talks(record);
+        info!(
+            "missions: spoke to {record}: tasks on steps {:?}",
+            objectives
+                .iter()
+                .map(|o| (
+                    missions.by_index(o.mission).map_or("?", |m| m.label()),
+                    o.step
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
     let changes = if interaction {
         missions.record_interact(&mut g.world.quests, record)
     } else {
         missions.record_kill(&mut g.world.quests, record)
     };
+    // Kept at once, as SWTOR keeps a kill: quitting after the fight must
+    // not take the mission back a step.
+    let changed = !changes.is_empty();
+    report_mission_changes(g, missions, changes);
+    if changed {
+        story::save_quests(g);
+    }
+}
+
+/// The log lines for what a kill, an interaction or an arrival did to the
+/// player's missions.
+pub(crate) fn report_mission_changes(
+    g: &mut Game,
+    missions: &swtor_world::quests::Missions,
+    changes: Vec<swtor_world::quests::Change>,
+) {
     for change in changes {
         let label = |mission| missions.by_index(mission).map_or("?", |m| m.label());
         let line = match change {
@@ -1248,9 +1485,20 @@ pub(crate) fn tick_missions(
                 )
             }
             swtor_world::quests::Change::Completed { mission } => {
-                format!("mission {}: complete", label(mission))
+                let line = format!("mission {}: complete", label(mission));
+                info!("{line}");
+                g.log.push(line);
+                // Its experience, as the game's table gives it for its
+                // level and difficulty.
+                if let Some(m) = missions.by_index(mission) {
+                    let level = m.level.unwrap_or(i64::from(g.player_level)).max(1);
+                    let amount = missions.rewards.experience(level, m.difficulty);
+                    crate::experience::grant(g, &missions.rewards, amount, m.label());
+                }
+                continue;
             }
         };
+        info!("{line}");
         g.log.push(line);
     }
 }
@@ -1285,8 +1533,21 @@ pub(crate) fn interact(
         }
     }
     let Some(npc) = near_npc(&game).cloned() else {
+        // Nobody to talk to: the mission object in reach is used, as the
+        // interact key uses one in SWTOR.
+        use_near_object(&mut game);
         return;
     };
+    // A story intro the player left part way starts over from its
+    // beginning, as SWTOR's do.
+    if story::reopen_intro(
+        &mut game,
+        &npc.name,
+        shared_install.as_deref().map(|s| &*s.0),
+        shared_catalog.as_deref().map(|c| &*c.0),
+    ) {
+        return;
+    }
     // The conversation starts from the mission's step before the talk counts:
     // a "speak to" task ticks when it closes (`story::follow_conversations`),
     // or now when there is nothing to say.
@@ -1320,7 +1581,7 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
             Action::Interact => g.interact = true,
             Action::Menu => {
                 if g.flash_hud {
-                    g.flash_prefs_open = !g.flash_prefs_open;
+                    g.escape = true;
                 } else {
                     g.menu.toggle();
                 }
@@ -1420,6 +1681,8 @@ pub(crate) fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            Action::Holster => g.holster = true,
+            Action::Sit => g.sit = true,
             Action::Walk => {
                 g.walking = !g.walking;
                 g.log
@@ -1722,6 +1985,37 @@ pub(crate) fn autoplay(g: &mut Game, locked: bool) {
     }
 }
 
+/// How long a defeated practice-arena foe stays down before it comes back.
+pub(crate) const PRACTICE_RESPAWN_MS: u64 = 5_000;
+
+/// How long after its death a world mob encounter's foe comes back at its
+/// post. The game keeps this on its servers: a tuned estimate, not data.
+pub(crate) const WORLD_MOB_RESPAWN_MS: u64 = 180_000;
+
+/// How long a corpse with nothing to loot stays before it goes (estimate).
+pub(crate) const CORPSE_UNLOOTED_MS: u64 = 30_000;
+
+/// How long a looted corpse takes to fade away (estimate; nothing can be
+/// looted yet, so corpses take the [`CORPSE_UNLOOTED_MS`] path).
+#[allow(dead_code)]
+pub(crate) const CORPSE_LOOTED_FADE_MS: u64 = 2_000;
+
+/// When a foe that died comes back, if ever: soon in the practice arena;
+/// in an area only a world mob encounter's foe, after its respawn time. A
+/// dynamic event's foe (or one without an encounter) stays gone.
+pub(crate) fn respawn_delay_ms(in_area: bool, world_mob: bool) -> Option<u64> {
+    match (in_area, world_mob) {
+        (false, _) => Some(PRACTICE_RESPAWN_MS),
+        (true, true) => Some(WORLD_MOB_RESPAWN_MS),
+        (true, false) => None,
+    }
+}
+
+/// Whether a dead foe's body has gone: its corpse lingers a while first.
+pub(crate) fn corpse_gone(died_at: Option<u64>, now: u64) -> bool {
+    died_at.is_some_and(|at| now >= at + CORPSE_UNLOOTED_MS)
+}
+
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
@@ -1738,6 +2032,7 @@ pub(crate) fn step(
     mut index: ResMut<QuestIndex>,
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    area_play: Option<Res<AreaPlay>>,
 ) {
     if pending.is_some() {
         return;
@@ -1892,19 +2187,33 @@ pub(crate) fn step(
             g.log.push("interaction cancelled".into());
         } else if ch.finished(g.world.now) {
             g.interact_channel = None;
-            if let Some(item) = g.interactables.iter_mut().find(|i| i.id == ch.target_id) {
-                let record = item.record.clone();
-                g.log.push(format!("completed {}", item.name));
-                tick_missions(
-                    g,
-                    &record,
-                    true,
-                    &mut index,
-                    shared_install.as_deref().map(|s| &s.0),
-                    shared_catalog.as_deref().map(|c| &c.0),
-                );
-            }
+            g.used_object = Some(ch.target_id);
         }
+    }
+    // An object used to the end: its use counts for the missions naming
+    // it, and one that is destroyed by it is a kill for "Destroy the …"
+    // tasks and leaves the scene.
+    if let Some(id) = g.used_object.take()
+        && let Some(item) = g.interactables.iter_mut().find(|i| i.id == id)
+    {
+        let (record, destroys, at) = (item.record.clone(), item.destroys, item.position);
+        g.log.push(format!("completed {}", item.name));
+        if destroys {
+            item.restricted = true;
+            g.destroyed_objects.insert(id);
+            g.destroyed_spots.push(at);
+        }
+        // A destroyed object counts once: as its death where a task has it
+        // destroyed (such a task also names it to use), else as its use.
+        let as_death = destroys && index.loaded().is_some_and(|m| !m.kills(&record).is_empty());
+        tick_missions(
+            g,
+            &record,
+            !as_death,
+            &mut index,
+            shared_install.as_deref().map(|s| &s.0),
+            shared_catalog.as_deref().map(|c| &c.0),
+        );
     }
     // Each placed foe's step goes through its own capsule, so it walks on the
     // floor and around walls instead of through them.
@@ -1943,6 +2252,11 @@ pub(crate) fn step(
     }
     let now = g.world.now;
     driven::asks_from_events_at(&g.world.events, now, &mut asks);
+    if std::mem::take(&mut g.holster) {
+        info!("holster: the player draws or puts away their weapon");
+        asks.0
+            .push((PLAYER, driven::Ask::Holster, driven::Wait::Seconds(0.0)));
+    }
     for e in &g.world.events {
         match *e {
             Event::CastBroken { by, ability } => {
@@ -2179,6 +2493,30 @@ pub(crate) fn step(
             Event::Taunted { who, ability, .. } => {
                 format!("#{} TAUNTED by {}", who.0, name_of(ability))
             }
+            Event::ThreatHeld {
+                who,
+                on,
+                by,
+                held_threat,
+                by_threat,
+            } => format!(
+                "#{} stays on #{} ({held_threat}) over #{} ({by_threat})",
+                who.0, on.0, by.0
+            ),
+            Event::ThreatSwitch {
+                who,
+                from,
+                to,
+                from_threat,
+                to_threat,
+                taunted,
+            } => format!(
+                "#{} turns from #{} ({from_threat}) to #{} ({to_threat}){}",
+                who.0,
+                from.0,
+                to.0,
+                if taunted { ", taunted" } else { "" }
+            ),
             Event::StealthChanged { who, stealthed } => format!(
                 "#{} {}",
                 who.0,
@@ -2193,6 +2531,27 @@ pub(crate) fn step(
                 who.0,
                 if in_cover { "took cover" } else { "left cover" }
             ),
+            Event::LeftCombat { who } => format!("#{} left combat", who.0),
+            Event::Leashed { who, hp, max_hp } => {
+                format!(
+                    "#{} gave up the chase at {}/{} health",
+                    who.0,
+                    hp / 100,
+                    max_hp / 100
+                )
+            }
+            Event::ReturnedHome { who, hp, max_hp } => format!(
+                "#{} back home: {}/{} health, healed to {}",
+                who.0,
+                hp / 100,
+                max_hp / 100,
+                max_hp / 100
+            ),
+            Event::AuraApplied {
+                who, aura, stacks, ..
+            } => format!("#{} gains {} ({stacks})", who.0, name_of(aura)),
+            Event::AuraRemoved { who, aura } => format!("#{} loses {}", who.0, name_of(aura)),
+            Event::ResolveFull { who, .. } => format!("#{} resolve full: immune", who.0),
             Event::Slowed {
                 who,
                 ability,
@@ -2214,19 +2573,38 @@ pub(crate) fn step(
                     // and the way in, rather than the practice respawn.
                     g.defeat = Some(sim::defeat::Defeat::start(PLAYER, now, g.return_to));
                 } else {
-                    g.respawn.push((who, now + 5_000));
+                    let world_mob = g.foe_respawns.get(&who).copied().unwrap_or(false);
+                    if let Some(delay) = respawn_delay_ms(area_play.is_some(), world_mob) {
+                        g.respawn.push((who, now + delay));
+                    }
+                    g.foe_died_at.insert(who, now);
                 }
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
                 }
+                if who != PLAYER {
+                    crate::experience::grant_for_kill(g, &mut index, who);
+                }
                 // A foe that a mission names advances the player's log.
                 if who != PLAYER
                     && let Some(record) = g.foe_records.get(&who).cloned()
                 {
+                    // A task can name the foe's encounter rather than its
+                    // record (Dark Temptations' ambush names
+                    // `enc.….scout_chief_moorint`).
+                    let encounter = g.foe_spawners.get(&who).and_then(|(_, e)| e.clone());
+                    let name = match (encounter, index.missions()) {
+                        (Some(e), Some(m))
+                            if m.kills(&record).is_empty() && !m.kills(&e).is_empty() =>
+                        {
+                            e
+                        }
+                        _ => record,
+                    };
                     tick_missions(
                         g,
-                        &record,
+                        &name,
                         false,
                         &mut index,
                         shared_install.as_deref().map(|s| &s.0),
@@ -2242,27 +2620,68 @@ pub(crate) fn step(
         };
         g.log.push(line);
     }
-    // A defeated player waits out the countdown, or takes the way back at
-    // once with a key.
+    // A defeated player chooses in SWTOR's revive window (its buttons send
+    // `cmdRevivePlayer`): the nearest medical center, or reviving where they
+    // fell. The window waits until one is chosen. Without the Flash HUD the
+    // viewer's own panel takes Enter or Space and H; test scripts press
+    // them too.
     {
-        let pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
-        if sim::defeat::tick(&mut g.world, &mut g.defeat, pressed) {
-            g.log.push("you came back at the way in".to_string());
+        let flash_window = g.flash_hud;
+        let pressed =
+            |key: KeyCode| (!flash_window && keys.just_pressed(key)) || scripted_press(key);
+        let choice = g.revive_choice.take().or(if pressed(KeyCode::KeyH) {
+            Some(sim::defeat::Choice::Here)
+        } else if pressed(KeyCode::Space) || pressed(KeyCode::Enter) {
+            Some(sim::defeat::Choice::MedicalCenter)
+        } else {
+            None
+        });
+        if let Some(d) = g.defeat.as_mut()
+            && let Some(fell_at) = g.world.unit(d.who).map(|u| u.position)
+            && let Some(center) = sim::defeat::nearest_medical_center(&g.med_centers, fell_at)
+        {
+            d.return_to = center;
+        }
+        if sim::defeat::tick_choice(&mut g.world, &mut g.defeat, choice) {
+            // The walk already followed the sim this tick, so the capsule
+            // goes to the way back here, or the next tick would pull the
+            // player back to where they fell.
+            if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
+                walk.motion = viewer::collision::Motion {
+                    feet: bevy_to_area(to_bevy(at)),
+                    ..Default::default()
+                };
+            }
+            g.log.push(match choice {
+                Some(sim::defeat::Choice::Here) => "you revived where you fell".to_string(),
+                _ => "you came back at the medical center".to_string(),
+            });
             g.repeat.release();
             g.queued.clear();
         }
     }
     let keep = g.log.len().saturating_sub(6);
     g.log.drain(..keep);
-    let due: Vec<EntityId> = g
-        .respawn
+    revive_due(&mut g.world, &mut g.respawn, &mut g.foe_died_at, now);
+}
+
+/// Brings back every defeated foe whose time has come, at full health at its
+/// post; the others stay down.
+pub(crate) fn revive_due(
+    world: &mut sim::World,
+    respawn: &mut Vec<(EntityId, u64)>,
+    died_at: &mut std::collections::HashMap<EntityId, u64>,
+    now: u64,
+) {
+    let due: Vec<EntityId> = respawn
         .iter()
         .filter(|(_, at)| *at <= now)
         .map(|(w, _)| *w)
         .collect();
-    g.respawn.retain(|(_, at)| *at > now);
+    respawn.retain(|(_, at)| *at > now);
     for who in due {
-        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == who) {
+        died_at.remove(&who);
+        if let Some(u) = world.units.iter_mut().find(|u| u.id == who) {
             u.hp = u.max_hp;
             u.target = None;
             u.blocking = false;
@@ -2406,7 +2825,8 @@ pub(crate) fn sync(
         // In first person the player's own body is in the camera's way. A
         // dressed body stays on show while dead, so its death clip and pose
         // can be seen; the shapes vanish as before.
-        let shown = u.alive() || skinned.is_some();
+        let shown = (u.alive() || skinned.is_some())
+            && (u.alive() || !corpse_gone(g.foe_died_at.get(&u.id).copied(), g.world.now));
         // SWTOR's creator shows no one on its Allegiance page.
         let off_stage = u.id == PLAYER
             && creating
@@ -2493,5 +2913,91 @@ pub(crate) fn set_fov(projection: &mut Projection, degrees: f32) {
         && (p.fov - want).abs() > 1e-4
     {
         p.fov = want;
+    }
+}
+
+/// A key a test script pressed (`press:h`), taken once, as the HUD's own
+/// window keys take theirs.
+/// The movement keys a test script holds (`steer:forward,turn,strafe`), in the
+/// classic camera; `None` once it lets go (`steer:0,0,0`).
+pub(crate) static SCRIPT_STEER: std::sync::Mutex<Option<play::steer::Keys>> =
+    std::sync::Mutex::new(None);
+
+fn scripted_press(key: KeyCode) -> bool {
+    #[cfg(feature = "flash_hud")]
+    {
+        crate::flash::input::SCRIPTED_KEYS
+            .lock()
+            .is_ok_and(|mut k| k.remove(&key))
+    }
+    #[cfg(not(feature = "flash_hud"))]
+    {
+        let _ = key;
+        false
+    }
+}
+
+#[cfg(test)]
+mod respawn_tests {
+    use super::*;
+
+    const FOE: EntityId = EntityId(7);
+
+    fn downed_foe() -> World {
+        let mut w = World::default();
+        let mut foe = sim::Unit::new(FOE, 60_000, [500, 0, 0], true);
+        foe.hp = 0;
+        w.units.push(foe);
+        w
+    }
+
+    #[test]
+    fn a_world_mob_foe_stays_down_until_its_respawn() {
+        let mut w = downed_foe();
+        let died = 1_000;
+        let delay = respawn_delay_ms(true, true).unwrap();
+        let mut respawn = vec![(FOE, died + delay)];
+        let mut died_at = std::collections::HashMap::from([(FOE, died)]);
+        // Ten seconds on, and a minute on, the corpse is still a corpse.
+        for later in [10_000, 60_000] {
+            revive_due(&mut w, &mut respawn, &mut died_at, died + later);
+            assert!(!w.unit(FOE).unwrap().alive(), "back after {later} ms");
+            assert_eq!(respawn.len(), 1);
+        }
+        revive_due(
+            &mut w,
+            &mut respawn,
+            &mut died_at,
+            died + WORLD_MOB_RESPAWN_MS,
+        );
+        assert!(w.unit(FOE).unwrap().alive());
+        assert!(respawn.is_empty() && died_at.is_empty());
+    }
+
+    #[test]
+    fn a_dynamic_event_foe_never_comes_back() {
+        assert_eq!(respawn_delay_ms(true, false), None);
+    }
+
+    #[test]
+    fn a_corpse_lingers_then_goes() {
+        assert!(!corpse_gone(Some(1_000), 1_000 + 10_000));
+        assert!(corpse_gone(Some(1_000), 1_000 + CORPSE_UNLOOTED_MS));
+        assert!(!corpse_gone(None, u64::MAX));
+    }
+
+    #[test]
+    fn a_practice_foe_comes_back_soon() {
+        let mut w = downed_foe();
+        let mut respawn = vec![(FOE, respawn_delay_ms(false, false).unwrap())];
+        revive_due(
+            &mut w,
+            &mut respawn,
+            &mut Default::default(),
+            PRACTICE_RESPAWN_MS,
+        );
+        let foe = w.unit(FOE).unwrap();
+        assert!(foe.alive());
+        assert_eq!(foe.hp, foe.max_hp);
     }
 }

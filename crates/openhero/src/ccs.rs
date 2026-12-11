@@ -1957,6 +1957,60 @@ fn go_to(overlay: Option<&Overlay>, page: u32) {
     }
 }
 
+/// Zooms Customize's camera in (`up`) or out with the mouse wheel, as in
+/// SWTOR, by pressing the movie's own zoom button where it is, so its
+/// sound, its look and `ccsZoomIn`/`ccsZoomOut` stay as a click leaves
+/// them. The movie's pointer goes back to the cursor after.
+fn wheel_zoom(overlay: &Overlay, up: bool) {
+    // The movie answers a press a frame or two later: a flick of several
+    // notches presses once.
+    static PRESSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if picks().page != CUSTOMIZE || ZOOM.load(Ordering::Relaxed) == up {
+        return;
+    }
+    let Ok(mut pressed) = PRESSED.lock() else {
+        return;
+    };
+    if pressed.is_some_and(|t| t.elapsed().as_secs_f32() < 0.4) {
+        return;
+    }
+    *pressed = Some(std::time::Instant::now());
+    let Some(button) = overlay
+        .thread
+        .inspect_ui(Some("zoomBtn".to_string()))
+        .into_iter()
+        .find(|e| e.name == "zoomBtn")
+    else {
+        return;
+    };
+    let (x, y) = (
+        button.x + button.width / 2.0,
+        button.y + button.height / 2.0,
+    );
+    let mouse = |m| overlay.thread.mouse(m);
+    mouse(flash_hud::Mouse::Move { x, y });
+    mouse(flash_hud::Mouse::Down { x, y, right: false });
+    mouse(flash_hud::Mouse::Up { x, y, right: false });
+    match overlay.cursor {
+        Some((x, y)) => mouse(flash_hud::Mouse::Move { x, y }),
+        None => mouse(flash_hud::Mouse::Leave),
+    }
+}
+
+/// The mouse wheel over the character (not over the movie's own lists)
+/// zooms Customize's camera.
+pub(crate) fn wheel(
+    overlay: Option<Res<Overlay>>,
+    game: Option<Res<crate::Game>>,
+    scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+) {
+    let Some(overlay) = overlay else { return };
+    if !active() || scroll.delta.y == 0.0 || game.is_some_and(|g| g.hud_pointer) {
+        return;
+    }
+    wheel_zoom(&overlay, scroll.delta.y > 0.0);
+}
+
 /// Passes the keyboard to the movie while the creator is open, so a name
 /// can be typed into its name field.
 pub(crate) fn typing(
@@ -2053,6 +2107,8 @@ pub(crate) fn script(
     eprintln!("character creator script: {cmd}");
     match verb {
         "wait" => *until = now + arg.parse::<f32>().unwrap_or(1.0),
+        // `wheel:up` or `wheel:down`: the mouse wheel over the character.
+        "wheel" => wheel_zoom(&overlay, arg == "up"),
         "click" => {
             let v: Vec<f64> = arg
                 .split(',')
@@ -2650,7 +2706,7 @@ pub(crate) struct Crawl {
 }
 
 /// Plays a new character's class crawl full screen, then starts their
-/// game. A key or a click skips it; with no `ffmpeg`, or no movie, the game
+/// game. Escape skips it; with no `ffmpeg`, or no movie, the game
 /// starts at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn crawl(
@@ -2658,7 +2714,6 @@ pub(crate) fn crawl(
     mut images: ResMut<Assets<Image>>,
     mut audio: ResMut<Assets<AudioSource>>,
     keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
     time: Res<Time>,
     mut playing: Local<Option<Crawl>>,
     sounding: Query<Entity, With<AudioPlayer>>,
@@ -2818,19 +2873,11 @@ pub(crate) fn crawl(
     {
         img.data = Some(rgba);
     }
-    // Escape, Space, Enter or a click skips, once the crawl has shown a
-    // moment (a window gaining focus can report a press).
-    let skip_key = keys
-        .get_just_pressed()
-        .find(|k| matches!(k, KeyCode::Escape | KeyCode::Space | KeyCode::Enter))
-        .copied();
-    let skipped =
-        now - started > 1.0 && (skip_key.is_some() || mouse.just_pressed(MouseButton::Left));
+    // Only Escape skips, as in SWTOR (a click or Space does not), once the
+    // crawl has shown a moment (a window gaining focus can report a press).
+    let skipped = now - started > 1.0 && keys.just_pressed(KeyCode::Escape);
     if skipped {
-        eprintln!(
-            "character creator: crawl skip by {:?}",
-            skip_key.map_or("click".to_string(), |k| format!("{k:?}"))
-        );
+        eprintln!("character creator: crawl skip by Escape");
     }
     let ended = c.shown > 0 && now - c.last_frame > 2.0;
     if skipped || ended {

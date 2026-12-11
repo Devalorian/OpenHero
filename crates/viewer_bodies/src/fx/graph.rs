@@ -699,7 +699,14 @@ pub fn step_fx_instances(
     ),
     mut sound_queue: ResMut<FxSoundQueue>,
     mut images: ResMut<Assets<Image>>,
-    cameras: Query<(&GlobalTransform, Option<&Projection>), With<Camera3d>>,
+    cameras: Query<
+        (
+            &GlobalTransform,
+            Option<&Projection>,
+            Has<viewer::MainCamera>,
+        ),
+        With<Camera3d>,
+    >,
     bodies: Query<(Entity, &FxId, Option<&SkinnedBody>, &GlobalTransform)>,
     places: Query<&GlobalTransform>,
     children: Query<&Children>,
@@ -708,17 +715,16 @@ pub fn step_fx_instances(
     mut instances: Query<(Entity, &mut FxInstance, Has<FxStopNow>)>,
 ) {
     let dt = time.delta_secs();
-    let (cam_pos, cam_fov) = cameras
-        .iter()
-        .next()
-        .map(|(xf, proj)| {
-            let fov = match proj {
-                Some(Projection::Perspective(p)) => p.fov,
-                _ => std::f32::consts::FRAC_PI_3,
-            };
-            (Some(xf.translation()), fov)
-        })
-        .unwrap_or((None, std::f32::consts::FRAC_PI_3));
+    let (cam_pos, cam_fov) =
+        super::view_camera(cameras.iter().map(|(xf, proj, main)| ((xf, proj), main)))
+            .map(|(xf, proj)| {
+                let fov = match proj {
+                    Some(Projection::Perspective(p)) => p.fov,
+                    _ => std::f32::consts::FRAC_PI_3,
+                };
+                (Some(xf.translation()), fov)
+            })
+            .unwrap_or((None, std::f32::consts::FRAC_PI_3));
     let active_fx_count = instances.iter().len();
     if let Some(g) = game.as_ref()
         && g.is_changed()
@@ -1965,6 +1971,22 @@ pub fn step_fx_instances(
                                 &children,
                                 &blades,
                             );
+                        }
+                        // An effect that runs until it is stopped (an NPC's
+                        // mission marker, a scene's) keeps an emitter emitting
+                        // at its own interval while it lives. The marker's
+                        // layers emit one particle every 3.5 to 5 s that lives
+                        // about as long, which the continuous path (meant for
+                        // intervals under 1.5 s) would never emit again.
+                        if inst.max_age.is_infinite()
+                            && inst.channel.is_none()
+                            && !inst.stopping
+                            && e.emit_frequency >= 1.5
+                        {
+                            inst.pending.push(PendingAction {
+                                fire_at: now + e.emit_frequency,
+                                kind: ActionKind::StartEmitter(i),
+                            });
                         }
                     }
                     ActionKind::StartSubFxSpawner(i) => {

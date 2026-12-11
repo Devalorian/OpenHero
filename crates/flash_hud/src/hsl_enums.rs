@@ -31,6 +31,20 @@ pub const CON_DRAGGER_DISASSEMBLE: u32 = 25;
 pub const CON_DRAGGER_CRAFTING_STASH: u32 = 26;
 pub const CON_DRAGGER_DESTROY: u32 = 27;
 
+/// Mission type bits (`QUEST_TYPE_*`), as `MathUtility.isBitSet` numbers
+/// them: bit n is `1 << (n - 1)`.
+pub const QUEST_TYPE_CLASS: u32 = 1;
+pub const QUEST_TYPE_REPEATABLE: u32 = 6;
+
+/// Mission icon kinds (`QUEST_ICON_*`).
+pub const QUEST_ICON_STANDARD: u32 = 1;
+pub const QUEST_ICON_STORY: u32 = 2;
+pub const QUEST_ICON_REPEATABLE: u32 = 3;
+
+/// How the mission tracker words a task (`TaskRenderer.TASK_TYPE_*`).
+pub const TASK_TYPE_HIDECOUNT: u32 = 2;
+pub const TASK_TYPE_SHOWCOUNT: u32 = 3;
+
 /// `IconButtonIdBase` type enums (`ICONBUTTONID_TYPE_*`).
 pub const ICONBUTTONID_TYPE_ABILITY: f64 = 4.0;
 pub const ICONBUTTONID_TYPE_EFFECT: f64 = 5.0;
@@ -62,3 +76,7 @@ pub const EQUIP_SLOT_HANDS: u8 = 12;
 pub const EQUIP_SLOT_CHEST: u8 = 13;
 pub const EQUIP_SLOT_HEAD: u8 = 14;
 pub const EQUIP_SLOT_TACTICAL: u8 = 15;
+
+/// `QST_DIFFICULTY_*`: a mission's difficulty, as the log's drop-down lists
+/// them (`JournalTop.populateDifficultyDropDown` selects `difficulty - 1`).
+pub const QST_DIFFICULTY_STORY: f64 = 1.0;

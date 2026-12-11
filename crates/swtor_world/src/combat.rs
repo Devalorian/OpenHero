@@ -61,6 +61,12 @@ pub struct Tables {
     /// The install's names for the stats those rules name
     /// (`known::StatNames`, from `modStatData`).
     pub names: known::StatNames,
+    /// Weapon damage by weapon kind, quality and item level, from
+    /// `cbtWeaponPerLevelPrototype` (`known::WeaponTable`).
+    pub weapon: known::WeaponTable,
+    /// Armour ratings by weight, quality, level and slot, from
+    /// `cbtArmorPerLevel` (`known::ArmorTable`).
+    pub armor: known::ArmorTable,
 }
 
 /// What a character wears, and the ratings the whole set adds up to.
@@ -245,6 +251,17 @@ impl Tables {
             }
             _ => known::DerivedStats::default(),
         };
+        // Without the weapon table, a weapon attack keeps the share that
+        // stands in for its weapon (`PLAYER_WEAPON_SHARE`), so it is not a
+        // problem.
+        let weapon = source
+            .fields_by_name(known::WEAPON_TABLE)
+            .map(|fields| known::WeaponTable::from_fields(&fields))
+            .unwrap_or_default();
+        let armor = source
+            .fields_by_name(known::ARMOR_TABLE)
+            .map(|fields| known::ArmorTable::from_fields(&fields))
+            .unwrap_or_default();
         let names = match source.fields_by_name(known::STAT_DATA) {
             Ok(fields) => known::StatNames::from_fields(&fields),
             Err(error) => {
@@ -260,6 +277,8 @@ impl Tables {
                 rating,
                 derived,
                 names,
+                weapon,
+                armor,
             },
             problems,
         )
@@ -440,7 +459,7 @@ impl Worked {
 
 /// The level a record's numbers are read at: its own trainable level, else
 /// the attacker's, as the formula list says of skill-tree abilities.
-fn read_level(a: &Ability, attacker_level: u8) -> i64 {
+pub(crate) fn read_level(a: &Ability, attacker_level: u8) -> i64 {
     ability_level(&a.name).unwrap_or(i64::from(attacker_level.max(1)))
 }
 
@@ -455,7 +474,16 @@ pub fn worked(
     level: i64,
     bonus: f32,
 ) -> Result<Worked, String> {
-    worked_with(a, tables, kind, key, level, bonus, PLAYER_WEAPON_SHARE)
+    worked_with(
+        a,
+        tables,
+        kind,
+        key,
+        level,
+        bonus,
+        PLAYER_WEAPON_SHARE,
+        None,
+    )
 }
 
 /// The standard-health share a player's weapon attack is given when its
@@ -474,8 +502,10 @@ pub const PLAYER_WEAPON_SHARE: f32 = 0.1;
 /// every enemy hit.
 pub const NPC_WEAPON_SHARE: f32 = 0.1;
 
-/// As [`worked`], with the share a weapon attack with no share of its own
-/// is given, as a fraction of its coefficient.
+/// As [`worked`], with the attacker's weapon damage, and the share a weapon
+/// attack is given in its place when no weapon is known, as a fraction of
+/// its coefficient.
+#[allow(clippy::too_many_arguments)]
 pub fn worked_with(
     a: &Ability,
     tables: &Tables,
@@ -484,30 +514,76 @@ pub fn worked_with(
     level: i64,
     bonus: f32,
     weapon_share: f32,
+    weapon: Option<known::WeaponDamage>,
 ) -> Result<Worked, String> {
-    let (action, object) = match kind {
-        Kind::Damage => (a.damage.first(), known::STANDARD_DAMAGE),
-        Kind::Healing => (a.heal.first(), known::STANDARD_HEALING),
+    let action = match kind {
+        Kind::Damage => a.damage.first(),
+        Kind::Healing => a.heal.first(),
     };
     let action = *action.ok_or_else(|| match kind {
         Kind::Damage => format!("{} has no direct-damage action", a.name),
         Kind::Healing => format!("{} has no healing action known yet", a.name),
     })?;
+    worked_action(
+        a,
+        action,
+        tables,
+        kind,
+        key,
+        level,
+        bonus,
+        weapon_share,
+        weapon,
+    )
+}
+
+/// As [`worked_with`], for one given action of the ability rather than its
+/// first: a follow-up strike (`Ability::follow_ups`) is worked the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn worked_action(
+    a: &Ability,
+    mut action: known::Damage,
+    tables: &Tables,
+    kind: Kind,
+    key: i64,
+    level: i64,
+    bonus: f32,
+    weapon_share: f32,
+    weapon: Option<known::WeaponDamage>,
+) -> Result<Worked, String> {
+    let object = match kind {
+        Kind::Damage => known::STANDARD_DAMAGE,
+        Kind::Healing => known::STANDARD_HEALING,
+    };
     let standard_health = tables
         .at(kind, key, level)
         .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
         as f32;
-    // A weapon attack (action 8) gives no standard-health share: its base is
-    // the weapon's own damage, which nothing reads yet. The caller says what
-    // stands in for it (see `PLAYER_WEAPON_SHARE` and `NPC_WEAPON_SHARE`).
-    let mut action = action;
+    // A weapon ability (no Force or tech spell type) adds the wielded
+    // weapon's damage, scaled by its amount modifier. A weapon attack
+    // (action 8) gives no standard-health share: with no weapon known, a
+    // share of its coefficient stands in for the weapon (see
+    // `PLAYER_WEAPON_SHARE` and `NPC_WEAPON_SHARE`).
+    let strikes_with_weapon = kind == Kind::Damage
+        && a.meta.spell_type == known::SpellType::None
+        && action.amount_modifier > -1.0;
+    let (mut weapon_min, mut weapon_max) = match (strikes_with_weapon, weapon) {
+        (true, Some(w)) => (w.min, w.max),
+        _ => (0.0, 0.0),
+    };
     if action.standard_health_min == 0.0
         && action.standard_health_max == 0.0
         && action.coefficient > 0.0
         && kind == Kind::Damage
+        && weapon_max == 0.0
     {
-        action.standard_health_min = action.coefficient * weapon_share;
-        action.standard_health_max = action.coefficient * weapon_share;
+        let stand_in = action.coefficient * weapon_share * standard_health;
+        if strikes_with_weapon {
+            (weapon_min, weapon_max) = (stand_in, stand_in);
+        } else {
+            let share = action.coefficient * weapon_share;
+            (action.standard_health_min, action.standard_health_max) = (share, share);
+        }
     }
     let at = |roll: i32| -> Centi {
         match kind {
@@ -518,6 +594,8 @@ pub fn worked_with(
                 action.amount_modifier,
                 bonus,
                 standard_health,
+                weapon_min,
+                weapon_max,
                 roll,
             ),
             Kind::Healing => sim::resolve::ability_healing(
@@ -548,6 +626,27 @@ pub fn damage(
     attacker_level: u8,
     bonus_damage: f32,
 ) -> Result<Worked, String> {
+    damage_with_weapon(
+        a,
+        tables,
+        keys,
+        attacker,
+        attacker_level,
+        bonus_damage,
+        None,
+    )
+}
+
+/// As [`damage`], with the attacker's wielded weapon's damage range.
+pub fn damage_with_weapon(
+    a: &Ability,
+    tables: &Tables,
+    keys: &Keys,
+    attacker: Attacker,
+    attacker_level: u8,
+    bonus_damage: f32,
+    weapon: Option<known::WeaponDamage>,
+) -> Result<Worked, String> {
     let share = match attacker {
         Attacker::Player => PLAYER_WEAPON_SHARE,
         Attacker::Rank(_) => NPC_WEAPON_SHARE,
@@ -560,6 +659,7 @@ pub fn damage(
         read_level(a, attacker_level),
         bonus_damage,
         share,
+        weapon,
     )
 }
 
@@ -616,6 +716,8 @@ pub struct Caster {
     pub attacker: Attacker,
     pub level: u8,
     pub bonus_damage: f32,
+    /// The wielded weapon's damage range (`Tables::weapon`), if known.
+    pub weapon: Option<known::WeaponDamage>,
 }
 
 /// The sim's own definition of an ability (`sim::AbilityDef`), built from the
@@ -696,6 +798,8 @@ pub fn definition(
     def.on_gcd = shape.on_gcd;
     def.activation = shape.activation;
     def.stun = a.controls.stun_ms.map_or(0, u64::from);
+    def.taunt = a.controls.taunt_ms.is_some();
+    def.taunt_ms = a.controls.taunt_ms.map_or(0, u64::from);
     def.slow = a
         .controls
         .slow
@@ -733,17 +837,85 @@ pub fn definition(
         sim::Defence::Blockable
     };
     if !a.damage.is_empty() {
-        let hit = damage(
+        let hit = damage_with_weapon(
             a,
             tables,
             keys,
             caster.attacker,
             caster.level,
             caster.bonus_damage,
+            caster.weapon,
         )?;
         def.damage = (hit.min + hit.max) / 2;
+        // Its weapon follow-ups land after the first hit on the same
+        // target, each rolled on its own (Slash, Cyclone Slash).
+        let share = match caster.attacker {
+            Attacker::Player => PLAYER_WEAPON_SHARE,
+            Attacker::Rank(_) => NPC_WEAPON_SHARE,
+        };
+        for strike in &a.follow_ups {
+            let hit = worked_action(
+                a,
+                *strike,
+                tables,
+                Kind::Damage,
+                keys.key(caster.attacker),
+                read_level(a, caster.level),
+                caster.bonus_damage,
+                share,
+                caster.weapon,
+            )?;
+            let amount = (hit.min + hit.max) / 2;
+            if amount > 0 {
+                def.follow_ups.push(amount);
+            }
+        }
     }
-    if !a.heal.is_empty() {
+    // Its buffs and debuffs, from its effect records: they carry its stuns,
+    // roots, slows and self guards, gated as the records gate them, so the
+    // older single-number readings step aside.
+    if !a.effect_records.is_empty() {
+        let plan = crate::auras::plan(a);
+        def.auras = crate::auras::uses(a, tables, keys, caster);
+        def.tags = crate::auras::ability_tags(a);
+        def.deeds = crate::auras::deeds_on_land(a, tables, keys, caster);
+        if plan.controls {
+            def.stun = 0;
+            def.slow = None;
+        }
+        def.guard = None;
+        // A channel's ticks are its own damage already (`definition`
+        // shares the strike over them), so its auras add none.
+        if matches!(
+            def.activation,
+            Some(swtor_prep::combat::Activation::Channel { .. })
+        ) {
+            for u in &mut def.auras {
+                if u.aura.tick.is_some_and(|t| !t.heal) {
+                    u.aura.tick = None;
+                }
+            }
+        }
+        if let Some(ms) = plan.interrupt_ms
+            && def.interrupts == 0
+        {
+            def.interrupts = ms;
+        }
+    }
+    // Heals that live only in lasting records (Enure's on-apply heal, a
+    // talent's heal on damage taken) are the auras' to play, not a heal
+    // the ability lands at once.
+    let heals_in = |lasting: bool| {
+        a.effect_records
+            .iter()
+            .filter(|(_, _, r)| r.lasts() == lasting)
+            .flat_map(|(_, _, r)| r.actions())
+            .filter(|(_, x)| x.kind == known::ACTION_HEAL)
+            .count()
+    };
+    let aura_heals_only =
+        !a.effect_records.is_empty() && heals_in(false) == 0 && heals_in(true) >= a.heal.len();
+    if !a.heal.is_empty() && !aura_heals_only {
         let level = read_level(a, caster.level);
         let key = keys.key(caster.attacker);
         let standard_health = tables.at(Kind::Healing, key, level).ok_or_else(|| {
@@ -758,6 +930,21 @@ pub fn definition(
             standard_health,
             share: (action.standard_health_min, action.standard_health_max),
         });
+    }
+    // A bolt or a thrown saber flies to its target (`InvokeProjectile`).
+    def.travel = crate::auras::travel(a);
+    // Charges, when it holds more than one; a single charge is its cooldown.
+    if let Some(max) = a.numbers.charges_max.filter(|m| *m > 1) {
+        let recharge = a
+            .numbers
+            .charge_recharge_seconds
+            .filter(|s| *s > 0)
+            .map_or(def.cooldown, |s| s as u64 * 1_000);
+        def.charges = Some((
+            a.numbers.charges_initial.unwrap_or(0).clamp(0, max) as u32,
+            max as u32,
+            recharge,
+        ));
     }
     Ok(def)
 }
@@ -1349,6 +1536,7 @@ mod tests {
             attacker: Attacker::Player,
             level: 50,
             bonus_damage: 0.0,
+            weapon: None,
         }
     }
 

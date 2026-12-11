@@ -1,0 +1,651 @@
+//! What auras do when something happens to their wearers: the sub-effects
+//! of an effect record that wait for a trigger (`effTrigger_*`), such as a
+//! proc on a critical hit, a charge gained each time an ability is used, a
+//! clean-up when the aura ends. Each is an [`aura::Reaction`]: when it runs,
+//! what it checks, whom its deeds go to and what they are.
+//!
+//! The world calls [`World::react`] at each moment a trigger names (a hit
+//! landing, a heal, an ability used, an aura ending, combat starting or
+//! ending, a kill), with what happened as a [`Ctx`]. Reactions may set off
+//! further ones (a proc's buff ending, a strike from a proc); the chain stops
+//! [`MAX_DEPTH`] deep, as a safeguard against records that call each other.
+
+use crate::aura::{Aura, Check, Deed, On, Reaction, Whom};
+use crate::{Event, PeriodicInstance, World};
+use play::{AbilityId, EntityId};
+
+/// How deep reactions may set one another off in one moment.
+pub const MAX_DEPTH: u8 = 4;
+
+/// What set a reaction off: the other side (whom the wearer hit, who hit
+/// it), the ability, and whether it was a critical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ctx {
+    pub other: Option<EntityId>,
+    /// The ability behind it, or (`On::EffectReceived`) the aura that went
+    /// on.
+    pub ability: Option<AbilityId>,
+    pub critical: bool,
+    /// The aura that went on was one already there, refreshed.
+    pub refresh: bool,
+}
+
+impl World {
+    /// Runs the reactions of every aura on `who` that wait for `on`.
+    pub fn react(&mut self, who: EntityId, on: On, ctx: Ctx) {
+        if self.react_depth >= MAX_DEPTH {
+            return;
+        }
+        let now = self.now;
+        let ready: Vec<Aura> = self
+            .auras
+            .iter()
+            .filter(|a| {
+                a.target == who && a.ends > now && a.def.reactions.iter().any(|r| r.on == on)
+            })
+            .cloned()
+            .collect();
+        for a in ready {
+            self.react_aura(&a, on, ctx);
+        }
+    }
+
+    /// Runs one aura's reactions that wait for `on`: an aura that is still
+    /// on, or one coming off (its clean-up).
+    pub fn react_aura(&mut self, a: &Aura, on: On, ctx: Ctx) {
+        if self.react_depth >= MAX_DEPTH {
+            return;
+        }
+        self.react_depth += 1;
+        let now = self.now;
+        for (i, r) in a
+            .def
+            .reactions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.on == on)
+        {
+            let i = i as u8;
+            let resting = self
+                .proc_rests
+                .iter()
+                .any(|&(w, id, j, until)| w == a.target && id == a.def.id && j == i && until > now);
+            if resting || !self.passes(a, r, ctx) {
+                continue;
+            }
+            // Talents shorten (or lengthen) a proc's internal cooldown.
+            let every = if r.every > 0 {
+                (r.every as i64
+                    + i64::from(self.meta(a.source, a.def.from, crate::aura::MetaStat::ProcRest)))
+                .max(0) as u64
+            } else {
+                0
+            };
+            if every > 0 {
+                self.proc_rests.retain(|&(_, _, _, until)| until > now);
+                self.proc_rests.push((a.target, a.def.id, i, now + every));
+            }
+            self.perform(a, r, ctx);
+        }
+        self.react_depth -= 1;
+    }
+
+    fn whom(&self, a: &Aura, w: Whom, ctx: Ctx) -> Option<EntityId> {
+        self.whoms(a, w, ctx).into_iter().next()
+    }
+
+    /// Everyone `w` names for aura `a`: one unit, or a group, or nobody
+    /// (no companion out, no master).
+    pub fn whoms(&self, a: &Aura, w: Whom, ctx: Ctx) -> Vec<EntityId> {
+        self.reach(a.target, a.source, w, ctx.other)
+    }
+
+    /// Whom `w` names for `wearer`: as `whoms`, from a wearer, a source and
+    /// the other side of what happened.
+    pub fn reach(
+        &self,
+        wearer: EntityId,
+        source: EntityId,
+        w: Whom,
+        other: Option<EntityId>,
+    ) -> Vec<EntityId> {
+        let alive = |id: EntityId| self.unit(id).is_some_and(|u| u.alive());
+        match w {
+            Whom::Wearer => vec![wearer],
+            Whom::Source => vec![source],
+            Whom::Other => other.into_iter().collect(),
+            Whom::Companion => self
+                .unit(wearer)
+                .and_then(|u| u.companion)
+                .filter(|c| alive(*c))
+                .into_iter()
+                .collect(),
+            Whom::Master => self
+                .unit(wearer)
+                .and_then(|u| u.master)
+                .filter(|m| alive(*m))
+                .into_iter()
+                .collect(),
+            Whom::Group => {
+                let party = self.unit(wearer).map_or(0, |u| u.party);
+                let mut out = vec![wearer];
+                if party != 0 {
+                    out.extend(
+                        self.units
+                            .iter()
+                            .filter(|u| u.id != wearer && u.party == party && u.alive())
+                            .map(|u| u.id),
+                    );
+                }
+                out
+            }
+        }
+    }
+
+    fn passes(&mut self, a: &Aura, r: &Reaction, ctx: Ctx) -> bool {
+        for c in &r.checks {
+            let ok = match c {
+                Check::Critical => ctx.critical,
+                Check::Chance(per_mille) => {
+                    // Talents raise a proc's chance.
+                    let more = self.meta(a.source, a.def.from, crate::aura::MetaStat::ProcChance);
+                    self.rng.chance(*per_mille as i32 + more)
+                }
+                Check::Has { who, aura, negated } => {
+                    let has = self.whom(a, *who, ctx).is_some_and(|w| {
+                        self.auras_on(w)
+                            .any(|x| x.def.id == *aura || x.def.from == *aura)
+                    });
+                    has != *negated
+                }
+                Check::Ability(list) => ctx.ability.is_some_and(|x| list.contains(&x)),
+                Check::AbilityTag(tags) => ctx
+                    .ability
+                    .and_then(|x| self.ability(x))
+                    .is_some_and(|d| d.tags.iter().any(|t| tags.contains(t))),
+                Check::HasTag { who, tags, negated } => {
+                    let has = self.whom(a, *who, ctx).is_some_and(|w| {
+                        self.auras_on(w)
+                            .any(|x| x.def.tags.iter().any(|t| tags.contains(t)))
+                    });
+                    has != *negated
+                }
+                Check::Charges(n) => self.charges_of(a) >= *n,
+                Check::HealthUnder { who, per_mille } => self
+                    .whom(a, *who, ctx)
+                    .and_then(|w| self.unit(w))
+                    .is_some_and(|u| u.hp * 1_000 < u.max_hp * i64::from(*per_mille)),
+                Check::Enemy(enemy) => {
+                    let (Some(me), Some(other)) =
+                        (self.unit(a.target), ctx.other.and_then(|o| self.unit(o)))
+                    else {
+                        return false;
+                    };
+                    me.opposes(other) == *enemy
+                }
+                Check::Toughness {
+                    who,
+                    cmp,
+                    value,
+                    negated,
+                } => self
+                    .whom(a, *who, ctx)
+                    .and_then(|w| self.unit(w))
+                    .is_some_and(|u| {
+                        crate::aura::toughness_holds(u.toughness, *cmp, *value) != *negated
+                    }),
+                Check::Resource { who, cmp, amount } => self
+                    .whom(a, *who, ctx)
+                    .and_then(|w| self.unit(w))
+                    .is_some_and(|u| match cmp {
+                        2 => u.resource.current < *amount,
+                        3 => u.resource.current > *amount,
+                        4 => u.resource.current == *amount,
+                        5 => u.resource.current <= *amount,
+                        _ => u.resource.current >= *amount,
+                    }),
+                Check::IsSource { who, negated } => {
+                    (self.whom(a, *who, ctx) == Some(a.source)) != *negated
+                }
+                Check::InGroup { who, negated } => {
+                    let party = self.unit(a.target).map_or(0, |u| u.party);
+                    let other = self.whom(a, *who, ctx);
+                    let inside = other == Some(a.target)
+                        || (party != 0
+                            && other
+                                .and_then(|o| self.unit(o))
+                                .is_some_and(|u| u.party == party));
+                    inside != *negated
+                }
+                Check::Received {
+                    tags,
+                    from_source,
+                    refreshes,
+                } => {
+                    let Some(id) = ctx.ability.filter(|id| *id != a.def.id) else {
+                        return false;
+                    };
+                    (!ctx.refresh || *refreshes)
+                        && (!*from_source || ctx.other == Some(a.source))
+                        && self
+                            .auras_on(a.target)
+                            .any(|x| x.def.id == id && x.def.tags.iter().any(|t| tags.contains(t)))
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The charges the running copy of `a` holds now.
+    fn charges_of(&self, a: &Aura) -> u32 {
+        self.auras
+            .iter()
+            .find(|x| x.def.id == a.def.id && x.target == a.target && x.source == a.source)
+            .map_or(a.charges, |x| x.charges)
+    }
+
+    fn perform(&mut self, a: &Aura, r: &Reaction, ctx: Ctx) {
+        for to in self.whoms(a, r.to, ctx) {
+            self.perform_on(a, r, ctx, to);
+        }
+    }
+
+    fn perform_on(&mut self, a: &Aura, r: &Reaction, ctx: Ctx, to: EntityId) {
+        for d in &r.deeds {
+            match d {
+                // Whoever put the aura on does what it does: the player
+                // whose passive procs, the caster whose debuff goes off.
+                Deed::Apply(def) => self.apply_aura(a.source, to, def),
+                Deed::RemoveSelf => {
+                    let now = self.now;
+                    for x in &mut self.auras {
+                        if x.def.id == a.def.id
+                            && x.target == a.target
+                            && x.source == a.source
+                            && x.ends > now
+                        {
+                            x.ends = now;
+                            x.cut = true;
+                        }
+                    }
+                    self.expire_now();
+                }
+                Deed::Remove(id) => self.remove_aura(to, *id),
+                Deed::RemoveTagged(tags) => {
+                    let ids: Vec<AbilityId> = self
+                        .auras_on(to)
+                        .filter(|x| x.def.tags.iter().any(|t| tags.contains(t)))
+                        .map(|x| x.def.id)
+                        .collect();
+                    for id in ids {
+                        self.remove_aura(to, id);
+                    }
+                }
+                Deed::Charges { tags, n } if tags.is_empty() => self.add_charges(a, *n),
+                Deed::Charges { tags, n } => {
+                    let tagged: Vec<Aura> = self
+                        .auras_on(to)
+                        .filter(|x| x.def.tags.iter().any(|t| tags.contains(t)))
+                        .cloned()
+                        .collect();
+                    for x in tagged {
+                        self.add_charges(&x, *n);
+                    }
+                }
+                Deed::Cooldown(ability, by) => self.move_cooldown(to, *ability, *by),
+                Deed::Heal(per_mille) => {
+                    let Some(u) = self.unit_mut(to) else { continue };
+                    if !u.alive() {
+                        continue;
+                    }
+                    let before = u.hp;
+                    u.hp = (u.hp + u.max_hp * i64::from(*per_mille) / 1_000).min(u.max_hp);
+                    let amount = u.hp - before;
+                    self.events.push(Event::Healed {
+                        by: a.source,
+                        on: to,
+                        ability: a.def.id,
+                        amount,
+                        critical: false,
+                    });
+                }
+                Deed::Resource(amount) => {
+                    if let Some(u) = self.unit_mut(to) {
+                        if *amount >= 0 {
+                            u.resource.gain(*amount);
+                        } else {
+                            u.resource.spend(-*amount);
+                        }
+                    }
+                }
+                Deed::Damage(t) => {
+                    // A strike its owner's aura makes goes at the other
+                    // side of what happened, never at the owner.
+                    let to = if to == a.source {
+                        match ctx.other {
+                            Some(o) if o != a.source => o,
+                            _ => continue,
+                        }
+                    } else {
+                        to
+                    };
+                    let inst = PeriodicInstance {
+                        ability: a.def.id,
+                        source: a.source,
+                        target: to,
+                        tick_amount: t.amount,
+                        interval_ms: t.every,
+                        next_tick: self.now,
+                        ends: self.now + 1,
+                        is_heal: false,
+                        attack: t.attack,
+                        damage_type: t.damage_type,
+                        can_crit: t.can_crit,
+                    };
+                    self.periodic_hit(inst);
+                }
+                Deed::ResetTimer => {
+                    let now = self.now;
+                    let more =
+                        i64::from(self.meta(a.source, a.def.from, crate::aura::MetaStat::Duration));
+                    let mut refreshed = None;
+                    for x in &mut self.auras {
+                        if x.def.id == a.def.id
+                            && x.target == a.target
+                            && x.source == a.source
+                            && x.ends > now
+                            && !x.def.permanent()
+                        {
+                            x.ends =
+                                now + (x.def.duration as i64 + more).max(crate::TICK as i64) as u64;
+                            refreshed = Some((x.stacks, x.ends));
+                        }
+                    }
+                    if let Some((stacks, until)) = refreshed {
+                        self.events.push(Event::AuraApplied {
+                            who: a.target,
+                            by: a.source,
+                            aura: a.def.id,
+                            stacks,
+                            until,
+                        });
+                    }
+                }
+                Deed::Execute(ability) => self.execute(a.source, to, *ability),
+                Deed::StartCooldown { ability, ms, paced } => {
+                    let now = self.now;
+                    if let Some(idx) = self.abilities.iter().position(|d| d.id == *ability)
+                        && let Some(u) = self.unit_mut(to)
+                    {
+                        let pace = if *paced { u.pace } else { 100 };
+                        u.caster.start_cooldown(idx as u32, now, *ms, pace);
+                    }
+                }
+                Deed::SpendHealth { of_current, of_max } => {
+                    if let Some(u) = self.unit_mut(to)
+                        && u.alive()
+                    {
+                        let cost = u.hp * i64::from(*of_current) / 1_000
+                            + u.max_hp * i64::from(*of_max) / 1_000;
+                        u.hp = (u.hp - cost).max(1);
+                    }
+                }
+                Deed::CancelCast => self.cancel_cast(to),
+                Deed::CooldownShare(ability, per_mille) => {
+                    self.move_cooldown_share(to, *ability, *per_mille)
+                }
+                Deed::AbilityCharges(ability, n) => self.add_ability_charges(to, *ability, *n),
+                Deed::Recharge(ability, ms) => self.move_recharge(to, *ability, *ms),
+                Deed::Extend { tags, ms } => {
+                    let now = self.now;
+                    let mut changed = vec![];
+                    for x in &mut self.auras {
+                        if x.target == to
+                            && x.ends > now
+                            && !x.def.permanent()
+                            && x.def.tags.iter().any(|t| tags.contains(t))
+                        {
+                            x.ends = (x.ends as i64 + ms).max(now as i64) as u64;
+                            changed.push((x.def.id, x.source, x.stacks, x.ends));
+                        }
+                    }
+                    for (aura, by, stacks, until) in changed {
+                        self.events.push(Event::AuraApplied {
+                            who: to,
+                            by,
+                            aura,
+                            stacks,
+                            until,
+                        });
+                    }
+                    self.expire_now();
+                }
+            }
+        }
+    }
+
+    /// `by` uses `ability` on `on` at once, as an effect makes it
+    /// (`ExecuteAbility`): no cost, no cooldown, no global cooldown.
+    pub fn execute(&mut self, by: EntityId, on: EntityId, ability: AbilityId) {
+        let Some(def) = self.ability(ability).cloned() else {
+            return;
+        };
+        self.land_with_ground(by, &def, Some(on), None);
+    }
+
+    /// `who`'s cast or channel stops (`AbilityCancel`).
+    pub fn cancel_cast(&mut self, who: EntityId) {
+        let now = self.now;
+        let Some(u) = self.unit_mut(who) else { return };
+        if let Some(swtor_prep::combat::CastEvent::Broken { ability, .. }) = u
+            .caster
+            .break_off(now, swtor_prep::combat::Break::Cancelled)
+        {
+            u.cast_origin = None;
+            u.cast_pushbacks = 0;
+            let id = self.abilities[ability as usize].id;
+            self.events.push(Event::CastBroken {
+                by: who,
+                ability: id,
+            });
+        }
+    }
+
+    /// Moves `who`'s cooldown on `ability` on by a share of what is left,
+    /// per mille (-1000 finishes it).
+    pub fn move_cooldown_share(&mut self, who: EntityId, ability: AbilityId, per_mille: i32) {
+        let Some(idx) = self.abilities.iter().position(|d| d.id == ability) else {
+            return;
+        };
+        let now = self.now;
+        let Some(u) = self.unit_mut(who) else { return };
+        for (a, ready) in &mut u.caster.cooldowns {
+            if *a as usize == idx && *ready > now {
+                let left = (*ready - now) as i64;
+                *ready =
+                    (*ready as i64 + left * i64::from(per_mille) / 1_000).max(now as i64) as u64;
+            }
+        }
+    }
+
+    /// Adds `n` charges (or spends them) to the running copy of `a`, up to
+    /// its limit; at none left it comes off, unless it keeps at zero.
+    fn add_charges(&mut self, a: &Aura, n: i32) {
+        let now = self.now;
+        let Some(i) = self.auras.iter().position(|x| {
+            x.def.id == a.def.id && x.target == a.target && x.source == a.source && x.ends > now
+        }) else {
+            return;
+        };
+        let x = &mut self.auras[i];
+        let max = x
+            .def
+            .charges
+            .map_or(u32::MAX, |(_, m)| if m == 0 { u32::MAX } else { m });
+        let before = x.charges;
+        x.charges = (i64::from(x.charges) + i64::from(n)).clamp(0, i64::from(max)) as u32;
+        let after = x.charges;
+        let gone = after == 0 && !x.def.persist_at_zero && before > 0;
+        if gone {
+            x.ends = now;
+            x.cut = true;
+        }
+        let copy = x.clone();
+        if after != before {
+            self.events.push(Event::AuraApplied {
+                who: copy.target,
+                by: copy.source,
+                aura: copy.def.id,
+                stacks: copy.stacks,
+                until: copy.ends,
+            });
+            let on = if after > before {
+                On::ChargesUp
+            } else {
+                On::ChargesDown
+            };
+            self.react_aura(&copy, on, Ctx::default());
+        }
+        if gone {
+            self.expire_now();
+        }
+    }
+
+    /// Moves `who`'s cooldown on `ability` on by `by` ms (negative brings it
+    /// nearer), or finishes it (`None`).
+    pub fn move_cooldown(&mut self, who: EntityId, ability: AbilityId, by: Option<i64>) {
+        let Some(idx) = self.abilities.iter().position(|d| d.id == ability) else {
+            return;
+        };
+        // An ability holding several charges cools down by recharging them:
+        // its next charge comes sooner (at once when finished).
+        if self.abilities[idx].charges.is_some_and(|c| c.1 > 1) {
+            let now = self.now;
+            if let Some(u) = self.unit_mut(who)
+                && let Some(e) = u.charges.iter_mut().find(|(a, _, _)| *a as usize == idx)
+                && e.2 > 0
+            {
+                e.2 = match by {
+                    None => now,
+                    Some(ms) => (e.2 as i64 + ms).max(now as i64) as u64,
+                };
+            }
+            return;
+        }
+        let now = self.now;
+        let Some(u) = self.unit_mut(who) else { return };
+        for (a, ready) in &mut u.caster.cooldowns {
+            if *a as usize == idx && *ready > now {
+                *ready = match by {
+                    None => now,
+                    Some(ms) => (*ready as i64 + ms).max(now as i64) as u64,
+                };
+            }
+        }
+    }
+
+    /// A hit `by` landed on `on`: their auras' reactions to it.
+    pub(crate) fn after_hit(
+        &mut self,
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        amount: i64,
+        critical: bool,
+    ) {
+        if amount <= 0 || by == on {
+            return;
+        }
+        let ctx = |other| Ctx {
+            other: Some(other),
+            ability: Some(ability),
+            critical,
+            refresh: false,
+        };
+        self.react(by, On::DamageDealt, ctx(on));
+        self.react(on, On::DamageTaken, ctx(by));
+        if !self.unit(on).is_some_and(|u| u.alive()) {
+            self.react(by, On::Kill, ctx(on));
+        }
+    }
+
+    /// An ability's own deeds as it lands (`AbilityDef::deeds`): `by` used
+    /// it on `on`.
+    pub(crate) fn run_deeds(
+        &mut self,
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        deeds: &[(Whom, Deed)],
+    ) {
+        let now = self.now;
+        let a = Aura {
+            def: crate::aura::AuraDef::new(ability, 0),
+            source: by,
+            target: on,
+            stacks: 1,
+            started: now,
+            ends: now,
+            next_tick: now,
+            absorb_left: 0,
+            health_added: 0,
+            charges: 0,
+            cut: true,
+        };
+        let ctx = Ctx {
+            other: Some(on),
+            ability: Some(ability),
+            critical: false,
+            refresh: false,
+        };
+        for (whom, deed) in deeds {
+            let r = Reaction {
+                on: On::Removed,
+                every: 0,
+                checks: vec![],
+                to: *whom,
+                deeds: vec![deed.clone()],
+            };
+            self.perform(&a, &r, ctx);
+        }
+    }
+
+    /// `on` avoided `by`'s attack: its auras' reactions to that.
+    pub(crate) fn after_avoided(&mut self, by: EntityId, on: EntityId, ability: AbilityId) {
+        self.react(
+            on,
+            On::Avoided,
+            Ctx {
+                other: Some(by),
+                ability: Some(ability),
+                critical: false,
+                refresh: false,
+            },
+        );
+    }
+
+    /// A heal `by` gave `on`: their auras' reactions to it.
+    pub(crate) fn after_heal(
+        &mut self,
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        amount: i64,
+        critical: bool,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+        let ctx = |other| Ctx {
+            other: Some(other),
+            ability: Some(ability),
+            critical,
+            refresh: false,
+        };
+        self.react(by, On::HealingDealt, ctx(on));
+        self.react(on, On::HealingTaken, ctx(by));
+    }
+}

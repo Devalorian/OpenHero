@@ -3,7 +3,7 @@
 //! window, so the viewer's assembly and a report share one walk.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use fmt_swtor::area::{self, Area};
 use fmt_swtor::gr2;
@@ -25,7 +25,7 @@ pub struct Placed {
     /// (pitch about x, yaw about y, roll about z); see
     /// `viewer::model::placement_rotation`.
     pub rotation: [f32; 3],
-    pub model: Rc<gr2::Model>,
+    pub model: Arc<gr2::Model>,
     /// An effect's own colour ([`placed_tint`]): a light's fog is drawn in
     /// the colour its placement gives it. `None` for white and for models
     /// that are not effects.
@@ -131,10 +131,12 @@ impl ParsedArea {
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let prio = tor_vfs::priority::Inherit::here();
             let per_worker = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(scope.spawn(|| {
+                        tor_vfs::priority::inherit(prio);
                         let mut out = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -226,7 +228,7 @@ pub fn area_models_from(
             }
         }
     }
-    let mut cache: std::collections::HashMap<u64, Result<Rc<gr2::Model>, String>> =
+    let mut cache: std::collections::HashMap<u64, Result<Arc<gr2::Model>, String>> =
         std::collections::HashMap::with_capacity(unique_assets.len());
     let workers = std::thread::available_parallelism()
         .map(|p| p.get())
@@ -238,10 +240,12 @@ pub fn area_models_from(
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let prio = tor_vfs::priority::Inherit::here();
         let decoded = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
                     let mut out = Vec::with_capacity(unique_assets.len() / workers + 1);
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -270,7 +274,7 @@ pub fn area_models_from(
                 .collect::<Vec<_>>()
         });
         for (id, res) in decoded {
-            cache.insert(id, res.map(Rc::new));
+            cache.insert(id, res.map(Arc::new));
         }
     }
     // Every instance by id: a model may be placed relative to a parent
@@ -295,7 +299,7 @@ pub fn area_models_from(
                 continue;
             }
             let model = match cache.get(&inst.asset) {
-                Some(Ok(model)) => Rc::clone(model),
+                Some(Ok(model)) => Arc::clone(model),
                 Some(Err(problem)) => {
                     problems.push(problem.clone());
                     continue;
@@ -343,7 +347,7 @@ pub fn area_folder(area_id: &str) -> String {
     }
 }
 
-pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Model>, String> {
+pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Arc<gr2::Model>, String> {
     let file = format!(
         "/resources/{}",
         path.replace('\\', "/").trim_start_matches('/')
@@ -352,7 +356,7 @@ pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Mode
         None => Err(format!("not in the install: {path}")),
         Some(Err(error)) => Err(format!("{path}: {error}")),
         Some(Ok(bytes)) => gr2::read(&bytes)
-            .map(Rc::new)
+            .map(Arc::new)
             .map_err(|error| format!("{path}: could not be read ({error})")),
     }
 }
@@ -398,7 +402,17 @@ pub struct PlacedPart {
 /// Each material's look is read once per name, and a part whose `.mat` is
 /// missing or unreadable does not hide anything.
 pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
+    /// One drawn, non-empty part of a model: its material, whether the
+    /// material is a hidden helper, and its box in the model's own space.
+    struct ModelPart {
+        material: Option<String>,
+        hidden: bool,
+        local: Box3,
+    }
     let mut solid: HashMap<String, bool> = Default::default();
+    // A model placed many times splits its meshes and bounds its parts once:
+    // an area places a few hundred models tens of thousands of times.
+    let mut by_model: HashMap<*const gr2::Model, Arc<Vec<ModelPart>>> = Default::default();
     let mut out = Vec::new();
     // A debugging aid: `OPENHERO_HIDE_MODELS=fog_box,skies` leaves out every
     // model whose path holds one of the words.
@@ -421,42 +435,55 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
             }
         }
         let turn = placement_turn(p.rotation);
-        let mut index = 0;
-        for mesh in &p.model.meshes {
-            if !crate::models::drawn(mesh) {
+        let parts = by_model
+            .entry(Arc::as_ptr(&p.model))
+            .or_insert_with(|| {
+                let mut parts = Vec::new();
+                for mesh in &p.model.meshes {
+                    if !crate::models::drawn(mesh) {
+                        continue;
+                    }
+                    for part in mesh.submeshes() {
+                        if part.indices.is_empty() {
+                            continue;
+                        }
+                        let material = part
+                            .material
+                            .and_then(|named| p.model.materials.get(named as usize))
+                            .cloned();
+                        let hidden = material.as_deref().is_some_and(hidden_material);
+                        parts.push(ModelPart {
+                            local: part_bounds(mesh, &part.indices),
+                            material,
+                            hidden,
+                        });
+                    }
+                }
+                Arc::new(parts)
+            })
+            .clone();
+        for (index, part) in parts.iter().enumerate() {
+            // A hidden helper is counted, so the next part keeps its own
+            // index, but drawn nowhere.
+            if part.hidden {
                 continue;
             }
-            for part in mesh.submeshes() {
-                if part.indices.is_empty() {
-                    continue;
-                }
-                let material = part
-                    .material
-                    .and_then(|named| p.model.materials.get(named as usize))
-                    .cloned();
-                if material.as_deref().is_some_and(hidden_material) {
-                    // Counted, so the next part keeps its own index.
-                    index += 1;
-                    continue;
-                }
-                // A part hides what stands behind it only when its `.mat` is
-                // opaque and not a hologram, read from the file without
-                // decoding a texture.
-                let holds = material.as_deref().is_some_and(|name| {
-                    *solid.entry(name.to_string()).or_insert_with(|| {
-                        materials::surface(files, name).is_some_and(|surface| surface.solid())
-                    })
-                });
-                let local = part_bounds(mesh, &part.indices);
-                out.push(PlacedPart {
-                    placement: at,
-                    index,
-                    material: material.map(|m| tinted_material(&m, p.tint)),
-                    bounds: Box3::placed(&local, p.position, turn, p.scale),
-                    occluder: holds.then(|| Occluder::placed(&local, p.position, turn, p.scale)),
-                });
-                index += 1;
-            }
+            // A part hides what stands behind it only when its `.mat` is
+            // opaque and not a hologram, read from the file without decoding
+            // a texture.
+            let holds = part.material.as_deref().is_some_and(|name| {
+                *solid.entry(name.to_string()).or_insert_with(|| {
+                    materials::surface(files, name).is_some_and(|surface| surface.solid())
+                })
+            });
+            out.push(PlacedPart {
+                placement: at,
+                index,
+                material: part.material.as_deref().map(|m| tinted_material(m, p.tint)),
+                bounds: Box3::placed(&part.local, p.position, turn, p.scale),
+                occluder: holds
+                    .then(|| Occluder::placed(&part.local, p.position, turn, p.scale)),
+            });
         }
     }
     out
@@ -801,7 +828,7 @@ mod tests {
             position: [0.0; 3],
             scale: [1.0; 3],
             rotation: [0.0; 3],
-            model: Rc::new(model),
+            model: Arc::new(model),
             tint: None,
         }
     }

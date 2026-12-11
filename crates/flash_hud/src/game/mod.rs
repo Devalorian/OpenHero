@@ -46,6 +46,21 @@ pub use profiles::{
 };
 use strings::translate_with;
 
+/// The colour-table name for a target `gap` levels above the player (below
+/// when negative), as the target frame colours its level. The five colours
+/// are the ones the HUD's own relative-level styles use (`TextboxStyles`
+/// `STYLE_5`, `STYLE_7`..`STYLE_10`: blue-grey, easy, medium, hard, alert);
+/// the game sends the level bands at run time, so the bands here are ours.
+pub fn relative_level_colour_name(gap: i32) -> &'static str {
+    match gap {
+        i32::MIN..=-8 => "clr.font.bluegrey",
+        -7..=-3 => "clr.font.easy",
+        -2..=1 => "clr.font.medium",
+        2..=4 => "clr.font.hard",
+        _ => "clr.font.alert_light",
+    }
+}
+
 /// Pictures the background worker has decoded, and the paths still waiting
 /// for it.
 #[derive(Default)]
@@ -148,6 +163,9 @@ pub struct GameData {
     timers: Mutex<HashMap<u32, Timer>>,
     /// The player's global cooldown while it runs.
     gcd: Mutex<Option<Timer>>,
+    /// The current target's level less the player's, for the target
+    /// frame's level colour (`getsRelativeLevelColorToTarget`).
+    target_level_gap: Mutex<Option<i32>>,
     /// Active missions shown in `MissionTracker` and `LogWindow`.
     missions: Mutex<Vec<crate::panels::MissionEntry>>,
     /// Active area metadata for `HudWorldMap`.
@@ -209,6 +227,16 @@ impl Timer {
             .saturating_duration_since(std::time::Instant::now())
             .as_secs_f64()
     }
+}
+
+/// The number an ability asked for by its game name (`abl.…`) is kept
+/// under: FNV-1a of the name, folded to 32 bits with the top bit set so it
+/// never meets a slot's own small number.
+pub fn fqn_ability_id(fqn: &str) -> u32 {
+    let h = fqn.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    h | 0x8000_0000
 }
 
 /// One ability as the HUD asks about it via `as.GetsAbility`.
@@ -297,6 +325,7 @@ impl GameData {
             casts: Mutex::default(),
             timers: Mutex::default(),
             gcd: Mutex::default(),
+            target_level_gap: Mutex::default(),
             missions: Mutex::default(),
             map_info: Mutex::default(),
             char_sheet: Mutex::default(),
@@ -604,6 +633,18 @@ impl GameData {
     pub fn gcd(&self) -> Option<Timer> {
         let t = (*self.gcd.lock().ok()?)?;
         (t.remaining() > 0.0).then_some(t)
+    }
+
+    /// Set (or clear) the current target's level less the player's.
+    pub fn set_target_level_gap(&self, gap: Option<i32>) {
+        if let Ok(mut g) = self.target_level_gap.lock() {
+            *g = gap;
+        }
+    }
+
+    /// The current target's level less the player's, if there is a target.
+    pub fn target_level_gap(&self) -> Option<i32> {
+        *self.target_level_gap.lock().ok()?
     }
 
     pub fn set_missions(&self, missions: Vec<crate::panels::MissionEntry>) {
@@ -1030,5 +1071,19 @@ impl GameData {
 
     pub fn install_root(&self) -> Option<std::path::PathBuf> {
         self.install.lock().ok().map(|i| i.root.clone())
+    }
+}
+
+#[cfg(test)]
+mod relative_level_tests {
+    use super::relative_level_colour_name;
+
+    #[test]
+    fn a_target_far_above_the_player_reads_red_and_one_at_par_yellow() {
+        assert_eq!(relative_level_colour_name(9), "clr.font.alert_light");
+        assert_eq!(relative_level_colour_name(3), "clr.font.hard");
+        assert_eq!(relative_level_colour_name(0), "clr.font.medium");
+        assert_eq!(relative_level_colour_name(-4), "clr.font.easy");
+        assert_eq!(relative_level_colour_name(-10), "clr.font.bluegrey");
     }
 }

@@ -1,12 +1,12 @@
-//! Screen-space post-composite hologram system for holocall actors and props.
+//! Holograms for holocall actors and props.
 //!
 //! Adding [`HologramActor`] to an actor root swaps all descendant meshes to
-//! [`HologramMaterial`] (`AlphaMode::Blend`) on [`HOLOGRAM_RENDER_LAYER`] so an
-//! offscreen capture camera renders them into an RGBA16F overlay texture. A
-//! `Core3d` fullscreen post-composite pass (`hologram_post.wgsl`) then alpha-
-//! blends the overlay onto the scene with horizontal scanline jitter,
-//! silhouette edge detection (`3.0x`), three-stop projector hue mapping, and
-//! screen-space `frag_coord.y` scanlines.
+//! [`HologramMaterial`] (unlit, `AlphaMode::Blend`), which draws them in the
+//! main pass as SWTOR's projected speakers look: the three-stop projector hue
+//! ramp, moving screen-space scanlines, a glowing silhouette edge and a light
+//! flicker (`hologram.wgsl`). An offscreen capture with a screen-space
+//! composite (`hologram_post.wgsl`) is kept below but not scheduled: its
+//! composite never reached the frame.
 
 use bevy::asset::{RenderAssetUsages, embedded_asset, load_embedded_asset};
 use bevy::camera::visibility::RenderLayers;
@@ -52,10 +52,14 @@ pub type HologramMaterial = ExtendedMaterial<StandardMaterial, HologramMaterialE
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct HologramMaterialUniform {
     pub tint: Vec4,
-    /// Three-stop projector hue ramp (`xyz` = linear RGB, `w` = luminance stop position).
+    /// The `Holo` material's four projector hue stops, bright (`hue0`) to
+    /// dark (`hue3`), as gamma-space colours.
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    /// The scanline colour the bands add (`SetHologramScanlineColor`).
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -72,7 +76,9 @@ pub struct HologramMaterialExt {
     pub tint: Vec4,
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -83,15 +89,18 @@ pub struct HologramMaterialExt {
 
 impl Default for HologramMaterialExt {
     fn default() -> Self {
-        let tint = Color::srgb(0.22, 0.76, 1.0).to_linear();
-        let h0 = Color::srgb(0.05, 0.28, 0.58).to_linear();
-        let h1 = Color::srgb(0.22, 0.76, 1.0).to_linear();
-        let h3 = Color::srgb(0.75, 0.96, 1.0).to_linear();
+        // SWTOR's default hologram colours (the renderer's
+        // `SetDefaultHologramColors`): four projector hue stops, `hue0` the
+        // bright end of the ramp and `hue3` the dark end, and a grey
+        // scanline colour. Gamma-space values, converted once in the shader.
+        // `tint` is the `Holo` material's `projectorColor`, white by default.
         Self {
-            tint: Vec4::new(tint.red, tint.green, tint.blue, 1.0),
-            projector_hue0: Vec4::new(h0.red, h0.green, h0.blue, 0.0),
-            projector_hue1: Vec4::new(h1.red, h1.green, h1.blue, 0.5),
-            projector_hue3: Vec4::new(h3.red, h3.green, h3.blue, 1.0),
+            tint: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            projector_hue0: Vec4::new(0.129412, 0.937255, 0.976471, 1.0),
+            projector_hue1: Vec4::new(0.203922, 0.627451, 0.792157, 1.0),
+            projector_hue2: Vec4::new(0.168627, 0.27451, 0.486275, 1.0),
+            projector_hue3: Vec4::new(0.011765, 0.023529, 0.047059, 1.0),
+            scanline_color: Vec4::new(0.129412, 0.129412, 0.129412, 1.0),
             scanline_density: 110.0,
             scanline_speed: 6.0,
             rim_power: 2.2,
@@ -108,7 +117,9 @@ impl From<&HologramMaterialExt> for HologramMaterialUniform {
             tint: ext.tint,
             projector_hue0: ext.projector_hue0,
             projector_hue1: ext.projector_hue1,
+            projector_hue2: ext.projector_hue2,
             projector_hue3: ext.projector_hue3,
+            scanline_color: ext.scanline_color,
             scanline_density: ext.scanline_density,
             scanline_speed: ext.scanline_speed,
             rim_power: ext.rim_power,
@@ -128,7 +139,9 @@ pub struct HologramSettings {
     pub tint: Vec4,
     pub projector_hue0: Vec4,
     pub projector_hue1: Vec4,
+    pub projector_hue2: Vec4,
     pub projector_hue3: Vec4,
+    pub scanline_color: Vec4,
     pub scanline_density: f32,
     pub scanline_speed: f32,
     pub rim_power: f32,
@@ -144,7 +157,9 @@ impl Default for HologramSettings {
             tint: d.tint,
             projector_hue0: d.projector_hue0,
             projector_hue1: d.projector_hue1,
+            projector_hue2: d.projector_hue2,
             projector_hue3: d.projector_hue3,
+            scanline_color: d.scanline_color,
             scanline_density: d.scanline_density,
             scanline_speed: d.scanline_speed,
             rim_power: d.rim_power,
@@ -158,16 +173,19 @@ impl Default for HologramSettings {
 impl HologramSettings {
     /// Sets a single hologram color and derives the three projector hue stops.
     pub fn set_color(&mut self, color: Color) {
-        let lin = color.to_linear();
-        self.tint = Vec4::new(lin.red, lin.green, lin.blue, 1.0);
-        self.projector_hue0 = Vec4::new(lin.red * 0.3, lin.green * 0.35, lin.blue * 0.55, 0.0);
-        self.projector_hue1 = Vec4::new(lin.red, lin.green, lin.blue, 0.5);
-        self.projector_hue3 = Vec4::new(
-            (lin.red + 0.55).min(1.0),
-            (lin.green + 0.55).min(1.0),
-            (lin.blue + 0.55).min(1.0),
+        // Gamma-space stops like the default palette: `hue0` bright,
+        // `hue1` the colour itself, `hue3` nearly black.
+        let c = color.to_srgba();
+        self.tint = Vec4::new(c.red, c.green, c.blue, 1.0);
+        self.projector_hue0 = Vec4::new(
+            (c.red + 0.35).min(1.0),
+            (c.green + 0.35).min(1.0),
+            (c.blue + 0.35).min(1.0),
             1.0,
         );
+        self.projector_hue1 = Vec4::new(c.red, c.green, c.blue, 1.0);
+        self.projector_hue2 = Vec4::new(c.red * 0.5, c.green * 0.5, c.blue * 0.6, 1.0);
+        self.projector_hue3 = Vec4::new(c.red * 0.06, c.green * 0.06, c.blue * 0.06, 1.0);
     }
 
     /// Sets explicit three-stop `projectorHue0`, `projectorHue1`, and `projectorHue3`.
@@ -320,7 +338,6 @@ impl Plugin for HologramPlugin {
                     apply_hologram_mode,
                     restore_hologram_mode,
                     sync_hologram_settings,
-                    sync_hologram_capture_camera,
                 ),
             )
             .add_systems(PostUpdate, crate::upgrades::prune::<HologramCache>);
@@ -347,23 +364,23 @@ impl Plugin for HologramPlugin {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_hologram_mode(
     mut commands: Commands,
-    added: Query<Entity, Added<HologramActor>>,
+    // Every frame, not only when the marker arrives: a character's skin,
+    // hair and eye materials are put on its meshes after it is dressed, and
+    // each one that lands on a hologram is swapped as it comes.
+    added: Query<Entity, With<HologramActor>>,
     children: Query<&Children>,
-    meshes: Query<
-        (
-            Option<&MeshMaterial3d<StandardMaterial>>,
-            Option<&MeshMaterial3d<SkinMaterial>>,
-            Option<&MeshMaterial3d<HairMaterial>>,
-            Option<&MeshMaterial3d<EyeMaterial>>,
-            Option<&MeshMaterial3d<GarmentMaterial>>,
-            Option<&MeshMaterial3d<GarmentScrollingMaterial>>,
-            Option<&MeshMaterial3d<CreatureMaterial>>,
-            Option<&MeshMaterial3d<UberHueableMaterial>>,
-            Option<&MeshMaterial3d<AtlasCharMaterial>>,
-            Option<&RenderLayers>,
-        ),
-        Without<SavedFromHologram>,
-    >,
+    meshes: Query<(
+        Option<&MeshMaterial3d<StandardMaterial>>,
+        Option<&MeshMaterial3d<SkinMaterial>>,
+        Option<&MeshMaterial3d<HairMaterial>>,
+        Option<&MeshMaterial3d<EyeMaterial>>,
+        Option<&MeshMaterial3d<GarmentMaterial>>,
+        Option<&MeshMaterial3d<GarmentScrollingMaterial>>,
+        Option<&MeshMaterial3d<CreatureMaterial>>,
+        Option<&MeshMaterial3d<UberHueableMaterial>>,
+        Option<&MeshMaterial3d<AtlasCharMaterial>>,
+        Option<&RenderLayers>,
+    )>,
     standard: Res<Assets<StandardMaterial>>,
     skins: Res<Assets<SkinMaterial>>,
     hairs: Res<Assets<HairMaterial>>,
@@ -373,12 +390,42 @@ fn apply_hologram_mode(
     creatures: Res<Assets<CreatureMaterial>>,
     hueables: Res<Assets<UberHueableMaterial>>,
     atlas_mats: Res<Assets<AtlasCharMaterial>>,
-    settings: Res<HologramSettings>,
     mut holograms: ResMut<Assets<HologramMaterial>>,
-    mut cache: ResMut<HologramCache>,
+    (mut cache, settings): (ResMut<HologramCache>, Res<HologramSettings>),
+    // A mesh whose character material (skin, hair, eyes, garment, ...) has
+    // not replaced its plain one yet: swapping it now would keep the undyed
+    // textures (dark hair, pale skin, red eyes), so it waits for the upgrade.
+    (pending, mut waited): (
+        Query<
+            (),
+            (
+                With<MeshMaterial3d<StandardMaterial>>,
+                Or<(
+                    With<crate::skin::SkinMesh>,
+                    With<crate::hair::HairMesh>,
+                    With<crate::eye::EyeMesh>,
+                    With<crate::garment::GarmentMesh>,
+                    With<crate::garment_scrolling::GarmentScrollingMesh>,
+                    With<crate::creature::CreatureMesh>,
+                    With<crate::uber_hueable::UberHueableMesh>,
+                    With<crate::atlas_char::AtlasCharMesh>,
+                )>,
+            ),
+        >,
+        Local<std::collections::HashMap<Entity, u32>>,
+    ),
 ) {
+    waited.retain(|root, _| added.contains(*root));
     for root in &added {
+        // How many frames this hologram has waited for its upgrades; after
+        // about a second a plain material is taken as it is.
+        let frames = waited.entry(root).or_insert(0);
+        *frames += 1;
+        let patient = *frames < 60;
         for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            if patient && pending.contains(entity) {
+                continue;
+            }
             let Ok((
                 std_m,
                 skin_m,
@@ -483,7 +530,9 @@ fn apply_hologram_mode(
                             tint: settings.tint,
                             projector_hue0: settings.projector_hue0,
                             projector_hue1: settings.projector_hue1,
+                            projector_hue2: settings.projector_hue2,
                             projector_hue3: settings.projector_hue3,
+                            scanline_color: settings.scanline_color,
                             scanline_density: settings.scanline_density,
                             scanline_speed: settings.scanline_speed,
                             rim_power: settings.rim_power,
@@ -531,7 +580,6 @@ fn apply_hologram_mode(
                     layers: layers.cloned(),
                 },
                 MeshMaterial3d(holo_handle),
-                RenderLayers::layer(HOLOGRAM_RENDER_LAYER),
             ));
         }
     }
@@ -601,7 +649,9 @@ fn sync_hologram_settings(
             mat.extension.tint = settings.tint;
             mat.extension.projector_hue0 = settings.projector_hue0;
             mat.extension.projector_hue1 = settings.projector_hue1;
+            mat.extension.projector_hue2 = settings.projector_hue2;
             mat.extension.projector_hue3 = settings.projector_hue3;
+            mat.extension.scanline_color = settings.scanline_color;
             mat.extension.scanline_density = settings.scanline_density;
             mat.extension.scanline_speed = settings.scanline_speed;
             mat.extension.rim_power = settings.rim_power;
@@ -613,6 +663,9 @@ fn sync_hologram_settings(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+// The offscreen capture and its screen-space composite are kept for a later
+// look, but holograms now draw in the main pass (`hologram.wgsl`).
+#[allow(dead_code)]
 fn sync_hologram_capture_camera(
     mut commands: Commands,
     time: Res<Time>,
@@ -837,22 +890,24 @@ fn apply_hologram_composite(
         )),
     );
 
-    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-        label: Some("openhero_hologram_post_pass"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: target.main_texture_view(),
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Load,
-                store: StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&RenderPassDescriptor {
+            label: Some("openhero_hologram_post_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target.main_texture_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.draw(0..3, 0..1);

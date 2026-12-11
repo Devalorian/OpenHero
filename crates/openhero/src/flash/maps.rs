@@ -7,6 +7,74 @@ use bevy::prelude::*;
 pub(crate) struct AreaMapCache {
     pub(super) maps: swtor_world::minimap::AreaMaps,
     pub(super) images: Vec<Option<flash_hud::game::Image>>,
+    /// The notes the area places, with their templates' icons.
+    pub(super) notes: Vec<swtor_world::map_notes::AreaNote>,
+    /// The abilities the World Map's footer names (`abl.…`), with their
+    /// names and icons from the install.
+    pub(super) abilities: Vec<(String, flash_hud::game::Ability)>,
+}
+
+/// The abilities `WorldMapAbilityUnlockContainer` lists by name: Quick
+/// Travel, Fleet Pass and Priority Transport.
+pub(super) const MAP_WINDOW_ABILITIES: [&str; 3] = [
+    "abl.player.quick_travel_selection",
+    "abl.player.quick_travel_to_fleet",
+    "abl.legacy.perks.priority_transport.starship",
+];
+
+/// Each of [`MAP_WINDOW_ABILITIES`] with its name, description, icon and
+/// cooldown, from its record and `str.abl`. Missing records are left out.
+pub(super) fn map_window_abilities(
+    install: &tor_vfs::Install,
+    gom: &swtor_world::catalog::PrototypeCatalog,
+) -> Vec<(String, flash_hud::game::Ability)> {
+    // Read once a run: a catalog built without ability names (the map
+    // loader's own, before the run's shared one is ready) cannot find them,
+    // so that case indexes the abilities once, on this loader thread.
+    static FOUND: std::sync::OnceLock<Vec<(String, flash_hud::game::Ability)>> =
+        std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let found = read_map_window_abilities(install, gom);
+            if found.len() == MAP_WINDOW_ABILITIES.len() {
+                return found;
+            }
+            let indexed = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
+            read_map_window_abilities(install, &indexed)
+        })
+        .clone()
+}
+
+fn read_map_window_abilities(
+    install: &tor_vfs::Install,
+    gom: &swtor_world::catalog::PrototypeCatalog,
+) -> Vec<(String, flash_hud::game::Ability)> {
+    let records: Vec<swtor_world::abilities::Ability> = MAP_WINDOW_ABILITIES
+        .iter()
+        .filter_map(|fqn| {
+            let fields = gom.fields_by_name(install, fqn).ok()?;
+            Some(swtor_world::abilities::Ability::from_record(fqn, &fields))
+        })
+        .collect();
+    let refs: Vec<_> = records
+        .iter()
+        .filter_map(|a| a.name_ref.clone().map(|r| (a.id, r)))
+        .collect();
+    let names = swtor_world::abilities::english_names(install, &refs);
+    let descriptions = swtor_world::abilities::english_descriptions(install, &refs);
+    records
+        .into_iter()
+        .map(|a| {
+            let ability = flash_hud::game::Ability {
+                icon: a.numbers.animation.clone().unwrap_or_default(),
+                name: names.get(&a.id).cloned().unwrap_or_default(),
+                description: descriptions.get(&a.id).cloned().unwrap_or_default(),
+                cooldown: a.numbers.cooldown_seconds.map_or(0.0, f64::from),
+                ..Default::default()
+            };
+            (a.name, ability)
+        })
+        .collect()
 }
 
 impl AreaMapCache {
@@ -128,7 +196,14 @@ pub(super) fn load_area_map_cache(
                 maps.pages.len(),
                 maps.triggers.len()
             );
-            return Some(AreaMapCache { maps, images });
+            let notes = swtor_world::map_notes::load(install, gom, area_id);
+            info!("map notes: {}", notes.len());
+            return Some(AreaMapCache {
+                maps,
+                images,
+                notes,
+                abilities: map_window_abilities(install, gom),
+            });
         }
     }
     // No map pages: the older guesses at a texture name, as one page.
@@ -175,11 +250,13 @@ pub(super) fn load_area_map_cache(
                     maps: swtor_world::minimap::AreaMaps {
                         pages: vec![swtor_world::minimap::Page {
                             name: lower.clone(),
+                            tags: vec![lower.clone()],
                             min_xz,
                             max_xz,
                             texture: path.clone(),
                             trigger_names: vec![],
                             has_parent: false,
+                            display_name: None,
                         }],
                         triggers: vec![],
                     },
@@ -188,6 +265,8 @@ pub(super) fn load_area_map_cache(
                         height: decoded.height,
                         rgba: decoded.rgba,
                     })],
+                    notes: swtor_world::map_notes::load(install, gom, area_id),
+                    abilities: map_window_abilities(install, gom),
                 });
             }
         }
@@ -280,65 +359,26 @@ fn page_pixels(cached: &MapPageView<'_>, out: u32) -> Vec<u8> {
     rgba
 }
 
-/// Render a whole map page at `out` x `out` with its area NPCs (gold) and
-/// living foes (red). The HUD draws the player's arrow itself, from the
-/// page's bounds. A page larger than `out` is averaged down, so it stays
-/// clean rather than aliased.
-pub(super) fn render_area_worldmap(
-    cached: &MapPageView<'_>,
-    game: &crate::Game,
-    walk: &crate::Walk,
-    out: u32,
-) -> flash_hud::game::Image {
+/// Render a whole map page at `out` x `out`. The HUD draws the player's
+/// arrow and the map's icons itself (`map_markers`), from the page's
+/// bounds; SWTOR's map marks no NPC or foe as a dot. A page larger than
+/// `out` is averaged down, so it stays clean rather than aliased.
+pub(super) fn render_area_worldmap(cached: &MapPageView<'_>, out: u32) -> flash_hud::game::Image {
     let out = out.clamp(1, 4096);
-    #[allow(non_snake_case)]
-    let OUT = out;
-    let mut rgba = page_pixels(cached, out);
-    let dot_r = (OUT as i32 / 170).max(2);
-    let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
-    let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
-    let to_px = |wx: f32, wz: f32| -> (i32, i32) {
-        let u = ((wx - cached.min_xz[0]) / span_x).clamp(0.0, 1.0);
-        let v = ((wz - cached.min_xz[1]) / span_z).clamp(0.0, 1.0);
-        (
-            (u * (OUT - 1) as f32).round() as i32,
-            (v * (OUT - 1) as f32).round() as i32,
-        )
-    };
-    for npc in &game.npcs {
-        let p = viewer::to_bevy(npc.position);
-        let (cx, cy) = to_px(p.x, p.z);
-        draw_map_dot(&mut rgba, OUT, OUT, cx, cy, dot_r, [242, 204, 89, 255]);
-    }
-    for id in game.foe_names.keys() {
-        if let Some(u) = game.world.unit(*id)
-            && u.alive()
-        {
-            let p = walk
-                .foes
-                .get(id)
-                .map(|f| viewer::area_to_bevy(f.motion.feet))
-                .unwrap_or_else(|| viewer::to_bevy(u.position));
-            let (cx, cy) = to_px(p.x, p.z);
-            draw_map_dot(&mut rgba, OUT, OUT, cx, cy, dot_r, [235, 72, 72, 255]);
-        }
-    }
     flash_hud::game::Image {
-        width: OUT,
-        height: OUT,
-        rgba,
+        width: out,
+        height: out,
+        rgba: page_pixels(cached, out),
     }
 }
 
 /// The HUD minimap's picture (`img://rtt_minimap`): the page's map around
-/// the player, `range` metres to each edge, north (-z) up, with area NPCs
-/// (gold) and living foes (red). The HUD draws the player's arrow on top,
-/// at the centre, from `setMinimapBounds` and `setPlayerPosition`. Off the
-/// page, or with no page, the ground is the HUD's dark blue.
+/// the player, `range` metres to each edge, north (-z) up. The HUD draws
+/// the player's arrow at the centre and the map's icons on top, from
+/// `setMinimapBounds` and `setPlayerPosition`. Off the page, or with no
+/// page, the ground is the HUD's dark blue.
 pub(super) fn render_minimap(
     page: Option<&MapPageView<'_>>,
-    game: &crate::Game,
-    walk: &crate::Walk,
     player_feet: Vec3,
     range: f32,
 ) -> flash_hud::game::Image {
@@ -379,27 +419,6 @@ pub(super) fn render_minimap(
             rgba[i..i + 4].copy_from_slice(&colour);
         }
     }
-    let mut dot = |wx: f32, wz: f32, colour: [u8; 4]| {
-        let cx = (half + ((wx - player_feet.x) / range) * half).round() as i32;
-        let cy = (half + ((wz - player_feet.z) / range) * half).round() as i32;
-        draw_map_dot(&mut rgba, size, size, cx, cy, 3, colour);
-    };
-    for npc in &game.npcs {
-        let p = viewer::to_bevy(npc.position);
-        dot(p.x, p.z, [242, 204, 89, 255]);
-    }
-    for id in game.foe_names.keys() {
-        if let Some(u) = game.world.unit(*id)
-            && u.alive()
-        {
-            let p = walk
-                .foes
-                .get(id)
-                .map(|f| viewer::area_to_bevy(f.motion.feet))
-                .unwrap_or_else(|| viewer::to_bevy(u.position));
-            dot(p.x, p.z, [235, 72, 72, 255]);
-        }
-    }
     flash_hud::game::Image {
         width: size,
         height: size,
@@ -407,16 +426,10 @@ pub(super) fn render_minimap(
     }
 }
 
-/// Render a clean top-down radar bitmap at `size` x `size` centered on the player,
-/// marking nearby NPCs (gold), hostile units (red), and the player (cyan).
-pub(super) fn render_radar(
-    game: &crate::Game,
-    walk: &crate::Walk,
-    player_feet: Vec3,
-    size: u32,
-) -> flash_hud::game::Image {
+/// A plain grid for when the area has no map page, centred on the player,
+/// who is a cyan dot.
+pub(super) fn render_radar(size: u32) -> flash_hud::game::Image {
     let half = (size as f32) * 0.5;
-    const RANGE_M: f32 = 45.0;
     let step = (size / 8).max(1);
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
@@ -426,44 +439,22 @@ pub(super) fn render_radar(
             let r2 = dx * dx + dy * dy;
             let idx = ((y * size + x) * 4) as usize;
             let grid = (x % step == 0 || y % step == 0) && r2 < half * half;
-            if grid {
-                rgba[idx] = 22;
-                rgba[idx + 1] = 44;
-                rgba[idx + 2] = 68;
-                rgba[idx + 3] = 220;
+            let c = if grid {
+                [22, 44, 68, 220]
             } else {
-                rgba[idx] = 10;
-                rgba[idx + 1] = 22;
-                rgba[idx + 2] = 36;
-                rgba[idx + 3] = 220;
-            }
+                [10, 22, 36, 220]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&c);
         }
     }
     let dot_r = ((size / 48) as i32).max(3);
-    let mut dot = |wx: f32, wz: f32, radius: i32, color: [u8; 4]| {
-        let cx = (half + ((wx - player_feet.x) / RANGE_M) * half).round() as i32;
-        let cy = (half + ((wz - player_feet.z) / RANGE_M) * half).round() as i32;
-        draw_map_dot(&mut rgba, size, size, cx, cy, radius, color);
-    };
-    for npc in &game.npcs {
-        let p = viewer::to_bevy(npc.position);
-        dot(p.x, p.z, dot_r, [242, 204, 89, 255]);
-    }
-    for id in game.foe_names.keys() {
-        if let Some(u) = game.world.unit(*id)
-            && u.alive()
-        {
-            let p = walk
-                .foes
-                .get(id)
-                .map(|f| viewer::area_to_bevy(f.motion.feet))
-                .unwrap_or_else(|| viewer::to_bevy(u.position));
-            dot(p.x, p.z, dot_r, [235, 72, 72, 255]);
-        }
-    }
-    dot(
-        player_feet.x,
-        player_feet.z,
+    let centre = half.round() as i32;
+    draw_map_dot(
+        &mut rgba,
+        size,
+        size,
+        centre,
+        centre,
         dot_r + 1,
         [110, 225, 255, 255],
     );

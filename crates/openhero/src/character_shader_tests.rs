@@ -318,6 +318,12 @@ fn modified_character_wgsl_shaders_compile_and_validate() {
         test_asset_id(100),
         Shader::from_wgsl(lighting_src, "viewer/swtor_lighting.wgsl"),
     );
+    // The character shaders import their lighting from its own module.
+    let char_lighting_src = include_str!("../../viewer/src/swtor_char_lighting.wgsl");
+    cache.set_shader(
+        test_asset_id(99),
+        Shader::from_wgsl(char_lighting_src, "viewer/swtor_char_lighting.wgsl"),
+    );
 
     let shaders: &[(&str, &str, u128)] = &[
         ("viewer/uber.wgsl", include_str!("../../viewer/src/uber.wgsl"), 1001),
@@ -404,7 +410,8 @@ fn modified_character_wgsl_shaders_compile_and_validate() {
 
 #[test]
 fn character_envmap_reflections_stay_in_gamma_range_and_opt_in() {
-    let lighting_src = include_str!("../../viewer/src/swtor_lighting.wgsl");
+    // The envmap helpers live in the characters' own lighting module.
+    let lighting_src = include_str!("../../viewer/src/swtor_char_lighting.wgsl");
     assert!(
         !lighting_src.contains("intensity_for_view"),
         "swtor_sample_envmap_reflection must not multiply [0,1] cubemap samples by Bevy physical intensity_for_view"

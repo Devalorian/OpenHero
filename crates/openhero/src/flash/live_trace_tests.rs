@@ -125,12 +125,14 @@ fn trace_live_ui_flows_end_to_end() {
     let vr_img = game.image(vr_url).expect("fetch rtt_csheet_pc");
     assert_eq!((vr_img.width, vr_img.height), (474, 558));
     let mut vr = crate::portrait::VirtualRoomState::default();
+    let start_zoom = vr.zoom;
     vr.activate("rtt_csheet_pc", Some((474, 558)));
     vr.rotate(0.3);
     vr.scroll_zoom(1.0);
     assert!(vr.active);
     assert!((vr.yaw - 0.3).abs() < 1e-5);
-    assert!((vr.zoom - 2.75).abs() < 1e-5);
+    // One wheel notch in brings the camera a quarter metre closer.
+    assert!((vr.zoom - (start_zoom - 0.25)).abs() < 1e-5);
     eprintln!(
         "=== TRACE 3: VIRTUAL ROOM === url={} -> {}x{}, yaw={:.2}rad, zoom={:.2}m",
         vr_url, vr_img.width, vr_img.height, vr.yaw, vr.zoom

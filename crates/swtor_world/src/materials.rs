@@ -327,9 +327,11 @@ pub fn painted_face(
         .map_or(4, |n| n.get())
         .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
             scope.spawn(move || {
+                tor_vfs::priority::inherit(prio);
                 let first = part * rows_each;
                 for (r, row) in block.chunks_mut(row_bytes).enumerate() {
                     paint_row(
@@ -427,9 +429,11 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
         .map_or(4, |n| n.get())
         .clamp(1, 16);
     let rows_each = (height as usize).div_ceil(workers).max(1);
+    let prio = tor_vfs::priority::Inherit::here();
     std::thread::scope(|scope| {
         for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
             scope.spawn(move || {
+                tor_vfs::priority::inherit(prio);
                 let first = part * rows_each;
                 for (r, row) in block.chunks_mut(row_bytes).enumerate() {
                     scar_row(row, (first + r) as u32, width, height, scar);
@@ -642,6 +646,9 @@ pub enum ShaderKind {
     Glass,
     Ice,
     Skydome,
+    /// `OpacityFade`: a card whose opacity follows its distance from the
+    /// camera (the dark cards over interior entrances).
+    OpacityFade,
     #[default]
     Other,
 }
@@ -800,6 +807,11 @@ pub struct Resolved {
     /// A `Skydome` material: exempt from room distance fog so space starfields
     /// and distant skies stay crisp.
     pub skydome: bool,
+    /// An `OpacityFade` material's `(min distance, max distance, opacity at
+    /// the min, opacity at the max)`: the card is `OpacityFadeMinOpacity` up
+    /// close and `OpacityFadeMaxOpacity` from `OpacityFadeMaxDistance` on,
+    /// linear between.
+    pub opacity_fade: Option<[f32; 4]>,
     /// Its palette was applied to its diffuse (a head's skin, hair or eyes,
     /// a garment's dye). A recolourable material whose palette maps are not
     /// in the install keeps the diffuse's own colours and says so in the
@@ -1105,6 +1117,8 @@ impl Library {
             ShaderKind::Ice
         } else if material.is(&["Skydome"]) {
             ShaderKind::Skydome
+        } else if material.is(&["OpacityFade"]) {
+            ShaderKind::OpacityFade
         } else {
             ShaderKind::Other
         };
@@ -1448,6 +1462,14 @@ impl Library {
             // it would darken the floor twice.
             unlit: look.glows || alpha_mode == Alpha::Multiply,
             skydome: is_skydome,
+            opacity_fade: material.is(&["OpacityFade"]).then(|| {
+                [
+                    material.float("OpacityFadeMinDistance").unwrap_or(0.0),
+                    material.float("OpacityFadeMaxDistance").unwrap_or(25.0),
+                    material.float("OpacityFadeMinOpacity").unwrap_or(0.0),
+                    material.float("OpacityFadeMaxOpacity").unwrap_or(1.0),
+                ]
+            }),
             recolour: recoloured,
             sampler,
         }))
@@ -2798,6 +2820,21 @@ mod tests {
 
         let eye = library.named(&files, r"\art\eye").unwrap();
         assert_eq!(eye.shader, ShaderKind::Eye);
+    }
+
+    #[test]
+    fn opacity_fade_material_reads_its_distances_and_opacities() {
+        let mat = r#"<Material><Derived>OpacityFade</Derived><AlphaMode>None</AlphaMode>
+            <input><semantic>OpacityFadeMinDistance</semantic><type>float</type><value>2</value></input>
+            <input><semantic>OpacityFadeMaxDistance</semantic><type>float</type><value>25</value></input>
+            <input><semantic>OpacityFadeMinOpacity</semantic><type>float</type><value>0</value></input>
+            <input><semantic>OpacityFadeMaxOpacity</semantic><type>float</type><value>0.75</value>
+            </input></Material>"#;
+        let files = Map::new().file("resources/art/fade.mat", mat);
+        let mut library = Library::default();
+        let fade = library.named(&files, r"\art\fade").unwrap();
+        assert_eq!(fade.shader, ShaderKind::OpacityFade);
+        assert_eq!(fade.opacity_fade, Some([2.0, 25.0, 0.0, 0.75]));
     }
 
     #[test]

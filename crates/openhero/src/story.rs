@@ -82,6 +82,7 @@ impl StoryIndex {
         }
         let (send, waiting) = mpsc::channel();
         std::thread::spawn(move || {
+            tor_vfs::priority::background();
             let _ = send.send(Story::load(&install, &catalog));
         });
         self.pending = Some(Mutex::new(waiting));
@@ -350,8 +351,13 @@ pub(crate) fn story_shots(
 /// How long the intro waits for its NPC before giving up.
 const INTRO_WAIT_SECONDS: f32 = 90.0;
 
-/// How long the intro waits for its own cast to be dressed.
+/// How long the intro waits for its own cast to be dressed after the last
+/// one came: a cast still coming (a busy load dresses one every few
+/// seconds) is waited for, as the game loads a scene before playing it.
 const CAST_WAIT_SECONDS: f32 = 25.0;
+
+/// The longest the intro waits for its cast in all.
+const CAST_WAIT_MAX_SECONDS: f32 = 75.0;
 
 /// Plays the intro once its NPC is in the area, as the class's script does,
 /// after the cast the area does not place (the dropship, the padawans) is
@@ -367,6 +373,9 @@ pub(crate) fn play_intro(
     pending: Option<ResMut<crate::PendingAreaNpcs>>,
     bodies: Query<&viewer_bodies::SkinnedBody>,
     mut cast_wait: Local<Option<(Vec<String>, std::time::Instant)>>,
+    // How many of the cast were dressed when one last came, and when.
+    mut cast_came: Local<usize>,
+    mut cast_moved: Local<Option<std::time::Instant>>,
 ) {
     let Some(run) = run else { return };
     if game.talk.is_some() || game.menu.open || game.creating {
@@ -401,6 +410,35 @@ pub(crate) fn play_intro(
             {
                 Ok((_, c)) => {
                     let cast = crate::cast::missing_cast(&game, &c, &dressed);
+                    // The cast the scene dresses itself when it opens (one
+                    // whose own body stands far across the area, such as the
+                    // Knight's holocall with `benor_unaw`): their looks are
+                    // made on a worker while the rest of the cast comes.
+                    let me = game.world.unit(viewer::PLAYER).map(|u| u.position);
+                    let near = |p: [i32; 3]| {
+                        me.is_none_or(|m| {
+                            let d = |i: usize| f64::from(p[i] - m[i]);
+                            (d(0) * d(0) + d(1) * d(1) + d(2) * d(2)).sqrt() < 6_500.0
+                        })
+                    };
+                    let mut skip: Vec<String> = game
+                        .npcs
+                        .iter()
+                        .filter(|n| near(n.position))
+                        .map(|n| crate::cast::norm(&n.name))
+                        .collect();
+                    skip.extend(dressed.iter().map(|d| crate::cast::norm(d)));
+                    skip.extend(cast.iter().map(|(name, _)| crate::cast::norm(name)));
+                    let mut speakers: Vec<u64> = c.nodes.iter().filter_map(|n| n.speaker).collect();
+                    speakers.sort_unstable();
+                    speakers.dedup();
+                    viewer_bodies::prefetch_cast_looks(
+                        install.0.clone(),
+                        catalog.0.clone(),
+                        c.cast.iter().map(|(_, fqn)| fqn.clone()).collect(),
+                        speakers,
+                        skip,
+                    );
                     crate::cast::queue(&mut pending, walk.as_deref(), &cast)
                 }
                 Err(_) => vec![],
@@ -411,7 +449,19 @@ pub(crate) fn play_intro(
         }
         Some((names, since)) => {
             let ready = names.iter().all(|n| dressed.iter().any(|d| d == n));
-            if !ready && since.elapsed().as_secs_f32() < CAST_WAIT_SECONDS {
+            let came = names.iter().filter(|n| dressed.contains(n)).count();
+            // The wait starts again each time another of the cast is dressed.
+            if came > *cast_came || cast_moved.is_none() {
+                *cast_came = came;
+                *cast_moved = Some(std::time::Instant::now());
+            }
+            let still_coming =
+                cast_moved.is_some_and(|t| t.elapsed().as_secs_f32() < CAST_WAIT_SECONDS);
+            // The looks the scene will dress itself are waited for too.
+            let looks_coming = viewer_bodies::cast_looks_building();
+            if ((!ready && still_coming) || looks_coming)
+                && since.elapsed().as_secs_f32() < CAST_WAIT_MAX_SECONDS
+            {
                 return;
             }
             let missing: Vec<&String> = names.iter().filter(|n| !dressed.contains(n)).collect();
@@ -428,21 +478,27 @@ pub(crate) fn play_intro(
         }
     }
     let from = game.log.len();
-    viewer_talk::open_npc_conversation_with(
+    let intro = Intro {
+        npc: npc.name.clone(),
+        conversation: run.start.conversation.clone(),
+        node: run.start.node,
+    };
+    let opening = std::time::Instant::now();
+    open_intro(
         &mut game,
-        &npc.name,
-        Some(&run.start.conversation),
+        &intro,
         shared_install.as_deref().map(|s| &*s.0),
         shared_catalog.as_deref().map(|c| &*c.0),
     );
-    // From the intro's own start node.
-    if let Some(talk) = game.talk.as_mut()
-        && talk.walk.at != Some(run.start.node)
-        && talk.walk.conversation.resolve(run.start.node).is_some()
+    info!(
+        "perf: story intro opened in {:.0} ms",
+        opening.elapsed().as_secs_f64() * 1000.0
+    );
+    if game.talk.is_some()
+
+        && let Ok(mut held) = INTRO.lock()
     {
-        let (class, female) = (talk.class.clone(), talk.female);
-        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), run.start.node);
-        talk.walk.skip_silent_routing(&class, female);
+        *held = Some(intro);
     }
     for line in &game.log[from..] {
         info!("story intro: {line}");
@@ -457,6 +513,65 @@ pub(crate) fn play_intro(
     commands.remove_resource::<StoryRun>();
 }
 
+/// A class story's intro: its NPC, its conversation and the node it starts
+/// from. Kept from when it opens until it is played to its end, so leaving
+/// it part way (Escape) and talking to the NPC again starts it over.
+#[derive(Clone)]
+struct Intro {
+    npc: String,
+    conversation: String,
+    node: i64,
+}
+
+static INTRO: Mutex<Option<Intro>> = Mutex::new(None);
+
+/// Opens `intro`'s conversation with its NPC from the intro's own start
+/// node.
+fn open_intro(
+    game: &mut Game,
+    intro: &Intro,
+    install: Option<&tor_vfs::Install>,
+    catalog: Option<&viewer::talk::PrototypeCatalog>,
+) {
+    viewer_talk::open_npc_conversation_with(
+        game,
+        &intro.npc,
+        Some(&intro.conversation),
+        install,
+        catalog,
+    );
+    if let Some(talk) = game.talk.as_mut()
+        && talk.walk.at != Some(intro.node)
+        && talk.walk.conversation.resolve(intro.node).is_some()
+    {
+        let (class, female) = (talk.class.clone(), talk.female);
+        talk.walk = viewer::talk::Walk::new(talk.walk.conversation.clone(), intro.node);
+        talk.walk.know(&game.world.quests);
+        talk.walk.skip_silent_routing(&class, female);
+    }
+}
+
+/// Starts the story intro over when the player talks to its NPC after
+/// leaving it part way. Whether it did.
+pub(crate) fn reopen_intro(
+    game: &mut Game,
+    npc: &str,
+    install: Option<&tor_vfs::Install>,
+    catalog: Option<&viewer::talk::PrototypeCatalog>,
+) -> bool {
+    let Some(intro) = INTRO
+        .lock()
+        .ok()
+        .and_then(|i| i.clone())
+        .filter(|i| i.npc == npc)
+    else {
+        return false;
+    };
+    open_intro(game, &intro, install, catalog);
+    info!("story intro: {} again, from the start", intro.conversation);
+    game.talk.is_some()
+}
+
 /// Applies what each conversation node does to the quest log as it plays,
 /// and ticks the "speak to" task of the NPC when the conversation closes.
 pub(crate) fn follow_conversations(
@@ -466,12 +581,86 @@ pub(crate) fn follow_conversations(
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut talking_to: Local<Option<Option<String>>>,
+    mut tested: Local<Vec<(u64, Vec<i64>)>>,
 ) {
     let install = shared_install.as_deref().map(|s| s.0.clone());
     let catalog = shared_catalog.as_deref().map(|c| c.0.clone());
+    // The nodes a conversation passed through in the frame it closed (a
+    // fight's silent last nodes) still do what they do, first.
+    let tail = std::mem::take(&mut game.talk_tail);
+    if !tail.is_empty() {
+        for n in &tail {
+            info!("story: node {} as the conversation closed", n.id);
+        }
+        let nodes: Vec<fmt_swtor::cnv::Node> =
+            tail.into_iter().filter(story::node_matters).collect();
+        apply_nodes(
+            &mut game,
+            &nodes,
+            &mut index,
+            &mut stories,
+            install.as_ref(),
+            catalog.as_ref(),
+        );
+    }
     let Some(talk) = game.talk.as_mut() else {
-        // Closed since last frame: the NPC's "speak to" task.
+        // Left part way: not spoken to, and a story intro starts over the
+        // next time. A holocom call left part way rings again.
+        if std::mem::take(&mut game.talk_left) {
+            *talking_to = None;
+            tested.clear();
+            game.holocall = None;
+            game.holocall_caller = None;
+            return;
+        }
+        // A holocom call played to its end does its mission's call task.
+        if let Some(mission) = game.holocall.take() {
+            game.holocall_caller = None;
+            if index.missions.is_none()
+                && let (Some(install), Some(catalog)) = (install.as_ref(), catalog.as_ref())
+            {
+                index.start(install.clone(), catalog.clone());
+            }
+            if let Some(missions) = index.missions() {
+                let changes = missions.record_holocall(&mut game.world.quests, mission);
+                let title = missions
+                    .by_index(mission)
+                    .map_or_else(String::new, |m| m.label().to_string());
+                info!("story: answered the holocom for {title}: {changes:?}");
+                if !changes.is_empty() {
+                    game.log.push(format!("holocom call done: {title}"));
+                }
+                save_quests(&mut game);
+            }
+        }
+        // Played to its end: the NPC's "speak to" task, and the intro is
+        // over.
+        if let Some(Some(record)) = talking_to.as_ref()
+            && let Ok(mut intro) = INTRO.lock()
+            && intro.as_ref().is_some_and(|i| {
+                game.npcs
+                    .iter()
+                    .any(|n| n.name == i.npc && &n.record == record)
+            })
+        {
+            *intro = None;
+        }
+        // A "speak to" task the conversation's own lines were gated on is
+        // done, before the NPC's record is (which may move the mission on).
+        let tested = std::mem::take(&mut *tested);
+        if talking_to.is_some()
+            && !tested.is_empty()
+            && let Some(missions) = index.loaded()
+        {
+            let changes = missions.record_conversation(&mut game.world.quests, &tested);
+            if !changes.is_empty() {
+                info!("story: the conversation was its mission's speak-to");
+                crate::combat_input::report_mission_changes(&mut game, missions, changes);
+                save_quests(&mut game);
+            }
+        }
         if let Some(Some(npc)) = talking_to.take() {
+            info!("story: spoke to {npc} to the end");
             crate::tick_missions(
                 &mut game,
                 &npc,
@@ -498,6 +687,15 @@ pub(crate) fn follow_conversations(
     let entered = std::mem::take(&mut talk.walk.entered);
     for id in &entered {
         let n = talk.walk.conversation.node(*id);
+        // The missions (and task states) its lines were gated on.
+        for q in n.map_or(&[][..], |n| n.quests.as_slice()) {
+            if q.flag != Some(false) && !q.steps.is_empty() {
+                match tested.iter_mut().find(|(quest, _)| *quest == q.quest) {
+                    Some((_, states)) => states.extend(q.steps.iter().copied()),
+                    None => tested.push((q.quest, q.steps.clone())),
+                }
+            }
+        }
         info!(
             "story: {} node {id}: line {:?}, next {:?}, beat {:?}",
             talk.name,
@@ -509,13 +707,33 @@ pub(crate) fn follow_conversations(
     let nodes: Vec<fmt_swtor::cnv::Node> = entered
         .iter()
         .filter_map(|id| talk.walk.conversation.node(*id).cloned())
-        .filter(|n| !n.grants.is_empty() || !n.ends.is_empty() || n.action.is_some())
+        .filter(story::node_matters)
         .collect();
+    apply_nodes(
+        &mut game,
+        &nodes,
+        &mut index,
+        &mut stories,
+        install.as_ref(),
+        catalog.as_ref(),
+    );
+}
+
+/// Applies what conversation nodes do to the quest log, and says so in
+/// the log.
+fn apply_nodes(
+    game: &mut Game,
+    nodes: &[fmt_swtor::cnv::Node],
+    index: &mut QuestIndex,
+    stories: &mut StoryIndex,
+    install: Option<&Arc<tor_vfs::Install>>,
+    catalog: Option<&Arc<swtor_world::catalog::PrototypeCatalog>>,
+) {
     if nodes.is_empty() {
         return;
     }
     if index.missions.is_none()
-        && let (Some(install), Some(catalog)) = (&install, &catalog)
+        && let (Some(install), Some(catalog)) = (install, catalog)
     {
         index.start(install.clone(), catalog.clone());
     }
@@ -524,8 +742,16 @@ pub(crate) fn follow_conversations(
     };
     let mut lines = vec![];
     let mut done = vec![];
-    for node in &nodes {
+    let alignment_before = game.world.quests.alignment();
+    for node in nodes {
         for event in story::apply_node(missions, &mut game.world.quests, node) {
+            // A hidden mission (a class's global variables) is never
+            // announced, as it never shows in the log or the tracker.
+            if let Event::Granted { quest, .. } = &event
+                && missions.get(*quest).is_some_and(|m| m.hidden)
+            {
+                continue;
+            }
             let title = |q: u64| {
                 missions
                     .get(q)
@@ -561,8 +787,32 @@ pub(crate) fn follow_conversations(
             });
         }
     }
+    // A light or dark side choice: the points it gave, the total and its tier.
+    let (light, dark) = game.world.quests.alignment();
+    for (side, before, now) in [
+        ("Light", alignment_before.0, light),
+        ("Dark", alignment_before.1, dark),
+    ] {
+        if now > before {
+            game.alignment_flash.push(side == "Light");
+            lines.push(format!(
+                "{side} side +{} ({now} points, tier {})",
+                now - before,
+                sim::quests::alignment_tier(now)
+            ));
+        }
+    }
+    // A mission turned in gives its experience (the game's table, by its
+    // level and difficulty); a hidden bookkeeping one gives none.
+    for &quest in &done {
+        if let Some(m) = missions.get(quest).filter(|m| !m.hidden) {
+            let level = m.level.unwrap_or(i64::from(game.player_level)).max(1);
+            let amount = missions.rewards.experience(level, m.difficulty);
+            crate::experience::grant(game, &missions.rewards, amount, m.label());
+        }
+    }
     if !done.is_empty() {
-        if let (Some(install), Some(catalog)) = (&install, &catalog) {
+        if let (Some(install), Some(catalog)) = (install, catalog) {
             stories.start(install.clone(), catalog.clone());
         }
         if let Some(story) = stories.story() {
@@ -584,7 +834,7 @@ pub(crate) fn follow_conversations(
         info!("story: {line}");
     }
     game.log.extend(lines);
-    save_quests(&mut game);
+    save_quests(game);
 }
 
 /// The first line of a mission's step, or "(no line)".
@@ -634,6 +884,13 @@ pub(crate) fn set_toon_name(name: Option<String>) {
 /// The played character's name, when a saved character plays.
 pub(crate) fn toon_name() -> Option<String> {
     TOON_NAME.lock().ok().and_then(|n| n.clone())
+}
+
+/// The played character's name as the HUD shows it (unit frame, character
+/// sheet): the character picked at character select, else the one the run
+/// plays without a pick ([`crate::charselect::unpicked_name`]).
+pub(crate) fn player_name() -> String {
+    toon_name().unwrap_or_else(crate::charselect::unpicked_name)
 }
 
 /// Where the quest log is kept: the character's own `characters/<id>.quests`

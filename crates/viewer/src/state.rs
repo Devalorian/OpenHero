@@ -38,6 +38,20 @@ pub struct Game {
     pub sprinting: bool,
     /// Whether the walk toggle is on. The player runs unless it is.
     pub walking: bool,
+    /// The draw/put-away key was pressed (SWTOR's Z), for the player's body.
+    pub holster: bool,
+    /// The sit key was pressed (SWTOR's X): sit down, or stand up.
+    pub sit: bool,
+    /// The player left the conversation part way (Escape), rather than
+    /// playing it to its end: it does not count as spoken to.
+    pub talk_left: bool,
+    /// Nodes the conversation entered in the frame it closed: what they do
+    /// to the quest log still happens (a fight's last silent nodes set its
+    /// story flag and move the mission on).
+    pub talk_tail: Vec<fmt_swtor::cnv::Node>,
+    /// Escape was pressed with the SWTOR HUD up: it closes a window, clears
+    /// the target or opens the game options, in that order.
+    pub escape: bool,
     /// Whether autorun is toggled on (NumLock; cancelled by pressing W or S).
     pub autorun: bool,
     /// Persistent focus target (set/cleared via `Action::FocusTarget`).
@@ -72,11 +86,26 @@ pub struct Game {
     pub talk: Option<Talk>,
     /// Practice targets to bring back: (who, when).
     pub respawn: Vec<(EntityId, u64)>,
+    /// Side choices waiting for the interface's light or dark side flash
+    /// (`true` light), oldest first.
+    pub alignment_flash: Vec<bool>,
     /// The player's defeat and its countdown, while it lasts (`sim::defeat`).
     pub defeat: Option<sim::defeat::Defeat>,
+    /// The choice the revive window's buttons sent (`cmdRevivePlayer`),
+    /// taken on the next sim tick.
+    pub revive_choice: Option<sim::defeat::Choice>,
+    /// The mission whose holocom call is playing (its index in the
+    /// install's missions): played to its end, it does the call's task.
+    pub holocall: Option<usize>,
+    /// The NPC calling on that holocom (its record name): only it stands in
+    /// the call, projected as a hologram on the player's holocom stage.
+    pub holocall_caller: Option<String>,
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],
+    /// The area's medical centers, where a defeated player returns: the
+    /// nearest is the way back when the area places any.
+    pub med_centers: Vec<[i32; 3]>,
     /// A mouse button is held that turns the camera (left or right, in the
     /// classic camera).
     pub orbit: bool,
@@ -96,10 +125,54 @@ pub struct Game {
     /// What each dressed practice foe is called on the target frame, from
     /// the record its look comes from.
     pub foe_names: std::collections::HashMap<EntityId, String>,
+    /// Full-screen interface overlays a cutscene turned on or off this
+    /// frame (`Fade to Overlay` / `Fade from Overlay`), for the HUD.
+    pub overlay_requests: Vec<OverlayRequest>,
+    /// The overlays a conversation that just began can fade to, for the
+    /// HUD's overlay window to load before the first one is asked for
+    /// (`initializeOverlayWindow`); taken once by the HUD.
+    pub overlay_preload: Vec<swtor_world::overlays::OverlayScreen>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
+    /// Whether each foe placed from an area spawner comes back after it is
+    /// defeated (a world mob encounter's) or stays gone (a dynamic event's).
+    pub foe_respawns: std::collections::HashMap<EntityId, bool>,
+    /// When each foe that is down died (sim milliseconds), for its corpse.
+    pub foe_died_at: std::collections::HashMap<EntityId, u64>,
+    /// The character's level in an area or story: their health, ability
+    /// damage and weapon follow it. Experience raises it.
+    pub player_level: u8,
+    /// Experience towards the next level, and what that level takes (0 at
+    /// the cap, or before the tables are read).
+    pub player_xp: u32,
+    pub player_xp_needed: u32,
+    /// The saved character whose level and experience these are, once read
+    /// from their file: only then are they written back to it.
+    pub progress_toon: Option<u32>,
+    /// An object the player has used to the end this frame (an
+    /// interactable's id), for its missions to see.
+    pub used_object: Option<u64>,
+    /// The objects the player destroyed in this area, and where they stood
+    /// (metres): out of use and out of the scene.
+    pub destroyed_objects: std::collections::HashSet<u64>,
+    pub destroyed_spots: Vec<[f32; 3]>,
+    /// The level the player's combat numbers were last set for: the practice
+    /// arena's own level there, 0 before the first arming.
+    pub stats_level: u8,
+    /// The spawner (`spn.…`) and encounter (`enc.…`) records each foe placed
+    /// from an area spawner comes from, which missions' steps show or hide.
+    pub foe_spawners: std::collections::HashMap<EntityId, (String, Option<String>)>,
+    /// Each placed NPC's attitude to the player's side, by its spawner
+    /// (`spn.…`): (hostile, aggressive), for its nameplate's colour.
+    pub npc_attitudes: std::collections::HashMap<String, (bool, bool)>,
+    /// Foes a mission step hides, parked out of the fight (not targeted,
+    /// not fighting, not counted) until a step shows them again.
+    pub phased_units: Vec<sim::Unit>,
     /// The level each foe fights at, from its own record.
     pub foe_levels: std::collections::HashMap<EntityId, u8>,
+    /// Each foe's toughness from its own record (`cbtToughness_*`), for the
+    /// target frame's rank border.
+    pub foe_toughness: std::collections::HashMap<EntityId, i64>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill
     /// it until the install's class loadout is read.
     pub bar: Vec<play::AbilityId>,
@@ -113,6 +186,9 @@ pub struct Game {
     /// Main-bar slots the player clicked on the SWTOR HUD since the last
     /// frame, counted from 0.
     pub hud_clicks: Vec<u8>,
+    /// Buffs the player right-clicked off on the SWTOR HUD since the last
+    /// frame, by the effect number the tray was given (`cmdRemoveEffect`).
+    pub hud_cancel_effects: Vec<u32>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
     /// The record whose weapons the player's body carries: a Jedi Knight's
@@ -224,6 +300,12 @@ pub struct Npc {
     pub record: String,
     pub position: [i32; 3],
     pub conversation: Option<String>,
+    /// The name its nameplate shows ("Derrin Weller"), from the NPC record's
+    /// string; `None` for a placeable or when the install names none.
+    pub screen_name: Option<String>,
+    /// Hidden by the player's missions (a step's phasing): not shown, not
+    /// to be talked to or marked.
+    pub phased_out: bool,
 }
 
 /// Live cutscene state for the open conversation: actor snapshots restored
@@ -237,9 +319,17 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Actors the scene itself hid (`Hide Actor`). Any other actor the scene
+    /// places is shown, even one the player's missions keep out of the area
+    /// (the Smuggler intro's Corso Riggs): a conversation brings its own cast.
+    pub scene_hidden: std::collections::HashSet<Entity>,
     /// Director events for cast members not dressed yet (a conversation's
-    /// own cast is dressed as it opens): applied once they are.
-    pub waiting: Vec<swtor_world::cutscene::CutsceneEvent>,
+    /// own cast is dressed as it opens), with the scene time each came at:
+    /// applied once they are, a clip started as far in as it would be by then.
+    pub waiting: Vec<(swtor_world::cutscene::CutsceneEvent, f32)>,
+    /// Seconds of cutscene time: the timeline's own clock, which a long
+    /// frame does not run ahead of.
+    pub clock: f32,
     /// Effects a scene started, by actor and effect name, so its
     /// `Stop Character VFX` or its end removes them.
     pub effects: Vec<(String, Entity)>,
@@ -253,6 +343,37 @@ pub struct CutsceneState {
     /// (such as Bengel Morr) that are not placed in the area; despawned when
     /// the conversation ends.
     pub spawned_cast: Vec<(String, Entity)>,
+    /// The scene's character lighting as its actions set it (`Set CSS
+    /// Enabled`, `Adjust Auto Lighting`, `Enable Auto Lighting`), applied by
+    /// the lighting each frame while the scene lasts.
+    pub lighting: SceneLighting,
+    /// `Set Global Cloth Simulation OFF`: cloth holds still for the scene.
+    pub cloth_off: bool,
+    /// Placeable animation states the scene set, by actor (`Destroyed`,
+    /// `Intact_Open_Empty`), newest last.
+    pub placeable_states: Vec<(String, String)>,
+    /// Placeable groups the scene hid (`Set Dyn Group Invisible`).
+    pub hidden_dyn_groups: Vec<String>,
+    /// Characters whose movement foley the scene turned off.
+    pub foley_off: Vec<String>,
+}
+
+/// A scene's own character lighting on top of the cutscene default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneLighting {
+    /// `Set CSS Enabled true`: the scene's key and ambient override is on.
+    pub css: bool,
+    /// Key light direction (horizontal, vertical degrees, camera-relative).
+    pub key_direction: Option<[f32; 2]>,
+    pub key_color: Option<[f32; 3]>,
+    pub ambient_direction: Option<[f32; 2]>,
+    pub ambient_color: Option<[f32; 3]>,
+    /// `EnvironmentSchemeLightIntensity`: how much of the room's light stays.
+    pub environment_intensity: Option<f32>,
+    /// `Enable Auto Lighting false`: the camera-relative auto light is off.
+    pub auto_off: bool,
+    /// `Adjust Auto Lighting`: the auto light's direction (degrees) and strength.
+    pub auto_adjust: Option<([f32; 2], f32)>,
 }
 
 /// What the voice player knows about the line being played.
@@ -309,6 +430,23 @@ pub struct Talk {
     pub npc: Option<String>,
     /// The node whose face was last started, so each line starts once.
     pub faced: Option<i64>,
+}
+
+impl Game {
+    /// Closes the conversation. Nodes it entered and the story has not
+    /// read yet go to [`Game::talk_tail`], so their quest actions still
+    /// apply. `left`: left part way (Escape), not played to its end.
+    pub fn close_talk(&mut self, left: bool) {
+        if let Some(mut t) = self.talk.take() {
+            let entered = std::mem::take(&mut t.walk.entered);
+            self.talk_tail.extend(
+                entered
+                    .iter()
+                    .filter_map(|id| t.walk.conversation.node(*id).cloned()),
+            );
+        }
+        self.talk_left = left;
+    }
 }
 
 impl Talk {
@@ -381,3 +519,10 @@ pub struct AreaStages(pub Vec<swtor_world::cutscene::PlacedStage>);
 #[derive(Resource, Default)]
 pub struct AreaPropSpawners(pub Vec<swtor_world::cutscene::PlacedStage>);
 
+/// A cutscene's request to fade a full-screen interface overlay in or out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRequest {
+    pub overlay: swtor_world::overlays::OverlayScreen,
+    pub on: bool,
+    pub seconds: f32,
+}

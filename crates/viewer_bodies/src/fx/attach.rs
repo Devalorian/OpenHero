@@ -78,6 +78,14 @@ pub(super) fn bone_candidates(bone: &str) -> Vec<&str> {
     crate::fx_eval::resolve_bone_candidates(bone)
 }
 
+/// How high above a character's feet the viewer draws its nameplate, in
+/// metres (the HUD's floating name and health bar).
+pub const NAMEPLATE_HEIGHT: f32 = 2.15;
+
+/// How far above the nameplate an effect on the `nameplate` bone hangs: SWTOR
+/// draws its mission markers there, over the name.
+const ABOVE_NAMEPLATE: f32 = 0.75;
+
 pub(super) fn find_attach(
     target: AttachTarget,
     bone: &str,
@@ -105,6 +113,14 @@ pub(super) fn find_attach(
     let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
     if is_ground_bone(bone) || bone.trim().is_empty() {
         return Some((root_pos, None, body_entity, body_rot));
+    }
+    // SWTOR's `NamePlate` bone hangs from the hips (`Bip01`), so a pose
+    // swings it aside and down; the game keeps what it carries upright over
+    // the character, above its name.
+    if bone.eq_ignore_ascii_case("nameplate") {
+        let (scale, _, _) = root_xf.to_scale_rotation_translation();
+        let up = (NAMEPLATE_HEIGHT + ABOVE_NAMEPLATE) * scale.y;
+        return Some((root_pos + Vec3::Y * up, None, body_entity, body_rot));
     }
     if let Some(skinned) = skinned {
         let bone_lower = bone.to_ascii_lowercase();

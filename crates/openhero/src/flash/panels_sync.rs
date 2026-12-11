@@ -8,7 +8,7 @@ use super::maps::{
     MINIMAP_RANGE_AT_ZOOM_1, MINIMAP_SIZE, SMALLMAP_SIZE, WORLDMAP_SIZE, load_area_map_cache,
     render_area_worldmap, render_minimap, render_radar,
 };
-use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, panel_data};
+use super::{Feed, Overlay, PLAYER_ID, SLOT_ABILITY, inventory_ui, map_markers, panel_data};
 
 pub(super) fn all_disciplines() -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -274,6 +274,139 @@ pub(super) fn build_options(g: &crate::Game, bevy_char_sheet: bool) -> flash_hud
 
 /// and Inventory capacity from live OpenHero state into `HudThread`.
 #[allow(clippy::too_many_arguments)]
+/// The mission log's reward items, read once each: an item's look, whether
+/// a reward's condition holds, and the player's class record.
+#[derive(Default)]
+pub(crate) struct RewardLooks {
+    looks: std::collections::HashMap<u64, Option<swtor_world::quest_rewards::ItemLook>>,
+    conditions: std::collections::HashMap<u64, bool>,
+    class: Option<(String, Option<u64>)>,
+}
+
+impl RewardLooks {
+    /// The items a mission gives this player, with their looks.
+    fn items(
+        &mut self,
+        mission: &swtor_world::quests::Mission,
+        tables: &swtor_world::quest_rewards::RewardTables,
+        class: &str,
+        install: &tor_vfs::Install,
+        catalog: &swtor_world::catalog::PrototypeCatalog,
+    ) -> Vec<flash_hud::panels::RewardItemEntry> {
+        if self.class.as_ref().is_none_or(|(c, _)| c != class) {
+            let id = catalog.id_by_name(install, &format!("class.pc.{class}"));
+            self.class = Some((class.to_string(), id));
+        }
+        let class_id = self.class.as_ref().and_then(|(_, id)| *id);
+        let level = mission.level.unwrap_or(1).max(1);
+        let given: Vec<&swtor_world::quest_rewards::RewardItem> = tables
+            .items(mission.id)
+            .iter()
+            .filter(|item| {
+                item.is_for(class_id, level, |condition| {
+                    // A new character has no discipline yet, so a reward
+                    // behind one goes to the damage role: the conditions
+                    // that hold are the `…_dps_only` ones (the Jedi Knight's
+                    // lightsaber is `is_weapon_mainhand_saber_dps_only`,
+                    // its tank one `is_jugg_guard_tank`).
+                    *self.conditions.entry(condition).or_insert_with(|| {
+                        catalog
+                            .name_by_id(install, condition)
+                            .is_some_and(|n| n.ends_with("_dps_only"))
+                    })
+                })
+            })
+            .collect();
+        let missing: Vec<u64> = given
+            .iter()
+            .map(|i| i.item)
+            .filter(|id| !self.looks.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            let found = swtor_world::quest_rewards::item_looks(install, catalog, &missing, "en-us");
+            for id in missing {
+                self.looks.insert(id, found.get(&id).cloned());
+            }
+        }
+        given
+            .iter()
+            .filter_map(|item| {
+                let look = self.looks.get(&item.item)?.as_ref()?;
+                Some(flash_hud::panels::RewardItemEntry {
+                    id: item.item as u32,
+                    name: look.name.clone(),
+                    icon: look.icon.clone(),
+                    quality: look.quality,
+                    count: if look.stacks {
+                        item.count.max(1) as u32
+                    } else {
+                        0
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether the journal and tracker list a quest the player holds. A hidden
+/// quest, or one with no task line anywhere (a class's story variables,
+/// `JK Global Variables`), is the game's own bookkeeping; so is one the
+/// mission index doesn't know, as the journal names every mission it lists.
+fn listed_in_journal(meta: Option<&swtor_world::quests::Mission>) -> bool {
+    meta.is_some_and(|m| {
+        !m.hidden
+            && m.steps
+                .iter()
+                .flat_map(|s| &s.tasks)
+                .any(|t| t.text.is_some())
+    })
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::listed_in_journal;
+    use swtor_world::quests::{Mission, MissionStep, MissionTask};
+
+    #[test]
+    fn only_known_missions_with_a_task_line_are_listed() {
+        let step = |text: Option<&str>| MissionStep {
+            tasks: vec![MissionTask {
+                text: text.map(str::to_string),
+                ..MissionTask::default()
+            }],
+            ..MissionStep::default()
+        };
+        let shown = Mission {
+            steps: vec![step(None), step(Some("Defeat Flesh Raiders"))],
+            ..Mission::default()
+        };
+        assert!(listed_in_journal(Some(&shown)));
+        let variables_only = Mission {
+            steps: vec![step(None)],
+            ..Mission::default()
+        };
+        assert!(!listed_in_journal(Some(&variables_only)));
+        let hidden = Mission {
+            hidden: true,
+            ..shown.clone()
+        };
+        assert!(!listed_in_journal(Some(&hidden)));
+        assert!(!listed_in_journal(None), "an unknown quest is not listed");
+    }
+}
+
+/// The player's class as the data names it (`jedi_knight`, `jedi_wizard`):
+/// the story's, else the loadout's.
+fn player_class(g: &crate::Game) -> String {
+    crate::story::requested_class().unwrap_or_else(|| {
+        input::options::LOADOUTS
+            .get(g.menu.gameplay.loadout)
+            .and_then(|(_, label)| crate::story::class_of_label(label))
+            .unwrap_or("jedi_knight")
+            .to_string()
+    })
+}
+
 pub(super) fn sync_panels(
     overlay: Option<ResMut<Overlay>>,
     feed: Res<Feed>,
@@ -284,22 +417,43 @@ pub(super) fn sync_panels(
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
+    taxis: Option<Res<crate::taxi::Taxis>>,
+    givers: Option<Res<crate::map_givers::MissionGivers>>,
+    armory: Option<Res<crate::armory::Armory>>,
+    mut icons_task: Local<Option<bevy::tasks::Task<inventory_ui::GearIcons>>>,
+    mut npc_icons: Local<(Option<u64>, Vec<panel_data::MapMarker>)>,
+    mut map_pictures: Local<
+        Option<bevy::tasks::Task<(flash_hud::game::Image, flash_hud::game::Image)>>,
+    >,
 ) {
     let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
+    // Which part of a slow sync took the time (`OPENHERO_HITCHES=1`).
+    let mut marks = SyncMarks(crate::armory::Marks::new());
     // Seed the starter gear as soon as the install and catalog can answer, so
     // the first panel that opens already finds its data. This runs while the
-    // HUD is still loading, and the gear icons are resolved once and kept.
-    if let (Some(inst), Some(cat)) = (
-        install.as_deref().map(|i| &*i.0),
-        catalog.as_deref().map(|c| &*c.0),
-    ) {
-        inventory.ensure_seeded(
-            game.menu.gameplay.loadout_name(),
-            overlay.player_level.max(1),
-            Some(inst),
-            Some(cat),
-        );
+    // HUD is still loading; the gear icons are resolved once, on a worker
+    // (200-300 ms that were one frame), and kept.
+    if let (Some(inst), Some(cat)) = (install.as_deref(), catalog.as_deref()) {
+        if inventory.gear_icons.is_none() {
+            let task = icons_task.get_or_insert_with(|| {
+                let (inst, cat) = (inst.0.clone(), cat.0.clone());
+                bevy::tasks::AsyncComputeTaskPool::get()
+                    .spawn(async move { inventory_ui::resolve_gear_icons(&inst, &cat) })
+            });
+            if let Some(icons) = bevy::tasks::block_on(bevy::tasks::poll_once(task)) {
+                inventory.gear_icons = Some(icons);
+                *icons_task = None;
+            }
+        }
+        if inventory.gear_icons.is_some() {
+            inventory.ensure_seeded(
+                game.menu.gameplay.loadout_name(),
+                overlay.player_level.max(1),
+                Some(&inst.0),
+                Some(&cat.0),
+            );
+        }
     }
     if !overlay.shown {
         // Nothing to fill yet, but a panel the player asked for still opens.
@@ -351,6 +505,7 @@ pub(super) fn sync_panels(
         overlay.inventory_init_sent = true;
     }
 
+    marks.0.mark("seed and init");
     // 2. Mission Tracker & Mission Log from real `g.world.quests` + `QuestIndex`.
     let missions_hash = {
         use std::hash::{Hash, Hasher};
@@ -398,38 +553,46 @@ pub(super) fn sync_panels(
                 .as_deref()
                 .and_then(|qi| qi.missions.as_ref())
                 .and_then(|ms| ms.get(qid));
-            // A hidden quest, or one with no task line anywhere (a class's story
-            // variables, `JK Global Variables`), is the game's own bookkeeping,
-            // not a mission the journal lists.
-            if meta.is_some_and(|m| {
-                m.hidden
-                    || !m
-                        .steps
-                        .iter()
-                        .flat_map(|s| &s.tasks)
-                        .any(|t| t.text.is_some())
-            }) {
+            if !listed_in_journal(meta) {
                 continue;
             }
+            let (image, rewards) = match (meta, quest_index.as_deref(), &install, &catalog) {
+                (Some(m), Some(qi), Some(install), Some(catalog)) => match qi.missions.as_ref() {
+                    Some(ms) => {
+                        let tables = &ms.rewards;
+                        let level = m.level.unwrap_or(1).max(1);
+                        let class = player_class(&game);
+                        let items = overlay
+                            .reward_looks
+                            .items(m, tables, &class, &install.0, &catalog.0);
+                        (
+                            m.image.clone().unwrap_or_default(),
+                            flash_hud::panels::MissionRewards {
+                                experience: tables.experience(level, m.difficulty),
+                                credits: tables.credits(m.credits_row, level, m.difficulty),
+                                items,
+                            },
+                        )
+                    }
+                    None => Default::default(),
+                },
+                _ => Default::default(),
+            };
             let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) =
                 match meta {
                     Some(m) => {
                         let tasks = m
                             .tasks_at(step_num)
                             .iter()
-                            .map(|t| {
-                                let cur = game.world.quests.task_count(qid, t.key);
-                                let done = t.count > 0 && cur >= t.count;
-                                let base = t
-                                    .text
-                                    .clone()
-                                    .unwrap_or_else(|| format!("Objective {}", t.number));
-                                let label = if t.count > 1 {
-                                    format!("{base}: {cur}/{}", t.count)
-                                } else {
-                                    base
-                                };
-                                (label, done)
+                            // A task with no line is the quest's own bookkeeping:
+                            // the journal shows no placeholder for it.
+                            .filter_map(|t| {
+                                Some(flash_hud::panels::MissionTask {
+                                    text: t.text.clone()?,
+                                    current: game.world.quests.task_count(qid, t.key).max(0)
+                                        as u32,
+                                    max: t.count.max(0) as u32,
+                                })
                             })
                             .collect();
                         let journal = m
@@ -453,15 +616,8 @@ pub(super) fn sync_panels(
                             tasks,
                         )
                     }
-                    None => (
-                        format!("Quest {qid:016x}"),
-                        "Mission".to_string(),
-                        1,
-                        false,
-                        false,
-                        String::new(),
-                        vec![(format!("Step {step_num}"), false)],
-                    ),
+                    // Passed over above: the journal lists only known missions.
+                    None => continue,
                 };
             let short_id = (qid as u32).max(1);
             missions.push(flash_hud::panels::MissionEntry {
@@ -474,6 +630,8 @@ pub(super) fn sync_panels(
                 is_class_quest,
                 journal_entry,
                 tasks,
+                image,
+                rewards,
             });
         }
         if overlay.last_missions != missions {
@@ -482,13 +640,16 @@ pub(super) fn sync_panels(
         }
     }
 
+    marks.0.mark("missions");
     // 3. World Map & Minimap: area metadata, player coordinates, and radar bitmap.
     let (wanted_area_name, wanted_area_id) = match area.as_deref() {
         Some(a) => (a.area.name.as_str(), a.id.as_str()),
         None => ("Practice Arena", "0"),
     };
-    let area_changed = overlay.last_map_info.area_name != wanted_area_name
-        || overlay.last_map_info.area_id != wanted_area_id;
+    // The id alone: the name shown is replaced by the map's own once its
+    // pages load.
+    let area_changed = overlay.last_map_info.area_id != wanted_area_id
+        || overlay.last_map_info.area_name.is_empty();
     if area_changed {
         let map_info = flash_hud::panels::MapInfo {
             area_name: wanted_area_name.to_string(),
@@ -500,14 +661,6 @@ pub(super) fn sync_panels(
         let area_id = map_info.area_id.clone();
         overlay.thread.set_map_info(map_info.clone());
         overlay.last_map_info = map_info;
-        overlay.area_map_notes = install
-            .as_deref()
-            .and_then(|inst| {
-                let path = format!("/resources/world/areas/{wanted_area_id}/mapnotes.not");
-                inst.0.read(&path)?.ok()
-            })
-            .and_then(|bytes| fmt_swtor::mapnotes::read(&bytes).ok())
-            .unwrap_or_default();
         overlay.last_map_notes_hash = 0;
         overlay.thread.invoke(
             "setZoneName",
@@ -519,6 +672,14 @@ pub(super) fn sync_panels(
         overlay
             .thread
             .invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
+        // One instance of the area (`WorldMapLeftPanel.onSetInstanceTravelData`:
+        // the current instance, then each instance's number and status), so
+        // the World Map hides its instance drop-down as the game does when
+        // there is nothing to switch to. Status 2 is `AIS_OPEN`.
+        overlay.thread.invoke(
+            "setInstanceTravelData",
+            vec![Value::Number(1.0), Value::Number(1.0), Value::Number(2.0)],
+        );
         overlay.area_map = None;
         overlay.map_page = None;
         overlay.last_minimap = None;
@@ -572,6 +733,15 @@ pub(super) fn sync_panels(
             overlay.thread.set_map_info(info.clone());
             overlay.last_map_info = info;
         }
+        // The World Map footer's Quick Travel, Fleet Pass and Priority
+        // Transport buttons ask for their abilities by name.
+        if let Some(cached) = loaded.as_ref() {
+            for (fqn, ability) in &cached.abilities {
+                overlay
+                    .thread
+                    .set_ability(flash_hud::game::fqn_ability_id(fqn), ability.clone());
+            }
+        }
         overlay.area_map = loaded;
         overlay.area_map_rx = None;
         map_loaded = true;
@@ -590,10 +760,45 @@ pub(super) fn sync_panels(
         let page = cached.maps.page_at(at, overlay.map_page);
         if page != overlay.map_page {
             if let Some(p) = page.and_then(|i| cached.maps.pages.get(i)) {
-                info!("minimap: page {}", p.name);
+                info!("minimap: page {} (tags {:?})", p.name, p.tags);
             }
             overlay.map_page = page;
             page_changed = true;
+        }
+    }
+    // The names the map windows show: the area's top page names the zone
+    // ("Tython"), the page the player is on names the map ("Masters'
+    // Retreat"), both from `str.sys.worldmap` rather than the area's file
+    // name (`tython_blockout`).
+    if map_loaded || page_changed {
+        let names = overlay.area_map.as_ref().map(|cached| {
+            let pages = &cached.maps.pages;
+            let zone = pages
+                .iter()
+                .find(|p| !p.has_parent)
+                .and_then(|p| p.display_name.clone());
+            let here = overlay
+                .map_page
+                .and_then(|i| pages.get(i))
+                .and_then(|p| p.display_name.clone());
+            (zone, here)
+        });
+        if let Some((zone, here)) = names {
+            let mut info = overlay.last_map_info.clone();
+            if let Some(zone) = zone.clone() {
+                info.area_name = zone;
+            }
+            if let Some(here) = here.or(zone) {
+                info.map_name = here;
+            }
+            if info != overlay.last_map_info {
+                overlay.thread.set_map_info(info.clone());
+                overlay.thread.invoke(
+                    "setZoneName",
+                    vec![Value::String(info.area_name.clone()), Value::Bool(false)],
+                );
+                overlay.last_map_info = info;
+            }
         }
     }
     // The map's own axes are the area's: x, then z (the HUD's
@@ -620,22 +825,33 @@ pub(super) fn sync_panels(
             .as_ref()
             .zip(overlay.map_page)
             .and_then(|(cached, i)| cached.page(i));
-        let (smallmap, worldmap) = match &page {
-            Some(view) => (
-                render_area_worldmap(view, &game, &walk, SMALLMAP_SIZE),
-                render_area_worldmap(view, &game, &walk, WORLDMAP_SIZE),
-            ),
-            None => (
-                render_radar(&game, &walk, player_feet, SMALLMAP_SIZE),
-                render_radar(&game, &walk, player_feet, WORLDMAP_SIZE),
-            ),
-        };
-        overlay
-            .thread
-            .set_dynamic_image("img://rtt_smallmap", smallmap);
-        overlay
-            .thread
-            .set_dynamic_image("img://rtt_worldmap", worldmap);
+        match &page {
+            // The page's two pictures are scaled on a worker (150-180 ms
+            // on the main thread) and sent when they are done, below.
+            Some(view) => {
+                let (image, min_xz, max_xz) = (view.image.clone(), view.min_xz, view.max_xz);
+                *map_pictures = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                    let view = super::maps::MapPageView {
+                        image: &image,
+                        min_xz,
+                        max_xz,
+                    };
+                    (
+                        render_area_worldmap(&view, SMALLMAP_SIZE),
+                        render_area_worldmap(&view, WORLDMAP_SIZE),
+                    )
+                }));
+            }
+            None => {
+                *map_pictures = None;
+                overlay
+                    .thread
+                    .set_dynamic_image("img://rtt_smallmap", render_radar(SMALLMAP_SIZE));
+                overlay
+                    .thread
+                    .set_dynamic_image("img://rtt_worldmap", render_radar(WORLDMAP_SIZE));
+            }
+        }
         // The HUD's map data keeps one rectangle for every map but the
         // minimap (`MapDataProvider.setWorldMapBounds(minX, minY, maxX,
         // maxY)`, where its "y" is the world's z).
@@ -652,6 +868,18 @@ pub(super) fn sync_panels(
         }
     }
 
+    if let Some(task) = map_pictures.as_mut()
+        && let Some((smallmap, worldmap)) = bevy::tasks::block_on(bevy::tasks::poll_once(task))
+    {
+        *map_pictures = None;
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_smallmap", smallmap);
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_worldmap", worldmap);
+    }
+    marks.0.mark("map");
     // The HUD's minimap (`Map`, `img://rtt_minimap`): the engine draws the
     // map around the player at the HUD's zoom, north up, and tells the HUD
     // the world rectangle it drew, so the HUD's arrow and icons sit on it.
@@ -683,7 +911,7 @@ pub(super) fn sync_panels(
             .as_ref()
             .zip(overlay.map_page)
             .and_then(|(cached, i)| cached.page(i));
-        let image = render_minimap(page.as_ref(), &game, &walk, player_feet, range);
+        let image = render_minimap(page.as_ref(), player_feet, range);
         overlay.thread.set_dynamic_image("img://rtt_minimap", image);
         // The minimap's own rectangle (`MapDataProvider.setMiniMapBounds`).
         overlay.thread.invoke(
@@ -706,11 +934,91 @@ pub(super) fn sync_panels(
         );
     }
 
+    marks.0.mark("minimap");
     // 4. Character Sheet summary tooltips from live sim stats & equipped gear.
+    // The sheet's force alignment ring: the points the conversation
+    // choices gave, in SWTOR's tiers.
+    if let (Some(inst), Some(cat)) = (
+        install.as_deref().map(|i| &*i.0),
+        catalog.as_deref().map(|c| &*c.0),
+    ) {
+        let points = game.world.quests.alignment();
+        if overlay.last_alignment != Some(points) {
+            let tiers = super::alignment::tiers(inst, cat);
+            if overlay.last_alignment.is_none() {
+                flash_hud::set_answer("getsAllAlignmentTiers", tiers.answer());
+            }
+            for (field, value) in super::alignment::player_fields(tiers, points.0, points.1) {
+                overlay
+                    .thread
+                    .set_variable("as.VariablesPlayer", field, value);
+            }
+            overlay.thread.invoke("onChangedPlayerAlignment", Vec::new());
+            overlay
+                .thread
+                .invoke("onChangedPlayerAlignmentTier", Vec::new());
+            overlay.last_alignment = Some(points);
+        }
+    }
+    // The played discipline, for the windows that name it.
+    if let (Some(inst), Some(cat)) = (install.as_deref(), catalog.as_deref()) {
+        let chosen = game.menu.gameplay.chosen();
+        let pick = (chosen.advanced, chosen.key);
+        let origin = crate::charselect::origin_key().unwrap_or(game.menu.gameplay.loadout_key());
+        if overlay.last_discipline != Some(pick)
+            && let Some(info) = super::discipline::active_info(&inst.0, &cat.0, pick.0, pick.1)
+            && let Some(styles) =
+                super::discipline::combat_styles(&inst.0, &cat.0, origin, chosen).or_else(|| {
+                    // A kit from the other faction or kind: its own class's.
+                    let kit = game.menu.gameplay.loadout_key();
+                    super::discipline::combat_styles(&inst.0, &cat.0, kit, chosen)
+                })
+        {
+            flash_hud::set_answer("getsActiveDisciplineInfo", info);
+            // The COMBAT STYLE tab: the styles the origin can take, the
+            // one fought as, and each one's disciplines.
+            flash_hud::set_answer("getsAvailableCombatStyles", styles.styles);
+            for (id, list) in styles.disciplines {
+                flash_hud::set_answer(
+                    &format!("getsDisciplineSelectionInfoByAdvancedClass:{id}"),
+                    list,
+                );
+            }
+            overlay.thread.set_variable(
+                "as.VariablesPlayer",
+                "m_advClassId",
+                Value::Number(styles.active),
+            );
+            overlay.last_discipline = Some(pick);
+        }
+    }
+
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
         let level = overlay.player_level.max(1);
+        // The sheet names the character's origin (a Jedi Knight fighting
+        // with a Sith Warrior kit is a Jedi Knight); the kit is its loadout.
+        let class = crate::charselect::origin_label().unwrap_or(loadout);
+        // The combat style (advanced class) the kit fights as: SWTOR's
+        // `setPlayerClass` carries it (the unit frame's class line, the
+        // sheet's GEAR header); the origin is `getsOriginClassName`'s.
+        let style = game.menu.gameplay.chosen().advanced_name;
+        let name = crate::story::player_name();
+        if !crate::charselect::active()
+            && overlay.last_origin_answer.as_deref() != Some(class)
+        {
+            overlay.last_origin_answer = Some(class.to_string());
+            flash_hud::set_answer("getsOriginClassName", Value::String(class.to_string()));
+        }
+        // The title popup and other windows ask for the name the unit
+        // frame shows; with no title chosen it is the name alone.
+        if !crate::charselect::active() && overlay.last_name_answer.as_deref() != Some(&name) {
+            overlay.last_name_answer = Some(name.clone());
+            for call in ["getsPlayerName", "getsPlayerNameWithTitle"] {
+                flash_hud::set_answer(call, Value::String(name.clone()));
+            }
+        }
         inventory.ensure_seeded(
             loadout,
             level,
@@ -719,6 +1027,14 @@ pub(super) fn sync_panels(
         );
         let avg_rating = inventory.average_item_rating();
         let total_armor = inventory.total_armor_rating();
+        // Another combat style renames the class the header shows.
+        if overlay
+            .last_char_sheet_key
+            .as_ref()
+            .is_some_and(|k| k.2 != discipline)
+        {
+            inventory.dirty = true;
+        }
         let cs_changed = inventory.dirty
             || match overlay.last_char_sheet_key.as_ref() {
                 Some(k) => {
@@ -735,6 +1051,12 @@ pub(super) fn sync_panels(
                 None => true,
             };
         if cs_changed {
+            // The Loadouts tab: the kit is the one loadout.
+            flash_hud::set_answer(
+                "getsPlayerLoadouts",
+                super::discipline::loadouts_answer(game.menu.gameplay.chosen(), avg_rating),
+            );
+            overlay.thread.invoke("updatePlayersLoadouts", Vec::new());
             overlay.last_char_sheet_key = Some((
                 level,
                 loadout.to_string(),
@@ -746,29 +1068,52 @@ pub(super) fn sync_panels(
                 me.stats.bonus_damage,
                 me.stats.bonus_healing,
             ));
+            // SWTOR's four stat blocks and their tooltips, from the
+            // numbers the fight uses (`char_stats`).
+            let mut inputs = super::char_stats::Inputs::from_unit(me, level);
+            inputs.armour_rating = f64::from(total_armor);
+            if let Some(armory) = armory.as_deref() {
+                use swtor_world::combat::{Attacker, Kind};
+                let key = armory.keys.key(Attacker::Player);
+                let at = i64::from(level.clamp(1, 100));
+                inputs.standard_damage =
+                    armory.tables.at(Kind::Damage, key, at).map(|v| v as f64);
+                inputs.standard_healing =
+                    armory.tables.at(Kind::Healing, key, at).map(|v| v as f64);
+            }
+            let rated = super::char_stats::numbers(&inputs);
+            let [damage_tooltip, survivability_tooltip, support_tooltip, item_rating_tooltip] =
+                super::char_stats::tooltips(&inputs, avg_rating);
             let char_sheet = flash_hud::panels::CharacterSheetInfo {
-                level_tooltip: format!("Level {level} {loadout} ({discipline})"),
-                damage_tooltip: format!("Discipline: {discipline}"),
-                survivability_tooltip: format!(
-                    "Health: {} / {}  Armor: {}",
-                    me.hp / 100,
-                    me.max_hp / 100,
-                    total_armor
-                ),
-                support_tooltip: format!(
-                    "Resource: {} / {}",
-                    me.resource.current / 100,
-                    me.resource.max / 100
-                ),
-                item_rating_tooltip: format!("Class: {loadout}  Avg Item Rating: {avg_rating}"),
-                damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
-                survivability_stat: format!("{}", me.max_hp / 100),
-                support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
+                level_tooltip: format!("Level {level} {class} ({discipline})"),
+                damage_tooltip,
+                survivability_tooltip,
+                support_tooltip,
+                item_rating_tooltip,
+                damage_stat: super::char_stats::grouped(rated.damage),
+                survivability_stat: super::char_stats::grouped(rated.survivability),
+                support_stat: super::char_stats::grouped(rated.support),
                 item_rating_stat: format!("{avg_rating}"),
                 hide_helmet: inventory.hide_helmet,
                 unify_colors: inventory.unify_colors,
                 dark_side_corruption: inventory.dark_side_corruption,
             };
+            // The Details popup's rows: `as.VariablesPlayer`'s fields, then
+            // the invokes that mark its lists stale.
+            for (field, value) in super::char_stats::detail_fields(&inputs) {
+                overlay
+                    .thread
+                    .set_variable("as.VariablesPlayer", &format!("m_{field}"), value);
+                if field != "maxHealth" {
+                    let mut name = String::from("onChangedPlayer");
+                    let mut chars = field.chars();
+                    if let Some(first) = chars.next() {
+                        name.extend(first.to_uppercase());
+                        name.push_str(chars.as_str());
+                    }
+                    overlay.thread.invoke(&name, Vec::new());
+                }
+            }
             if overlay.last_char_sheet != char_sheet {
                 overlay.thread.set_char_sheet(char_sheet.clone());
                 overlay.last_char_sheet = char_sheet;
@@ -778,8 +1123,8 @@ pub(super) fn sync_panels(
         if inventory.dirty {
             inventory.sync_character_sheet(
                 &overlay.thread,
-                "Hero",
-                loadout,
+                &name,
+                style,
                 level,
                 &overlay.last_char_sheet,
             );
@@ -838,8 +1183,8 @@ pub(super) fn sync_panels(
                 .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
             inventory.sync_character_sheet(
                 &overlay.thread,
-                "Hero",
-                loadout,
+                &name,
+                style,
                 level,
                 &overlay.last_char_sheet,
             );
@@ -882,6 +1227,7 @@ pub(super) fn sync_panels(
         }
     }
 
+    marks.0.mark("sheet and replay");
     // 6. Disciplines, Abilities tab data, and Codex data backed by the install's records.
     if overlay.last_discipline_loadout != Some(game.menu.gameplay.loadout) {
         overlay.last_discipline_loadout = Some(game.menu.gameplay.loadout);
@@ -907,32 +1253,138 @@ pub(super) fn sync_panels(
         overlay.thread.invoke("onCodexLoaded", Vec::new());
     }
 
-    // 7. Live Minimap and World Map markers (area mapnotes, quest NPCs, live units).
+    marks.0.mark("disciplines and codex");
+    // 7. The area map's and minimap's icons: the area's notes on the page
+    // the player is on, the held missions' notes and the NPCs they send
+    // the player to (`map_markers`).
     {
         use std::hash::{Hash, Hasher};
-        let markers = panel_data::collect_live_map_markers(
-            &overlay.area_map_notes,
-            &game.npcs,
-            &game.world.units,
-            viewer::PLAYER,
+        let page = overlay
+            .area_map
+            .as_ref()
+            .zip(overlay.map_page)
+            .and_then(|(cached, i)| cached.maps.pages.get(i))
+            .map(|p| {
+                let mut tags = p.tags.clone();
+                tags.push(p.name.to_ascii_lowercase());
+                tags
+            });
+        let notes = overlay
+            .area_map
+            .as_ref()
+            .map_or(&[][..], |c| c.notes.as_slice());
+        // Living foes, and the objects still to destroy: a "Destroy the …"
+        // task's area spans its objects as a hunt's spans its foes.
+        let mut foes: Vec<(String, Vec3)> = game
+            .foe_records
+            .iter()
+            .filter_map(|(id, record)| {
+                let u = game.world.unit(*id).filter(|u| u.alive())?;
+                let at = walk
+                    .foes
+                    .get(id)
+                    .map(|f| viewer::area_to_bevy(f.motion.feet))
+                    .unwrap_or_else(|| viewer::to_bevy(u.position));
+                Some((record.clone(), at))
+            })
+            .collect();
+        foes.extend(
+            game.interactables
+                .iter()
+                .filter(|i| i.destroys && !game.destroyed_objects.contains(&i.id))
+                .map(|i| (i.record.clone(), Vec3::from(i.position))),
         );
+        let knows_taxi = |id: u64| taxis.as_deref().is_none_or(|t| t.knows(id));
+        let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
+        let offers = |npc: &viewer::Npc| {
+            givers
+                .as_deref()
+                .map(|g| g.offers(npc).to_vec())
+                .unwrap_or_default()
+        };
+        let level = i64::from(overlay.player_level.max(1));
+        let live = map_markers::Live {
+            offers: &offers,
+            level,
+            notes,
+            page: page.as_deref(),
+            missions: quest_index.as_deref().and_then(|qi| qi.missions.as_ref()),
+            log: &game.world.quests,
+            npcs: &game.npcs,
+            foes,
+            knows_taxi: &knows_taxi,
+            class: origin.as_deref().map(swtor_world::map_notes::class_folder),
+        };
+        // The NPCs' icons, worked out again only when what decides them
+        // changed: the mission log (`missions_hash`), what NPCs offer, who
+        // is phased out, and the level.
+        let npc_key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            missions_hash.hash(&mut h);
+            level.hash(&mut h);
+            givers.as_deref().map(|g| g.generation()).hash(&mut h);
+            live.missions.is_some().hash(&mut h);
+            game.npcs.len().hash(&mut h);
+            for npc in &game.npcs {
+                npc.phased_out.hash(&mut h);
+            }
+            h.finish()
+        };
+        if npc_icons.0 != Some(npc_key) {
+            npc_icons.1 = map_markers::npc_markers(&live);
+            npc_icons.0 = Some(npc_key);
+        }
+        let (world, mini) = map_markers::collect_with_npcs(&live, &npc_icons.1);
+        // Each note's label (`getsMapNoteText`): a taxi pad's terminal name,
+        // else the note's own text (an area label's name).
+        let note_labels: Vec<(u32, String)> = notes
+            .iter()
+            .filter_map(|n| {
+                let terminal = n
+                    .taxi
+                    .and_then(|id| taxis.as_deref()?.name_of(id))
+                    .map(str::to_string);
+                let label = terminal.or_else(|| n.text.clone())?;
+                Some((map_markers::note_id(n.id), label))
+            })
+            .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        markers.len().hash(&mut hasher);
-        for m in &markers {
+        for m in world.iter().chain(&mini) {
             m.id.hash(&mut hasher);
-            // Quantize to 2m grid so subtle movement does not flood Ruffle.
+            m.icon_frame.hash(&mut hasher);
             ((m.pos.x * 0.5).round() as i32).hash(&mut hasher);
             ((m.pos.z * 0.5).round() as i32).hash(&mut hasher);
+            // Whole 5 m steps, so a hunting ground does not resend as its
+            // foes wander.
+            ((m.hunting_area / 5.0).round() as i32).hash(&mut hasher);
         }
+        mini.len().hash(&mut hasher);
         let hash = hasher.finish();
         if area_changed || map_loaded || page_changed || hash != overlay.last_map_notes_hash {
             overlay.last_map_notes_hash = hash;
-            let args = panel_data::build_map_notes_args(&markers);
+            // What the icons ask the game for: a hunting ground's radius
+            // (`getsMapNoteData(id).m_huntingArea`) and a note's label
+            // (`getsMapNoteText(id)`, a taxi's terminal name).
+            for m in &world {
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "m_huntingArea".to_string(),
+                    Value::Number(f64::from(m.hunting_area)),
+                );
+                flash_hud::set_answer(&format!("getsMapNoteData:{}", m.id), Value::Object(data));
+            }
+            for (id, label) in note_labels {
+                flash_hud::set_answer(&format!("getsMapNoteText:{id}"), Value::String(label));
+            }
+            let world_args = panel_data::build_map_notes_args(&world);
+            let mini_args = panel_data::build_map_notes_args(&mini);
             overlay.thread.invoke("onClearMiniMapNotes", Vec::new());
             overlay.thread.invoke("onClearMapNotes", Vec::new());
-            if !args.is_empty() {
-                overlay.thread.invoke("onSetMiniMapNotes", args.clone());
-                overlay.thread.invoke("onSetMapNotes", args);
+            if !mini_args.is_empty() {
+                overlay.thread.invoke("onSetMiniMapNotes", mini_args);
+            }
+            if !world_args.is_empty() {
+                overlay.thread.invoke("onSetMapNotes", world_args);
             }
         }
     }
@@ -940,5 +1392,17 @@ pub(super) fn sync_panels(
     // The panel events waited for their data. They go out in the same batch
     // the HUD drains before it ticks, so the window's first drawn frame
     // already holds it.
+    marks.0.mark("map markers");
     overlay.flush_panel_events();
+}
+
+/// `sync_panels`' section timings, said when a sync was slow.
+struct SyncMarks(crate::armory::Marks);
+
+impl Drop for SyncMarks {
+    fn drop(&mut self) {
+        if viewer_bodies::hitch_log() && self.0.started.elapsed().as_secs_f64() > 0.012 {
+            eprintln!("{}", self.0.line("flash::sync_panels"));
+        }
+    }
 }

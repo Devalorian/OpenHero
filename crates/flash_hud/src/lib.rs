@@ -130,10 +130,24 @@ const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 
+/// `CharacterDataManager.STATE_NO_GROUP`: the player is in no group (the
+/// HUD's group states are 0 no group, 1 party, 2 raid).
+const GROUP_MODE_SOLO: f64 = 0.0;
+
 /// Frames to wait after the last component loads before the profile is
 /// replayed. The HUD builds its window layouts in the frame after the load
 /// completes.
 const SETTLE_FRAMES: u32 = 5;
+
+/// The client's starting values for HUD settings (`as.UI.GUIOptions` keys).
+const DEFAULT_GUI_OPTIONS: &[(&str, bool)] = &[("GUI_TrackerQuestVisible", true)];
+
+/// Every kind of map icon a map's filter can hide (`MapUtility.NOTE_TYPE_*`,
+/// one bit each, vendor `1 << 0` to exploration missions `1 << 17`): a map
+/// icon whose kind's bit is off stays hidden (`MapIcon.ShouldFilterType`).
+/// SWTOR starts with every kind shown on the area map and the world map.
+const MAP_FILTER_ALL: f64 = ((1u32 << 18) - 1) as f64;
+const DEFAULT_MAP_FILTERS: &[&str] = &["GUI_AreaMapFilter", "GUI_WorldMapFilter"];
 
 /// What the HUD has done so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +252,8 @@ pub struct FlashHud {
     panel_fixup_until: Option<Instant>,
     /// Ticks left before the next fixup sweep while the fixup is armed.
     panel_fixup_cadence: u8,
+    /// Ticks counted to look for the holocom's buttons now and then.
+    holocom_cadence: u8,
     /// Which panel was last asked to open, and when, so the wait until its
     /// content is there can be logged.
     panel_open_at: Option<(&'static str, Instant)>,
@@ -427,7 +443,7 @@ impl FlashHud {
             }))
             .with_movie(movie)
             .with_viewport_dimensions(width, height, 1.0)
-            .with_quality(ruffle_render::quality::StageQuality::Low)
+            .with_quality(hud_quality())
             .with_scale_mode(StageScaleMode::NoScale, true)
             .with_align(StageAlign::TOP | StageAlign::LEFT, true)
             .with_autoplay(true)
@@ -464,6 +480,7 @@ impl FlashHud {
             height,
             panel_fixup_until: None,
             panel_fixup_cadence: 0,
+            holocom_cadence: 0,
             panel_open_at: None,
             warming: None,
             fixup_draws: 0,
@@ -550,6 +567,7 @@ impl FlashHud {
                 }
                 self.enable_movable_windows();
                 self.hide_empty_party_frames();
+                self.send_default_gui_options();
                 while let Some((direct, name, args)) = self.queued.pop_front() {
                     if direct {
                         self.call(INVOKE_FUNCTIONS, &name, args);
@@ -568,6 +586,18 @@ impl FlashHud {
             other => other,
         };
         if self.stage == Stage::Ready {
+            // The holocom's buttons arrive with `bwaui_holocall` whenever the
+            // game wakes it; bound to its own click handler once each.
+            self.holocom_cadence = self.holocom_cadence.wrapping_add(1);
+            if self.holocom_cadence % 15 == 0
+                && let Ok(mut player) = self.player.lock()
+            {
+                let bound =
+                    player.mutate_with_update_context(ruffle_core::external::bind_holocom_buttons);
+                if bound > 0 {
+                    eprintln!("SWTOR HUD holocom: {bound} call button(s) ready");
+                }
+            }
             // For a stretch of time rather than for a number of ticks: the
             // HUD now ticks at the movie's own 30 fps, where four ticks would
             // be 133 ms instead of the 64 ms they were.
@@ -774,6 +804,16 @@ impl FlashHud {
                     });
                 }
                 self.invoke("onConversationChoicesShow", args);
+                // The movie keeps a two-reply and a three-reply wheel, and a
+                // wheel only hides itself when its own button is released:
+                // after a reply picked by key the last wheel would linger
+                // under this one.
+                let count = next.choices.len().max(2);
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::hide_unused_conversation_wheel(ctx, count);
+                    });
+                }
                 if next.timer_seconds > 0.0 {
                     self.invoke(
                         "onConversationChoicesStartTimer",
@@ -1021,6 +1061,26 @@ impl FlashHud {
 
     /// Hide empty party member frames (`PartyMember28..30`, `PartyTarget3`)
     /// when the player is solo so they do not stack in the top-left corner.
+    /// The client's own values for the HUD's settings that no settings file
+    /// has written yet, sent as `onChangedGUIOptions` fills
+    /// `as.UI.GUIOptions`: the mission tracker's list shows only while
+    /// `GUI_TrackerQuestVisible` is on, and SWTOR starts with it on.
+    fn send_default_gui_options(&mut self) {
+        let options = DEFAULT_GUI_OPTIONS
+            .iter()
+            .flat_map(|(key, on)| [Value::String((*key).to_string()), Value::Bool(*on)])
+            .chain(DEFAULT_MAP_FILTERS.iter().flat_map(|key| {
+                [
+                    Value::String((*key).to_string()),
+                    Value::Number(MAP_FILTER_ALL),
+                ]
+            }))
+            .collect();
+        // Its instance listens for the event; the HUD makes it on first use.
+        self.call("as.UI.GUIOptions", "getGUIOptions", Vec::new());
+        self.dispatch("onChangedGUIOptions", vec![Value::List(options)]);
+    }
+
     fn hide_empty_party_frames(&mut self) {
         if let Ok(mut player) = self.player.lock() {
             player.mutate_with_update_context(ruffle_core::external::hide_avm1_empty_party_frames);
@@ -1065,10 +1125,41 @@ impl FlashHud {
         if !updated.is_empty() {
             self.invoke("onUpdateQuests", updated);
         }
+        // The tracker keeps its own list: what was tracked and no longer is
+        // leaves it, and every tracked mission is sent whole again.
+        // A mission that moved to a new step (other task lines) leaves it
+        // too and comes back with the new step, or the tracker keeps
+        // showing the old tasks.
+        let untracked: Vec<Value> = prev
+            .iter()
+            .filter(|old| old.is_tracked)
+            .filter(|old| {
+                !missions.iter().any(|m| {
+                    m.id == old.id
+                        && m.is_tracked
+                        && m.tasks
+                            .iter()
+                            .map(|t| &t.text)
+                            .eq(old.tasks.iter().map(|t| &t.text))
+                })
+            })
+            .map(|old| Value::Number(f64::from(old.id)))
+            .collect();
+        if !untracked.is_empty() {
+            self.invoke("onRemoveTrackedQuests", untracked);
+        }
+        let tracked = panels::build_tracked_quests_args(&missions);
+        if !tracked.is_empty() {
+            self.invoke("onUpdateTrackedQuests", tracked);
+        }
     }
 
     /// Replay all currently active missions via `onAddQuests` so a newly
-    /// opened `LogWindow` receives the full list.
+    /// opened `LogWindow` receives the full list, and tell it the player's
+    /// group mode as the game does with `setGroupMode`:
+    /// `MissionsPanel.updateGroupMode` disables the GROUP tab for
+    /// `CharacterDataManager.STATE_NO_GROUP` and enables it in a party or
+    /// raid. The player is always solo here.
     pub fn replay_missions(&mut self, owner_id: f64) {
         let missions = self.game.missions();
         if !missions.is_empty() {
@@ -1077,6 +1168,7 @@ impl FlashHud {
                 panels::build_add_quests_args(owner_id, &missions),
             );
         }
+        self.invoke("setGroupMode", vec![Value::Number(GROUP_MODE_SOLO)]);
     }
 
     pub fn set_map_info(&self, info: panels::MapInfo) {
@@ -1606,4 +1698,23 @@ fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
         return Err("a flash HUD already runs in this process".into());
     }
     Ok(())
+}
+
+/// The HUD's Flash quality: how smoothly its text and shapes are drawn.
+/// High anti-aliases glyph edges as Scaleform's glyph cache does (at Low,
+/// "Sith" reads as "6ith" at 12 px) for about the same drawn-frame cost on
+/// the HUD's own thread. `OPENHERO_HUD_QUALITY` (low, medium, high, best)
+/// overrides it.
+fn hud_quality() -> ruffle_render::quality::StageQuality {
+    use ruffle_render::quality::StageQuality;
+    match std::env::var("OPENHERO_HUD_QUALITY")
+        .map(|q| q.to_ascii_lowercase())
+        .as_deref()
+    {
+        Ok("low") => StageQuality::Low,
+        Ok("medium") => StageQuality::Medium,
+        Ok("high") => StageQuality::High,
+        Ok("best") => StageQuality::Best,
+        _ => StageQuality::High,
+    }
 }

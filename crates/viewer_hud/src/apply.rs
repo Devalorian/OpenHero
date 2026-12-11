@@ -54,7 +54,9 @@ pub fn apply(
             Kind::TalkWheelArtSix => wheel && wheel_choices > WHEEL_SIDE,
             Kind::TalkFallback => talk.is_some() && wheel_choices > WHEEL_CHOICES,
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
-            Kind::Defeat => model.defeat.is_some(),
+            // SWTOR's own revive window shows instead while the Flash HUD
+            // is drawing.
+            Kind::Defeat => model.defeat.is_some() && !model.hide_combat,
             Kind::Menu => model.menu.is_some(),
             Kind::MenuRowPlate(i) => model
                 .menu

@@ -16,6 +16,7 @@ mod script;
 mod spawn_nodes;
 mod step;
 
+pub use attach::NAMEPLATE_HEIGHT;
 pub use graph::{
     FxId, FxInstance, FxStopNow, actor_fx_id, mirror_body_ids, spawn_actor_fx, spawn_actor_fx_at,
     spawn_fx, spawn_world_fx, step_fx_instances, stop_world_fx,
@@ -42,6 +43,20 @@ pub use registry::{
 pub use script::{FxScripts, step_scripts};
 pub use step::step_fx;
 
+/// The camera the scene is drawn for: the one marked [`viewer::MainCamera`]
+/// when there is one (portraits and previews film with 3D cameras of their
+/// own, and the first of them is not the player's view), else the first.
+pub(crate) fn view_camera<T>(cameras: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
+    let mut first = None;
+    for (camera, main) in cameras {
+        if main {
+            return Some(camera);
+        }
+        first.get_or_insert(camera);
+    }
+    first
+}
+
 // Internal cross-submodule re-exports (not part of the public crate API).
 use attach::*;
 use graph::{ActiveMover, ActiveTransformer, FxEvent, spawn_cue_effect, spawn_sub_fx_instance};
@@ -60,3 +75,22 @@ use registry::{
     take_body_notes,
 };
 use spawn_nodes::{spawn_dummy_node, spawn_emitter_node, spawn_model_node, spawn_sub_fx_spawner};
+
+#[cfg(test)]
+mod view_camera_tests {
+    use super::view_camera;
+
+    #[test]
+    fn the_players_camera_wins_over_portrait_cameras() {
+        assert_eq!(
+            view_camera([("portrait", false), ("main", true), ("other", false)]),
+            Some("main")
+        );
+        // An app with no camera marked as the player's still has one.
+        assert_eq!(
+            view_camera([("only", false), ("second", false)]),
+            Some("only")
+        );
+        assert_eq!(view_camera(Vec::<(&str, bool)>::new()), None);
+    }
+}

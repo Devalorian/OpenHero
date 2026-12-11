@@ -288,6 +288,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![red, green, blue, alpha],
+            mips: Vec::new(),
         })
     }
 

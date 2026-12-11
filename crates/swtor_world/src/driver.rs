@@ -132,6 +132,9 @@ pub enum Request {
     EnterCombat,
     /// The body puts its weapon away now.
     LeaveCombat,
+    /// The player's own draw or put-away (SWTOR's Z): a weapon drawn this
+    /// way stays out after a fight's calm until it is put away.
+    ToggleWeapon,
     /// The body defends against a blow by playing `clip` after `after`
     /// seconds. The caller picks `after` so that the defence's own moment of
     /// contact meets the attacker's blow. Like a hit reaction, a defence
@@ -425,6 +428,9 @@ pub struct Driver {
     in_cover: bool,
     /// Whether the body is currently stealthed.
     stealthed: bool,
+    /// Whether the weapon was drawn by hand ([`Request::ToggleWeapon`]), so
+    /// it stays out when a fight calms down.
+    drawn_by_hand: bool,
 }
 
 impl Driver {
@@ -447,6 +453,7 @@ impl Driver {
             saber_lock: None,
             in_cover: false,
             stealthed: false,
+            drawn_by_hand: false,
         }
     }
 
@@ -692,6 +699,14 @@ impl Driver {
             }
             Request::EnterCombat => self.enter_combat(sets, lengths),
             Request::LeaveCombat => self.leave_combat(sets, lengths),
+            Request::ToggleWeapon => {
+                if matches!(self.stance, Stance::Combat(_)) {
+                    self.leave_combat(sets, lengths);
+                } else {
+                    self.enter_combat(sets, lengths);
+                    self.drawn_by_hand = true;
+                }
+            }
         }
     }
 
@@ -726,6 +741,7 @@ impl Driver {
     }
 
     fn leave_combat(&mut self, sets: &Sets, lengths: &dyn Lengths) {
+        self.drawn_by_hand = false;
         if !matches!(self.stance, Stance::Combat(_)) {
             return;
         }
@@ -844,7 +860,7 @@ impl Driver {
             if matches!(self.stance, Stance::Combat(_)) {
                 self.calm += dt;
                 let busy = self.full.is_some() || self.upper.is_some();
-                if self.calm >= COMBAT_LINGER && !busy {
+                if self.calm >= COMBAT_LINGER && !busy && !self.drawn_by_hand {
                     self.leave_combat(sets, lengths);
                 }
             }
@@ -1306,6 +1322,20 @@ mod tests {
             &s,
         );
         assert_eq!(pose.upper.unwrap().clip, "mv_run_jump_end");
+    }
+
+    #[test]
+    fn a_weapon_drawn_by_hand_stays_out_until_put_away() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        d.request(Request::ToggleWeapon, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.stance, Stance::Combat(Weapon::Saber));
+        let pose = run(&mut d, COMBAT_LINGER + 2.0, Motion::default(), &s);
+        assert_eq!(pose.stance, Stance::Combat(Weapon::Saber));
+        d.request(Request::ToggleWeapon, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.stance, Stance::Normal);
     }
 
     #[test]

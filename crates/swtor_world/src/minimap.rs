@@ -42,6 +42,9 @@ const TRIGGER_HEIGHT_Y: u32 = 0x16b4_f247;
 pub struct Page {
     /// The page's own name, as `mapName` holds it.
     pub name: String,
+    /// The map tags it answers to, lower case: the tags map notes name to
+    /// show on it.
+    pub tags: Vec<String>,
     /// Where its texture lies, in metres (x, z).
     pub min_xz: [f32; 2],
     pub max_xz: [f32; 2],
@@ -52,9 +55,46 @@ pub struct Page {
     /// Whether another page holds this one (an interior); the top page,
     /// the overworld, has no parent.
     pub has_parent: bool,
+    /// The name the map shows for it (`str.sys.worldmap`): "Tython" for the
+    /// overworld, "Masters' Retreat" for an interior. Line breaks the table
+    /// writes as `<br>` are joined with " - ".
+    pub display_name: Option<String>,
+}
+
+/// The `str.sys.worldmap` table (English), by entry id.
+pub fn page_names(install: &tor_vfs::Install) -> std::collections::HashMap<u64, String> {
+    let Some(Ok(bytes)) = install.read(&fmt_swtor::stb::path("en-us", "sys.worldmap")) else {
+        return Default::default();
+    };
+    fmt_swtor::stb::read(&bytes)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| !e.text.trim().is_empty())
+                .map(|e| (e.id, page_name_text(e.text)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A page name as the map shows it on one line.
+pub fn page_name_text(raw: &str) -> String {
+    raw.split("<br>")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ")
 }
 
 impl Page {
+    /// The page's own id, as missions' tasks name it: FNV-1a (64-bit) of
+    /// its name in upper case.
+    pub fn id(&self) -> u64 {
+        self.name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b.to_ascii_uppercase())).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
     /// Where `p` (metres) falls on the texture, from 0 to 1 each way.
     pub fn uv(&self, x: f32, z: f32) -> (f32, f32) {
         (
@@ -116,6 +156,7 @@ impl AreaMaps {
             .into_iter()
             .map(|(_, _, fields)| WorldAreaMeta::from_fields(&fields))
             .find(|m| !m.pages.is_empty())?;
+        let names = page_names(install);
         let pages: Vec<Page> = meta
             .pages
             .iter()
@@ -123,6 +164,7 @@ impl AreaMaps {
                 let (min, max) = (p.min_coord?, p.max_coord?);
                 Some(Page {
                     name: p.map_name.clone(),
+                    tags: p.tags.clone(),
                     min_xz: [min[0] * GR2_TO_METRES, min[2] * GR2_TO_METRES],
                     max_xz: [max[0] * GR2_TO_METRES, max[2] * GR2_TO_METRES],
                     texture: format!(
@@ -131,6 +173,7 @@ impl AreaMaps {
                     ),
                     trigger_names: p.triggers.clone(),
                     has_parent: p.parent.is_some_and(|parent| Some(parent) != p.id),
+                    display_name: p.name_string.and_then(|id| names.get(&id).cloned()),
                 })
             })
             .collect();
@@ -249,12 +292,23 @@ mod tests {
     fn page(name: &str, min: [f32; 2], max: [f32; 2]) -> Page {
         Page {
             name: name.into(),
+            tags: vec![],
             min_xz: min,
             max_xz: max,
             texture: String::new(),
             trigger_names: vec![],
             has_parent: name != "world",
+            display_name: None,
         }
+    }
+
+    #[test]
+    fn page_names_join_their_lines() {
+        assert_eq!(page_name_text("Tython"), "Tython");
+        assert_eq!(
+            page_name_text("Jedi Temple<br>Level 2"),
+            "Jedi Temple - Level 2"
+        );
     }
 
     fn maps() -> AreaMaps {

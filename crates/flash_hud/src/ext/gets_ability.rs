@@ -15,7 +15,12 @@ fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
 
 /// Handle all 25 `as.GetsAbility` and 4 `as.GetsEffect` queries.
 pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {
-    let id = arg_u32(args, 0);
+    // A window that names an ability by its game name (`abl.…`) instead of
+    // a slot's number finds it under that name.
+    let id = arg_u32(args, 0).or_else(|| match args.first() {
+        Some(Value::String(s)) if s.starts_with("abl.") => Some(crate::game::fqn_ability_id(s)),
+        _ => None,
+    });
 
     // `as.GetsEffect` (4 / 4)
     match name {
@@ -123,10 +128,34 @@ pub fn handle(game: &GameData, name: &str, args: &[Value]) -> Option<Value> {
             }
             Value::List(out)
         }
-        "getsAbilityIconData" => ab.map_or_else(
-            || Value::List(Vec::new()),
-            |a| Value::List(vec![Value::String(a.icon), Value::String(a.name)]),
-        ),
+        // `IconButtonIdBase.updateIBData` hands this to
+        // `IconButtonIdAbility.parseData(data, 1)`, which reads from the
+        // second value on: the ability's id, then a quick slot's range
+        // state, in use, timer, charge timer, quantity, max quantity,
+        // container, rank, queued, auto-cast and owner. The button then asks
+        // `GetsAbility` for the icon and name by that id. An unknown ability
+        // answers an empty list, which leaves the button empty.
+        "getsAbilityIconData" => match (id, ab) {
+            (Some(id), Some(_)) => {
+                let id = Value::Number(f64::from(id));
+                Value::List(vec![
+                    id.clone(),
+                    id,
+                    Value::Number(0.0),
+                    Value::Bool(false),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(0.0),
+                    Value::Number(1.0),
+                    Value::Bool(false),
+                    Value::Bool(false),
+                    Value::Number(1.0),
+                ])
+            }
+            _ => Value::List(Vec::new()),
+        },
         _ => return None,
     };
 

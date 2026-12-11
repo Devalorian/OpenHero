@@ -62,6 +62,7 @@ pub const FORWARDED: &[&str] = &[
     "cmdUseQckLink",
     "cmdUseAbility",
     "cmdAbilityActivate",
+    "cmdRemoveEffect",
     "cmdDragIconBegin",
     "cmdDragIconEnd",
     "cmdDragIconClear",
@@ -108,15 +109,21 @@ impl Bridge {
         let count = self.calls.entry(name.to_string()).or_default();
         *count += 1;
         // `OPENHERO_FLASH_CALLS=<text>`: each HUD call whose name holds the
-        // text, with its arguments, the first few times it comes.
-        if *count <= 3
-            && let Ok(want) = std::env::var("OPENHERO_FLASH_CALLS")
-            && name
-                .to_ascii_lowercase()
-                .contains(&want.to_ascii_lowercase())
-        {
-            eprintln!("flash call: {name} {args:?}");
+        // text, with its arguments and the answer, the first few times it
+        // comes (an empty text logs every call).
+        let traced = *count <= 3
+            && std::env::var("OPENHERO_FLASH_CALLS").is_ok_and(|want| {
+                name.to_ascii_lowercase()
+                    .contains(&want.to_ascii_lowercase())
+            });
+        let answer = self.answer_call(name, args);
+        if traced {
+            eprintln!("flash call: {name} {args:?} -> {answer:?}");
         }
+        answer
+    }
+
+    fn answer_call(&mut self, name: &str, args: &[Value]) -> Value {
         if ext::should_forward_command(name) || crate::front_end::forwarded(name) {
             self.commands.push((name.to_string(), args.to_vec()));
         }
@@ -131,6 +138,20 @@ impl Bridge {
             "getsGUIColorTable" => {
                 let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
                 Value::List(colours.iter().cloned().map(Value::String).collect())
+            }
+            // The target frame reads `parseInt("0x" + this)` for its level's
+            // colour: a hex colour from the colour table.
+            "getsRelativeLevelColorToTarget" => {
+                let name = crate::game::relative_level_colour_name(
+                    self.game.target_level_gap().unwrap_or(0),
+                );
+                let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
+                let hex = colours
+                    .chunks(2)
+                    .find(|p| p[0] == name)
+                    .and_then(|p| p.get(1).cloned())
+                    .unwrap_or_else(|| "F7F55A".to_string());
+                Value::String(hex)
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
             "cmdActivateVirtualRoom" => {
@@ -222,6 +243,12 @@ impl Bridge {
                 .map_or(Value::Undefined, |m| m.journal_details_value()),
             "getsQuestCanAbandon" => Value::Bool(true),
             "getsQuestCanReset" => Value::Bool(false),
+            // `JournalTop.populateDifficultyDropDown`: the drop-down shows
+            // `difficulty - 1`, so 0 left it blank; a mission is played at
+            // story difficulty.
+            "getsScaledQuestDifficultyForMember" => {
+                Value::Number(crate::hsl_enums::QST_DIFFICULTY_STORY)
+            }
             "getsQuestRelativeDifficulty" => Value::Number(0.0),
             "getsQuestTimer" => Value::Number(0.0),
             // World Map (`HudWorldMap.getMapInfoText` / `getMapPageName`).
@@ -233,9 +260,9 @@ impl Bridge {
                     Value::String(info.map_name),
                 ])
             }
-            "getsWorldMapPageNameWithInstance" | "getsAreaDisplayName" => {
-                Value::String(self.game.map_info().area_name)
-            }
+            // The page the World Map shows (`WorldMapLeftPanel.textFieldMapName`).
+            "getsWorldMapPageNameWithInstance" => Value::String(self.game.map_info().map_name),
+            "getsAreaDisplayName" => Value::String(self.game.map_info().area_name),
             // Portrait level tooltip and header class/loadout queries.
             // All other Character Sheet, Equipment, Vanity, Map Bounds, Currency,
             // Codex, Ability, Effect, and Item queries dispatch through `ext::dispatch_query`.

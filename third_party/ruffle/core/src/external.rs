@@ -565,6 +565,70 @@ fn avm1_object_at_path<'gc>(
     Some(object)
 }
 
+/// SWTOR's holocom (`as.ConversationAlertManager`) listens for its
+/// buttons' `click` with `addEventListener("click", this, "onClickBtn")`
+/// on `bwaui_holocall`'s plain `HoloButton` clips, which only Scaleform's
+/// runtime turns into a click. Here each loaded button's `onRelease` calls
+/// the manager's own `onClickBtn` instead, once. Returns how many buttons
+/// it bound this time.
+pub fn bind_holocom_buttons(context: &mut UpdateContext<'_>) -> usize {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return 0;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[HolocomButtons]"),
+        base_clip,
+    );
+    let Some(manager) = avm1_object_at_path(
+        &mut activation,
+        "as.ConversationAlertManager.m_alertManager",
+    ) else {
+        return 0;
+    };
+    let Some(delegate_cls) = avm1_object_at_path(&mut activation, "mx.utils.Delegate") else {
+        return 0;
+    };
+    let click_k = AvmString::new_utf8(activation.gc(), "onClickBtn");
+    let Ok(click_fn) = manager.get(click_k, &mut activation) else {
+        return 0;
+    };
+    if !matches!(click_fn, Avm1Value::Object(_)) {
+        return 0;
+    }
+    let bound_k = AvmString::new_utf8(activation.gc(), "__openhero_click_bound");
+    let release_k = AvmString::new_utf8(activation.gc(), "onRelease");
+    let create_k = AvmString::new_utf8(activation.gc(), "create");
+    let mut bound = 0;
+    for name in ["btnHolocom", "btnComlink"] {
+        let key = AvmString::new_utf8(activation.gc(), name);
+        let Some(button) = manager
+            .get(key, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+        else {
+            continue;
+        };
+        if button
+            .get(bound_k, &mut activation)
+            .is_ok_and(|v| v.as_bool(activation.swf_version()))
+        {
+            continue;
+        }
+        if let Ok(handler) = delegate_cls.call_method(
+            create_k,
+            &[Avm1Value::Object(manager), click_fn],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) {
+            let _ = button.set(release_k, handler, &mut activation);
+            let _ = button.set(bound_k, Avm1Value::Bool(true), &mut activation);
+            bound += 1;
+        }
+    }
+    bound
+}
+
 /// Call `method` on the object at `path` with `args`, as the game's code
 /// would. Returns `None` when the object is not there.
 pub fn call_avm1_path(
@@ -1728,7 +1792,8 @@ pub fn sync_nameplate(
     name: &str,
     title: &str,
     health_ratio: f64,
-    hostile: bool,
+    // 0 friendly (green), 1 neutral (yellow), 2 hostile (red).
+    attitude: u8,
     selected: bool,
 ) -> bool {
     let Some(base_clip) = context.stage.root_clip() else {
@@ -1809,7 +1874,11 @@ pub fn sync_nameplate(
         .map(|s| s.to_utf8_lossy().into_owned())
         .unwrap_or_default();
     let prev_sel = avm1_get_bool(&mut activation, np, "__oh_sel");
-    let prev_hostile = avm1_get_bool(&mut activation, np, "__oh_hostile");
+    let prev_attitude = np
+        .get(prev_hostile_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_f64(&mut activation).ok())
+        .unwrap_or(-1.0);
 
     if prev_name != name || prev_title != title {
         let name_s = AvmString::new_utf8(activation.gc(), name);
@@ -1831,11 +1900,43 @@ pub fn sync_nameplate(
         );
     }
 
-    if prev_sel != selected || prev_hostile != hostile {
+    // Selection and reaction colour, once the plate's own clips exist (before
+    // `m_loaded` its arrow and name box are not there to take them), and
+    // again whenever they change. `setIsSelected` takes the movie's
+    // `NP_SELECTEDSTATE_*` (1 none, 2 the target) and shows the arrow only
+    // over the target; `setTextColor` (0..1 a channel) colours the name and
+    // bars: red for an enemy, green for anyone else.
+    let applied_k = AvmString::new_utf8(activation.gc(), "__oh_applied");
+    let applied = avm1_get_bool(&mut activation, np, "__oh_applied");
+    let loaded = avm1_get_bool(&mut activation, np, "m_loaded");
+    if loaded && (!applied || prev_sel != selected || prev_attitude != f64::from(attitude)) {
         let sel_k = AvmString::new_utf8(activation.gc(), "m_selectedState");
-        let _ = np.set(sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
-        let _ = np.set(prev_hostile_k, Avm1Value::Bool(hostile), &mut activation);
+        // `setIsSelected` does nothing when the state is already the one asked.
+        let _ = np.set(sel_k, Avm1Value::Undefined, &mut activation);
+        let set_sel_k = AvmString::new_utf8(activation.gc(), "setIsSelected");
+        let _ = np.call_method(
+            set_sel_k,
+            &[Avm1Value::Number(if selected { 2.0 } else { 1.0 })],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let (r, g, b) = match attitude {
+            2 => (1.0, 0.15, 0.15),
+            1 => (1.0, 0.85, 0.15),
+            _ => (0.15, 1.0, 0.2),
+        };
+        let colour_k = AvmString::new_utf8(activation.gc(), "setTextColor");
+        let _ = np.call_method(
+            colour_k,
+            &[
+                Avm1Value::Number(r),
+                Avm1Value::Number(g),
+                Avm1Value::Number(b),
+                Avm1Value::Number(1.0),
+            ],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
         let upd_colors_k = AvmString::new_utf8(activation.gc(), "updateColors");
         let _ = np.call_method(
             upd_colors_k,
@@ -1843,6 +1944,52 @@ pub fn sync_nameplate(
             &mut activation,
             crate::avm1::ExecutionReason::Special,
         );
+        let _ = np.set(prev_sel_k, Avm1Value::Bool(selected), &mut activation);
+        let _ = np.set(
+            prev_hostile_k,
+            Avm1Value::Number(f64::from(attitude)),
+            &mut activation,
+        );
+        let _ = np.set(applied_k, Avm1Value::Bool(true), &mut activation);
+    }
+
+    // Health through the plate's own `setMaxHealth`/`setHealth`, which draw
+    // its bar under the name (SWTOR shows it at full health too, its own
+    // `m_alwaysShowHP`); out of a thousand, as the ratio is all there is.
+    if loaded {
+        let hp = (health_ratio.clamp(0.0, 1.0) * 1000.0).round();
+        let shown_hp_k = AvmString::new_utf8(activation.gc(), "__oh_hp");
+        let shown_hp = np
+            .get(shown_hp_k, &mut activation)
+            .ok()
+            .and_then(|v| match v {
+                Avm1Value::Number(n) => Some(n),
+                _ => None,
+            });
+        if shown_hp != Some(hp) {
+            for (method, value) in [
+                ("setAlwaysShowHP", Avm1Value::Bool(true)),
+                ("setMaxHealth", Avm1Value::Number(1000.0)),
+                ("setHealth", Avm1Value::Number(hp)),
+            ] {
+                let k = AvmString::new_utf8(activation.gc(), method);
+                let _ = np.call_method(
+                    k,
+                    &[value],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            // The bar's place under the name is laid out with it shown.
+            let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
+            let _ = np.call_method(
+                layout_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = np.set(shown_hp_k, Avm1Value::Number(hp), &mut activation);
+        }
     }
 
     let get_mc_k = AvmString::new_utf8(activation.gc(), "getMovieClip");
@@ -1919,6 +2066,19 @@ pub fn destroy_nameplate(context: &mut UpdateContext<'_>, id: u64) -> bool {
         &mut activation,
         crate::avm1::ExecutionReason::Special,
     );
+    // `NameplateLoader.destroyNameplate` only puts the plate to sleep: its
+    // clip stays on the stage, drawn where it last stood. Take it off.
+    if let Some(mc) = avm1_get_obj(&mut activation, np, "m_movieClip") {
+        let vis_k = AvmString::new_utf8(activation.gc(), "_visible");
+        let _ = mc.set(vis_k, Avm1Value::Bool(false), &mut activation);
+        let remove_k = AvmString::new_utf8(activation.gc(), "removeMovieClip");
+        let _ = mc.call_method(
+            remove_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
     let destroy_k = AvmString::new_utf8(activation.gc(), "destroyNameplate");
     let destroyed_on_root = root_obj
         .get(destroy_k, &mut activation)
@@ -2248,6 +2408,23 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) -> usize {
             fn_proto,
             None,
         );
+        let centered_key = AvmString::new_utf8(activation.gc(), "_ohCentered");
+        let size_key = AvmString::new_utf8(activation.gc(), "m_dynamic_window_size");
+        let x_key = AvmString::new_utf8(activation.gc(), "x");
+        let y_key = AvmString::new_utf8(activation.gc(), "y");
+        let layout_key = AvmString::new_utf8(activation.gc(), "layoutWindow");
+        let wm = avm1_object_at_path(&mut activation, "as.UI.Window.WindowManager.WindowManager")
+            .and_then(|cls| {
+                let get_wm = AvmString::new_utf8(activation.gc(), "getWindowManager");
+                cls.call_method(
+                    get_wm,
+                    &[],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+                .ok()
+            })
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten());
         let keys = new_windows.get_keys(&mut activation, false);
         for k in keys {
             if let Some(w) = new_windows
@@ -2302,17 +2479,34 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) -> usize {
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
+                        // Centred on screen, as the game opens these windows:
+                        // a window pinned near the top-left corner sits under
+                        // the player's and companion's frames, which hide its
+                        // first tab (the log's MISSIONS, the sheet's GEAR).
+                        let centered = avm1_object_at_path(
+                            &mut activation,
+                            "as.UI.Window.WindowManager.WindowManager",
+                        )
+                        .and_then(|m| {
+                            let k = AvmString::new_utf8(activation.gc(), "ALIGN_CENTERED");
+                            m.get(k, &mut activation).ok()
+                        })
+                        .filter(|v| !matches!(v, Avm1Value::Undefined));
+                        let (align, offset) = match centered {
+                            Some(c) => (c, (0.0, 0.0)),
+                            None => (Avm1Value::Number(1.0), (80.0, 60.0)),
+                        };
                         let set_align = AvmString::new_utf8(activation.gc(), "setAnchorAlignment");
                         let _ = w.call_method(
                             set_align,
-                            &[Avm1Value::Number(1.0)],
+                            &[align],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
                         let set_off = AvmString::new_utf8(activation.gc(), "setAnchorOffset");
                         let _ = w.call_method(
                             set_off,
-                            &[Avm1Value::Number(80.0), Avm1Value::Number(60.0)],
+                            &[Avm1Value::Number(offset.0), Avm1Value::Number(offset.1)],
                             &mut activation,
                             crate::avm1::ExecutionReason::Special,
                         );
@@ -2333,6 +2527,40 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) -> usize {
                     );
                     let _ = c.set(drag_wired_key, Avm1Value::Bool(true), &mut activation);
                     filled += 1;
+                }
+                // Centring needs the window's size, which it only has once its
+                // panels have loaded: hand it to the window manager then and
+                // lay the window out again, once.
+                if !matches!(
+                    w.get(centered_key, &mut activation),
+                    Ok(Avm1Value::Bool(true))
+                ) && let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && matches!(
+                        win.get(content_key, &mut activation)
+                            .ok()
+                            .and_then(|v| v.as_object(&mut activation))
+                            .map(|c| c.get(drag_wired_key, &mut activation)),
+                        Some(Ok(Avm1Value::Bool(true)))
+                    )
+                    && let Some(d) = win.as_display_object()
+                    && let Ok(Avm1Value::Object(size)) = w.get(size_key, &mut activation)
+                    && let Some(wm) = wm
+                {
+                    let (width, height) = (d.width(), d.height());
+                    if width > 200.0 && height > 150.0 {
+                        let _ = size.set(x_key, Avm1Value::Number(width), &mut activation);
+                        let _ = size.set(y_key, Avm1Value::Number(height), &mut activation);
+                        let _ = wm.call_method(
+                            layout_key,
+                            &[Avm1Value::Object(w)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let _ = w.set(centered_key, Avm1Value::Bool(true), &mut activation);
+                    }
                 }
                 if matches!(
                     w.get(win_flag_key, &mut activation),
@@ -2567,6 +2795,49 @@ pub fn set_conversation_response_visible(context: &mut UpdateContext<'_>, visibl
         {
             d.set_visible(activation.context, visible);
         }
+    }
+}
+
+/// Hides the reply wheel a `count`-reply set does not use (2 or 3), as the
+/// wheel hides itself when its own button is released: a reply picked
+/// another way (a key, a script) never releases it, so the last wheel
+/// would stay up under the next one.
+pub fn hide_unused_conversation_wheel(context: &mut UpdateContext<'_>, count: usize) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ConversationResponseWheel]"),
+        base_clip,
+    );
+    let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.Conversation.ConversationResponse",
+    ) else {
+        return;
+    };
+    let inst_k = AvmString::new_utf8(activation.gc(), "m_conversationResponse");
+    let Some(inst) = cls
+        .get(inst_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+    else {
+        return;
+    };
+    let unused = if count >= 3 {
+        "m_twoChoice"
+    } else {
+        "m_threeChoice"
+    };
+    let wheel_k = AvmString::new_utf8(activation.gc(), unused);
+    if let Some(wheel) = inst
+        .get(wheel_k, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+    {
+        let visible_k = AvmString::new_utf8(activation.gc(), "visible");
+        let _ = wheel.set(visible_k, Avm1Value::Bool(false), &mut activation);
     }
 }
 
@@ -3294,6 +3565,19 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                         let new_scale_x = old_scale_x / ratio;
                         dobj.set_scale_x(crate::types::Percent::from_unit(new_scale_x));
                         let pad = 8.0;
+                        // The glyphs keep their own width at 1:1, so the box
+                        // must still hold the whole line: a box sized to the
+                        // text under the old squeeze (SWTOR's tab labels,
+                        // `_width = textWidth + 5`) would cut its last
+                        // letters. (OpenHero patch.)
+                        let (measured_w, _) = et.measure_text(context);
+                        let needed = if et.is_multiline() || et.is_word_wrap() {
+                            0.0
+                        } else {
+                            measured_w.to_pixels() + 5.0
+                        };
+                        let new_w = (local_w * ratio + pad).max(needed);
+                        let extra = new_w - local_w * ratio;
                         let old_x = dobj.x().to_pixels();
                         let x_shift = if x_min.abs() > 1.0 {
                             x_min * old_scale_x * (1.0 - 1.0 / ratio)
@@ -3301,12 +3585,12 @@ pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
                             0.0
                         };
                         let align_shift = match align {
-                            Some(swf::TextAlign::Center) => -(pad * 0.5) * new_scale_x,
-                            Some(swf::TextAlign::Right) => -pad * new_scale_x,
+                            Some(swf::TextAlign::Center) => -(extra * 0.5) * new_scale_x,
+                            Some(swf::TextAlign::Right) => -extra * new_scale_x,
                             _ => 0.0,
                         };
                         dobj.set_x(swf::Twips::from_pixels(old_x + x_shift + align_shift));
-                        et.set_width(context, local_w * ratio + pad);
+                        et.set_width(context, new_w);
                     }
                 } else if !et.is_editable()
                     && !et.is_multiline()

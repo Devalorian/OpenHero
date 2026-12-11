@@ -11,6 +11,11 @@
 //! text, one quest a line: `<id in hex> <step> [<key>:<count> ...]` or
 //! `<id in hex> done`. A line without counts is a quest no task has ticked,
 //! which is how the setting `OPENHERO_QUEST_STEP` writes one.
+//!
+//! The log also keeps what the character's choices left behind: every quest
+//! variable a conversation set (`var <quest> <variable> <value>`, in hex
+//! then decimal), the light and dark side points (`alignment <light>
+//! <dark>`) and each companion's influence (`influence <companion> <points>`).
 
 use std::collections::BTreeMap;
 
@@ -25,6 +30,21 @@ pub struct Log {
     quests: BTreeMap<u64, Progress>,
     /// Quest -> task key -> how many of the task's objects are done.
     tasks: BTreeMap<u64, BTreeMap<u32, i64>>,
+    /// Quest -> variable -> value, for every variable a choice set.
+    variables: BTreeMap<u64, BTreeMap<u64, i64>>,
+    /// Light and dark side points.
+    alignment: (i64, i64),
+    /// Companion record id -> influence.
+    influence: BTreeMap<u64, i64>,
+}
+
+/// The points each light or dark side tier starts at, tiers I to V
+/// (`chrForceAlignmentData`).
+pub const ALIGNMENT_TIERS: [i64; 5] = [300, 2000, 4000, 6750, 10000];
+
+/// The tier (0 for none, 1 to 5) a light or dark total has reached.
+pub fn alignment_tier(points: i64) -> usize {
+    ALIGNMENT_TIERS.iter().filter(|t| points >= **t).count()
 }
 
 impl Log {
@@ -105,6 +125,44 @@ impl Log {
         self.quests.is_empty()
     }
 
+    /// Keep a quest variable a choice set. A finished quest keeps its
+    /// variables: later conversations may still ask what was chosen.
+    pub fn set_variable(&mut self, quest: u64, variable: u64, value: i64) {
+        self.variables
+            .entry(quest)
+            .or_default()
+            .insert(variable, value);
+    }
+
+    /// A quest variable's value, when a choice set it.
+    pub fn variable(&self, quest: u64, variable: u64) -> Option<i64> {
+        self.variables.get(&quest)?.get(&variable).copied()
+    }
+
+    /// Add light (`light`) or dark side points.
+    pub fn add_alignment(&mut self, light: bool, points: i64) {
+        let points = points.max(0);
+        if light {
+            self.alignment.0 += points;
+        } else {
+            self.alignment.1 += points;
+        }
+    }
+
+    /// The light and dark side points so far.
+    pub fn alignment(&self) -> (i64, i64) {
+        self.alignment
+    }
+
+    /// Add (or with a negative amount take away) a companion's influence.
+    pub fn add_influence(&mut self, companion: u64, points: i64) {
+        *self.influence.entry(companion).or_insert(0) += points;
+    }
+
+    pub fn influence(&self, companion: u64) -> i64 {
+        self.influence.get(&companion).copied().unwrap_or(0)
+    }
+
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         for (quest, progress) in self.iter() {
@@ -120,6 +178,17 @@ impl Log {
             }
             out.push('\n');
         }
+        for (quest, vars) in &self.variables {
+            for (variable, value) in vars {
+                out += &format!("var {quest:016x} {variable:016x} {value}\n");
+            }
+        }
+        if self.alignment != (0, 0) {
+            out += &format!("alignment {} {}\n", self.alignment.0, self.alignment.1);
+        }
+        for (companion, points) in &self.influence {
+            out += &format!("influence {companion:016x} {points}\n");
+        }
         out
     }
 
@@ -134,6 +203,37 @@ impl Log {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
             let mut parts = line.split_whitespace();
+            let hex = |s: Option<&str>| s.and_then(|s| u64::from_str_radix(s, 16).ok());
+            let num = |s: Option<&str>| s.and_then(|s| s.parse::<i64>().ok());
+            match line.split_whitespace().next() {
+                Some("var") => {
+                    parts.next();
+                    match (hex(parts.next()), hex(parts.next()), num(parts.next())) {
+                        (Some(q), Some(v), Some(n)) => log.set_variable(q, v, n),
+                        _ => bad.push(line.to_string()),
+                    }
+                    continue;
+                }
+                Some("alignment") => {
+                    parts.next();
+                    match (num(parts.next()), num(parts.next())) {
+                        (Some(l), Some(d)) => log.alignment = (l, d),
+                        _ => bad.push(line.to_string()),
+                    }
+                    continue;
+                }
+                Some("influence") => {
+                    parts.next();
+                    match (hex(parts.next()), num(parts.next())) {
+                        (Some(c), Some(n)) => {
+                            log.influence.insert(c, n);
+                        }
+                        _ => bad.push(line.to_string()),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let quest = parts.next().and_then(|q| u64::from_str_radix(q, 16).ok());
             let progress = match parts.next() {
                 Some("done") => Some(Progress::Done),
@@ -171,6 +271,38 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choices_survive_a_save_and_load() {
+        let mut log = Log::default();
+        log.take(Q);
+        log.set_step(Q, 3);
+        log.set_variable(Q, 0xdde9_0a0f_0005, 1);
+        log.add_alignment(true, 50);
+        log.add_alignment(false, 100);
+        log.add_influence(0xe000_1234_5678_9abc, 250);
+        log.add_influence(0xe000_1234_5678_9abc, -50);
+        log.finish(Q);
+        let (back, bad) = Log::from_text(&log.to_text());
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(back, log);
+        assert_eq!(
+            back.variable(Q, 0xdde9_0a0f_0005),
+            Some(1),
+            "kept after the quest ended"
+        );
+        assert_eq!(back.alignment(), (50, 100));
+        assert_eq!(back.influence(0xe000_1234_5678_9abc), 200);
+    }
+
+    #[test]
+    fn alignment_tiers_follow_the_game_data() {
+        assert_eq!(alignment_tier(0), 0);
+        assert_eq!(alignment_tier(299), 0);
+        assert_eq!(alignment_tier(300), 1);
+        assert_eq!(alignment_tier(6750), 4);
+        assert_eq!(alignment_tier(25000), 5);
+    }
 
     const Q: u64 = 0xe000_dde9_0a0f_682e;
 

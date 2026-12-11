@@ -176,6 +176,11 @@ pub trait PrototypeSource {
     fn fields_by_id(&self, id: u64) -> Result<Fields, String> {
         self.fields_and_name_by_id(id).map(|(_, fields)| fields)
     }
+
+    /// A record's id by its name, where the source can tell.
+    fn id_by_name(&self, _name: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The install's records through the catalog, for a reader that takes a
@@ -193,6 +198,10 @@ impl PrototypeSource for InstallSource<'_> {
 
     fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
         self.catalog.fields_and_name_by_id(self.install, id)
+    }
+
+    fn id_by_name(&self, name: &str) -> Option<u64> {
+        self.catalog.id_by_name(self.install, name)
     }
 }
 
@@ -328,10 +337,12 @@ impl PrototypeCatalog {
             } else {
                 let next_p = std::sync::atomic::AtomicUsize::new(0);
                 let next_b = std::sync::atomic::AtomicUsize::new(0);
+                let prio = tor_vfs::priority::Inherit::here();
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(workers);
                     for _ in 0..workers {
                         handles.push(scope.spawn(|| {
+                            tor_vfs::priority::inherit(prio);
                             let mut local_p = Vec::new();
                             loop {
                                 let i = next_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -754,14 +765,21 @@ impl PrototypeCatalog {
         let name = if self.by_name.contains_key(want) || self.bucket_names.contains_key(want) {
             want
         } else {
-            let found = self
-                .by_name
-                .keys()
-                .chain(self.bucket_names.keys())
+            // Only the stages are searched (the names sorted, from `stg.`):
+            // walking every name of the install took ~0.2 s a stage when a
+            // conversation opened.
+            let start = self
+                .sorted_names
+                .partition_point(|(lower, _, _)| lower.as_str() < "stg.");
+            let found = self.sorted_names[start..]
+                .iter()
+                .take_while(|(lower, _, _)| lower.starts_with("stg."))
+                .map(|(_, name, _)| name)
                 .filter(|name| name.starts_with("stg.") && name.contains(want))
                 .min()?;
             found.as_str()
         };
+
         let stage = stg::read(&self.fields_by_name(install, name).ok()?);
         (!stage.is_empty()).then(|| (name.to_string(), stage))
     }
@@ -813,6 +831,38 @@ impl PrototypeCatalog {
             install,
         };
         conversation_spec_for_spawner_from(&source, spawner)
+    }
+
+    /// The on-screen name of the NPC a creature spawner places, as a string
+    /// reference (table, id): what its nameplate shows. A placeable spawner
+    /// has none.
+    pub fn screen_name_ref_for_spawner(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Option<(String, u64)> {
+        if spawner.kind != SpawnerKind::Creature {
+            return None;
+        }
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        let spawner_fields = spawner_fields_from(&source, spawner).ok()?;
+        let rows = field(&spawner_fields, SPAWNER_ROWS).map(rows)?;
+        rows.into_iter().find_map(|row| {
+            let record_name = object_field(row, SPAWNED_FQN)
+                .and_then(as_text)
+                .filter(|name| name.starts_with("npc."))?;
+            let record = match object_field(row, SPAWNED_ID).and_then(as_id) {
+                Some(id) if id != 0 => source
+                    .fields_by_id(id)
+                    .or_else(|_| source.fields_by_name(record_name)),
+                _ => source.fields_by_name(record_name),
+            }
+            .ok()?;
+            fmt_swtor::cnv::string_ref(&record.fields)
+        })
     }
 
     /// The conversation a spawner links to, decoded.

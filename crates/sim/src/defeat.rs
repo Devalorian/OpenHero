@@ -1,5 +1,7 @@
-//! A defeated player: the fight ends, a countdown runs, and the way back
-//! puts the player at the area's entrance with their health back.
+//! A defeated player: the fight ends and SWTOR's revive window offers two
+//! ways back: the nearest medical center, with health back, or reviving
+//! where they fell, with part of it. The window waits for the choice, as
+//! SWTOR's does: nothing takes the player back on its own.
 //!
 //! A unit at zero health is already dead to the world (`Unit::alive`), so it
 //! can neither act nor be struck. This module holds the rest of the rule:
@@ -47,18 +49,57 @@ impl Defeat {
     }
 }
 
-/// One tick of a defeat: opens the way back when the countdown ends, or at
-/// once when `key` says the player asked for it. Clears `defeat` when it
-/// does, and answers whether the unit came back.
+/// The revive window's two choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// "Return to Medical Center": the way back, with full health.
+    MedicalCenter,
+    /// "Revive": where the unit fell, with
+    /// `tuning::REVIVE_HERE_HEALTH_PER_MILLE` of its health.
+    Here,
+}
+
+/// One tick of a defeat: takes the player's choice, and waits while there
+/// is none. Clears `defeat` when it does, and answers
+/// whether the unit came back.
 pub fn tick(world: &mut World, defeat: &mut Option<Defeat>, key: bool) -> bool {
+    tick_choice(world, defeat, key.then_some(Choice::MedicalCenter))
+}
+
+/// As [`tick`], with either choice.
+pub fn tick_choice(world: &mut World, defeat: &mut Option<Defeat>, choice: Option<Choice>) -> bool {
     let Some(d) = *defeat else {
         return false;
     };
-    if !key && !d.ready(world.now) {
-        return false;
-    }
+    let choice = match choice {
+        Some(choice) => choice,
+        None => return false,
+    };
     *defeat = None;
-    revive(world, d.who, d.return_to)
+    match choice {
+        Choice::MedicalCenter => revive(world, d.who, d.return_to),
+        Choice::Here => {
+            let Some(at) = world.unit(d.who).map(|u| u.position) else {
+                return false;
+            };
+            if !revive(world, d.who, at) {
+                return false;
+            }
+            if let Some(me) = world.units.iter_mut().find(|u| u.id == d.who) {
+                me.hp = (me.max_hp * crate::tuning::REVIVE_HERE_HEALTH_PER_MILLE / 1000).max(1);
+            }
+            true
+        }
+    }
+}
+
+/// The medical center nearest to `at`, of those the area places; `None`
+/// when it places none.
+pub fn nearest_medical_center(centers: &[[i32; 3]], at: [i32; 3]) -> Option<[i32; 3]> {
+    centers
+        .iter()
+        .min_by_key(|c| crate::dist2(**c, at))
+        .copied()
 }
 
 /// Brings `who` back at `at` with full health, and clears what the fight
@@ -97,6 +138,57 @@ pub fn revive(world: &mut World, who: EntityId, at: [i32; 3]) -> bool {
 }
 
 #[cfg(test)]
+mod choice_tests {
+    use super::*;
+    use crate::{Unit, World};
+
+    const ME: EntityId = EntityId(1);
+
+    fn fallen() -> (World, Option<Defeat>) {
+        let mut w = World::default();
+        let mut me = Unit::new(ME, 30_000, [700, 0, 0], false);
+        me.hp = 0;
+        w.units.push(me);
+        let d = Defeat::start(ME, 0, [5, 5, 5]);
+        (w, Some(d))
+    }
+
+    #[test]
+    fn reviving_here_keeps_the_place_and_part_of_the_health() {
+        let (mut w, mut d) = fallen();
+        assert!(tick_choice(&mut w, &mut d, Some(Choice::Here)));
+        let me = w.unit(ME).unwrap();
+        assert_eq!(me.position, [700, 0, 0]);
+        assert_eq!(
+            me.hp,
+            30_000 * crate::tuning::REVIVE_HERE_HEALTH_PER_MILLE / 1000
+        );
+        assert!(d.is_none());
+    }
+
+    #[test]
+    fn the_window_waits_for_the_players_choice() {
+        let (mut w, mut d) = fallen();
+        w.now = RETURN_MS * 100;
+        assert!(!tick_choice(&mut w, &mut d, None), "no way back on its own");
+        assert!(d.is_some());
+        assert!(tick_choice(&mut w, &mut d, Some(Choice::MedicalCenter)));
+        let me = w.unit(ME).unwrap();
+        assert_eq!((me.position, me.hp), ([5, 5, 5], 30_000));
+    }
+
+    #[test]
+    fn the_nearest_medical_center_wins() {
+        let centers = [[0, 0, 0], [1_000, 0, 0], [-5_000, 0, 0]];
+        assert_eq!(
+            nearest_medical_center(&centers, [800, 0, 0]),
+            Some([1_000, 0, 0])
+        );
+        assert_eq!(nearest_medical_center(&[], [0, 0, 0]), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Unit, World};
@@ -121,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_happens_before_the_countdown_ends() {
+    fn nothing_happens_without_a_choice() {
         let mut w = arena();
         w.units.iter_mut().find(|u| u.id == ME).unwrap().hp = 0;
         w.now = 1_000;
@@ -130,8 +222,9 @@ mod tests {
         assert!(!tick(&mut w, &mut d, false));
         assert!(d.is_some(), "the way back is still closed");
         assert_eq!(w.unit(ME).unwrap().hp, 0);
-        w.now = 6_000;
-        assert!(tick(&mut w, &mut d, false));
+        w.now = 600_000;
+        assert!(!tick(&mut w, &mut d, false), "still waiting");
+        assert!(tick(&mut w, &mut d, true));
         assert!(d.is_none());
         assert_eq!(w.unit(ME).unwrap().position, [9, 9, 9]);
     }

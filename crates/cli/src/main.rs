@@ -965,7 +965,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             let disciplines = class.disciplines(&names);
             let chosen = discipline.or_else(|| disciplines.first().map(String::as_str));
             (
-                arsenal::player_kit(&source, &tables, &keys, class, chosen, &practice),
+                arsenal::player_kit(&source, &tables, &keys, class, chosen, practice.level),
                 match chosen {
                     Some(key) => format!("player, {:?}, {key}", class.weapon),
                     None => format!("player, {:?}", class.weapon),
@@ -978,7 +978,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {
                 "basic"
-            } else if def.interrupts > 0 {
+            } else if Some(def.id) == kit.interrupt {
                 "interrupt"
             } else if kit.bar.contains(&def.id) {
                 "bar"
@@ -986,7 +986,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 "spare"
             };
             println!(
-                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}",
+                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}{}",
                 role,
                 names
                     .get(&def.id)
@@ -1006,7 +1006,76 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                     g.weapon_cut as f32 / 10.0,
                     g.force_cut as f32 / 10.0
                 )),
+                if def.follow_ups.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", then {:?}",
+                        def.follow_ups.iter().map(|d| d / 100).collect::<Vec<_>>()
+                    )
+                },
             );
+            // Its buffs and debuffs, as the sim plays them.
+            for u in &def.auras {
+                let a = &u.aura;
+                println!(
+                    "              aura {:016x} on {}: {} {:.1} s, stacks {}{}{}{}{}{}{}{}",
+                    a.id.0,
+                    if u.on_self { "self" } else { "target" },
+                    if a.positive { "buff" } else { "debuff" },
+                    a.duration as f32 / 1000.0,
+                    a.max_stacks,
+                    if a.hidden { ", hidden" } else { "" },
+                    if a.stun { ", stun" } else { "" },
+                    if a.root { ", root" } else { "" },
+                    a.slow.map_or(String::new(), |p| format!(", slow to {p}%")),
+                    if a.stats.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", stats {:?}", a.stats)
+                    },
+                    a.tick.map_or(String::new(), |t| format!(
+                        ", tick {} every {} ms",
+                        t.amount / 100,
+                        t.every
+                    )),
+                    a.absorb.map_or(String::new(), |b| format!(
+                        ", absorb {} at {}%",
+                        b.amount / 100,
+                        b.cut / 10
+                    )),
+                );
+                print_aura_extras(a, "                ");
+            }
+        }
+        for t in &kit.talents {
+            println!("  talent (level {}) {}", t.1, t.0);
+        }
+        let glows = swtor_world::auras::proc_abilities(&kit);
+        if !glows.is_empty() {
+            let named: Vec<String> = glows
+                .iter()
+                .map(|id| {
+                    kit.abilities
+                        .iter()
+                        .find(|(d, _)| d.id == *id)
+                        .map_or_else(|| format!("{:016x}", id.0), |(_, n)| n.clone())
+                })
+                .collect();
+            println!("  proc glows can light: {}", named.join(", "));
+        }
+        let talent_auras = kit.passives.len() - kit.passive_sources.len();
+        for (i, p) in kit.passives.iter().enumerate() {
+            let from = if i < talent_auras {
+                "talents"
+            } else {
+                kit.passive_sources[i - talent_auras].as_str()
+            };
+            println!(
+                "  passive {:016x} ({from}): stats {:?}, meta {:?}",
+                p.id.0, p.stats, p.meta
+            );
+            print_aura_extras(p, "    ");
         }
         for problem in &kit.problems {
             println!("  problem: {problem}");
@@ -1282,6 +1351,29 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
                 "  effect {name} ({id:016x}), duration {:?} ms",
                 meta.duration_ms
             );
+            // As the HUD and the sim read it: its initializers, then each
+            // sub-effect's conditions, triggers and target filters.
+            let r = fmt_swtor::gom::effect::record(&fields.fields);
+            println!(
+                "    initializers: name {:?} (string {:?}), icon {:?}, buff type {:?}, hidden {}, passive {}, duration {:?}, tick {:?}, stacks {:?}, charges {:?}",
+                r.name,
+                r.name_id,
+                r.icon,
+                r.buff_type,
+                r.hidden,
+                r.passive,
+                r.duration_ms,
+                r.tick_ms,
+                r.max_stacks,
+                r.charges
+            );
+            for (i, s) in r.subs.iter().enumerate() {
+                let kinds: Vec<i64> = s.actions.iter().map(|a| a.kind).collect();
+                println!(
+                    "    sub {i}: conditions {:?} triggers {:?} filters {:?} actions {:?}",
+                    s.conditions, s.triggers, s.filters, kinds
+                );
+            }
             for action in fmt_swtor::gom::known::actions(&fields.fields) {
                 let ints: Vec<String> = action
                     .ints
@@ -1301,6 +1393,58 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
                 );
             }
         }
+    }
+}
+
+/// What an aura does beyond its numbers: its charges, speed, immunity,
+/// proc glows, changes to abilities' numbers and its reactions, one line
+/// each.
+fn print_aura_extras(a: &sim::aura::AuraDef, indent: &str) {
+    if let Some(c) = a.charges {
+        println!("{indent}charges {c:?}");
+    }
+    if let Some(p) = a.speed {
+        println!("{indent}speed {p}%");
+    }
+    if a.immune != sim::aura::Immunity::default() {
+        println!("{indent}immune {:?}", a.immune);
+    }
+    if !a.procs.is_empty() {
+        println!("{indent}lights {:?}", a.procs);
+    }
+    if !a.meta.is_empty() && !a.permanent() {
+        println!("{indent}meta {:?}", a.meta);
+    }
+    for r in &a.reactions {
+        let deeds: Vec<String> = r
+            .deeds
+            .iter()
+            .map(|d| match d {
+                sim::aura::Deed::Apply(inner) => format!(
+                    "apply {:016x} ({:.1} s{})",
+                    inner.id.0,
+                    inner.duration as f32 / 1000.0,
+                    if inner.stats.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", stats {:?}", inner.stats)
+                    }
+                ),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        println!(
+            "{indent}on {:?}{} if {:?} -> {:?}: {}",
+            r.on,
+            if r.every > 0 {
+                format!(" (every {} ms)", r.every)
+            } else {
+                String::new()
+            },
+            r.checks,
+            r.to,
+            deeds.join("; ")
+        );
     }
 }
 
@@ -1373,6 +1517,12 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
             h.coefficient, h.standard_health, h.share.0, h.share.1
         ),
         None => println!("  damage {} hundredths, before the roll", def.damage),
+    }
+    if !def.follow_ups.is_empty() {
+        println!(
+            "  then follow-up strikes of {:?} hundredths",
+            def.follow_ups
+        );
     }
     println!(
         "  {activation}, {}, {}",
@@ -1447,6 +1597,7 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 attacker: Attacker::Player,
                 level,
                 bonus_damage: bonus,
+                weapon: None,
             };
             match numbers::definition(&a, &tables, &keys, caster, numbers::Shape::default()) {
                 Ok(def) => print_definition(&a.name, &def, as_json),
@@ -4129,6 +4280,28 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
     for (from, to) in &c.links {
         println!("  {from:>4} => {to} (link)");
     }
+    // `--groups`: each stage group's marks and holocall roles.
+    if std::env::args().any(|a| a == "--groups") {
+        let who = |id: u64| {
+            names.get(&id).map_or_else(
+                || format!("{id:016x}"),
+                |n| n.rsplit('.').next().unwrap_or(n).to_string(),
+            )
+        };
+        for g in &c.stage_groups {
+            println!(
+                "  group {}: player {:?}",
+                g.id,
+                g.player.as_ref().map(|m| format!("{}:{}", m.stage, m.mark))
+            );
+            for (npc, m) in &g.npcs {
+                println!("    npc {} on {}:{}", who(*npc), m.stage, m.mark);
+            }
+            for (npc, role) in &g.holocalls {
+                println!("    holocall {} = {role}", who(*npc));
+            }
+        }
+    }
     // `--step <n>`: every quest the conversation checks is at its step n
     // (`--at <value>`: at a step carrying that state value); without
     // either, the player has none of them.
@@ -4190,6 +4363,12 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         }
         if n.plain_start {
             when += "  [plain start]";
+        }
+        if let Some(g) = n
+            .stage_group
+            .filter(|_| std::env::args().any(|a| a == "--groups"))
+        {
+            when += &format!("  [group {g}]");
         }
         let mut camera = String::new();
         for action in &n.camera {

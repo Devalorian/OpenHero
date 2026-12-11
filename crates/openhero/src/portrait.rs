@@ -5,12 +5,15 @@
 //! the character's head joint, looking at it, and draws into a 192-texel image
 //! that the HUD shows clipped to the round disc of its frame.
 //!
-//! A portrait camera sees only [`PORTRAIT_LAYER`], which every body's pieces
-//! are given beside layer 0, so the main camera keeps drawing them. Its far
+//! The player's portrait camera sees only [`PORTRAIT_LAYER`], which the
+//! player's pieces are given beside layer 0, so the main camera keeps
+//! drawing them; the target's sees only [`TARGET_LAYER`], every other
+//! character's (a vendor or taxi droid as much as a foe). Its far
 //! plane is short, so a character standing behind the one a portrait is for
-//! cannot show through. Its lights are on that same layer, and stand where
-//! they do from whichever of these cameras is drawing, so a face is lit from
-//! in front however its owner is turned.
+//! cannot show through, and its near plane is just short of the face, so one
+//! standing between the camera and the face is clipped. Its lights are on
+//! both layers, and stand where they do from whichever of these cameras
+//! is drawing, so a face is lit from in front however its owner is turned.
 //!
 //! Nothing here reads the game's files: the face is the geometry the viewer
 //! already draws, seen from in front of the head.
@@ -29,9 +32,16 @@ use viewer_hud as hud;
 
 use crate::Game;
 
-/// The layer the portrait cameras draw. Every body's pieces are also on layer
-/// 0, so the main camera keeps drawing them.
+/// The layer the player's portrait and the character sheet's 3D view draw:
+/// the player's pieces, which are also on layer 0, so the main camera keeps
+/// drawing them.
 pub const PORTRAIT_LAYER: usize = 1;
+
+/// The layer the target's portrait draws: every other character's pieces.
+/// Kept apart from [`PORTRAIT_LAYER`] so the player standing next to the
+/// target never shows in its disc, and no one else shows in the player's
+/// disc or behind them on the sheet.
+pub const TARGET_LAYER: usize = 4;
 
 /// Texels a side. The disc is 72 pixels, and a large window scales the UI up.
 const SIZE: u32 = 192;
@@ -40,11 +50,23 @@ const SIZE: u32 = 192;
 /// aspect ratio (`rtt_csheet_pc` / `rtt_legacydressingroom`).
 pub const VIRTUAL_ROOM_WIDTH: u32 = 338;
 pub const VIRTUAL_ROOM_HEIGHT: u32 = 480;
-const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.0;
+const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.5;
+/// How far above the body's middle the Virtual Room camera looks, metres:
+/// the sheet's header sits over the top of the picture, so the character
+/// stands a little low in it, head below the name and feet above the
+/// camera buttons.
+const VIRTUAL_ROOM_LOOK_UP: f32 = 0.12;
 
-/// Metres from the face to the camera: far enough back to hold the head and
-/// the top of the shoulders, which is the framing the game uses.
-const REACH: f32 = 0.62;
+/// Metres from the face to the camera: far enough back to hold the whole
+/// head and the top of the shoulders, which is the framing the game uses.
+const REACH: f32 = 0.7;
+
+/// How far above the head joint (at the base of the skull) a portrait is
+/// aimed, metres: the crown stays inside the disc.
+const LIFT: f32 = 0.05;
+
+/// How far round from straight in front a portrait camera stands, radians.
+const THREE_QUARTER: f32 = 0.5;
 
 /// How far a portrait camera sees. A character behind this one is further
 /// from the camera than this, so it cannot appear in the frame.
@@ -195,7 +217,27 @@ struct SnapshotState {
     target_frames_left: u8,
     player_retries: u8,
     target_retries: u8,
+    /// Seconds until each portrait is drawn again: a face whose skin came
+    /// in after the first snapshot (or a new helmet) shows up then.
+    player_refresh: f32,
+    target_refresh: f32,
+    /// Each portrayed body's face, as a direction in its head joint's own
+    /// space ([`face_axis`]).
+    faces: std::collections::HashMap<Entity, Vec3>,
 }
+
+/// The direction a face looks in its head joint's space, from a moment the
+/// character stands at ease: then the face looks the way the body faces
+/// (the root's +Z, as models face +Z at rest). The head joint's own axes
+/// are not the face's, and in a fight the body's facing is not where the
+/// face looks (the chest turns to the foe, a swing turns the whole figure),
+/// so neither alone keeps the face in the disc.
+fn face_axis(head: &GlobalTransform, root: &GlobalTransform) -> Vec3 {
+    head.rotation().inverse() * (root.rotation() * Vec3::Z)
+}
+
+/// Seconds between a portrait's snapshots.
+const REFRESH: f32 = 3.0;
 
 impl Plugin for PortraitPlugin {
     fn build(&self, app: &mut App) {
@@ -213,7 +255,8 @@ impl Plugin for PortraitPlugin {
                 PostUpdate,
                 (aim, aim_virtual_room, light_portraits)
                     .chain()
-                    .after(bevy::transform::TransformSystems::Propagate),
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(bevy::camera::visibility::VisibilitySystems::UpdateFrusta),
             );
     }
 }
@@ -259,12 +302,18 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
         }),
         Projection::Perspective(PerspectiveProjection {
             fov: 26f32.to_radians(),
-            near: 0.05,
+            // Just short of the face (it sits REACH away): a body standing
+            // between the camera and the face, a foe in melee, is clipped
+            // rather than drawn over it.
+            near: REACH - 0.2,
             far: SIGHT,
             ..default()
         }),
         Transform::default(),
-        RenderLayers::layer(PORTRAIT_LAYER),
+        RenderLayers::layer(match kind {
+            Portrait::Player => PORTRAIT_LAYER,
+            Portrait::Target => TARGET_LAYER,
+        }),
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
         bevy::render::view::ColorGrading::default(),
@@ -326,20 +375,22 @@ fn start(
                 ..default()
             },
             Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y),
-            RenderLayers::layer(PORTRAIT_LAYER),
+            RenderLayers::from_layers(&[PORTRAIT_LAYER, TARGET_LAYER]),
             PortraitLight(from),
         ));
     }
 }
 
-/// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
-/// on the portrait layer as well as layer 0, and re-arms the portrait snapshot
-/// whenever new meshes finish attaching to the player or target body.
+/// Puts every mesh under a character (head, hair, eyes, horns, armor,
+/// weapons) on the portrait layer as well as layer 0, and re-arms the
+/// portrait snapshot whenever new meshes finish attaching to the player or
+/// target body. Characters without a unit (a vendor, a taxi droid) count
+/// too: one of them can be the target.
 fn mark_pieces(
     mut commands: Commands,
     mut snap: ResMut<SnapshotState>,
     mut vr: ResMut<VirtualRoomState>,
-    bodies: Query<(Entity, &Body)>,
+    bodies: Query<(Entity, Option<&Body>), Or<(With<Body>, With<SkinnedBody>)>>,
     children: Query<&Children>,
     meshes: Query<
         Entity,
@@ -353,9 +404,15 @@ fn mark_pieces(
     if meshes.is_empty() {
         return;
     }
-    let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let player_layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let other_layers = RenderLayers::from_layers(&[0, 2, TARGET_LAYER]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
+        let layers = if body.is_some_and(|b| b.0 == viewer::PLAYER) {
+            &player_layers
+        } else {
+            &other_layers
+        };
         let mut added = false;
         stack.clear();
         stack.push(root);
@@ -371,7 +428,7 @@ fn mark_pieces(
             }
         }
         if added {
-            if body.0 == viewer::PLAYER {
+            if body.is_some_and(|b| b.0 == viewer::PLAYER) {
                 snap.player_frames_left = snap.player_frames_left.max(12);
                 vr.request_refresh();
             } else if snap.target_entity == Some(root) {
@@ -385,11 +442,12 @@ fn mark_pieces(
 /// that body first appears, then freezes it so the portrait stays motionless.
 fn aim(
     game: Res<Game>,
+    time: Res<Time>,
     mut snap: ResMut<SnapshotState>,
     mut portraits: ResMut<Portraits>,
-    mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
-    bodies: Query<(Entity, Option<&Body>, &SkinnedBody, &GlobalTransform)>,
-    joints: Query<&GlobalTransform>,
+    mut views: Query<(&Portrait, &mut Transform, &mut GlobalTransform, &mut Camera)>,
+    bodies: Query<(Entity, Option<&Body>, &SkinnedBody, &GlobalTransform), Without<Portrait>>,
+    joints: Query<&GlobalTransform, Without<Portrait>>,
 ) {
     let target = game.world.unit(viewer::PLAYER).and_then(|me| me.target);
     let picked_npc_pos = target
@@ -400,7 +458,7 @@ fn aim(
                 .map(|n| viewer::to_bevy(n.position))
         })
         .flatten();
-    for (kind, mut transform, mut camera) in &mut views {
+    for (kind, mut transform, mut global, mut camera) in &mut views {
         let found = match kind {
             Portrait::Player => bodies
                 .iter()
@@ -436,15 +494,40 @@ fn aim(
             }
             continue;
         };
+        // A fallen character keeps the face it had: re-shooting a body lying
+        // on the ground frames whoever stands over it.
+        let unit = match kind {
+            Portrait::Player => Some(viewer::PLAYER),
+            Portrait::Target => target,
+        };
+        if unit.is_some_and(|id| !game.world.unit(id).is_some_and(|u| u.alive())) {
+            camera.is_active = false;
+            continue;
+        }
         let snap = &mut *snap;
         let (tracked, frames_left) = match kind {
             Portrait::Player => (&mut snap.player_entity, &mut snap.player_frames_left),
             Portrait::Target => (&mut snap.target_entity, &mut snap.target_frames_left),
         };
-        let (empty, retries) = match kind {
-            Portrait::Player => (&PLAYER_EMPTY, &mut snap.player_retries),
-            Portrait::Target => (&TARGET_EMPTY, &mut snap.target_retries),
+        let (empty, retries, refresh) = match kind {
+            Portrait::Player => (
+                &PLAYER_EMPTY,
+                &mut snap.player_retries,
+                &mut snap.player_refresh,
+            ),
+            Portrait::Target => (
+                &TARGET_EMPTY,
+                &mut snap.target_retries,
+                &mut snap.target_refresh,
+            ),
         };
+        *refresh -= time.delta_secs();
+        if *frames_left == 0 && *refresh <= 0.0 {
+            *frames_left = 2;
+        }
+        if *frames_left > 0 {
+            *refresh = REFRESH;
+        }
         if *tracked != Some(entity) {
             *tracked = Some(entity);
             // Render several frames after spawn so skinning, textures, and RenderLayers settle.
@@ -455,27 +538,50 @@ fn aim(
             *retries += 1;
             *frames_left = 30;
         }
+        let head = head_joint(body).and_then(|joint| joints.get(joint).ok());
+        // At ease (out of combat, standing still), learn where its face
+        // looks in its head's space; a character without a unit (a vendor)
+        // is always at ease.
+        let at_ease = unit.is_none_or(|id| {
+            game.world.unit(id).is_some_and(|u| !u.in_combat)
+                && (id != viewer::PLAYER || game.movement == (0.0, 0.0))
+        });
+        if at_ease && let Some(head) = head {
+            snap.faces.insert(entity, face_axis(head, root));
+        }
         if *frames_left == 0 {
             camera.is_active = false;
             continue;
         }
-        let Some(head) = head_joint(body).and_then(|joint| joints.get(joint).ok()) else {
+        let Some(head) = head else {
             camera.is_active = false;
             continue;
         };
-        // A character's model faces +Z in its rest pose, and the root's turn
-        // is what carries that into the world. Angle slightly 3/4 like SWTOR.
-        let turn = root.rotation() * Vec3::Z;
-        let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
+        // The face looks along its learnt axis through the head as it is
+        // posed now, however the character turns or fights; the body's
+        // facing until one is learnt. Seen three-quarters on, as SWTOR's
+        // portraits are.
+        let level = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
+        let mut flat = snap
+            .faces
+            .get(&entity)
+            .map_or(Vec3::ZERO, |axis| level(head.rotation() * *axis));
+        if flat.length_squared() == 0.0 {
+            flat = level(root.rotation() * Vec3::Z);
+        }
         let facing = if flat.length_squared() > 0.0 {
-            Quat::from_rotation_y(0.30) * flat
+            Quat::from_rotation_y(THREE_QUARTER) * flat
         } else {
-            Quat::from_rotation_y(0.30) * Vec3::Z
+            Quat::from_rotation_y(THREE_QUARTER) * Vec3::Z
         };
         let at = head.translation();
-        let look = at - Vec3::Y * 0.04;
+        // The face is in front of the head joint: aimed a little ahead of
+        // it and [`LIFT`] above it, the head sits in the middle of the
+        // disc with its crown in.
+        let look = at + flat * 0.05 + Vec3::Y * LIFT;
         transform.translation = look + facing * (REACH + 0.04);
         transform.look_at(look, Vec3::Y);
+        *global = GlobalTransform::from(*transform);
         camera.is_active = true;
         *frames_left -= 1;
         if *frames_left == 0 {
@@ -496,11 +602,19 @@ fn aim(
 fn aim_virtual_room(
     mut vr: ResMut<VirtualRoomState>,
     mut images: ResMut<Assets<Image>>,
-    mut cameras: Query<(&mut Transform, &mut Camera, &mut Projection), With<VirtualRoomCamera>>,
-    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform)>,
-    joints: Query<&GlobalTransform>,
+    mut cameras: Query<
+        (
+            &mut Transform,
+            &mut GlobalTransform,
+            &mut Camera,
+            &mut Projection,
+        ),
+        With<VirtualRoomCamera>,
+    >,
+    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform), Without<VirtualRoomCamera>>,
+    joints: Query<&GlobalTransform, Without<VirtualRoomCamera>>,
 ) {
-    let Ok((mut transform, mut camera, mut projection)) = cameras.single_mut() else {
+    let Ok((mut transform, mut global, mut camera, mut projection)) = cameras.single_mut() else {
         return;
     };
     if !vr.active {
@@ -557,11 +671,12 @@ fn aim_virtual_room(
         .and_then(|j| joints.get(j).ok())
         .map(|gt| gt.translation().y + 0.16)
         .unwrap_or(foot_y + 1.85);
-    let center_y = (foot_y + head_y) * 0.5 + vr.pan_y;
+    let center_y = (foot_y + head_y) * 0.5 + VIRTUAL_ROOM_LOOK_UP + vr.pan_y;
     let look = Vec3::new(root.translation().x, center_y, root.translation().z);
 
     transform.translation = look + orbit * vr.zoom + Vec3::Y * 0.05;
     transform.look_at(look, Vec3::Y);
+    *global = GlobalTransform::from(*transform);
     if let Projection::Perspective(ref mut persp) = *projection {
         persp.far = (vr.zoom + 1.5).max(3.0);
     }
@@ -605,4 +720,26 @@ fn light_portraits(
 pub fn faces(portraits: &Portraits, model: &mut hud::Model) {
     model.player_portrait = portraits.player.clone();
     model.target_portrait = portraits.target.clone();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_learnt_face_axis_follows_the_head_not_the_body() {
+        // A head joint whose own axes point anywhere: at ease, the face
+        // looks the way the body faces.
+        let root = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_y(1.2)));
+        let rest = Quat::from_euler(EulerRot::XYZ, 1.1, -0.4, 2.3);
+        let head = GlobalTransform::from(Transform::from_rotation(rest));
+        let axis = face_axis(&head, &root);
+        let facing = root.rotation() * Vec3::Z;
+        assert!((head.rotation() * axis - facing).length() < 1e-4);
+        // The head turns 90 degrees to the left in a swing while the body
+        // keeps its facing: the face turns with the head.
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let swung = GlobalTransform::from(Transform::from_rotation(turn * rest));
+        assert!((swung.rotation() * axis - turn * facing).length() < 1e-4);
+    }
 }

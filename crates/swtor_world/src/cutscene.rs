@@ -276,10 +276,23 @@ impl WorldStage {
     /// Anchors an unplaced stage dynamically so its `NPC1` mark (or `PC1` if
     /// it has no `NPC1`) lands on `anchor_pose`.
     pub fn anchored_at(fqn: String, stage: stg::Stage, anchor_pose: ActorPose) -> Self {
-        let anchor_mark = stage
+        let anchor = stage
             .actor("NPC1")
             .or_else(|| stage.actor("PC1"))
-            .or_else(|| stage.actors().next());
+            .or_else(|| stage.actors().next())
+            .map(|m| m.name.clone());
+        Self::anchored_on(fqn, stage, anchor.as_deref(), anchor_pose)
+    }
+
+    /// Anchors an unplaced stage so its actor mark `mark_name` lands on
+    /// `anchor_pose`: a personal holocom stage stood on the player's `PC1`.
+    pub fn anchored_on(
+        fqn: String,
+        stage: stg::Stage,
+        mark_name: Option<&str>,
+        anchor_pose: ActorPose,
+    ) -> Self {
+        let anchor_mark = mark_name.and_then(|name| stage.actor(name));
         let Some(mark) = anchor_mark else {
             return Self {
                 fqn,
@@ -568,6 +581,44 @@ pub fn table_camera_shot(
     })
 }
 
+/// Marks a gesture whose clip depends on the actor's weapon
+/// (`Play WeaponType Animation`): the rest of the action names the role.
+pub const WEAPON_ROLE: &str = "weapon role:";
+
+/// The clip a `Play WeaponType Animation` role plays for a weapon kind, as
+/// the humanoid clip names lay them out: `Kill (…)` is the weapon's finishing
+/// strike (`cb_saber_kill_attack_right_1`), `Walk Enter (Ready)` and its kin
+/// the weapon's stance walk or run in (`mv_rifle_ready_walk_enter`). The
+/// role's stance in brackets picks `ready` or `threaten`; `Test` roles are
+/// the editor's own.
+pub fn weapon_role_clip(role: &str, weapon: crate::clipset::Weapon) -> Option<String> {
+    use crate::clipset::Weapon;
+    let role = role.trim().to_ascii_lowercase();
+    let token = weapon.token();
+    let stance = if role.contains("threaten") {
+        "threaten"
+    } else {
+        "ready"
+    };
+    // A staff's stance clips name it `pole_saber`; its strikes, `pole`.
+    let walker = if weapon == Weapon::Staff {
+        "pole_saber"
+    } else {
+        token
+    };
+    if role.starts_with("kill") {
+        Some(format!("cb_{token}_kill_attack_right_1"))
+    } else if role.starts_with("walk enter") {
+        Some(format!("mv_{walker}_{stance}_walk_enter"))
+    } else if role.starts_with("run enter") {
+        Some(format!("mv_{walker}_{stance}_run_enter"))
+    } else if role.starts_with("threaten") {
+        Some(format!("mv_{walker}_threaten_walk_enter"))
+    } else {
+        None
+    }
+}
+
 /// Turns a cutscene `Play Animation` action argument such as
 /// `_conversation._standing.hand.dl_2hand_10`, `robodirector.dl_righthand_16`,
 /// or `creature.ProtocolDroid.ConversationRightHandUp` into ordered `.jba`
@@ -584,6 +635,17 @@ pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
         }
     };
     let lower = stem.to_ascii_lowercase();
+    // `holocall.talk_loop`, which a holocom stage's PC1 plays, is the
+    // humanoid folders' `as_holocom_talk_loop` (the holocom action state).
+    let group = action
+        .trim()
+        .rsplit('.')
+        .nth(1)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if group == "holocall" || group == "holocom" {
+        push(format!("as_holocom_{lower}"));
+    }
     push(lower.clone());
     // `_conversation._standing.movement.enters.enter` and `….exits.exit`
     // name the network's plain walk in and out, which every humanoid folder
@@ -841,6 +903,16 @@ pub enum CutsceneEvent {
         to_black: bool,
         seconds: f32,
     },
+    /// A full-screen interface overlay fading in or out (`Fade to Overlay`,
+    /// `Fade from Overlay`): `screen` is the name the conversation gives
+    /// (`Security_Cam_Cinematic`), `overlay` what the install's tables make
+    /// of it, `None` when they name no such screen.
+    Overlay {
+        screen: String,
+        overlay: Option<crate::overlays::OverlayScreen>,
+        on: bool,
+        seconds: f32,
+    },
     PlayMusic {
         cue: String,
     },
@@ -852,6 +924,8 @@ pub enum CutsceneEvent {
     HologramMode {
         target: ActorTarget,
         enabled: bool,
+        /// Drawn as a Force ghost rather than a projector hologram.
+        ghost: bool,
     },
     /// A Wwise sound event to start (`Play SFX`, `Play SFX From Camera`,
     /// `Start Looping Sound`) or, with `stop`, to stop (`Stop Looping Sound`).
@@ -878,6 +952,64 @@ pub enum CutsceneEvent {
         target: ActorTarget,
         scale: f32,
     },
+    /// The scene's character lighting changes (`Set CSS Enabled`, `Adjust
+    /// Auto Lighting`, `Enable Auto Lighting`).
+    Lighting(LightingChange),
+    /// Cloth simulation on or off for every character in the scene (`Set
+    /// Global Cloth Simulation`).
+    ClothSimulation {
+        enabled: bool,
+    },
+    /// A placeable goes to one of its animation states (`Set Dynamic
+    /// Placeable State`, `Set Cinematic Dynamic Placeable State`, `Queue Dyn
+    /// State Change`, `Set State`, `Transition to State`): `Destroyed`,
+    /// `Intact_Open_Empty`, `Idle_Hangar`.
+    PlaceableState {
+        target: ActorTarget,
+        state: String,
+        /// Queued after the current state rather than at once.
+        queued: bool,
+    },
+    /// A group of placeables shown or hidden (`Set Dyn Group Visible`, `Set
+    /// Dyn Group Invisible`, `Set Visible`): the arg names the group, or is
+    /// `1` for the actor's own group.
+    DynGroupVisible {
+        target: ActorTarget,
+        group: String,
+        visible: bool,
+    },
+    /// A character's movement foley (footsteps, cloth rustle) turned on or
+    /// off (`Start Character Foley`, `Stop Character Foley`).
+    Foley {
+        target: ActorTarget,
+        on: bool,
+    },
+}
+
+/// A change to the character lighting a scene asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LightingChange {
+    /// `Set CSS Enabled`: the cinematic character light rig on or off, with
+    /// any of its key and ambient lights the action overrides. Directions
+    /// are (horizontal, vertical) degrees relative to the camera; colours are
+    /// display RGB.
+    Css {
+        enabled: bool,
+        key_direction: Option<[f32; 2]>,
+        key_color: Option<[f32; 3]>,
+        ambient_direction: Option<[f32; 2]>,
+        ambient_color: Option<[f32; 3]>,
+        environment_intensity: Option<f32>,
+    },
+    /// `Enable Auto Lighting`: the camera-relative auto light on or off.
+    Auto { enabled: bool },
+    /// `Adjust Auto Lighting`: where the camera-relative auto light comes
+    /// from (degrees) and how strong it is.
+    AutoAdjust {
+        horizontal_deg: f32,
+        vertical_deg: f32,
+        intensity: f32,
+    },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -886,6 +1018,10 @@ pub struct FadeState {
     pub alpha: f32,
     pub target: f32,
     pub speed: f32,
+    /// How long a fade to black may hold before it lifts by itself
+    /// (`Override Fade Timeout`), and how long it has held.
+    pub timeout: Option<f32>,
+    pub held: f32,
 }
 
 impl Default for FadeState {
@@ -894,13 +1030,23 @@ impl Default for FadeState {
             alpha: 0.0,
             target: 0.0,
             speed: 0.0,
+            timeout: None,
+            held: 0.0,
         }
     }
 }
 
+/// How long a black screen that outlasts its timeout takes to lift.
+const FADE_TIMEOUT_LIFT_SECONDS: f32 = 0.5;
+
+/// How near a hologram's new mark must be to where it stands for a `Set
+/// Mark` to count as re-seating it on its projector (facing kept).
+const HOLOGRAM_RESEAT_METRES: f32 = 0.25;
+
 impl FadeState {
     pub fn start(&mut self, to_black: bool, seconds: f32) {
         self.target = if to_black { 1.0 } else { 0.0 };
+        self.held = 0.0;
         if seconds <= 0.01 {
             self.alpha = self.target;
             self.speed = 0.0;
@@ -912,6 +1058,16 @@ impl FadeState {
     pub fn step(&mut self, dt: f32) {
         if (self.alpha - self.target).abs() < 1e-4 {
             self.alpha = self.target;
+            // A black screen held past its timeout lifts by itself.
+            if self.target >= 1.0
+                && let Some(limit) = self.timeout
+            {
+                self.held += dt.max(0.0);
+                if self.held >= limit {
+                    self.timeout = None;
+                    self.start(false, FADE_TIMEOUT_LIFT_SECONDS);
+                }
+            }
             return;
         }
         let delta = self.speed * dt.max(0.0);
@@ -923,19 +1079,76 @@ impl FadeState {
     }
 }
 
+/// The personal holocom stage of an answered call (`stg.location.all.holo.
+/// personal_holo*`, picked by the player's body type from the holocom stage
+/// table): the player stands on `PC1` holding their holocom, and the caller is
+/// projected on `NPC1` at the mark's scale, a small hologram over the
+/// player's hand.
+#[derive(Debug, Clone)]
+pub struct PersonalHolocall {
+    /// The stage's name, as `stage()` finds it.
+    pub stage: String,
+    /// Who the call projects: the conversation's caller.
+    pub caller: ActorTarget,
+    /// Whether the player and caller have been stood on their marks.
+    pub placed: bool,
+    /// Where the caller is projected (the stage's `NPC1`) and at what size
+    /// (the mark's stand-in scale), held for the whole call.
+    pub caller_pose: Option<ActorPose>,
+    pub caller_scale: f32,
+}
+
+/// The effect conversations play on someone holding a lit holocom (Derrin
+/// Weller taking Benor Unaw's call in the Knight intro).
+pub const HOLOCOM_IN_HAND: &str = "abilities/all/all_holocom_loop_small";
+
+/// The personal holocom stage the client uses for a player of body type
+/// `body` (`bms`, `bfa`, ...): `cnvHolocomStageTablePrototype` maps each
+/// body type to `stg.location.all.holo.personal_holo_<body>`, and the plain
+/// `personal_holo` serves the rest (`bmn`).
+pub fn personal_holo_stage(body: &str) -> String {
+    match body.trim().to_ascii_lowercase().as_str() {
+        b @ ("bfa" | "bfb" | "bfn" | "bfs" | "bma" | "bms") => {
+            format!("stg.location.all.holo.personal_holo_{b}")
+        }
+        _ => "stg.location.all.holo.personal_holo".to_string(),
+    }
+}
+
 /// Runs a conversation's timed cutscene script: stages, actor placements,
 /// camera cuts, auto cameras, gestures, and fades.
 #[derive(Debug, Clone)]
 pub struct Director {
+    /// A personal holocom call's own stage: the player holds their holocom on
+    /// its `PC1` and the caller is projected, small, on its `NPC1`, whatever
+    /// marks the conversation's stage groups name.
+    pub holocall: Option<PersonalHolocall>,
+    /// The actors shown as holograms now: one set on a mark whose stand-in
+    /// is scaled (`bfa,0.1,...`, the small figure over a holocom) takes
+    /// the mark's size.
+    pub holograms: Vec<ActorTarget>,
     /// The record each stage group's NPC ids name (`npc.…`), so a group's
     /// default marks reach every actor it lists, not only the speaker.
     pub group_npcs: HashMap<u64, String>,
+    /// The record each node's speaker and listener ids name, so a line said
+    /// by one of several NPCs is framed, animated and voiced on that NPC.
+    pub speaker_names: HashMap<u64, String>,
+    /// Who says the active node's line and who it is said to, when the
+    /// conversation names them: the `speaker` and `listener` actor slots.
+    pub speaker_target: Option<ActorTarget>,
+    pub listener_target: Option<ActorTarget>,
+    /// Where each cast NPC other than the primary was last stood, so a shot
+    /// of its line frames it.
+    pub cast_poses: HashMap<String, ActorPose>,
     /// Cast placeables (`plc.…`) already stood at their stage's origin.
     pub props_placed: std::collections::HashSet<String>,
     /// Where each cast placeable may stand when the area places spawners of
     /// its name, by record: its clips move it from there. The one nearest
     /// the stage of the node that first plays it is used.
     pub prop_anchors: HashMap<String, Vec<ActorPose>>,
+    /// Placements to make on the first step: cast placeables no action ever
+    /// moves, standing at their spawner ([`Self::park_idle_props`]).
+    pub parked: Vec<CutsceneEvent>,
 
     /// The first stage the active node's cameras and marks name: where a
     /// cast placeable with no mark of its own stands.
@@ -948,6 +1161,9 @@ pub struct Director {
     pub shot: Option<CameraShot>,
     camera_pan: Option<CameraPan>,
     pub fade: FadeState,
+    /// `Enable Continuous Cameras`: a camera move carries on across a node
+    /// change instead of snapping to its end.
+    pub continuous_cameras: bool,
     pub node_time: f32,
     pub node_duration: f32,
     active_node: Option<i64>,
@@ -960,6 +1176,8 @@ pub struct Director {
     /// The game's conversation camera table, which frames `auto.<TYPE>`
     /// shots. Without it the hand-tuned `auto_camera_shot` frames them.
     pub camera_table: Option<crate::camera_table::CameraTable>,
+    /// The install's full-screen overlays (`Fade to Overlay`), by screen name.
+    pub overlays: crate::overlays::OverlayTable,
     /// The player's and the primary NPC's head heights above their feet, as
     /// the viewer measures them on the live bodies.
     pub player_head_height: Option<f32>,
@@ -1050,6 +1268,7 @@ impl Director {
             primary_npc_fqn,
         );
         director.camera_table = camera_table;
+        director.overlays = crate::overlays::OverlayTable::load(catalog, install);
         for sg in &conversation.stage_groups {
             for (npc, _) in &sg.npcs {
                 if let Some(name) = catalog.name_by_id(install, *npc) {
@@ -1057,7 +1276,51 @@ impl Director {
                 }
             }
         }
+        let ids: std::collections::HashSet<u64> = conversation
+            .nodes
+            .iter()
+            .flat_map(|n| [n.speaker, n.listener])
+            .flatten()
+            .collect();
+        for id in ids {
+            if let Some(name) = director
+                .group_npcs
+                .get(&id)
+                .cloned()
+                .or_else(|| catalog.name_by_id(install, id))
+            {
+                director.speaker_names.insert(id, name);
+            }
+        }
         director
+    }
+
+    /// The actor a node's speaker or listener id names: the primary NPC when
+    /// it is the primary's record, else that cast member.
+    /// The actor a speaker or listener record stands for in this scene:
+    /// the primary NPC when it is the conversation's own, else that cast
+    /// member.
+    pub fn named_target(&self, id: u64) -> Option<ActorTarget> {
+        let name = self.speaker_names.get(&id)?;
+        let last = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "");
+        let is_primary = self.primary_npc_fqn.as_deref().is_some_and(|primary| {
+            name.eq_ignore_ascii_case(primary) || last(name).eq_ignore_ascii_case(&last(primary))
+        });
+        Some(if is_primary {
+            ActorTarget::PrimaryNpc
+        } else {
+            ActorTarget::CastNpc(name.clone())
+        })
+    }
+
+    /// Where an NPC actor stands, as far as the scene has placed it.
+    fn npc_pose_of(&self, target: Option<&ActorTarget>) -> ActorPose {
+        match target {
+            Some(ActorTarget::CastNpc(name)) => {
+                self.cast_poses.get(name).copied().unwrap_or(self.npc_pose)
+            }
+            _ => self.npc_pose,
+        }
     }
 
     /// The actor a stage group's NPC entry stands for: the primary NPC when
@@ -1080,10 +1343,18 @@ impl Director {
     /// Frames an `auto.<TYPE>` shot on `subject`, from the camera table when
     /// it has a rule for the shot, else with `auto_camera_shot`.
     fn auto_shot(&self, preset: &str, subject_is_player: bool) -> CameraShot {
-        let (subject, partner, rev) = if subject_is_player {
-            (self.player_pose, self.npc_pose, true)
+        // The NPC side of the shot is the one saying the line (or hearing
+        // the player's), which in a scene with several NPCs need not be the
+        // conversation's own.
+        let npc = if subject_is_player {
+            self.npc_pose_of(self.listener_target.as_ref())
         } else {
-            (self.npc_pose, self.player_pose, false)
+            self.npc_pose_of(self.speaker_target.as_ref())
+        };
+        let (subject, partner, rev) = if subject_is_player {
+            (self.player_pose, npc, true)
+        } else {
+            (npc, self.player_pose, false)
         };
         // Only an over-the-shoulder shot is measured from below the heads.
         // The close-up and medium shots, placed from the speaker's own head,
@@ -1125,9 +1396,16 @@ impl Director {
         primary_npc_fqn: Option<String>,
     ) -> Self {
         Self {
+            holocall: None,
+            holograms: Vec::new(),
             group_npcs: HashMap::new(),
+            speaker_names: HashMap::new(),
+            speaker_target: None,
+            listener_target: None,
+            cast_poses: HashMap::new(),
             props_placed: Default::default(),
             prop_anchors: HashMap::new(),
+            parked: Vec::new(),
 
             node_stage: None,
             stages,
@@ -1138,6 +1416,7 @@ impl Director {
             shot: None,
             camera_pan: None,
             fade: FadeState::default(),
+            continuous_cameras: false,
             node_time: 0.0,
             node_duration: 0.0,
             active_node: None,
@@ -1148,6 +1427,7 @@ impl Director {
             cast,
             primary_npc_fqn,
             camera_table: None,
+            overlays: crate::overlays::OverlayTable::default(),
             player_head_height: None,
             npc_head_height: None,
             camera_anchor_drop: 0.0,
@@ -1155,8 +1435,131 @@ impl Director {
         }
     }
 
+    /// Every overlay `conversation`'s timelines can fade to (`Fade to
+    /// Overlay`), once each, in the order they first appear: what the HUD's
+    /// overlay window loads as the conversation begins.
+    pub fn overlays_used(
+        &self,
+        conversation: &Conversation,
+    ) -> Vec<crate::overlays::OverlayScreen> {
+        let mut out: Vec<crate::overlays::OverlayScreen> = Vec::new();
+        let actions = conversation
+            .nodes
+            .iter()
+            .flat_map(|n| &n.timelines)
+            .flat_map(|t| &t.keyframes)
+            .flat_map(|k| &k.actions);
+        for action in actions.filter(|a| a.kind == "Fade to Overlay" && !a.ignored()) {
+            if let Some(screen) = self.overlays.screen(&overlay_screen_name(&action.params))
+                && !out.iter().any(|o| o.kind == screen.kind)
+            {
+                out.push(screen.clone());
+            }
+        }
+        out
+    }
+
     pub fn stage(&self, fqn: &str) -> Option<&WorldStage> {
         self.stages.get(&fqn.trim().to_ascii_lowercase())
+    }
+
+    /// The scale an actor stands at on `stage`'s mark `mark`, from the
+    /// mark's stand-in spec, when it names one.
+    fn mark_scale(&self, stage: &str, mark: &str) -> Option<f32> {
+        self.stage(stage)?.stage.actor(mark)?.actor_scale
+    }
+
+    /// Records whether `target` is drawn as a hologram now.
+    fn set_hologram(&mut self, target: &ActorTarget, on: bool) {
+        self.holograms.retain(|t| t != target);
+        if on {
+            self.holograms.push(target.clone());
+        }
+    }
+
+    /// A hologram set on a mark whose stand-in is scaled takes the mark's
+    /// size: `Set Mark ...holocall.1_npc_bmn_holocall:NPC2` puts the caller,
+    /// a tenth of life size, over the holocom in the listener's hand.
+    fn hologram_mark_size(
+        &self,
+        action: &TimelineAction,
+        event: &CutsceneEvent,
+    ) -> Option<CutsceneEvent> {
+        if action.kind != "Set Mark" {
+            return None;
+        }
+        let CutsceneEvent::PlaceActor { target, .. } = event else {
+            return None;
+        };
+        if !self.holograms.contains(target) {
+            return None;
+        }
+        let (stage, mark) = action.arg.split_once(':')?;
+        let scale = self.mark_scale(stage, mark)?;
+        ((scale - 1.0).abs() > 1e-3).then(|| CutsceneEvent::ScaleActor {
+            target: target.clone(),
+            scale,
+        })
+    }
+
+    /// Plays an answered holocom call on the player's personal holocom stage:
+    /// the stage stands on the player (its `PC1` on their feet, facing as they
+    /// face) and the caller is projected on its `NPC1`, as SWTOR stages every
+    /// personal call whatever its conversation's own stage groups say.
+    pub fn stage_personal_holocall(&mut self, fqn: &str, stage: stg::Stage, caller: ActorTarget) {
+        let world = WorldStage::anchored_on(fqn.to_string(), stage, Some("PC1"), self.player_pose);
+        let caller_pose = world.actor_pose("NPC1");
+        if let Some(pose) = caller_pose {
+            self.npc_pose = pose;
+        }
+        let caller_scale = world
+            .stage
+            .actor("NPC1")
+            .and_then(|m| m.actor_scale)
+            .unwrap_or(1.0);
+        self.stages.insert(fqn.trim().to_ascii_lowercase(), world);
+        self.holocall = Some(PersonalHolocall {
+            stage: fqn.to_string(),
+            caller,
+            placed: false,
+            caller_pose,
+            caller_scale,
+        });
+    }
+
+    /// The personal holocom stage's shot for the active line: over the
+    /// player's shoulder at the caller's hologram (`CAM1`) while the caller
+    /// speaks, over the hologram at the player (`CAM2`) while they answer.
+    fn holocall_shot(&self, player: bool) -> Option<(CameraShot, String)> {
+        let h = self.holocall.as_ref()?;
+        let stage = self.stage(&h.stage)?;
+        // The stage's camera whose subject (the first mark it frames) is the
+        // one speaking: `CAM1` frames PC1 over the caller's shoulder for the
+        // player's lines, `CAM10` frames the caller on NPC1 for theirs.
+        let subject = if player { "PC1" } else { "NPC1" };
+        let frames_subject = |m: &&stg::Mark| {
+            m.frames
+                .first()
+                .is_some_and(|f| f.eq_ignore_ascii_case(subject))
+        };
+        let cam = stage
+            .stage
+            .cameras()
+            .filter(frames_subject)
+            .min_by_key(|m| {
+                // The plainest shot first: over the shoulder, then by number.
+                let ots = m.shot_type.as_deref() == Some("OVER_THE_SHOULDER");
+                let n: u32 = m
+                    .name
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(u32::MAX);
+                (!ots, n)
+            })
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "CAM1".to_string());
+        let shot = stage.camera_shot(&cam)?;
+        Some((shot, format!("{}:{cam}", h.stage)))
     }
 
     /// Starts a conversation node's timeline, applies its stage-group actor
@@ -1174,6 +1577,8 @@ impl Director {
         let mut events = self.flush_remaining_state();
         self.active_node = Some(node.id);
         self.speaker_is_player = node.speaker.is_none();
+        self.speaker_target = node.speaker.and_then(|id| self.named_target(id));
+        self.listener_target = node.listener.and_then(|id| self.named_target(id));
         self.node_time = 0.0;
         self.next_keyframe = 0;
 
@@ -1181,7 +1586,80 @@ impl Director {
         // or returning to the group's defaults after an earlier node overrode
         // a mark (for example Node 239 placing the player on PC1 before Node
         // 142 returns to the group's default PC2).
-        if let Some(group_id) = node.stage_group
+        if let Some(h) = self.holocall.clone() {
+            // A personal holocom call: the player and the projected caller
+            // stand on the personal stage's marks for the whole call. The
+            // caller's mark, projection and size go out with every line, so
+            // a caller dressed after the call opened still takes them.
+            if let Some(stage) = self.stage(&h.stage) {
+                let pc = stage.actor_pose("PC1");
+                let npc = stage.actor_pose("NPC1");
+                // The player holds their holocom up while the call lasts.
+                let pc_action = stage
+                    .stage
+                    .actor("PC1")
+                    .and_then(|m| m.actor_action.clone());
+                let scale = stage
+                    .stage
+                    .actor("NPC1")
+                    .and_then(|m| m.actor_scale)
+                    .unwrap_or(1.0);
+                self.active_stage = Some(h.stage.clone());
+                if let Some(pose) = pc
+                    && !h.placed
+                {
+                    self.player_pose = pose;
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: ActorTarget::Player,
+                        pose,
+                    });
+                }
+                // The hand-held holocom itself, the effect the conversations
+                // put on whoever holds one (`all_holocom_loop_small`).
+                if !h.placed {
+                    events.push(CutsceneEvent::Effect {
+                        target: ActorTarget::Player,
+                        fx: HOLOCOM_IN_HAND.to_string(),
+                        stop: false,
+                    });
+                }
+                if let Some(action) = pc_action.filter(|_| !h.placed) {
+                    events.push(CutsceneEvent::PlayGesture {
+                        target: ActorTarget::Player,
+                        looping: clip_loops(&action),
+                        action,
+                        play: Playback::default(),
+                        queued: false,
+                    });
+                }
+                if let Some(pose) = npc {
+                    self.npc_pose = pose;
+                    if let ActorTarget::CastNpc(name) = &h.caller {
+                        self.cast_poses.insert(name.clone(), pose);
+                    }
+                    // Placed first: a placement sets the whole transform, so
+                    // the size goes on after it.
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: h.caller.clone(),
+                        pose,
+                    });
+                    events.push(CutsceneEvent::HologramMode {
+                        target: h.caller.clone(),
+                        enabled: true,
+                        ghost: false,
+                    });
+                    if (scale - 1.0).abs() > 1e-3 {
+                        events.push(CutsceneEvent::ScaleActor {
+                            target: h.caller.clone(),
+                            scale,
+                        });
+                    }
+                }
+                if let Some(h) = self.holocall.as_mut() {
+                    h.placed = true;
+                }
+            }
+        } else if let Some(group_id) = node.stage_group
             && (self.active_stage_group != Some(group_id) || self.mark_overridden)
         {
             self.active_stage_group = Some(group_id);
@@ -1222,23 +1700,54 @@ impl Director {
                         primary_placed = true;
                         self.npc_pose = pose;
                     }
-                    // A caller the group puts on a holocall (`Cell (Personal
-                    // Holocall)`) is seen as a hologram while it lasts; one
-                    // there in person is not.
+                    // Its holocall role says how it is seen: in person, as
+                    // a projected hologram at the role's size, or as a
+                    // Force ghost.
+                    let role = group.holocall_role(*npc);
+                    let hologram = role.is_some_and(fmt_swtor::cnv::is_hologram_role);
                     events.push(CutsceneEvent::HologramMode {
                         target: target.clone(),
-                        enabled: group.is_hologram(*npc),
+                        enabled: hologram,
+                        ghost: role.is_some_and(fmt_swtor::cnv::is_force_ghost_role),
                     });
-                    events.push(CutsceneEvent::PlaceActor { target, pose });
+                    self.set_hologram(&target, hologram);
+                    if let ActorTarget::CastNpc(name) = &target {
+                        self.cast_poses.insert(name.clone(), pose);
+                    }
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: target.clone(),
+                        pose,
+                    });
+                    // Sized after the placement, which sets the whole
+                    // transform: the mark's own stand-in scale when it has
+                    // one (a caller on a holocom stage's `NPC2` is a tenth
+                    // of life size), else the role's.
+                    if hologram {
+                        let scale = self.mark_scale(&nm.stage, &nm.mark).unwrap_or_else(|| {
+                            role.map_or(1.0, fmt_swtor::cnv::hologram_role_scale)
+                        });
+                        if (scale - 1.0).abs() > 1e-3 {
+                            events.push(CutsceneEvent::ScaleActor { target, scale });
+                        }
+                    }
                 }
             }
         }
 
         if let Some(tl) = node.timeline_for(class, female) {
             self.node_duration = tl.duration();
-            self.active_keyframes = tl.keyframes.clone();
-            self.node_stage = tl
+            // Actions the game leaves out (`hydIgnore`) never play; the
+            // track keeps its length.
+            self.active_keyframes = tl
                 .keyframes
+                .iter()
+                .map(|k| fmt_swtor::cnv::Keyframe {
+                    time: k.time,
+                    actions: k.actions.iter().filter(|a| !a.ignored()).cloned().collect(),
+                })
+                .collect();
+            self.node_stage = self
+                .active_keyframes
                 .iter()
                 .flat_map(|k| &k.actions)
                 .filter(|a| {
@@ -1260,6 +1769,25 @@ impl Director {
 
         events.extend(self.fire_due_keyframes());
 
+        // A personal holocom call is filmed with its own stage's cameras.
+        if node.line.is_some()
+            && let Some((shot, label)) = self.holocall_shot(self.speaker_is_player)
+        {
+            self.shot = Some(shot);
+            events.push(CutsceneEvent::Camera { shot, label });
+        }
+        // A call that opens on the player's reply (Orgus Din's Enemy Force
+        // call: a silent first node, then "I'm here, Master") waits on the
+        // wheel before any line; the stage's shot of the player films it,
+        // not the game camera. The caller is shown by the reply's own line.
+        if self.shot.is_none()
+            && node.line.is_none()
+            && let Some((shot, label)) = self.holocall_shot(true)
+        {
+            self.shot = Some(shot);
+            events.push(CutsceneEvent::Camera { shot, label });
+        }
+
         // If a spoken line has no camera cut yet, frame the speaker automatically.
         if self.shot.is_none() && node.line.is_some() {
             let shot = self.auto_shot("OVER_THE_SHOULDER", self.speaker_is_player);
@@ -1276,6 +1804,31 @@ impl Director {
     /// Advances the active node's timeline by `dt` seconds and returns any
     /// actions whose keyframe timestamp was reached.
     pub fn advance(&mut self, dt: f32) -> Vec<CutsceneEvent> {
+        let mut events = std::mem::take(&mut self.parked);
+        events.extend(self.advance_timeline(dt));
+        events
+    }
+
+    /// Stands every cast placeable at its spawner in the area, as the area
+    /// places it, when the scene opens. A placeable whose first action comes
+    /// later (a landed dropship the scene only films until it lifts off) was
+    /// left where the cast is dressed, out of sight below the scene, and
+    /// never showed; one whose first action comes at once is moved by it
+    /// ([`Self::place_prop`]) as before.
+    pub fn park_idle_props(&mut self) {
+        let mut names: Vec<&String> = self.prop_anchors.keys().collect();
+        names.sort();
+        for fqn in names {
+            if let Some(pose) = self.prop_anchors[fqn].first().copied() {
+                self.parked.push(CutsceneEvent::PlaceActor {
+                    target: ActorTarget::CastNpc(fqn.clone()),
+                    pose,
+                });
+            }
+        }
+    }
+
+    fn advance_timeline(&mut self, dt: f32) -> Vec<CutsceneEvent> {
         let dt = dt.max(0.0);
         self.node_time += dt;
         self.fade.step(dt);
@@ -1328,7 +1881,11 @@ impl Director {
     /// skipped early, snapping fade opacity so skipping past a `Fade from Black`
     /// never leaves the screen stuck black.
     fn flush_remaining_state(&mut self) -> Vec<CutsceneEvent> {
-        if let Some(pan) = self.camera_pan.take() {
+        // With continuous cameras a move still under way keeps going into
+        // the next node; otherwise it ends where it was headed.
+        if !self.continuous_cameras
+            && let Some(pan) = self.camera_pan.take()
+        {
             self.shot = Some(pan.to);
         }
         let mut events = Vec::new();
@@ -1345,6 +1902,15 @@ impl Director {
                             seconds: 0.0,
                         });
                     }
+                    "Fade to Overlay" | "Fade from Overlay" => {
+                        let screen = overlay_screen_name(&action.params);
+                        events.push(CutsceneEvent::Overlay {
+                            overlay: self.overlays.screen(&screen).cloned(),
+                            screen,
+                            on: action.kind == "Fade to Overlay",
+                            seconds: 0.0,
+                        });
+                    }
                     "Set Mark"
                     | "Hide Actor"
                     | "Set Look At"
@@ -1353,7 +1919,23 @@ impl Director {
                     | "Snap To Posture"
                     | "Equip Weapon"
                     | "Hide Helmet"
-                    | "Change Hologram Mode" => {
+                    | "Change Hologram Mode"
+                    | "Set CSS Enabled"
+                    | "Enable Auto Lighting"
+                    | "Adjust Auto Lighting"
+                    | "Set Global Cloth Simulation"
+                    | "Enable Continuous Cameras"
+                    | "Override Fade Timeout"
+                    | "Set Dynamic Placeable State"
+                    | "Set Cinematic Dynamic Placeable State"
+                    | "Queue Dyn State Change"
+                    | "Set State"
+                    | "Transition to State"
+                    | "Set Dyn Group Visible"
+                    | "Set Dyn Group Invisible"
+                    | "Set Visible"
+                    | "Start Character Foley"
+                    | "Stop Character Foley" => {
                         if let Some(ev) = self.apply_action(action) {
                             events.push(ev);
                         }
@@ -1373,11 +1955,21 @@ impl Director {
             let actions = self.active_keyframes[self.next_keyframe].actions.clone();
             self.next_keyframe += 1;
             for action in &actions {
+                if let ActorTarget::CastNpc(fqn) = self.resolve_target(action.actor)
+                    && fqn.starts_with("plc.")
+                {
+                    println!(
+                        "cutscene prop action: t={:.2} {fqn}: {} '{}' {}",
+                        self.node_time, action.kind, action.arg, action.params
+                    );
+                }
                 if let Some(ev) = self.place_prop(action) {
                     events.push(ev);
                 }
                 if let Some(ev) = self.apply_action(action) {
+                    let sized = self.hologram_mark_size(action, &ev);
                     events.push(ev);
+                    events.extend(sized);
                 }
             }
         }
@@ -1466,18 +2058,28 @@ impl Director {
         if actor_id == ACTOR_CC_4 {
             return ActorTarget::Companion(4);
         }
+        // The speaker and listener slots stand for whoever says and hears
+        // this node's line: with several NPCs in a scene, not always the
+        // conversation's own NPC.
         if actor_id == ACTOR_SPEAKER {
             return if self.speaker_is_player {
                 ActorTarget::Player
             } else {
-                ActorTarget::PrimaryNpc
+                self.speaker_target
+                    .clone()
+                    .unwrap_or(ActorTarget::PrimaryNpc)
             };
         }
         if actor_id == ACTOR_LISTENER {
             return if self.speaker_is_player {
-                ActorTarget::PrimaryNpc
+                self.listener_target
+                    .clone()
+                    .unwrap_or(ActorTarget::PrimaryNpc)
             } else {
-                ActorTarget::Player
+                match &self.listener_target {
+                    Some(t @ ActorTarget::CastNpc(_)) => t.clone(),
+                    _ => ActorTarget::Player,
+                }
             };
         }
         if let Some((_, fqn)) = self.cast.iter().find(|(id, _)| *id == actor_id) {
@@ -1554,6 +2156,21 @@ impl Director {
     }
 
     fn apply_action(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
+        // A personal holocom call keeps its own stage's cameras and marks: the
+        // conversation's camera cuts and marks belong to its in-person scenes.
+        if self.holocall.is_some()
+            && matches!(
+                action.kind.as_str(),
+                "Set Camera"
+                    | "Move Camera"
+                    | "Pan Camera"
+                    | "Blend Camera"
+                    | "Move Camera To Mark"
+                    | "Set Mark"
+            )
+        {
+            return None;
+        }
         match action.kind.as_str() {
             "Set Camera"
             | "Move Camera"
@@ -1685,8 +2302,23 @@ impl Director {
             }
             "Set Mark" => {
                 let (stage_name, mark_name) = action.arg.split_once(':')?;
-                let pose = self.stage(stage_name)?.actor_pose(mark_name)?;
+                let mut pose = self.stage(stage_name)?.actor_pose(mark_name)?;
                 let target = self.resolve_target(action.actor);
+                // A hologram set on the projector it already stands on keeps
+                // facing whom it addresses: the mark is the projector's (the
+                // Poison Pit console's `NPC2` faces the console's way, away
+                // from the agent kneeling at it), while Keeper's own mark
+                // (`keeper_start:NPC1`) faces the agent.
+                if self.holograms.contains(&target)
+                    && matches!(target, ActorTarget::PrimaryNpc | ActorTarget::CastNpc(_))
+                {
+                    let before = self.npc_pose_of(Some(&target));
+                    let dx = before.position[0] - pose.position[0];
+                    let dz = before.position[2] - pose.position[2];
+                    if dx * dx + dz * dz < HOLOGRAM_RESEAT_METRES * HOLOGRAM_RESEAT_METRES {
+                        pose.facing = before.facing;
+                    }
+                }
                 match target {
                     ActorTarget::Player => {
                         self.player_pose = pose;
@@ -1696,12 +2328,21 @@ impl Director {
                         self.npc_pose = pose;
                         self.mark_overridden = true;
                     }
-                    ActorTarget::CastNpc(_) | ActorTarget::Party(_) | ActorTarget::Companion(_) => {
+                    ActorTarget::CastNpc(ref name) => {
+                        self.cast_poses.insert(name.clone(), pose);
                     }
+                    ActorTarget::Party(_) | ActorTarget::Companion(_) => {}
                 }
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
             }
+            "Play WeaponType Animation" => Some(CutsceneEvent::PlayGesture {
+                target: self.resolve_target(action.actor),
+                action: format!("{WEAPON_ROLE}{}", action.arg.trim()),
+                play: Playback::of(action),
+                looping: false,
+                queued: false,
+            }),
             "Play Animation" | "Queue Animation" => {
                 let target = self.resolve_target(action.actor);
                 // The action's flag is no loop: it is set on about one in ten
@@ -1833,6 +2474,15 @@ impl Director {
                 intensity: 0.0,
                 duration: 0.0,
             }),
+            "Fade to Overlay" | "Fade from Overlay" => {
+                let screen = overlay_screen_name(&action.params);
+                Some(CutsceneEvent::Overlay {
+                    overlay: self.overlays.screen(&screen).cloned(),
+                    screen,
+                    on: action.kind == "Fade to Overlay",
+                    seconds: parse_fade_seconds(&action.arg),
+                })
+            }
             "Fade to Color" | "Fade from Color" => {
                 let to_black = action.kind == "Fade to Color";
                 let seconds = parse_fade_seconds(&action.arg);
@@ -1865,11 +2515,134 @@ impl Director {
                 let enabled = action
                     .flag
                     .unwrap_or_else(|| action_bool(&action.arg, true));
-                Some(CutsceneEvent::HologramMode { target, enabled })
+                self.set_hologram(&target, enabled);
+                Some(CutsceneEvent::HologramMode {
+                    target,
+                    enabled,
+                    ghost: false,
+                })
             }
+            "Set CSS Enabled" => {
+                let enabled = action
+                    .flag
+                    .unwrap_or_else(|| action_bool(&action.arg, true));
+                Some(CutsceneEvent::Lighting(LightingChange::Css {
+                    enabled,
+                    key_direction: css_pair(action, "KeyLightDirection"),
+                    key_color: css_triple(action, "KeyLightColor"),
+                    ambient_direction: css_pair(action, "AmbientLightDirection"),
+                    ambient_color: css_triple(action, "AmbientLightColor"),
+                    environment_intensity: css_values(action, "EnvironmentSchemeLightIntensity")
+                        .and_then(|v| v.first().copied()),
+                }))
+            }
+            "Enable Auto Lighting" => Some(CutsceneEvent::Lighting(LightingChange::Auto {
+                enabled: action
+                    .flag
+                    .unwrap_or_else(|| action_bool(&action.arg, true)),
+            })),
+            "Adjust Auto Lighting" => Some(CutsceneEvent::Lighting(LightingChange::AutoAdjust {
+                horizontal_deg: action.param_f32("xRotation").unwrap_or(-30.0),
+                vertical_deg: action.param_f32("yRotation").unwrap_or(40.0),
+                intensity: action.param_f32("intensity").unwrap_or(1.0).max(0.0),
+            })),
+            "Set Global Cloth Simulation" => Some(CutsceneEvent::ClothSimulation {
+                enabled: !action.arg.trim().eq_ignore_ascii_case("off")
+                    && action_bool(&action.arg, true),
+            }),
+            "Enable Continuous Cameras" => {
+                let arg = action.arg.trim();
+                self.continuous_cameras =
+                    arg.eq_ignore_ascii_case("enable") || action_bool(arg, false);
+                None
+            }
+            "Override Fade Timeout" => {
+                self.fade.timeout = action.arg.trim().parse::<f32>().ok().filter(|s| *s > 0.0);
+                self.fade.held = 0.0;
+                None
+            }
+            "Set Dynamic Placeable State"
+            | "Set Cinematic Dynamic Placeable State"
+            | "Queue Dyn State Change"
+            | "Set State"
+            | "Transition to State" => {
+                let state = action.arg.trim();
+                if state.is_empty() {
+                    None
+                } else {
+                    Some(CutsceneEvent::PlaceableState {
+                        target: self.resolve_target(action.actor),
+                        state: state.to_string(),
+                        queued: action.kind == "Queue Dyn State Change"
+                            || action.kind == "Transition to State",
+                    })
+                }
+            }
+            "Set Dyn Group Visible" | "Set Dyn Group Invisible" | "Set Visible" => {
+                let visible = if action.kind == "Set Visible" {
+                    action
+                        .flag
+                        .unwrap_or_else(|| action_bool(&action.arg, true))
+                } else {
+                    action.kind == "Set Dyn Group Visible"
+                };
+                let arg = action.arg.trim();
+                Some(CutsceneEvent::DynGroupVisible {
+                    target: self.resolve_target(action.actor),
+                    group: if arg == "1" || arg.eq_ignore_ascii_case("true") {
+                        String::new()
+                    } else {
+                        arg.to_string()
+                    },
+                    visible,
+                })
+            }
+            "Start Character Foley" | "Stop Character Foley" => Some(CutsceneEvent::Foley {
+                target: self.resolve_target(action.actor),
+                on: action.kind == "Start Character Foley",
+            }),
             _ => None,
         }
     }
+}
+
+/// The comma-separated numbers of a `Set CSS Enabled` parameter
+/// (`KeyLightColor=0.67,0.67,0.60,True;`), when its trailing flag turns the
+/// override on. A `False` flag leaves that light at the scene's default.
+fn css_values(action: &TimelineAction, key: &str) -> Option<Vec<f32>> {
+    let raw = action.param_str(key)?;
+    let mut parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if let Some(last) = parts.last()
+        && last.parse::<f32>().is_err()
+    {
+        if !action_bool(last, true) {
+            return None;
+        }
+        parts.pop();
+    }
+    let values: Vec<f32> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+    (!values.is_empty()).then_some(values)
+}
+
+fn css_pair(action: &TimelineAction, key: &str) -> Option<[f32; 2]> {
+    let v = css_values(action, key)?;
+    (v.len() >= 2).then(|| [v[0], v[1]])
+}
+
+fn css_triple(action: &TimelineAction, key: &str) -> Option<[f32; 3]> {
+    let v = css_values(action, key)?;
+    (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+}
+
+/// The overlay screen a `Fade to Overlay` names: its parameters hold the
+/// bare name (`Valkorion_Cinematic`), with or without a trailing `;`.
+fn overlay_screen_name(params: &str) -> String {
+    params
+        .split(';')
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .map(|p| p.rsplit('=').next().unwrap_or(p).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn parse_fade_seconds(arg: &str) -> f32 {
@@ -1907,6 +2680,8 @@ mod tests {
             shot_type: None,
             frames: vec![],
             frames_refs: vec![],
+            actor_scale: None,
+            actor_action: None,
             numbers: vec![],
         }
     }
@@ -1998,6 +2773,12 @@ mod tests {
         assert!(
             gesture_clip_candidates("_conversation._standing.head.look_right")
                 .contains(&"dl_look_right".to_string())
+        );
+        assert_eq!(
+            gesture_clip_candidates("holocall.talk_loop")
+                .first()
+                .map(String::as_str),
+            Some("as_holocom_talk_loop")
         );
     }
 
@@ -2101,7 +2882,7 @@ mod tests {
                                 arg: "creature.ProtocolDroid.ConversationRightHandUp".into(),
                                 actor: ACTOR_SPEAKER,
                                 params: String::new(),
-                                flag: Some(true),
+                                flag: None,
                             },
                         ],
                     },
@@ -2402,7 +3183,7 @@ mod tests {
                             arg: "PRIMARY RANGED".into(),
                             actor: ACTOR_SPEAKER,
                             params: String::new(),
-                            flag: Some(true),
+                            flag: None,
                         },
                         TimelineAction {
                             kind: "Hide Helmet".into(),
@@ -2743,11 +3524,10 @@ mod tests {
                         },
                         TimelineAction {
                             kind: "Hide Actor".into(),
-                            arg: "_conversation._standing.movement.enters.mv_walk_normal_enter_2"
-                                .into(),
+                            arg: "true".into(),
                             actor: ACTOR_SPEAKER,
                             params: String::new(),
-                            flag: Some(true),
+                            flag: None,
                         },
                         TimelineAction {
                             kind: "Fade to Black".into(),
@@ -2817,7 +3597,615 @@ mod tests {
             CutsceneEvent::HologramMode {
                 target: ActorTarget::PrimaryNpc,
                 enabled: true,
+                ghost: false,
             }
         )));
+    }
+
+    fn act(kind: &str, arg: &str, actor: i64, params: &str) -> TimelineAction {
+        TimelineAction {
+            kind: kind.into(),
+            arg: arg.into(),
+            actor,
+            params: params.into(),
+            flag: None,
+        }
+    }
+
+    fn one_node(id: i64, speaker: Option<u64>, actions: Vec<TimelineAction>) -> Node {
+        Node {
+            id,
+            speaker,
+            line: Some(("str.cnv.test".into(), 1)),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe { time: 0.0, actions }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_personal_holocall_projects_the_caller_small_on_the_players_holocom() {
+        // `stg.location.all.holo.personal_holo`: PC1 at the origin facing
+        // 90 degrees, NPC1 1.5 m up at a tenth of life size, CAM1 over the
+        // player's shoulder at NPC1.
+        let mut npc1 = mark(
+            "NPC1",
+            Kind::Actor,
+            [0.011, 0.15, -0.0205],
+            Some([0.0, -102.283, 0.0]),
+            None,
+        );
+        npc1.actor_scale = Some(0.1);
+        let mut pc1 = mark(
+            "PC1",
+            Kind::Actor,
+            [-0.0018, 0.0, 0.0084],
+            Some([0.0, 90.098, 0.0]),
+            None,
+        );
+        pc1.actor_action = Some("holocall.talk_loop".into());
+        // CAM1 frames the player over the caller's shoulder; CAM10 frames
+        // the caller.
+        let mut cam1 = mark(
+            "CAM1",
+            Kind::Camera,
+            [-0.0455, 0.1596, -0.0737],
+            Some([1.0, 214.251, 0.0]),
+            Some(35.0),
+        );
+        cam1.frames = vec!["PC1".into(), "NPC1".into()];
+        cam1.shot_type = Some("OVER_THE_SHOULDER".into());
+        let mut cam10 = mark(
+            "CAM10",
+            Kind::Camera,
+            [-0.0179, 0.1577, -0.037],
+            Some([7.0, 232.0, 0.0]),
+            Some(30.0),
+        );
+        cam10.frames = vec!["NPC1".into(), "CC1".into()];
+        let stage = Stage {
+            marks: vec![cam1, cam10, npc1, pc1],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut dir = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [5.0, 0.0, 7.0],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [5.0, 0.0, 9.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let caller = ActorTarget::CastNpc("npc.tython.derrin_weller".into());
+        dir.stage_personal_holocall("stg.location.all.holo.personal_holo", stage, caller.clone());
+        // The conversation's own group and camera name another stage: a
+        // personal call keeps its own.
+        let cnv = Conversation {
+            stage_groups: vec![StageGroup {
+                id: 1,
+                player: Some(StageMarkRef {
+                    stage: "stg.elsewhere".into(),
+                    mark: "PC1".into(),
+                }),
+                npcs: vec![],
+                holocalls: vec![],
+                postures: vec![],
+            }],
+            ..Default::default()
+        };
+        let node = Node {
+            id: 3,
+            speaker: Some(10),
+            stage_group: Some(1),
+            line: Some(("str.cnv.test".into(), 1)),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe {
+                    time: 0.0,
+                    actions: vec![TimelineAction {
+                        kind: "Set Camera".into(),
+                        arg: "stg.elsewhere:CAM3".into(),
+                        actor: ACTOR_SPEAKER,
+                        params: String::new(),
+                        flag: None,
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        // A call opening on a silent node (the player's reply comes next on
+        // the wheel) is filmed by the stage's shot of the player.
+        let silent = Node {
+            id: 2,
+            speaker: Some(10),
+            ..Default::default()
+        };
+        let opening = dir.clone().enter_node(&cnv, &silent, "jedi_knight", false);
+        let opening_label = opening.iter().find_map(|e| match e {
+            CutsceneEvent::Camera { label, .. } => Some(label.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            opening_label.as_deref(),
+            Some("stg.location.all.holo.personal_holo:CAM1")
+        );
+        let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
+        let placed = events.iter().find_map(|e| match e {
+            CutsceneEvent::PlaceActor { target, pose } if *target == caller => Some(*pose),
+            _ => None,
+        });
+        let pose = placed.expect("the caller stands on NPC1");
+        assert!(
+            (pose.position[1] - 1.5).abs() < 1e-3,
+            "NPC1 is 1.5 m up: {pose:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::HologramMode { target, enabled: true, .. } if *target == caller)));
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::ScaleActor { target, scale } if *target == caller && (*scale - 0.1).abs() < 1e-4)));
+        assert!(events.iter().any(|e| matches!(e,
+            CutsceneEvent::PlayGesture { target: ActorTarget::Player, action, .. } if action == "holocall.talk_loop")));
+        let label = events.iter().rev().find_map(|e| match e {
+            CutsceneEvent::Camera { label, .. } => Some(label.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            label.as_deref(),
+            Some("stg.location.all.holo.personal_holo:CAM10")
+        );
+        assert_eq!(
+            personal_holo_stage("bfa"),
+            "stg.location.all.holo.personal_holo_bfa"
+        );
+        assert_eq!(
+            personal_holo_stage("bmn"),
+            "stg.location.all.holo.personal_holo"
+        );
+    }
+
+    #[test]
+    fn a_cell_caller_takes_its_holocall_marks_tenth_size() {
+        // `1_npc_bmn_holocall`: the listener holds a holocom on NPC1 and the
+        // caller's `Cell (Personal Holocall)` hologram stands on NPC2, whose
+        // stand-in is `bfa,0.1,...`.
+        let mut npc2 = mark(
+            "NPC2",
+            Kind::Actor,
+            [0.066, 0.152, -0.021],
+            Some([0.0, 0.0, 0.0]),
+            None,
+        );
+        npc2.actor_scale = Some(0.1);
+        let npc1 = mark("NPC1", Kind::Actor, [0.1, 0.0, 0.0], Some([0.0; 3]), None);
+        let stage = Stage {
+            marks: vec![npc1, npc2],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let pose = ActorPose {
+            position: [0.0; 3],
+            facing: [0.0, 0.0, 1.0],
+        };
+        let name = "stg.location.all.single_player.holocall.1_npc_bmn_holocall";
+        let mut stages = HashMap::new();
+        stages.insert(
+            name.to_string(),
+            WorldStage::anchored_at(name.to_string(), stage, pose),
+        );
+        let mut dir = Director::new(stages, vec![], pose, pose, Some("npc.derrin_weller".into()));
+        dir.group_npcs.insert(1, "npc.derrin_weller".into());
+        dir.group_npcs.insert(2, "npc.benor_unaw".into());
+        let at = |m: &str| StageMarkRef {
+            stage: name.into(),
+            mark: m.into(),
+        };
+        let cnv = Conversation {
+            stage_groups: vec![StageGroup {
+                id: 7,
+                player: None,
+                npcs: vec![(1, at("NPC1")), (2, at("NPC2"))],
+                holocalls: vec![
+                    (1, "Non-Holocom".into()),
+                    (2, "Cell (Personal Holocall)".into()),
+                ],
+                postures: vec![],
+            }],
+            ..Default::default()
+        };
+        let node = Node {
+            id: 3,
+            stage_group: Some(7),
+            ..Default::default()
+        };
+        let events = dir.enter_node(&cnv, &node, "jedi_knight", false);
+        let caller = ActorTarget::CastNpc("npc.benor_unaw".into());
+        let place = events.iter().position(
+            |e| matches!(e, CutsceneEvent::PlaceActor { target, .. } if *target == caller),
+        );
+        let size = events.iter().position(|e| {
+            matches!(e, CutsceneEvent::ScaleActor { target, scale }
+                if *target == caller && (*scale - 0.1).abs() < 1e-4)
+        });
+        assert!(
+            place.is_some() && size > place,
+            "placed, then a tenth size: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                CutsceneEvent::ScaleActor {
+                    target: ActorTarget::PrimaryNpc,
+                    ..
+                }
+            )),
+            "the one holding the holocom stays life size"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HologramMode {
+                target: ActorTarget::PrimaryNpc,
+                enabled: false,
+                ..
+            }
+        )));
+    }
+
+    fn plain_director(primary: Option<&str>) -> Director {
+        Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            primary.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn a_second_npcs_line_goes_to_that_npc_not_the_conversations_own() {
+        let mut dir = plain_director(Some("npc.location.tython.multi.master_yuon_par"));
+        dir.speaker_names
+            .insert(10, "npc.location.tython.multi.master_yuon_par".into());
+        dir.speaker_names
+            .insert(20, "npc.location.tython.multi.hunter_qyzen_fess".into());
+        let gesture = |id, speaker| {
+            one_node(
+                id,
+                Some(speaker),
+                vec![act(
+                    "Play Animation",
+                    "_conversation.dl_talk_1",
+                    ACTOR_SPEAKER,
+                    "",
+                )],
+            )
+        };
+        let target_of = |events: &[CutsceneEvent]| {
+            events.iter().find_map(|e| match e {
+                CutsceneEvent::PlayGesture { target, .. } => Some(target.clone()),
+                _ => None,
+            })
+        };
+        let c = Conversation::default();
+        let yuon = dir.enter_node(&c, &gesture(1, 10), "jedi_wizard", false);
+        assert_eq!(target_of(&yuon), Some(ActorTarget::PrimaryNpc));
+        let qyzen = dir.enter_node(&c, &gesture(2, 20), "jedi_wizard", false);
+        assert_eq!(
+            target_of(&qyzen),
+            Some(ActorTarget::CastNpc(
+                "npc.location.tython.multi.hunter_qyzen_fess".into()
+            )),
+            "the speaker slot is the node's own speaker"
+        );
+    }
+
+    #[test]
+    fn the_auto_shot_frames_the_npc_saying_the_line() {
+        let mut dir = plain_director(Some("npc.a.primary"));
+        dir.speaker_names.insert(20, "npc.a.second".into());
+        dir.cast_poses.insert(
+            "npc.a.second".into(),
+            ActorPose {
+                position: [5.0, 0.0, 5.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+        );
+        let node = one_node(4, Some(20), vec![]);
+        dir.enter_node(&Conversation::default(), &node, "jedi_wizard", false);
+        let shot = dir.shot.expect("a line with no camera gets an auto shot");
+        let primary = plain_director(Some("npc.a.primary")).auto_shot("OVER_THE_SHOULDER", false);
+        assert_ne!(shot.eye, primary.eye, "the shot is of the second NPC");
+    }
+
+    /// Keeper's reveal in the Agent intro: `Set Mark poison_pit_interior:NPC2`
+    /// re-seats him on the console he already stands on; the console's mark
+    /// faces away from the agent, so the hologram keeps its own facing.
+    #[test]
+    fn a_hologram_re_seated_on_its_projector_keeps_its_facing() {
+        let stage = Stage {
+            marks: vec![
+                // On the primary NPC's spot ([0, 0, 2] m), turned the other way.
+                mark(
+                    "PAD",
+                    Kind::Actor,
+                    [0.0, 0.0, 0.205],
+                    Some([0.0, 270.0, 0.0]),
+                    None,
+                ),
+                mark(
+                    "FAR",
+                    Kind::Actor,
+                    [0.5, 0.0, 0.0],
+                    Some([0.0, 270.0, 0.0]),
+                    None,
+                ),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut dir = plain_director(Some("npc.a.primary"));
+        dir.stages.insert(
+            "stg.pp".into(),
+            WorldStage {
+                fqn: "stg.pp".into(),
+                origin: [0.0; 3],
+                rotation: Quat::IDENTITY,
+                stage,
+            },
+        );
+        let facing_after = |dir: &mut Director, arg: &str| match dir.apply_action(&act(
+            "Set Mark",
+            arg,
+            ACTOR_SPEAKER,
+            "",
+        )) {
+            Some(CutsceneEvent::PlaceActor { pose, .. }) => pose.facing,
+            other => panic!("expected a placement, got {other:?}"),
+        };
+        let mark_facing = dir
+            .stage("stg.pp")
+            .unwrap()
+            .actor_pose("PAD")
+            .unwrap()
+            .facing;
+        assert!(
+            mark_facing[2] > 0.9,
+            "the pad's mark faces +Z: {mark_facing:?}"
+        );
+
+        // Not a hologram: the mark's facing.
+        let solid = facing_after(&mut dir, "stg.pp:PAD");
+        assert!(solid[2] > 0.9);
+
+        dir.npc_pose.facing = [0.0, 0.0, -1.0];
+        dir.set_hologram(&ActorTarget::PrimaryNpc, true);
+        let kept = facing_after(&mut dir, "stg.pp:PAD");
+        assert!(
+            kept[2] < -0.9,
+            "re-seated hologram keeps facing -Z: {kept:?}"
+        );
+
+        // Moved elsewhere, it takes the mark's facing.
+        let moved = facing_after(&mut dir, "stg.pp:FAR");
+        assert!(moved[2] > 0.9);
+    }
+
+    #[test]
+    fn css_lighting_reads_each_override_and_skips_one_turned_off() {
+        let mut dir = plain_director(None);
+        let a = act(
+            "Set CSS Enabled",
+            "true",
+            0,
+            "AmbientLightDirection=-15,60,True;AmbientLightColor=0.19,0.19,0.3,True;             KeyLightDirection=0,-90,True;KeyLightColor=0.3,0.3,0.4,False;             EnvironmentSchemeLightIntensity=0.5,True;",
+        );
+        assert_eq!(
+            dir.apply_action(&a),
+            Some(CutsceneEvent::Lighting(LightingChange::Css {
+                enabled: true,
+                key_direction: Some([0.0, -90.0]),
+                key_color: None,
+                ambient_direction: Some([-15.0, 60.0]),
+                ambient_color: Some([0.19, 0.19, 0.3]),
+                environment_intensity: Some(0.5),
+            }))
+        );
+        let adjust = act(
+            "Adjust Auto Lighting",
+            "Custom",
+            0,
+            "xRotation=-30;yRotation=40;intensity=0.500;preferLightDirection=True;",
+        );
+        assert_eq!(
+            dir.apply_action(&adjust),
+            Some(CutsceneEvent::Lighting(LightingChange::AutoAdjust {
+                horizontal_deg: -30.0,
+                vertical_deg: 40.0,
+                intensity: 0.5,
+            }))
+        );
+        assert_eq!(
+            dir.apply_action(&act("Set Global Cloth Simulation", "OFF", 0, "")),
+            Some(CutsceneEvent::ClothSimulation { enabled: false })
+        );
+    }
+
+    #[test]
+    fn weapon_type_roles_play_the_carried_weapons_clip() {
+        use crate::clipset::Weapon;
+        assert_eq!(
+            weapon_role_clip("Kill (Normal)", Weapon::Saber).as_deref(),
+            Some("cb_saber_kill_attack_right_1")
+        );
+        assert_eq!(
+            weapon_role_clip("Walk Enter (Ready)", Weapon::Rifle).as_deref(),
+            Some("mv_rifle_ready_walk_enter")
+        );
+        assert_eq!(
+            weapon_role_clip("Run Enter (Ready)", Weapon::Staff).as_deref(),
+            Some("mv_pole_saber_ready_run_enter")
+        );
+        assert_eq!(
+            weapon_role_clip("Walk Enter (Threaten)", Weapon::Pistol).as_deref(),
+            Some("mv_pistol_threaten_walk_enter")
+        );
+        assert_eq!(weapon_role_clip("Test", Weapon::Saber), None);
+    }
+
+    #[test]
+    fn a_conversation_preloads_each_overlay_it_fades_to_once() {
+        let mut dir = plain_director(None);
+        let screen = |kind, swf: &str| crate::overlays::OverlayScreen {
+            kind,
+            swf: swf.into(),
+            cinematic: true,
+            priority: 0,
+        };
+        dir.overlays = crate::overlays::OverlayTable::from_screens([
+            (
+                "Valkorion_Cinematic".to_string(),
+                screen(14, "valkorian_cinematic_weak"),
+            ),
+            (
+                "Security_Cam_Cinematic".to_string(),
+                screen(7, "securitycam"),
+            ),
+        ]);
+        let cnv = Conversation {
+            nodes: vec![
+                one_node(
+                    1,
+                    None,
+                    vec![act("Fade to Overlay", "3.00", 0, "Valkorion_Cinematic")],
+                ),
+                one_node(
+                    2,
+                    None,
+                    vec![act(
+                        "Fade from Overlay",
+                        "Instant",
+                        0,
+                        "Valkorion_Cinematic;",
+                    )],
+                ),
+                one_node(
+                    3,
+                    None,
+                    vec![
+                        act("Fade to Overlay", "1.50", 0, "Valkorion_Cinematic"),
+                        act("Fade to Overlay", "1.00", 0, "Security_Cam_Cinematic;"),
+                        act("Fade to Overlay", "1.00", 0, "No_Such_Screen"),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let kinds: Vec<i64> = dir.overlays_used(&cnv).iter().map(|o| o.kind).collect();
+        assert_eq!(kinds, vec![14, 7]);
+    }
+
+    #[test]
+    fn fade_to_overlay_names_its_screen_and_fade_time() {
+        let mut dir = plain_director(None);
+        let on = dir.apply_action(&act("Fade to Overlay", "3.00", 0, "Valkorion_Cinematic"));
+        assert_eq!(
+            on,
+            Some(CutsceneEvent::Overlay {
+                screen: "Valkorion_Cinematic".into(),
+                overlay: None,
+                on: true,
+                seconds: 3.0,
+            })
+        );
+        let off = dir.apply_action(&act(
+            "Fade from Overlay",
+            "Instant",
+            0,
+            "Valkorion_Cinematic;",
+        ));
+        assert!(matches!(
+            off,
+            Some(CutsceneEvent::Overlay { on: false, seconds, ref screen, .. })
+                if seconds == 0.0 && screen == "Valkorion_Cinematic"
+        ));
+    }
+
+    /// The Smuggler intro's node 173: an ignored `Fade to Black` and an
+    /// ignored camera cut beside the one that plays. Neither fires, played
+    /// through or skipped, so the screen never goes black.
+    #[test]
+    fn actions_the_game_ignores_never_play() {
+        let ignored = |mut a: TimelineAction| {
+            a.flag = Some(true);
+            a
+        };
+        let mut node = one_node(
+            173,
+            None,
+            vec![
+                ignored(act("Set Camera", "auto.CLOSE_UP", ACTOR_SPEAKER, "")),
+                ignored(act("Fade to Black", "Instant", ACTOR_PLAYER, "")),
+                act("Set Camera", "auto.OVER_THE_SHOULDER", ACTOR_SPEAKER, ""),
+            ],
+        );
+        node.timelines[0].keyframes.push(Keyframe {
+            time: 2.0,
+            actions: vec![ignored(act("Fade to Black", "Instant", ACTOR_PLAYER, ""))],
+        });
+        let mut dir = plain_director(None);
+        let events = dir.enter_node(&Conversation::default(), &node, "smuggler", false);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, CutsceneEvent::Fade { .. }))
+        );
+        let cameras: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                CutsceneEvent::Camera { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cameras.len(), 1, "{cameras:?}");
+        assert!(cameras[0].contains("OVER_THE_SHOULDER"), "{cameras:?}");
+        assert_eq!(dir.node_duration, 2.0, "the track keeps its length");
+        dir.skip_to_end();
+        let next = one_node(170, None, vec![]);
+        dir.enter_node(&Conversation::default(), &next, "smuggler", false);
+        assert_eq!(dir.fade.alpha, 0.0);
+    }
+
+    #[test]
+    fn a_fade_held_past_its_timeout_lifts_by_itself() {
+        let mut dir = plain_director(None);
+        dir.apply_action(&act("Override Fade Timeout", "3.00", 0, ""));
+        dir.apply_action(&act("Fade to Black", "Instant", 0, ""));
+        assert_eq!(dir.fade.alpha, 1.0);
+        dir.fade.step(2.0);
+        assert_eq!(dir.fade.alpha, 1.0, "still within the timeout");
+        dir.fade.step(1.5);
+        dir.fade.step(1.0);
+        assert_eq!(dir.fade.alpha, 0.0, "lifted after the timeout");
+    }
+
+    #[test]
+    fn continuous_cameras_keep_a_move_going_into_the_next_node() {
+        let mut dir = plain_director(None);
+        dir.apply_action(&act("Enable Continuous Cameras", "Enable", 0, ""));
+        assert!(dir.continuous_cameras);
     }
 }

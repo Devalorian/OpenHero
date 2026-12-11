@@ -190,6 +190,9 @@ pub struct Ability {
     pub numbers: known::Ability,
     /// Its direct-damage actions, in the order its rank holds them.
     pub damage: Vec<Damage>,
+    /// The weapon follow-ups its strike carries, record then effects
+    /// (`known::follow_up_actions`): each lands after the first hit.
+    pub follow_ups: Vec<Damage>,
     /// Where its on-screen name is: a string table (`str.abl`) and an id
     /// whose variant 0 is the name. See [`english_name`].
     pub name_ref: Option<(String, u64)>,
@@ -211,6 +214,21 @@ pub struct Ability {
     pub controls: Controls,
     /// Description placeholder token descriptors from `ablDescriptionTokens`.
     pub description_tokens: Vec<DescriptionToken>,
+    /// Its effect records read whole (`fmt_swtor::gom::effect`): each
+    /// one's number (`/<level>/<n>`), name and record, in the order its
+    /// record lists them. [`crate::auras`] reads its buffs and debuffs here.
+    pub effect_records: Vec<(i64, String, fmt_swtor::gom::effect::EffectRecord)>,
+    /// Each effect record's own record id, with the id the sim knows its
+    /// aura by: a condition may name one effect record.
+    pub effect_record_ids: Vec<(u64, AbilityId)>,
+    /// The record ids of the abilities its user has (its class packages up
+    /// to its level), for the records' `HasAbility` conditions: skill-tree
+    /// and level passives switch effects on. Empty: none known.
+    pub known_abilities: std::sync::Arc<std::collections::BTreeSet<u64>>,
+    /// The record ids of the abilities read with it (its packages), with
+    /// the id the sim knows each by: a `Dispel` or `HasEffect` naming
+    /// another ability means that ability's effects.
+    pub ability_ids: std::sync::Arc<std::collections::BTreeMap<u64, AbilityId>>,
 }
 
 /// What a self buff does while it lasts, from its effects' stat modifiers
@@ -271,6 +289,8 @@ pub struct Controls {
     pub guard: Option<Guard>,
     /// The caster goes to its target (a leap or a charge).
     pub to_target: bool,
+    /// How long a taunt forces its target onto the caster, in milliseconds.
+    pub taunt_ms: Option<u32>,
 }
 
 /// The scripts an effect's appearance actions name (action 3, string 8), in
@@ -419,6 +439,7 @@ impl Ability {
             numbers: known::Ability::from_fields(fields),
             name_ref: fmt_swtor::cnv::string_ref(&fields.fields),
             damage: effects.damage,
+            follow_ups: known::follow_up_actions(&fields.fields),
             heal: effects.heal,
             meta: known::effect_meta(&fields.fields),
             scripts: {
@@ -433,6 +454,10 @@ impl Ability {
             appearances: appearance_sources(&fields.fields, AppearanceOrigin::Activation),
             controls: Controls::default(),
             description_tokens: parse_description_tokens(fields),
+            effect_records: vec![],
+            known_abilities: Default::default(),
+            ability_ids: Default::default(),
+            effect_record_ids: vec![],
         }
     }
 
@@ -446,11 +471,19 @@ impl Ability {
     pub fn with_effects(mut self, source: &dyn PrototypeSource) -> Ability {
         let kinds = known::ActionKinds::default();
         for id in self.numbers.effect_ids.clone() {
-            let Ok(fields) = source.fields_by_id(id) else {
+            let Ok((name, fields)) = source.fields_and_name_by_id(id) else {
                 continue;
             };
+            if let Some(n) = fmt_swtor::gom::effect::number_of(&name) {
+                let record = fmt_swtor::gom::effect::record(&fields.fields);
+                self.effect_records.push((n, name.clone(), record));
+                self.effect_record_ids
+                    .push((id, play::rotation::ability(&name)));
+            }
             let effects = known::effects(&fields.fields, &kinds);
             self.damage.extend(effects.damage);
+            self.follow_ups
+                .extend(known::follow_up_actions(&fields.fields));
             self.heal.extend(effects.heal);
             let meta = known::effect_meta(&fields.fields);
             self.controls.to_target |= meta.to_target;
@@ -469,6 +502,9 @@ impl Ability {
                 let ms = ms.min(i64::from(u32::MAX)) as u32;
                 if meta.has_stun && self.controls.stun_ms.is_none() {
                     self.controls.stun_ms = Some(ms);
+                }
+                if meta.taunts && self.controls.taunt_ms.is_none() {
+                    self.controls.taunt_ms = Some(ms);
                 }
                 if let Some(percent) = meta.movement_speed_percent
                     && percent > 0.0

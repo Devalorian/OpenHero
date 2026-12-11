@@ -671,7 +671,7 @@ pub fn sync_stealth_and_interact_vfx(
     mut commands: Commands,
     time: Res<Time>,
     game: Option<Res<viewer::Game>>,
-    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    cameras: Query<(&GlobalTransform, Has<viewer::MainCamera>), With<Camera3d>>,
     bodies: Query<(
         Entity,
         &Body,
@@ -729,7 +729,7 @@ pub fn sync_stealth_and_interact_vfx(
         })
         .unwrap_or_else(|| root_xf.translation() + Vec3::Y * 1.25);
     let to = Vec3::from_array(item.position) + Vec3::Y * 1.05;
-    let cam_pos = cameras.iter().next().map(|c| c.translation());
+    let cam_pos = super::view_camera(cameras.iter()).map(|c| c.translation());
     let pulse = 0.72 + 0.28 * (time.elapsed_secs() * 9.0).sin();
     let mut interact_cpoints = Vec::new();
     let mut interact_uv_scroll = -(time.elapsed_secs() * 2.5);

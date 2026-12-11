@@ -125,6 +125,50 @@ pub(crate) fn name_of(a: AbilityId) -> String {
         .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
 }
 
+/// Names, tooltips and icons for a kit's buffs and debuffs, from the
+/// install's string tables: the HUD's effect trays and the combat log read
+/// them by the aura's id as they do an ability's.
+pub(crate) fn register_aura_texts(
+    install: &tor_vfs::Install,
+    texts: &[swtor_world::auras::AuraText],
+) {
+    if texts.is_empty() {
+        return;
+    }
+    let lang = active_lang();
+    let name_refs: Vec<_> = texts
+        .iter()
+        .filter_map(|t| t.name.clone().map(|r| (t.id, r)))
+        .collect();
+    let desc_refs: Vec<_> = texts
+        .iter()
+        .filter_map(|t| t.description.clone().map(|r| (t.id, r)))
+        .collect();
+    let names = swtor_world::abilities::localized_names(install, &lang, &name_refs);
+    let descs = swtor_world::abilities::localized_names(install, &lang, &desc_refs);
+    for t in texts {
+        remember_name(
+            t.id,
+            names
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_else(|| t.fallback.clone()),
+        );
+    }
+    if let Ok(mut d) = GAME_DESCRIPTIONS.lock() {
+        d.get_or_insert_with(Default::default).extend(descs);
+    }
+    if let Ok(mut icons) = ABILITY_ICONS.lock() {
+        let icons = icons.get_or_insert_with(Default::default);
+        for t in texts {
+            if let Some(icon) = &t.icon {
+                icons.insert(t.id, icon.clone());
+            }
+        }
+    }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// Asks for the player's weapon and ability bar to be rebuilt for the
 /// loadout the options screen chose.
 #[derive(Resource)]
@@ -159,7 +203,7 @@ pub(crate) struct Armory {
     /// player only ever has one bar.
     pub(crate) player: std::sync::Mutex<
         std::collections::HashMap<
-            (&'static str, String),
+            (&'static str, String, u8),
             std::sync::Arc<swtor_world::arsenal::Kit>,
         >,
     >,
@@ -179,9 +223,30 @@ pub(crate) struct Armory {
     pub(crate) area_enemies: std::sync::Mutex<
         std::collections::HashMap<(String, bool), Option<std::sync::Arc<AreaEnemySpec>>>,
     >,
-    /// Cached encounter pull delays in milliseconds, keyed by `enc.*` FQN.
+    /// Cached encounter facts, keyed by `enc.*` FQN: the pull delay in
+    /// milliseconds, and whether its units respawn (a world mob encounter).
     pub(crate) encounter_delays:
-        std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
+        std::sync::Mutex<std::collections::HashMap<String, (Option<u64>, bool)>>,
+    /// Cached attitude of an NPC record to the player's side, keyed like
+    /// `area_enemies`: (hostile, aggressive).
+    pub(crate) attitudes: std::sync::Mutex<std::collections::HashMap<(String, bool), (bool, bool)>>,
+}
+
+/// Whether the player is on the Empire's side: their origin story's
+/// (`OPENHERO_CLASS`, the character played), not their combat style's, so a
+/// Jedi Knight fighting in a Sith style is still a Republic character the
+/// Jedi do not attack. With no character, the class loadout decides.
+fn empire_player(loadout: &str) -> bool {
+    let origin = viewer::run_env::var("OPENHERO_CLASS").ok();
+    let side = origin.as_deref().and_then(|class| match class {
+        "jedi_consular" => Some("republic"),
+        "sith_inquisitor" | "agent" | "imperial_agent" => Some("empire"),
+        other => fmt_swtor::cnv::class_faction(other),
+    });
+    match side {
+        Some(side) => side == "empire",
+        None => swtor_world::arsenal::class_kit(loadout).is_empire(),
+    }
 }
 
 /// Cached combat specification for one live area enemy `npc.*` record.
@@ -199,6 +264,14 @@ pub(crate) struct PendingAreaEnemies {
     pub(crate) next_group: u32,
     pub(crate) armed_count: usize,
     pub(crate) logged_summary: bool,
+    /// Placed NPCs a mission has the player defeat that stand peaceful
+    /// until then (their faction is friendly), with the names a kill task
+    /// may give them (spawner, encounter, NPC record): Callef, who talks
+    /// first. [`wake_mission_targets`] arms one when its task comes up.
+    pub(crate) dormant: Vec<(Entity, viewer::model::Spawner, [String; 3])>,
+    /// Queued again by [`wake_mission_targets`]: armed as a mission's
+    /// target whatever their faction, and set on the player at once.
+    pub(crate) forced: std::collections::HashSet<Entity>,
 }
 
 impl PendingAreaEnemies {
@@ -223,8 +296,9 @@ impl Armory {
         install: &tor_vfs::Install,
         class: swtor_world::arsenal::ClassKit,
         discipline: &str,
+        level: u8,
     ) -> Option<std::sync::Arc<swtor_world::arsenal::Kit>> {
-        let key = (class.class, discipline.to_string());
+        let key = (class.class, discipline.to_string(), level);
         if let Ok(kits) = self.player.lock()
             && let Some(kit) = kits.get(&key)
         {
@@ -240,8 +314,9 @@ impl Armory {
             &self.keys,
             class,
             Some(discipline),
-            &self.practice,
+            level,
         ));
+        register_aura_texts(install, &kit.aura_texts);
         let refs: Vec<_> = kit.name_refs.to_vec();
         let lang = active_lang();
         if let Ok(mut names) = GAME_NAMES.lock() {
@@ -671,6 +746,58 @@ pub(crate) fn finish_sounds_build(
 pub(crate) struct SpawnerWalk {
     pub(crate) area_id: String,
     pub(crate) conversations: Vec<Option<String>>,
+    /// Each spawner's on-screen NPC name, in the same order.
+    pub(crate) screen_names: Vec<Option<String>>,
+    /// The creature spawners' heads, resolved on the worker too.
+    pub(crate) heads: std::sync::Arc<viewer::appearance::Heads>,
+    /// The music bank and the area's zone music (by the area's name), read
+    /// on the worker too; the build takes them.
+    pub(crate) music: std::sync::Mutex<Option<PrefetchedMusic>>,
+}
+
+/// The music bank and an area's zone music, read on a worker.
+pub(crate) struct PrefetchedMusic {
+    pub(crate) area_name: String,
+    pub(crate) bank: Result<swtor_world::music::MusicBank, String>,
+    pub(crate) zone: Option<swtor_world::music::ZoneMusic>,
+}
+
+/// The on-screen names of the NPCs `spawners` place, in order: each string
+/// table they use read once.
+pub(crate) fn screen_names(
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+    spawners: &[viewer::model::Spawner],
+) -> Vec<Option<String>> {
+    let refs: Vec<Option<(String, u64)>> = spawners
+        .iter()
+        .map(|s| catalog.screen_name_ref_for_spawner(install, s))
+        .collect();
+    let lang = viewer_talk::active_lang();
+    let mut names = vec![None; refs.len()];
+    let mut by_table: std::collections::HashMap<&str, Vec<(usize, u64)>> =
+        std::collections::HashMap::new();
+    for (at, r) in refs.iter().enumerate() {
+        if let Some((table, id)) = r {
+            by_table.entry(table.as_str()).or_default().push((at, *id));
+        }
+    }
+    for (table, wanted) in by_table {
+        let t = table.strip_prefix("str.").unwrap_or(table);
+        let Some(Ok(bytes)) = install.read(&fmt_swtor::stb::path(&lang, t)) else {
+            continue;
+        };
+        let Ok(entries) = fmt_swtor::stb::read(&bytes) else {
+            continue;
+        };
+        for (at, id) in wanted {
+            names[at] = fmt_swtor::stb::lookup(&entries, id)
+                .first()
+                .map(|e| e.text.to_string())
+                .filter(|t| !t.trim().is_empty());
+        }
+    }
+    names
 }
 
 #[derive(Resource)]
@@ -682,10 +809,15 @@ pub(crate) fn start_spawner_walk(
     catalog: Option<Res<viewer::SharedCatalog>>,
     install: Option<Res<viewer::SharedInstall>>,
     area_play: Option<Res<AreaPlay>>,
+    area_lighting: Option<Res<AreaLighting>>,
 ) {
     let (Some(parsed), Some(catalog), Some(install)) = (parsed, catalog, install) else {
         return;
     };
+    let sky: Vec<String> = area_lighting
+        .as_deref()
+        .map(|l| l.sky_anchors.keys().cloned().collect())
+        .unwrap_or_default();
     let (parsed, catalog, install) = (parsed.0.clone(), catalog.0.clone(), install.0.clone());
     // The looks of the NPCs by the arrival point, and their materials,
     // read on a worker too (`LookPrefetch`).
@@ -707,6 +839,17 @@ pub(crate) fn start_spawner_walk(
             Vec3::from(arrival) * viewer::model::GR2_TO_METRES,
         );
     }
+    // The area's models and meshes, on a worker of their own.
+    {
+        let (parsed, catalog, install) = (parsed.clone(), catalog.clone(), install.clone());
+        let task = bevy::tasks::AsyncComputeTaskPool::get()
+            .spawn(async move { build_area_geometry(&parsed, &catalog, &install, sky) });
+        commands.insert_resource(AreaGeometryBuild(task));
+    }
+    let area_name = area_play
+        .as_deref()
+        .map(|play| play.area.name.clone())
+        .filter(|_| viewer_music::music_enabled());
     let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
         let started = std::time::Instant::now();
         let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
@@ -714,14 +857,38 @@ pub(crate) fn start_spawner_walk(
             .iter()
             .map(|s| catalog.conversation_spec_for_spawner(&install, s).ok())
             .collect();
+        let screen_names = screen_names(&catalog, &install, &spawners);
+        let head_index = viewer::appearance::head_index(&install);
+        let heads = std::sync::Arc::new(viewer::appearance::creature_heads(
+            &install,
+            &catalog,
+            head_index.as_ref().ok(),
+            &spawners,
+        ));
         info!(
             "perf: spawner walk ({} spawners) took {:.0} ms on a worker",
             spawners.len(),
             started.elapsed().as_secs_f64() * 1000.0
         );
+        // The bank is read and the zone's music found here (~35 ms of the
+        // arrival's frame otherwise).
+        let music = area_name.map(|area_name| {
+            let bank = swtor_world::music::MusicBank::load(&install);
+            let zone = bank.as_ref().ok().and_then(|bank| {
+                swtor_world::music::zone_music_for_area(&install, &catalog, &area_name, bank)
+            });
+            PrefetchedMusic {
+                area_name,
+                bank,
+                zone,
+            }
+        });
         SpawnerWalk {
             area_id: parsed.area_id.clone(),
             conversations,
+            screen_names,
+            heads,
+            music: std::sync::Mutex::new(music),
         }
     });
     commands.insert_resource(SpawnerWalkBuild(task));
@@ -736,6 +903,12 @@ pub(crate) struct LookPrefetch {
     pub(crate) looks: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
     pub(crate) libraries: Vec<(swtor_world::materials::Library, usize)>,
     pub(crate) jobs: usize,
+    /// The looks' heads and hands, painted on the worker.
+    pub(crate) skins: Vec<viewer::materials::PreparedSkin>,
+    /// The images for the libraries' maps, mips and all.
+    pub(crate) images: Vec<((usize, bool), Image)>,
+    /// The saved character's materials, skins and images, for the player.
+    pub(crate) player: Option<viewer_bodies::PlayerPrefetch>,
 }
 
 #[derive(Resource)]
@@ -763,12 +936,35 @@ pub(crate) fn start_look_prefetch(
                 .entry(spawner.name.clone())
                 .or_insert_with(|| viewer_bodies::read_area_look(&install, &catalog, spawner));
         }
+        // The animation sets the arrival needs, each on a worker of its own:
+        // the player's body type and the nearby NPCs'. Built once for the
+        // run, they cost the loading screen rather than the arrival's frame.
+        let mut body_types: Vec<String> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .map(|look| look.outfit.body_type.clone())
+            .collect();
+        body_types.extend(viewer_bodies::saved_player_body_type(&install));
+        body_types.sort();
+        body_types.dedup();
+        viewer_bodies::prefetch_body_sets(install.clone(), body_types);
         let jobs: Vec<_> = looks
             .values()
             .filter_map(|l| l.as_ref().ok())
             .flat_map(|look| look.material_jobs())
             .collect();
         let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+        // Their heads and hands painted, and their maps' images built, here
+        // too, as the streamer's worker does for the NPCs it reads: painting a
+        // head took about 300 ms of the arrival's frame.
+        let skins: Vec<_> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .flat_map(|look| viewer_bodies::prepare_look_skins(&install, look))
+            .collect();
+        let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
+        let images = viewer::materials::prebuild_images(&maps);
+        let player = viewer_bodies::prefetch_saved_player(&install, &catalog);
         info!(
             "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
             looks.len(),
@@ -780,6 +976,9 @@ pub(crate) fn start_look_prefetch(
             looks,
             libraries,
             jobs: jobs.len(),
+            skins,
+            images,
+            player,
         }
     });
     commands.insert_resource(LookPrefetchBuild(task));
@@ -801,6 +1000,210 @@ pub(crate) fn finish_spawner_walk(mut commands: Commands, build: Option<ResMut<S
     if let Some(walk) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
         commands.insert_resource(walk);
         commands.remove_resource::<SpawnerWalkBuild>();
+    }
+}
+
+/// An area's own models: the area, its placements, and the problems met.
+pub(crate) type AreaModels = (
+    fmt_swtor::area::Area,
+    Vec<viewer::model::Placed>,
+    Vec<String>,
+);
+
+/// The area's own models and its placeables' models, read, and every unique
+/// model's meshes built (tangents and all), on a worker during the loading
+/// screen. `show_area` takes them instead of building them in the arrival's
+/// frame, which no frame then waits on.
+#[derive(Resource, Default)]
+pub(crate) struct AreaGeometry {
+    pub(crate) area_id: String,
+    pub(crate) models: Option<Result<AreaModels, String>>,
+    pub(crate) placeables: Option<(Vec<viewer::model::Placed>, Vec<String>)>,
+    /// Each unique model's meshes, by the model's address.
+    pub(crate) submeshes: std::collections::HashMap<usize, Vec<viewer::model::ModelMesh>>,
+    /// The area's spawners and its placeables' records, read here so the
+    /// arrival's frame does not read them again.
+    pub(crate) spawners: Option<Vec<viewer::model::Spawner>>,
+    pub(crate) infos: Option<Vec<swtor_world::placeables::PlaceableInfo>>,
+    /// The area's `.hms` terrain tiles, decoded.
+    pub(crate) terrain: Option<TerrainTiles>,
+    /// The terrain's material textures and layer arrays, decoded, when the
+    /// area has terrain.
+    pub(crate) terrain_pixels: Option<(
+        crate::area_stream::TerrainMaterialPixels,
+        Option<crate::area_stream::TerrainLayerPixels>,
+    )>,
+    /// The area's placed cutscene stages, read.
+    pub(crate) stages: Option<Result<Vec<swtor_world::cutscene::PlacedStage>, String>>,
+    /// The terrain tiles' meshes and splat weights, made.
+    pub(crate) terrain_built: Option<Vec<crate::area_stream::BuiltTile>>,
+    /// The placeables that travel a looping path, by where they stand.
+    pub(crate) loops: Option<Vec<([f32; 3], swtor_world::placeables::PathLoop)>>,
+    /// The placements' parts and what the player walks on, made from the
+    /// area's models followed by its placeables', as `show_area` places them.
+    pub(crate) walk: Option<WalkMade>,
+}
+
+/// The parts of an area's placements and its walking collision, made on the
+/// loading screen's worker.
+pub(crate) struct WalkMade {
+    /// How many placements they were made from.
+    pub(crate) placed: usize,
+    /// The skybox rooms left out of the collision (lower case).
+    pub(crate) sky: Vec<String>,
+    pub(crate) parts: Vec<swtor_world::areas::PlacedPart>,
+    pub(crate) collision: viewer::collision::Collision,
+    /// Whether the terrain's tiles are in the collision too.
+    pub(crate) with_terrain: bool,
+}
+
+/// What `swtor_world::terrain::area_tiles_from` reads.
+pub(crate) type TerrainTiles = Result<
+    (
+        fmt_swtor::area::Area,
+        Vec<swtor_world::terrain::PlacedTile>,
+        Vec<String>,
+    ),
+    String,
+>;
+
+#[derive(Resource)]
+pub(crate) struct AreaGeometryBuild(pub(crate) bevy::tasks::Task<AreaGeometry>);
+
+fn build_area_geometry(
+    parsed: &swtor_world::areas::ParsedArea,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    install: &tor_vfs::Install,
+    sky: Vec<String>,
+) -> AreaGeometry {
+    let started = std::time::Instant::now();
+    let mut models = swtor_world::areas::area_models_from(install, parsed);
+    let spawners = swtor_world::spawners::area_spawners_from(parsed).1;
+    let source = swtor_world::catalog::InstallSource { catalog, install };
+    let mut placeables = swtor_world::placeables::placeable_models(install, &source, &spawners);
+    let infos = swtor_world::placeables::placeable_infos(&source, &spawners);
+    // Each placeable's record is read to find a looping path (0.1-0.2 s of
+    // the arrival's frame on Tython).
+    let loops = swtor_world::placeables::placeable_loops(&source, &spawners, &parsed.area.paths);
+    let terrain = swtor_world::terrain::area_tiles_from(parsed);
+    let terrain_pixels = terrain
+        .as_ref()
+        .is_ok_and(|(_, tiles, _)| !tiles.is_empty())
+        .then(|| {
+            (
+                crate::area_stream::terrain_material_pixels(install, &parsed.area_id),
+                crate::area_stream::terrain_layer_pixels(install, &parsed.area_id),
+            )
+        });
+    let stages = swtor_world::cutscene::area_stages(install, &parsed.area_id);
+    // Half the cores, as the rest of this worker (the loading screen's own
+    // frames slowed with all of them).
+    let terrain_built = terrain.as_ref().ok().map(|(_, tiles, _)| {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
+        crate::area_stream::build_terrain_tiles(tiles, (workers / 2).max(1))
+    });
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<std::sync::Arc<fmt_swtor::gr2::Model>> = models
+        .as_ref()
+        .map(|(_, placed, _)| placed.iter())
+        .into_iter()
+        .flatten()
+        .chain(placeables.0.iter())
+        .filter(|p| seen.insert(std::sync::Arc::as_ptr(&p.model) as usize))
+        .map(|p| p.model.clone())
+        .collect();
+    // Half the cores: the spawner walk, the looks and the loading screen
+    // itself run beside it, and taking every core made the loading screen's
+    // own frames slow.
+    let workers = std::thread::available_parallelism()
+        .map(|p| (p.get() / 2).max(1))
+        .unwrap_or(2)
+        .min(unique.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let prio = tor_vfs::priority::Inherit::here();
+    let submeshes = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    tor_vfs::priority::inherit(prio);
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(model) = unique.get(i) else { break };
+                        out.push((
+                            std::sync::Arc::as_ptr(model) as usize,
+                            viewer::model::submeshes(model),
+                        ));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    // The parts and walking collision `show_area` makes from the area's
+    // models and then its placeables' (0.15-0.2 s of the arrival's frame).
+    // The placeables join the area's placements for a moment, in the order
+    // `show_area` puts them, and go back to their own list after.
+    let walk = models.as_mut().ok().map(|(_, all, _)| {
+        let own = all.len();
+        all.append(&mut placeables.0);
+        let parts = viewer::model::placed_parts(install, &all);
+        let mut collision = crate::area_stream::walk_collision(&all, &parts, &|room| {
+            sky.iter().any(|s| s.as_str() == room)
+        });
+        let mut with_terrain = false;
+        if let Ok((_, tiles, _)) = &terrain
+            && !tiles.is_empty()
+        {
+            collision.add_terrain_tiles(tiles);
+            with_terrain = true;
+        }
+        let placed = all.len();
+        placeables.0 = all.split_off(own);
+        WalkMade {
+            placed,
+            sky: sky.clone(),
+            parts,
+            collision,
+            with_terrain,
+        }
+    });
+    info!(
+        "perf: area geometry ({} placeables, {} unique models) read and built in {:.0} ms on a worker",
+        placeables.0.len(),
+        unique.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    AreaGeometry {
+        area_id: parsed.area_id.clone(),
+        models: Some(models),
+        placeables: Some(placeables),
+        submeshes,
+        spawners: Some(spawners),
+        infos: Some(infos),
+        terrain: Some(terrain),
+        terrain_pixels,
+        stages: Some(stages),
+        terrain_built,
+        loops: Some(loops),
+        walk,
+    }
+}
+
+pub(crate) fn finish_area_geometry(
+    mut commands: Commands,
+    build: Option<ResMut<AreaGeometryBuild>>,
+) {
+    let Some(mut build) = build else { return };
+    if let Some(done) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(done);
+        commands.remove_resource::<AreaGeometryBuild>();
     }
 }
 
@@ -843,6 +1246,7 @@ pub(crate) fn prepare_arm(
     catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
     loadout: usize,
     discipline: String,
+    player_level: Option<u8>,
 ) -> ArmPrep {
     let started = std::time::Instant::now();
     let mut log: Vec<String> = Vec::new();
@@ -915,9 +1319,10 @@ pub(crate) fn prepare_arm(
                     log.push(format!("abilities: {record}: {problem}"));
                 }
                 log.push(format!(
-                    "abilities: {record}: level {}, {} health",
+                    "abilities: {record}: level {}, {} health, armour {}%",
                     fight.level,
-                    fight.max_hp / 100
+                    fight.max_hp / 100,
+                    fight.armour as f32 / 10.0
                 ));
                 foes.insert(record.to_string(), (fight, (aggro * 100.0) as i32));
             }
@@ -925,6 +1330,9 @@ pub(crate) fn prepare_arm(
         }
     }
     marks.mark("foe kits");
+    for (fight, _) in foes.values() {
+        register_aura_texts(&install, &fight.kit.aura_texts);
+    }
     // The foes' abilities' names, from the game's string table. The player's
     // kit reads its own when it is built.
     let refs: Vec<_> = foes
@@ -987,11 +1395,17 @@ pub(crate) fn prepare_arm(
         factions,
         area_enemies: std::sync::Mutex::new(std::collections::HashMap::new()),
         encounter_delays: std::sync::Mutex::new(std::collections::HashMap::new()),
+        attitudes: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     // The player's own kit, read now: the fight it is armed for starts before
-    // any options screen is opened.
-    let armed = armory.player_kit(&install, class, &discipline);
+    // any options screen is opened. An area arms the player at the
+    // character's own level (`arm`), so that kit is the one read when the
+    // loading screen says the level: read there, it was 0.7-1 s of the
+    // loading screen's frame.
+    let level = player_level.unwrap_or(armory.practice.level);
+    let armed = armory.player_kit(&install, class, &discipline, level);
     marks.mark("player kit");
+
     // Each ability's sounds, from its effect scripts. Reading the sound files
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
@@ -1082,11 +1496,11 @@ pub(crate) fn start_arm_build(
     let (install, catalog) = (install.0.clone(), catalog.0.clone());
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key().to_string();
+    let level = game.player_level;
     info!("perf: ArmBuild started (loadout={loadout}, discipline={discipline})");
-    commands
-        .insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
-            async move { prepare_arm(install, catalog, loadout, discipline) },
-        )));
+    commands.insert_resource(ArmBuild(bevy::tasks::AsyncComputeTaskPool::get().spawn(
+        async move { prepare_arm(install, catalog, loadout, discipline, Some(level)) },
+    )));
 }
 
 /// Hands [`ArmBuild`]'s answer to [`arm`].
@@ -1113,6 +1527,7 @@ pub(crate) fn arm(
     ready: Option<Res<ArmReady>>,
     mut game: ResMut<Game>,
     armed: Option<Res<Armory>>,
+    area: Option<Res<viewer::AreaPlay>>,
 ) {
     let ready = ready.and_then(|r| r.0.lock().ok().and_then(|mut p| p.take()));
     commands.remove_resource::<ArmReady>();
@@ -1123,7 +1538,8 @@ pub(crate) fn arm(
     {
         let loadout = game.menu.gameplay.loadout;
         let discipline = game.menu.gameplay.discipline_key().to_string();
-        arm_player(&mut game, armory, &install.0, loadout, &discipline);
+        let level = area.is_some().then_some(game.player_level);
+        arm_player(&mut game, armory, &install.0, loadout, &discipline, level);
         arm_foes(&mut game, armory);
         return;
     }
@@ -1140,7 +1556,7 @@ pub(crate) fn arm(
                 build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
             let loadout = game.menu.gameplay.loadout;
             let discipline = game.menu.gameplay.discipline_key().to_string();
-            prepare_arm(install, catalog, loadout, discipline)
+            prepare_arm(install, catalog, loadout, discipline, None)
         }
     };
     let ArmPrep {
@@ -1158,7 +1574,8 @@ pub(crate) fn arm(
     game.log.extend(log);
     commands.insert_resource(enemies);
     commands.insert_resource(sounds);
-    arm_player(&mut game, &armory, &install, loadout, &discipline);
+    let level = area.is_some().then_some(game.player_level);
+    arm_player(&mut game, &armory, &install, loadout, &discipline, level);
     arm_foes(&mut game, &armory);
     let line = format!(
         "abilities: {armed_count} player abilities and {} foe kits read in {:.1} s",
@@ -2181,6 +2598,7 @@ pub(crate) fn spawn_enemy(
         &armory.practice,
     );
     let (level, max_hp, rank) = (fight.level, fight.max_hp, fight.rank);
+    let toughness = fight.toughness;
     let kit = fight.kit;
     if kit.bar.is_empty() {
         g.log.push(format!(
@@ -2196,6 +2614,7 @@ pub(crate) fn spawn_enemy(
         .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
     // Names, clips and sounds for its abilities.
     step("kit");
+    register_aura_texts(install, &kit.aura_texts);
     let english = swtor_world::abilities::english_names(install, &kit.name_refs);
     for (def, name) in &kit.abilities {
         let label = english
@@ -2281,6 +2700,7 @@ pub(crate) fn spawn_enemy(
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
     let health = max_hp;
     let mut unit = sim::Unit::new(id, health, sim_at, true);
+    unit.own_damage = own_damage(&kit);
     // The avoidance the install gives a fighter, from its own shield table
     // rather than the sim's default.
     if let Some(row) = armory.tables.shield.first() {
@@ -2344,6 +2764,11 @@ pub(crate) fn spawn_enemy(
     g.foe_records.insert(id, record.clone());
     g.foe_names.insert(id, foe_label(&record));
     g.foe_levels.insert(id, level);
+    g.foe_toughness.insert(id, toughness);
+    // Effects gate on the rank (`IfToughness`).
+    if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+        u.toughness = toughness.clamp(0, 255) as u8;
+    }
     g.log.push(format!(
         "spawned {} ({:?}, level {level}, {} health, {} abilities)",
         foe_label(&record),
@@ -2387,6 +2812,7 @@ pub(crate) fn arm_area_enemies(
     mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
     mut audio: ResMut<Assets<AudioSource>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut index: ResMut<crate::QuestIndex>,
 ) {
     let Some(pending) = pending.as_deref_mut() else {
         return;
@@ -2407,10 +2833,8 @@ pub(crate) fn arm_area_enemies(
         install,
     };
     let loadout = game.menu.gameplay.loadout;
-    let empire_player = swtor_world::arsenal::class_kit(
-        input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0,
-    )
-    .is_empire();
+    let empire_player =
+        empire_player(input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0);
 
     const MAX_PER_FRAME: usize = 16;
     const BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
@@ -2420,13 +2844,16 @@ pub(crate) fn arm_area_enemies(
     while let Some((entity, spawner)) = pending.queue.pop() {
         processed += 1;
         if let Ok(record) = swtor_world::encounter::posted_record(&source, &spawner) {
+            // Every placed NPC's nameplate colour, fighter or not.
+            let attitude = record_attitude(&armory, install, &record, empire_player);
+            game.npc_attitudes.insert(spawner.fqn.clone(), attitude);
             let cache_key = (record.clone(), empire_player);
             let cached = armory
                 .area_enemies
                 .lock()
                 .ok()
                 .and_then(|map| map.get(&cache_key).cloned());
-            let spec = match cached {
+            let mut spec = match cached {
                 Some(entry) => entry,
                 None => {
                     let built = build_area_enemy_spec(
@@ -2435,6 +2862,7 @@ pub(crate) fn arm_area_enemies(
                         &armory,
                         &record,
                         empire_player,
+                        false,
                         banks.as_deref(),
                         &mut audio,
                         &mut sounds,
@@ -2445,6 +2873,46 @@ pub(crate) fn arm_area_enemies(
                     built
                 }
             };
+            // An NPC a mission's task has the player defeat is a foe, even
+            // one whose faction is friendly: Dark Temptations' pilgrims
+            // turn on the player once their step shows the ambush. Phasing
+            // keeps it out of the fight until then.
+            let forced = pending.forced.remove(&entity);
+            if spec.is_none() && !forced && !mission_foe(&mut index, &spawner) {
+                // A target only by its NPC record, or one whose task hasn't
+                // come up: peaceful (talkable) until it does.
+                let names = [
+                    spawner.fqn.clone(),
+                    spawner
+                        .encounter
+                        .as_ref()
+                        .map_or_else(String::new, |e| e.fqn.clone()),
+                    record.clone(),
+                ];
+                if let Some(missions) = index.missions()
+                    && names
+                        .iter()
+                        .any(|n| !n.is_empty() && !missions.kills(n).is_empty())
+                {
+                    pending.dormant.push((entity, spawner.clone(), names));
+                }
+            }
+            if spec.is_none() && (forced || mission_foe(&mut index, &spawner)) {
+                spec = build_area_enemy_spec(
+                    install,
+                    &source,
+                    &armory,
+                    &record,
+                    empire_player,
+                    true,
+                    banks.as_deref(),
+                    &mut audio,
+                    &mut sounds,
+                );
+                if spec.is_some() {
+                    info!("foes: {} fights as a mission's target", spawner.fqn);
+                }
+            }
             if let Some(spec) = spec {
                 let g = &mut *game;
                 add_kit(&mut g.world, &spec.fight.kit);
@@ -2452,10 +2920,12 @@ pub(crate) fn arm_area_enemies(
                 let at = Vec3::from(spawner.position);
                 let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
                 let mut unit = sim::Unit::new(id, spec.fight.max_hp, sim_at, true);
+                unit.own_damage = own_damage(&spec.fight.kit);
                 if let Some(row) = armory.tables.shield.first() {
                     unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
                     unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
                 }
+                unit.stats.armour = spec.fight.armour;
                 unit.speed = 12;
                 let aggro_group = pending.group_for(spawner.encounter_instance);
                 let mut brain = sim::ai::Brain::swtor(
@@ -2467,10 +2937,20 @@ pub(crate) fn arm_area_enemies(
                 );
                 brain.chances = spec.fight.kit.chances.clone();
                 brain.thresholds = spec.fight.kit.thresholds.clone();
-                if let Some(enc) = &spawner.encounter
-                    && let Some(delay_ms) = cached_encounter_pull_delay(&armory, install, &enc.fqn)
-                {
-                    brain.pull_delay_ms = delay_ms;
+                // Turned on the player by its task (the conversation that
+                // came before is over): it fights at once.
+                if forced {
+                    brain.add_threat(crate::PLAYER, 1);
+                    info!("foes: {} turns on the player", spawner.fqn);
+                }
+                // Without an encounter there is nothing that says it respawns.
+                let mut respawns = false;
+                if let Some(enc) = &spawner.encounter {
+                    let (delay, world_mob) = cached_encounter(&armory, install, &enc.fqn);
+                    if let Some(delay_ms) = delay {
+                        brain.pull_delay_ms = delay_ms;
+                    }
+                    respawns = world_mob;
                 }
                 unit.brain = Some(brain);
                 g.world.units.push(unit);
@@ -2487,6 +2967,19 @@ pub(crate) fn arm_area_enemies(
                 g.foe_records.insert(id, record.clone());
                 g.foe_names.insert(id, foe_label(&record));
                 g.foe_levels.insert(id, spec.fight.level);
+                g.foe_toughness.insert(id, spec.fight.toughness);
+                // Effects gate on the rank (`IfToughness`).
+                if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+                    u.toughness = spec.fight.toughness.clamp(0, 255) as u8;
+                }
+                g.foe_respawns.insert(id, respawns);
+                g.foe_spawners.insert(
+                    id,
+                    (
+                        spawner.fqn.clone(),
+                        spawner.encounter.as_ref().map(|e| e.fqn.clone()),
+                    ),
+                );
                 let colour = Color::srgb(0.25, 0.45, 0.85);
                 let paint = materials.add(StandardMaterial {
                     base_color: colour,
@@ -2514,6 +3007,61 @@ pub(crate) fn arm_area_enemies(
     }
 }
 
+/// Arms the peaceful mission targets ([`PendingAreaEnemies::dormant`])
+/// whose task has come up: the game's encounter scripts turn them on the
+/// player when the step that has them defeated starts (Callef once his
+/// conversation moves "Attack of the Flesh Raiders" to "Defeat Callef").
+/// Looked at again whenever the log changes.
+pub(crate) fn wake_mission_targets(
+    game: Res<Game>,
+    mut pending: Option<ResMut<PendingAreaEnemies>>,
+    mut index: ResMut<crate::QuestIndex>,
+    mut last: Local<Option<(sim::quests::Log, usize)>>,
+) {
+    let Some(pending) = pending.as_deref_mut() else {
+        return;
+    };
+    if pending.dormant.is_empty()
+        || game.talk.is_some()
+        || last
+            .as_ref()
+            .is_some_and(|(l, n)| *l == game.world.quests && *n == pending.dormant.len())
+    {
+        return;
+    }
+    let Some(missions) = index.loaded() else {
+        return;
+    };
+    let log = &game.world.quests;
+    let (wake, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.dormant)
+        .into_iter()
+        .partition(|(_, _, names)| {
+            names
+                .iter()
+                .any(|n| !n.is_empty() && missions.current_kill_target(log, n))
+        });
+    pending.dormant = keep;
+    *last = Some((game.world.quests.clone(), pending.dormant.len()));
+    for (entity, spawner, _) in wake {
+        info!("foes: {} is now a mission's target", spawner.fqn);
+        pending.forced.insert(entity);
+        pending.queue.push((entity, spawner));
+    }
+}
+
+/// Whether a mission's kill task names this spawner, or the encounter it
+/// belongs to.
+fn mission_foe(index: &mut crate::QuestIndex, spawner: &viewer::model::Spawner) -> bool {
+    let Some(missions) = index.missions() else {
+        return false;
+    };
+    !missions.kills(&spawner.fqn).is_empty()
+        || spawner
+            .encounter
+            .as_ref()
+            .is_some_and(|e| !missions.kills(&e.fqn).is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_area_enemy_spec(
     install: &tor_vfs::Install,
@@ -2521,16 +3069,23 @@ fn build_area_enemy_spec(
     armory: &Armory,
     record: &str,
     empire_player: bool,
+    mission_target: bool,
     banks: Option<&viewer_music::sfx::SfxBanks>,
     audio: &mut Assets<AudioSource>,
     sounds: &mut viewer_music::sfx::AbilitySounds,
 ) -> Option<std::sync::Arc<AreaEnemySpec>> {
     let fields = armory.catalog.fields_by_name(install, record).ok()?;
     let npc = fmt_swtor::gom::known::Npc::from_fields(&fields);
-    let faction_id = npc.faction?;
-    if !armory.factions.is_hostile_to(faction_id, empire_player) {
-        return None;
+    if !mission_target {
+        let faction_id = npc.faction?;
+        if !armory.factions.is_hostile_to(faction_id, empire_player) {
+            return None;
+        }
     }
+    debug!(
+        "foes: {record} is hostile to the {}",
+        if empire_player { "Empire" } else { "Republic" }
+    );
     let fight = swtor_world::arsenal::npc_fight(
         source,
         &armory.tables,
@@ -2541,6 +3096,7 @@ fn build_area_enemy_spec(
     if fight.kit.bar.is_empty() {
         return None;
     }
+    register_aura_texts(install, &fight.kit.aura_texts);
     let english = swtor_world::abilities::english_names(install, &fight.kit.name_refs);
     for (def, name) in &fight.kit.abilities {
         let label = english
@@ -2572,25 +3128,60 @@ fn build_area_enemy_spec(
     }))
 }
 
-fn cached_encounter_pull_delay(
+/// An NPC record's attitude to the player's side, as its nameplate shows
+/// it: (hostile, aggressive). A hostile record that only fights back when
+/// attacked is named in yellow, an aggressive one in red, any other in green.
+fn record_attitude(
+    armory: &Armory,
+    install: &tor_vfs::Install,
+    record: &str,
+    empire_player: bool,
+) -> (bool, bool) {
+    let key = (record.to_string(), empire_player);
+    if let Ok(cache) = armory.attitudes.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return *cached;
+    }
+    let attitude = armory
+        .catalog
+        .fields_by_name(install, record)
+        .ok()
+        .map(|fields| fmt_swtor::gom::known::Npc::from_fields(&fields))
+        .map_or((false, false), |npc| {
+            let hostile = npc
+                .faction
+                .is_some_and(|f| armory.factions.is_hostile_to(f, empire_player));
+            (hostile, hostile && area_enemy_aggro_cm(&npc) > 0)
+        });
+    if let Ok(mut cache) = armory.attitudes.lock() {
+        cache.insert(key, attitude);
+    }
+    attitude
+}
+
+/// An encounter's pull delay in milliseconds, and whether it is a world mob
+/// encounter whose units respawn.
+fn cached_encounter(
     armory: &Armory,
     install: &tor_vfs::Install,
     encounter_fqn: &str,
-) -> Option<u64> {
+) -> (Option<u64>, bool) {
     if let Ok(cache) = armory.encounter_delays.lock()
         && let Some(cached) = cache.get(encounter_fqn)
     {
         return *cached;
     }
-    let delay = armory
+    let facts = armory
         .catalog
         .fields_by_name(install, encounter_fqn)
         .ok()
-        .and_then(|fields| fmt_swtor::gom::known::Encounter::from_fields(&fields).pull_delay_ms());
+        .map(|fields| fmt_swtor::gom::known::Encounter::from_fields(&fields))
+        .map_or((None, false), |e| (e.pull_delay_ms(), e.world_mob));
     if let Ok(mut cache) = armory.encounter_delays.lock() {
-        cache.insert(encounter_fqn.to_string(), delay);
+        cache.insert(encounter_fqn.to_string(), facts);
     }
-    delay
+    facts
 }
 
 /// The sound events an ability's scripts can play through their sound
@@ -2678,6 +3269,18 @@ pub(crate) fn network_action_clips(action: &str) -> Vec<String> {
 }
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
+/// A unit's own damage for each ability of its kit, read at its level and
+/// rank. Abilities are registered once by id, and several enemies share one
+/// (the generic NPC melee attack), so each keeps its own amounts.
+pub(crate) fn own_damage(
+    kit: &swtor_world::arsenal::Kit,
+) -> Vec<(play::AbilityId, swtor_prep::combat::Centi)> {
+    kit.abilities
+        .iter()
+        .map(|(def, _)| (def.id, def.damage))
+        .collect()
+}
+
 pub(crate) fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     if let Ok(mut icons) = ABILITY_ICONS.lock() {
         icons
@@ -2720,10 +3323,14 @@ pub(crate) fn arm_player(
     install: &tor_vfs::Install,
     loadout: usize,
     discipline: &str,
+    level: Option<u8>,
 ) {
     let loadouts = &input::options::LOADOUTS;
     let class = kit_of(loadouts[loadout.min(loadouts.len() - 1)].0, discipline);
-    let Some(kit) = armory.player_kit(install, class, discipline) else {
+    // In an area or story the character fights at their own level; the
+    // practice arena keeps its own.
+    let level = level.unwrap_or(armory.practice.level);
+    let Some(kit) = armory.player_kit(install, class, discipline, level) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
@@ -2742,10 +3349,32 @@ pub(crate) fn arm_player(
     if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
         *i = kit.interrupt;
     }
+    // The passives the character has at this level, for good: the last
+    // kit's come off first.
+    let old: Vec<AbilityId> = g
+        .world
+        .auras_on(PLAYER)
+        .filter(|a| a.def.permanent())
+        .map(|a| a.def.id)
+        .collect();
+    for id in old {
+        g.world.remove_aura(PLAYER, id);
+    }
+    for passive in &kit.passives {
+        g.world.apply_aura(PLAYER, PLAYER, passive);
+    }
+    if let Ok(mut p) = crate::hud_bridge::PROC_ABILITIES.lock() {
+        *p = swtor_world::auras::proc_abilities(&kit);
+    }
     g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
-        me.max_hp = armory.practice.player_health * 100;
+        me.max_hp = swtor_world::arsenal::player_health(
+            &armory.tables,
+            &armory.keys,
+            &armory.practice,
+            level,
+        ) * 100;
         me.hp = me.max_hp;
         // A Knight's Focus starts empty and is built by attacks, up to 12.
         // A Trooper's energy starts full at 100 and comes back faster the
@@ -2760,6 +3389,11 @@ pub(crate) fn arm_player(
                 swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
             }
         };
+        // Focus and Rage drain away out of combat; the other pools refill.
+        me.out_of_combat_drain = match class.resource {
+            swtor_world::arsenal::Resource::Focus => sim::tuning::OUT_OF_COMBAT_FOCUS_DRAIN,
+            _ => 0,
+        };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
         .abilities
@@ -2769,8 +3403,8 @@ pub(crate) fn arm_player(
         .filter(|(d, _)| {
             kit.bar.contains(&d.id)
                 && Some(d.id) != kit.basic
-                && d.interrupts == 0
-                && d.guard.is_none()
+                && Some(d.id) != kit.interrupt
+                && !d.defensive()
                 && d.regen == 0
                 && !(d.damage == 0 && d.builds > 0 && d.range == 0)
         })
@@ -2787,12 +3421,42 @@ pub(crate) fn arm_player(
         Ok(rotation) => g.rotation = rotation,
         Err(error) => g.log.push(format!("abilities: rotation: {error:?}")),
     }
+    g.stats_level = level;
     g.log.push(format!(
-        "loadout: {} {}, {} abilities on the bar",
+        "loadout: {} {}, {} abilities on the bar, level {level}",
         swtor_world::arsenal::display_name(class.class),
         swtor_world::arsenal::display_name(discipline),
         g.bar.len()
     ));
+}
+
+/// In an area or story, keeps the player's combat numbers at the
+/// character's level: once the area is in play, and again at each level
+/// gained, the kit and health are set for the new level. A level gained
+/// heals fully, as in SWTOR.
+pub(crate) fn follow_player_level(
+    mut game: ResMut<Game>,
+    armory: Option<Res<Armory>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    area: Option<Res<viewer::AreaPlay>>,
+) {
+    if area.is_none() || game.stats_level == 0 || game.stats_level == game.player_level {
+        return;
+    }
+    let (Some(armory), Some(install)) = (armory.as_deref(), shared_install.as_deref()) else {
+        return;
+    };
+    let loadout = game.menu.gameplay.loadout;
+    let discipline = game.menu.gameplay.discipline_key().to_string();
+    let level = game.player_level;
+    arm_player(
+        &mut game,
+        armory,
+        &install.0,
+        loadout,
+        &discipline,
+        Some(level),
+    );
 }
 
 /// Gives each practice foe a record to fight as, melee foes a melee record
@@ -2834,6 +3498,8 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
             let group = u.brain.as_ref().and_then(|b| b.aggro_group);
             u.max_hp = health;
             u.hp = health;
+            u.stats.armour = fight.armour;
+            u.own_damage = own_damage(kit);
             let mut brain = sim::ai::Brain::swtor(
                 home,
                 kit.bar.clone(),
@@ -2847,6 +3513,11 @@ pub(crate) fn arm_foes(g: &mut Game, armory: &Armory) {
         }
         g.foe_records.insert(id, record.to_string());
         g.foe_levels.insert(id, fight.level);
+        g.foe_toughness.insert(id, fight.toughness);
+        // Effects gate on the rank (`IfToughness`).
+        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+            u.toughness = fight.toughness.clamp(0, 255) as u8;
+        }
     }
 }
 
@@ -2866,6 +3537,7 @@ pub(crate) fn swap_loadout(
     mut players: Option<ResMut<TestPlayers>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
     area: Option<Res<AreaMaterials>>,
+    area_play: Option<Res<viewer::AreaPlay>>,
     bodies: Query<(Entity, &Body)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -2886,7 +3558,8 @@ pub(crate) fn swap_loadout(
     };
     let install: &tor_vfs::Install = &shared.0;
     let before = game.player_weapons.clone();
-    arm_player(&mut game, &armory, install, index, discipline);
+    let level = area_play.is_some().then_some(game.player_level);
+    arm_player(&mut game, &armory, install, index, discipline, level);
     // The kit's sounds are read when it is armed. At startup only the kit in
     // hand and the foes' were read, so a class this run has not played yet
     // pays for its own sound files here rather than every class paying at the
@@ -2897,7 +3570,7 @@ pub(crate) fn swap_loadout(
             input::options::LOADOUTS[index.min(input::options::LOADOUTS.len() - 1)].0,
             discipline,
         );
-        if let Some(kit) = armory.player_kit(install, class, discipline) {
+        if let Some(kit) = armory.player_kit(install, class, discipline, game.stats_level.max(1)) {
             let source = swtor_world::catalog::InstallSource {
                 catalog: &armory.catalog,
                 install,

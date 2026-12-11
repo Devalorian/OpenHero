@@ -17,7 +17,7 @@
 //! walk on is [verify] on the ship.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use fmt_swtor::gr2;
 use fmt_swtor::math::{Quat, V3};
@@ -753,7 +753,7 @@ impl Collision {
         let mut unique: Vec<&gr2::Model> = Vec::new();
         let mut index_of: HashMap<*const gr2::Model, usize> = HashMap::default();
         for p in placed {
-            let ptr = Rc::as_ptr(&p.model);
+            let ptr = Arc::as_ptr(&p.model);
             index_of.entry(ptr).or_insert_with(|| {
                 let idx = unique.len();
                 unique.push(&*p.model);
@@ -773,10 +773,12 @@ impl Collision {
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mut slots: Vec<Option<Option<ModelBvh>>> = (0..n).map(|_| None).collect();
+            let prio = tor_vfs::priority::Inherit::here();
             let per_worker = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(scope.spawn(|| {
+                        tor_vfs::priority::inherit(prio);
                         let mut out = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -811,7 +813,7 @@ impl Collision {
         let mut instances = Vec::with_capacity(placed.len());
         let mut total_instance_tris = 0usize;
         for p in placed {
-            let orig_idx = index_of[&Rc::as_ptr(&p.model)];
+            let orig_idx = index_of[&Arc::as_ptr(&p.model)];
             let Some(model_idx) = compacted_idx[orig_idx] else {
                 continue;
             };
@@ -1113,6 +1115,41 @@ impl Collision {
         best
     }
 
+    /// Whether geometry that stops the camera, or the ground, lies between
+    /// `from` and `to`: what decides that one point can see another, as a
+    /// nameplate over a character behind a wall cannot be seen.
+    pub fn segment_blocked(&self, from: V3, to: V3) -> bool {
+        let span = to - from;
+        let length = span.length();
+        if length < 1e-4 {
+            return false;
+        }
+        let dir = span * (1.0 / length);
+        // A box a piece, so a long line does not gather the whole area.
+        const PIECE: f32 = 2.0;
+        let pieces = (length / PIECE).ceil().max(1.0) as usize;
+        for i in 0..pieces {
+            let t0 = i as f32 * PIECE;
+            let t1 = ((i + 1) as f32 * PIECE).min(length);
+            let (p0, p1) = (from + dir * t0, from + dir * t1);
+            let query = Aabb3::from_min_max(
+                V3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z)),
+                V3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z)),
+            );
+            let clear = self.visit_solids_filtered(&query, true, &mut |s| {
+                ray_triangle(from, dir, &s.tri).is_none_or(|t| t <= t0 || t > t1)
+            });
+            if !clear {
+                return true;
+            }
+            let mid = from + dir * ((t0 + t1) * 0.5);
+            if self.terrain_height_at(mid).is_some_and(|(y, _)| mid.y < y) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Where a camera looking along `forward` can stand: the boom from
     /// `focus` backwards, pulled in to the first geometry in its way. With
     /// no room left it stands in the character's head instead.
@@ -1121,11 +1158,19 @@ impl Collision {
         let stride = (radius * 0.5).max(0.05);
         let mut free = wanted;
         let mut t = 0.0;
+        // A heightfield is one skin over the ground. A character inside a
+        // cave or under an overhang the terrain covers stands below it, and
+        // the boom there is stopped by the cave's own walls: the terrain
+        // above must not stop it, or every such view is first person.
+        let focus_under_terrain = self
+            .terrain_height_at(focus)
+            .is_some_and(|(y, _)| focus.y < y - UNDER_TERRAIN);
         while t <= wanted {
             let probe = focus + back * t;
-            let hit_terrain = self
-                .terrain_height_at(probe)
-                .is_some_and(|(y, _)| probe.y < y + radius);
+            let hit_terrain = !focus_under_terrain
+                && self
+                    .terrain_height_at(probe)
+                    .is_some_and(|(y, _)| probe.y < y + radius);
             if hit_terrain || self.sphere_blocked(probe, radius) {
                 free = (t - stride).max(0.0);
                 break;
@@ -1626,6 +1671,31 @@ pub const CAMERA_COLLISION_RADIUS: f32 = 0.1;
 /// Camera forward pullback margin from hit geometry in metres (`0.05` world units).
 pub const CAMERA_PULLBACK_MARGIN: f32 = 0.5;
 
+/// Where a ray from `origin` along unit `dir` meets `tri`, as a distance
+/// along it (Möller–Trumbore); either face counts.
+fn ray_triangle(origin: V3, dir: V3, tri: &Triangle) -> Option<f32> {
+    let e1 = tri.b - tri.a;
+    let e2 = tri.c - tri.a;
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = origin - tri.a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t > 0.0).then_some(t)
+}
+
 /// Where the camera ended up, and whether it is first person.
 #[derive(Debug, Clone, Copy)]
 pub struct Shot {
@@ -1636,6 +1706,10 @@ pub struct Shot {
 
 /// How close the camera has to be before it moves into the character's head.
 pub const FIRST_PERSON: f32 = 0.7;
+
+/// How far below the terrain's surface a camera focus must be to count as
+/// under it (inside a cave), in metres.
+const UNDER_TERRAIN: f32 = 0.5;
 
 /// Clearance under the feet still counted as standing on the floor.
 const LIP: f32 = 0.01;
@@ -1755,6 +1829,24 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_wall_between_two_points_blocks_the_line_and_nothing_else_does() {
+        // A wall 3 m high across z = 5, the floor at 0.
+        let mut tris = floor(0.0, 20.0);
+        tris.extend(wall(5.0, 0.0, 3.0, 4.0));
+        let c = Collision::from_triangles(tris);
+        let eye = V3::new(0.0, 2.0, 0.0);
+        // Through the wall, from either side.
+        assert!(c.segment_blocked(eye, V3::new(0.0, 2.0, 12.0)));
+        assert!(c.segment_blocked(V3::new(0.0, 2.0, 12.0), eye));
+        // Over it, beside it, short of it.
+        assert!(!c.segment_blocked(eye, V3::new(0.0, 6.0, 12.0)));
+        assert!(!c.segment_blocked(eye, V3::new(14.0, 2.0, 12.0)));
+        assert!(!c.segment_blocked(eye, V3::new(0.0, 2.0, 4.5)));
+        // Into the floor.
+        assert!(c.segment_blocked(eye, V3::new(0.0, -1.0, 3.0)));
+    }
+
     /// A raised block: its top at `top`, its near face at `front` and its
     /// far side at `back` (both in z).
     fn block(top: f32, front: f32, back: f32, half: f32) -> Vec<Triangle> {
@@ -1824,7 +1916,7 @@ mod tests {
 
     #[test]
     fn an_areas_models_are_read_once_and_placed_where_the_area_puts_them() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = |x: f32| Placed {
             room: "main".into(),
             path: "floor.gr2".into(),
@@ -2273,7 +2365,7 @@ mod tests {
 
     #[test]
     fn two_level_bvh_toggles_instance_active_without_rebuild() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = Placed {
             room: "corridor".into(),
             path: "door.gr2".into(),
@@ -2411,7 +2503,7 @@ mod tests {
 
     #[test]
     fn ignore_camera_collision_flag_lets_camera_boom_pass_through() {
-        let model = Rc::new(floor_model());
+        let model = Arc::new(floor_model());
         let placed = Placed {
             room: "corridor".into(),
             path: "banner.gr2".into(),
@@ -2443,5 +2535,59 @@ mod tests {
             (clear.eye.z - 6.0).abs() < 0.05,
             "ignored banner lets boom extend: {clear:?}"
         );
+    }
+
+    #[test]
+    fn camera_boom_in_a_cave_under_the_terrain_is_not_first_person() {
+        use fmt_swtor::hms::{Sample, Tile};
+        let mut samples = Vec::new();
+        for j in 0..4u16 {
+            for i in 0..4u16 {
+                samples.push(Sample {
+                    i,
+                    j,
+                    height: 0.5,
+                    tangent: [1.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                });
+            }
+        }
+        let placed = crate::terrain::PlacedTile {
+            room: "outdoor".into(),
+            instance: 1,
+            asset: r"\engine\heightmap.hms".into(),
+            position: [0.0, 0.0, 0.0],
+            turn: Quat::IDENTITY,
+            scale: [1.0, 1.0, 1.0],
+            tile: Tile {
+                samples,
+                triangles: vec![],
+                lod_triangles: vec![],
+                layers: 1,
+                lowest: 0.5,
+                unknown: 0,
+                field: None,
+            },
+        };
+        let mut world = Collision::default();
+        // The terrain is 5 m up (covering -4..2 m); the cave's floor is at 0.
+        world.add_terrain_tiles(&[placed]);
+        world.add_triangles(floor(0.0, 10.0));
+        let under = world.camera(
+            V3::new(-1.0, 1.7, -1.0),
+            V3::new(0.0, 0.0, 1.0),
+            2.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(!under.first_person, "terrain above a cave is no wall: {under:?}");
+        assert!((under.eye.z + 3.0).abs() < 0.3, "the boom is whole: {under:?}");
+        // Above the terrain, with a hill behind, it still stops at the ground.
+        let above = world.camera(
+            V3::new(-1.0, 6.7, -1.0),
+            V3::new(0.0, 0.6, 0.8),
+            4.0,
+            CAMERA_COLLISION_RADIUS,
+        );
+        assert!(above.eye.y > 4.9, "terrain stops a camera above it: {above:?}");
     }
 }

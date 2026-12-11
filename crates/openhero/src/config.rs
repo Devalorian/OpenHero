@@ -58,6 +58,11 @@ pub(crate) fn apply_defaults() {
     match swtor_world::preset::Preset::read(&path) {
         Ok(defaults) => {
             let filled = defaults.fill_environment();
+            // A quest step from the defaults only starts missions the log
+            // lacks; conversations tell it from one asked for by hand.
+            if filled.iter().any(|(var, _)| *var == "OPENHERO_QUEST_STEP") {
+                viewer::run_env::set(viewer::run_env::QUEST_STEP_FROM_DEFAULTS, "1");
+            }
             eprintln!(
                 "defaults: {} ({} setting(s) filled)",
                 path.display(),
@@ -577,6 +582,11 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         facing: 0.0,
         sprinting: false,
         walking: false,
+        holster: false,
+        sit: false,
+        talk_left: false,
+        talk_tail: Vec::new(),
+        escape: false,
         autorun: false,
         focus_target: None,
         camera_height: play::camera::HeightSmoother::default(),
@@ -593,8 +603,13 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         caption: String::new(),
         talk: None,
         respawn: vec![],
+        alignment_flash: vec![],
         defeat: None,
+        revive_choice: None,
+        holocall: None,
+        holocall_caller: None,
         return_to,
+        med_centers: vec![],
         orbit: false,
         mouse_steer: false,
         mouse_run: false,
@@ -602,13 +617,30 @@ pub(crate) fn new_game(scripted: bool) -> Game {
         body_yaw: 0.0,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
+        overlay_requests: Vec::new(),
+        overlay_preload: Vec::new(),
         foe_records: std::collections::HashMap::new(),
+        foe_respawns: std::collections::HashMap::new(),
+        foe_spawners: std::collections::HashMap::new(),
+        npc_attitudes: std::collections::HashMap::new(),
+        phased_units: vec![],
+        foe_died_at: std::collections::HashMap::new(),
+        player_level: 1,
+        player_xp: 0,
+        player_xp_needed: 0,
+        progress_toon: None,
+        used_object: None,
+        destroyed_objects: Default::default(),
+        destroyed_spots: vec![],
+        stats_level: 0,
         foe_levels: std::collections::HashMap::new(),
+        foe_toughness: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
         bar_keys: Vec::new(),
         hud_pointer: false,
         hud_clicks: Vec::new(),
+        hud_cancel_effects: Vec::new(),
         basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,

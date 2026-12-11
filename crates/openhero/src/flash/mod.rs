@@ -11,14 +11,20 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
+mod alignment;
 mod bevy_char_sheet;
+mod char_stats;
 mod commands;
+mod death_window;
+mod discipline;
 mod docks;
 mod flytext_ui;
-mod input;
+mod holocom;
+pub(crate) mod input;
 mod inventory_ui;
 #[cfg(test)]
 mod live_trace_tests;
+mod map_markers;
 mod maps;
 mod menubar_ui;
 mod panel_data;
@@ -58,6 +64,10 @@ pub struct Unit {
     /// SWTOR `HSLEnums` resource bar style (1 = Force, 2 = Energy, 3 = Focus).
     pub resource_style: f64,
     pub npc: bool,
+    /// Its rank as the portrait's border shows it (`setCharacterToughness`,
+    /// `cbtToughness_*`: 1 none, 3 standard, 4 strong, 5 elite, 7 player,
+    /// 8 companion, higher for champions and bosses).
+    pub toughness: f64,
     /// The line under the name: a class, or a kind of enemy.
     pub class: String,
     /// Metres from the player; only a target has one.
@@ -84,6 +94,7 @@ impl Unit {
         self.max_resource = other.max_resource;
         self.resource_style = other.resource_style;
         self.npc = other.npc;
+        self.toughness = other.toughness;
         self.class.clone_from(&other.class);
         self.distance = other.distance;
         self.cast_end_outcome = other.cast_end_outcome;
@@ -106,7 +117,10 @@ pub struct EffectSlot {
     pub description: std::sync::Arc<str>,
     pub icon: std::sync::Arc<str>,
     pub positive: bool,
-    pub stacks: u32,
+    /// The number on its icon (`IconButtonIdEffect`'s charges): its charges,
+    /// or its stacks when it can hold more than one; 0 shows none, as a
+    /// single-stack buff in SWTOR's tray carries no number.
+    pub quantity: u32,
     /// When the effect expires, in sim ms.
     pub ends: i64,
     /// Total duration of the effect, in ms.
@@ -158,6 +172,9 @@ pub struct Feed {
     /// The player's global cooldown while it runs: (ends at, whole length),
     /// in sim ms.
     pub gcd: Option<(i64, i64)>,
+    /// The player's procs lighting bar slots: (the aura's effect number, the
+    /// ability's number on the HUD), for `setEffectProcVisualsActive`.
+    pub procs: Vec<(u32, u32)>,
     /// The sim's time this frame, in ms. It turns the times above into
     /// wall-clock ends. It never makes two feeds differ, so a feed that only
     /// moved on in time is not sent again.
@@ -191,6 +208,7 @@ impl Feed {
         self.keys.clone_from(&other.keys);
         self.cooldowns.clone_from(&other.cooldowns);
         self.gcd = other.gcd;
+        self.procs.clone_from(&other.procs);
         self.clock = other.clock;
     }
 }
@@ -277,7 +295,7 @@ pub(crate) struct Overlay {
     /// When the HUD's cost was last written to the log.
     pub(super) logged: Option<std::time::Instant>,
     /// The cursor's last position sent to the HUD, in HUD pixels.
-    pub(super) cursor: Option<(f64, f64)>,
+    pub(crate) cursor: Option<(f64, f64)>,
     /// A mouse button went down on the HUD and is still held, so the HUD
     /// keeps the mouse until it comes up, as when dragging.
     pub(super) held: bool,
@@ -307,16 +325,28 @@ pub(crate) struct Overlay {
     pub(super) last_missions_hash: Option<u64>,
     /// Zero-alloc scalar key for `CharacterSheetInfo` formatting.
     pub(super) last_char_sheet_key: Option<(u32, String, String, i64, i64, i64, i64, i64, i64)>,
+    /// The origin last given as `getsOriginClassName` outside character select.
+    pub(super) last_origin_answer: Option<String>,
+    /// The name last given as `getsPlayerName` outside character select.
+    pub(super) last_name_answer: Option<String>,
+    /// The light and dark points last given to the sheet's alignment ring.
+    pub(super) last_alignment: Option<(i64, i64)>,
+    /// The discipline (`dis.<advanced>.<key>`) last given as
+    /// `getsActiveDisciplineInfo`.
+    pub(super) last_discipline: Option<(&'static str, &'static str)>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     pub(super) drag_source: Option<(u32, u32)>,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.
     pub(super) untracked_quests: std::collections::HashSet<u32>,
-    /// Accumulated player XP from defeated enemies.
+    /// The character's experience, level and bar size as last sent (the
+    /// game's `Game::player_xp` and friends, the played character's own).
     pub(super) player_xp: u32,
-    /// Player level derived from accumulated XP.
     pub(super) player_level: u32,
+    pub(super) player_xp_needed: u32,
     /// Last active missions pushed to `MissionTracker` / `LogWindow`.
     pub(super) last_missions: Vec<flash_hud::panels::MissionEntry>,
+    /// What the mission log has shown of each reward item, read once.
+    pub(super) reward_looks: panels_sync::RewardLooks,
     /// Last area metadata pushed to `HudWorldMap`.
     pub(crate) last_map_info: flash_hud::panels::MapInfo,
     /// Last integer player `(x, y)` sent to `setPlayerPosition`.
@@ -327,6 +357,13 @@ pub(crate) struct Overlay {
     pub(super) char_sheet_open: bool,
     pub(super) inventory_open: bool,
     pub(super) mission_log_open: bool,
+    /// SWTOR's revive window, shown while the player is defeated.
+    pub(super) death_window_open: bool,
+    /// The mission whose holocom call the player clicked (`cmdAnswerCall`),
+    /// opened on the next frame.
+    pub(super) answer_call: Option<usize>,
+    /// SWTOR's game options (the Escape menu: Quit Game, Logout, ...).
+    pub(super) game_options_open: bool,
     pub(super) abilities_open: bool,
     pub(super) map_open: bool,
     pub(super) layout_editor_open: bool,
@@ -351,8 +388,6 @@ pub(crate) struct Overlay {
     pub(super) last_codex_area: Option<String>,
     /// Last loadout index whose disciplines were pushed to `GameData`.
     pub(super) last_discipline_loadout: Option<usize>,
-    /// Parsed `mapnotes.not` POIs for the active area.
-    pub(super) area_map_notes: Vec<fmt_swtor::mapnotes::MapNote>,
     /// Quantized hash of last pushed map markers so stationary units do not spam Ruffle.
     pub(super) last_map_notes_hash: u64,
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
@@ -367,6 +402,15 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
+    /// The id of the map page the player is on (`minimap::Page::id`), and
+    /// whether it is a page inside another (an interior), once the area's
+    /// maps are read.
+    pub(crate) fn map_page_id(&self) -> Option<(u64, bool)> {
+        let maps = &self.area_map.as_ref()?.maps;
+        let page = maps.pages.get(self.map_page?)?;
+        Some((page.id(), page.has_parent))
+    }
+
     pub(crate) fn clear_missions_cache(&mut self) {
         self.untracked_quests.clear();
         self.last_missions_hash = None;
@@ -401,6 +445,7 @@ pub struct FlashHudPlugin;
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameUiFont>()
+            .init_resource::<render::GameUiFontBold>()
             .init_resource::<FontLibrarySwf>()
             .init_resource::<SharedRenderGpu>()
             .init_resource::<SharedHudGpuBridge>()
@@ -429,6 +474,14 @@ impl Plugin for FlashHudPlugin {
                     portraits::setup_portraits,
                 ),
             )
+            // Escape acts in the frame it is pressed, before the movie can
+            // report closing a window of its own on the same key.
+            .add_systems(
+                Update,
+                input::escape
+                    .after(crate::read_input)
+                    .run_if(resource_exists::<Overlay>),
+            )
             .add_systems(
                 PreUpdate,
                 (input::pointer, input::forward_keyboard)
@@ -441,7 +494,8 @@ impl Plugin for FlashHudPlugin {
                     render::resize,
                     sync::send,
                     panels_sync::sync_panels,
-                    sync::sync_nameplates,
+                    death_window::sync,
+                    holocom::sync,
                     portraits::update_portraits,
                     render::show,
                     docks::menubar_dock,
@@ -452,6 +506,15 @@ impl Plugin for FlashHudPlugin {
                 )
                     .chain()
                     .in_set(FlashSet),
+            )
+            // Nameplates are placed with this frame's camera, once its
+            // transforms are final, and shown in the same frame.
+            .add_systems(
+                PostUpdate,
+                (sync::sync_nameplates, render::show_nameplates)
+                    .chain()
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .run_if(resource_exists::<Overlay>),
             );
     }
 

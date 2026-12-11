@@ -788,7 +788,48 @@ pub(crate) fn light_focus(
         .and_then(|d| d.shot)
         .map(|s| Vec3::from(s.eye));
     let in_cutscene = cutscene.player_pose.is_some() || cutscene_shot_eye.is_some();
-    cinematic.active = in_cutscene && creating.is_none();
+    // The cutscene light rig at its defaults, with the scene's own lighting
+    // actions on top (`Set CSS Enabled`, `Adjust Auto Lighting`, `Enable
+    // Auto Lighting`). Directions are degrees relative to the camera, as the
+    // rig's own are.
+    {
+        let base = viewer_lighting::CinematicLighting::default();
+        let scene = cutscene.lighting;
+        let mut rig = viewer_lighting::CinematicLighting {
+            active: in_cutscene && creating.is_none(),
+            ..base
+        };
+        if let Some(([h, v], intensity)) = scene.auto_adjust {
+            rig.cine_light_horizontal_deg = h;
+            rig.cine_light_vertical_deg = v;
+            rig.directional_intensity = intensity;
+        }
+        if scene.auto_off {
+            rig.shadow_flags.force_use_directional_off = true;
+        }
+        if scene.css {
+            if let Some([h, v]) = scene.key_direction {
+                rig.key_horizontal_deg = h;
+                rig.key_vertical_deg = v;
+            }
+            if let Some(c) = scene.key_color {
+                rig.key_color = c;
+            }
+            if let Some([h, v]) = scene.ambient_direction {
+                rig.ambient_horizontal_deg = h;
+                rig.ambient_vertical_deg = v;
+            }
+            if let Some(c) = scene.ambient_color {
+                rig.ambient_color = c;
+            }
+            if let Some(i) = scene.environment_intensity {
+                rig.directional_intensity = i;
+            }
+        }
+        if *cinematic != rig {
+            *cinematic = rig;
+        }
+    }
     let player_pos = cutscene
         .player_pose
         .map(|pose| Vec3::from(pose.position))

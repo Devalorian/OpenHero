@@ -30,6 +30,11 @@ pub(crate) fn state(w: &World, u: &sim::Unit) -> State {
     }
 }
 
+/// The abilities a proc of the player's kit can light on the bar
+/// (`getsAbilityHasEffectProcVisuals`).
+pub(crate) static PROC_ABILITIES: std::sync::Mutex<Vec<AbilityId>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The player's interrupt, which the danger warning names.
 pub(crate) static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> =
     std::sync::Mutex::new(None);
@@ -85,6 +90,19 @@ pub(crate) fn short_name(name: &str) -> String {
         .to_string()
 }
 
+/// `cbtToughness_none`, `_player` and `_companion`, as the HUD's
+/// `HSLEnums` number them.
+const TOUGHNESS_NONE: f64 = 1.0;
+const TOUGHNESS_PLAYER: f64 = 7.0;
+const TOUGHNESS_COMPANION: f64 = 8.0;
+
+/// The number an aura's tray slot is given: its record, its caster and its
+/// wearer, so two players' copies of one debuff are told apart, and a
+/// right-click (`cmdRemoveEffect`) finds it again.
+pub(crate) fn aura_slot_id(aura: AbilityId, source: EntityId, wearer: EntityId) -> u32 {
+    (aura.0 as u32).max(1) ^ source.0.wrapping_mul(40_503) ^ wearer.0.wrapping_mul(2_654_435_761)
+}
+
 /// The player and the target, as SWTOR's own HUD shows them.
 #[cfg(feature = "flash_hud")]
 pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
@@ -119,12 +137,33 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                     description: text.description,
                     icon: text.icon,
                     positive,
-                    stacks: b.stacks,
+                    quantity: if b.stacks > 1 { b.stacks } else { 0 },
                     ends: b.ends as i64,
                     length,
                     caster_is_player: b.source == PLAYER.0,
                 });
             }
+        }
+        // The buffs and debuffs from the game's own effect records, with
+        // their names, icons, stacks and time left.
+        let aura_stun = w.auras_on(u.id).any(|a| a.def.stun);
+        // Passives (held for good) stay off the trays, as SWTOR's do.
+        for a in w
+            .auras_on(u.id)
+            .filter(|a| !a.def.hidden && !a.def.permanent())
+        {
+            let text = crate::armory::effect_text(a.def.id);
+            effects.push(flash::EffectSlot {
+                id: aura_slot_id(a.def.id, a.source, u.id),
+                name: text.name,
+                description: text.description,
+                icon: text.icon,
+                positive: a.def.positive,
+                quantity: a.quantity(),
+                ends: a.ends as i64,
+                length: a.def.duration as i64,
+                caster_is_player: a.source == PLAYER,
+            });
         }
         if let Some((guard, until)) = u.guarded
             && until > w.now
@@ -139,20 +178,20 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 .into(),
                 icon: "saberward".into(),
                 positive: true,
-                stacks: 1,
+                quantity: 0,
                 ends: until as i64,
                 length: guard.ms as i64,
                 caster_is_player: u.id == PLAYER,
             });
         }
-        if u.stunned_until > w.now {
+        if u.stunned_until > w.now && !aura_stun {
             effects.push(flash::EffectSlot {
                 id: 0x7000_0002 ^ u.id.0,
                 name: "Stunned".into(),
                 description: "Incapacitated and unable to act.".into(),
                 icon: "forcestasis".into(),
                 positive: false,
-                stacks: 1,
+                quantity: 0,
                 ends: u.stunned_until as i64,
                 length: 4000,
                 caster_is_player: u.id != PLAYER,
@@ -165,7 +204,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 description: "Off balance and unable to act briefly.".into(),
                 icon: "forcepush".into(),
                 positive: false,
-                stacks: 1,
+                quantity: 0,
                 ends: u.staggered_until as i64,
                 length: 1200,
                 caster_is_player: u.id != PLAYER,
@@ -180,8 +219,10 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             }
             _ => None,
         });
+        // The level the player's numbers are set for: the character's own
+        // in an area, the practice arena's there.
         let level = if u.id == PLAYER {
-            1
+            u32::from(g.stats_level.max(1))
         } else {
             g.foe_levels.get(&u.id).copied().map(u32::from).unwrap_or(1)
         };
@@ -199,6 +240,13 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 2.0
             },
             npc: u.id != PLAYER,
+            toughness: if u.id == PLAYER {
+                TOUGHNESS_PLAYER
+            } else if u.hostile {
+                g.foe_toughness.get(&u.id).copied().unwrap_or(3) as f64
+            } else {
+                TOUGHNESS_COMPANION
+            },
             // The line under the name. The player's is the advanced class of
             // the discipline chosen in the play settings, as the game shows it.
             // An ally has none yet, and a blank string leaves the line empty.
@@ -220,6 +268,20 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                     length: (a.ends - a.started) as i64,
                     channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
                 })
+            })
+            // Using an object fills the player's cast bar for its use time,
+            // as the object's interact ability does in SWTOR.
+            .or_else(|| {
+                let ch = g.interact_channel.filter(|_| u.id == PLAYER)?;
+                let item = g.interactables.iter().find(|i| i.id == ch.target_id)?;
+                Some(flash::Cast {
+                    ability: INTERACT_CAST_ID,
+                    name: title_case(&item.name),
+                    icon: String::new(),
+                    ends: ch.ends_ms as i64,
+                    length: (ch.ends_ms - ch.started_ms) as i64,
+                    channel: false,
+                })
             }),
             cast_end_outcome,
             effects,
@@ -233,7 +295,9 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
             let npc = g.npcs.get(idx)?;
             Some(flash::Unit {
                 sim_id: NPC_TARGET_ID_BASE + idx as u64,
-                name: npc.name.clone(),
+                // The name its nameplate shows, as SWTOR's target frame
+                // does; the spawner's own name only when the install has none.
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: 1,
                 hp: 100.0,
                 max_hp: 100.0,
@@ -241,6 +305,7 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                 max_resource: 0.0,
                 resource_style: 2.0,
                 npc: true,
+                toughness: TOUGHNESS_NONE,
                 class: String::new(),
                 distance: Some(f64::from(hud::distance(me.position, npc.position))),
                 cast: None,
@@ -470,7 +535,9 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
                             is_modal: false,
                             is_auto_cast: false,
                             on_equip: String::new(),
-                            has_effect_proc_visuals: false,
+                            has_effect_proc_visuals: PROC_ABILITIES
+                                .lock()
+                                .is_ok_and(|p| p.contains(&a)),
                         }),
                     }
                 })
@@ -512,6 +579,21 @@ pub(crate) fn flash_feed(g: &Game) -> flash::Feed {
         chat_lines,
         bar,
         keys: g.bar_keys.clone(),
+        procs: {
+            let mut procs: Vec<(u32, u32)> = w
+                .proc_glows(PLAYER)
+                .into_iter()
+                .map(|(aura, ability)| {
+                    (
+                        aura_slot_id(aura, PLAYER, PLAYER),
+                        (ability.0 as u32).max(1),
+                    )
+                })
+                .collect();
+            procs.sort_unstable();
+            procs.dedup();
+            procs
+        },
         cooldowns: g
             .bar
             .iter()
@@ -546,10 +628,7 @@ pub(crate) fn write_unit_name(
     use std::fmt::Write as _;
     out.clear();
     if u.id == PLAYER {
-        match crate::story::toon_name() {
-            Some(name) => out.push_str(&name),
-            None => out.push_str("You"),
-        }
+        out.push_str(&crate::story::player_name());
     } else if let Some(name) = foes.get(&u.id) {
         out.push_str(name);
     } else if u.hostile {
@@ -679,13 +758,10 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
     };
     m.hp_percent = percent(me.hp, me.max_hp);
     m.hp_text = format!("{}%", m.hp_percent);
-    m.defeat = g.defeat.map(|d| hud::Defeat {
+    m.defeat = g.defeat.map(|_| hud::Defeat {
         title: "Defeated".to_string(),
-        line: format!(
-            "You fell in the fight. The way back opens in {:.0} seconds.",
-            (d.remaining(w.now) as f32 / 1000.0).ceil()
-        ),
-        hint: "Space or Enter goes back now.".to_string(),
+        line: "You have been defeated. Choose where to revive.".to_string(),
+        hint: "Enter: Revive at Medical Center    H: Revive here".to_string(),
     });
     m.resource_percent = percent(me.resource.current, me.resource.max);
     m.resource_text = format!(
@@ -715,7 +791,7 @@ pub(crate) fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> h
         .or_else(|| {
             let npc = g.picked_npc.and_then(|i| g.npcs.get(i))?;
             Some(hud::Target {
-                name: npc.name.clone(),
+                name: npc.screen_name.clone().unwrap_or_else(|| npc.name.clone()),
                 level: None,
                 hp_percent: 100,
                 hp_text: "100%".into(),
@@ -956,4 +1032,23 @@ pub(crate) fn cursor(
     if c.visible != visible {
         c.visible = visible;
     }
+}
+
+/// The cast bar's ability number while the player uses an object (no
+/// ability of the kit's has it).
+const INTERACT_CAST_ID: u32 = 999_001;
+
+/// An object's spawner name as words (`remote control station` ->
+/// `Remote Control Station`).
+fn title_case(name: &str) -> String {
+    name.split_whitespace()
+        .filter(|w| *w != "dynamic")
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

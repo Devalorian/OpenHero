@@ -150,6 +150,7 @@ impl SoundBanks {
                 .map(|n| n.get().min(8))
                 .unwrap_or(4);
             let chunk_size = entries.len().div_ceil(workers).max(1);
+            let prio = tor_vfs::priority::Inherit::here();
             #[allow(clippy::type_complexity)]
             let parts: Vec<(HashMap<u32, Vec<u32>>, HashMap<u32, Node>)> =
                 std::thread::scope(|s| {
@@ -157,6 +158,7 @@ impl SoundBanks {
                     for chunk in entries.chunks(chunk_size) {
                         let bytes = &bytes;
                         handles.push(s.spawn(move || {
+                            tor_vfs::priority::inherit(prio);
                             let mut local = SoundBanks {
                                 events: HashMap::new(),
                                 nodes: HashMap::new(),

@@ -12,7 +12,7 @@ use super::*;
 pub fn step_fx(
     mut commands: Commands,
     time: Res<Time>,
-    cameras: Query<(&GlobalTransform, Option<&Camera>), With<Camera3d>>,
+    cameras: Query<(&GlobalTransform, Option<&Camera>, Has<viewer::MainCamera>), With<Camera3d>>,
     places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
     driven: Query<&crate::driven::Driven>,
     (
@@ -61,14 +61,13 @@ pub fn step_fx(
 ) {
     let dt = time.delta_secs();
     let wind_vec = area_wind.map(|w| w.0).unwrap_or(Vec3::ZERO);
-    let (cam_pos, cam_view_proj) = cameras
-        .iter()
-        .next()
-        .map(|(xf, cam)| {
-            let vp = cam.map(|c| c.clip_from_view() * xf.affine().inverse());
-            (Some(xf.translation()), vp)
-        })
-        .unwrap_or((None, None));
+    let (cam_pos, cam_view_proj) =
+        super::view_camera(cameras.iter().map(|(xf, cam, main)| ((xf, cam), main)))
+            .map(|(xf, cam)| {
+                let vp = cam.map(|c| c.clip_from_view() * xf.affine().inverse());
+                (Some(xf.translation()), vp)
+            })
+            .unwrap_or((None, None));
     trail_batches.begin_frame();
     lightning_batches.begin_frame();
     model_batches.begin_frame();

@@ -526,10 +526,7 @@ pub trait TDisplayObjectContainer<'gc>:
         for child in self.iter_render_list() {
             let depth = child.depth();
             if sliced && child.clip_depth() == 0 {
-                let shape = matches!(
-                    child,
-                    DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
-                );
+                let shape = is_drawing(child) || is_graphic_symbol(child);
                 if shape != (pass == Scale9Pass::Shapes) {
                     continue;
                 }
@@ -559,7 +556,24 @@ pub trait TDisplayObjectContainer<'gc>:
                 // Either a normal visible child, or a descendant of a mask object
                 // that we're drawing. The 'visible' flag is ignored for all descendants
                 // of a mask.
-                child.render(context);
+                let place = (sliced && pass == Scale9Pass::Children && child.clip_depth() == 0)
+                    .then(|| SCALE9_PLACE.with(|p| p.get()))
+                    .flatten()
+                    .and_then(|place| place.placement(child));
+                if let Some(matrix) = place {
+                    context
+                        .transform_stack
+                        .push(&ruffle_render::transform::Transform {
+                            matrix,
+                            color_transform: Default::default(),
+                            perspective_projection: None,
+                            tz: 0.0,
+                        });
+                    child.render(context);
+                    context.transform_stack.pop();
+                } else {
+                    child.render(context);
+                }
             }
         }
 
@@ -570,6 +584,25 @@ pub trait TDisplayObjectContainer<'gc>:
             context.commands.pop_mask();
         }
     }
+}
+
+/// A shape or morph shape: what a 9-slice grid cuts.
+fn is_drawing(child: DisplayObject<'_>) -> bool {
+    matches!(
+        child,
+        DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
+    )
+}
+
+/// A clip holding only shapes (or clips that do): Scaleform cuts these
+/// with the grid as it does the shapes beside them, named or not (SWTOR's
+/// dialog windows draw their frame bitmap in one, `mc_bg`). Clips with
+/// text or anything else scale whole (OpenHero patch).
+fn is_graphic_symbol(child: DisplayObject<'_>) -> bool {
+    child.as_movie_clip().is_some_and(|clip| {
+        let mut parts = clip.iter_render_list().peekable();
+        parts.peek().is_some() && parts.all(|p| is_drawing(p) || is_graphic_symbol(p))
+    })
 }
 
 /// Which children a clip drawn through its 9-slice grid renders in the
@@ -586,6 +619,172 @@ thread_local! {
     /// none) and the pass.
     pub static SCALE9_PASS: std::cell::Cell<(usize, Scale9Pass)> =
         const { std::cell::Cell::new((0, Scale9Pass::Shapes)) };
+    /// How that clip places its child clips in the `Children` pass.
+    pub static SCALE9_PLACE: std::cell::Cell<Option<Scale9Place>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Where a clip drawn through its 9-slice grid puts a child clip that lies
+/// wholly in one of the grid's fixed columns or rows (OpenHero patch).
+/// Scaleform cuts a clip's nested clips with its grid, not only its own
+/// shapes: CLIK buttons that size themselves to their label (`autoSize`)
+/// keep their icon and outline left of the grid, so stretching the button
+/// leaves them as drawn. A child that reaches into the stretched middle,
+/// holds text, or is already counter-scaled by its parent's layout code
+/// (CLIK `Constraints`) scales with the clip on that axis, as before.
+#[derive(Clone, Copy)]
+pub struct Scale9Place {
+    /// The grid, in the clip's own space.
+    pub grid: swf::Rectangle<swf::Twips>,
+    /// The clip's own scale.
+    pub sx: f32,
+    pub sy: f32,
+    /// (scale, offset) of the left and right columns, in the clip's
+    /// unscaled space (as the slices are drawn).
+    pub x: [(f32, swf::Twips); 2],
+    /// The same for the top and bottom rows.
+    pub y: [(f32, swf::Twips); 2],
+}
+
+impl Scale9Place {
+    /// The placement for a clip of scale (`sx`, `sy`) whose content spans
+    /// `whole`: its fixed columns keep their size, the left one anchored
+    /// where the clip's left edge goes, the right one where its right edge
+    /// goes. `None` when the grid does not cut the content into three on
+    /// either axis.
+    pub fn new(
+        grid: swf::Rectangle<swf::Twips>,
+        whole: swf::Rectangle<swf::Twips>,
+        sx: f32,
+        sy: f32,
+    ) -> Option<Scale9Place> {
+        let axis = |b0: swf::Twips, b1: swf::Twips, g0: swf::Twips, g1: swf::Twips, s: f32| {
+            let (b0, b1, g0, g1) = (
+                b0.get() as f32,
+                b1.get() as f32,
+                g0.get() as f32,
+                g1.get() as f32,
+            );
+            let fits = b0 < g0 && g0 < g1 && g1 < b1 && (b1 - b0) * s >= (g0 - b0) + (b1 - g1);
+            fits.then(|| {
+                [
+                    (1.0, swf::Twips::new((b0 * s - b0) as i32)),
+                    (1.0, swf::Twips::new((b1 * s - b1) as i32)),
+                ]
+            })
+        };
+        if !whole.is_valid() {
+            return None;
+        }
+        let x = axis(whole.x_min, whole.x_max, grid.x_min, grid.x_max, sx);
+        let y = axis(whole.y_min, whole.y_max, grid.y_min, grid.y_max, sy);
+        if x.is_none() && y.is_none() {
+            return None;
+        }
+        // An axis the grid does not cut scales with the clip: no child is
+        // wholly outside a grid that spans it.
+        let none = |b0: swf::Twips, b1: swf::Twips| {
+            (swf::Twips::new(b0.get() - 1), swf::Twips::new(b1.get() + 1))
+        };
+        let (gx0, gx1) = if x.is_some() {
+            (grid.x_min, grid.x_max)
+        } else {
+            none(whole.x_min, whole.x_max)
+        };
+        let (gy0, gy1) = if y.is_some() {
+            (grid.y_min, grid.y_max)
+        } else {
+            none(whole.y_min, whole.y_max)
+        };
+        Some(Scale9Place {
+            grid: swf::Rectangle {
+                x_min: gx0,
+                x_max: gx1,
+                y_min: gy0,
+                y_max: gy1,
+            },
+            sx,
+            sy,
+            x: x.unwrap_or([(sx, swf::Twips::ZERO); 2]),
+            y: y.unwrap_or([(sy, swf::Twips::ZERO); 2]),
+        })
+    }
+
+    /// The transform that places `child` (relative to the clip's own
+    /// transform), or `None` when it scales with the clip on both axes.
+    fn placement(&self, child: DisplayObject<'_>) -> Option<ruffle_render::matrix::Matrix> {
+        use crate::display_object::BoundsMode;
+        let m = child.base().matrix();
+        if m.b != 0.0 || m.c != 0.0 || contains_text(child) {
+            return None;
+        }
+        // Counter-scaled by its parent's layout code: already undoes the
+        // clip's scale.
+        let counter =
+            |own: f32, clip: f32| (clip - 1.0).abs() > 0.05 && (own * clip - 1.0).abs() < 0.02;
+        if counter(m.a, self.sx) || counter(m.d, self.sy) {
+            return None;
+        }
+        let b = child.bounds_with_transform(&m, BoundsMode::Engine);
+        if !b.is_valid() {
+            return None;
+        }
+        let axis = |lo: swf::Twips,
+                    hi: swf::Twips,
+                    g0: swf::Twips,
+                    g1: swf::Twips,
+                    fixed: &[(f32, swf::Twips); 2],
+                    scale: f32| {
+            if hi <= g0 {
+                Some(fixed[0])
+            } else if lo >= g1 {
+                Some(fixed[1])
+            } else {
+                None
+            }
+            .map_or((scale, swf::Twips::ZERO, false), |(s, t)| (s, t, true))
+        };
+        let (ax, tx, fx) = axis(
+            b.x_min,
+            b.x_max,
+            self.grid.x_min,
+            self.grid.x_max,
+            &self.x,
+            self.sx,
+        );
+        let (ay, ty, fy) = axis(
+            b.y_min,
+            b.y_max,
+            self.grid.y_min,
+            self.grid.y_max,
+            &self.y,
+            self.sy,
+        );
+        if !fx && !fy {
+            return None;
+        }
+        // Undo the clip's own scale (it is on the stack), then the slice's.
+        Some(ruffle_render::matrix::Matrix {
+            a: ax / self.sx,
+            b: 0.0,
+            c: 0.0,
+            d: ay / self.sy,
+            tx: swf::Twips::new((tx.get() as f32 / self.sx) as i32),
+            ty: swf::Twips::new((ty.get() as f32 / self.sy) as i32),
+        })
+    }
+}
+
+/// Whether `d` is or holds text.
+fn contains_text(d: DisplayObject<'_>) -> bool {
+    if matches!(
+        d,
+        DisplayObject::EditText(_) | DisplayObject::Text(_) | DisplayObject::TextLine(_)
+    ) {
+        return true;
+    }
+    d.as_container()
+        .is_some_and(|c| c.iter_render_list().any(contains_text))
 }
 
 impl<'gc> From<DisplayObjectContainer<'gc>> for DisplayObject<'gc> {

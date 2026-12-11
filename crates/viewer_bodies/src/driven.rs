@@ -79,7 +79,6 @@ impl Loaded {
 /// not read again every frame.
 #[derive(Resource, Default)]
 pub struct ClipBank {
-    names: Option<String>,
     folders: HashMap<String, Arc<BTreeSet<String>>>,
     clips: HashMap<(String, String), Option<Arc<Loaded>>>,
     paths: HashMap<(String, String), String>,
@@ -95,9 +94,11 @@ impl ClipBank {
         if let Some(hit) = self.folders.get(folder) {
             return hit.clone();
         }
-        let names = self
-            .names
-            .get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+        // The run's one list ([`crate::cached_clip_names`]), which the
+        // loading screen's workers already walked: a list of the bank's own
+        // walked the archive index again on the arrival's frame (~0.7 s).
+        let names = crate::cached_clip_names(install);
+
         let needle = format!("/{folder}/");
         let mut clips = BTreeSet::new();
         for path in names.lines() {
@@ -286,6 +287,8 @@ pub enum Ask {
     Die,
     /// The body is in a fight.
     Fight,
+    /// The player draws their weapon, or puts it away (SWTOR's Z).
+    Holster,
     /// The body's cast or channel broke off.
     Stop,
     /// A blow from `by` is coming. The body parries, deflects, or dodges in
@@ -901,6 +904,7 @@ impl Driven {
             // through `defend_with_quadrant` or `block` instead.
             Ask::Defend { .. } | Ask::Block { .. } => return,
             Ask::Fight => Request::EnterCombat,
+            Ask::Holster => Request::ToggleWeapon,
             Ask::Stop => Request::StopAction,
             Ask::Hurt { crit } => Request::Hurt { crit },
             Ask::Die => Request::Die {

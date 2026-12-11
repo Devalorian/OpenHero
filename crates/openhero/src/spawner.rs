@@ -201,8 +201,13 @@ Up/Down move, PageUp/PageDown jump 16, Enter spawns it in front of you, Esc clea
 /// The first id no unit uses, from 100 up, so spawned enemies never take
 /// the player's or a stand-in's id.
 pub fn free_id(world: &sim::World) -> EntityId {
+    // Never an id given before, even when its unit has left the world: a
+    // foe a mission step parks (`Game::phased_units`) keeps its id.
+    static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(99);
     let most = world.units.iter().map(|u| u.id.0).max().unwrap_or(0);
-    EntityId(most.max(99) + 1)
+    let next = most.max(HIGHEST.load(std::sync::atomic::Ordering::Relaxed)) + 1;
+    HIGHEST.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
+    EntityId(next)
 }
 
 /// Takes every enemy out: their units, their capsules and their bodies.
@@ -245,4 +250,23 @@ pub fn remove_enemies(
     }
     game.log
         .push(format!("spawner: {} enemies removed", gone.len()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_is_never_given_twice_even_after_its_unit_leaves() {
+        let mut world = sim::World::default();
+        let first = free_id(&world);
+        world.units.push(sim::Unit::new(first, 100, [0, 0, 0], true));
+        let second = free_id(&world);
+        assert!(second.0 > first.0);
+        // The newest foe is parked (taken out of the world): its id stays
+        // its own.
+        world.units.push(sim::Unit::new(second, 100, [0, 0, 0], true));
+        world.units.retain(|u| u.id != second);
+        assert!(free_id(&world).0 > second.0);
+    }
 }

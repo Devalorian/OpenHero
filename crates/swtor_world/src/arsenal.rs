@@ -229,6 +229,67 @@ impl ClassKit {
     }
 }
 
+/// The item quality the player's weapon is read at in the weapon table
+/// (`cbtWeaponPerLevelPrototype`, 1 the lowest): premium, the green gear a
+/// character levels in. Our choice; the item level is the character's.
+pub const PLAYER_WEAPON_QUALITY: i64 = 3;
+
+/// The weapon a new character of `class` starts with: the install's
+/// `starting_items` records. Every Force user starts with the training
+/// saber (`wep.melee.training.saber`), the Trooper and the Agent with a
+/// blaster rifle, the Smuggler and the Bounty Hunter with a blaster pistol.
+pub fn starter_weapon_record(class: &str) -> &'static str {
+    match class {
+        "trooper" | "agent" | "imperial_agent" => "itm.gen.quest.starting_items.mainhand_rifle",
+        "smuggler" | "bounty_hunter" => "itm.gen.quest.starting_items.mainhand_blaster",
+        _ => "itm.gen.quest.starting_items.mainhand_vibroblade",
+    }
+}
+
+/// The weapon damage a player of `level` strikes with: the class's starter
+/// weapon at its own kind, quality and item level while the character is no
+/// higher than that item level, then levelling gear (premium, at the
+/// character's level).
+pub fn player_weapon(
+    source: &dyn PrototypeSource,
+    tables: &Tables,
+    kit: ClassKit,
+    level: u8,
+) -> Option<known::WeaponDamage> {
+    let level = i64::from(level);
+    let starter = source
+        .fields_by_name(starter_weapon_record(kit.class))
+        .ok()
+        .and_then(|f| known::WeaponItem::from_fields(&f));
+    match starter {
+        Some(item) if level <= item.item_level => {
+            tables
+                .weapon
+                .damage(item.spec, item.quality, item.item_level)
+        }
+        _ => tables
+            .weapon
+            .damage(kit.weapon.spec(), PLAYER_WEAPON_QUALITY, level),
+    }
+}
+
+impl Weapon {
+    /// The weapon kind the install's weapon items name in `cbtWeaponSpec`,
+    /// which keys the weapon table: read from the items themselves (a
+    /// `mainhand_lightsaber` names the first, a `mainhand_polesaber` the
+    /// second, and so on). The main hand only.
+    pub fn spec(self) -> u64 {
+        match self {
+            Weapon::Lightsaber | Weapon::DualLightsabers => 0xe000_34eb_16dd_a0f6,
+            Weapon::DoubleBladedLightsaber => 0xe000_0360_0e8d_d7f9,
+            Weapon::BlasterRifle => 0xe000_230f_1541_7122,
+            Weapon::AssaultCannon => 0xe000_8b25_34d9_50e1,
+            Weapon::SniperRifle => 0xe000_28a8_c471_f254,
+            Weapon::BlasterPistol | Weapon::DualBlasterPistols => 0xe000_2aab_e8b7_0fa9,
+        }
+    }
+}
+
 /// The weapon a loadout fights with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weapon {
@@ -404,6 +465,19 @@ pub struct Kit {
     pub icons: Vec<(AbilityId, String)>,
     /// Each ability's parsed `ablDescriptionTokens` entries for tooltip formatting.
     pub desc_tokens: Vec<(AbilityId, Vec<crate::abilities::DescriptionToken>)>,
+    /// Where each of its buffs' and debuffs' on-screen name, tooltip
+    /// and icon are (`crate::auras`).
+    pub aura_texts: Vec<crate::auras::AuraText>,
+    /// What the character's passive abilities, talents and discipline
+    /// passives keep on it for good (`crate::auras::passives`): their stat
+    /// changes, changes to abilities' numbers, and procs.
+    pub passives: Vec<sim::aura::AuraDef>,
+    /// The ability each passive aura after the talents' comes from, in
+    /// order, for reports.
+    pub passive_sources: Vec<String>,
+    /// The talents it has at its level (`tal.…`), with the level each
+    /// comes at.
+    pub talents: Vec<(String, i64)>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -488,14 +562,16 @@ pub const BAR_DEFENSIVES: usize = 3;
 /// the discipline's third. An ability several list is kept once, at the level
 /// its marked entry gives. `discipline` names one of the advanced class's
 /// disciplines (see [`ClassKit::disciplines`]); `None` reads the class and
-/// advanced class packages only.
+/// advanced class packages only. `level` is the character's level: an
+/// ability whose name carries no trained level, and the weapon, strike at it
+/// (the practice arena passes [`Practice::level`]).
 pub fn player_kit(
     source: &dyn PrototypeSource,
     tables: &Tables,
     keys: &Keys,
     kit: ClassKit,
     discipline: Option<&str>,
-    practice: &Practice,
+    level: u8,
 ) -> Kit {
     let mut out = Kit::default();
     let mut packages = vec![];
@@ -517,10 +593,101 @@ pub fn player_kit(
     }
     let caster = Caster {
         attacker: Attacker::Player,
-        level: practice.level,
+        level,
         bonus_damage: 0.0,
+        weapon: player_weapon(source, tables, kit, level),
     };
     let (mut read, unread) = loadout::read_packages(source, &packages);
+    // The talents its packages hand over at its level (a discipline's
+    // passives, class traits).
+    let talents: Vec<loadout::Talent> = loadout::talents(source, &packages)
+        .into_iter()
+        .filter(|t| t.level <= i64::from(level))
+        .collect();
+    // What the character has at its level, passives and talents too: the
+    // effect records' `HasAbility` conditions switch effects on by it. Its
+    // discipline (`dis.<advanced>.<discipline>`) goes in too, for
+    // `IsDiscipline`, and the `cnd.*` conditionals it passes, for
+    // `PassesConditional`.
+    let mut known_set: std::collections::BTreeSet<u64> = read
+        .iter()
+        .filter(|(_, e)| e.level.is_none_or(|l| l <= i64::from(level)))
+        .map(|(_, e)| e.id)
+        .chain(talents.iter().map(|t| t.id))
+        .collect();
+    let discipline_id =
+        discipline.and_then(|key| source.id_by_name(&format!("dis.{}.{key}", kit.advanced)));
+    known_set.extend(discipline_id);
+    let conditionals: std::collections::BTreeSet<u64> = read
+        .iter()
+        .flat_map(|(a, _)| a.effect_records.iter())
+        .flat_map(|(_, _, r)| r.subs.iter())
+        .flat_map(|s| s.checks.iter())
+        .filter(|c| c.kind == fmt_swtor::gom::effect::COND_PASSES_CONDITIONAL)
+        .filter_map(|c| c.conditional)
+        .collect();
+    if !conditionals.is_empty() {
+        let ctx = crate::conditions::PlayerContext {
+            discipline_id,
+            level,
+            abilities: known_set.iter().copied().collect(),
+            ..Default::default()
+        };
+        for id in conditionals {
+            let passes = source.fields_by_id(id).ok().is_some_and(|f| {
+                let root = fmt_swtor::gom::known::ConditionRecord::from_fields(&f);
+                crate::conditions::evaluate_record(&root, &ctx, &mut |nested| {
+                    source
+                        .fields_by_id(nested)
+                        .ok()
+                        .map(|f| fmt_swtor::gom::known::ConditionRecord::from_fields(&f))
+                })
+            });
+            if passes {
+                known_set.insert(id);
+            }
+        }
+    }
+    let known: std::sync::Arc<std::collections::BTreeSet<u64>> = std::sync::Arc::new(known_set);
+    for (a, _) in &mut read {
+        a.known_abilities = known.clone();
+    }
+    // What its talents change in its abilities' numbers.
+    if let Some((a, _)) = read.first() {
+        let (talent_aura, unplayed) = crate::auras::talent_aura(&talents, &a.ability_ids);
+        if let Some(t) = &talent_aura {
+            out.aura_texts.push(crate::auras::AuraText {
+                id: t.id,
+                name: None,
+                description: None,
+                icon: None,
+                fallback: "Talents".into(),
+            });
+        }
+        out.passives.extend(talent_aura);
+        out.problems.extend(unplayed);
+    }
+    out.talents = talents.iter().map(|t| (t.name.clone(), t.level)).collect();
+    // What its passives at this level keep on it.
+    for (a, _) in read
+        .iter()
+        .filter(|(a, e)| a.numbers.passive && known.contains(&e.id))
+    {
+        for p in crate::auras::passives(a, tables, keys, caster) {
+            // A passive's records carry no name: it goes by its ability's.
+            out.aura_texts.push(crate::auras::AuraText {
+                id: p.id,
+                name: a.name_ref.clone(),
+                description: None,
+                icon: a.numbers.animation.clone(),
+                fallback: display_name(&a.name),
+            });
+            out.passives.push(p);
+            out.passive_sources.push(a.name.clone());
+        }
+        // The buffs its procs put on show with their own names.
+        out.aura_texts.extend(crate::auras::texts(a));
+    }
     out.problems.extend(
         unread
             .into_iter()
@@ -530,6 +697,9 @@ pub fn player_kit(
     let basic = basic_attack(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
     let interrupt = interrupt_of(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
     let (mut attacks, mut defensives) = (vec![], vec![]);
+    // The first taunt the class learns keeps a slot of its own, as the
+    // interrupt does: a tank needs it however many attacks there are.
+    let mut taunt_slot = None;
     for (a, _) in &read {
         let is_basic = Some(&a.name) == basic.as_ref();
         let is_interrupt = Some(&a.name) == interrupt.as_ref();
@@ -544,17 +714,22 @@ pub fn player_kit(
                 .is_some()
                 || a.meta.regen_share.is_some()
                 || a.meta.restore.is_some());
-        if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
+        // A taunt strikes nothing either, but a tank fights with it.
+        let taunts = a.controls.taunt_ms.is_some();
+        if !(is_basic || is_interrupt || loadout::strikes(a) || guards || taunts)
+            || a.numbers.passive
+        {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
-                let striking = !guards || loadout::strikes(a);
+                let striking = !guards || loadout::strikes(a) || taunts;
                 out.abilities.push((def, a.name.clone()));
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
                 }
+                out.aura_texts.extend(crate::auras::texts(a));
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((id, icon.clone()));
                 }
@@ -565,6 +740,8 @@ pub fn player_kit(
                     out.basic = Some(id);
                 } else if is_interrupt {
                     out.interrupt = Some(id);
+                } else if taunts && !loadout::strikes(a) && taunt_slot.is_none() {
+                    taunt_slot = Some(id);
                 } else if striking {
                     attacks.push(id);
                 } else if a.meta.regen_share.is_some() {
@@ -583,12 +760,14 @@ pub fn player_kit(
     // the place of the highest-level attack.
     let basic_slots = usize::from(out.basic.is_some());
     defensives.truncate(BAR_DEFENSIVES);
-    attacks.truncate(BAR_ATTACKS.saturating_sub(basic_slots + defensives.len()));
+    let taunt_slots = usize::from(taunt_slot.is_some());
+    attacks.truncate(BAR_ATTACKS.saturating_sub(basic_slots + defensives.len() + taunt_slots));
     if let Some(id) = out.basic {
         out.bar.push(id);
     }
     out.bar.extend(attacks);
     out.bar.extend(defensives);
+    out.bar.extend(taunt_slot);
     // The interrupt goes last on the bar, where a player looks for it.
     if let Some(id) = out.interrupt {
         out.bar.push(id);
@@ -658,8 +837,16 @@ pub const MAX_LEVEL: u8 = 80;
 pub struct NpcFight {
     pub kit: Kit,
     pub rank: NpcRank,
+    /// Its record's toughness (`cbtToughness_*`: 2 weak, 3 standard, 4
+    /// strong, 5 elite, higher for champions and bosses), as the target
+    /// frame's rank border shows it (`setCharacterToughness`).
+    pub toughness: i64,
     pub level: u8,
     pub max_hp: Centi,
+    /// Its armour's damage reduction against an attacker of its own level,
+    /// per mille: a whole set at `sim::tuning::NPC_ARMOUR_WEIGHT` (0 without
+    /// the armour table).
+    pub armour: i32,
 }
 
 /// The level an NPC fights at: the highest level its record names, its
@@ -671,6 +858,45 @@ pub fn npc_level(record: &known::Npc, practice: &Practice) -> u8 {
         .or(record.min_level)
         .unwrap_or(i64::from(practice.level));
     level.clamp(1, i64::from(MAX_LEVEL)) as u8
+}
+
+/// A player character's share of the standard health of their level, up to
+/// level 50: the original game's balance, where a fresh level-50 character
+/// had about four times a standard enemy's health (an estimate; the game
+/// keeps player health on its servers).
+pub const PLAYER_HEALTH_SHARE_LOW: f32 = 4.0;
+
+/// The level up to which [`PLAYER_HEALTH_SHARE_LOW`] holds. Past it the share
+/// eases toward the practice level's measured health, which sits near one
+/// standard health (52,295 against the table's 52,906 at level 75).
+pub const PLAYER_HEALTH_SHARE_LOW_UNTIL: u8 = 50;
+
+/// A player character's maximum health at `level`, in whole points: the
+/// standard health the install's table gives that level (the standard-rank
+/// row, as an enemy's), times the player's share of it. The share is
+/// [`PLAYER_HEALTH_SHARE_LOW`] up to [`PLAYER_HEALTH_SHARE_LOW_UNTIL`], the
+/// practice file's measured health at its own level from there on, and in
+/// between it moves from one to the other in step with the level. With no
+/// table, the practice file's health.
+pub fn player_health(tables: &Tables, keys: &Keys, practice: &Practice, level: u8) -> i64 {
+    let standard = |level: u8| {
+        tables.at(
+            combat::Kind::Damage,
+            keys.key(Attacker::Rank(NpcRank::Standard)),
+            i64::from(level.clamp(1, MAX_LEVEL)),
+        )
+    };
+    let (Some(here), Some(anchor)) = (standard(level), standard(practice.level)) else {
+        return practice.player_health;
+    };
+    let high = practice.player_health as f32 / anchor.max(1) as f32;
+    let (low_until, top) = (
+        f32::from(PLAYER_HEALTH_SHARE_LOW_UNTIL),
+        f32::from(practice.level.max(PLAYER_HEALTH_SHARE_LOW_UNTIL + 1)),
+    );
+    let t = ((f32::from(level) - low_until) / (top - low_until)).clamp(0.0, 1.0);
+    let share = PLAYER_HEALTH_SHARE_LOW + (high - PLAYER_HEALTH_SHARE_LOW) * t;
+    ((here as f32 * share).round() as i64).max(1)
 }
 
 /// An NPC's maximum health from the game's own numbers: the standard
@@ -715,6 +941,7 @@ pub fn npc_fight(
         attacker: Attacker::Rank(rank),
         level,
         bonus_damage: 0.0,
+        weapon: None,
     };
     // An NPC with no ability package (a civilian, a creature) still fights
     // with the generic NPC basic attack added below.
@@ -756,6 +983,7 @@ pub fn npc_fight(
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((def.id, r.clone()));
                 }
+                out.aura_texts.extend(crate::auras::texts(a));
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((def.id, icon.clone()));
                 }
@@ -796,11 +1024,23 @@ pub fn npc_fight(
         }
     }
     let max_hp = npc_health(tables, keys, practice, level, rank);
+    let armour = tables
+        .armor
+        .set_rating(
+            sim::tuning::NPC_ARMOUR_WEIGHT,
+            sim::tuning::NPC_ARMOUR_QUALITY,
+            i64::from(level),
+        )
+        .map_or(0, |rating| {
+            sim::resolve::armour_reduction(rating, i64::from(level))
+        });
     NpcFight {
         kit: out,
         rank,
+        toughness: record.toughness.unwrap_or(3),
         level,
         max_hp,
+        armour,
     }
 }
 
@@ -825,6 +1065,60 @@ pub fn reach(kit: &Kit) -> i32 {
 mod tests {
     use super::*;
     use fmt_swtor::gom::fields::{Field, Value};
+
+    struct Starter(Fields);
+
+    impl PrototypeSource for Starter {
+        fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+            if name == starter_weapon_record("jedi_knight") {
+                Ok(self.0.clone())
+            } else {
+                Err(format!("no fixture {name}"))
+            }
+        }
+        fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+            Err(format!("no fixture id {id:#x}"))
+        }
+    }
+
+    #[test]
+    fn a_new_character_strikes_with_its_starter_weapon_then_levelling_gear() {
+        const TRAINING: u64 = 0xe000_5423_10e1_2851;
+        let wd = |min: f32, max: f32| known::WeaponDamage { min, max };
+        let mut tables = Tables::default();
+        tables.weapon.by_spec = vec![
+            (TRAINING, vec![(2, vec![(1, wd(22.0, 32.0))])]),
+            (
+                Weapon::Lightsaber.spec(),
+                vec![(3, vec![(1, wd(27.0, 41.0)), (2, wd(27.5, 41.5))])],
+            ),
+        ];
+        let fl = |id: u64, value: Value| Field { id, kind: 0, value };
+        let source = Starter(Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![
+                fl(known::ITEM_LEVEL, Value::Int(1)),
+                fl(known::ITEM_QUALITY, Value::Enum(2)),
+                fl(known::ITEM_WEAPON_SPEC, Value::Ref(TRAINING)),
+            ],
+        });
+        let knight = CLASS_KITS[0];
+        assert_eq!(
+            player_weapon(&source, &tables, knight, 1),
+            Some(wd(22.0, 32.0)),
+            "level 1: the training saber, standard quality"
+        );
+        assert_eq!(
+            player_weapon(&source, &tables, knight, 2),
+            Some(wd(27.5, 41.5)),
+            "past the starter's item level: levelling gear"
+        );
+        assert_eq!(
+            starter_weapon_record("smuggler"),
+            "itm.gen.quest.starting_items.mainhand_blaster"
+        );
+    }
 
     #[test]
     fn the_practice_file_reads_its_settings_and_refuses_a_typo() {
@@ -890,6 +1184,8 @@ mod tests {
             rating: Default::default(),
             derived: Default::default(),
             names: Default::default(),
+            weapon: Default::default(),
+            armor: Default::default(),
         };
         let (practice, keys) = (Practice::default(), Keys::default());
         // The standard rank takes the whole row, a strong one 310% of it.
@@ -909,6 +1205,57 @@ mod tests {
         assert_eq!(
             npc_health(&tables, &keys, &practice, 5, NpcRank::Standard),
             practice.health(NpcRank::Standard)
+        );
+    }
+
+    #[test]
+    fn a_players_health_follows_their_level() {
+        // The install's standard-rank row at the levels used here.
+        let row = [(1, 67), (50, 3_651), (60, 10_000), (75, 52_906)];
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: 1,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(3),
+                    Value::Map(
+                        row.iter()
+                            .map(|&(level, health)| (Value::Int(level), Value::Int(health)))
+                            .collect(),
+                    ),
+                )]),
+            }],
+        };
+        let tables = Tables {
+            damage: fmt_swtor::gom::known::StandardTable::from_fields(&fields),
+            healing: Default::default(),
+            shield: Default::default(),
+            rating: Default::default(),
+            derived: Default::default(),
+            names: Default::default(),
+            weapon: Default::default(),
+            armor: Default::default(),
+        };
+        let (practice, keys) = (Practice::default(), Keys::default());
+        // Up to level 50, four standard healths.
+        assert_eq!(player_health(&tables, &keys, &practice, 1), 268);
+        assert_eq!(player_health(&tables, &keys, &practice, 50), 14_604);
+        // At the practice level, the practice file's measured health.
+        assert_eq!(player_health(&tables, &keys, &practice, 75), 52_295);
+        // In between, the share moves with the level: 40% of the way at 60.
+        assert_eq!(player_health(&tables, &keys, &practice, 60), 27_954);
+        // Between the rows, the row below.
+        assert_eq!(player_health(&tables, &keys, &practice, 5), 268);
+        // With no table, the practice health.
+        let empty = Tables {
+            damage: Default::default(),
+            ..tables
+        };
+        assert_eq!(
+            player_health(&empty, &keys, &practice, 5),
+            practice.player_health
         );
     }
 

@@ -134,6 +134,8 @@ pub const ROWS: &[Row] = &[
     ),
     Row::Bind(Action::Sprint, Action::Sprint, "Sprint"),
     Row::Bind(Action::Walk, Action::Walk, "Walk"),
+    Row::Bind(Action::Holster, Action::Holster, "Draw/put away weapon"),
+    Row::Bind(Action::Sit, Action::Sit, "Sit"),
     Row::Bind(Action::Interact, Action::Interact, "Interact"),
     Row::Reset,
 ];

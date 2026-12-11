@@ -184,10 +184,13 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         crate::armory::PendingAreaEnemies,
         crate::area_stream::PendingAreaBuild,
         crate::area_stream::RevealArea,
+        crate::area_stream::AreaPeople,
+        crate::area_stream::AreaGround,
         crate::area_stream::AreaChoice,
         crate::grass::GrassField,
     );
     world.insert_resource(viewer::Walk::default());
+    world.insert_resource(crate::uploads::StagedUploads::default());
     // Resources every run keeps that the area filled: emptied, not taken.
     world.insert_resource(viewer::AreaStages(Vec::new()));
     // What the area added to the main camera (its fog, sky, depth of
@@ -228,7 +231,15 @@ pub(crate) fn unload_area(world: &mut World) -> usize {
         game.npcs.clear();
         game.foe_names.clear();
         game.foe_records.clear();
+        game.foe_respawns.clear();
+        game.foe_spawners.clear();
+        game.npc_attitudes.clear();
+        game.phased_units.clear();
+        game.destroyed_objects.clear();
+        game.destroyed_spots.clear();
+        game.foe_died_at.clear();
         game.foe_levels.clear();
+        game.foe_toughness.clear();
         game.picked_npc = None;
     }
     world.insert_resource(base);

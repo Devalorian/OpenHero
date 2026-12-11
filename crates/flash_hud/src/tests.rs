@@ -438,3 +438,128 @@ fn trace_compiled_flash_hud_vertical_pipeline() {
         );
     }
 }
+
+/// Prints the clips named in `OPENHERO_DUMP_CLIPS` (comma separated, default
+/// the sheet's loadout button) after the character sheet opens: every
+/// child's matrix and its own-space bounds, to compare with the symbols'
+/// authored layout.
+#[test]
+#[ignore]
+fn dump_clik_button_layout() {
+    use ruffle_core::display_object::{
+        BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+    };
+    let root = tor_vfs::Install::find().expect("no SWTOR install found");
+    let install = tor_vfs::Install::open(&root).unwrap();
+    let mut hud = FlashHud::new(install, 1920, 1080).unwrap();
+    let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+    for _ in 0..200 {
+        hud.tick(dt);
+        if matches!(hud.stage(), Stage::Ready) {
+            break;
+        }
+    }
+    hud.invoke("setPlayerName", vec![Value::String("Hero".into())]);
+    hud.invoke("onChangedCharacterSheetEnabled", vec![Value::Bool(true)]);
+    for _ in 0..60 {
+        hud.tick(dt);
+    }
+    let names: Vec<String> = std::env::var("OPENHERO_DUMP_CLIPS")
+        .unwrap_or_else(|_| "btnLoadouts".into())
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    let mut found_paths: Vec<String> = Vec::new();
+    let mut p = hud.player.lock().unwrap();
+    p.mutate_with_update_context(|_ctx| {
+        fn show<'gc>(d: DisplayObject<'gc>, depth: usize) {
+            let m = d.base().matrix();
+            let b = d.bounds(BoundsMode::Script);
+            let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+            let grid = d.scaling_grid();
+            let extra = d
+                .as_edit_text()
+                .map(|t| format!(" text={:?}", t.text().to_string()))
+                .unwrap_or_default()
+                + &if grid.is_valid() && grid.width().get() > 0 {
+                    format!(
+                        " grid=({:.1},{:.1})..({:.1},{:.1})",
+                        grid.x_min.to_pixels(),
+                        grid.y_min.to_pixels(),
+                        grid.x_max.to_pixels(),
+                        grid.y_max.to_pixels()
+                    )
+                } else {
+                    String::new()
+                };
+            println!(
+                "{}{name} id={} vis={} m=[{:.3} {:e} {:e} {:.3} {:.1} {:.1}] own=({:.1},{:.1})..({:.1},{:.1}){extra}",
+                "  ".repeat(depth),
+                d.id(),
+                d.visible(),
+                m.a,
+                m.b,
+                m.c,
+                m.d,
+                m.tx.to_pixels(),
+                m.ty.to_pixels(),
+                b.x_min.to_pixels(),
+                b.y_min.to_pixels(),
+                b.x_max.to_pixels(),
+                b.y_max.to_pixels()
+            );
+            if depth < 3
+                && let Some(c) = d.as_container()
+            {
+                for ch in c.iter_render_list() {
+                    show(ch, depth + 1);
+                }
+            }
+        }
+        fn find<'gc>(
+            d: DisplayObject<'gc>,
+            names: &[String],
+            path: &str,
+            hits: &mut Vec<String>,
+        ) {
+            let name = d.name().map(|n| n.to_string()).unwrap_or_default();
+            let path = format!("{path}.{name}");
+            if names.iter().any(|n| *n == name) && hits.len() < 12 {
+                println!("== {path} ({})", d.path());
+                hits.push(d.path().to_string());
+                show(d, 0);
+                return;
+            }
+            if let Some(c) = d.as_container() {
+                for ch in c.iter_render_list() {
+                    find(ch, names, &path, hits);
+                }
+            }
+        }
+        find(_ctx.stage.into(), &names, "", &mut found_paths);
+    });
+    drop(p);
+    for path in found_paths {
+        let path = path.replacen("_level0", "_root", 1);
+        for (sub, name) in [
+            ("", "__width"),
+            ("", "_width"),
+            ("", "_xscale"),
+            ("", "_autoSize"),
+            ("", "sizeIsInvalid"),
+            (".textField", "textWidth"),
+            (".textField", "_x"),
+            (".textField", "_width"),
+            (".textField", "_xscale"),
+            (".textField", "autoSize"),
+            (".constraints.elements.0.metrics", "left"),
+            (".constraints.elements.0.metrics", "right"),
+            (".constraints.elements.0.metrics", "xscale"),
+        ] {
+            println!(
+                "  {sub}.{name} = {:?}",
+                hud.get(&format!("{path}{sub}"), name)
+            );
+        }
+    }
+}

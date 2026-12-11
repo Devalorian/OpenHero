@@ -212,6 +212,15 @@ pub(crate) fn scaleform_switches(root: &str) {
     // window would otherwise count its hidden 320-pixel text and stretch
     // the row's end cap far to the left. The in-game HUD keeps Flash's.
     ruffle_core::loader::SCALEFORM_VISIBLE_BOUNDS.store(select, Relaxed);
+    // Except the mission log's rewards box: it sizes its background and
+    // scroll bar by its icon rows' height, and Flash's measure counts the
+    // spare icon slots it hides, so a box SWTOR shows without a scroll bar
+    // grew one.
+    ruffle_core::loader::set_scaleform_visible_bounds_clips(&[
+        "mc_contRewards",
+        "mc_contAllRewardIcons",
+        "mc_contSelectRewardIcons",
+    ]);
     // Its selected row's glow is additive inside a filtered group, and
     // Scaleform lets it brighten the name and icon under it; the creator's
     // gender buttons glow the same way.

@@ -42,8 +42,37 @@ fn unpack_readback_rgba(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>>
     None
 }
 
+/// Marks every drawn texel as covered. The cameras clear to transparent
+/// black, but the character shaders write their own channel data into alpha
+/// (an opaque body's alpha is a packed normal or mask, often near 0), so
+/// alpha alone does not say where the character is: any texel that is not
+/// the clear colour is.
+fn cover_drawn(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+            p[3] = 255;
+        }
+    }
+}
+
 /// Apply a soft circular alpha mask so the bust stays cleanly inside SWTOR's
 /// circular portrait ring without square corners poking past the bezel.
+/// Lays the face over the dark blue backdrop SWTOR's portrait discs have
+/// (lighter at the top), instead of the world showing through around it.
+fn backdrop(rgba: &mut [u8], size: u32) {
+    const TOP: [f32; 3] = [22.0, 36.0, 52.0];
+    const BOTTOM: [f32; 3] = [5.0, 9.0, 15.0];
+    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+        let t = (i as u32 / size) as f32 / size.max(1) as f32;
+        let a = f32::from(p[3]) / 255.0;
+        for c in 0..3 {
+            let back = TOP[c] + (BOTTOM[c] - TOP[c]) * t;
+            p[c] = (f32::from(p[c]) * a + back * (1.0 - a)).round() as u8;
+        }
+        p[3] = 255;
+    }
+}
+
 fn mask_circle(rgba: &mut [u8], size: u32) {
     let half = size as f32 * 0.5;
     let radius = half - 6.0;
@@ -95,10 +124,12 @@ pub fn update_portraits(
                     else {
                         return;
                     };
+                    cover_drawn(&mut rgba);
                     if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                         crate::portrait::player_came_back_empty();
                         return;
                     }
+                    backdrop(&mut rgba, PORTRAIT_SIZE);
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
                     overlay.thread.set_dynamic_image(
                         &player_addr,
@@ -127,10 +158,12 @@ pub fn update_portraits(
                     else {
                         return;
                     };
+                    cover_drawn(&mut rgba);
                     if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                         crate::portrait::target_came_back_empty();
                         return;
                     }
+                    backdrop(&mut rgba, PORTRAIT_SIZE);
                     mask_circle(&mut rgba, PORTRAIT_SIZE);
                     overlay.thread.set_dynamic_image(
                         "img://rtt_uitarget",
@@ -170,9 +203,10 @@ pub fn update_portraits(
                 commands.entity(trigger.entity).try_despawn();
                 inflight.store(false, Ordering::Release);
                 let Some(overlay) = overlay else { return };
-                let Some(rgba) = unpack_readback_rgba(&trigger.event().data, vr_w, vr_h) else {
+                let Some(mut rgba) = unpack_readback_rgba(&trigger.event().data, vr_w, vr_h) else {
                     return;
                 };
+                cover_drawn(&mut rgba);
                 if !rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
                     return;
                 }
@@ -196,5 +230,21 @@ pub fn update_portraits(
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drawn_texel_counts_whatever_alpha_its_shader_wrote() {
+        // Clear colour, a body texel whose shader wrote alpha 0, and a
+        // texel already opaque.
+        let mut rgba = vec![0, 0, 0, 0, 120, 80, 60, 0, 10, 10, 10, 255];
+        cover_drawn(&mut rgba);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 255);
+        assert_eq!(rgba[11], 255);
     }
 }

@@ -90,6 +90,11 @@ pub(super) fn drain_hud_commands(
                     game.hud_clicks.push(idx as u8);
                 }
             }
+            // A buff right-clicked in the player's tray: the tray's effect
+            // number (`IconButtonIdEffect.onRightMouseRelease`).
+            ("cmdRemoveEffect", Some(n)) if n >= 0.0 => {
+                game.hud_cancel_effects.push(n as u32);
+            }
             ("cmdActivateVirtualRoom", _) => {
                 if let Some(vr) = virtual_room {
                     let rtt = match args.first() {
@@ -391,8 +396,20 @@ pub(super) fn drain_hud_commands(
                     .iter()
                     .find(|(id, _)| (*id as u32).max(1) == target_id)
                     .map(|(id, _)| id);
+                // Back to the step the mission was handed out at, with no
+                // task done; its empty first step would show no task.
                 if let Some(id) = full_id {
-                    game.world.quests.set_step(id, 1);
+                    commands.queue(move |world: &mut World| {
+                        world.resource_scope(|world, mut index: Mut<crate::QuestIndex>| {
+                            let Some(missions) = index.missions() else {
+                                return;
+                            };
+                            if let Some(mut game) = world.get_resource_mut::<crate::Game>() {
+                                missions.reset(&mut game.world.quests, id);
+                                crate::story::save_quests(&mut game);
+                            }
+                        });
+                    });
                 }
             }
             ("cmdTrackQuest", Some(qid)) => {
@@ -657,6 +674,23 @@ pub(super) fn drain_hud_commands(
                     vec![Value::Bool(o.layout_editor_open)],
                 );
             }
+            ("cmdRevivePlayer", _) => {
+                // A revive window button: the ability it names.
+                if let Some(Value::String(ability)) = args.first()
+                    && let Some(choice) = super::death_window::choice(ability)
+                {
+                    game.revive_choice = Some(choice);
+                }
+            }
+            ("cmdAnswerCall", _) => {
+                // The holocom button: the call's mission (the id it was
+                // sent with) and its conversation type.
+                if let Some(Value::Number(mission)) = args.first()
+                    && *mission >= 0.0
+                {
+                    o.answer_call = Some(*mission as usize);
+                }
+            }
             ("cmdEditWindowClosed", _) => {
                 o.layout_editor_open = false;
             }
@@ -685,8 +719,20 @@ pub(super) fn drain_hud_commands(
                     }
                 }
             }
+            // Both the world map window and the always-on area map overlay
+            // (`HudWorldMap`, which sends it as soon as it is enabled, at
+            // every load) say "opened", with nothing to tell them apart, so
+            // the window counts as open only when we opened it
+            // (`showWorldMap`, from M or the menu bar). Its own close button
+            // does tell us when it shuts.
+            // The window's panels are ready once it opens: the area's one
+            // instance again, so the World Map hides its instance drop-down
+            // (status 2 is `AIS_OPEN`).
             ("cmdOnWorldMapOpened", _) => {
-                o.map_open = true;
+                o.thread.invoke(
+                    "setInstanceTravelData",
+                    vec![Value::Number(1.0), Value::Number(1.0), Value::Number(2.0)],
+                );
             }
             ("cmdOnWorldMapClosed", _) => {
                 o.map_open = false;
@@ -760,6 +806,27 @@ pub(super) fn drain_hud_commands(
             // The taxi window: a terminal clicked, and the window closed.
             ("cmdTakeTaxiRoute", Some(n)) if n >= 1.0 => crate::taxi::pick(n as u32),
             ("hideTaxiMap", _) => crate::taxi::close(),
+            // A window of the movie's own opened (1) or closed (2): the game
+            // options (5) and the preferences (2), so Escape knows them.
+            ("cmdWindowStatusCallback", _) => {
+                let number = |i: usize| match args.get(i) {
+                    Some(Value::Number(n)) => *n as i64,
+                    _ => 0,
+                };
+                let open = number(1) == 1;
+                match number(0) {
+                    5 => o.game_options_open = open,
+                    2 => {
+                        o.prefs_open = open;
+                        game.flash_prefs_open = open;
+                    }
+                    _ => {}
+                }
+            }
+            // The game options' Quit Game.
+            ("cmdQuitGame", _) => {
+                commands.write_message(AppExit::Success);
+            }
             // The Escape menu's Log Out.
             ("cmdLogout", _) => {
                 commands.insert_resource(crate::charselect::BackToSelect);

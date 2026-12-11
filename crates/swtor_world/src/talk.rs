@@ -26,23 +26,115 @@ pub fn quests_checked(c: &Conversation) -> Vec<u64> {
     out
 }
 
-/// Where the conversation starts for a player with this quest log.
+/// Where the conversation starts for a player of `class` with this quest
+/// log: its quest steps, and the quest variables earlier choices saved
+/// ([`fmt_swtor::cnv::Conversation::start_with`]).
 pub fn start(
     c: &Conversation,
     quests: &HashMap<u64, Quest>,
     log: &sim::quests::Log,
+    class: &str,
+    female: bool,
 ) -> Option<i64> {
-    c.start(&|q| match log.progress(q)? {
-        sim::quests::Progress::At(step) => Some(
-            quests
-                .get(&q)
-                .map(|quest| quest.states_at(step))
-                .unwrap_or_default(),
-        ),
-        // A finished quest is held but at no step: no step condition holds.
-        sim::quests::Progress::Done => Some(vec![]),
-    })
+    let value = |r: u64| {
+        fmt_swtor::cnv::player_term(r, class, female)
+            .or_else(|| log.variable(quest_of_variable(r), r))
+    };
+    c.start_with(
+        &|q| match log.progress(q)? {
+            sim::quests::Progress::At(step) => Some(
+                quests
+                    .get(&q)
+                    .map(|quest| quest.states_at(step))
+                    .unwrap_or_default(),
+            ),
+            // A finished quest is in the shared state of a quest's last
+            // step, as the game shows it to conversations.
+            sim::quests::Progress::Done => Some(vec![fmt_swtor::qst::FINAL_STATE]),
+        },
+        &value,
+    )
     .map(|n| n.id)
+}
+
+/// The missions a conversation would offer this player now: from the start
+/// it opens on ([`start`]), every node reachable through branches this
+/// player could take (condition not false, quest steps holding, class and
+/// gender allowed) that grants a quest they don't hold. A quest granted and
+/// ended on the same node is a reward or a flag, not an offer. How the
+/// game's map knows a mission giver (`QuestNpcGrant`).
+pub fn offers(
+    c: &Conversation,
+    quests: &HashMap<u64, Quest>,
+    log: &sim::quests::Log,
+    class: &str,
+    female: bool,
+) -> Vec<u64> {
+    /// How many nodes a search walks at most.
+    const MAX_NODES: usize = 400;
+    let Some(start) = start(c, quests, log, class, female) else {
+        return Vec::new();
+    };
+    let value = |r: u64| {
+        fmt_swtor::cnv::player_term(r, class, female)
+            .or_else(|| log.variable(quest_of_variable(r), r))
+    };
+    // A variable this conversation sets but the character hasn't is 0, as
+    // in `Conversation::start_with`.
+    let term = |r: u64| value(r).or_else(|| c.sets_variable(r).then_some(0));
+    let holds = |q: &fmt_swtor::cnv::QuestCondition| {
+        let states = match log.progress(q.quest) {
+            None => None,
+            Some(sim::quests::Progress::Done) => Some(vec![]),
+            Some(sim::quests::Progress::At(step)) => Some(
+                quests
+                    .get(&q.quest)
+                    .map(|quest| quest.states_at(step))
+                    .unwrap_or_default(),
+            ),
+        };
+        match (states, q.steps.is_empty()) {
+            (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
+            (None, false) => q.steps.contains(&fmt_swtor::qst::UNSTARTED_STATE),
+            (at, true) => q.flag.is_none_or(|f| f == at.is_some()),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut out = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        if seen.len() >= MAX_NODES || !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = c.resolve(id) else {
+            continue;
+        };
+        for q in &node.grants {
+            if log.progress(*q).is_none() && !node.ends.contains(q) && !out.contains(q) {
+                out.push(*q);
+            }
+        }
+        // A branch the character can't take is dropped, as the game would
+        // (unlike a walk, which keeps them all rather than stall).
+        for b in node
+            .next
+            .iter()
+            .filter_map(|n| c.resolve(*n))
+            .filter(|n| n.allows(class, female) && n.quests.iter().all(holds))
+            .filter(|n| {
+                fmt_swtor::cnv::eval_condition(&n.condition, &term) != fmt_swtor::cnv::Truth::False
+            })
+        {
+            queue.push_back(b.id);
+        }
+    }
+    out
+}
+
+/// The quest a quest variable belongs to: the variable's id is the quest's
+/// without its top 16 bits, shifted up 16, plus the variable's number.
+pub fn quest_of_variable(variable: u64) -> u64 {
+    0xe000_0000_0000_0000 | (variable >> 16)
 }
 
 /// Playing a conversation: the node it is at and what can follow.
@@ -55,6 +147,10 @@ pub struct Walk {
     /// (`fmt_swtor::cnv::Node::grants`, `ends`, `action`), silent routing
     /// nodes too.
     pub entered: Vec<i64>,
+    /// The quest variables this character has, as far as the walk knows:
+    /// the saved ones it started with ([`Walk::know`]) and what the nodes it
+    /// has entered set since. Branches are weighed against them.
+    pub known: HashMap<u64, i64>,
 }
 
 /// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
@@ -86,10 +182,44 @@ pub fn wheel_text(line: &str) -> String {
 
 impl Walk {
     pub fn new(conversation: Conversation, start: i64) -> Walk {
-        Walk {
+        let mut walk = Walk {
             conversation,
             at: Some(start),
             entered: vec![start],
+            known: HashMap::new(),
+        };
+        walk.note_action(start);
+        walk
+    }
+
+    /// Takes in the quest variables `log` holds for every variable this
+    /// conversation's conditions read, so its branches follow the choices
+    /// the character saved.
+    pub fn know(&mut self, log: &sim::quests::Log) {
+        let read: Vec<u64> = self
+            .conversation
+            .nodes
+            .iter()
+            .flat_map(|n| n.condition.iter().copied())
+            .filter(|&r| r > 0xfff && fmt_swtor::cnv::player_term(r, "", false).is_none())
+            .collect();
+        for r in read {
+            if let Some(v) = log.variable(quest_of_variable(r), r) {
+                self.known.insert(r, v);
+            }
+        }
+    }
+
+    /// What entering node `id` sets, as the game will save it.
+    fn note_action(&mut self, id: i64) {
+        let Some((_, expression)) = self.conversation.node(id).and_then(|n| n.action.clone())
+        else {
+            return;
+        };
+        if let Some(&variable) = expression.first() {
+            let before = self.known.get(&variable).copied().unwrap_or(0);
+            let after = crate::story::expression_result(&expression, before);
+            self.known.insert(variable, after);
         }
     }
 
@@ -97,6 +227,7 @@ impl Walk {
     fn go(&mut self, id: Option<i64>) {
         if let Some(id) = id {
             self.entered.push(id);
+            self.note_action(id);
         }
         self.at = id;
     }
@@ -135,7 +266,16 @@ impl Walk {
             .copied()
             .filter(|n| n.allows(class, female))
             .collect();
-        if filtered.is_empty() { all } else { filtered }
+        let allowed = if filtered.is_empty() { all } else { filtered };
+        // The player's replies keep their order on the wheel; the game's
+        // own branches go to the one the character's choices decide.
+        let wheel = allowed
+            .iter()
+            .any(|n| n.speaker.is_none() && n.line.is_some());
+        let value = |r: u64| {
+            fmt_swtor::cnv::player_term(r, class, female).or_else(|| self.known.get(&r).copied())
+        };
+        self.conversation.weigh_branches(allowed, &value, wheel)
     }
 
     /// Whether the player must pick a response on the dialogue wheel for
@@ -1220,6 +1360,8 @@ mod tests {
                 ..Default::default()
             }],
             journal_entries: Vec::new(),
+            phases: Vec::new(),
+            next_branches: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {
@@ -1254,21 +1396,157 @@ mod tests {
         let mut log = sim::quests::Log::default();
         assert_eq!(quests_checked(&conv), [quest_id]);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(1),
             "no quest: the plain start"
         );
         log.take(quest_id);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(1),
             "step 1 is not the one"
         );
         log.set_step(quest_id, 2);
         assert_eq!(
-            start(&conv, &quests, &log),
+            start(&conv, &quests, &log, "jedi_knight", false),
             Some(2),
             "step 2 opens the main node"
+        );
+        // A node for "not taken, or finished" (Ranna's replies after the
+        // confrontation ends her extortion quest) holds once it's done.
+        let mut after = conv.clone();
+        after.nodes[1].quests[0].steps =
+            vec![fmt_swtor::qst::UNSTARTED_STATE, fmt_swtor::qst::FINAL_STATE];
+        assert_eq!(
+            start(&after, &quests, &log, "jedi_knight", false),
+            Some(1),
+            "in progress: neither"
+        );
+        log.finish(quest_id);
+        assert_eq!(
+            start(&after, &quests, &log, "jedi_knight", false),
+            Some(2),
+            "finished: the quest's final state"
+        );
+    }
+
+    #[test]
+    fn the_game_branch_follows_the_choice_the_walk_saw_or_the_log_saved() {
+        const VAR_CD: u64 = 0xa9cb_998f_eba9_00cd;
+        const VAR_CE: u64 = 0xa9cb_998f_eba9_00ce;
+        let quest = 0xe000_a9cb_998f_eba9;
+        let npc = Some(0xe000_0000_0000_0007);
+        let line = |id: i64| Some((String::new(), id as u64));
+        let branch = |id: i64, var: u64| Node {
+            id,
+            speaker: npc,
+            line: line(id),
+            condition: vec![1, 1, 1, var, 1, 11, 8, 8, 8],
+            ..Default::default()
+        };
+        // 1 sets 0xce (Ranna's "Go in peace" outcome) and leads to 2, which
+        // branches to 24 (pilgrims killed) or 18 (dealt peacefully).
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2],
+                    speaker: npc,
+                    line: line(1),
+                    action: Some((quest, vec![VAR_CE, 1, 11])),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    next: vec![24, 18],
+                    speaker: npc,
+                    line: line(2),
+                    ..Default::default()
+                },
+                branch(24, VAR_CD),
+                branch(18, VAR_CE),
+            ],
+            root: vec![1, 2],
+            ..Default::default()
+        };
+        // In the same conversation: entering node 1 counts.
+        let mut w = Walk::new(conv.clone(), 1);
+        assert!(w.pick_for("jedi_knight", false, 0));
+        let first = |w: &Walk| w.options_for("jedi_knight", false)[0].id;
+        assert_eq!(
+            first(&w),
+            18,
+            "the peaceful branch after the peaceful choice"
+        );
+        // Another conversation later: the saved variable counts.
+        let mut log = sim::quests::Log::default();
+        let mut later = Walk::new(conv.clone(), 2);
+        later.know(&log);
+        assert_eq!(first(&later), 24, "nothing saved: the data's order");
+        log.set_variable(quest, VAR_CE, 1);
+        let mut later = Walk::new(conv, 2);
+        later.know(&log);
+        assert_eq!(first(&later), 18, "saved: the peaceful branch");
+    }
+
+    #[test]
+    fn a_conversation_offers_the_missions_the_player_could_be_given() {
+        const VAR: u64 = 0xa9cb_998f_eba9_00cd;
+        let quest = 0xe000_a9cb_998f_eba9;
+        let (offered, instant, barred) = (
+            0xe000_0000_0000_0001,
+            0xe000_0000_0000_0002,
+            0xe000_0000_0000_0003,
+        );
+        // Start 1 leads to a grant (2), a reward granted and ended at once
+        // (3) and a grant behind a condition on a saved choice (4).
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    plain_start: true,
+                    next: vec![2, 3, 4],
+                    line: Some((String::new(), 1)),
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    grants: vec![offered],
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    grants: vec![instant],
+                    ends: vec![instant],
+                    ..Default::default()
+                },
+                Node {
+                    id: 4,
+                    grants: vec![barred],
+                    condition: vec![1, 1, 1, VAR, 1, 11, 8, 8, 8],
+                    ..Default::default()
+                },
+            ],
+            root: vec![1],
+            ..Default::default()
+        };
+        let quests = HashMap::new();
+        let mut log = sim::quests::Log::default();
+        assert_eq!(
+            offers(&conv, &quests, &log, "jedi_knight", false),
+            [offered, barred],
+            "nothing saved: the conditioned grant may still be reached"
+        );
+        log.set_variable(quest, VAR, 0);
+        assert_eq!(
+            offers(&conv, &quests, &log, "jedi_knight", false),
+            [offered],
+            "the saved choice rules the conditioned grant out"
+        );
+        log.take(offered);
+        assert!(
+            offers(&conv, &quests, &log, "jedi_knight", false).is_empty(),
+            "a mission held is no longer offered"
         );
     }
 

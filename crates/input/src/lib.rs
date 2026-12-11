@@ -97,6 +97,10 @@ pub enum Action {
     TakeCover,
     /// Resets the camera behind the character.
     CameraReset,
+    /// Draws the weapon, or puts it away (SWTOR's Z).
+    Holster,
+    /// Sits on the ground, or stands back up (SWTOR's X).
+    Sit,
 }
 
 /// Held buttons that change what other buttons do (gamepad bars).
@@ -230,7 +234,10 @@ impl Profile {
             .bind(Source::Key("KeyI".into()), none, Action::Inventory)
             .bind(Source::Key("KeyR".into()), none, Action::Rotation)
             .bind(Source::Key("ShiftLeft".into()), none, Action::Sprint)
-            .bind(Source::Key("KeyZ".into()), none, Action::Walk)
+            // SWTOR's keys: / walks, Z draws or puts away the weapon, X sits.
+            .bind(Source::Key("Slash".into()), none, Action::Walk)
+            .bind(Source::Key("KeyZ".into()), none, Action::Holster)
+            .bind(Source::Key("KeyX".into()), none, Action::Sit)
             .bind(Source::Key("NumLock".into()), none, Action::AutoRun)
             .bind(Source::Key("F1".into()), none, Action::TargetSelf)
             .bind(Source::Key("F2".into()), none, Action::FocusTarget)
@@ -380,7 +387,7 @@ impl PadButton {
     }
 }
 
-const SIMPLE_ACTIONS: [(Action, &str); 23] = [
+const SIMPLE_ACTIONS: [(Action, &str); 25] = [
     (Action::Rotation, "rotation"),
     (Action::Attack, "attack"),
     (Action::LockTarget, "lock_target"),
@@ -404,6 +411,8 @@ const SIMPLE_ACTIONS: [(Action, &str); 23] = [
     (Action::Menu, "menu"),
     (Action::Map, "map"),
     (Action::Inventory, "inventory"),
+    (Action::Holster, "holster"),
+    (Action::Sit, "sit"),
 ];
 
 impl Action {
@@ -621,6 +630,8 @@ impl HeldActions {
             Action::TargetSelf => 68,
             Action::TakeCover => 69,
             Action::CameraReset => 70,
+            Action::Holster => 71,
+            Action::Sit => 72,
         };
         Some(1u128 << idx)
     }

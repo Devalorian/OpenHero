@@ -521,6 +521,7 @@ mod tests {
             attacker: combat::Attacker::Player,
             level: 50,
             bonus_damage: 0.0,
+            weapon: None,
         }
     }
 
@@ -529,6 +530,7 @@ mod tests {
             attacker: combat::Attacker::Rank(NpcRank::Standard),
             level: 50,
             bonus_damage: 0.0,
+            weapon: None,
         }
     }
 

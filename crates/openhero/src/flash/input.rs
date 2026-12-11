@@ -4,6 +4,16 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use flash_hud::Value;
 
+/// Keys a test script presses (`press:L` in `OPENHERO_CHARSELECT_SCRIPT`),
+/// taken as the keys themselves the next frame.
+pub(crate) static SCRIPTED_KEYS: std::sync::Mutex<std::collections::BTreeSet<KeyCode>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a test script pressed `key`, taking the press.
+fn scripted(key: KeyCode) -> bool {
+    SCRIPTED_KEYS.lock().is_ok_and(|mut k| k.remove(&key))
+}
+
 use super::panels_sync::{build_dialog, build_hotkeys, build_options, options_fingerprint};
 use super::render::{SOLID_ALPHA, SharedHudGpuBridge};
 use super::{
@@ -26,7 +36,9 @@ pub(super) fn pointer(
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
     profiles: Option<Res<SavedProfiles>>,
     picker: Option<Res<viewer::chooser::Picker>>,
-    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    // The enemy spawner's list while it is open (`EnemyList`, every enemy
+    // record, is there from an area's load on and took the keys for good).
+    enemy_list: Option<Res<crate::spawner::EnemyPicker>>,
     gpu_bridge: Res<SharedHudGpuBridge>,
     mut flytext: ResMut<flytext_ui::FlytextState>,
     mut inventory: ResMut<inventory_ui::PlayerInventory>,
@@ -50,6 +62,48 @@ pub(super) fn pointer(
         }
         overlay.last_dialog_active = talk_active;
     }
+    // A conversation's overlays load as it begins: once the HUD has heard
+    // `onConversationStart`, the overlay window is told every overlay the
+    // conversation can fade to, `initializeOverlayWindow(count, types...,
+    // count, movies...)`, and loads them one after another, so the first
+    // `Fade to Overlay` finds its movie ready.
+    let preload = std::mem::take(&mut game.overlay_preload);
+    if !preload.is_empty() {
+        let count = Value::Number(preload.len() as f64);
+        let mut args = vec![count.clone()];
+        args.extend(preload.iter().map(|o| Value::Number(o.kind as f64)));
+        args.push(count);
+        args.extend(preload.iter().map(|o| Value::String(o.swf.clone())));
+        overlay.thread.invoke("initializeOverlayWindow", args);
+    }
+    // Each `Fade to Overlay` then turns its overlay on, `onOverlayWindowEnabled
+    // (type, priority, cinematic, fade time, movie)`, with the screen's own
+    // priority and cinematic flag; `Fade from Overlay` turns it off,
+    // `onOverlayWindowDisabled(type, fade time, callback)`.
+    for request in std::mem::take(&mut game.overlay_requests) {
+        let o = &request.overlay;
+        if request.on {
+            overlay.thread.invoke(
+                "onOverlayWindowEnabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(o.priority as f64),
+                    Value::Bool(o.cinematic),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::String(o.swf.clone()),
+                ],
+            );
+        } else {
+            overlay.thread.invoke(
+                "onOverlayWindowDisabled",
+                vec![
+                    Value::Number(o.kind as f64),
+                    Value::Number(f64::from(request.seconds)),
+                    Value::Bool(false),
+                ],
+            );
+        }
+    }
     if overlay.hotkeys_dirty || game.flash_prefs_open || game.menu.open {
         overlay.hotkeys_dirty = false;
         let hotkeys = build_hotkeys(&game);
@@ -63,6 +117,19 @@ pub(super) fn pointer(
                 overlay.last_hotkeys[i] = hash.clone();
             }
         }
+    }
+    // A side choice: SWTOR's light or dark side flash and its sound
+    // (`AlignmentDisplay`, opened on the reward's type).
+    for light in std::mem::take(&mut game.alignment_flash) {
+        let side = if light {
+            flash_hud::dialog::ForceRewardType::LightSide
+        } else {
+            flash_hud::dialog::ForceRewardType::DarkSide
+        };
+        overlay.thread.invoke(
+            "onForceAlignmentRewardChange",
+            vec![Value::Number(f64::from(side as u8))],
+        );
     }
     if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
         overlay.thread.skip_dialog(true);
@@ -89,7 +156,7 @@ pub(super) fn pointer(
         let schedule_sync = |overlay: &mut Overlay| {
             overlay.schedule_panel_sync();
         };
-        if keys.just_pressed(KeyCode::KeyC) {
+        if keys.just_pressed(KeyCode::KeyC) || scripted(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
             let open = overlay.char_sheet_open;
             overlay.open_panel("onChangedCharacterSheetEnabled", vec![Value::Bool(open)]);
@@ -104,7 +171,10 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
+        if action_just_pressed(input::Action::Inventory)
+            || keys.just_pressed(KeyCode::KeyB)
+            || scripted(KeyCode::KeyB)
+        {
             overlay.inventory_open = !overlay.inventory_open;
             let open = overlay.inventory_open;
             overlay.open_panel("onChangedGuiInventoryEnabled", vec![Value::Bool(open)]);
@@ -112,7 +182,7 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if keys.just_pressed(KeyCode::KeyL) {
+        if keys.just_pressed(KeyCode::KeyL) || scripted(KeyCode::KeyL) {
             overlay.mission_log_open = !overlay.mission_log_open;
             let open = overlay.mission_log_open;
             overlay.open_panel("onChangedMissionLogEnabled", vec![Value::Bool(open)]);
@@ -120,7 +190,10 @@ pub(super) fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if action_just_pressed(input::Action::Map) || keys.just_pressed(KeyCode::KeyM) {
+        if action_just_pressed(input::Action::Map)
+            || keys.just_pressed(KeyCode::KeyM)
+            || scripted(KeyCode::KeyM)
+        {
             overlay.map_open = !overlay.map_open;
             let open = overlay.map_open;
             overlay.open_panel("showWorldMap", vec![Value::Bool(open)]);
@@ -282,6 +355,62 @@ pub(super) fn pointer(
     }
 }
 
+/// SWTOR's Escape, in its order: it closes the open windows first, then
+/// clears the target, and only with nothing open or targeted opens the game
+/// options (Quit Game, Logout, Preferences, ...). The world map's overlay
+/// stays up, as in SWTOR.
+pub(super) fn escape(
+    mut overlay: ResMut<Overlay>,
+    mut game: ResMut<crate::Game>,
+    taxi: Option<Res<crate::taxi::TaxiWindow>>,
+) {
+    if !std::mem::take(&mut game.escape) {
+        return;
+    }
+    let o = &mut *overlay;
+    let g = &mut *game;
+    let mut closed = false;
+    let mut shut = |open: &mut bool, invoke: &str| {
+        if std::mem::take(open) {
+            o.thread.invoke(invoke, vec![Value::Bool(false)]);
+            closed = true;
+        }
+    };
+    shut(&mut o.game_options_open, "onChangedGameOptionsEnabled");
+    shut(&mut g.flash_prefs_open, "onChangedPreferencesWindowEnabled");
+    shut(&mut o.char_sheet_open, "onChangedCharacterSheetEnabled");
+    shut(&mut o.inventory_open, "onChangedGuiInventoryEnabled");
+    shut(&mut o.abilities_open, "onChangedAbilityPageEnabled");
+    shut(&mut o.mission_log_open, "onChangedMissionLogEnabled");
+    shut(&mut o.map_open, "showWorldMap");
+    shut(&mut o.ship_open, "onChangedShipSheetEnabled");
+    shut(&mut o.crew_skills_open, "onChangedGuiCrewSkillsEnabled");
+    shut(&mut o.layout_editor_open, "asInvokeOnToggleEditMode");
+    o.prefs_open = g.flash_prefs_open;
+    if taxi.is_some() {
+        crate::taxi::close();
+        closed = true;
+    }
+    if closed {
+        return;
+    }
+    let targeted = g.soft.current.is_some()
+        || g.picked_npc.is_some()
+        || g.world
+            .unit(sim::demo::PLAYER)
+            .is_some_and(|u| u.target.is_some());
+    if targeted {
+        g.soft.current = None;
+        g.soft.locked = false;
+        g.picked_npc = None;
+        g.queued.push(play::Intent::SetTarget(None));
+        return;
+    }
+    o.game_options_open = true;
+    o.thread
+        .invoke("onChangedGameOptionsEnabled", vec![Value::Bool(true)]);
+}
+
 /// Forward keyboard, character (`CharEvent`), and clipboard (`Ctrl+V`/`C`/`X`/`A`)
 /// input to the Scaleform HUD movie (`SF_GFx_GUIControl` key/char slots).
 pub(super) fn forward_keyboard(
@@ -290,7 +419,9 @@ pub(super) fn forward_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut events: MessageReader<bevy::input::keyboard::KeyboardInput>,
     picker: Option<Res<viewer::chooser::Picker>>,
-    enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    // The enemy spawner's list while it is open (`EnemyList`, every enemy
+    // record, is there from an area's load on and took the keys for good).
+    enemy_list: Option<Res<crate::spawner::EnemyPicker>>,
 ) {
     if !overlay.shown || game.creating || game.menu.open || picker.is_some() || enemy_list.is_some()
     {

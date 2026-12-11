@@ -8,7 +8,7 @@ use crate::avm1::property_decl::{
 };
 use crate::avm1::{ArrayBuilder, Attribute, Object, Value, globals};
 use crate::display_object::{
-    AutoSizeMode, EditText, TDisplayObject, TInteractiveObject, TextSelection,
+    AutoSizeMode, EditText, ScaleformShadow, TInteractiveObject, TextSelection,
 };
 use crate::html::TextFormat;
 use crate::string::{AvmString, WStr};
@@ -107,6 +107,18 @@ const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "condenseWhite" => property(tf_getter!(condense_white), tf_setter!(set_condense_white));
     "mouseWheelEnabled" => property(tf_getter!(mouse_wheel_enabled), tf_setter!(set_mouse_wheel_enabled));
     "styleSheet" => property(tf_getter!(style_sheet), tf_setter!(set_style_sheet));
+    // OpenHero patch: Scaleform's text extensions.
+    "verticalAlign" => property(tf_getter!(vertical_align), tf_setter!(set_vertical_align));
+    "textAutoSize" => property(tf_getter!(text_auto_size), tf_setter!(set_text_auto_size));
+    "shadowColor" => property(tf_getter!(shadow_color), tf_setter!(set_shadow_color));
+    "shadowAlpha" => property(tf_getter!(shadow_alpha), tf_setter!(set_shadow_alpha));
+    "shadowBlurX" => property(tf_getter!(shadow_blur_x), tf_setter!(set_shadow_blur_x));
+    "shadowBlurY" => property(tf_getter!(shadow_blur_y), tf_setter!(set_shadow_blur_y));
+    "shadowStrength" => property(tf_getter!(shadow_strength), tf_setter!(set_shadow_strength));
+    "shadowQuality" => property(tf_getter!(shadow_quality), tf_setter!(set_shadow_quality));
+    "shadowAngle" => property(tf_getter!(shadow_angle), tf_setter!(set_shadow_angle));
+    "shadowDistance" => property(tf_getter!(shadow_distance), tf_setter!(set_shadow_distance));
+    "shadowKnockOut" => property(tf_getter!(shadow_knockout), tf_setter!(set_shadow_knockout));
 };
 
 pub fn create_class<'gc>(
@@ -666,6 +678,16 @@ pub fn set_vertical_auto_size<'gc>(
             }
             this.set_autosize(AutoSizeMode::Left, activation.context);
         }
+        // The edge that stays put as the height changes: a nameplate's name
+        // (`bottom`) grows up from the health bar under it.
+        let anchor = if mode.eq_ignore_case(WStr::from_units(b"bottom")) {
+            2
+        } else if mode.eq_ignore_case(WStr::from_units(b"center")) {
+            1
+        } else {
+            0
+        };
+        this.set_vertical_anchor(anchor, activation.context);
     }
     Ok(())
 }
@@ -910,11 +932,13 @@ fn filters<'gc>(
     this: EditText<'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    // OpenHero patch: the filter drawing Scaleform's text shadow is not one
+    // of the script's own.
     Ok(ArrayBuilder::new(activation)
         .with(
-            this.filters()
-                .iter()
-                .map(|filter| bitmap_filter::filter_to_avm1(activation, filter.clone())),
+            this.script_filters()
+                .into_iter()
+                .map(|filter| bitmap_filter::filter_to_avm1(activation, filter)),
         )
         .into())
 }
@@ -935,7 +959,157 @@ fn set_filters<'gc>(
             }
         }
     }
-    this.set_filters(filters.into_boxed_slice());
+    // OpenHero patch: keeps Scaleform's text shadow after the script's
+    // filters.
+    this.set_script_filters(filters);
+    Ok(())
+}
+
+/// OpenHero patch: Scaleform's `verticalAlign`: "top", "center" or
+/// "bottom" ("none" is the top).
+fn vertical_align<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let name = match this.vertical_align() {
+        1 => "center",
+        2 => "bottom",
+        _ => "top",
+    };
+    Ok(AvmString::new_utf8(activation.gc(), name).into())
+}
+
+fn set_vertical_align<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    value: Value<'gc>,
+) -> Result<(), Error<'gc>> {
+    let mode = value.coerce_to_string(activation)?;
+    let align = if mode.eq_ignore_case(WStr::from_units(b"center")) {
+        1
+    } else if mode.eq_ignore_case(WStr::from_units(b"bottom")) {
+        2
+    } else {
+        0
+    };
+    this.set_vertical_align(align);
+    Ok(())
+}
+
+/// OpenHero patch: Scaleform's `textAutoSize`: "shrink" (and "fit", which
+/// only shrinks here) lays text that overflows its box out smaller.
+fn text_auto_size<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let name = if this.shrink_to_fit() {
+        "shrink"
+    } else {
+        "none"
+    };
+    Ok(AvmString::new_utf8(activation.gc(), name).into())
+}
+
+fn set_text_auto_size<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    value: Value<'gc>,
+) -> Result<(), Error<'gc>> {
+    let mode = value.coerce_to_string(activation)?;
+    let shrink = mode.eq_ignore_case(WStr::from_units(b"shrink"))
+        || mode.eq_ignore_case(WStr::from_units(b"fit"));
+    this.set_shrink_to_fit(shrink, activation.context);
+    Ok(())
+}
+
+/// OpenHero patch: changes one of Scaleform's text shadow settings. A value
+/// that is not a number leaves the setting as it was.
+fn set_shadow_number<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    value: Value<'gc>,
+    set: impl FnOnce(&mut ScaleformShadow, f64),
+) -> Result<(), Error<'gc>> {
+    let number = value.coerce_to_f64(activation)?;
+    let mut shadow = this.scaleform_shadow();
+    if number.is_finite() {
+        set(&mut shadow, number);
+    }
+    shadow.active = true;
+    this.set_scaleform_shadow(shadow);
+    Ok(())
+}
+
+macro_rules! shadow_number {
+    ($get:ident, $set:ident, $from:expr, $to:expr) => {
+        fn $get<'gc>(
+            this: EditText<'gc>,
+            _activation: &mut Activation<'_, 'gc>,
+        ) -> Result<Value<'gc>, Error<'gc>> {
+            let to: fn(&ScaleformShadow) -> f64 = $to;
+            Ok(to(&this.scaleform_shadow()).into())
+        }
+
+        fn $set<'gc>(
+            this: EditText<'gc>,
+            activation: &mut Activation<'_, 'gc>,
+            value: Value<'gc>,
+        ) -> Result<(), Error<'gc>> {
+            let from: fn(&mut ScaleformShadow, f64) = $from;
+            set_shadow_number(this, activation, value, from)
+        }
+    };
+}
+
+shadow_number!(
+    shadow_color,
+    set_shadow_color,
+    |s, v| s.color = (v as i64 as u32) & 0xFF_FFFF,
+    |s| s.color as f64
+);
+shadow_number!(shadow_alpha, set_shadow_alpha, |s, v| s.alpha = v, |s| s
+    .alpha);
+shadow_number!(shadow_blur_x, set_shadow_blur_x, |s, v| s.blur_x = v, |s| s
+    .blur_x);
+shadow_number!(shadow_blur_y, set_shadow_blur_y, |s, v| s.blur_y = v, |s| s
+    .blur_y);
+shadow_number!(
+    shadow_strength,
+    set_shadow_strength,
+    |s, v| s.strength = v,
+    |s| s.strength
+);
+shadow_number!(
+    shadow_quality,
+    set_shadow_quality,
+    |s, v| s.quality = v as i32,
+    |s| s.quality as f64
+);
+shadow_number!(shadow_angle, set_shadow_angle, |s, v| s.angle = v, |s| s
+    .angle);
+shadow_number!(
+    shadow_distance,
+    set_shadow_distance,
+    |s, v| s.distance = v,
+    |s| s.distance
+);
+
+fn shadow_knockout<'gc>(
+    this: EditText<'gc>,
+    _activation: &mut Activation<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    Ok(this.scaleform_shadow().knockout.into())
+}
+
+fn set_shadow_knockout<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    value: Value<'gc>,
+) -> Result<(), Error<'gc>> {
+    let mut shadow = this.scaleform_shadow();
+    shadow.knockout = value.as_bool(activation.swf_version());
+    shadow.active = true;
+    this.set_scaleform_shadow(shadow);
     Ok(())
 }
 

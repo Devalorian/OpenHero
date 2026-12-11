@@ -23,6 +23,10 @@ pub(super) struct NameplateOverlayNode;
 #[derive(Resource, Default)]
 pub(super) struct GameUiFont(pub(super) Option<Handle<Font>>);
 
+/// SWTOREuro Bold, the face SWTOR's headers and combat numbers use.
+#[derive(Resource, Default)]
+pub(crate) struct GameUiFontBold(pub(crate) Option<Handle<Font>>);
+
 #[derive(Resource, Default)]
 pub(super) struct FontLibrarySwf(pub(super) Option<Vec<u8>>);
 
@@ -214,6 +218,7 @@ pub(super) fn swap_hud_gpu_texture(
 pub(super) fn load_game_ui_font(
     shared: Option<Res<viewer::SharedInstall>>,
     mut ui_font: ResMut<GameUiFont>,
+    mut bold_font: ResMut<GameUiFontBold>,
     mut font_swf: ResMut<FontLibrarySwf>,
     mut fonts: ResMut<Assets<Font>>,
 ) {
@@ -237,6 +242,10 @@ pub(super) fn load_game_ui_font(
             info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
         }
         Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
+    }
+    match flash_hud::load_game_ttf(install, "SWTOREuro", true, false) {
+        Ok(bytes) => bold_font.0 = Some(fonts.add(Font::from_bytes(bytes))),
+        Err(error) => warn!("could not extract SWTOREuro Bold for UI text: {error}"),
     }
 }
 
@@ -402,7 +411,41 @@ pub(super) fn resize(
     }
 }
 
-/// Copy the newest drawn frame into the overlay image.
+/// The nameplates drawn from the places `sync::sync_nameplates` sent this
+/// frame, waited for a little (the HUD thread lays them out and draws them
+/// the moment they arrive), so they move with the camera instead of a frame
+/// or two behind it.
+pub(super) fn show_nameplates(
+    mut overlay: ResMut<Overlay>,
+    mut images: ResMut<Assets<Image>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
+) {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(6);
+    let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
+    if using_shared_gpu {
+        if let Some(np_frame) = overlay.thread.wait_nameplates_gpu_frame(WAIT) {
+            let (w, h) = (np_frame.width, np_frame.height);
+            let handle = overlay.nameplates_image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h, false));
+            }
+            if let Ok(mut guard) = gpu_bridge.state.lock() {
+                guard.pending_nameplates_frame = Some(np_frame);
+            }
+            overlay.nameplates_shown = true;
+        }
+    } else if let Some(np_frame) = overlay.thread.wait_nameplates_frame(WAIT) {
+        let handle = overlay.nameplates_image.clone();
+        let mut image = blank(np_frame.width, np_frame.height, true);
+        image.data = Some(np_frame.rgba);
+        let _ = images.insert(&handle, image);
+        overlay.nameplates_shown = true;
+    }
+}
+
 pub(super) fn show(
     mut overlay: ResMut<Overlay>,
     mut images: ResMut<Assets<Image>>,
@@ -438,7 +481,6 @@ pub(super) fn show(
     let using_shared_gpu = gpu_bridge.active.load(std::sync::atomic::Ordering::Relaxed);
     if using_shared_gpu {
         let mut pending = None;
-        let mut pending_nameplates = None;
         if let Some(frame) = overlay.thread.take_gpu_frame() {
             overlay.frame_age_ms += frame.drawn_at.elapsed().as_secs_f32() * 1000.0;
             overlay.frame_age_count += 1;
@@ -462,38 +504,14 @@ pub(super) fn show(
                 info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
             }
         }
-        if let Some(np_frame) = overlay.thread.take_nameplates_gpu_frame() {
-            let (w, h) = (np_frame.width, np_frame.height);
-            let handle = overlay.nameplates_image.clone();
-            let fits = images
-                .get(&handle)
-                .is_some_and(|i| i.width() == w && i.height() == h);
-            if !fits {
-                let _ = images.insert(&handle, blank(w, h, false));
-            }
-            pending_nameplates = Some(np_frame);
-            overlay.nameplates_shown = true;
-        }
-        // One lock for both frames, and none at all on a frame the HUD drew
-        // nothing for.
-        if (pending.is_some() || pending_nameplates.is_some())
+        // The nameplates come in through `show_nameplates`, on their own
+        // thread's frames. No lock at all on a frame the HUD drew nothing for.
+        if pending.is_some()
             && let Ok(mut guard) = gpu_bridge.state.lock()
         {
-            if pending.is_some() {
-                guard.pending_frame = pending;
-            }
-            if pending_nameplates.is_some() {
-                guard.pending_nameplates_frame = pending_nameplates;
-            }
+            guard.pending_frame = pending;
         }
         return;
-    }
-    if let Some(np_frame) = overlay.thread.take_nameplates_frame() {
-        let handle = overlay.nameplates_image.clone();
-        let mut image = blank(np_frame.width, np_frame.height, true);
-        image.data = Some(np_frame.rgba);
-        let _ = images.insert(&handle, image);
-        overlay.nameplates_shown = true;
     }
     let Some(frame) = overlay.thread.take_frame() else {
         return;
@@ -556,17 +574,26 @@ impl Overlay {
             hotkeys_dirty: true,
             last_missions_hash: None,
             last_char_sheet_key: None,
+            last_origin_answer: None,
+            last_name_answer: None,
+            last_alignment: None,
+            last_discipline: None,
             drag_source: None,
             untracked_quests: std::collections::HashSet::new(),
             player_xp: 0,
             player_level: 1,
+            player_xp_needed: 0,
             last_missions: Vec::new(),
+            reward_looks: Default::default(),
             last_map_info: flash_hud::panels::MapInfo::default(),
             last_pos: None,
             last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
             char_sheet_open: false,
             inventory_open: false,
             mission_log_open: false,
+            death_window_open: false,
+            answer_call: None,
+            game_options_open: false,
             abilities_open: false,
             map_open: false,
             layout_editor_open: false,
@@ -582,7 +609,6 @@ impl Overlay {
             panel_sync_follow_up: None,
             last_codex_area: None,
             last_discipline_loadout: None,
-            area_map_notes: Vec::new(),
             last_map_notes_hash: 0,
             synthetic_mouse_until: None,
             pending_panel_events: Vec::new(),

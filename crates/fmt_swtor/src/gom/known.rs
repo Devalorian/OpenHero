@@ -91,6 +91,21 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         "rank",
         "matches the second number of a variant's name suffix (`/22/7`)",
     ),
+    (
+        0x4000_0043_e625_f520,
+        "charges_initial",
+        "charges it starts with (int; Force Leap 1, Scamper 2; none: 0)",
+    ),
+    (
+        0x4000_0043_e625_f521,
+        "charges_max",
+        "the most charges it holds (int; Scamper 2, Force Clarity 4)",
+    ),
+    (
+        0x4000_0043_e625_f522,
+        "charge_recharge",
+        "seconds a charge takes to come back when not its cooldown (int; Shoulder Cannon 15)",
+    ),
 ];
 
 /// A field's name, if known.
@@ -127,6 +142,11 @@ pub struct Ability {
     pub effect_ids: Vec<u64>,
     pub root_effect: Option<u64>,
     pub cooldown_timer_specs: Vec<u64>,
+    /// Charges it starts with and holds at most, and the seconds one takes
+    /// to come back when that is not its cooldown.
+    pub charges_initial: Option<i64>,
+    pub charges_max: Option<i64>,
+    pub charge_recharge_seconds: Option<i64>,
 }
 
 fn ref_id(v: &Value) -> Option<u64> {
@@ -165,6 +185,9 @@ impl Ability {
                 (Some("effect_ids"), v) => a.effect_ids = ref_list(v),
                 (Some("root_effect"), v) => a.root_effect = ref_id(v),
                 (Some("cooldown_timer_specs"), v) => a.cooldown_timer_specs = ref_list(v),
+                (Some("charges_initial"), Value::Int(v)) => a.charges_initial = Some(*v),
+                (Some("charges_max"), Value::Int(v)) => a.charges_max = Some(*v),
+                (Some("charge_recharge"), Value::Int(v)) => a.charge_recharge_seconds = Some(*v),
                 _ => {}
             }
         }
@@ -273,6 +296,9 @@ pub const PARAM_REGEN_SHARE: i64 = 108;
 /// `effAction_BallisticToCaster`: the target is pulled to the caster
 /// (Harpoon).
 pub const ACTION_BALLISTIC_TO_CASTER: i64 = 36;
+/// Forces the target to attack the caster while its effect lasts: the
+/// taunts (Jedi Knight and Sith Warrior Taunt carry it in a 6 s effect).
+pub const ACTION_TAUNT: i64 = 106;
 /// `effAction_AbilityInterrupt`: breaks the target's cast (an interrupt).
 pub const ACTION_ABILITY_INTERRUPT: i64 = 25;
 pub const ACTION_BALLISTIC_TO_TARGET: i64 = 51;
@@ -374,6 +400,39 @@ pub struct Action {
     pub ints: Vec<(i64, i64)>,
     /// Every string parameter, by its key.
     pub strings: Vec<(i64, String)>,
+    /// Every true boolean parameter, by its key.
+    pub flags: Vec<i64>,
+    /// The effect tags it names (`effParam` tag sets: the keys of its
+    /// tag map, each a tag's hash), as a `Dispel` or `GrantImmunity` does.
+    pub tags: Vec<i64>,
+}
+
+/// The map of an action's boolean parameters.
+pub const BOOL_PARAMS: u64 = 0x4000_0004_e251_d1d3;
+/// The map of an action's time parameters (ms).
+pub const TIME_PARAMS: u64 = 0x4000_0004_e27e_11d1;
+
+impl Action {
+    /// Whether a boolean parameter is set true.
+    pub fn flag(&self, key: i64) -> bool {
+        self.flags.contains(&key)
+    }
+}
+
+/// An action's or initializer's tag set: a map from each tag's hash to
+/// true (`SetTags`, `Dispel`, `GrantImmunity`).
+pub const TAG_SET: u64 = 0x4000_0004_e251_d1d7;
+
+/// The keys of a tag set (`TAG_SET`) among `fields`.
+pub fn tag_set(fields: &[Field]) -> Vec<i64> {
+    match field(fields, TAG_SET) {
+        Some(Value::Map(m)) => m
+            .iter()
+            .filter(|(_, v)| matches!(v, Value::Bool(true)))
+            .filter_map(|(k, _)| int_value(k))
+            .collect(),
+        _ => vec![],
+    }
 }
 
 impl Action {
@@ -446,6 +505,8 @@ pub struct EffectMeta {
     pub restore: Option<f32>,
     /// Whether it pulls its target to the caster (action 36).
     pub pulls: bool,
+    /// Whether it forces its target onto the caster (action 106).
+    pub taunts: bool,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -495,6 +556,49 @@ pub fn damage_actions(fields: &[Field]) -> Vec<Damage> {
         .collect()
 }
 
+/// An action that starts another branch of the same effect: the actions
+/// after it are an alternative to the ones before it (Force Leap holds its
+/// damage twice, one on each side of it, and strikes once) ([verify]).
+pub const ACTION_BRANCH: i64 = 20;
+/// A damage action's weapon slot (1 main hand, 2 off hand).
+pub const PARAM_WEAPON_SLOT: i64 = 155;
+
+/// The weapon follow-ups an effect lands after a strike: a main-hand
+/// weapon action with no coefficient and no share of its own (only an
+/// amount modifier) that comes after another damage action of the same
+/// branch, before any [`ACTION_BRANCH`]. Slash and Cyclone Slash carry one.
+/// Off-hand actions (weapon slot 2) are left out, as no off-hand weapon is
+/// wielded; other repeated damage actions are taken for alternatives, not
+/// further strikes, since the conditions that choose between them are not
+/// read ([verify]).
+pub fn follow_up_actions(fields: &[Field]) -> Vec<Damage> {
+    let mut out = vec![];
+    let mut struck = false;
+    for action in actions(fields) {
+        if action.kind == ACTION_BRANCH {
+            break;
+        }
+        if action.kind != ACTION_DAMAGE && action.kind != ACTION_WEAPON_DAMAGE {
+            continue;
+        }
+        if action.int(PARAM_WEAPON_SLOT) == Some(2) {
+            continue;
+        }
+        let d = action.damage;
+        // The record's own coefficient: a weapon action's 0 reads as 1.
+        let weapon_only = action.kind == ACTION_WEAPON_DAMAGE
+            && action.float(PARAM_COEFFICIENT).unwrap_or(0.0) == 0.0
+            && d.standard_health_min == 0.0
+            && d.standard_health_max == 0.0
+            && d.amount_modifier > -1.0;
+        if struck && weapon_only {
+            out.push(d);
+        }
+        struck = true;
+    }
+    out
+}
+
 fn int_value(v: &Value) -> Option<i64> {
     match v {
         Value::Int(x) | Value::Enum(x) | Value::Time(x) => Some(*x),
@@ -514,16 +618,21 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
                 .collect(),
             _ => vec![],
         };
-        let ints: Vec<(i64, i64)> = match field(fields, INT_PARAMS) {
-            Some(Value::Map(m)) => m
-                .iter()
-                .filter_map(|(k, v)| match (int_value(k), int_value(v)) {
-                    (Some(k), Some(x)) => Some((k, x)),
-                    _ => None,
-                })
-                .collect(),
-            _ => vec![],
-        };
+        // Integer parameters, and times (`TravelTime`, `Duration`) in ms:
+        // the parameter keys are one enum, so they never collide.
+        let ints: Vec<(i64, i64)> = [INT_PARAMS, TIME_PARAMS]
+            .into_iter()
+            .flat_map(|map| match field(fields, map) {
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .filter_map(|(k, v)| match (int_value(k), int_value(v)) {
+                        (Some(k), Some(x)) => Some((k, x)),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+            .collect();
         let strings: Vec<(i64, String)> = match field(fields, STRING_PARAMS) {
             Some(Value::Map(m)) => m
                 .iter()
@@ -555,6 +664,15 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
             floats,
             ints,
             strings,
+            flags: match field(fields, BOOL_PARAMS) {
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .filter(|(_, v)| matches!(v, Value::Bool(true)))
+                    .filter_map(|(k, _)| int_value(k))
+                    .collect(),
+                _ => vec![],
+            },
+            tags: tag_set(fields),
         });
     }
     for f in fields {
@@ -660,6 +778,7 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
             ACTION_TELEPORT_TO_TARGET | ACTION_BALLISTIC_TO_TARGET => meta.to_target = true,
             ACTION_ABILITY_INTERRUPT => meta.interrupts = true,
             ACTION_BALLISTIC_TO_CASTER => meta.pulls = true,
+            ACTION_TAUNT => meta.taunts = true,
             ACTION_REGEN_HEALTH => {
                 if let Some(share) = action.float(PARAM_REGEN_SHARE).filter(|s| *s > 0.0) {
                     meta.regen_share = Some(meta.regen_share.unwrap_or(0.0).max(share));
@@ -902,6 +1021,208 @@ pub struct ShieldTier {
     pub range_absorb: f32,
     pub tech_absorb: f32,
     pub force_absorb: f32,
+}
+
+/// The weapon table, `cbtWeaponPerLevelPrototype`: for each weapon kind
+/// (the `ref` an item's `cbtWeaponSpec` names), each item quality (1 the
+/// lowest) and each item level, the weapon's damage range and the rating it
+/// adds. Stat 13 is `cbtDamageMin` and 12 `cbtDamageMax`, as `modStatData`
+/// names them; 158 and 161 are its Force and tech power.
+pub const WEAPON_TABLE: &str = "cbtWeaponPerLevelPrototype";
+pub const WEAPON_TABLE_MAP: u64 = 0x4000_0027_8630_6132;
+pub const STAT_DAMAGE_MAX: i64 = 12;
+pub const STAT_DAMAGE_MIN: i64 = 13;
+
+/// An item's weapon kind (`cbtWeaponSpec`, the key of [`WEAPON_TABLE`]),
+/// its quality (2 standard, 3 premium, 4 prototype, as the item paths name
+/// them) and its item level.
+pub const ITEM_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
+pub const ITEM_QUALITY: u64 = 0x4000_0002_c7c4_8e7d;
+pub const ITEM_LEVEL: u64 = 0x4000_0002_c7c4_8e7c;
+
+/// What a weapon item looks its damage up by in [`WeaponTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponItem {
+    pub spec: u64,
+    pub quality: i64,
+    pub item_level: i64,
+}
+
+impl WeaponItem {
+    /// Reads an `itm.*` weapon record; `None` when it names no weapon kind.
+    pub fn from_fields(f: &Fields) -> Option<WeaponItem> {
+        Some(WeaponItem {
+            spec: field(&f.fields, ITEM_WEAPON_SPEC).and_then(ref_id)?,
+            quality: field(&f.fields, ITEM_QUALITY)
+                .and_then(int_value)
+                .unwrap_or(1),
+            item_level: field(&f.fields, ITEM_LEVEL)
+                .and_then(int_value)
+                .unwrap_or(1),
+        })
+    }
+}
+
+/// One weapon's damage at one item level: the range a hit with it rolls.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeaponDamage {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// The install's weapon damage by kind, quality and item level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeaponTable {
+    /// Weapon kind, then quality, then (level, damage) sorted by level.
+    pub by_spec: Vec<(u64, Vec<(i64, Vec<(i64, WeaponDamage)>)>)>,
+}
+
+impl WeaponTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == WEAPON_TABLE_MAP) else {
+            return WeaponTable::default();
+        };
+        let Value::Map(specs) = &field.value else {
+            return WeaponTable::default();
+        };
+        let float = |v: &Value| match v {
+            Value::Float(x) => Some(*x),
+            Value::Int(x) => Some(*x as f32),
+            _ => None,
+        };
+        let mut by_spec = Vec::new();
+        for (spec, qualities) in specs {
+            let (Some(spec), Value::Map(qualities)) = (ref_id(spec), qualities) else {
+                continue;
+            };
+            let mut by_quality = Vec::new();
+            for (quality, levels) in qualities {
+                let (Some(quality), Value::Map(levels)) = (int_value(quality), levels) else {
+                    continue;
+                };
+                let mut rows = Vec::new();
+                for (level, stats) in levels {
+                    let (Some(level), Value::Map(stats)) = (int_value(level), stats) else {
+                        continue;
+                    };
+                    let stat = |id: i64| {
+                        stats
+                            .iter()
+                            .find(|(k, _)| int_value(k) == Some(id))
+                            .and_then(|(_, v)| float(v))
+                    };
+                    if let (Some(min), Some(max)) = (stat(STAT_DAMAGE_MIN), stat(STAT_DAMAGE_MAX)) {
+                        rows.push((level, WeaponDamage { min, max }));
+                    }
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                by_quality.push((quality, rows));
+            }
+            by_quality.sort_by_key(|(quality, _)| *quality);
+            by_spec.push((spec, by_quality));
+        }
+        by_spec.sort_by_key(|(spec, _)| *spec);
+        WeaponTable { by_spec }
+    }
+
+    /// A weapon's damage at `level`, or at the highest level below it the
+    /// table holds; the nearest quality at or below `quality` when that one
+    /// is missing.
+    pub fn damage(&self, spec: u64, quality: i64, level: i64) -> Option<WeaponDamage> {
+        let qualities = &self.by_spec.iter().find(|(s, _)| *s == spec)?.1;
+        let rows = qualities
+            .iter()
+            .filter(|(q, _)| *q <= quality.max(1))
+            .max_by_key(|(q, _)| *q)
+            .or_else(|| qualities.first())
+            .map(|(_, rows)| rows)?;
+        rows.iter()
+            .filter(|(l, _)| *l <= level.max(1))
+            .max_by_key(|(l, _)| *l)
+            .or_else(|| rows.first())
+            .map(|(_, d)| *d)
+    }
+}
+
+/// The armour table, `cbtArmorPerLevel`: for each armour weight, each item
+/// quality and each item level, the armour rating each slot's piece gives.
+/// Its four weights rank light < medium < heavy, the heavy one twice (their
+/// numbers agree); the slots are the item slot ids gear names in
+/// `itmSlotTypes`.
+pub const ARMOR_TABLE: &str = "cbtArmorPerLevel";
+pub const ARMOR_TABLE_MAP: u64 = 0x4000_0048_a2f9_99a8;
+pub const ARMOR_LIGHT: i64 = 5_763_611_092_890_301_551;
+pub const ARMOR_MEDIUM: i64 = 589_686_270_506_543_030;
+pub const ARMOR_HEAVY: i64 = 1_138_086_775_958_122_321;
+/// The seven armour slots, as an armour set's items name them: wrists,
+/// waist, chest, head, feet, hands and legs.
+pub const ARMOR_SLOTS: [i64; 7] = [5, 6, 7, 9, 10, 11, 13];
+
+/// The install's armour ratings by weight, quality, level and slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArmorTable {
+    /// Weight, then quality, then (level, (slot, rating) pairs) by level.
+    pub by_weight: Vec<(i64, Vec<(i64, Vec<(i64, Vec<(i64, i64)>)>)>)>,
+}
+
+impl ArmorTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == ARMOR_TABLE_MAP) else {
+            return ArmorTable::default();
+        };
+        let Value::Map(weights) = &field.value else {
+            return ArmorTable::default();
+        };
+        let mut by_weight = Vec::new();
+        for (weight, qualities) in weights {
+            let (Some(weight), Value::Map(qualities)) = (int_value(weight), qualities) else {
+                continue;
+            };
+            let mut by_quality = Vec::new();
+            for (quality, levels) in qualities {
+                let (Some(quality), Value::Map(levels)) = (int_value(quality), levels) else {
+                    continue;
+                };
+                let mut rows = Vec::new();
+                for (level, slots) in levels {
+                    let (Some(level), Value::Map(slots)) = (int_value(level), slots) else {
+                        continue;
+                    };
+                    let slots: Vec<(i64, i64)> = slots
+                        .iter()
+                        .filter_map(|(s, r)| Some((int_value(s)?, int_value(r)?)))
+                        .collect();
+                    rows.push((level, slots));
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                by_quality.push((quality, rows));
+            }
+            by_quality.sort_by_key(|(quality, _)| *quality);
+            by_weight.push((weight, by_quality));
+        }
+        by_weight.sort_by_key(|(weight, _)| *weight);
+        ArmorTable { by_weight }
+    }
+
+    /// A whole armour set's rating: the seven armour slots summed, at
+    /// `level` or the highest level below it the table holds.
+    pub fn set_rating(&self, weight: i64, quality: i64, level: i64) -> Option<i64> {
+        let qualities = &self.by_weight.iter().find(|(w, _)| *w == weight)?.1;
+        let rows = &qualities.iter().find(|(q, _)| *q == quality)?.1;
+        let slots = &rows
+            .iter()
+            .filter(|(l, _)| *l <= level.max(1))
+            .max_by_key(|(l, _)| *l)
+            .or_else(|| rows.first())?
+            .1;
+        Some(
+            slots
+                .iter()
+                .filter(|(slot, _)| ARMOR_SLOTS.contains(slot))
+                .map(|(_, rating)| *rating)
+                .sum(),
+        )
+    }
 }
 
 /// The install's names for stats, from `modStatData`'s dotted map.
@@ -1348,6 +1669,119 @@ mod table_tests {
     use super::*;
 
     #[test]
+    fn the_armor_table_sums_a_whole_set() {
+        let slots = |base: i64| {
+            Value::Map(
+                (1..=40)
+                    .filter(|s| [5, 6, 7, 9, 10, 11, 13, 14, 40].contains(s))
+                    .map(|s| (Value::Enum(s), Value::Int(base + s)))
+                    .collect(),
+            )
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: ARMOR_TABLE_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(ARMOR_MEDIUM),
+                    Value::Map(vec![(
+                        Value::Enum(3),
+                        Value::Map(vec![
+                            (Value::Int(1), slots(0)),
+                            (Value::Int(50), slots(100)),
+                        ]),
+                    )]),
+                )]),
+            }],
+        };
+        let t = ArmorTable::from_fields(&f);
+        // 5 + 6 + 7 + 9 + 10 + 11 + 13: slots 14 and 40 are not armour.
+        assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 1), Some(61));
+        assert_eq!(t.set_rating(ARMOR_MEDIUM, 3, 60), Some(761));
+        assert_eq!(t.set_rating(ARMOR_HEAVY, 3, 60), None);
+    }
+
+    #[test]
+    fn a_weapon_item_names_its_kind_quality_and_item_level() {
+        let fl = |id: u64, value: Value| Field { id, kind: 0, value };
+        let f = Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![
+                fl(ITEM_LEVEL, Value::Int(1)),
+                fl(ITEM_QUALITY, Value::Enum(2)),
+                fl(ITEM_WEAPON_SPEC, Value::Ref(0xe000_5423_10e1_2851)),
+            ],
+        };
+        assert_eq!(
+            WeaponItem::from_fields(&f),
+            Some(WeaponItem {
+                spec: 0xe000_5423_10e1_2851,
+                quality: 2,
+                item_level: 1
+            })
+        );
+        let no_weapon = Fields {
+            header_ids: vec![],
+            class: 161,
+            fields: vec![fl(ITEM_LEVEL, Value::Int(1))],
+        };
+        assert_eq!(WeaponItem::from_fields(&no_weapon), None);
+    }
+
+    #[test]
+    fn the_weapon_table_reads_damage_by_kind_quality_and_level() {
+        let row = |min: f32, max: f32| {
+            Value::Map(vec![
+                (Value::Enum(STAT_DAMAGE_MAX), Value::Float(max)),
+                (Value::Enum(STAT_DAMAGE_MIN), Value::Float(min)),
+                (Value::Enum(158), Value::Float(42.0)),
+            ])
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: WEAPON_TABLE_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Ref(0xe000_34eb_16dd_a0f6),
+                    Value::Map(vec![
+                        (
+                            Value::Enum(1),
+                            Value::Map(vec![
+                                (Value::Int(1), row(22.0, 34.0)),
+                                (Value::Int(10), row(60.0, 90.0)),
+                            ]),
+                        ),
+                        (
+                            Value::Enum(3),
+                            Value::Map(vec![(Value::Int(1), row(49.0, 60.0))]),
+                        ),
+                    ]),
+                )]),
+            }],
+        };
+        let t = WeaponTable::from_fields(&f);
+        let saber = 0xe000_34eb_16dd_a0f6;
+        assert_eq!(
+            t.damage(saber, 1, 1),
+            Some(WeaponDamage {
+                min: 22.0,
+                max: 34.0
+            })
+        );
+        // Between levels the row below is read; a missing quality falls to
+        // the nearest one under it.
+        assert_eq!(t.damage(saber, 1, 15).map(|d| d.max), Some(90.0));
+        assert_eq!(t.damage(saber, 2, 1).map(|d| d.min), Some(22.0));
+        assert_eq!(t.damage(saber, 5, 1).map(|d| d.min), Some(49.0));
+        assert_eq!(t.damage(1, 1, 1), None, "an unknown weapon kind");
+    }
+
+    #[test]
     fn the_shield_table_reads_its_tiers() {
         let row = |chance: f32, absorb: f32| {
             Value::Object(vec![
@@ -1547,6 +1981,9 @@ pub const SPN_ENCOUNTER_MUSIC_COMBAT_MAIN: u64 = 0x4000_0007_00a1_ed6a;
 pub const SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS: u64 = 0x4000_0007_00a1_ed6b;
 pub const SPN_ENCOUNTER_MUSIC_COMBAT_INTRO: u64 = 0x4000_0007_00a1_ed68;
 pub const SPN_ENCOUNTER_MAX_ALIVE: u64 = 0x4000_0004_382d_9b19;
+/// `true` on the world's standing mob encounters; dynamic-event encounters
+/// leave it out. Its name is not known: read as "this encounter respawns".
+pub const SPN_ENCOUNTER_WORLD_MOB: u64 = 0x4000_0004_1b1b_e4f1;
 
 // --- Player class and discipline fields --------------------------------
 
@@ -1590,6 +2027,13 @@ pub const MAP_PAGE_PARENT: u64 = 0x4000_001c_bafd_9c86;
 /// not be the page's (`map_int_jedi_temple_fl01` shows
 /// `map_int_jedi_temple_floor01`).
 pub const MAP_PAGE_TRIGGERS: u64 = 0x4000_0030_679d_7330;
+/// The map tags a page answers to: the tags an area's map notes name in
+/// `mpnMapTags` to show on it (the Tython overworld page answers to
+/// `map_tython_overworld`).
+pub const MAP_PAGE_TAGS: u64 = 0x4000_0003_b970_d7b7;
+/// The id of a page's display name in the `str.sys.worldmap` table (Tython's
+/// overworld: "Tython"; `map_int_gnarls_retreat`: "Masters' Retreat").
+pub const MAP_PAGE_NAME_STRING: u64 = 0x4000_0000_858f_c65e;
 
 /// The hash `mapdata` files names under: FNV-1a (64-bit) of the name in upper
 /// case.
@@ -1619,6 +2063,10 @@ pub struct MapPage {
     pub parent: Option<u64>,
     /// [`MAP_PAGE_TRIGGERS`]: the name hashes of the boxes that show it.
     pub triggers: Vec<u64>,
+    /// [`MAP_PAGE_TAGS`].
+    pub tags: Vec<String>,
+    /// [`MAP_PAGE_NAME_STRING`].
+    pub name_string: Option<u64>,
 }
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
@@ -1672,6 +2120,18 @@ impl WorldAreaMeta {
                                 }
                                 (MAP_PAGE_ID, Value::Int(v)) => page.id = Some(*v as u64),
                                 (MAP_PAGE_PARENT, Value::Int(v)) => page.parent = Some(*v as u64),
+                                (MAP_PAGE_NAME_STRING, Value::Int(v)) => {
+                                    page.name_string = Some(*v as u64)
+                                }
+                                (MAP_PAGE_TAGS, Value::List(items)) => {
+                                    page.tags = items
+                                        .iter()
+                                        .filter_map(|v| match v {
+                                            Value::Str(s) => Some(s.to_ascii_lowercase()),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                }
                                 (MAP_PAGE_TRIGGERS, Value::Map(entries)) => {
                                     page.triggers = entries
                                         .iter()
@@ -1812,6 +2272,8 @@ pub const ITM_BINDING_RULE: u64 = 0x4000_0002_c7c4_8e7f;
 pub const ITM_MINIMUM_LEVEL: u64 = 0x4000_0002_c7c4_8e80;
 pub const ITM_VALUE: u64 = 0x4000_0002_c7c4_8e8e;
 pub const ITM_NAME_ENCODED: u64 = 0x4000_000a_b30b_6c77;
+/// How many make a full stack: 20 for the first medpac; gear has none.
+pub const ITM_STACK_SIZE: u64 = 0x4000_0002_ae77_3354;
 pub const ITM_SHIELD_SPEC: u64 = 0x4000_001c_f070_8c61;
 pub const ITM_ARMOR_SPEC: u64 = 0x4000_0048_a2f9_99a6;
 pub const ITM_EFFECTIVE_RATING: u64 = 0x4000_004f_191f_29c8;
@@ -1841,6 +2303,8 @@ pub struct ItemRecord {
     pub weapon_spec: Option<u64>,
     pub weapon_appearance_spec: Option<String>,
     pub sound_type: Option<String>,
+    /// How many make a full stack; none for an item that does not stack.
+    pub stack_size: Option<i64>,
 }
 
 impl ItemRecord {
@@ -1874,6 +2338,7 @@ impl ItemRecord {
                     out.weapon_appearance_spec = Some(s.clone())
                 }
                 (ITM_SOUND_TYPE, Value::Str(s)) => out.sound_type = Some(s.clone()),
+                (ITM_STACK_SIZE, v) => out.stack_size = int_value(v),
                 _ => {}
             }
         }
@@ -2889,6 +3354,9 @@ pub struct Encounter {
     pub music_combat_main: Option<String>,
     /// Combat victory music cue (`spnEncounterMusicCombatSuccess`).
     pub music_combat_success: Option<String>,
+    /// Whether this is one of the world's standing mob encounters, whose
+    /// units come back after they are defeated ([`SPN_ENCOUNTER_WORLD_MOB`]).
+    pub world_mob: bool,
 }
 
 impl Encounter {
@@ -2903,6 +3371,7 @@ impl Encounter {
                     enc.aggro_delay_max_secs = Some(*v)
                 }
                 (SPN_ENCOUNTER_MAX_ALIVE, v) => enc.max_alive = int_value(v),
+                (SPN_ENCOUNTER_WORLD_MOB, Value::Bool(b)) => enc.world_mob = *b,
                 (SPN_ENCOUNTER_MUSIC_COMBAT_INTRO, Value::Str(s)) => {
                     enc.music_combat_intro = Some(s.clone())
                 }
@@ -3060,6 +3529,7 @@ mod combat_movement_tests {
                                 ),
                             ]),
                             Value::Object(vec![fl(ACTION_TYPE, Value::Enum(ACTION_STUN))]),
+                            Value::Object(vec![fl(ACTION_TYPE, Value::Enum(ACTION_TAUNT))]),
                         ]),
                     ),
                 ])]),
@@ -3071,6 +3541,7 @@ mod combat_movement_tests {
         assert_eq!(meta.gcd_ms, Some(1_500));
         assert_eq!(meta.action_point_gain, 2.0);
         assert!(meta.has_stun);
+        assert!(meta.taunts, "action 106 forces the target onto the caster");
         assert_eq!(meta.spell_type, SpellType::Force);
         assert_eq!(
             meta.areas,

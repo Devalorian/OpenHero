@@ -33,6 +33,17 @@ pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
 /// Journal entry string IDs for a step (`qstStepJournalEntryStringIdList`).
 pub const STEP_JOURNAL_ENTRIES: u64 = 0x4000_0034_c8b8_9fb1;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
+/// A step's phasing: spawners and encounters (by record id) the step shows
+/// or hides, each an object carrying [`PHASE_SHOWN`] or [`PHASE_HIDDEN`].
+/// One the step doesn't name keeps the state an earlier step gave it.
+pub const STEP_PHASES: u64 = 0x4000_000a_731c_d8be;
+/// The branches a step leads to when it is done, by number: a step where
+/// the mission forks lists each way it can go (Dark Temptations' "Speak to
+/// Ranna Tao'Ven" leads to 5 or 6), and a branch's last step names the one
+/// it merges into (12). Empty: the next step of the same branch.
+pub const STEP_NEXT_BRANCHES: u64 = 0x4000_0001_5a78_fe7d;
+pub const PHASE_SHOWN: u64 = 0x4000_0000_5b20_eaaa;
+pub const PHASE_HIDDEN: u64 = 0x4000_0000_3aef_5105;
 
 /// The quest's internal name (`qstQuestDefinitionName`), the same text as
 /// the record's own name.
@@ -53,9 +64,8 @@ pub const REPEATABLE: u64 = 0x4000_0000_2c98_4a81;
 pub const CAN_FAIL: u64 = 0x4000_0000_2b8c_1d8c;
 pub const FAIL_TIME: u64 = 0x4000_0000_2b8c_1d8e;
 pub const ABANDONABLE: u64 = 0x4000_0018_9575_bff1;
-/// Named `qstRewardsCredits` by the emu's field list, but its values are far
-/// too large for a credit amount (from -7e18 to 2.7e18 seen), so its
-/// meaning is not settled and the mission reader does not show it.
+/// The quest's row of the credits table (`qstRewardsCredits`): a key of
+/// `qstrewardscreditsData`, whose row gives the credits by level.
 pub const CREDITS: u64 = 0x4000_000b_8c27_905a;
 /// The journal category's name, as a string id (`qstCategoryDisplayName`).
 pub const CATEGORY: u64 = 0x4000_0035_0898_6660;
@@ -74,7 +84,7 @@ pub const TASK_ID: u64 = 0x4000_0030_7860_fc01;
 /// The state value conversations test.
 pub const TASK_STATE: u64 = 0x4000_0041_6428_7098;
 /// How many of the task's objects count (`qstTaskCountMax`).
-pub const TASK_COUNT: u64 = 0x4000_0000_5086_14f0;
+pub const TASK_COUNT: u64 = 0x4000_0005_0862_14f0;
 pub const TASK_MAX_COUNT: u64 = 0x4000_0000_2afe_250d;
 /// The task's variable name (`qstVariableName`), such as `_b1_s1_t1`.
 pub const TASK_VARIABLE: u64 = 0x4000_0000_2ade_c3c7;
@@ -102,6 +112,24 @@ pub const VARIABLE_ID: u64 = 0x4000_0034_b21e_56a4;
 /// anywhere inside the quest's tasks. "Take a Speeder to the Gnarls" names
 /// Tython's.
 pub const TASK_AREA: u64 = 0x4000_001c_e455_7d03;
+/// Where a task sends the player: an object holding [`TASK_AREA`] and
+/// [`TASK_MAP_PAGE`].
+pub const TASK_LOCATION: u64 = 0x4000_0030_679d_7334;
+/// The map page a task points to: FNV-1a of the page's `mapName` in upper
+/// case, the page's own id ("Take a Speeder to the Gnarls" names the
+/// Gnarls' page, "Secure the Gnarls Cavern" `map_int_gnarls_cave01`).
+pub const TASK_MAP_PAGE: u64 = 0x4000_001c_e455_7d04;
+/// The quest variable a task's script event sets ("Take a Speeder to the
+/// Gnarls" names `hook_take_a_transport_to_the_gnarls`): one of the quest's
+/// own variables, by id.
+pub const TASK_HOOK: u64 = 0x4000_0034_d449_4960;
+/// The NPC a holocom task's call comes from (an `npc.…` name: "Click On
+/// Your Holocom Button" in Attack of the Flesh Raiders names the holo
+/// Derrin Weller, whose record names his conversation).
+pub const TASK_HOLOCALL_NPC: u64 = 0x4000_0000_5d55_1476;
+/// Set on a task done by answering a holocom call (beside
+/// [`TASK_HOLOCALL_NPC`]).
+pub const TASK_HOLOCALL: u64 = 0x4000_0000_f61a_1708;
 /// The shared state value of every quest's first step (branch 1, step 1),
 /// which is also what a conversation sees for a quest the player has not
 /// taken: the nodes that grant a quest test for it (`Master Satele Shan`
@@ -109,6 +137,13 @@ pub const TASK_AREA: u64 = 0x4000_001c_e455_7d03;
 /// Knight's intro tests its global-variables quest, which nothing grants,
 /// for it.
 pub const UNSTARTED_STATE: i64 = 0x76f7_df05_cf70_f26c;
+
+/// The shared state value of a quest's last step (4,189 of the install's
+/// 9,442 quests end on it), which is also what a conversation sees for a
+/// quest the player has finished: nodes test a quest for "not taken or
+/// finished" as this and [`UNSTARTED_STATE`] together (Ranna Tao'Ven's
+/// replies after the confrontation, which ends her extortion quest).
+pub const FINAL_STATE: i64 = 0xc8db_32f4_ddab_5a75_u64 as i64;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Task {
@@ -126,6 +161,15 @@ pub struct Task {
     /// The records a kill ticks, then those an interaction ticks.
     pub objects: Vec<u64>,
     pub interacts: Vec<u64>,
+    /// The map page it points to ([`TASK_MAP_PAGE`]).
+    pub map_page: Option<u64>,
+    /// The quest variable its script event sets ([`TASK_HOOK`]).
+    pub hook: Option<u64>,
+    /// The NPC whose holocom call does this task ([`TASK_HOLOCALL_NPC`]).
+    pub holocall_npc: Option<String>,
+    /// Whether this task is done by answering a holocom call
+    /// ([`TASK_HOLOCALL`]).
+    pub holocall: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -134,6 +178,11 @@ pub struct Step {
     pub tasks: Vec<Task>,
     /// Journal description string IDs in `str.qst` (`qstStepJournalEntryStringIdList`).
     pub journal_entries: Vec<u64>,
+    /// The records this step shows (`true`) or hides (`false`), from
+    /// [`STEP_PHASES`]; a named record with neither flag is left out.
+    pub phases: Vec<(u64, bool)>,
+    /// The branches it leads to ([`STEP_NEXT_BRANCHES`]).
+    pub next_branches: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -204,9 +253,14 @@ impl Quest {
 
     /// The state values of step `number` (first branch that has it): what
     /// a conversation sees while the quest is at that step.
+    /// `number` as a quest log names a step: its own number in the first
+    /// branch, the branch in the thousands for a later one (branch 12's
+    /// first step is 12001), as `swtor_world::quests::step_number` makes it.
     pub fn states_at(&self, number: i64) -> Vec<i64> {
         self.steps()
-            .find(|(_, s)| s.number == number)
+            .find(|(b, s)| {
+                s.number == number || (b.number > 1 && b.number * 1000 + s.number == number)
+            })
             .map(|(_, s)| s.tasks.iter().filter_map(|t| t.state).collect())
             .unwrap_or_default()
     }
@@ -233,6 +287,31 @@ fn objects(v: Option<&Value>) -> impl Iterator<Item = &Vec<Field>> {
         Value::Object(f) => Some(f),
         _ => None,
     })
+}
+
+/// A step's phasing map: each record with its show or hide flag.
+fn phases(v: Option<&Value>) -> Vec<(u64, bool)> {
+    let Some(Value::Map(entries)) = v else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| {
+            let (Value::Ref(id) | Value::Ref2(id)) = *k else {
+                return None;
+            };
+            let Value::Object(f) = v else {
+                return None;
+            };
+            if flag(get(f, PHASE_HIDDEN)) {
+                Some((id, false))
+            } else if flag(get(f, PHASE_SHOWN)) {
+                Some((id, true))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn int(v: Option<&Value>) -> Option<i64> {
@@ -296,6 +375,13 @@ fn task(fields: &[Field]) -> Task {
         variable: text(get(fields, TASK_VARIABLE)),
         objects: map_keys(get(fields, TASK_OBJECTS)),
         interacts: map_keys(get(fields, TASK_INTERACTS)),
+        map_page: match get(fields, TASK_LOCATION) {
+            Some(Value::Object(at)) => int(get(at, TASK_MAP_PAGE)).map(|p| p as u64),
+            _ => None,
+        },
+        hook: ref_id(get(fields, TASK_HOOK)),
+        holocall_npc: text(get(fields, TASK_HOLOCALL_NPC)).filter(|n| n.starts_with("npc.")),
+        holocall: flag(get(fields, TASK_HOLOCALL)),
     }
 }
 
@@ -324,6 +410,13 @@ pub fn read(fields: &Fields) -> Option<Quest> {
                         number: int(get(s, STEP_NUMBER)).unwrap_or(0),
                         tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
                         journal_entries,
+                        phases: phases(get(s, STEP_PHASES)),
+                        next_branches: match get(s, STEP_NEXT_BRANCHES) {
+                            Some(Value::List(items)) => {
+                                items.iter().filter_map(|v| int(Some(v))).collect()
+                            }
+                            _ => Vec::new(),
+                        },
                     }
                 })
                 .collect(),
@@ -441,6 +534,36 @@ mod tests {
     }
 
     #[test]
+    fn a_later_branch_step_is_found_by_its_log_number() {
+        let step = |number, state| Step {
+            number,
+            tasks: vec![Task {
+                state: Some(state),
+                ..Task::default()
+            }],
+            ..Step::default()
+        };
+        let q = Quest {
+            branches: vec![
+                Branch {
+                    number: 1,
+                    steps: vec![step(1, 100)],
+                    ..Branch::default()
+                },
+                Branch {
+                    number: 12,
+                    steps: vec![step(1, 1201)],
+                    ..Branch::default()
+                },
+            ],
+            ..Quest::default()
+        };
+        assert_eq!(q.states_at(1), [100]);
+        assert_eq!(q.states_at(12001), [1201]);
+        assert!(q.states_at(12002).is_empty());
+    }
+
+    #[test]
     fn reads_branches_steps_and_task_states() {
         let q = read(&quest()).unwrap();
         assert_eq!(q.branches.len(), 1);
@@ -471,6 +594,13 @@ mod tests {
     }
 
     #[test]
+    fn the_task_count_is_read_from_its_own_field() {
+        // Attack of the Flesh Raiders, "Defeat Flesh Raiders": the task's
+        // count (10) sits in this field; reading another left every count 1.
+        assert_eq!(TASK_COUNT, 0x4000_0005_0862_14f0);
+    }
+
+    #[test]
     fn a_task_without_a_count_needs_one_object() {
         let mut fields = quest();
         let Value::List(branches) = &mut fields.fields[8].value else {
@@ -494,6 +624,20 @@ mod tests {
         task.retain(|f| f.id != TASK_COUNT);
         let q = read(&fields).unwrap();
         assert_eq!(q.tasks().next().unwrap().2.count, 1);
+    }
+
+    #[test]
+    fn reads_a_step_s_phasing() {
+        let shown = Value::Object(vec![f(PHASE_SHOWN, Value::Bool(true))]);
+        let hidden = Value::Object(vec![f(PHASE_HIDDEN, Value::Bool(true))]);
+        let neither = Value::Object(vec![]);
+        let map = Value::Map(vec![
+            (Value::Ref(1), shown),
+            (Value::Ref(2), hidden),
+            (Value::Ref(3), neither),
+        ]);
+        assert_eq!(phases(Some(&map)), vec![(1, true), (2, false)]);
+        assert!(phases(None).is_empty());
     }
 
     #[test]

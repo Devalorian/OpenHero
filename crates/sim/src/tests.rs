@@ -426,12 +426,27 @@ fn enemies_close_in_and_fight_through_the_same_rules() {
     );
     assert!(w.unit(ME).unwrap().hp < 100_000, "and hit");
     // The player runs off past the leash: it gives up and walks home.
+    w.units[1].hp = w.units[1].max_hp / 4;
     w.units[0].position = [0, -5_000, 0];
-    run(&mut w, 10_000);
+    let mut seen = vec![];
+    for _ in 0..10_000 / TICK {
+        w.step(&[]);
+        seen.extend(w.events.iter().cloned());
+    }
     let foe = w.unit(FOE).unwrap();
     assert_eq!(foe.target, None);
     assert!(dist2(foe.position, [0, 1_000, 0]) <= 100 * 100);
     assert_eq!(foe.hp, foe.max_hp);
+    // Both ends are in the log with the health as a number.
+    let (quarter, max_hp) = (foe.max_hp / 4, foe.max_hp);
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        Event::Leashed { who: FOE, hp, .. } if *hp == quarter
+    )));
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        Event::ReturnedHome { who: FOE, hp, max_hp: m } if *hp == quarter && *m == max_hp
+    )));
 }
 
 #[test]
@@ -1058,9 +1073,11 @@ fn cover_blocks_leap_and_pull() {
     w.abilities.push(leap);
     w.unit_mut(FOE).unwrap().position = [0, 1_500, 0];
     w.toggle_cover(FOE);
+    // Going into cover between steps is reported with the next step.
     let ev = use_(&mut w, "t.leap");
+    assert!(matches!(ev[0], Event::CoverChanged { in_cover: true, .. }));
     assert!(matches!(
-        ev[0],
+        ev[1],
         Event::Refused {
             why: Refusal::TargetInCover,
             ..
@@ -1219,4 +1236,261 @@ fn impact_quadrants_match_45_and_135_degree_splits() {
     assert_eq!(impact_quadrant(0, 90), ImpactQuadrant::RightFlank);
     assert_eq!(impact_quadrant(0, 270), ImpactQuadrant::LeftFlank);
     assert_eq!(impact_quadrant(0, 180), ImpactQuadrant::Rear);
+}
+
+#[test]
+fn heal_threat_is_shared_between_the_enemies_in_combat() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    let other = EntityId(3);
+    w.units.push(Unit::new(other, 50_000, [0, -300, 0], true));
+    for (id, at) in [(FOE, [0, 300, 0]), (other, [0, -300, 0])] {
+        let u = w.unit_mut(id).unwrap();
+        u.target = Some(ME);
+        u.brain = Some(ai::Brain::swtor(at, vec![], 400, 800, None));
+    }
+    w.unit_mut(ME).unwrap().hp = 1_000;
+    use_(&mut w, "t.mend");
+    // 5,000 healed: half of it as threat, split between the two enemies.
+    for id in [FOE, other] {
+        let brain = w.unit(id).unwrap().brain.as_ref().unwrap();
+        let mine = brain.threat.iter().find(|(who, _)| *who == ME).map(|t| t.1);
+        assert_eq!(mine, Some(1_250), "{id:?}");
+    }
+}
+
+#[test]
+fn leaving_combat_starts_recovery_after_a_delay() {
+    let mut w = world();
+    w.unit_mut(FOE).unwrap().target = Some(ME);
+    {
+        let me = w.unit_mut(ME).unwrap();
+        me.hp = 50_000;
+        me.resource.current = 1_000;
+        me.out_of_combat_drain = tuning::OUT_OF_COMBAT_FOCUS_DRAIN;
+    }
+    w.step(&[]);
+    assert!(w.unit(ME).unwrap().in_combat);
+    // The foe lets go: the player leaves combat once.
+    w.unit_mut(FOE).unwrap().target = None;
+    w.step(&[]);
+    assert!(w.events.contains(&Event::LeftCombat { who: ME }));
+    // Nothing comes back before the delay.
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS - 2 * TICK);
+    assert_eq!(w.unit(ME).unwrap().hp, 50_000);
+    assert_eq!(w.unit(ME).unwrap().resource.current, 1_000);
+    // Then 2% of 100,000 a second, and Focus drains 0.4 a second.
+    run(&mut w, 2 * TICK + 1_000);
+    let me = w.unit(ME).unwrap();
+    assert!((51_900..=52_100).contains(&me.hp), "{}", me.hp);
+    assert!(
+        (955..=965).contains(&me.resource.current),
+        "{}",
+        me.resource.current
+    );
+}
+
+#[test]
+fn a_shared_ability_strikes_for_each_units_own_damage() {
+    // Two enemies share one registered attack (the generic NPC melee): the
+    // weak one strikes it for its own small amount, not the registered one.
+    let melee = AbilityDef::instant(ability("npc.melee"), 44_000, 400);
+    let mut weak = Unit::new(EntityId(2), 3_500, [0, 0, 0], true);
+    weak.own_damage = vec![(melee.id, 700)];
+    assert_eq!(weak.damage_of(&melee), 700);
+    let champion = Unit::new(EntityId(3), 3_500, [0, 0, 0], true);
+    assert_eq!(champion.damage_of(&melee), 44_000);
+}
+
+#[test]
+fn a_follow_up_strike_lands_after_the_first() {
+    let mut w = world();
+    let mut two = AbilityDef::instant(ability("t.two"), 2_000, 400);
+    two.follow_ups = vec![700];
+    w.abilities.push(two);
+    let events = use_(&mut w, "t.two");
+    let hits: Vec<Centi> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Hit { amount, .. } => Some(*amount),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hits, vec![2_000, 700], "both strikes, in order");
+    assert_eq!(w.unit(FOE).unwrap().hp, 50_000 - 2_700);
+}
+
+#[test]
+fn no_follow_up_strike_on_a_fallen_target() {
+    let mut w = world();
+    w.units[1].hp = 1_500;
+    let mut two = AbilityDef::instant(ability("t.two"), 2_000, 400);
+    two.follow_ups = vec![700];
+    w.abilities.push(two);
+    let hits = use_(&mut w, "t.two")
+        .iter()
+        .filter(|e| matches!(e, Event::Hit { .. }))
+        .count();
+    assert_eq!(hits, 1, "the first strike fells it");
+}
+
+#[test]
+fn a_builder_that_fells_its_target_keeps_its_focus() {
+    // Force Leap onto a weak foe: it lands, builds 3 Focus and kills, and
+    // nobody is fighting the player for a moment. The Focus must last
+    // until the out-of-combat delay is over, as in SWTOR, not drain at once.
+    let mut w = world();
+    w.units[1].hp = 500;
+    w.units[0].out_of_combat_drain = tuning::OUT_OF_COMBAT_FOCUS_DRAIN;
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS + 1_000);
+    use_(&mut w, "t.builder");
+    assert!(!w.unit(FOE).unwrap().alive());
+    run(&mut w, 2_000);
+    assert_eq!(
+        w.unit(ME).unwrap().resource.current,
+        100,
+        "nothing drained yet"
+    );
+    run(&mut w, tuning::OUT_OF_COMBAT_DELAY_MS + 1_000);
+    assert!(
+        w.unit(ME).unwrap().resource.current < 100,
+        "it drains once out of combat"
+    );
+}
+
+#[test]
+fn a_taunt_holds_its_target_for_its_duration_then_threat_decides() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 100, 0], false));
+    let mut taunt = AbilityDef::instant(ability("t.taunt"), 0, 3_000);
+    taunt.taunt = true;
+    taunt.taunt_ms = 6_000;
+    taunt.on_gcd = false;
+    w.abilities.push(taunt);
+    {
+        let foe = w.unit_mut(FOE).unwrap();
+        let mut brain = ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None);
+        brain.add_threat(ALLY, 1_000);
+        foe.brain = Some(brain);
+        foe.target = Some(ALLY);
+    }
+    use_(&mut w, "t.taunt");
+    assert_eq!(
+        w.unit(FOE).unwrap().target,
+        Some(ME),
+        "the taunt pulls it at once"
+    );
+    // The ally's threat far past 110% of the taunter's: the taunt still
+    // holds for its 6 s.
+    w.unit_mut(FOE)
+        .unwrap()
+        .brain
+        .as_mut()
+        .unwrap()
+        .add_threat(ALLY, 50_000);
+    run(&mut w, 5_000);
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME), "held for the taunt");
+    let mut switched = None;
+    for _ in 0..(2_000 / TICK) {
+        w.step(&[]);
+        switched = switched.or_else(|| {
+            w.events.iter().find_map(|e| match e {
+                Event::ThreatSwitch { to, taunted, .. } => Some((*to, *taunted)),
+                _ => None,
+            })
+        });
+    }
+    assert_eq!(
+        w.unit(FOE).unwrap().target,
+        Some(ALLY),
+        "then threat decides"
+    );
+    assert_eq!(switched, Some((ALLY, false)), "the switch is reported");
+}
+
+#[test]
+fn a_taunted_unit_deals_less_damage_to_anyone_but_its_taunter() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 200, 0], false));
+    w.unit_mut(ALLY).unwrap().stats = Stats {
+        defence: 0,
+        crit: 0,
+        ..Stats::PLAYER
+    };
+    let hit = AbilityDef::instant(ability("foe.hit"), 1_000, 400);
+    w.abilities.push(hit);
+    let hit_ally = |w: &mut World| {
+        let before = w.unit(ALLY).unwrap().hp;
+        w.step(&[(
+            FOE,
+            Intent::Use {
+                ability: ability("foe.hit"),
+                aim: Aim::Target(ALLY),
+            },
+        )]);
+        let lost = before - w.unit(ALLY).unwrap().hp;
+        run(w, GCD);
+        lost
+    };
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None));
+    let plain = hit_ally(&mut w);
+    let now = w.now;
+    w.unit_mut(FOE)
+        .unwrap()
+        .brain
+        .as_mut()
+        .unwrap()
+        .taunt(ME, now + 6_000);
+    let taunted = hit_ally(&mut w);
+    assert!(plain > 0, "the hit lands");
+    assert_eq!(taunted, plain * (100 - TAUNT_DAMAGE_CUT) / 100, "30% less");
+}
+
+#[test]
+fn an_enemy_keeps_its_target_until_another_passes_110_percent() {
+    const ALLY: EntityId = EntityId(3);
+    let mut w = world();
+    w.units.push(Unit::new(ALLY, 100_000, [0, 250, 0], false));
+    {
+        let foe = w.unit_mut(FOE).unwrap();
+        let mut brain = ai::Brain::swtor([0, 300, 0], vec![], 500, 1_200, None);
+        brain.add_threat(ALLY, 10_000);
+        brain.add_threat(ME, 9_500);
+        foe.brain = Some(brain);
+        foe.target = Some(ALLY);
+    }
+    // A 1,000-threat hit puts the player at 105% of the ally: held.
+    let ev = use_(&mut w, "t.builder");
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            Event::ThreatHeld { who, on, by, .. } if *who == FOE && *on == ALLY && *by == ME
+        )),
+        "105%: the enemy stays on the ally"
+    );
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ALLY));
+    // Another hit (115%): it turns to the player.
+    run(&mut w, GCD);
+    let mut switched = use_(&mut w, "t.builder")
+        .iter()
+        .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    for _ in 0..(1_000 / TICK) {
+        w.step(&[]);
+        switched |= w
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ThreatSwitch { to, .. } if *to == ME));
+    }
+    assert!(switched, "past 110%: the switch is reported");
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
 }
