@@ -17,12 +17,13 @@ mod char_stats;
 mod collections;
 mod commands;
 mod death_window;
+pub(crate) mod destroy;
 mod discipline;
 mod docks;
 mod flytext_ui;
 mod holocom;
 pub(crate) mod input;
-mod inventory_ui;
+pub(crate) mod inventory_ui;
 mod loot_ui;
 #[cfg(test)]
 mod live_trace_tests;
