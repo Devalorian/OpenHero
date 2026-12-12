@@ -37,6 +37,28 @@ use crate::Game;
 /// drawing them.
 pub const PORTRAIT_LAYER: usize = 1;
 
+/// Whether the world's camera is in the player's head (zoomed all the way
+/// in, or pushed there by a wall): their body leaves the world's layers
+/// then, and stays on [`PORTRAIT_LAYER`] for the sheet's preview and the
+/// portrait. Hiding the whole body instead emptied the preview.
+static PLAYER_FIRST_PERSON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_player_first_person(on: bool) {
+    PLAYER_FIRST_PERSON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The layers the player's pieces are drawn on: the world's (0, and 2 for
+/// its lights and decals) and the portraits', or the portraits' alone in
+/// first person.
+fn player_layers(first_person: bool) -> RenderLayers {
+    if first_person {
+        RenderLayers::layer(PORTRAIT_LAYER)
+    } else {
+        RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2])
+    }
+}
+
 /// The layer the target's portrait draws: every other character's pieces.
 /// Kept apart from [`PORTRAIT_LAYER`] so the player standing next to the
 /// target never shows in its disc, and no one else shows in the player's
@@ -326,7 +348,8 @@ impl Plugin for PortraitPlugin {
             .add_systems(Startup, start)
             .add_systems(
                 Update,
-                mark_pieces
+                (mark_pieces, follow_first_person)
+                    .chain()
                     .in_set(Stage::Animation)
                     .after(animate_skinned_bodies),
             )
@@ -499,7 +522,8 @@ fn mark_pieces(
     if meshes.is_empty() {
         return;
     }
-    let player_layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
+    let player_layers =
+        player_layers(PLAYER_FIRST_PERSON.load(std::sync::atomic::Ordering::Relaxed));
     let other_layers = RenderLayers::from_layers(&[0, 2, TARGET_LAYER]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
@@ -528,6 +552,37 @@ fn mark_pieces(
                 vr.request_refresh();
             } else if snap.target_entity == Some(root) {
                 snap.target_frames_left = snap.target_frames_left.max(12);
+            }
+        }
+    }
+}
+
+/// Moves the player's pieces off the world's layers when the camera goes
+/// into first person, and back when it leaves.
+fn follow_first_person(
+    mut commands: Commands,
+    mut was: Local<bool>,
+    bodies: Query<(Entity, &Body)>,
+    children: Query<&Children>,
+    meshes: Query<(), (With<Mesh3d>, With<RenderLayers>)>,
+) {
+    let now = PLAYER_FIRST_PERSON.load(std::sync::atomic::Ordering::Relaxed);
+    if now == *was {
+        return;
+    }
+    *was = now;
+    let layers = player_layers(now);
+    for (root, body) in &bodies {
+        if body.0 != viewer::PLAYER {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            if meshes.get(e).is_ok() {
+                commands.entity(e).insert(layers.clone());
+            }
+            if let Ok(ch) = children.get(e) {
+                stack.extend(ch.iter());
             }
         }
     }
@@ -817,6 +872,17 @@ pub fn faces(portraits: &Portraits, model: &mut hud::Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_first_person_the_player_leaves_the_worlds_layers_only() {
+        let world = RenderLayers::from_layers(&[0, 2]);
+        let preview = RenderLayers::layer(PORTRAIT_LAYER);
+        assert!(player_layers(false).intersects(&world));
+        assert!(player_layers(false).intersects(&preview));
+        // The sheet's preview and the portrait still draw the body.
+        assert!(!player_layers(true).intersects(&world));
+        assert!(player_layers(true).intersects(&preview));
+    }
 
     #[test]
     fn the_preview_is_drawn_at_its_size_on_screen() {

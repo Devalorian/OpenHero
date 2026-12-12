@@ -2954,6 +2954,9 @@ pub(crate) fn sync(
     // to re-enable `viewer::camera_view_smoothed`).
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && !filming;
+    // In first person the world's camera no longer draws the player, but
+    // the character sheet's preview and the portrait still do.
+    crate::portrait::set_player_first_person(first_person);
     for (body, tint, mut t, mut vis, animated, skinned, area_npc) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
@@ -3032,7 +3035,7 @@ pub(crate) fn sync(
             && creating
                 .as_deref()
                 .is_some_and(|s| s.hidden && s.shot.is_some());
-        let wanted_vis = if shown && !(u.id == PLAYER && first_person) && !off_stage {
+        let wanted_vis = if shown && !off_stage {
             Visibility::Inherited
         } else {
             Visibility::Hidden
