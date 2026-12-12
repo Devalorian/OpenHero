@@ -579,6 +579,7 @@ impl Overlay {
             last_alignment: None,
             last_discipline: None,
             drag_source: None,
+            game_mouse_interest: false,
             untracked_quests: std::collections::HashSet::new(),
             player_xp: 0,
             player_level: 1,

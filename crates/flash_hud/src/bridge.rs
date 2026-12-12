@@ -49,6 +49,12 @@ pub(crate) struct Bridge {
     pub(crate) calls: HashMap<String, u32>,
     /// Commands for the host to act on, oldest first (see [`FORWARDED`]).
     pub(crate) commands: Vec<(String, Vec<Value>)>,
+    /// The dragger asked the host for the icon it is to carry
+    /// (`cmdDragIconBegin`); the HUD holds the mouse until it comes.
+    pub(crate) drag_begun: bool,
+    /// The HUD listens for clicks in the game world
+    /// (`MouseManager.registerForGameClicks` -> `cmdRegisterGameMouseInterest`).
+    pub(crate) game_mouse_interest: bool,
 }
 
 /// The commands the HUD sends that the host acts on. The HUD makes many
@@ -110,6 +116,16 @@ impl Bridge {
     pub(crate) fn answer(&mut self, name: &str, args: &[Value]) -> Value {
         let count = self.calls.entry(name.to_string()).or_default();
         *count += 1;
+        if matches!(
+            name,
+            "cmdDragIconBegin" | "cmdDragIconBeginWithAdditionalID" | "cmdDragCrewSkillBegin"
+        ) {
+            self.drag_begun = true;
+        }
+        if name == "cmdRegisterGameMouseInterest" {
+            self.game_mouse_interest = matches!(args.first(), Some(Value::Bool(true)))
+                || matches!(args.first(), Some(Value::Number(n)) if *n != 0.0);
+        }
         // `OPENHERO_FLASH_CALLS=<text>`: each HUD call whose name holds the
         // text, with its arguments and the answer, the first few times it
         // comes (an empty text logs every call).

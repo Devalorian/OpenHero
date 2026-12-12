@@ -278,7 +278,17 @@ pub struct FlashHud {
     /// The mission tracker was sent missions while it slept and must
     /// rebuild its list once it is awake again.
     tracker_stale: bool,
+    /// Since when the dragger waits for the icon it asked the host for
+    /// (`cmdDragIconBegin` -> `setDragger`), and the mouse input held back
+    /// meanwhile. SWTOR's client answers within the call; here the answer
+    /// comes frames later, and a release before it left the icon stuck to
+    /// the cursor, so the mouse waits for it (at most [`DRAGGER_WAIT`]).
+    awaiting_dragger: Option<Instant>,
+    held_mouse: VecDeque<Mouse>,
 }
+
+/// How long held mouse input waits for the host's `setDragger`.
+const DRAGGER_WAIT: Duration = Duration::from_millis(400);
 
 impl FlashHud {
     /// Start the HUD on its own GPU device, `width` by `height` pixels.
@@ -444,6 +454,8 @@ impl FlashHud {
             loaded: 0,
             calls: HashMap::new(),
             commands: Vec::new(),
+            drag_begun: false,
+            game_mouse_interest: false,
         }));
         let trace_enabled = std::env::var_os("OPENHERO_FLASH_TRACE").is_some();
         let player = PlayerBuilder::new()
@@ -493,6 +505,8 @@ impl FlashHud {
             gpu_blitter,
             width,
             height,
+            awaiting_dragger: None,
+            held_mouse: VecDeque::new(),
             panel_fixup_until: None,
             panel_fixup_cadence: 0,
             holocom_cadence: 0,
@@ -533,6 +547,13 @@ impl FlashHud {
         }
         self.executor.run();
         self.advance();
+        // The host never answered the dragger: the held input goes on.
+        if self
+            .awaiting_dragger
+            .is_some_and(|since| since.elapsed() >= DRAGGER_WAIT)
+        {
+            self.release_held_mouse();
+        }
         if self.tracker_stale && self.stage == Stage::Ready && self.tracker_awake() {
             self.tracker_stale = false;
             self.call(MISSION_TRACKER, "updateList", Vec::new());
@@ -1251,6 +1272,28 @@ impl FlashHud {
 
     /// Pass mouse input to the HUD, so its buttons hover, press and click.
     pub fn mouse(&mut self, input: Mouse) {
+        if self.awaiting_dragger.is_some() {
+            self.held_mouse.push_back(input);
+            return;
+        }
+        self.bridge.borrow_mut().drag_begun = false;
+        self.mouse_now(input);
+        if std::mem::take(&mut self.bridge.borrow_mut().drag_begun) {
+            self.awaiting_dragger = Some(Instant::now());
+        }
+    }
+
+    /// Lets the mouse input held for the dragger go, in order.
+    fn release_held_mouse(&mut self) {
+        self.awaiting_dragger = None;
+        while self.awaiting_dragger.is_none()
+            && let Some(input) = self.held_mouse.pop_front()
+        {
+            self.mouse(input);
+        }
+    }
+
+    fn mouse_now(&mut self, input: Mouse) {
         use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
         let button = |right: bool| {
             if right {
@@ -1298,6 +1341,17 @@ impl FlashHud {
         let left_release = matches!(input, Mouse::Up { right: false, .. });
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
+            // A button let go over nothing the HUD draws lands in the game
+            // world: SWTOR's `onGameClick` for the HUD's listeners (the
+            // dragger lets a carried icon go on nothing).
+            if matches!(input, Mouse::Up { .. })
+                && self.bridge.borrow().game_mouse_interest
+                && !player.mouse_hits_stage()
+            {
+                drop(player);
+                self.dispatch("onGameClick", Vec::new());
+                return;
+            }
             if let Some(release) = aux {
                 player.mutate_with_update_context(|ctx| {
                     ruffle_core::external::call_avm1_aux_button(ctx, release);
@@ -1481,11 +1535,15 @@ impl FlashHud {
         {
             self.start_panel_fixup();
         }
+        let dragger = name == "setDragger";
         self.call(
             INVOKES,
             "dispatchInvokeEvent",
             vec![Value::String(name.into()), Value::List(args)],
         );
+        if dragger && self.awaiting_dragger.is_some() {
+            self.release_held_mouse();
+        }
     }
 
     /// Call `method` on the ActionScript object at `path`.
