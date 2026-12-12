@@ -69,7 +69,10 @@ pub(super) fn drain_hud_commands(
     for (name, args) in o.thread.take_commands() {
         // Character select's own (`cssSelect`, `login`, ...) and the
         // creator's go to them.
-        if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
+        if crate::charselect::take_command(&name, &args)
+            || crate::ccs::take_command(&name, &args)
+            || super::outfitter::take_command(&name, &args)
+        {
             continue;
         }
         // The Collections window's inspect and claim buttons.
@@ -109,11 +112,26 @@ pub(super) fn drain_hud_commands(
                         (Some(Value::Number(w)), Some(Value::Number(h)))
                             if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 =>
                         {
-                            Some((w.round() as u32, h.round() as u32))
+                            Some((*w as f32, *h as f32))
                         }
                         _ => None,
                     };
-                    vr.activate(rtt, size);
+                    // Drawn at its size on screen: the movie's units times
+                    // the preview's scale on the stage (SWTOR scales its
+                    // windows with the window's height and the HUD scale).
+                    let scales: Vec<f64> = o
+                        .thread
+                        .inspect_ui(Some("virtualRoomContainer".into()))
+                        .iter()
+                        .map(|e| e.scale)
+                        .filter(|s| s.is_finite() && *s > 0.05)
+                        .collect();
+                    let scale = scales
+                        .iter()
+                        .copied()
+                        .reduce(f64::max)
+                        .map_or(o.size.1 as f32 / 720.0, |s| s as f32);
+                    vr.activate(rtt, size, scale);
                 }
             }
             ("cmdDeactivateVirtualRoom", _) => {
@@ -240,6 +258,23 @@ pub(super) fn drain_hud_commands(
                         && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
                     {
                         inventory.unequip_to_bag(src, dst_id);
+                    } else if dst_target == flash_hud::hsl_enums::CON_DRAGGER_PLAYER_OUTFIT {
+                        // An item dropped on an outfit slot: its look is
+                        // stamped there (`outfitter`).
+                        let item = match src_target {
+                            inventory_ui::CON_DRAGGER_INVENTORY => inventory.find_bag(src),
+                            inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT => {
+                                inventory.find_equipped(src)
+                            }
+                            _ => None,
+                        };
+                        if let Some(item) = item {
+                            super::outfitter::queue_stamp(
+                                dst_id,
+                                item,
+                                inventory.item_records.get(&item.id),
+                            );
+                        }
                     } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
                         && dst_target == inventory_ui::CON_DRAGGER_DESTROY
                     {

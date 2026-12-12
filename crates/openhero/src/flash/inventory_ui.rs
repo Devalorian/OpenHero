@@ -111,37 +111,256 @@ pub(crate) fn item_from_record(
     catalog: &swtor_world::catalog::PrototypeCatalog,
     fqn: &str,
 ) -> Option<ItemEntry> {
-    use fmt_swtor::gom::known;
-    let fields = catalog.fields_by_name(install, fqn).ok()?;
-    let record = known::ItemRecord::from_fields(&fields);
-    let name = fmt_swtor::cnv::string_ref(&fields.fields)
-        .and_then(|r| {
-            swtor_world::abilities::english_names(install, &[(play::AbilityId(0), r)])
-                .remove(&play::AbilityId(0))
-        })
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn).to_string());
-    let equip_slot = record
-        .slot_types
-        .iter()
-        .find_map(|s| equip_slot_for_con_slot(*s));
-    let stack = record.stack_size.unwrap_or(1).max(1) as u32;
-    Some(ItemEntry {
-        id: 0,
-        name,
-        icon: record.icon.clone().unwrap_or_default(),
-        quality: record.base_quality.unwrap_or(1).max(0) as u32,
-        item_rating: record
-            .effective_rating
-            .or(record.base_level)
-            .unwrap_or(1)
-            .max(0) as u32,
-        armor_rating: 0,
-        owner_id: PLAYER_ID as u32,
-        equip_slot,
-        stack_count: 1,
-        is_consumable: equip_slot.is_none() && stack > 1,
+    items_from_records(install, catalog, &[fqn.to_string()])
+        .pop()
+        .flatten()
+}
+
+/// Item record ids by name, learnt from records read by id: the catalog
+/// does not index most item names.
+static ITEM_IDS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Remembers that item record `name` has id `id`.
+pub(crate) fn remember_item_id(name: &str, id: u64) {
+    if let Ok(mut ids) = ITEM_IDS.lock() {
+        ids.get_or_insert_with(Default::default)
+            .insert(name.to_string(), id);
+    }
+}
+
+/// Every item record id learnt, for the gear file.
+pub(crate) fn known_item_ids() -> Vec<(String, u64)> {
+    let mut out: Vec<_> = ITEM_IDS
+        .lock()
+        .ok()
+        .and_then(|ids| ids.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()))
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// An item record's id: learnt, or from the catalog's names.
+pub(crate) fn item_id(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+) -> Option<u64> {
+    let learnt = ITEM_IDS
+        .lock()
+        .ok()
+        .and_then(|ids| ids.as_ref()?.get(name).copied());
+    learnt.or_else(|| {
+        let id = catalog.id_by_name(install, name)?;
+        remember_item_id(name, id);
+        Some(id)
     })
+}
+
+/// An item record's fields, by name or by its learnt id.
+pub(crate) fn item_fields(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+) -> Option<fmt_swtor::gom::fields::Fields> {
+    if let Ok(fields) = catalog.fields_by_name(install, name) {
+        return Some(fields);
+    }
+    let id = item_id(install, catalog, name)?;
+    catalog
+        .fields_and_name_by_id(install, id)
+        .ok()
+        .map(|(_, f)| f)
+}
+
+/// [`item_from_record`] for many records, their names read from the string
+/// tables in one pass.
+pub(crate) fn items_from_records(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    fqns: &[String],
+) -> Vec<Option<ItemEntry>> {
+    use fmt_swtor::gom::known;
+    let read: Vec<_> = fqns
+        .iter()
+        .map(|fqn| {
+            let fields = item_fields(install, catalog, fqn)?;
+            Some((
+                known::ItemRecord::from_fields(&fields),
+                fmt_swtor::cnv::string_ref(&fields.fields),
+            ))
+        })
+        .collect();
+    let refs: Vec<_> = read
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((play::AbilityId(i as u64), r.as_ref()?.1.clone()?)))
+        .collect();
+    let names = if refs.is_empty() {
+        Default::default()
+    } else {
+        swtor_world::abilities::english_names(install, &refs)
+    };
+    read.into_iter()
+        .zip(fqns)
+        .enumerate()
+        .map(|(i, (r, fqn))| {
+            let (record, _) = r?;
+            let name = names
+                .get(&play::AbilityId(i as u64))
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn).to_string());
+            let equip_slot = record
+                .slot_types
+                .iter()
+                .find_map(|s| equip_slot_for_con_slot(*s));
+            let stack = record.stack_size.unwrap_or(1).max(1) as u32;
+            Some(ItemEntry {
+                id: 0,
+                name,
+                icon: record.icon.clone().unwrap_or_default(),
+                quality: record.base_quality.unwrap_or(1).max(0) as u32,
+                item_rating: record
+                    .effective_rating
+                    .or(record.base_level)
+                    .unwrap_or(1)
+                    .max(0) as u32,
+                armor_rating: 0,
+                owner_id: PLAYER_ID as u32,
+                equip_slot,
+                stack_count: 1,
+                is_consumable: equip_slot.is_none() && stack > 1,
+            })
+        })
+        .collect()
+}
+
+/// The played character's origin as a data class (`jedi_knight`): the
+/// character's, else the run's story or class, else the Jedi Knight.
+pub(crate) fn origin() -> &'static str {
+    crate::charselect::origin_key().unwrap_or("jedi_knight")
+}
+
+/// Whose gear the bag holds: the origin and the saved character.
+pub(crate) fn seed_key() -> String {
+    format!("{}#{:?}", origin(), crate::story::current_toon())
+}
+
+/// The planet and the outfit name a class's origin story starts on, as the
+/// install names its `itm.custom.vanity.origin_story.<planet>.<class>` sets.
+fn origin_outfit(origin: &str) -> Option<(&'static str, &'static str)> {
+    Some(match origin {
+        "jedi_knight" => ("tython", "knight"),
+        "jedi_wizard" | "jedi_consular" => ("tython", "consular"),
+        "trooper" => ("ord_mantell", "trooper"),
+        "smuggler" => ("ord_mantell", "smuggler"),
+        "sith_warrior" => ("korriban", "warrior"),
+        "sith_sorcerer" | "sith_inquisitor" => ("korriban", "inquisitor"),
+        "bounty_hunter" => ("hutta", "bounty_hunter"),
+        "spy" | "agent" => ("hutta", "agent"),
+        _ => return None,
+    })
+}
+
+/// The gear a new character of `origin` wears: the class's starter weapon
+/// (`itm.gen.quest.starting_items.*`, the one the fight strikes with) and
+/// the origin planet's outfit
+/// (`itm.custom.vanity.origin_story.<planet>.<class>.armor_*`), by
+/// equipment slot.
+pub(crate) fn starter_records(origin: &str) -> Vec<(u8, String)> {
+    use flash_hud::hsl_enums::EQUIP_SLOT_WRISTS;
+    let mut out = vec![(
+        SLOT_MAIN_HAND,
+        swtor_world::arsenal::starter_weapon_record(origin).to_string(),
+    )];
+    if let Some((planet, outfit)) = origin_outfit(origin) {
+        for (slot, part) in [
+            (SLOT_HEAD, "head"),
+            (SLOT_CHEST, "chest"),
+            (EQUIP_SLOT_WRISTS, "wrists"),
+            (SLOT_HANDS, "hands"),
+            (SLOT_WAIST, "waist"),
+            (SLOT_LEGS, "legs"),
+            (SLOT_FEET, "feet"),
+        ] {
+            out.push((
+                slot,
+                format!("itm.custom.vanity.origin_story.{planet}.{outfit}.armor_{part}"),
+            ));
+        }
+    }
+    out
+}
+
+/// A character's gear read from the install: what they saved, else what a
+/// new character of their origin starts with. Items named by
+/// `OPENHERO_GIVE_ITEMS` (record names, comma separated; for tests) go in
+/// the bag of a character with nothing saved.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Seed {
+    pub key: String,
+    /// (equipment slot, item, record).
+    pub equipped: Vec<(u8, ItemEntry, String)>,
+    /// (bag slot, item, record).
+    pub bag: Vec<(u8, ItemEntry, String)>,
+    pub hide_helmet: bool,
+}
+
+pub(crate) fn resolve_seed(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+) -> Seed {
+    let key = seed_key();
+    let (equipped, bag, hide_helmet) = match super::outfitter::SavedGear::load() {
+        Some(saved) => (saved.equipped, saved.bag, saved.hide_helmet),
+        None => {
+            let given: Vec<(u8, String)> = std::env::var("OPENHERO_GIVE_ITEMS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                // A record may be given by its id (`0xe000…`).
+                .filter_map(|r| match r.strip_prefix("0x") {
+                    Some(hex) => {
+                        let id = u64::from_str_radix(hex, 16).ok()?;
+                        let (name, _) = catalog.fields_and_name_by_id(install, id).ok()?;
+                        remember_item_id(&name, id);
+                        Some(name)
+                    }
+                    None => Some(r.to_string()),
+                })
+                .enumerate()
+                .map(|(i, r)| ((i + 1) as u8, r))
+                .collect();
+            (starter_records(origin()), given, false)
+        }
+    };
+    let records: Vec<String> = equipped
+        .iter()
+        .chain(&bag)
+        .map(|(_, r)| r.clone())
+        .collect();
+    let mut items = items_from_records(install, catalog, &records).into_iter();
+    let mut take = |list: Vec<(u8, String)>| -> Vec<(u8, ItemEntry, String)> {
+        list.into_iter()
+            .filter_map(|(slot, record)| {
+                let item = items.next().flatten();
+                if item.is_none() {
+                    warn!("inventory: no item record {record}");
+                }
+                Some((slot, item?, record))
+            })
+            .collect()
+    };
+    let equipped = take(equipped);
+    let bag = take(bag);
+    Seed {
+        key,
+        equipped,
+        bag,
+        hide_helmet,
+    }
 }
 
 impl Default for PlayerInventory {
@@ -175,6 +394,8 @@ pub(crate) struct GearIcons {
     feet: String,
     waist: String,
     head: String,
+    /// The character's real gear, read on the same worker.
+    pub(crate) seed: Option<Seed>,
 }
 
 /// Read the starter gear icons out of the install. Each lookup parses an item
@@ -229,13 +450,23 @@ pub(crate) fn resolve_gear_icons(
             .unwrap_or_default(),
         head: resolve("itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head")
             .unwrap_or_default(),
+        seed: Some(resolve_seed(install, catalog)),
     }
 }
 
 impl PlayerInventory {
-    /// Seed starter equipped gear and the 6 test items in bag slots `1..=6`
-    /// (lightsaber, chestpiece, pants, gloves, boots, and helmet), resolving
-    /// real `/resources/gfx/icons/` names from `itm.*` records in the install.
+    /// Whose gear the bag holds ([`seed_key`]), once it holds real items.
+    pub fn seeded_key(&self) -> Option<&str> {
+        self.seeded_with_catalog
+            .then_some(self.seeded_class.as_deref())
+            .flatten()
+    }
+
+    /// Fills the gear slots and the bag once per character: with the
+    /// install, the character's saved gear or a new character's real
+    /// starter items ([`resolve_seed`]); without one (tests), made-up gear
+    /// and six test items in bag slots `1..=6` (lightsaber, chestpiece,
+    /// pants, gloves, boots, and helmet), re-made when the loadout changes.
     pub fn ensure_seeded(
         &mut self,
         loadout: &str,
@@ -243,26 +474,27 @@ impl PlayerInventory {
         install: Option<&tor_vfs::Install>,
         catalog: Option<&swtor_world::catalog::PrototypeCatalog>,
     ) {
-        let has_catalog = install.is_some() && catalog.is_some();
-        if self.seeded_class.as_deref() == Some(loadout)
-            && (self.seeded_with_catalog || !has_catalog)
-        {
+        if let (Some(inst), Some(cat)) = (install, catalog) {
+            let key = seed_key();
+            if self.seeded_with_catalog && self.seeded_class.as_deref() == Some(&key) {
+                return;
+            }
+            let seed = match self.gear_icons.as_mut().and_then(|g| g.seed.take()) {
+                Some(seed) if seed.key == key => seed,
+                _ => resolve_seed(inst, cat),
+            };
+            self.apply_seed(seed);
+            return;
+        }
+        if self.seeded_class.as_deref() == Some(loadout) {
             return;
         }
         self.seeded_class = Some(loadout.to_string());
-        self.seeded_with_catalog = has_catalog;
+        self.seeded_with_catalog = false;
         self.equipped = std::array::from_fn(|_| None);
         self.bag = std::array::from_fn(|_| None);
 
-        let icons = match (install, catalog) {
-            (Some(inst), Some(cat)) => {
-                if self.gear_icons.is_none() {
-                    self.gear_icons = Some(resolve_gear_icons(inst, cat));
-                }
-                self.gear_icons.clone().unwrap_or_default()
-            }
-            _ => self.gear_icons.clone().unwrap_or_default(),
-        };
+        let icons = self.gear_icons.clone().unwrap_or_default();
 
         let base_rating = 8 + level * 4;
         let base_armor = 40 + level * 5;
@@ -409,11 +641,61 @@ impl PlayerInventory {
         self.dirty = true;
     }
 
+    /// Puts a character's real gear in the slots and the bag.
+    fn apply_seed(&mut self, seed: Seed) {
+        self.seeded_class = Some(seed.key.clone());
+        self.seeded_with_catalog = true;
+        self.equipped = std::array::from_fn(|_| None);
+        self.bag = std::array::from_fn(|_| None);
+        self.item_records.clear();
+        self.next_item_id = FIRST_RUNTIME_ITEM_ID;
+        self.hide_helmet = seed.hide_helmet;
+        for (slot, mut item, record) in seed.equipped {
+            let Some(at) = (slot as usize).checked_sub(1).filter(|i| *i < EQUIP_SLOT_COUNT) else {
+                continue;
+            };
+            item.id = self.next_item_id;
+            self.next_item_id += 1;
+            self.item_records.insert(item.id, record);
+            self.equipped[at] = Some(item);
+        }
+        for (slot, mut item, record) in seed.bag {
+            let Some(at) = (slot as usize).checked_sub(1).filter(|i| *i < BAG_SLOT_COUNT) else {
+                continue;
+            };
+            item.id = self.next_item_id;
+            self.next_item_id += 1;
+            self.item_records.insert(item.id, record);
+            self.bag[at] = Some(item);
+        }
+        info!(
+            "inventory: {} worn and {} carried items for {}",
+            self.equipped.iter().flatten().count(),
+            self.bag.iter().flatten().count(),
+            seed.key
+        );
+        self.dirty = true;
+    }
+
     /// Adds one item, read from its `itm.*` record (`fqn`), to the first free
     /// bag slot, as SWTOR does when a collection item is claimed or an item
     /// is looted. Returns the 1-based bag slot it went to; `None` when the
     /// record cannot be read or the bag is full. Stable entry point for other
     /// systems (collections, loot).
+    /// [`add_item_to_bag`](Self::add_item_to_bag) for an item record known
+    /// by its id (most item names are not in the catalog's index).
+    #[allow(dead_code)] // Called by the collections and loot systems.
+    pub fn add_item_id_to_bag(
+        &mut self,
+        install: &tor_vfs::Install,
+        catalog: &swtor_world::catalog::PrototypeCatalog,
+        id: u64,
+    ) -> Option<u32> {
+        let (name, _) = catalog.fields_and_name_by_id(install, id).ok()?;
+        remember_item_id(&name, id);
+        self.add_item_to_bag(install, catalog, &name)
+    }
+
     #[allow(dead_code)] // Called by the collections and loot systems.
     pub fn add_item_to_bag(
         &mut self,

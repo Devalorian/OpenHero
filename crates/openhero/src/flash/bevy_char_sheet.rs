@@ -199,7 +199,7 @@ pub fn update_dock(
         let model_w = ((inner[2] - inner[0]) * 0.36).round().max(240.0) as u32;
         let model_h = ((inner[3] - inner[1]) * 0.78).round().max(320.0) as u32;
         if !vr.active {
-            vr.activate("rtt_csheet_pc", Some((model_w, model_h)));
+            vr.activate("rtt_csheet_pc", Some((model_w as f32, model_h as f32)), 1.0);
         }
     }
 

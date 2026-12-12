@@ -565,6 +565,53 @@ fn avm1_object_at_path<'gc>(
     Some(object)
 }
 
+/// Scaleform's aux button events, which Flash does not have: a right
+/// press or release over a clip calls `onPressAux` / `onReleaseAux`
+/// (`mouseIdx`, `keyboardOrMouse`, `buttonIdx` = 1 for the right button) on
+/// the hovered clip, or the nearest parent that has one. SWTOR's icon
+/// buttons (`as.ConversionIconButton`) take their right clicks this way:
+/// using an item, removing a stamp. Returns whether a handler ran.
+pub fn call_avm1_aux_button(context: &mut UpdateContext<'_>, release: bool) -> bool {
+    use crate::display_object::TInteractiveObject as _;
+    let Some(hovered) = context.mouse_data.hovered else {
+        return false;
+    };
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[AuxButton]"),
+        base_clip,
+    );
+    let name = AvmString::new_utf8(
+        activation.gc(),
+        if release { "onReleaseAux" } else { "onPressAux" },
+    );
+    let mut at = Some(hovered.as_displayobject());
+    while let Some(d) = at {
+        if let Some(object) = d.object1()
+            && let Ok(handler) = object.get(name, &mut activation)
+            && matches!(handler, Avm1Value::Object(_))
+        {
+            let args = [
+                Avm1Value::Number(0.0),
+                Avm1Value::Number(0.0),
+                Avm1Value::Number(1.0),
+            ];
+            let _ = object.call_method(
+                name,
+                &args,
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            return true;
+        }
+        at = d.parent();
+    }
+    false
+}
+
 /// SWTOR's holocom (`as.ConversationAlertManager`) listens for its
 /// buttons' `click` with `addEventListener("click", this, "onClickBtn")`
 /// on `bwaui_holocall`'s plain `HoloButton` clips, which only Scaleform's

@@ -92,6 +92,9 @@ pub struct UiElement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// How many window pixels one of its own units covers (its horizontal
+    /// scale on the stage).
+    pub scale: f64,
 }
 
 /// Read SWTOR's shared font library from `install` and encode the named face
@@ -960,6 +963,8 @@ impl FlashHud {
                         }
                     };
                     if matches {
+                        let m = d.local_to_global_matrix();
+                        let scale = f64::from(m.a).hypot(f64::from(m.b));
                         out.push(UiElement {
                             path: path.clone(),
                             name,
@@ -970,6 +975,7 @@ impl FlashHud {
                             y,
                             width,
                             height,
+                            scale,
                         });
                     }
                 }
@@ -1274,8 +1280,20 @@ impl FlashHud {
             },
             Mouse::Leave => PlayerEvent::MouseLeave,
         };
+        // Scaleform's aux events for the right button (`onPressAux`,
+        // `onReleaseAux`), which SWTOR's icon buttons use for right clicks.
+        let aux = match input {
+            Mouse::Down { right: true, .. } => Some(false),
+            Mouse::Up { right: true, .. } => Some(true),
+            _ => None,
+        };
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
+            if let Some(release) = aux {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::call_avm1_aux_button(ctx, release);
+                });
+            }
         }
     }
 
