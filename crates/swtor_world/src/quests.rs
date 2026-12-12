@@ -1632,7 +1632,13 @@ fn phase_defaults(
     let auto = |f: &fmt_swtor::gom::fields::Fields| {
         matches!(field(f, SPAWNER_AUTO_START), Some(Value::Bool(true)))
     };
+    // Read in bucket order, the encounters' slot spawners in a second pass
+    // (also in bucket order): each bucket is decompressed about once. Read
+    // in hash order the bucket cache thrashed and this took 15-20 s.
+    let mut ids: Vec<u64> = ids.into_iter().collect();
+    catalog.sort_by_bucket(&mut ids);
     let mut out = HashMap::new();
+    let mut encounters: Vec<(u64, Vec<u64>)> = Vec::new();
     for id in ids {
         let Ok((name, f)) = catalog.fields_and_name_by_id(install, id) else {
             continue;
@@ -1642,19 +1648,34 @@ fn phase_defaults(
         } else if name.starts_with("enc.")
             && let Some(Value::Map(slots)) = field(&f, ENCOUNTER_SLOT_SPAWNERS)
         {
-            let starts: Vec<bool> = slots
+            let refs: Vec<u64> = slots
                 .iter()
                 .filter_map(|(_, v)| match v {
-                    Value::Ref(r) | Value::Ref2(r) => catalog
-                        .fields_and_name_by_id(install, *r)
-                        .ok()
-                        .map(|(_, f)| auto(&f)),
+                    Value::Ref(r) | Value::Ref2(r) => Some(*r),
                     _ => None,
                 })
                 .collect();
-            if !starts.is_empty() {
-                out.insert(id, starts.contains(&true));
-            }
+            encounters.push((id, refs));
+        }
+    }
+    let mut slots: Vec<u64> = encounters
+        .iter()
+        .flat_map(|(_, r)| r.iter().copied())
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    catalog.sort_by_bucket(&mut slots);
+    let starts: HashMap<u64, bool> = slots
+        .into_iter()
+        .filter_map(|r| {
+            let (_, f) = catalog.fields_and_name_by_id(install, r).ok()?;
+            Some((r, auto(&f)))
+        })
+        .collect();
+    for (id, refs) in encounters {
+        let known: Vec<bool> = refs.iter().filter_map(|r| starts.get(r).copied()).collect();
+        if !known.is_empty() {
+            out.insert(id, known.contains(&true));
         }
     }
     out
