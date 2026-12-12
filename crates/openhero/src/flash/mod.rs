@@ -22,6 +22,7 @@ mod flytext_ui;
 mod holocom;
 pub(crate) mod input;
 mod inventory_ui;
+mod loot_ui;
 #[cfg(test)]
 mod live_trace_tests;
 mod map_markers;
@@ -362,6 +363,12 @@ pub(crate) struct Overlay {
     /// The mission whose holocom call the player clicked (`cmdAnswerCall`),
     /// opened on the next frame.
     pub(super) answer_call: Option<usize>,
+    /// The loot window's commands (`cmdLootTakeAll`, `cmdCloseLootWindow`,
+    /// and `take` with the id of an item clicked in it), for `loot_ui`.
+    pub(super) loot_commands: Vec<(String, Option<u32>)>,
+    /// The ids of the items the loot window shows: a `cmdUseItem` on one
+    /// takes it rather than using a bag item.
+    pub(super) loot_window_items: Vec<u32>,
     /// SWTOR's game options (the Escape menu: Quit Game, Logout, ...).
     pub(super) game_options_open: bool,
     pub(super) abilities_open: bool,
@@ -496,6 +503,7 @@ impl Plugin for FlashHudPlugin {
                     panels_sync::sync_panels,
                     death_window::sync,
                     holocom::sync,
+                    loot_ui::sync,
                     portraits::update_portraits,
                     render::show,
                     docks::menubar_dock,

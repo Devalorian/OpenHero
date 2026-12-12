@@ -133,6 +133,7 @@ mod flash;
 mod grass;
 mod harness;
 mod hover_glow;
+mod loot;
 mod hud_bridge;
 mod loading_screen;
 mod map_givers;
@@ -624,6 +625,7 @@ fn main() {
     .add_systems(Startup, cursor_art::setup)
     .add_plugins(hover_glow::HoverGlowPlugin)
     .add_plugins(target_ring::TargetRingPlugin)
+    .add_plugins(loot::LootPlugin)
     .add_systems(Update, sit::sit.after(read_input).before(sync))
     .add_systems(
         Update,

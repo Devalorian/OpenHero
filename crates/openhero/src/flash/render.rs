@@ -593,6 +593,8 @@ impl Overlay {
             mission_log_open: false,
             death_window_open: false,
             answer_call: None,
+            loot_commands: Vec::new(),
+            loot_window_items: Vec::new(),
             game_options_open: false,
             abilities_open: false,
             map_open: false,
