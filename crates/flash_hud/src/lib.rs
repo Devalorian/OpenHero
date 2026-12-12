@@ -17,6 +17,7 @@
 //! Ruffle draws on its own wgpu device into a texture. [`FlashHud::render`]
 //! reads that texture back as RGBA for the host to show over its own frame.
 
+pub mod collections;
 pub mod convert;
 pub mod dialog;
 pub mod ext;
@@ -1210,6 +1211,10 @@ impl FlashHud {
 
     pub fn set_ability_tabs(&self, tabs: Vec<panels::AbilityTabEntry>) {
         self.game.set_ability_tabs(tabs);
+    }
+
+    pub fn set_collections(&self, collections: collections::Collections) {
+        self.game.set_collections(collections);
     }
 
     /// Update a live `img://rtt_*` render target (portraits, minimap, world map)

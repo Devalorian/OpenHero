@@ -14,6 +14,7 @@
 mod alignment;
 mod bevy_char_sheet;
 mod char_stats;
+mod collections;
 mod commands;
 mod death_window;
 mod discipline;

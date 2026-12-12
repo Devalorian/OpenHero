@@ -456,6 +456,7 @@ pub(super) fn sync_panels(
                 Some(&cat.0),
             );
         }
+        super::collections::drive(&overlay.thread, &mut inventory, &inst.0, &cat.0);
     }
     if !overlay.shown {
         // Nothing to fill yet, but a panel the player asked for still opens.
