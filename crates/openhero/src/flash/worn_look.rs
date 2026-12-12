@@ -91,11 +91,21 @@ fn filter(
     catalog: &viewer::talk::PrototypeCatalog,
     appearance: &mut Appearance,
 ) {
-    if crate::ccs::active() || crate::charselect::active() {
+    if crate::ccs::active() {
         return;
     }
-    let worn = current();
-    let class = class_id(install, catalog);
+    // Character select dresses each character in what they last wore in
+    // the world (their own saved gear), else keeps their look as made.
+    let select = crate::charselect::active();
+    let (worn, origin) = if select {
+        match select_worn() {
+            Some(shown) => shown,
+            None => return,
+        }
+    } else {
+        (current(), super::inventory_ui::origin())
+    };
+    let class = class_id(install, catalog, origin);
     let looks: Vec<(&str, Look)> = APP_SLOTS
         .iter()
         .zip(&worn.parts)
@@ -115,9 +125,32 @@ fn filter(
     let female = appearance.body_type.starts_with("bf");
     let undersuit = undersuit(install, catalog, female);
     dress_in(appearance, &looks, &undersuit, worn.hide_helmet);
-    if let Ok(mut a) = APPLIED.lock() {
+    if !select && let Ok(mut a) = APPLIED.lock() {
         *a = Some(worn);
     }
+}
+
+/// What the shown character wears at character select, and their origin:
+/// their own saved gear. None for a character without a gear file (they
+/// keep the look as made, the origin kit).
+fn select_worn() -> Option<(Worn, &'static str)> {
+    let id = crate::charselect::shown()?;
+    let class = crate::charselect::roster()
+        .into_iter()
+        .find(|t| t.id == id)?
+        .class;
+    let origin = crate::charselect::origin_key_of(&class)?;
+    let worn = worn_of_saved(id, SavedGear::load_of(id))?;
+    Some((worn, origin))
+}
+
+/// The worn state of character `id` from their saved gear, if they have
+/// any.
+fn worn_of_saved(id: u32, saved: Option<SavedGear>) -> Option<Worn> {
+    Some(super::outfitter::worn_from_saved(
+        format!("select#{id}"),
+        Some(saved?),
+    ))
 }
 
 /// What one gear slot shows.
@@ -172,11 +205,12 @@ pub(crate) fn dress_in(
 
 /// The class record (`class.pc.<origin>`) items pick their per-class look
 /// by.
-fn class_id(install: &tor_vfs::Install, catalog: &viewer::talk::PrototypeCatalog) -> Option<u64> {
-    catalog.id_by_name(
-        install,
-        &format!("class.pc.{}", super::inventory_ui::origin()),
-    )
+fn class_id(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    origin: &str,
+) -> Option<u64> {
+    catalog.id_by_name(install, &format!("class.pc.{origin}"))
 }
 
 type LookCache = HashMap<(String, Option<u64>), Option<Option<Slot>>>;
@@ -406,6 +440,25 @@ mod tests {
             attachments: vec![],
             hues,
         }
+    }
+
+    #[test]
+    fn character_select_wears_the_saved_gear_else_the_origin_kit() {
+        // No gear file: the look as made, the origin kit, stays.
+        assert_eq!(worn_of_saved(4, None), None);
+        let text = "equip 13 itm.chest_a\nequip 14 itm.head_a\nhide_helmet 1\n\
+                    outfits 2 1\noutfit 1 0 Look\nstamp 1 7 1 itm.chest_b - Chest\n";
+        let saved = SavedGear::parse(text).unwrap();
+        let worn = worn_of_saved(4, Some(saved.clone())).unwrap();
+        // The active outfit's chest over the worn one; the worn head, hidden.
+        assert_eq!(worn.parts[6], Part::Item("itm.chest_b".into()));
+        assert_eq!(worn.parts[0], Part::Item("itm.head_a".into()));
+        assert_eq!(worn.parts[3], Part::Empty);
+        assert!(worn.hide_helmet);
+        // The Outfitter off: the gear itself.
+        let off = SavedGear { active: 0, ..saved };
+        let worn = worn_of_saved(4, Some(off)).unwrap();
+        assert_eq!(worn.parts[6], Part::Item("itm.chest_a".into()));
     }
 
     #[test]

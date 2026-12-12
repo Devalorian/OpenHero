@@ -546,8 +546,13 @@ pub(crate) struct SavedGear {
 }
 
 pub(crate) fn gear_path() -> Option<std::path::PathBuf> {
+    gear_path_of(crate::story::current_toon())
+}
+
+/// Where character `toon`'s gear is kept (the no-character file for None).
+pub(crate) fn gear_path_of(toon: Option<u32>) -> Option<std::path::PathBuf> {
     let dir = input::settings_dir()?;
-    Some(match crate::story::current_toon() {
+    Some(match toon {
         Some(id) => dir.join("characters").join(format!("{id}.gear")),
         None => dir.join("gear.txt"),
     })
@@ -556,6 +561,11 @@ pub(crate) fn gear_path() -> Option<std::path::PathBuf> {
 impl SavedGear {
     pub fn load() -> Option<Self> {
         Self::parse(&std::fs::read_to_string(gear_path()?).ok()?)
+    }
+
+    /// Character `toon`'s own saved gear, whoever plays (character select).
+    pub fn load_of(toon: u32) -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(gear_path_of(Some(toon))?).ok()?)
     }
 
     /// Lines: `equip <slot> <record>`, `bag <slot> <record>`,
