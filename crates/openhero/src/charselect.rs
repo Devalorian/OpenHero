@@ -477,11 +477,48 @@ fn save(toon: &Toon) {
     }
 }
 
+/// Every file a character keeps beside their `.toon` in the roster folder
+/// (`story::quests_path`, `outfitter::gear_path`, `taxi::discovered_path`
+/// and `taxi::credits_path` name them): a deleted character takes all of
+/// them, or the next character to get their id would inherit them.
+const TOON_FILES: [&str; 5] = ["toon", "quests", "gear", "taxis", "credits"];
+
+/// Removes a character's own files from `dir`.
+fn remove_toon_files(dir: &Path, id: u32) {
+    for ext in TOON_FILES {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
+    }
+}
+
+/// The file keeping the last id a character was given.
+const LAST_ID: &str = "last_id.txt";
+
+/// The id a new character gets: one past every id given before, whether
+/// its character is kept, was deleted, or left files behind. An id is
+/// never given twice (as SWTOR's character ids are not), so nothing kept
+/// for a deleted character, on disk or in this run, reaches a new one.
+fn next_id(dir: &Path, toons: &[Toon]) -> u32 {
+    let given = std::fs::read_to_string(dir.join(LAST_ID))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0);
+    let files = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u32>().ok());
+    let id = toons.iter().map(|t| t.id).chain(files).fold(given, u32::max) + 1;
+    let kept = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(dir.join(LAST_ID), id.to_string()));
+    if let Err(error) = kept {
+        eprintln!("character select: {LAST_ID}: {error}");
+    }
+    id
+}
+
 fn delete(toon: &Toon) {
-    if let Some(path) = toon_path(toon.id) {
-        // Their quest log goes with them.
-        let _ = std::fs::remove_file(path.with_extension("quests"));
-        let _ = std::fs::remove_file(path);
+    if let Some(dir) = roster_dir() {
+        remove_toon_files(&dir, toon.id);
     }
     // A look kept in the roster folder goes with its character; the
     // creator's own `character.look` stays.
@@ -503,7 +540,7 @@ pub(crate) fn register_created(saved: &Path, class: &str) -> Option<u32> {
         "jedi_knight"
     };
     let toons = roster();
-    let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let id = next_id(&dir, &toons);
     let look = dir.join(format!("{id}.look"));
     if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(saved, &look).is_err() {
         eprintln!("character select: could not keep {}", saved.display());
@@ -805,6 +842,13 @@ pub(crate) fn origin_of_class(class: &str) -> Option<&'static str> {
     CLASSES.iter().find(|c| c.key == class).map(|c| c.label)
 }
 
+/// The data class name (`jedi_knight`) of a class's origin, as
+/// [`origin_key`] gives the played one's.
+pub(crate) fn origin_key_of(class: &str) -> Option<&'static str> {
+    let label = origin_of_class(class)?;
+    CLASSES.iter().find(|c| c.label == label).map(|c| c.key)
+}
+
 /// Character select is no longer up: its systems stop, and its room is
 /// forgotten.
 fn leave_select() {
@@ -830,6 +874,11 @@ static SHOWN: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The character shown now, as the front end last set it.
+pub(crate) fn shown() -> Option<u32> {
+    SHOWN.lock().ok().and_then(|s| *s)
 }
 
 /// Commands the movie sent (`cssSelect`, `login`, `ccsCreate`, ...), which
@@ -1143,7 +1192,7 @@ pub(crate) fn create_toon(name: &str, class: &str, style: &str, look: &str) -> R
     if toons.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
         return Err(format!("{name} is taken"));
     }
-    let id = toons.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let id = next_id(&dir, &toons);
     let path = dir.join(format!("{id}.look"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(
@@ -2309,6 +2358,39 @@ mod origin_tests {
         assert_eq!(selection(&toons, Some(42)), Some((0, 1, true)));
         assert_eq!(selection(&toons, None), None);
         assert_eq!(selection(&[], Some(3)), None);
+    }
+
+    #[test]
+    fn deleting_a_character_removes_every_file_of_theirs() {
+        let dir = std::env::temp_dir().join(format!("oh-del-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in [3, 4] {
+            for ext in TOON_FILES {
+                std::fs::write(dir.join(format!("{id}.{ext}")), "x").unwrap();
+            }
+        }
+        remove_toon_files(&dir, 4);
+        for ext in TOON_FILES {
+            assert!(!dir.join(format!("4.{ext}")).exists(), "4.{ext} stays");
+            assert!(dir.join(format!("3.{ext}")).exists(), "3.{ext} gone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_character_s_id_is_never_given_again() {
+        let dir = std::env::temp_dir().join(format!("oh-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(next_id(&dir, &[]), 1);
+        // Files left by a character deleted before count as theirs.
+        std::fs::write(dir.join("2.toon"), "x").unwrap();
+        std::fs::write(dir.join("5.gear"), "x").unwrap();
+        assert_eq!(next_id(&dir, &[toon(3)]), 6);
+        // Character 6 deleted with all their files: 7 comes next, not 6.
+        remove_toon_files(&dir, 6);
+        assert_eq!(next_id(&dir, &[toon(3)]), 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
