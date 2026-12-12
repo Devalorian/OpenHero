@@ -162,7 +162,7 @@ pub(super) fn pointer(
             overlay.open_panel("onChangedCharacterSheetEnabled", vec![Value::Bool(open)]);
             if let Some(ref mut vr) = virtual_room {
                 if overlay.char_sheet_open {
-                    vr.activate("rtt_csheet_pc", None);
+                    vr.activate("rtt_csheet_pc", None, 1.0);
                 } else {
                     vr.deactivate();
                 }

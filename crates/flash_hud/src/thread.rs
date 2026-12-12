@@ -859,6 +859,10 @@ fn run(
         let mut draw_requested = false;
         let mut pointer_moved = false;
         let mut pending_resize: Option<(u32, u32)> = None;
+        // Pictures sent since the last pass, the newest per address: a
+        // preview streaming a picture every frame is taken in once per pass
+        // and only redraws the HUD, without running the movie a step.
+        let mut images: Vec<(String, crate::game::Image)> = Vec::new();
         let mut first = queued_cmd.take();
         loop {
             let cmd = match first.take() {
@@ -880,8 +884,10 @@ fn run(
                 }
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
                 Ok(Command::DynamicImage(addr, img)) => {
-                    hud.set_dynamic_image(&addr, img);
-                    discrete_event = true;
+                    match images.iter_mut().find(|(a, _)| *a == addr) {
+                        Some(slot) => slot.1 = img,
+                        None => images.push((addr, img)),
+                    }
                 }
                 Ok(Command::Missions(owner, missions)) => {
                     hud.set_missions(owner, missions);
@@ -1049,6 +1055,10 @@ fn run(
             hud.resize(w, h);
             discrete_event = true;
         }
+        for (addr, img) in images {
+            hud.set_dynamic_image(&addr, img);
+            draw_requested = true;
+        }
         if any_command {
             last_activity = Instant::now();
         }
@@ -1171,6 +1181,7 @@ fn run(
                         });
                     }
                     input_to_draw = note_drawn(&input_sent, drawn_at, input_to_draw);
+                    crate::HUD_FRAMES_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     render_total += started.elapsed();
                     renders += 1;
                 }
@@ -1196,6 +1207,7 @@ fn run(
                         *pool = Some(prev.rgba);
                     }
                     input_to_draw = note_drawn(&input_sent, drawn_at, input_to_draw);
+                    crate::HUD_FRAMES_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     render_total += started.elapsed();
                     renders += 1;
                 } else if let Ok(mut pool) = recycle.lock()

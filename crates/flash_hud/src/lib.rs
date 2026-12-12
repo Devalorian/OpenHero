@@ -80,6 +80,11 @@ use backends::{Log, SwtorFsCommands, SwtorUiBackend};
 use bridge::{Bridge, Game};
 use options::{find_user_profile_path, initial_profile_xml};
 
+/// Pictures of the character sheet's 3D preview the HUD has taken in, and
+/// frames the HUD has drawn, since start (for the preview's frame rate).
+pub static PREVIEW_IMAGES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HUD_FRAMES_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One visible element in the Flash HUD's Ruffle display tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiElement {
@@ -92,6 +97,9 @@ pub struct UiElement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// How many window pixels one of its own units covers (its horizontal
+    /// scale on the stage).
+    pub scale: f64,
 }
 
 /// Read SWTOR's shared font library from `install` and encode the named face
@@ -960,6 +968,8 @@ impl FlashHud {
                         }
                     };
                     if matches {
+                        let m = d.local_to_global_matrix();
+                        let scale = f64::from(m.a).hypot(f64::from(m.b));
                         out.push(UiElement {
                             path: path.clone(),
                             name,
@@ -970,6 +980,7 @@ impl FlashHud {
                             y,
                             width,
                             height,
+                            scale,
                         });
                     }
                 }
@@ -1221,6 +1232,9 @@ impl FlashHud {
     /// both for future `loadBitmap` calls and in-place on already-loaded bitmaps.
     pub fn set_dynamic_image(&mut self, address: &str, image: game::Image) {
         let key = game::normalize_image_key(address);
+        if key.contains("rtt_csheet") {
+            PREVIEW_IMAGES_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Ok(mut player) = self.player.lock() {
             player.mutate_with_update_context(|ctx| {
                 ctx.external_interface.update_rtt_bitmap(
@@ -1274,8 +1288,28 @@ impl FlashHud {
             },
             Mouse::Leave => PlayerEvent::MouseLeave,
         };
+        // Scaleform's aux events for the right button (`onPressAux`,
+        // `onReleaseAux`), which SWTOR's icon buttons use for right clicks.
+        let aux = match input {
+            Mouse::Down { right: true, .. } => Some(false),
+            Mouse::Up { right: true, .. } => Some(true),
+            _ => None,
+        };
+        let left_release = matches!(input, Mouse::Up { right: false, .. });
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
+            if let Some(release) = aux {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::call_avm1_aux_button(ctx, release);
+                });
+            }
+            // A drop on an Outfitter slot the movie's own lookup left
+            // unplaced.
+            if left_release {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::finish_swtor_outfit_drop(ctx);
+                });
+            }
         }
     }
 
