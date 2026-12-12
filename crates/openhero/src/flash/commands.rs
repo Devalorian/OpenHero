@@ -268,6 +268,12 @@ pub(super) fn drain_hud_commands(
                 o.drag_source = None;
                 o.thread.invoke("setDragger", vec![Value::Null]);
             }
+            ("cmdUseItem", Some(id)) if o.loot_window_items.contains(&(id as u32)) => {
+                o.loot_commands.push(("take".into(), Some(id as u32)));
+            }
+            ("cmdLootTakeAll", _) | ("cmdCloseLootWindow", _) => {
+                o.loot_commands.push((name.clone(), None));
+            }
             ("cmdUseItem", Some(id)) => match inventory.use_item_by_id(id as u32) {
                 inventory_ui::UseItemOutcome::ConsumedHeal {
                     item_name,

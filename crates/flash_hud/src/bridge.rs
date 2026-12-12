@@ -67,6 +67,8 @@ pub const FORWARDED: &[&str] = &[
     "cmdDragIconEnd",
     "cmdDragIconClear",
     "cmdUseItem",
+    "cmdLootTakeAll",
+    "cmdCloseLootWindow",
     "cmdActivateEquipment",
     "cmdSocialHideHelmet",
     "cmdUnifyAppearanceToChest",

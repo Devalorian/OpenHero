@@ -1449,6 +1449,28 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `rclick:x,y`: a right click there (an item's right click uses or
+        // loots it).
+        "rclick" => {
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if v.len() == 2 {
+                let (x, y) = (
+                    v[0] * f64::from(overlay.size.0),
+                    v[1] * f64::from(overlay.size.1),
+                );
+                overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Down { x, y, right: true });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Up { x, y, right: true });
+            }
+            *until = now + 0.5;
+        }
         // `hover:x,y`: the mouse moved there, nothing pressed.
         "hover" => {
             let v: Vec<f64> = arg
@@ -1709,6 +1731,53 @@ pub(crate) fn script(
                 && let Ok(mut tp) = crate::combat_input::SCRIPT_TP.lock()
             {
                 *tp = Some(viewer::from_bevy(Vec3::new(x, y + 0.5, z)).map(|c| c.round() as i32));
+            }
+            *until = now + 1.0;
+        }
+        // `loot`: a right-click on the corpse the hover pointer is over, as
+        // the world's pointer takes it; with none there, on the nearest
+        // corpse holding loot.
+        "loot" => {
+            if let Some(g) = game.as_mut() {
+                let corpse = match crate::combat_input::hovered() {
+                    Some(crate::combat_input::Pick::Corpse(id)) => Some(id),
+                    _ => {
+                        let me = g.world.unit(crate::PLAYER).map(|u| u.position);
+                        g.corpse_loot
+                            .iter()
+                            .filter(|(_, emptied)| emptied.is_none())
+                            .filter_map(|(id, _)| Some((*id, g.world.unit(*id)?.position)))
+                            .min_by_key(|(_, at)| {
+                                me.map_or(0, |me| {
+                                    (0..3).map(|i| i64::from(at[i] - me[i]).pow(2)).sum::<i64>()
+                                })
+                            })
+                            .map(|(id, _)| id)
+                    }
+                };
+                eprintln!("loot: corpse {:?}", corpse.map(|c| c.0));
+                g.loot_request = corpse;
+            }
+            *until = now + 0.5;
+        }
+        // `tocorpse`: puts the player beside the nearest corpse holding loot.
+        "tocorpse" => {
+            if let Some(g) = game.as_ref() {
+                let me = g.world.unit(crate::PLAYER).map(|u| u.position);
+                let at = g
+                    .corpse_loot
+                    .iter()
+                    .filter(|(_, emptied)| emptied.is_none())
+                    .filter_map(|(id, _)| g.world.unit(*id).map(|u| u.position))
+                    .min_by_key(|at| {
+                        me.map_or(0, |me| (0..3).map(|i| i64::from(at[i] - me[i]).pow(2)).sum::<i64>())
+                    });
+                eprintln!("tocorpse: {at:?}");
+                if let Some(at) = at
+                    && let Ok(mut tp) = crate::combat_input::SCRIPT_TP.lock()
+                {
+                    *tp = Some([at[0] + 150, at[1], at[2] + 50]);
+                }
             }
             *until = now + 1.0;
         }
