@@ -196,7 +196,7 @@ fn item_look(
         return hit;
     }
     let read = (|| {
-        let fields = catalog.fields_by_name(install, record).ok()?;
+        let fields = super::inventory_ui::item_fields(install, catalog, record)?;
         let item = fmt_swtor::gom::known::ItemRecord::from_fields(&fields);
         let ipp = item.appearance_for_class(class)?;
         let (_, ipp) = catalog.fields_and_name_by_id(install, ipp).ok()?;
@@ -248,7 +248,7 @@ fn worn_weapons(
 ) -> Option<String> {
     let starter = swtor_world::arsenal::starter_weapon_record(super::inventory_ui::origin());
     let id = |part: &Part| match part {
-        Part::Item(record) => catalog.id_by_name(install, record),
+        Part::Item(record) => super::inventory_ui::item_id(install, catalog, record),
         _ => None,
     };
     match (&worn.parts[7], &worn.parts[8]) {

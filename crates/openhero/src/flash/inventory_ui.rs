@@ -116,6 +116,63 @@ pub(crate) fn item_from_record(
         .flatten()
 }
 
+/// Item record ids by name, learnt from records read by id: the catalog
+/// does not index most item names.
+static ITEM_IDS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Remembers that item record `name` has id `id`.
+pub(crate) fn remember_item_id(name: &str, id: u64) {
+    if let Ok(mut ids) = ITEM_IDS.lock() {
+        ids.get_or_insert_with(Default::default)
+            .insert(name.to_string(), id);
+    }
+}
+
+/// Every item record id learnt, for the gear file.
+pub(crate) fn known_item_ids() -> Vec<(String, u64)> {
+    let mut out: Vec<_> = ITEM_IDS
+        .lock()
+        .ok()
+        .and_then(|ids| ids.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()))
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// An item record's id: learnt, or from the catalog's names.
+pub(crate) fn item_id(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+) -> Option<u64> {
+    let learnt = ITEM_IDS
+        .lock()
+        .ok()
+        .and_then(|ids| ids.as_ref()?.get(name).copied());
+    learnt.or_else(|| {
+        let id = catalog.id_by_name(install, name)?;
+        remember_item_id(name, id);
+        Some(id)
+    })
+}
+
+/// An item record's fields, by name or by its learnt id.
+pub(crate) fn item_fields(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+) -> Option<fmt_swtor::gom::fields::Fields> {
+    if let Ok(fields) = catalog.fields_by_name(install, name) {
+        return Some(fields);
+    }
+    let id = item_id(install, catalog, name)?;
+    catalog
+        .fields_and_name_by_id(install, id)
+        .ok()
+        .map(|(_, f)| f)
+}
+
 /// [`item_from_record`] for many records, their names read from the string
 /// tables in one pass.
 pub(crate) fn items_from_records(
@@ -127,7 +184,7 @@ pub(crate) fn items_from_records(
     let read: Vec<_> = fqns
         .iter()
         .map(|fqn| {
-            let fields = catalog.fields_by_name(install, fqn).ok()?;
+            let fields = item_fields(install, catalog, fqn)?;
             Some((
                 known::ItemRecord::from_fields(&fields),
                 fmt_swtor::cnv::string_ref(&fields.fields),
@@ -263,8 +320,18 @@ pub(crate) fn resolve_seed(
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                // A record may be given by its id (`0xe000…`).
+                .filter_map(|r| match r.strip_prefix("0x") {
+                    Some(hex) => {
+                        let id = u64::from_str_radix(hex, 16).ok()?;
+                        let (name, _) = catalog.fields_and_name_by_id(install, id).ok()?;
+                        remember_item_id(&name, id);
+                        Some(name)
+                    }
+                    None => Some(r.to_string()),
+                })
                 .enumerate()
-                .map(|(i, r)| ((i + 1) as u8, r.to_string()))
+                .map(|(i, r)| ((i + 1) as u8, r))
                 .collect();
             (starter_records(origin()), given, false)
         }
@@ -615,6 +682,20 @@ impl PlayerInventory {
     /// is looted. Returns the 1-based bag slot it went to; `None` when the
     /// record cannot be read or the bag is full. Stable entry point for other
     /// systems (collections, loot).
+    /// [`add_item_to_bag`](Self::add_item_to_bag) for an item record known
+    /// by its id (most item names are not in the catalog's index).
+    #[allow(dead_code)] // Called by the collections and loot systems.
+    pub fn add_item_id_to_bag(
+        &mut self,
+        install: &tor_vfs::Install,
+        catalog: &swtor_world::catalog::PrototypeCatalog,
+        id: u64,
+    ) -> Option<u32> {
+        let (name, _) = catalog.fields_and_name_by_id(install, id).ok()?;
+        remember_item_id(&name, id);
+        self.add_item_to_bag(install, catalog, &name)
+    }
+
     #[allow(dead_code)] // Called by the collections and loot systems.
     pub fn add_item_to_bag(
         &mut self,

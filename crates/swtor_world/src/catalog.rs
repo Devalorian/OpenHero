@@ -311,7 +311,12 @@ impl PrototypeCatalog {
                             || node.name.starts_with("dynamic.haircolor.")
                             || node.name.starts_with("dynamic.eyecolor.")
                             || node.name.starts_with("dynamic.garmenthue.")))
-                    || (node.kind() == "itm" && node.name.contains(".ilvl_0160.artifact."))
+                    || (node.kind() == "itm"
+                        && (node.name.contains(".ilvl_0160.artifact.")
+                            // A new character's gear (the inventory's
+                            // starter items).
+                            || node.name.starts_with("itm.gen.quest.starting_items.")
+                            || node.name.starts_with("itm.custom.vanity.origin_story.")))
                     || !node.name.contains('.');
                 if wanted {
                     names.push((node.name.to_string(), record));

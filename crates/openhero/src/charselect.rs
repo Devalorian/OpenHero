@@ -1449,8 +1449,9 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
-        // `rclick:x,y`: a right click there (equips an item from the bag).
-        "rclick" => {
+        // `rclick:x,y`: the right button pressed there; `rup:x,y` lets it
+        // go (a later step, so the movie sees a press and a release).
+        "rclick" | "rup" => {
             let v: Vec<f64> = arg
                 .split(',')
                 .filter_map(|v| v.trim().parse().ok())
@@ -1461,12 +1462,11 @@ pub(crate) fn script(
                     v[1] * f64::from(overlay.size.1),
                 );
                 overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
-                overlay
-                    .thread
-                    .mouse(flash_hud::Mouse::Down { x, y, right: true });
-                overlay
-                    .thread
-                    .mouse(flash_hud::Mouse::Up { x, y, right: true });
+                overlay.thread.mouse(if verb == "rup" {
+                    flash_hud::Mouse::Up { x, y, right: true }
+                } else {
+                    flash_hud::Mouse::Down { x, y, right: true }
+                });
             }
             *until = now + 0.5;
         }

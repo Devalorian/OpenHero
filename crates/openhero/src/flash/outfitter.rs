@@ -540,6 +540,9 @@ pub(crate) struct SavedGear {
     pub active: u32,
     /// (outfit id, favorite, name, stamps by slot 1..=9).
     pub outfits: Vec<(u32, bool, String, Vec<(u8, Stamp)>)>,
+    /// Item record ids by name (`id <name> <hex>`), for records the
+    /// catalog does not index by name.
+    pub ids: Vec<(String, u64)>,
 }
 
 pub(crate) fn gear_path() -> Option<std::path::PathBuf> {
@@ -578,6 +581,15 @@ impl SavedGear {
                     list.push((slot, record.to_string()));
                 }
                 Some("hide_helmet") => out.hide_helmet = words.next() == Some("1"),
+                Some("id") => {
+                    if let (Some(name), Some(id)) = (
+                        words.next(),
+                        words.next().and_then(|s| u64::from_str_radix(s, 16).ok()),
+                    ) {
+                        inventory_ui::remember_item_id(name, id);
+                        out.ids.push((name.to_string(), id));
+                    }
+                }
                 Some("outfits") => {
                     out.unlocked = words.next().and_then(|s| s.parse().ok());
                     out.active = words.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -627,6 +639,9 @@ impl SavedGear {
 
     pub fn write(&self) -> String {
         let mut s = String::from("# OpenHero: the character's gear, bag and outfits.\n");
+        for (name, id) in &self.ids {
+            s += &format!("id {name} {id:x}\n");
+        }
         for (slot, record) in &self.equipped {
             s += &format!("equip {slot} {record}\n");
         }
@@ -682,6 +697,7 @@ impl SavedGear {
                     ((i + 1) as u32, o.favorite, o.name.clone(), stamps)
                 })
                 .collect(),
+            ids: inventory_ui::known_item_ids(),
         }
     }
 
