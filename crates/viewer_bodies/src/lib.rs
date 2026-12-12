@@ -497,6 +497,14 @@ pub fn outfit_assets(
     )
 }
 
+/// Whether a model group is the part's bare skin (its index's
+/// `SkinMaterialIndex`, given the head's skin material in its overrides). A
+/// piece with no group of its own is the model's first.
+pub fn is_skin_group(part: &viewer::appearance::Part, group: Option<u32>) -> bool {
+    part.skin_group
+        .is_some_and(|skin| group.unwrap_or(0) == skin)
+}
+
 /// Same as [`outfit_assets`], reusing skinned non-cloth part meshes across
 /// NPCs via `mesh_cache`.
 #[allow(clippy::too_many_arguments)]
@@ -648,14 +656,31 @@ pub fn outfit_assets_cached(
                 &part.overrides,
                 part.material.as_deref(),
             );
+            // A garment's bare-skin group (a revealing top's arms, a bare
+            // foot) wears the head's skin material in the character's skin.
+            let bare = is_skin_group(part, shape.group);
             // The skin paints the character's own skin map, not a material
             // the index swaps in: a head's eyes keep their eye texture.
             let is_part_skin = path == part.material.as_deref();
-            let skin_here = is_part_skin.then_some(part_skin).flatten();
-            let skin_palette_here = is_part_skin.then_some(part_skin_palette).flatten();
+            let skin_here = if bare {
+                skin
+            } else {
+                is_part_skin.then_some(part_skin).flatten()
+            };
+            let skin_palette_here = if bare {
+                skin_palette
+            } else {
+                is_part_skin.then_some(part_skin_palette).flatten()
+            };
             // A head's eyeball group takes the record's eye colour.
             let is_eye = part.slot == "head" && path != part.material.as_deref();
-            let dye = if is_eye { eye_dye } else { part_dye };
+            let dye = if is_eye {
+                eye_dye
+            } else if bare {
+                None
+            } else {
+                part_dye
+            };
             let material_at = std::time::Instant::now();
             let material = path
                 .and_then(|path| {
@@ -1382,6 +1407,8 @@ impl AreaLook {
                 };
                 let dye = if part.slot == "head" && Some(path) != part.material.as_deref() {
                     eye_dye
+                } else if is_skin_group(part, group) {
+                    None
                 } else {
                     part_dye
                 };
@@ -1420,25 +1447,33 @@ pub fn prepare_look_skins(
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = vec![];
     for part in &look.outfit.parts {
-        if !SKIN_SLOTS.contains(&part.slot.as_str()) {
-            continue;
-        }
-        let Some(path) = part.material.as_deref() else {
-            continue;
-        };
-        if !done.insert(path.to_ascii_lowercase()) {
-            continue;
-        }
-        let dress = viewer::materials::Dress {
-            dye: look.dyes.get(&part.slot).copied(),
-            skin: look.skin,
-            skin_palette: look.skin_palette,
-            hair: None,
-            face: (part.slot == "head").then_some(&look.face),
-            skin_by_shader: false,
-        };
-        if let Some(prepared) = viewer::materials::prepare_skin(&mut inner, install, path, dress) {
-            out.push(prepared);
+        // A head's and a hand's own material, and a garment's bare-skin
+        // group (which wears no dye).
+        let own = SKIN_SLOTS
+            .contains(&part.slot.as_str())
+            .then(|| part.material.as_deref().map(|p| (p, look.dyes.get(&part.slot).copied())))
+            .flatten();
+        let bare = part.skin_group.and_then(|group| {
+            viewer::appearance::chosen_material(Some(group), &part.overrides, None)
+                .map(|p| (p, None))
+        });
+        for (path, dye) in [own, bare].into_iter().flatten() {
+            if !done.insert(format!("{}:{dye:?}", path.to_ascii_lowercase())) {
+                continue;
+            }
+            let dress = viewer::materials::Dress {
+                dye,
+                skin: look.skin,
+                skin_palette: look.skin_palette,
+                hair: None,
+                face: (part.slot == "head").then_some(&look.face),
+                skin_by_shader: false,
+            };
+            if let Some(prepared) =
+                viewer::materials::prepare_skin(&mut inner, install, path, dress)
+            {
+                out.push(prepared);
+            }
         }
     }
     out
@@ -1489,6 +1524,7 @@ pub fn placeable_look(
                     .map(|(i, m)| (i as i32, m))
                     .collect(),
                 attachments: vec![],
+                skin_group: None,
             }],
             no_index: vec![],
             unresolved: vec![],
