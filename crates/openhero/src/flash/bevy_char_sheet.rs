@@ -269,7 +269,7 @@ pub fn update_dock(
                 dirty_from_click = true;
             }
             CharSheetAction::UnequipSlot(slot) => {
-                if let Some(free_idx) = inventory.bag.iter().position(Option::is_none)
+                if let Some(free_idx) = inventory.first_free()
                     && inventory.unequip_to_bag(u32::from(slot), (free_idx + 1) as u32)
                 {
                     dirty_from_click = true;
@@ -698,7 +698,7 @@ pub fn update_dock(
                 right.spawn((
                     Text::new(format!(
                         "BACKPACK ({bag_count}/{})  (CLICK TO EQUIP)",
-                        super::inventory_ui::BAG_SLOT_COUNT
+                        inventory.bag_capacity
                     )),
                     text_font(&font_handle, 12.0 * cur_scale),
                     TextColor(Color::srgb(0.95, 0.82, 0.35)),

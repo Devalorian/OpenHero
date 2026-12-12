@@ -560,7 +560,7 @@ pub(super) fn sync_panels(
             .thread
             .invoke(
                 "setInventoryMaxCapacity",
-                vec![Value::Number(inventory_ui::BAG_SLOT_COUNT as f64)],
+                vec![Value::Number(inventory.bag_capacity as f64)],
             );
         overlay.thread.invoke(
             "setPlayerMoney",
@@ -1273,7 +1273,7 @@ pub(super) fn sync_panels(
                 .thread
                 .invoke(
                 "setInventoryMaxCapacity",
-                vec![Value::Number(inventory_ui::BAG_SLOT_COUNT as f64)],
+                vec![Value::Number(inventory.bag_capacity as f64)],
             );
             overlay.thread.invoke(
                 "setQuestCapacity",
