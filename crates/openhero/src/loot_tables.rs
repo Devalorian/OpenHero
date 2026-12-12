@@ -196,6 +196,7 @@ impl Rarity {
     }
 
     /// The item quality the HUD colours it by (`ITM_QUALITY_*`).
+    #[cfg(test)]
     pub(crate) fn quality(self) -> u32 {
         self as u32 + 2
     }
@@ -513,12 +514,14 @@ impl LootTables {
     }
 
     /// What a foe's body holds. `mission_credits` is a normal mission's
-    /// credits at the foe's level (0 without the table).
+    /// credits at the foe's level (0 without the table); `always` makes
+    /// every chance come up (tests).
     pub(crate) fn roll(
         &self,
         foe: &Foe,
         player: &PlayerGear,
         mission_credits: f64,
+        always: bool,
         rng: &mut Rng,
     ) -> Rolled {
         let rank = foe.rank();
@@ -529,7 +532,7 @@ impl LootTables {
         } else {
             (CREDIT_CHANCE, 1.0)
         };
-        if rng.chance(chance) {
+        if rng.chance(chance) || always {
             let base = if mission_credits > 0.0 {
                 mission_credits * CREDIT_SHARE
             } else {
@@ -540,14 +543,14 @@ impl LootTables {
                 .round()
                 .max(1.0) as u32;
         }
-        if !beast && rng.chance(GEAR_CHANCE[rank]) {
+        if !beast && (rng.chance(GEAR_CHANCE[rank]) || always) {
             for _ in 0..GEAR_ROLLS[rank] {
                 if let Some(g) = self.gear_for(foe, player, rng) {
                     out.items.push(g);
                 }
             }
         }
-        if rng.chance(JUNK_CHANCE[foe.kind.index()])
+        if (rng.chance(JUNK_CHANCE[foe.kind.index()]) || always)
             && let Some(j) = self.junk_for(foe, rng)
         {
             out.items.push(j);
@@ -708,6 +711,7 @@ mod tests {
                         &foe(level, toughness, FoeKind::Humanoid),
                         &knight(),
                         mission,
+                        false,
                         &mut rng,
                     );
                     if r.credits > 0 {
@@ -728,8 +732,14 @@ mod tests {
         // Without the mission table: by level.
         let r = (0..50)
             .map(|_| {
-                t.roll(&foe(4, 3, FoeKind::Humanoid), &knight(), 0.0, &mut rng)
-                    .credits
+                t.roll(
+                    &foe(4, 3, FoeKind::Humanoid),
+                    &knight(),
+                    0.0,
+                    false,
+                    &mut rng,
+                )
+                .credits
             })
             .max()
             .unwrap();
@@ -742,7 +752,13 @@ mod tests {
         let mut rng = Rng::new(42);
         let (mut credits, mut junk) = (0, 0);
         for _ in 0..1000 {
-            let r = t.roll(&foe(5, 6, FoeKind::Beast), &knight(), 200.0, &mut rng);
+            let r = t.roll(
+                &foe(5, 6, FoeKind::Beast),
+                &knight(),
+                200.0,
+                false,
+                &mut rng,
+            );
             assert!(
                 r.items
                     .iter()
@@ -825,13 +841,33 @@ mod tests {
         let mut rng = Rng::new(5);
         let gear = |r: &Rolled| r.items.iter().filter(|i| i.starts_with("itm.eq.")).count();
         let standard: usize = (0..1000)
-            .map(|_| gear(&t.roll(&foe(4, 3, FoeKind::Humanoid), &knight(), 150.0, &mut rng)))
+            .map(|_| {
+                gear(&t.roll(
+                    &foe(4, 3, FoeKind::Humanoid),
+                    &knight(),
+                    150.0,
+                    false,
+                    &mut rng,
+                ))
+            })
             .sum();
         assert!((20..=110).contains(&standard), "{standard}/1000");
         for _ in 0..50 {
-            let r = t.roll(&foe(8, 11, FoeKind::Humanoid), &knight(), 150.0, &mut rng);
+            let r = t.roll(
+                &foe(8, 11, FoeKind::Humanoid),
+                &knight(),
+                150.0,
+                false,
+                &mut rng,
+            );
             assert_eq!(gear(&r), 2);
-            let r = t.roll(&foe(8, 6, FoeKind::Droid), &knight(), 150.0, &mut rng);
+            let r = t.roll(
+                &foe(8, 6, FoeKind::Droid),
+                &knight(),
+                150.0,
+                false,
+                &mut rng,
+            );
             assert_eq!(gear(&r), 1);
         }
     }
@@ -840,8 +876,8 @@ mod tests {
     fn the_same_seed_rolls_the_same_drops() {
         let t = tables();
         let f = foe(6, 5, FoeKind::Humanoid);
-        let a = t.roll(&f, &knight(), 180.0, &mut Rng::new(99));
-        let b = t.roll(&f, &knight(), 180.0, &mut Rng::new(99));
+        let a = t.roll(&f, &knight(), 180.0, false, &mut Rng::new(99));
+        let b = t.roll(&f, &knight(), 180.0, false, &mut Rng::new(99));
         assert_eq!(a, b);
     }
 }

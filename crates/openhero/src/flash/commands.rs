@@ -72,6 +72,7 @@ pub(super) fn drain_hud_commands(
         if crate::charselect::take_command(&name, &args)
             || crate::ccs::take_command(&name, &args)
             || super::outfitter::take_command(&name, &args)
+            || super::destroy::take_command(&name)
         {
             continue;
         }
@@ -203,6 +204,14 @@ pub(super) fn drain_hud_commands(
                             inventory_ui::PlayerInventory::dragger_args_for_item(item),
                         );
                     }
+                } else if target_enum == flash_hud::hsl_enums::CON_DRAGGER_INVENTORY_QUEST {
+                    // A MISSION ITEMS tab item (it can only be destroyed).
+                    if let Some((item, _, _)) = super::destroy::mission_item(src_id) {
+                        o.thread.invoke(
+                            "setDragger",
+                            inventory_ui::PlayerInventory::dragger_args_for_item(&item),
+                        );
+                    }
                 } else if target_enum == inventory_ui::CON_DRAGGER_QUICKBAR
                     || target_enum == inventory_ui::CON_DRAGGER_ABILITY_PANEL
                 {
@@ -275,10 +284,10 @@ pub(super) fn drain_hud_commands(
                                 inventory.item_records.get(&item.id),
                             );
                         }
-                    } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
-                        && dst_target == inventory_ui::CON_DRAGGER_DESTROY
-                    {
-                        inventory.destroy_bag_slot(src);
+                    } else if dst_target == inventory_ui::CON_DRAGGER_DESTROY {
+                        // Dropped outside every window: SWTOR asks first
+                        // (`destroy`).
+                        super::destroy::request(src_target, src, inventory);
                     } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
                         if let Some(idx) =
                             game.bar.iter().position(|a| ((a.0 as u32).max(1)) == src)
