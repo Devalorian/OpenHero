@@ -67,8 +67,81 @@ pub(crate) struct PlayerInventory {
     /// Starter gear icons resolved from the install, kept so a later re-seed
     /// does not read and parse the catalog again.
     pub(crate) gear_icons: Option<GearIcons>,
+    /// The `itm.*` record each real item was read from, by item id: what its
+    /// look and its saved state are found by.
+    pub(crate) item_records: std::collections::HashMap<u32, String>,
+    /// The next number [`PlayerInventory::put_in_bag`] gives an item.
+    next_item_id: u32,
     /// Set whenever any slot or vanity flag changes so the HUD refreshes.
     pub dirty: bool,
+}
+
+/// First number handed to items added at run time (looted, claimed, read
+/// from records); the made-up test gear uses 9001-9106.
+pub(crate) const FIRST_RUNTIME_ITEM_ID: u32 = 20_000;
+
+/// The equipment slot (`1..=15`, `hsl_enums::EQUIP_SLOT_*`) an item's
+/// `itmSlotTypes` entry names: a value of the install's `conSlot` enum,
+/// counted from 1 (`conSlotEquipHumanChest` is 7). Inventory, bank, loot
+/// and the like name no equipment slot.
+pub(crate) fn equip_slot_for_con_slot(con_slot: i64) -> Option<u8> {
+    use flash_hud::hsl_enums as e;
+    Some(match con_slot {
+        3 | 29 | 34 | 38 | 39 => e::EQUIP_SLOT_MAIN_HAND, // main hand, ranged, custom
+        4 | 35 | 40 | 50 => e::EQUIP_SLOT_OFFHAND,        // off hand, shield, focus
+        5 => e::EQUIP_SLOT_WRISTS,
+        6 => e::EQUIP_SLOT_WAIST,
+        7 => e::EQUIP_SLOT_CHEST,
+        8 => e::EQUIP_SLOT_EAR,
+        9 => e::EQUIP_SLOT_HEAD,
+        10 => e::EQUIP_SLOT_FEET,
+        11 => e::EQUIP_SLOT_HANDS,
+        12 => e::EQUIP_SLOT_IMPLANT_1,
+        13 => e::EQUIP_SLOT_LEGS,
+        49 => e::EQUIP_SLOT_RELIC_1,
+        _ => return None,
+    })
+}
+
+/// An item as the bag holds it, read from its `itm.*` record: its English
+/// name, icon, quality, rating and the equipment slot it goes in. `id` is
+/// left 0 for [`PlayerInventory::put_in_bag`] to number.
+pub(crate) fn item_from_record(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    fqn: &str,
+) -> Option<ItemEntry> {
+    use fmt_swtor::gom::known;
+    let fields = catalog.fields_by_name(install, fqn).ok()?;
+    let record = known::ItemRecord::from_fields(&fields);
+    let name = fmt_swtor::cnv::string_ref(&fields.fields)
+        .and_then(|r| {
+            swtor_world::abilities::english_names(install, &[(play::AbilityId(0), r)])
+                .remove(&play::AbilityId(0))
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn).to_string());
+    let equip_slot = record
+        .slot_types
+        .iter()
+        .find_map(|s| equip_slot_for_con_slot(*s));
+    let stack = record.stack_size.unwrap_or(1).max(1) as u32;
+    Some(ItemEntry {
+        id: 0,
+        name,
+        icon: record.icon.clone().unwrap_or_default(),
+        quality: record.base_quality.unwrap_or(1).max(0) as u32,
+        item_rating: record
+            .effective_rating
+            .or(record.base_level)
+            .unwrap_or(1)
+            .max(0) as u32,
+        armor_rating: 0,
+        owner_id: PLAYER_ID as u32,
+        equip_slot,
+        stack_count: 1,
+        is_consumable: equip_slot.is_none() && stack > 1,
+    })
 }
 
 impl Default for PlayerInventory {
@@ -83,6 +156,8 @@ impl Default for PlayerInventory {
             seeded_class: None,
             seeded_with_catalog: false,
             gear_icons: None,
+            item_records: Default::default(),
+            next_item_id: FIRST_RUNTIME_ITEM_ID,
             dirty: true,
         }
     }
@@ -332,6 +407,49 @@ impl PlayerInventory {
             base_armor + 26,
         ));
         self.dirty = true;
+    }
+
+    /// Adds one item, read from its `itm.*` record (`fqn`), to the first free
+    /// bag slot, as SWTOR does when a collection item is claimed or an item
+    /// is looted. Returns the 1-based bag slot it went to; `None` when the
+    /// record cannot be read or the bag is full. Stable entry point for other
+    /// systems (collections, loot).
+    #[allow(dead_code)] // Called by the collections and loot systems.
+    pub fn add_item_to_bag(
+        &mut self,
+        install: &tor_vfs::Install,
+        catalog: &swtor_world::catalog::PrototypeCatalog,
+        fqn: &str,
+    ) -> Option<u32> {
+        let item = item_from_record(install, catalog, fqn)?;
+        self.put_in_bag(item, Some(fqn))
+    }
+
+    /// Puts an already-built item in the first free bag slot, numbering it
+    /// when its `id` is 0 or already taken; `record` is the `itm.*` record it
+    /// came from, when there is one. Returns the 1-based bag slot.
+    pub fn put_in_bag(&mut self, mut item: ItemEntry, record: Option<&str>) -> Option<u32> {
+        let free = self.bag.iter().position(Option::is_none)?;
+        let taken = |id: u32, inv: &Self| {
+            inv.bag
+                .iter()
+                .chain(inv.equipped.iter())
+                .flatten()
+                .any(|it| it.id == id)
+        };
+        if item.id == 0 || taken(item.id, self) {
+            while taken(self.next_item_id, self) {
+                self.next_item_id += 1;
+            }
+            item.id = self.next_item_id;
+            self.next_item_id += 1;
+        }
+        if let Some(fqn) = record {
+            self.item_records.insert(item.id, fqn.to_string());
+        }
+        self.bag[free] = Some(item);
+        self.dirty = true;
+        Some(free as u32 + 1)
     }
 
     /// Move or swap two 1-based inventory bag slots (`1..=80`).
@@ -674,6 +792,39 @@ impl PlayerInventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn put_in_bag_fills_the_first_free_slot_and_numbers_items() {
+        let mut inv = PlayerInventory::default();
+        inv.ensure_seeded("Jedi Knight", 1, None, None);
+        let item = ItemEntry {
+            name: "Flesh Raider Key".into(),
+            ..Default::default()
+        };
+        assert_eq!(inv.put_in_bag(item.clone(), Some("itm.test.key")), Some(7));
+        let first = inv.bag[6].as_ref().unwrap().id;
+        assert!(first >= FIRST_RUNTIME_ITEM_ID);
+        assert_eq!(inv.item_records[&first], "itm.test.key");
+        // A second copy gets its own number; a taken number is replaced.
+        let taken = ItemEntry { id: 9101, ..item };
+        assert_eq!(inv.put_in_bag(taken, None), Some(8));
+        assert_ne!(inv.bag[7].as_ref().unwrap().id, 9101);
+        assert_ne!(inv.bag[7].as_ref().unwrap().id, first);
+        // A full bag takes nothing.
+        for slot in inv.bag.iter_mut() {
+            slot.get_or_insert_with(ItemEntry::default);
+        }
+        assert_eq!(inv.put_in_bag(ItemEntry::default(), None), None);
+    }
+
+    #[test]
+    fn con_slots_map_to_sheet_slots() {
+        assert_eq!(equip_slot_for_con_slot(7), Some(SLOT_CHEST));
+        assert_eq!(equip_slot_for_con_slot(3), Some(SLOT_MAIN_HAND));
+        assert_eq!(equip_slot_for_con_slot(9), Some(SLOT_HEAD));
+        assert_eq!(equip_slot_for_con_slot(1), None); // inventory
+        assert_eq!(equip_slot_for_con_slot(67), None); // any
+    }
 
     #[test]
     fn seeds_six_requested_test_items_and_supports_binary_drag_flows() {
