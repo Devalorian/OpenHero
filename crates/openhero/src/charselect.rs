@@ -1536,7 +1536,10 @@ pub(crate) fn script(
                 let class =
                     class_info(&crate::charselect::text(args.first()).unwrap_or_default()).key;
                 commands.insert_resource(crate::story::StoryTestRequest(class));
-            } else if !take_command(&name, &args) && !crate::ccs::take_command(&name, &args) {
+            } else if !take_command(&name, &args)
+                && !crate::ccs::take_command(&name, &args)
+                && !crate::flash::outfitter::take_command(&name, &args)
+            {
                 eprintln!("character select script: nothing takes {name}");
             }
             *until = now + 0.5;

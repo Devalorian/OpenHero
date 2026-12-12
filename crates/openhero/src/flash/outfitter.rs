@@ -838,7 +838,10 @@ pub(super) fn sync(
                                 taxis.set_credits(credits);
                                 credits_changed = true;
                             }
-                            None => info!("outfitter: not enough credits for the changes"),
+                            None if outfits.pending.is_some() => {
+                                info!("outfitter: not enough credits for the changes")
+                            }
+                            None => info!("outfitter: no changes to keep"),
                         }
                     }
                     "cmdOutfitExpand" => {
