@@ -22,8 +22,8 @@ use super::PLAYER_ID;
 
 /// Number of player equipment slots in `GearPanel` (`1..=15`, `nSlotOffset = 1`).
 pub(crate) const EQUIP_SLOT_COUNT: usize = 15;
-/// Number of player inventory bag slots (`1..=80`).
-pub(crate) const BAG_SLOT_COUNT: usize = 80;
+/// Number of player inventory bag slots (`1..=50`): SWTOR's starting bag.
+pub(crate) const BAG_SLOT_COUNT: usize = 50;
 
 pub(crate) use flash_hud::hsl_enums::{
     CON_DRAGGER_ABILITY_PANEL, CON_DRAGGER_DESTROY, CON_DRAGGER_INVENTORY,
@@ -780,7 +780,7 @@ impl PlayerInventory {
             })
     }
 
-    /// Move or swap two 1-based inventory bag slots (`1..=80`).
+    /// Move or swap two 1-based inventory bag slots (`1..=50`).
     pub fn move_bag_to_bag(&mut self, src_slot: u32, dst_slot: u32) -> bool {
         let Some(src) = src_slot.checked_sub(1).map(|i| i as usize) else {
             return false;
@@ -1071,6 +1071,11 @@ impl PlayerInventory {
         self.push_slots_and_vanity(thread);
     }
 
+    /// How many bag slots hold an item.
+    pub fn bag_used(&self) -> usize {
+        self.bag.iter().filter(|s| s.is_some()).count()
+    }
+
     /// Push equipped gear, occupied/changed inventory slots, and vanity flags to `HudThread`.
     pub fn push_slots_and_vanity(&mut self, thread: &HudThread) {
         thread.set_equipped_slots(self.equipped_snapshot());
@@ -1107,6 +1112,16 @@ impl PlayerInventory {
                 self.last_occupied_bag[idx] = false;
             }
         }
+
+        // The bag's counter reads used/total, as in SWTOR (`4/50`).
+        thread.invoke(
+            "setInventoryCapacity",
+            vec![Value::Number(self.bag_used() as f64)],
+        );
+        thread.invoke(
+            "setInventoryMaxCapacity",
+            vec![Value::Number(BAG_SLOT_COUNT as f64)],
+        );
 
         // `SlotPanel.setHideHelmet(canUseHideHelmet, hideHelmet)` takes 2 booleans.
         thread.invoke("setVanityHideHelmetPaidPermission", vec![Value::Bool(true)]);

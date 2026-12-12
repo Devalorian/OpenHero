@@ -533,7 +533,7 @@ fn truthy(v: Option<&Value>) -> bool {
 pub(crate) struct SavedGear {
     /// (equipment slot 1..=15, item record).
     pub equipped: Vec<(u8, String)>,
-    /// (bag slot 1..=80, item record).
+    /// (bag slot 1..=50, item record).
     pub bag: Vec<(u8, String)>,
     pub hide_helmet: bool,
     pub unlocked: Option<u32>,

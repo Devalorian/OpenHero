@@ -697,7 +697,8 @@ pub fn update_dock(
 
                 right.spawn((
                     Text::new(format!(
-                        "BACKPACK ({bag_count}/80)  (CLICK TO EQUIP)"
+                        "BACKPACK ({bag_count}/{})  (CLICK TO EQUIP)",
+                        super::inventory_ui::BAG_SLOT_COUNT
                     )),
                     text_font(&font_handle, 12.0 * cur_scale),
                     TextColor(Color::srgb(0.95, 0.82, 0.35)),
