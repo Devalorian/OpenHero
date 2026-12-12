@@ -27,11 +27,13 @@ mod live_trace_tests;
 mod map_markers;
 mod maps;
 mod menubar_ui;
+pub(crate) mod outfitter;
 mod panel_data;
 mod panels_sync;
 mod portraits;
 mod render;
 mod sync;
+mod worn_look;
 
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderInstance, RenderQueue};
@@ -462,8 +464,10 @@ impl Plugin for FlashHudPlugin {
         if render::flash_hud_disabled() {
             return;
         }
+        worn_look::install_filter();
         app.init_resource::<Feed>()
             .init_resource::<inventory_ui::PlayerInventory>()
+            .init_resource::<outfitter::Outfits>()
             .init_resource::<menubar_ui::MenubarState>()
             .init_resource::<bevy_char_sheet::BevyCharSheetState>()
             .init_resource::<portraits::PortraitState>()
@@ -505,6 +509,14 @@ impl Plugin for FlashHudPlugin {
                     docks::step_aside,
                 )
                     .chain()
+                    .in_set(FlashSet),
+            )
+            // The Outfitter, and the body wearing the gear or the outfit.
+            .add_systems(
+                Update,
+                (outfitter::sync, worn_look::redress)
+                    .chain()
+                    .after(panels_sync::sync_panels)
                     .in_set(FlashSet),
             )
             // Nameplates are placed with this frame's camera, once its

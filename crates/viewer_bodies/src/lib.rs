@@ -1989,10 +1989,11 @@ pub fn saved_player_look(
 ) -> Option<AreaLook> {
     let path = character_file().filter(|path| path.is_file())?;
     let text = std::fs::read_to_string(path).ok()?;
-    let appearance = fmt_swtor::appearance::parse(&text)
+    let mut appearance = fmt_swtor::appearance::parse(&text)
         .ok()?
         .appearance()
         .ok()?;
+    filter_player_look(install, catalog, &mut appearance);
     Some(AreaLook {
         skin: viewer::appearance::skin_colour(install, &appearance),
         skin_palette: viewer::appearance::skin_palette_with_catalog(install, catalog, &appearance),
@@ -2248,6 +2249,36 @@ mod look_gender_tests {
 /// rather than a record in the install.
 pub const LOOK_PREFIX: &str = "look:";
 
+/// Changes the player's appearance before it is dressed: the host puts the
+/// gear the character wears (or the outfit shown over it) in its gear slots.
+pub type PlayerLookFilter = fn(
+    &tor_vfs::Install,
+    &viewer::talk::PrototypeCatalog,
+    &mut fmt_swtor::appearance::Appearance,
+);
+
+static PLAYER_LOOK_FILTER: std::sync::Mutex<Option<PlayerLookFilter>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the filter [`player_appearance`] and the saved look's prefetch pass
+/// the player's appearance through.
+pub fn set_player_look_filter(filter: PlayerLookFilter) {
+    if let Ok(mut slot) = PLAYER_LOOK_FILTER.lock() {
+        *slot = Some(filter);
+    }
+}
+
+fn filter_player_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    appearance: &mut fmt_swtor::appearance::Appearance,
+) {
+    let filter = PLAYER_LOOK_FILTER.lock().ok().and_then(|f| *f);
+    if let Some(filter) = filter {
+        filter(install, catalog, appearance);
+    }
+}
+
 /// The appearance a player record name gives: a record in the install
 /// (`npc.…`, `npp.…`), or with `look:<file>` a saved look such as the one
 /// the character creator writes.
@@ -2256,12 +2287,15 @@ pub fn player_appearance(
     catalog: &viewer::talk::PrototypeCatalog,
     name: &str,
 ) -> Result<fmt_swtor::appearance::Appearance, String> {
-    if let Some(path) = name.strip_prefix(LOOK_PREFIX) {
+    let mut appearance = if let Some(path) = name.strip_prefix(LOOK_PREFIX) {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let record = fmt_swtor::appearance::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-        return record.appearance();
-    }
-    viewer::appearance::appearance_for_record(install, catalog, name)
+        record.appearance()?
+    } else {
+        viewer::appearance::appearance_for_record(install, catalog, name)?
+    };
+    filter_player_look(install, catalog, &mut appearance);
+    Ok(appearance)
 }
 
 /// As [`dress_player`], from an appearance already read: the creator's

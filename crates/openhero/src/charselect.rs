@@ -1449,6 +1449,27 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `rclick:x,y`: a right click there (equips an item from the bag).
+        "rclick" => {
+            let v: Vec<f64> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if v.len() == 2 {
+                let (x, y) = (
+                    v[0] * f64::from(overlay.size.0),
+                    v[1] * f64::from(overlay.size.1),
+                );
+                overlay.thread.mouse(flash_hud::Mouse::Move { x, y });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Down { x, y, right: true });
+                overlay
+                    .thread
+                    .mouse(flash_hud::Mouse::Up { x, y, right: true });
+            }
+            *until = now + 0.5;
+        }
         // `hover:x,y`: the mouse moved there, nothing pressed.
         "hover" => {
             let v: Vec<f64> = arg

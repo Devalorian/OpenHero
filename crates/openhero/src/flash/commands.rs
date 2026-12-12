@@ -69,7 +69,10 @@ pub(super) fn drain_hud_commands(
     for (name, args) in o.thread.take_commands() {
         // Character select's own (`cssSelect`, `login`, ...) and the
         // creator's go to them.
-        if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
+        if crate::charselect::take_command(&name, &args)
+            || crate::ccs::take_command(&name, &args)
+            || super::outfitter::take_command(&name, &args)
+        {
             continue;
         }
         let first = args.first().and_then(|v| match v {
@@ -236,6 +239,23 @@ pub(super) fn drain_hud_commands(
                         && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
                     {
                         inventory.unequip_to_bag(src, dst_id);
+                    } else if dst_target == flash_hud::hsl_enums::CON_DRAGGER_PLAYER_OUTFIT {
+                        // An item dropped on an outfit slot: its look is
+                        // stamped there (`outfitter`).
+                        let item = match src_target {
+                            inventory_ui::CON_DRAGGER_INVENTORY => inventory.find_bag(src),
+                            inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT => {
+                                inventory.find_equipped(src)
+                            }
+                            _ => None,
+                        };
+                        if let Some(item) = item {
+                            super::outfitter::queue_stamp(
+                                dst_id,
+                                item,
+                                inventory.item_records.get(&item.id),
+                            );
+                        }
                     } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
                         && dst_target == inventory_ui::CON_DRAGGER_DESTROY
                     {
