@@ -50,6 +50,11 @@ pub(super) struct SharedHudGpuState {
     /// Where the HUD thread draws: the HUD image itself, once the render
     /// world has it.
     pub(super) draw_target: Option<Arc<Mutex<Option<flash_hud::gpu_blit::DrawTarget>>>>,
+    /// The 3D preview's image and the addresses it shows at, while it
+    /// shows; the render world hands its texture to the HUD thread.
+    pub(super) live_preview: Option<(AssetId<Image>, Vec<String>)>,
+    /// Where the HUD thread takes the live pictures from.
+    pub(super) live_slot: Option<flash_hud::thread::LiveSlot>,
 }
 
 /// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
@@ -108,6 +113,26 @@ pub(super) fn swap_hud_gpu_texture(
                     "SWTOR HUD draws straight into its own image ({} by {}), with no copy",
                     size.width, size.height
                 );
+            }
+        }
+    }
+    // The 3D preview's texture, for the HUD thread to write into the
+    // movie's bitmaps itself each frame it draws: no copy back to the CPU.
+    if let Some(slot) = guard.live_slot.as_ref()
+        && let Ok(mut live) = slot.lock()
+    {
+        live.clear();
+        if let Some((id, addresses)) = guard.live_preview.as_ref()
+            && let Some(gpu_image) = gpu_images.get(*id)
+        {
+            let size = gpu_image.texture_descriptor.size;
+            for address in addresses {
+                live.push(flash_hud::live_image::LiveImage {
+                    address: address.clone(),
+                    texture: (*gpu_image.texture).clone(),
+                    width: size.width,
+                    height: size.height,
+                });
             }
         }
     }
@@ -309,6 +334,7 @@ pub(super) fn start(
         guard.frames = Some(thread.gpu_frame_slot());
         guard.nameplate_frames = Some(thread.nameplate_gpu_frame_slot());
         guard.draw_target = Some(thread.draw_target_slot());
+        guard.live_slot = Some(thread.live_image_slot());
     }
     commands.spawn((
         Node {

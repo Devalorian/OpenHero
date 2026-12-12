@@ -985,6 +985,12 @@ impl Player {
         self.needs_render
     }
 
+    /// Asks for the stage to be drawn again although the movie did not
+    /// change: the host wrote new pixels into a bitmap's texture itself.
+    pub fn request_render(&mut self) {
+        self.needs_render = true;
+    }
+
     pub fn background_color(&mut self) -> Option<Color> {
         self.mutate_with_update_context(|context| context.stage.background_color())
     }

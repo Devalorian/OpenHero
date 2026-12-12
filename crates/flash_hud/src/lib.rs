@@ -27,6 +27,7 @@ pub mod game;
 pub mod gpu_blit;
 pub mod hsl_enums;
 pub mod invoke_table;
+pub mod live_image;
 pub mod menubar;
 pub mod nameplates;
 pub mod panels;
@@ -257,6 +258,8 @@ pub struct FlashHud {
     queued: VecDeque<(bool, String, Vec<Value>)>,
     pending_dialog: Option<(dialog::DialogState, u8)>,
     gpu_blitter: Option<gpu_blit::GpuBlitter>,
+    /// Writes the host's live pictures into the movie's bitmaps on the GPU.
+    live_blitter: Option<live_image::LiveBlitter>,
     width: u32,
     height: u32,
     /// Until when panel-window reveal and stretched-text fixups keep running
@@ -397,8 +400,9 @@ impl FlashHud {
         front_end::scaleform_switches(root_name);
 
         let (width, height) = (width.max(1), height.max(1));
-        let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
+        let (descriptors, target, gpu_blitter, live_blitter) = if let Some(gpu) = shared_gpu {
             let blitter = gpu_blit::GpuBlitter::new(gpu.device.clone(), gpu.queue.clone());
+            let live = live_image::LiveBlitter::new(gpu.device.clone(), gpu.queue.clone());
             let descriptors = Arc::new(Descriptors::new(
                 gpu.instance,
                 gpu.adapter,
@@ -407,7 +411,7 @@ impl FlashHud {
             ));
             let target = TextureTarget::new_gpu_only(&descriptors.device, (width, height))
                 .map_err(|e| e.to_string())?;
-            (descriptors, target, Some(blitter))
+            (descriptors, target, Some(blitter), Some(live))
         } else {
             let instance = create_wgpu_instance(
                 wgpu::Backends::PRIMARY,
@@ -424,7 +428,7 @@ impl FlashHud {
             let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
             let target = TextureTarget::new(&descriptors.device, (width, height))
                 .map_err(|e| e.to_string())?;
-            (descriptors, target, None)
+            (descriptors, target, None, None)
         };
         let renderer = WgpuRenderBackend::new(descriptors, target).map_err(|e| e.to_string())?;
 
@@ -507,6 +511,7 @@ impl FlashHud {
             queued: VecDeque::new(),
             pending_dialog: None,
             gpu_blitter,
+            live_blitter,
             width,
             height,
             awaiting_dragger: None,
@@ -1273,6 +1278,41 @@ impl FlashHud {
             });
         }
         self.game.set_dynamic_image(&key, image);
+    }
+
+    /// Writes the host's live pictures into the movie's bitmaps for their
+    /// addresses, on the GPU, and asks for the stage to be drawn with them.
+    /// Answers how many bitmaps were written.
+    pub fn draw_live_images(&mut self, live: &[live_image::LiveImage]) -> usize {
+        let Some(blitter) = self.live_blitter.as_ref() else {
+            return 0;
+        };
+        let Ok(mut player) = self.player.lock() else {
+            return 0;
+        };
+        let mut written = 0;
+        for image in live {
+            let targets: Vec<wgpu::Texture> = player.mutate_with_update_context(|ctx| {
+                let list = ctx.external_interface.rtt_bitmap_list(&image.address);
+                list.iter()
+                    .map(|bitmap| {
+                        let handle = bitmap.bitmap_handle(ctx.gc_context, &mut *ctx.renderer);
+                        ruffle_render_wgpu::as_texture(&handle)
+                            .wgpu_texture()
+                            .clone()
+                    })
+                    .collect()
+            });
+            blitter.draw(&image.texture, &targets);
+            written += targets.len();
+            if !targets.is_empty() && image.address.contains("rtt_csheet") {
+                PREVIEW_IMAGES_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if written > 0 {
+            player.request_render();
+        }
+        written
     }
 
     /// Pass mouse input to the HUD, so its buttons hover, press and click.

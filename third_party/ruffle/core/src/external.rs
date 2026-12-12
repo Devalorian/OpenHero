@@ -429,6 +429,36 @@ impl<'gc> ExternalInterface<'gc> {
         entry.push(bitmap);
     }
 
+    /// The lookup key of an `img://rtt_*` address: lower case, without its
+    /// `:w,h` size.
+    fn rtt_key(base_address: &str) -> String {
+        let rest = base_address.strip_prefix("img://").unwrap_or(base_address);
+        let raw_path = match rest.rsplit_once(':') {
+            Some((path, size)) if size.contains(',') => path,
+            _ => rest,
+        };
+        format!(
+            "img://{}",
+            raw_path
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
+        )
+    }
+
+    /// The live bitmaps the movie holds for an `img://rtt_*` address, for a
+    /// host that writes their textures on the GPU itself.
+    pub fn rtt_bitmap_list(
+        &mut self,
+        base_address: &str,
+    ) -> Vec<crate::bitmap::bitmap_data::BitmapData<'gc>> {
+        let Some(list) = self.rtt_bitmaps.get_mut(&Self::rtt_key(base_address)) else {
+            return Vec::new();
+        };
+        list.retain(|b| !b.disposed());
+        list.clone()
+    }
+
     pub fn update_rtt_bitmap(
         &mut self,
         mc: &gc_arena::Mutation<'gc>,
@@ -437,18 +467,7 @@ impl<'gc> ExternalInterface<'gc> {
         height: u32,
         rgba: &[u8],
     ) -> bool {
-        let rest = base_address.strip_prefix("img://").unwrap_or(base_address);
-        let raw_path = match rest.rsplit_once(':') {
-            Some((path, size)) if size.contains(',') => path,
-            _ => rest,
-        };
-        let key = format!(
-            "img://{}",
-            raw_path
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_ascii_lowercase()
-        );
+        let key = Self::rtt_key(base_address);
         let Some(list) = self.rtt_bitmaps.get_mut(&key) else {
             return false;
         };

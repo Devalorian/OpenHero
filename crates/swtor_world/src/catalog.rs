@@ -528,6 +528,16 @@ impl PrototypeCatalog {
             .fields(install, &self.bucket_cache)
     }
 
+    /// Sorts ids so those in one bucket come together (ids outside the
+    /// buckets last): reading many records in this order decompresses each
+    /// bucket once instead of again whenever the bucket cache has let it go.
+    pub fn sort_by_bucket(&self, ids: &mut [u64]) {
+        ids.sort_unstable_by_key(|id| {
+            let bucket = self.objects_by_id.get(id).map(|r| r.bucket);
+            (bucket.is_none(), bucket.unwrap_or(0), *id)
+        });
+    }
+
     /// A record and its name, by id: from the catalog's buckets, else from
     /// the prototypes the install keeps by id.
     pub fn fields_and_name_by_id(

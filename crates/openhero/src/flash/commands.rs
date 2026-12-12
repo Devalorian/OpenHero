@@ -104,11 +104,20 @@ pub(super) fn drain_hud_commands(
                 game.hud_cancel_effects.push(n as u32);
             }
             ("cmdActivateVirtualRoom", _) => {
-                if let Some(vr) = virtual_room {
-                    let rtt = match args.first() {
-                        Some(Value::String(s)) => s.as_str(),
-                        _ => "rtt_csheet_pc",
-                    };
+                let rtt = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "rtt_csheet_pc",
+                };
+                // The HUD opens the character sheet for one frame while it
+                // settles, to build it before its first real opening; the
+                // sheet asks for its preview then and never puts it away,
+                // which kept the preview drawn and copied every frame from
+                // the start. The sheet's preview shows only while it is open.
+                let unopened_sheet =
+                    rtt.eq_ignore_ascii_case("rtt_csheet_pc") && !o.char_sheet_open;
+                if unopened_sheet {
+                    info!("virtual room: the closed character sheet's preview is not drawn");
+                } else if let Some(vr) = virtual_room {
                     let size = match (args.get(1), args.get(2)) {
                         (Some(Value::Number(w)), Some(Value::Number(h)))
                             if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 =>
