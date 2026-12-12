@@ -134,6 +134,7 @@ mod grass;
 mod harness;
 mod hover_glow;
 mod loot;
+mod loot_tables;
 mod hud_bridge;
 mod loading_screen;
 mod map_givers;
