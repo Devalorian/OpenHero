@@ -1269,8 +1269,20 @@ impl FlashHud {
             },
             Mouse::Leave => PlayerEvent::MouseLeave,
         };
+        // Scaleform's aux events for the right button (`onPressAux`,
+        // `onReleaseAux`), which SWTOR's icon buttons use for right clicks.
+        let aux = match input {
+            Mouse::Down { right: true, .. } => Some(false),
+            Mouse::Up { right: true, .. } => Some(true),
+            _ => None,
+        };
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
+            if let Some(release) = aux {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::call_avm1_aux_button(ctx, release);
+                });
+            }
         }
     }
 
