@@ -285,6 +285,9 @@ pub struct FlashHud {
     /// the cursor, so the mouse waits for it (at most [`DRAGGER_WAIT`]).
     awaiting_dragger: Option<Instant>,
     held_mouse: VecDeque<Mouse>,
+    /// Where the left button went down, and whether the dragger already
+    /// carried an icon then (one picked up by a click).
+    left_press: Option<(f64, f64, bool)>,
 }
 
 /// How long held mouse input waits for the host's `setDragger`.
@@ -456,6 +459,7 @@ impl FlashHud {
             commands: Vec::new(),
             drag_begun: false,
             game_mouse_interest: false,
+            drag_ended: false,
         }));
         let trace_enabled = std::env::var_os("OPENHERO_FLASH_TRACE").is_some();
         let player = PlayerBuilder::new()
@@ -507,6 +511,7 @@ impl FlashHud {
             height,
             awaiting_dragger: None,
             held_mouse: VecDeque::new(),
+            left_press: None,
             panel_fixup_until: None,
             panel_fixup_cadence: 0,
             holocom_cadence: 0,
@@ -1293,7 +1298,36 @@ impl FlashHud {
         }
     }
 
+    /// Whether SWTOR's dragger carries an icon.
+    fn dragger_carries(&mut self) -> bool {
+        self.get("as.Dragger", "m_isDragging").as_deref() == Some("Bool(true)")
+    }
+
     fn mouse_now(&mut self, input: Mouse) {
+        match input {
+            Mouse::Down { x, y, right: false } => {
+                let carried = self.dragger_carries();
+                self.left_press = Some((x, y, carried));
+            }
+            Mouse::Up { right: false, .. } => self.bridge.borrow_mut().drag_ended = false,
+            _ => {}
+        }
+        self.mouse_event(input);
+        // A carried icon let go over the HUD where nothing takes it (a
+        // window's background): the drag is cancelled, as dropping it back
+        // on its own slot does. Only an icon picked up by this very click
+        // (pressed and let go in place) stays on the cursor.
+        if let Mouse::Up { x, y, right: false } = input
+            && let Some((px, py, carried)) = self.left_press.take()
+            && !self.bridge.borrow().drag_ended
+            && (carried || (x - px).hypot(y - py) > 4.0)
+            && self.dragger_carries()
+        {
+            self.call("as.Dragger", "handleDroppedOntoSelf", Vec::new());
+        }
+    }
+
+    fn mouse_event(&mut self, input: Mouse) {
         use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
         let button = |right: bool| {
             if right {
@@ -1339,19 +1373,21 @@ impl FlashHud {
             _ => None,
         };
         let left_release = matches!(input, Mouse::Up { right: false, .. });
+        let mut world_click = false;
         if let Ok(mut player) = self.player.lock() {
             player.handle_event(event);
             // A button let go over nothing the HUD draws lands in the game
             // world: SWTOR's `onGameClick` for the HUD's listeners (the
             // dragger lets a carried icon go on nothing).
-            if matches!(input, Mouse::Up { .. })
+            world_click = matches!(input, Mouse::Up { .. })
                 && self.bridge.borrow().game_mouse_interest
-                && !player.mouse_hits_stage()
-            {
-                drop(player);
-                self.dispatch("onGameClick", Vec::new());
-                return;
-            }
+                && !player.mouse_hits_stage();
+        }
+        if world_click {
+            self.dispatch("onGameClick", Vec::new());
+            return;
+        }
+        if let Ok(mut player) = self.player.lock() {
             if let Some(release) = aux {
                 player.mutate_with_update_context(|ctx| {
                     ruffle_core::external::call_avm1_aux_button(ctx, release);

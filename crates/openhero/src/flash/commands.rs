@@ -308,10 +308,15 @@ pub(super) fn drain_hud_commands(
                                 inventory.item_records.get(&item.id),
                             );
                         }
-                    } else if dst_target == inventory_ui::CON_DRAGGER_DESTROY {
-                        // Dropped outside every window: SWTOR asks first
-                        // (`destroy`).
+                    } else if dst_target == inventory_ui::CON_DRAGGER_DESTROY
+                        || (dst_target == flash_hud::hsl_enums::CON_DRAGGER_NONE && dst < 0.0)
+                    {
+                        // Dropped outside every window (the dragger's
+                        // `onMouseUpGameWorld` ends on index -1 and
+                        // `CON_DRAGGER_NONE`): SWTOR asks first (`destroy`).
                         super::destroy::request(src_target, src, inventory);
+                    } else if dst < 0.0 {
+                        // Abilities and the rest dropped outside: nothing.
                     } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
                         if let Some(idx) =
                             game.bar.iter().position(|a| ((a.0 as u32).max(1)) == src)

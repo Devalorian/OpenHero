@@ -55,6 +55,9 @@ pub(crate) struct Bridge {
     /// The HUD listens for clicks in the game world
     /// (`MouseManager.registerForGameClicks` -> `cmdRegisterGameMouseInterest`).
     pub(crate) game_mouse_interest: bool,
+    /// The dragger ended or cleared its drag (`cmdDragIconEnd`,
+    /// `cmdDragIconClear`) since the host last reset this.
+    pub(crate) drag_ended: bool,
 }
 
 /// The commands the HUD sends that the host acts on. The HUD makes many
@@ -121,6 +124,9 @@ impl Bridge {
             "cmdDragIconBegin" | "cmdDragIconBeginWithAdditionalID" | "cmdDragCrewSkillBegin"
         ) {
             self.drag_begun = true;
+        }
+        if matches!(name, "cmdDragIconEnd" | "cmdDragIconClear") {
+            self.drag_ended = true;
         }
         if name == "cmdRegisterGameMouseInterest" {
             self.game_mouse_interest = matches!(args.first(), Some(Value::Bool(true)))
