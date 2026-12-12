@@ -159,6 +159,7 @@ pub(super) fn pointer(
         if keys.just_pressed(KeyCode::KeyC) || scripted(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
             let open = overlay.char_sheet_open;
+            overlay.sheet_opened |= open;
             overlay.open_panel("onChangedCharacterSheetEnabled", vec![Value::Bool(open)]);
             if let Some(ref mut vr) = virtual_room {
                 if overlay.char_sheet_open {

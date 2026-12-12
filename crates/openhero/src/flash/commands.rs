@@ -112,9 +112,11 @@ pub(super) fn drain_hud_commands(
                 // settles, to build it before its first real opening; the
                 // sheet asks for its preview then and never puts it away,
                 // which kept the preview drawn and copied every frame from
-                // the start. The sheet's preview shows only while it is open.
-                let unopened_sheet =
-                    rtt.eq_ignore_ascii_case("rtt_csheet_pc") && !o.char_sheet_open;
+                // the start. That activation is refused: the sheet's preview
+                // shows once the player has opened the sheet. Later ones are
+                // taken as they come (a gear change puts the preview away
+                // and asks for it again while the sheet stays open).
+                let unopened_sheet = rtt.eq_ignore_ascii_case("rtt_csheet_pc") && !o.sheet_opened;
                 if unopened_sheet {
                     info!("virtual room: the closed character sheet's preview is not drawn");
                 } else if let Some(vr) = virtual_room {
@@ -865,6 +867,7 @@ pub(super) fn drain_hud_commands(
             }
             ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
+                o.sheet_opened |= o.char_sheet_open;
                 o.open_panel(
                     "onChangedCharacterSheetEnabled",
                     vec![Value::Bool(o.char_sheet_open)],
@@ -993,6 +996,7 @@ pub(super) fn drain_hud_commands(
                     }
                     "character_sheet" | "disciplines" => {
                         o.char_sheet_open = !o.char_sheet_open;
+                        o.sheet_opened |= o.char_sheet_open;
                         o.open_panel(
                             "onChangedCharacterSheetEnabled",
                             vec![Value::Bool(o.char_sheet_open)],

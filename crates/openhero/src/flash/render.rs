@@ -616,6 +616,7 @@ impl Overlay {
             last_pos: None,
             last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
             char_sheet_open: false,
+            sheet_opened: false,
             inventory_open: false,
             mission_log_open: false,
             death_window_open: false,

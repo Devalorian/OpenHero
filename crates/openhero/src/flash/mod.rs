@@ -364,6 +364,10 @@ pub(crate) struct Overlay {
     pub(super) last_char_sheet: flash_hud::panels::CharacterSheetInfo,
     /// Window open flags for keyboard and menubar toggles.
     pub(super) char_sheet_open: bool,
+    /// Whether the player has opened the character sheet since this movie
+    /// started. The HUD's settle-time warm-up opens it for one frame by
+    /// itself; its preview is not drawn until the player has opened it.
+    pub(super) sheet_opened: bool,
     pub(super) inventory_open: bool,
     pub(super) mission_log_open: bool,
     /// SWTOR's revive window, shown while the player is defeated.
