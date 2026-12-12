@@ -452,9 +452,20 @@ mod imp {
     impl Symbols {
         fn new() -> Self {
             let proc_ = unsafe { GetCurrentProcess() };
+            // The program's symbols sit beside it (`openhero.pdb`); the
+            // default search looks only in the working folder.
+            let path: Option<Vec<u16>> = std::env::current_exe().ok().and_then(|exe| {
+                use std::os::windows::ffi::OsStrExt;
+                let dir = exe.parent()?.as_os_str().encode_wide();
+                Some(dir.chain(std::iter::once(0)).collect())
+            });
             unsafe {
                 SymSetOptions(0x2 | 0x4);
-                SymInitializeW(proc_, std::ptr::null(), 1);
+                SymInitializeW(
+                    proc_,
+                    path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                    1,
+                );
             }
             Symbols {
                 names: HashMap::new(),
@@ -632,7 +643,11 @@ mod imp {
             let first = mine.first().unwrap().cpu;
             let last = mine.last().unwrap().cpu;
             let (u, k) = (last.0.saturating_sub(first.0), last.1.saturating_sub(first.1));
-            if t.hot {
+            // A thread that was busy for a quarter of the frame or more gets
+            // its own section too: its stacks are many and short-lived, so
+            // in the shared list below the idle threads' waits hide them.
+            let busy = (u + k) as f64 / 1e4 >= ms * 0.25;
+            if t.hot || busy {
                 let _ = writeln!(
                     out,
                     "-- {} : {} samples, cpu user {:.0} kernel {:.0} ms",
