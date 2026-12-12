@@ -248,8 +248,7 @@ impl VirtualRoomState {
 
     /// Asks for a new picture: every frame is drawn while it shows, so
     /// there is nothing to do.
-    pub fn request_refresh(&mut self) {
-    }
+    pub fn request_refresh(&mut self) {}
 }
 
 #[derive(Component)]
@@ -341,6 +340,10 @@ impl Plugin for PortraitPlugin {
     }
 }
 
+/// The pictures' other view: the HUD thread reads the sRGB target's bytes
+/// as they are (`flash_hud::live_image`).
+const PREVIEW_VIEW_FORMATS: &[TextureFormat] = &[TextureFormat::Rgba8Unorm];
+
 fn blank_sized(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
     let mut image = Image::new_fill(
         Extent3d {
@@ -359,6 +362,8 @@ fn blank_sized(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Im
         | TextureUsages::COPY_DST
         | TextureUsages::COPY_SRC
         | TextureUsages::TEXTURE_BINDING;
+    // The HUD reads the preview's encoded bytes through a plain view.
+    image.texture_descriptor.view_formats = PREVIEW_VIEW_FORMATS;
     images.add(image)
 }
 
@@ -730,6 +735,7 @@ fn aim_virtual_room(
             | TextureUsages::COPY_DST
             | TextureUsages::COPY_SRC
             | TextureUsages::TEXTURE_BINDING;
+        resized.texture_descriptor.view_formats = PREVIEW_VIEW_FORMATS;
         let _ = images.insert(handle, resized);
         vr.width = dw;
         vr.height = dh;

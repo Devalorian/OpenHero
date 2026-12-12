@@ -102,12 +102,13 @@ pub fn setup_portraits() {}
 
 /// Spawn one-shot GPU readbacks for `Portraits.player`, `Portraits.target`,
 /// and `VirtualRoomState.image` when their cameras finish rendering.
-pub fn update_portraits(
+pub(super) fn update_portraits(
     mut commands: Commands,
     mut state: ResMut<PortraitState>,
     portraits: Option<Res<Portraits>>,
     virtual_room: Option<Res<VirtualRoomState>>,
     overlay: Option<Res<Overlay>>,
+    gpu_bridge: Option<Res<super::render::SharedHudGpuBridge>>,
 ) {
     if let Some(portraits) = portraits {
         if portraits.player_capture_gen != state.player_gen
@@ -187,6 +188,27 @@ pub fn update_portraits(
         .as_deref()
         .filter(|vr| !bevy_cs_active && vr.active)
         .and_then(|vr| Some((vr.image.clone()?, vr.width, vr.height, vr.rtt_name.clone())));
+    // With the HUD on Bevy's GPU, the render world hands the preview's
+    // texture to the HUD thread, which writes it into the movie's bitmaps on
+    // the GPU every frame it draws: no copy back, at the game's frame rate.
+    let preview = match gpu_bridge.as_deref() {
+        Some(bridge) if bridge.active.load(Ordering::Relaxed) => {
+            let live = preview.as_ref().map(|(image, _, _, rtt_name)| {
+                let mut addresses = vec![format!("img://{rtt_name}")];
+                if rtt_name != "rtt_csheet_pc" {
+                    addresses.push("img://rtt_csheet_pc".to_string());
+                }
+                (image.id(), addresses)
+            });
+            if let Ok(mut guard) = bridge.state.lock()
+                && guard.live_preview != live
+            {
+                guard.live_preview = live;
+            }
+            None
+        }
+        _ => preview,
+    };
     match (preview, state.virtual_room_reader) {
         (Some((_, w, h, _)), Some((_, rw, rh))) if (w, h) == (rw, rh) => {}
         (preview, reader) => {

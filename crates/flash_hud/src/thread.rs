@@ -105,8 +105,14 @@ pub struct HudThread {
     /// The host's HUD image, published by the render world each frame once it
     /// exists, so a frame is drawn straight into it and never copied.
     draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
+    /// The host's live pictures on the shared GPU (the 3D previews),
+    /// published by the render world each frame while they show.
+    live_images: LiveSlot,
     handle: Option<std::thread::JoinHandle<()>>,
 }
+
+/// Where the host publishes its live pictures for the HUD thread.
+pub type LiveSlot = Arc<Mutex<Vec<crate::live_image::LiveImage>>>;
 
 /// How the HUD thread is doing, for the host's log and debug text.
 #[derive(Debug, Clone, Default)]
@@ -220,6 +226,8 @@ impl HudThread {
         let input_sent: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> =
             Arc::new(Mutex::new(None));
+        let live_images: LiveSlot = Arc::new(Mutex::new(Vec::new()));
+        let live_slot = live_images.clone();
         let (
             slot,
             gpu_slot,
@@ -279,6 +287,7 @@ impl HudThread {
                             fs_mail,
                             in_mail,
                             target_slot,
+                            live_slot,
                         )
                     }
                     Err(error) => {
@@ -309,6 +318,7 @@ impl HudThread {
             np_handle,
             input_sent,
             draw_target,
+            live_images,
             handle,
         }
     }
@@ -331,6 +341,13 @@ impl HudThread {
     /// straight into that image instead of into a texture it then copies.
     pub fn draw_target_slot(&self) -> Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>> {
         self.draw_target.clone()
+    }
+
+    /// The slot the host publishes its live GPU pictures in (the 3D
+    /// previews): each HUD frame writes them into the movie's bitmaps on the
+    /// GPU, and the HUD draws every frame the game asks for while any shows.
+    pub fn live_image_slot(&self) -> LiveSlot {
+        self.live_images.clone()
     }
 
     /// Same as [`HudThread::gpu_frame_slot`], for the nameplate movie.
@@ -836,6 +853,7 @@ fn run(
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
     input_sent: Arc<Mutex<Option<Instant>>>,
     draw_target: Arc<Mutex<Option<crate::gpu_blit::DrawTarget>>>,
+    live_slot: LiveSlot,
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
@@ -1132,7 +1150,15 @@ fn run(
             ticks += 1;
         }
 
-        let active_render = last_activity.elapsed() < Duration::from_millis(500)
+        // A live picture (the 3D preview) changes every frame the game
+        // draws, so the HUD draws every frame asked for while one shows.
+        let live: Vec<crate::live_image::LiveImage> = if hud.uses_shared_gpu() {
+            live_slot.lock().map(|l| l.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let active_render = !live.is_empty()
+            || last_activity.elapsed() < Duration::from_millis(500)
             || hud.game().has_active_timers()
             || dialog_state.active
             || number < 4;
@@ -1146,6 +1172,9 @@ fn run(
         };
         if hud.stage() == Stage::Ready && render_due {
             let started = Instant::now();
+            if !live.is_empty() {
+                hud.draw_live_images(&live);
+            }
             if hud.uses_shared_gpu() {
                 // The host publishes its HUD image once it exists; a frame is
                 // then drawn straight into it and the host has nothing to
