@@ -111,7 +111,7 @@ pub(super) fn load(
 
 /// The commands the Collections window sends the host. `true` when `name`
 /// was one of them.
-pub(super) fn take_command(name: &str, args: &[Value]) -> bool {
+pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
     let id = || match args.first() {
         Some(Value::Number(n)) if *n >= 1.0 => Some(*n as u32),
         Some(Value::String(s)) => s.trim().parse().ok(),
@@ -137,7 +137,7 @@ pub(super) fn take_command(name: &str, args: &[Value]) -> bool {
 /// the result to the HUD, and do the window's requests.
 pub(super) fn drive(
     thread: &flash_hud::HudThread,
-    _inventory: &mut PlayerInventory,
+    inventory: &mut PlayerInventory,
     install: &Arc<tor_vfs::Install>,
     catalog: &Arc<swtor_world::catalog::PrototypeCatalog>,
 ) {
@@ -188,49 +188,147 @@ pub(super) fn drive(
             thread.invoke("openCollectionItemDetails", collection.details(item));
         }
     }
+    // Read once, so the HUD side can print it without the install.
+    let full_text = super::inventory_ui::inventory_full_text(Some(install));
     let claims: Vec<u32> = CLAIM.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
     for id in claims {
-        if let Some(item) = collection.item(id) {
-            // Claiming waits for the inventory and outfitter work to be merged.
-            eprintln!(
-                "collections: claim of {} ({} pieces) is not done yet; nothing went to the bag",
-                collection.item_name(item),
-                item.pieces.len()
+        let Some(item) = collection.item(id) else {
+            continue;
+        };
+        if let Claim::BagFull { .. } = claim(&collection, item, inventory, install, catalog) {
+            thread.invoke(
+                "addChatMessage",
+                vec![
+                    Value::Number(0.0),
+                    Value::Number(f64::from(0xFF6666u32)),
+                    Value::String(full_text.clone()),
+                ],
             );
         }
     }
 }
 
-/// SWTOR's claim: a copy of every piece of the item goes to the bag.
-#[allow(dead_code)] // The claim waits for the inventory merge.
+/// What a claim did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Claim {
+    /// Every piece went to the bag, in these 1-based slots.
+    Claimed(Vec<u32>),
+    /// Fewer free bag slots than pieces: nothing was given.
+    BagFull { needed: usize, free: usize },
+}
+
+/// Whether `pieces` items fit in the bag: SWTOR gives a set whole or not
+/// at all.
+pub(super) fn claim_fits(inventory: &PlayerInventory, pieces: usize) -> Claim {
+    let free = inventory.bag.iter().filter(|s| s.is_none()).count();
+    if free < pieces {
+        Claim::BagFull {
+            needed: pieces,
+            free,
+        }
+    } else {
+        Claim::Claimed(Vec::new())
+    }
+}
+
+/// The root category an item is listed under (Armor, Weapons, Mounts,
+/// Pets, Emotes, ...), not counting the lists every item is in (All,
+/// Recently Added, Items By Pack).
+fn root_name(collection: &Collections, item: &flash_hud::collections::Item) -> String {
+    let Some(at) = collection.items.iter().position(|i| i.id == item.id) else {
+        return String::new();
+    };
+    for category in &collection.categories {
+        if !category.items.contains(&at) {
+            continue;
+        }
+        let mut root = category;
+        while root.parent != 0 {
+            match collection.category(root.parent) {
+                Some(parent) => root = parent,
+                None => break,
+            }
+        }
+        if !root.fancy {
+            return root.name.clone();
+        }
+    }
+    String::new()
+}
+
+/// SWTOR's claim ("transfer a copy to your inventory"): a copy of every
+/// piece of the item goes to the bag, read from its item record by id
+/// ([`PlayerInventory::add_item_id_to_bag`]; most item names are not in the
+/// catalog's index). Armour and weapons can then be worn; mounts, pets,
+/// emotes and the like land in the bag too, with no use yet.
 fn claim(
     collection: &Collections,
     item: &flash_hud::collections::Item,
     inventory: &mut PlayerInventory,
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
-) {
+) -> Claim {
     let pieces = if item.pieces.is_empty() {
         &item.display
     } else {
         &item.pieces
     };
-    let mut added = 0;
+    let kind = root_name(collection, item);
+    let name = collection.item_name(item);
+    if let full @ Claim::BagFull { .. } = claim_fits(inventory, pieces.len()) {
+        eprintln!("collections: claim of {name} ({kind}) refused: {full:?}");
+        return full;
+    }
+    let mut slots = Vec::new();
     for record in pieces {
-        let Some(fqn) = catalog.name_by_id(install, *record) else {
-            continue;
-        };
-        match inventory.add_item_to_bag(install, catalog, &fqn) {
+        match inventory.add_item_id_to_bag(install, catalog, *record) {
             Some(slot) => {
-                added += 1;
-                eprintln!("collections: claimed {fqn} into bag slot {slot}");
+                let id = inventory.bag[slot as usize - 1].as_ref().map(|i| i.id);
+                let wearable = inventory.bag[slot as usize - 1]
+                    .as_ref()
+                    .is_some_and(|i| i.equip_slot.is_some());
+                eprintln!(
+                    "collections: claimed {record:#x} ({}) into bag slot {slot}, item {id:?}{}",
+                    id.and_then(|id| inventory.item_records.get(&id).cloned())
+                        .unwrap_or_default(),
+                    if wearable {
+                        ", wearable"
+                    } else {
+                        "; no use yet (no system for it)"
+                    }
+                );
+                slots.push(slot);
             }
-            None => eprintln!("collections: could not claim {fqn} (bag full?)"),
+            None => eprintln!("collections: item record {record:#x} could not be read"),
         }
     }
     eprintln!(
-        "collections: claimed {} ({added} of {} pieces)",
-        collection.item_name(item),
+        "collections: claimed {name} ({kind}): {} of {} pieces",
+        slots.len(),
         pieces.len()
     );
+    Claim::Claimed(slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flash_hud::panels::ItemEntry;
+
+    #[test]
+    fn a_claim_needs_room_for_every_piece() {
+        let mut inv = PlayerInventory::default();
+        assert_eq!(claim_fits(&inv, 3), Claim::Claimed(Vec::new()));
+        for slot in inv.bag.iter_mut().skip(2) {
+            *slot = Some(ItemEntry::default());
+        }
+        assert_eq!(
+            claim_fits(&inv, 3),
+            Claim::BagFull {
+                needed: 3,
+                free: 2
+            }
+        );
+        assert_eq!(claim_fits(&inv, 2), Claim::Claimed(Vec::new()));
+    }
 }

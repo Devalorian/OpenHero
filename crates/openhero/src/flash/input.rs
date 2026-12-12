@@ -325,6 +325,15 @@ pub(super) fn pointer(
     if pressing && !o.held {
         over = o.thread.hits_stage();
     }
+    // A click in the world while the HUD listens for them: SWTOR's
+    // `onGameClick` (an icon carried by the dragger is let go on nothing).
+    if o.game_mouse_interest
+        && !o.held
+        && !over
+        && (mouse.just_released(MouseButton::Left) || mouse.just_released(MouseButton::Right))
+    {
+        o.thread.invoke("onGameClick", vec![]);
+    }
     for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
         if over && mouse.just_pressed(button) {
             o.thread.mouse(flash_hud::Mouse::Down { x, y, right });

@@ -14,7 +14,7 @@
 mod alignment;
 mod bevy_char_sheet;
 mod char_stats;
-mod collections;
+pub(crate) mod collections;
 mod commands;
 mod death_window;
 pub(crate) mod destroy;
@@ -341,6 +341,10 @@ pub(crate) struct Overlay {
     pub(super) last_discipline: Option<(&'static str, &'static str)>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     pub(super) drag_source: Option<(u32, u32)>,
+    /// The HUD asked for clicks in the world (`cmdRegisterGameMouseInterest`,
+    /// from `MouseManager.registerForGameClicks`): each is sent back as
+    /// `onGameClick`. The dragger asks while it carries an icon.
+    pub(super) game_mouse_interest: bool,
     /// Quests the user explicitly untracked via `cmdTrackQuest`.
     pub(super) untracked_quests: std::collections::HashSet<u32>,
     /// The character's experience, level and bar size as last sent (the

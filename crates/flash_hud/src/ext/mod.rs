@@ -108,7 +108,10 @@ mod tests {
         );
         assert_eq!(
             dispatch_query(&game, "getsItemSlotDisplayName", &id_arg),
-            Some(Value::String("Main Hand".into()))
+            Some(Value::List(vec![
+                Value::String("Main Hand".into()),
+                Value::Bool(true)
+            ]))
         );
         assert_eq!(
             dispatch_query(&game, "getsEquipSlots", &id_arg),

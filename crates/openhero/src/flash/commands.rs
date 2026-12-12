@@ -262,18 +262,35 @@ pub(super) fn drain_hud_commands(
                 let dst_id = dst as u32;
                 let dst_slot = (dst as usize).saturating_sub(1);
                 if let Some((src, src_target)) = o.drag_source.take() {
+                    // The bag's drags start with the item's id.
+                    let bag_src = (src_target == inventory_ui::CON_DRAGGER_INVENTORY)
+                        .then(|| inventory.bag_slot_of(src))
+                        .flatten()
+                        .unwrap_or(src);
                     if src_target == inventory_ui::CON_DRAGGER_INVENTORY
                         && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
                     {
-                        inventory.move_bag_to_bag(src, dst_id);
+                        inventory.move_bag_to_bag(bag_src, dst_id);
                     } else if src_target == inventory_ui::CON_DRAGGER_INVENTORY
                         && dst_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
                     {
-                        inventory.equip_from_bag(src, dst_id);
+                        inventory.equip_from_bag(bag_src, dst_id);
                     } else if src_target == inventory_ui::CON_DRAGGER_PLAYER_EQUIPMENT
                         && dst_target == inventory_ui::CON_DRAGGER_INVENTORY
                     {
-                        inventory.unequip_to_bag(src, dst_id);
+                        if !inventory.unequip_to_bag(src, dst_id)
+                            && inventory.find_equipped(src).is_some()
+                        {
+                            // A full bag: SWTOR's line, and the gear stays on.
+                            o.thread.invoke(
+                                "addChatMessage",
+                                vec![
+                                    Value::Number(0.0),
+                                    Value::Number(f64::from(0xFF6666u32)),
+                                    Value::String(inventory_ui::inventory_full_text(None)),
+                                ],
+                            );
+                        }
                     } else if dst_target == flash_hud::hsl_enums::CON_DRAGGER_PLAYER_OUTFIT {
                         // An item dropped on an outfit slot: its look is
                         // stamped there (`outfitter`).
@@ -291,10 +308,15 @@ pub(super) fn drain_hud_commands(
                                 inventory.item_records.get(&item.id),
                             );
                         }
-                    } else if dst_target == inventory_ui::CON_DRAGGER_DESTROY {
-                        // Dropped outside every window: SWTOR asks first
-                        // (`destroy`).
+                    } else if dst_target == inventory_ui::CON_DRAGGER_DESTROY
+                        || (dst_target == flash_hud::hsl_enums::CON_DRAGGER_NONE && dst < 0.0)
+                    {
+                        // Dropped outside every window (the dragger's
+                        // `onMouseUpGameWorld` ends on index -1 and
+                        // `CON_DRAGGER_NONE`): SWTOR asks first (`destroy`).
                         super::destroy::request(src_target, src, inventory);
+                    } else if dst < 0.0 {
+                        // Abilities and the rest dropped outside: nothing.
                     } else if src_target == inventory_ui::CON_DRAGGER_ABILITY_PANEL {
                         if let Some(idx) =
                             game.bar.iter().position(|a| ((a.0 as u32).max(1)) == src)
@@ -318,6 +340,13 @@ pub(super) fn drain_hud_commands(
                     }
                 }
                 o.thread.invoke("setDragger", vec![Value::Null]);
+            }
+            ("cmdRegisterGameMouseInterest", _) => {
+                o.game_mouse_interest = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => *n != 0.0,
+                    _ => false,
+                };
             }
             ("cmdDragIconClear", _) => {
                 o.drag_source = None;
@@ -375,6 +404,20 @@ pub(super) fn drain_hud_commands(
                             Value::String(format!("Unequipped {item_name}.")),
                         ],
                     );
+                }
+                inventory_ui::UseItemOutcome::BagFull => {
+                    // SWTOR's line; the gear stays on.
+                    o.thread.invoke(
+                        "addChatMessage",
+                        vec![
+                            Value::Number(0.0),
+                            Value::Number(f64::from(0xFF6666u32)),
+                            Value::String(inventory_ui::inventory_full_text(None)),
+                        ],
+                    );
+                }
+                inventory_ui::UseItemOutcome::NoUse { item_name } => {
+                    info!("inventory: {item_name} has no use in the game yet (mounts, pets, emotes...)");
                 }
                 inventory_ui::UseItemOutcome::None => {}
             },
