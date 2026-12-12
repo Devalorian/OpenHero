@@ -134,6 +134,10 @@ pub(super) fn drain_hud_commands(
                 o.char_sheet_open = false;
                 if let Some(vr) = virtual_room {
                     vr.deactivate();
+                    // A weapon drawn for the preview is put away with it.
+                    if std::mem::take(&mut vr.weapon_drawn) {
+                        game.holster = true;
+                    }
                 }
             }
             ("cmdRotateVirtualCamera", _) => {
@@ -169,8 +173,11 @@ pub(super) fn drain_hud_commands(
                 }
             }
             ("cmdPreviewerToggleWeapon", _) => {
+                // The character draws or puts away their weapon, and keeps
+                // it so while the preview turns, zooms or changes outfit.
                 if let Some(vr) = virtual_room {
-                    vr.request_refresh();
+                    vr.weapon_drawn = !vr.weapon_drawn;
+                    game.holster = true;
                 }
             }
             ("cmdDragIconBegin", Some(src)) => {

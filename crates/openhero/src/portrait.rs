@@ -53,8 +53,75 @@ pub const VIRTUAL_ROOM_HEIGHT: u32 = 480;
 /// The character sheet's preview (`cntVRPlayer`) in the movie's units, as
 /// it asks for it with `cmdActivateVirtualRoom`.
 pub const SHEET_PREVIEW_UNITS: (f32, f32) = (1029.55, 790.4);
+/// The preview's frames drawn and copied back, since start
+/// (`OPENHERO_PREVIEW_STATS=1` logs them with the HUD's every 5 s).
+pub static PREVIEW_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PREVIEW_READBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Logs the preview's rates while it shows: frames drawn, copied back,
+/// taken in by the HUD, and the HUD's own frames, per second over 5 s.
+fn log_preview_rates(active: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> =
+        std::sync::Mutex::new(None);
+    if !active || std::env::var_os("OPENHERO_PREVIEW_STATS").is_none() {
+        return;
+    }
+    let now = [
+        PREVIEW_RENDERS.load(Relaxed),
+        PREVIEW_READBACKS.load(Relaxed),
+        flash_hud::PREVIEW_IMAGES_IN.load(Relaxed),
+        flash_hud::HUD_FRAMES_DRAWN.load(Relaxed),
+    ];
+    let Ok(mut last) = LAST.lock() else { return };
+    match *last {
+        Some((at, before)) if at.elapsed().as_secs_f64() >= 5.0 => {
+            let s = at.elapsed().as_secs_f64();
+            let rate = |i: usize| (now[i] - before[i]) as f64 / s;
+            info!(
+                "preview: {:.1} drawn/s, {:.1} copied back/s, {:.1} taken by the HUD/s, HUD {:.1} frames/s",
+                rate(0),
+                rate(1),
+                rate(2),
+                rate(3)
+            );
+            *last = Some((std::time::Instant::now(), now));
+        }
+        None => *last = Some((std::time::Instant::now(), now)),
+        _ => {}
+    }
+}
+
+/// The shadow depth bias that marks a preview's key light for the character
+/// shaders (`SWTOR_PREVIEW_LIGHT_MARK` is the threshold there).
+pub const PREVIEW_LIGHT_MARK: f32 = 7777.0;
+/// The preview key light's strength: the character shaders take
+/// `lux * 0.00025` as its colour, so a little above white.
+pub const PREVIEW_KEY_LUX: f32 = 3_200.0;
+
+/// The previews' own ambient light: the game's default cinematic fill
+/// (`cssAmbientColor` 0.19, 0.19, 0.22 in display colour; the shaders take
+/// `brightness * 0.0012` of the linear colour).
+fn preview_ambient() -> bevy::light::AmbientLight {
+    bevy::light::AmbientLight {
+        color: Color::srgb(0.864, 0.864, 1.0),
+        brightness: 35.0,
+        ..default()
+    }
+}
+
+/// Where the preview key light shines from, as `(right, up, back towards
+/// the camera)`: the game's default character light for the cinematic rig,
+/// 30 degrees across and 40 up from the camera (`lightDirModifier` -30/40,
+/// the angles `viewer_lighting::cinematic_light_direction` reads), on the
+/// camera's left as the game's own sheet preview is lit.
+fn preview_key_from() -> Vec3 {
+    let (h, v) = (30.0f32.to_radians(), 40.0f32.to_radians());
+    Vec3::new(-h.sin() * v.cos(), v.sin(), h.cos() * v.cos())
+}
+
 /// The longest side the preview is drawn at, in pixels.
-pub const VIRTUAL_ROOM_MAX_SIDE: f32 = 1440.0;
+pub const VIRTUAL_ROOM_MAX_SIDE: f32 = 2048.0;
 
 /// The preview's picture size: its on-screen size in pixels (`w` × `h` movie
 /// units at `screen_scale`), shrunk to [`VIRTUAL_ROOM_MAX_SIDE`] on its long
@@ -117,6 +184,9 @@ pub struct VirtualRoomState {
     pub pan_y: f32,
     /// Incremented whenever a new frame is rendered for GPU readback.
     pub capture_gen: u64,
+    /// The preview's weapon toggle (`cmdPreviewerToggleWeapon`): the
+    /// character holds their weapon drawn while the preview shows.
+    pub weapon_drawn: bool,
     desired_size: (u32, u32),
 }
 
@@ -132,6 +202,7 @@ impl Default for VirtualRoomState {
             zoom: VIRTUAL_ROOM_DEFAULT_ZOOM,
             pan_y: 0.0,
             capture_gen: 0,
+            weapon_drawn: false,
             desired_size: (VIRTUAL_ROOM_WIDTH, VIRTUAL_ROOM_HEIGHT),
         }
     }
@@ -326,6 +397,7 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
         bevy::render::view::ColorGrading::default(),
+        preview_ambient(),
         kind,
     ));
 }
@@ -367,20 +439,29 @@ fn start(
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
         bevy::render::view::ColorGrading::default(),
+        preview_ambient(),
         VirtualRoomCamera,
     ));
     // The scene's own lights are on layer 0 and do not reach these cameras, so
     // without their own lights the faces would come out black.
     // The key from the camera's side, up and to the right; a weaker one
-    // from behind on the left for the edge.
-    for (illuminance, from) in [
-        (12_000.0, Vec3::new(0.8, 1.4, 2.0)),
-        (3_000.0, Vec3::new(-1.6, 0.6, -1.0)),
+    // from behind on the left for the edge. The key carries the preview
+    // mark: the character shaders light by it alone, with a studio ramp, and
+    // leave the area's ramps, light direction, clouds and shadows out
+    // (`swtor_char_lighting.wgsl` `swtor_preview_view`).
+    for (illuminance, from, mark) in [
+        (PREVIEW_KEY_LUX, preview_key_from(), PREVIEW_LIGHT_MARK),
+        (3_000.0, Vec3::new(-1.6, 0.6, -1.0), 0.0),
     ] {
         commands.spawn((
             DirectionalLight {
                 illuminance,
                 shadow_maps_enabled: false,
+                shadow_depth_bias: if mark > 0.0 {
+                    mark
+                } else {
+                    DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS
+                },
                 ..default()
             },
             Transform::from_translation(from).looking_at(Vec3::ZERO, Vec3::Y),
@@ -659,6 +740,8 @@ fn aim_virtual_room(
     };
     // Drawn every frame while it shows, so the body moves smoothly; the HUD
     // side copies a frame back only when the last copy has arrived.
+    PREVIEW_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    log_preview_rates(true);
 
     let turn = root.rotation() * Vec3::Z;
     let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
@@ -733,7 +816,8 @@ mod tests {
     fn the_preview_is_drawn_at_its_size_on_screen() {
         // The sheet's preview, 1029.55 x 790.4 units, at 100% and 150%.
         assert_eq!(virtual_room_size(1029.55, 790.4, 1.0), (1030, 790));
-        assert_eq!(virtual_room_size(1029.55, 790.4, 1.5), (1440, 1106));
+        assert_eq!(virtual_room_size(1029.55, 790.4, 1.5), (1544, 1186));
+        assert_eq!(virtual_room_size(1029.55, 790.4, 2.5), (2048, 1572));
         // Never below 64 pixels.
         assert_eq!(virtual_room_size(10.0, 10.0, 1.0), (64, 64));
     }
