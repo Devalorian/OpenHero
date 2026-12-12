@@ -119,6 +119,7 @@ use viewer_talk::*;
 
 mod area_exits;
 mod area_stream;
+mod alloc_probe;
 mod area_switch;
 mod elevators;
 mod armory;
@@ -142,6 +143,7 @@ mod object_scripts;
 mod perf;
 mod scene_setup;
 mod sit;
+mod stall_probe;
 mod target_ring;
 mod window_brand;
 #[cfg(feature = "flash_hud")]
@@ -149,7 +151,7 @@ mod taxi;
 mod uploads;
 
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: alloc_probe::Allocator = alloc_probe::Allocator;
 
 pub(crate) use area_stream::*;
 pub(crate) use armory::*;
@@ -178,6 +180,7 @@ fn keep_window_during_builds() {
 }
 
 fn main() {
+    alloc_probe::init();
     #[cfg(windows)]
     keep_window_during_builds();
     viewer::setup::apply_saved_game_dir();
@@ -294,6 +297,7 @@ fn main() {
     .insert_resource(display_cfg)
     .add_plugins(window_brand::WindowBrandPlugin)
     .add_plugins(viewer::crash::DeviceLostPlugin)
+    .add_plugins(stall_probe::StallProbePlugin)
     .add_plugins(viewer::blit_warmup::BlitWarmupPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::swtor_bloom::SwtorBloomPlugin)
