@@ -23,7 +23,7 @@ pub(crate) fn read_input(
         Res<bevy::input::mouse::AccumulatedMouseScroll>,
     ),
     pads: Query<&Gamepad>,
-    time: Res<Time>,
+    (time, overlay): (Res<Time>, Option<Res<flash::Overlay>>),
 ) {
     let g = &mut *game;
     // Keep the ability queue window synced to the options menu (`gameplay.txt`).
@@ -72,12 +72,15 @@ pub(crate) fn read_input(
     }
     // Character select shows the character but does not play it: no keys
     // walk or steer it, as with the HUD's preferences window open.
-    if g.flash_prefs_open || charselect::active() {
+    // A HUD text field with the focus (a search box, a rename box, chat)
+    // takes every key: none of them is a keybind until Enter/Escape end it.
+    let typing = overlay.as_ref().is_some_and(|o| o.thread.text_focused());
+    if g.flash_prefs_open || charselect::active() || typing {
         g.mapper.release_all();
         let released = g.mapper.finish(0.0);
         // Escape closes the preferences window, as SWTOR's does.
         let escape = keys.just_pressed(KeyCode::Escape) || released.pressed.contains(&Action::Menu);
-        if escape && g.flash_prefs_open && !charselect::active() {
+        if escape && g.flash_prefs_open && !charselect::active() && !typing {
             g.flash_prefs_open = false;
         }
         act(

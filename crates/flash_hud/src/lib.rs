@@ -1536,6 +1536,31 @@ impl FlashHud {
         std::mem::take(&mut self.bridge.borrow_mut().fs_commands)
     }
 
+    /// Whether an editable text field (a search box, the chat line, a rename
+    /// box...) holds the keyboard focus.
+    pub fn text_focused(&mut self) -> bool {
+        self.player
+            .lock()
+            .map(|mut p| {
+                p.mutate_with_update_context(|ctx| {
+                    ctx.focus_tracker
+                        .get_as_edit_text()
+                        .is_some_and(|t| t.is_editable())
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Take the keyboard focus off the focused text field, so typing ends.
+    pub fn blur_text(&mut self) {
+        if let Ok(mut p) = self.player.lock() {
+            p.mutate_with_update_context(|ctx| {
+                let tracker = ctx.focus_tracker;
+                tracker.reset_focus(ctx);
+            });
+        }
+    }
+
     /// Whether the movie currently reports `_isDragging == true`.
     pub fn is_dragging(&mut self) -> bool {
         self.player

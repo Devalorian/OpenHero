@@ -139,7 +139,8 @@ pub(super) fn pointer(
         && !game.flash_prefs_open
         && !game.menu.open
         && picker.is_none()
-        && enemy_list.is_none();
+        && enemy_list.is_none()
+        && !overlay.thread.text_focused();
     let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
     let action_just_pressed = |action: input::Action| -> bool {
         kb_profile.binds.iter().any(|(binding, &act)| {

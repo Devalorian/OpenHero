@@ -85,6 +85,8 @@ pub struct HudThread {
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     cursor_over: Arc<AtomicBool>,
+    text_focus: Arc<AtomicBool>,
+    text_release: Mutex<Option<Instant>>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
     outbox: Outbox,
@@ -189,6 +191,7 @@ impl HudThread {
         let recycle = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
         let cursor_over = Arc::new(AtomicBool::new(false));
+        let text_focus = Arc::new(AtomicBool::new(false));
         let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
         let fs_outbox = Arc::new(Mutex::new(Vec::new()));
@@ -234,6 +237,7 @@ impl HudThread {
             pool,
             report,
             over_flag,
+            focus_flag,
             dock_slot,
             mail,
             fs_mail,
@@ -246,6 +250,7 @@ impl HudThread {
             recycle.clone(),
             status.clone(),
             cursor_over.clone(),
+            text_focus.clone(),
             prefs_dock.clone(),
             outbox.clone(),
             fs_outbox.clone(),
@@ -282,6 +287,7 @@ impl HudThread {
                             pool,
                             report,
                             over_flag,
+                            focus_flag,
                             dock_slot,
                             mail,
                             fs_mail,
@@ -308,6 +314,8 @@ impl HudThread {
             recycle,
             status,
             cursor_over,
+            text_focus,
+            text_release: Mutex::new(None),
             prefs_dock,
             outbox,
             fs_outbox,
@@ -360,6 +368,19 @@ impl HudThread {
         if let Ok(mut slot) = self.input_sent.lock() {
             *slot = Some(Instant::now());
         }
+    }
+
+    /// Whether a HUD text field has the keyboard (typing, not keybinds), as
+    /// of the last frame the HUD thread ran. Also true for a moment after
+    /// Enter or Escape ended the typing.
+    pub fn text_focused(&self) -> bool {
+        if self.text_focus.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.text_release
+            .lock()
+            .map(|r| r.is_some_and(|t| t > Instant::now()))
+            .unwrap_or(false)
     }
 
     /// Whether the last mouse position hit a visible Flash HUD element.
@@ -550,6 +571,18 @@ impl HudThread {
     /// Pass keyboard, character, clipboard, or focus input to the HUD.
     pub fn key(&self, input: crate::KeyInput) {
         self.note_input();
+        // Enter and Escape end the typing; the movie drops the focus a moment
+        // later, so the same press must not also reach the keybinds.
+        if self.text_focus.load(Ordering::Relaxed)
+            && let crate::KeyInput::Down(d) = &input
+            && matches!(
+                d.logical_key,
+                crate::LogicalKey::Named(crate::NamedKey::Enter | crate::NamedKey::Escape)
+            )
+            && let Ok(mut r) = self.text_release.lock()
+        {
+            *r = Some(Instant::now() + Duration::from_millis(250));
+        }
         let _ = self.commands.send(Command::Key(input));
     }
 
@@ -848,6 +881,7 @@ fn run(
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     cursor_over: Arc<AtomicBool>,
+    text_focus: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Outbox,
     fs_outbox: Arc<Mutex<Vec<(String, String)>>>,
@@ -977,7 +1011,20 @@ fn run(
                     cursor_over.store(over, Ordering::Relaxed);
                 }
                 Ok(Command::Key(input)) => {
+                    let ends = matches!(
+                        &input,
+                        crate::KeyInput::Down(d) if matches!(
+                            d.logical_key,
+                            crate::LogicalKey::Named(
+                                crate::NamedKey::Enter | crate::NamedKey::Escape
+                            )
+                        )
+                    );
+                    let was_typing = ends && hud.text_focused();
                     hud.key(input);
+                    if was_typing {
+                        hud.blur_text();
+                    }
                     discrete_event = true;
                 }
                 Ok(Command::Profile(xml)) => {
@@ -1079,6 +1126,7 @@ fn run(
         }
         if any_command {
             last_activity = Instant::now();
+            text_focus.store(hud.text_focused(), Ordering::Relaxed);
         }
 
         // The nameplates' own thread draws with this HUD's game data once
