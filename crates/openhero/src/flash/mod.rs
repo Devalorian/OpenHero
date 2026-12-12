@@ -17,7 +17,7 @@ mod char_stats;
 mod collections;
 mod commands;
 mod death_window;
-mod destroy;
+pub(crate) mod destroy;
 mod discipline;
 mod docks;
 mod flytext_ui;

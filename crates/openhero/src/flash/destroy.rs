@@ -64,6 +64,18 @@ pub(crate) struct Prompt {
     pub(crate) answer: Option<Answer>,
 }
 
+/// A drop on the destroy target a test script made (`destroy:<target>,<id>`),
+/// as the HUD's `cmdDragIconEnd` would report it.
+static SCRIPT_DROP: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// A test script drops what `src` (`CON_DRAGGER_*` target `src_target`)
+/// holds on the destroy target.
+pub(crate) fn script_drop(src_target: u32, src: u32) {
+    if let Ok(mut d) = SCRIPT_DROP.lock() {
+        *d = Some((src_target, src));
+    }
+}
+
 static PROMPT: Mutex<Prompt> = Mutex::new(Prompt {
     asked: None,
     shown: None,
@@ -184,6 +196,9 @@ pub(super) fn process(
     g: &mut crate::Game,
     missions: &swtor_world::quests::Missions,
 ) {
+    if let Some((target, src)) = SCRIPT_DROP.lock().ok().and_then(|mut d| d.take()) {
+        request(target, src, inventory);
+    }
     let Ok(mut p) = PROMPT.lock() else {
         return;
     };

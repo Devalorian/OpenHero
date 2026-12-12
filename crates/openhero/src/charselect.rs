@@ -1601,6 +1601,18 @@ pub(crate) fn script(
         }
         // `ui:<filter>`: the HUD's visible elements whose path holds the
         // filter, with their place and size, to the log.
+        // `destroy:<CON_DRAGGER target>,<slot or id>`: as if that item were
+        // dropped outside every window (2 the bag, 14 the gear slots).
+        "destroy" => {
+            let v: Vec<u32> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if let [target, src] = v[..] {
+                crate::flash::destroy::script_drop(target, src);
+            }
+            *until = now + 0.5;
+        }
         "uiat" => {
             let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
             // `a&b`: an element whose path holds every part.
