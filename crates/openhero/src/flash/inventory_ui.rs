@@ -1170,6 +1170,16 @@ mod tests {
     }
 
     #[test]
+    fn the_bag_counts_used_slots_out_of_swtors_fifty() {
+        assert_eq!(BAG_SLOT_COUNT, 50);
+        let mut inv = PlayerInventory::default();
+        assert_eq!(inv.bag_used(), 0);
+        inv.put_in_bag(ItemEntry::default(), None);
+        inv.put_in_bag(ItemEntry::default(), None);
+        assert_eq!(inv.bag_used(), 2);
+    }
+
+    #[test]
     fn unequip_takes_gear_off_into_the_bag_and_a_full_bag_keeps_it_on() {
         let mut inv = PlayerInventory::default();
         inv.ensure_seeded("Jedi Knight", 1, None, None);

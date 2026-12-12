@@ -341,6 +341,12 @@ pub(crate) struct Overlay {
     pub(super) last_discipline: Option<(&'static str, &'static str)>,
     /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
     pub(super) drag_source: Option<(u32, u32)>,
+    /// Where the left button went down on the HUD, and a drag let go over
+    /// the world that the HUD has not answered yet (when to give up waiting).
+    pub(super) press_at: Option<(f64, f64, std::time::Instant)>,
+    /// When the HUD last began an icon drag (`cmdDragIconBegin`).
+    pub(super) drag_begun_at: Option<std::time::Instant>,
+    pub(super) world_drop_due: Option<std::time::Instant>,
     /// The HUD asked for clicks in the world (`cmdRegisterGameMouseInterest`,
     /// from `MouseManager.registerForGameClicks`): each is sent back as
     /// `onGameClick`. The dragger asks while it carries an icon.
