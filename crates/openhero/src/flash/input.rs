@@ -141,6 +141,13 @@ pub(super) fn pointer(
         && picker.is_none()
         && enemy_list.is_none()
         && !overlay.thread.text_focused();
+    // Keys a test script pressed while a field has the focus went to the
+    // field, as typed ones do: none waits to run later.
+    if overlay.thread.text_focused()
+        && let Ok(mut k) = SCRIPTED_KEYS.lock()
+    {
+        k.clear();
+    }
     let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
     let action_just_pressed = |action: input::Action| -> bool {
         kb_profile.binds.iter().any(|(binding, &act)| {
