@@ -80,9 +80,29 @@ fn current() -> Worn {
 
 static INITIAL: Mutex<Option<Worn>> = Mutex::new(None);
 
-/// Installs [`filter`] as the player's look filter.
+/// Installs [`filter`] as the player's look filter and [`weapon_filter`]
+/// as the one for what they hold.
 pub(crate) fn install_filter() {
     viewer_bodies::set_player_look_filter(filter);
+    viewer_bodies::set_player_weapon_filter(weapon_filter);
+}
+
+/// The weapons the player's body holds: their equipped main and off hand
+/// (at character select, the shown character's own), in the world, the
+/// sheet's preview and at select alike.
+fn weapon_filter(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<String> {
+    if crate::ccs::active() {
+        return None;
+    }
+    let (worn, origin) = if crate::charselect::active() {
+        select_worn()?
+    } else {
+        (current(), super::inventory_ui::origin())
+    };
+    worn_weapons(&worn, origin, install, catalog)
 }
 
 /// The player's appearance with the worn gear in its gear slots.
@@ -277,12 +297,21 @@ fn undersuit(
 /// that one), `"none"` with an empty main hand, `None` to keep the kit's.
 fn worn_weapons(
     worn: &Worn,
+    origin: &str,
     install: &tor_vfs::Install,
     catalog: &viewer::talk::PrototypeCatalog,
 ) -> Option<String> {
-    let starter = swtor_world::arsenal::starter_weapon_record(super::inventory_ui::origin());
+    weapons_of(
+        worn,
+        swtor_world::arsenal::starter_weapon_record(origin),
+        |record| super::inventory_ui::item_id(install, catalog, record),
+    )
+}
+
+/// [`worn_weapons`] with the starter weapon's record and the item ids given.
+fn weapons_of(worn: &Worn, starter: &str, id: impl Fn(&str) -> Option<u64>) -> Option<String> {
     let id = |part: &Part| match part {
-        Part::Item(record) => super::inventory_ui::item_id(install, catalog, record),
+        Part::Item(record) => id(record),
         _ => None,
     };
     match (&worn.parts[7], &worn.parts[8]) {
@@ -296,15 +325,6 @@ fn worn_weapons(
         }
         _ => None,
     }
-}
-
-/// The weapons the kit gave and the ones this module last set.
-#[derive(Default)]
-pub(super) struct WeaponMemory {
-    kit: Option<Option<String>>,
-    set: Option<Option<String>>,
-    /// The worn state [`worn_weapons`] last read, and its answer.
-    read: Option<(Worn, Option<String>)>,
 }
 
 /// Rebuilds the player's body when what they wear changed since it was
@@ -321,7 +341,6 @@ pub(super) fn redress(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut weapons: Local<WeaponMemory>,
     preview: Option<Res<crate::portrait::VirtualRoomState>>,
 ) {
     if crate::ccs::active() || crate::charselect::active() {
@@ -334,30 +353,13 @@ pub(super) fn redress(
     };
     let Some(index) = players.active else { return };
     let worn = current();
-    // The kit's weapon, unless this module put the one in hand.
-    if weapons.set.as_ref() != Some(&game.player_weapons) {
-        weapons.kit = Some(game.player_weapons.clone());
-    }
-    let cached = weapons
-        .read
-        .as_ref()
-        .filter(|(w, _)| *w == worn)
-        .map(|(_, answer)| answer.clone());
-    let worn_own = match cached {
-        Some(answer) => answer,
-        None => {
-            let answer = worn_weapons(&worn, &area.install, &builder.catalog);
-            weapons.read = Some((worn.clone(), answer.clone()));
-            answer
-        }
-    };
-    let want_weapons = worn_own.or_else(|| weapons.kit.clone().flatten());
+    // The body is dressed through the filters, weapons included: it is
+    // built again only when what is worn changed since.
     let applied = APPLIED.lock().ok().and_then(|a| a.clone());
-    let new_weapons = game.player_weapons != want_weapons;
-    if applied.as_ref() == Some(&worn) && !new_weapons {
+    if applied.as_ref() == Some(&worn) {
         return;
     }
-    if applied.is_none() && !new_weapons {
+    if applied.is_none() {
         // The body was not dressed through the filter (a test model built
         // before it was set): take it as it is.
         if let Ok(mut a) = APPLIED.lock() {
@@ -365,8 +367,6 @@ pub(super) fn redress(
         }
         return;
     }
-    game.player_weapons = want_weapons.clone();
-    weapons.set = Some(want_weapons);
     let record = players.slots[index].record.clone();
     let started = std::time::Instant::now();
     let viewer_bodies::TestBodyBuilder {
@@ -459,6 +459,31 @@ mod tests {
         let off = SavedGear { active: 0, ..saved };
         let worn = worn_of_saved(4, Some(off)).unwrap();
         assert_eq!(worn.parts[6], Part::Item("itm.chest_a".into()));
+    }
+
+    #[test]
+    fn the_body_holds_the_equipped_weapons() {
+        let mut worn = Worn {
+            key: "k".into(),
+            parts: std::array::from_fn(|_| Part::Empty),
+            hide_helmet: false,
+        };
+        let id = |record: &str| match record {
+            "itm.saber.crossguard" => Some(7),
+            "itm.offhand" => Some(9),
+            "itm.starter" => Some(1),
+            _ => None,
+        };
+        // Empty hands hold nothing.
+        assert_eq!(weapons_of(&worn, "itm.starter", id).as_deref(), Some("none"));
+        // The starter weapon: the kit's weapon stands for it.
+        worn.parts[7] = Part::Item("itm.starter".into());
+        assert_eq!(weapons_of(&worn, "itm.starter", id), None);
+        // Another weapon: its own model, with the off hand's.
+        worn.parts[7] = Part::Item("itm.saber.crossguard".into());
+        assert_eq!(weapons_of(&worn, "itm.starter", id).as_deref(), Some("item:7"));
+        worn.parts[8] = Part::Item("itm.offhand".into());
+        assert_eq!(weapons_of(&worn, "itm.starter", id).as_deref(), Some("item:7+9"));
     }
 
     #[test]

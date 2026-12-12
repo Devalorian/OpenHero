@@ -2303,6 +2303,30 @@ pub type PlayerLookFilter = fn(
 static PLAYER_LOOK_FILTER: std::sync::Mutex<Option<PlayerLookFilter>> =
     std::sync::Mutex::new(None);
 
+/// What the player holds instead of their loadout's weapon: the host's
+/// answer for the weapons they have equipped (`item:<main>[+<off>]`, or
+/// `none` for empty hands), `None` to keep the loadout's.
+pub type PlayerWeaponFilter =
+    fn(&tor_vfs::Install, &viewer::talk::PrototypeCatalog) -> Option<String>;
+
+static PLAYER_WEAPON_FILTER: std::sync::Mutex<Option<PlayerWeaponFilter>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the filter that picks the weapons the player's body is built with.
+pub fn set_player_weapon_filter(filter: PlayerWeaponFilter) {
+    if let Ok(mut slot) = PLAYER_WEAPON_FILTER.lock() {
+        *slot = Some(filter);
+    }
+}
+
+fn filter_player_weapons(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+) -> Option<String> {
+    let filter = PLAYER_WEAPON_FILTER.lock().ok().and_then(|f| *f)?;
+    filter(install, catalog)
+}
+
 /// Sets the filter [`player_appearance`] and the saved look's prefetch pass
 /// the player's appearance through.
 pub fn set_player_look_filter(filter: PlayerLookFilter) {
@@ -2493,9 +2517,14 @@ pub fn dress_unit(
         images,
     );
     step.mark("outfit assets");
-    // The player carries the loadout's weapon, not the worn record's.
-    let weapon_record = match (&game.player_weapons, id == PLAYER) {
-        (Some(record), true) => record.clone(),
+    // The player carries what they have equipped (the host's weapon
+    // filter), else the loadout's weapon, not the worn record's.
+    let worn_weapons = (id == PLAYER)
+        .then(|| filter_player_weapons(install, catalog))
+        .flatten();
+    let weapon_record = match (worn_weapons, &game.player_weapons, id == PLAYER) {
+        (Some(worn), _, true) => worn,
+        (None, Some(record), true) => record.clone(),
         _ => name.to_string(),
     };
     let weapons = if weapon_record == "staff:red" {
