@@ -680,11 +680,6 @@ impl PlayerInventory {
         self.dirty = true;
     }
 
-    /// Adds one item, read from its `itm.*` record (`fqn`), to the first free
-    /// bag slot, as SWTOR does when a collection item is claimed or an item
-    /// is looted. Returns the 1-based bag slot it went to; `None` when the
-    /// record cannot be read or the bag is full. Stable entry point for other
-    /// systems (collections, loot).
     /// [`add_item_to_bag`](Self::add_item_to_bag) for an item record known
     /// by its id (most item names are not in the catalog's index).
     #[allow(dead_code)] // Called by the collections and loot systems.
@@ -699,6 +694,11 @@ impl PlayerInventory {
         self.add_item_to_bag(install, catalog, &name)
     }
 
+    /// Adds one item, read from its `itm.*` record (`fqn`), to the first free
+    /// bag slot, as SWTOR does when a collection item is claimed or an item
+    /// is looted. Returns the 1-based bag slot it went to; `None` when the
+    /// record cannot be read or the bag is full. Stable entry point for other
+    /// systems (collections, loot).
     #[allow(dead_code)] // Called by the collections and loot systems.
     pub fn add_item_to_bag(
         &mut self,

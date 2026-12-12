@@ -288,6 +288,7 @@ pub(super) fn redress(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut weapons: Local<WeaponMemory>,
+    preview: Option<Res<crate::portrait::VirtualRoomState>>,
 ) {
     if crate::ccs::active() || crate::charselect::active() {
         return;
@@ -380,6 +381,11 @@ pub(super) fn redress(
         Visibility::Inherited,
         Transform::from_translation(feet),
     ));
+    // A new body starts with its weapon away: drawn again when the sheet's
+    // preview holds it drawn.
+    if preview.is_some_and(|p| p.active && p.weapon_drawn) {
+        game.holster = true;
+    }
     let line = format!(
         "worn look: player dressed in {} ms",
         started.elapsed().as_millis()
