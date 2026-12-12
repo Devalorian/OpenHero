@@ -131,7 +131,7 @@ fn trace_live_ui_flows_end_to_end() {
     assert_eq!((vr_img.width, vr_img.height), (474, 558));
     let mut vr = crate::portrait::VirtualRoomState::default();
     let start_zoom = vr.zoom;
-    vr.activate("rtt_csheet_pc", Some((474, 558)));
+    vr.activate("rtt_csheet_pc", Some((474.0, 558.0)), 1.0);
     vr.rotate(0.3);
     vr.scroll_zoom(1.0);
     assert!(vr.active);

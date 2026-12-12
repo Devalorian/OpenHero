@@ -50,6 +50,23 @@ const SIZE: u32 = 192;
 /// aspect ratio (`rtt_csheet_pc` / `rtt_legacydressingroom`).
 pub const VIRTUAL_ROOM_WIDTH: u32 = 338;
 pub const VIRTUAL_ROOM_HEIGHT: u32 = 480;
+/// The character sheet's preview (`cntVRPlayer`) in the movie's units, as
+/// it asks for it with `cmdActivateVirtualRoom`.
+pub const SHEET_PREVIEW_UNITS: (f32, f32) = (1029.55, 790.4);
+/// The longest side the preview is drawn at, in pixels.
+pub const VIRTUAL_ROOM_MAX_SIDE: f32 = 1440.0;
+
+/// The preview's picture size: its on-screen size in pixels (`w` × `h` movie
+/// units at `screen_scale`), shrunk to [`VIRTUAL_ROOM_MAX_SIDE`] on its long
+/// side, at least 64.
+pub fn virtual_room_size(w: f32, h: f32, screen_scale: f32) -> (u32, u32) {
+    let (w, h) = (w * screen_scale.max(0.1), h * screen_scale.max(0.1));
+    let fit = (VIRTUAL_ROOM_MAX_SIDE / w.max(h).max(1.0)).min(1.0);
+    (
+        (w * fit).round().max(64.0) as u32,
+        (h * fit).round().max(64.0) as u32,
+    )
+}
 const VIRTUAL_ROOM_DEFAULT_ZOOM: f32 = 3.5;
 /// How far above the body's middle the Virtual Room camera looks, metres:
 /// the sheet's header sits over the top of the picture, so the character
@@ -101,8 +118,6 @@ pub struct VirtualRoomState {
     /// Incremented whenever a new frame is rendered for GPU readback.
     pub capture_gen: u64,
     desired_size: (u32, u32),
-    dirty: bool,
-    frame_counter: u32,
 }
 
 impl Default for VirtualRoomState {
@@ -118,26 +133,23 @@ impl Default for VirtualRoomState {
             pan_y: 0.0,
             capture_gen: 0,
             desired_size: (VIRTUAL_ROOM_WIDTH, VIRTUAL_ROOM_HEIGHT),
-            dirty: false,
-            frame_counter: 0,
         }
     }
 }
 
 impl VirtualRoomState {
-    pub fn activate(&mut self, rtt: &str, size: Option<(u32, u32)>) {
+    /// Shows the preview in `rtt`. `size` is the preview's size in the
+    /// movie's units and `screen_scale` the HUD's scale from those units to
+    /// window pixels: the picture is drawn at its size on screen, at most
+    /// [`VIRTUAL_ROOM_MAX_SIDE`] on its long side.
+    pub fn activate(&mut self, rtt: &str, size: Option<(f32, f32)>, screen_scale: f32) {
         self.active = true;
         if !rtt.is_empty() {
             self.rtt_name = rtt.to_ascii_lowercase();
         }
         if let Some((w, h)) = size {
-            let max_dim = w.max(h).max(1) as f32;
-            let scale = (768.0 / max_dim).min(1.0);
-            let cw = ((w as f32) * scale).round().max(64.0) as u32;
-            let ch = ((h as f32) * scale).round().max(64.0) as u32;
-            self.desired_size = (cw, ch);
+            self.desired_size = virtual_room_size(w, h, screen_scale);
         }
-        self.dirty = true;
     }
 
     pub fn deactivate(&mut self) {
@@ -146,29 +158,26 @@ impl VirtualRoomState {
 
     pub fn rotate(&mut self, delta_rad: f32) {
         self.yaw = (self.yaw + delta_rad).rem_euclid(std::f32::consts::TAU);
-        self.dirty = true;
     }
 
     pub fn drag(&mut self, dx: f32, dy: f32) {
         self.yaw = (self.yaw + dx * 0.015).rem_euclid(std::f32::consts::TAU);
         self.pan_y = (self.pan_y + dy * 0.004).clamp(-0.6, 0.6);
-        self.dirty = true;
     }
 
     pub fn scroll_zoom(&mut self, delta: f32) {
         self.zoom = (self.zoom - delta * 0.25).clamp(0.95, 4.2);
-        self.dirty = true;
     }
 
     pub fn reset(&mut self) {
         self.yaw = 0.0;
         self.zoom = VIRTUAL_ROOM_DEFAULT_ZOOM;
         self.pan_y = 0.0;
-        self.dirty = true;
     }
 
+    /// Asks for a new picture: every frame is drawn while it shows, so
+    /// there is nothing to do.
     pub fn request_refresh(&mut self) {
-        self.dirty = true;
     }
 }
 
@@ -643,19 +652,13 @@ fn aim_virtual_room(
         let _ = images.insert(handle, resized);
         vr.width = dw;
         vr.height = dh;
-        vr.dirty = true;
     }
     let Some((_, body, root)) = bodies.iter().find(|(b, _, _)| b.0 == viewer::PLAYER) else {
         camera.is_active = false;
         return;
     };
-    vr.frame_counter = vr.frame_counter.wrapping_add(1);
-    let should_render = vr.dirty || vr.frame_counter.is_multiple_of(20);
-    if !should_render {
-        camera.is_active = false;
-        return;
-    }
-    vr.dirty = false;
+    // Drawn every frame while it shows, so the body moves smoothly; the HUD
+    // side copies a frame back only when the last copy has arrived.
 
     let turn = root.rotation() * Vec3::Z;
     let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
@@ -725,6 +728,15 @@ pub fn faces(portraits: &Portraits, model: &mut hud::Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preview_is_drawn_at_its_size_on_screen() {
+        // The sheet's preview, 1029.55 x 790.4 units, at 100% and 150%.
+        assert_eq!(virtual_room_size(1029.55, 790.4, 1.0), (1030, 790));
+        assert_eq!(virtual_room_size(1029.55, 790.4, 1.5), (1440, 1106));
+        // Never below 64 pixels.
+        assert_eq!(virtual_room_size(10.0, 10.0, 1.0), (64, 64));
+    }
 
     #[test]
     fn a_learnt_face_axis_follows_the_head_not_the_body() {

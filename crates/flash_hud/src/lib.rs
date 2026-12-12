@@ -91,6 +91,9 @@ pub struct UiElement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// How many window pixels one of its own units covers (its horizontal
+    /// scale on the stage).
+    pub scale: f64,
 }
 
 /// Read SWTOR's shared font library from `install` and encode the named face
@@ -959,6 +962,8 @@ impl FlashHud {
                         }
                     };
                     if matches {
+                        let m = d.local_to_global_matrix();
+                        let scale = f64::from(m.a).hypot(f64::from(m.b));
                         out.push(UiElement {
                             path: path.clone(),
                             name,
@@ -969,6 +974,7 @@ impl FlashHud {
                             y,
                             width,
                             height,
+                            scale,
                         });
                     }
                 }

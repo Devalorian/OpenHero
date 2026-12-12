@@ -295,7 +295,7 @@ pub(super) fn start(
         font_swf.0.take(),
         shared,
     );
-    prime(&thread, &game);
+    prime(&thread, &game, size);
     let image = images.add(blank(size.0, size.1, !using_shared_gpu));
     let nameplates_image = images.add(blank(size.0, size.1, !using_shared_gpu));
     if using_shared_gpu {
@@ -620,7 +620,7 @@ impl Overlay {
 
 /// What a new movie is given before anything else: the player's HUD scale
 /// and the render targets at their full sizes.
-fn prime(thread: &HudThread, game: &crate::Game) {
+fn prime(thread: &HudThread, game: &crate::Game, window: (u32, u32)) {
     let saved_scale = game.menu.hud_scale_value();
     if (saved_scale - 1.0).abs() > 0.001 {
         thread.set_scale(f64::from(saved_scale));
@@ -631,20 +631,21 @@ fn prime(thread: &HudThread, game: &crate::Game) {
     // registered at their full sizes before the HUD's map windows load them:
     // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
     // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
+    // The 3D previews take the size of their first picture as their
+    // texture's for good: their on-screen size at the HUD's usual scale for
+    // the window (it lays out 720 pixels high), so the first opening is
+    // sharp too. Later pictures are drawn at the measured size.
+    let (preview_w, preview_h) = crate::portrait::virtual_room_size(
+        crate::portrait::SHEET_PREVIEW_UNITS.0,
+        crate::portrait::SHEET_PREVIEW_UNITS.1,
+        window.1 as f32 / 720.0,
+    );
     for (address, width, height) in [
         ("img://rtt_minimap", MINIMAP_SIZE, MINIMAP_SIZE),
         ("img://rtt_worldmap", WORLDMAP_SIZE, WORLDMAP_SIZE),
         ("img://rtt_smallmap", SMALLMAP_SIZE, SMALLMAP_SIZE),
-        (
-            "img://rtt_csheet_pc",
-            crate::portrait::VIRTUAL_ROOM_WIDTH,
-            crate::portrait::VIRTUAL_ROOM_HEIGHT,
-        ),
-        (
-            "img://rtt_legacydressingroom",
-            crate::portrait::VIRTUAL_ROOM_WIDTH,
-            crate::portrait::VIRTUAL_ROOM_HEIGHT,
-        ),
+        ("img://rtt_csheet_pc", preview_w, preview_h),
+        ("img://rtt_legacydressingroom", preview_w, preview_h),
     ] {
         thread.set_dynamic_image(
             address,
@@ -675,7 +676,7 @@ pub(crate) fn change_root(world: &mut World, root: &'static str) {
     } = old;
     thread.change_root(root);
     if let Some(game) = world.get_resource::<crate::Game>() {
-        prime(&thread, game);
+        prime(&thread, game, size);
     }
     world.insert_resource(Overlay::fresh(thread, image, nameplates_image, size));
     eprintln!("flash hud: now {root}");

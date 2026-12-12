@@ -108,11 +108,26 @@ pub(super) fn drain_hud_commands(
                         (Some(Value::Number(w)), Some(Value::Number(h)))
                             if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 =>
                         {
-                            Some((w.round() as u32, h.round() as u32))
+                            Some((*w as f32, *h as f32))
                         }
                         _ => None,
                     };
-                    vr.activate(rtt, size);
+                    // Drawn at its size on screen: the movie's units times
+                    // the preview's scale on the stage (SWTOR scales its
+                    // windows with the window's height and the HUD scale).
+                    let scales: Vec<f64> = o
+                        .thread
+                        .inspect_ui(Some("virtualRoomContainer".into()))
+                        .iter()
+                        .map(|e| e.scale)
+                        .filter(|s| s.is_finite() && *s > 0.05)
+                        .collect();
+                    let scale = scales
+                        .iter()
+                        .copied()
+                        .reduce(f64::max)
+                        .map_or(o.size.1 as f32 / 720.0, |s| s as f32);
+                    vr.activate(rtt, size, scale);
                 }
             }
             ("cmdDeactivateVirtualRoom", _) => {
