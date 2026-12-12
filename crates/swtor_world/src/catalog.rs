@@ -784,6 +784,42 @@ impl PrototypeCatalog {
         (!stage.is_empty()).then(|| (name.to_string(), stage))
     }
 
+    /// Read many records by id and give each to `read` with its name and
+    /// fields, one bucket at a time (looked up one by one, thousands of
+    /// records cycle the bounded bucket cache). Ids the catalog did not index
+    /// are skipped.
+    pub fn read_objects<T>(
+        &self,
+        install: &tor_vfs::Install,
+        wanted: &[u64],
+        mut read: impl FnMut(&str, &Fields) -> T,
+    ) -> HashMap<u64, T> {
+        let mut by_bucket: U64Map<Vec<(u64, BucketRecord)>> = U64Map::default();
+        for id in wanted {
+            if let Some(record) = self.objects_by_id.get(id) {
+                by_bucket
+                    .entry(record.bucket)
+                    .or_default()
+                    .push((*id, *record));
+            }
+        }
+        let mut out = HashMap::with_capacity(wanted.len());
+        for records in by_bucket.into_values() {
+            let Some((_, first)) = records.first() else {
+                continue;
+            };
+            let Ok(bytes) = first.bucket_bytes(install, &self.bucket_cache) else {
+                continue;
+            };
+            for (id, record) in records {
+                if let (Ok(name), Ok(fields)) = (record.name_in(&bytes), record.fields_in(&bytes)) {
+                    out.insert(id, read(&name, &fields));
+                }
+            }
+        }
+        out
+    }
+
     /// The objects among `wanted` a conversation names: their names, the
     /// string references their on-screen names come from, and the quests among
     /// them. Every one was indexed by the catalog's own walk, so this reads the

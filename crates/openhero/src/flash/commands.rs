@@ -72,6 +72,10 @@ pub(super) fn drain_hud_commands(
         if crate::charselect::take_command(&name, &args) || crate::ccs::take_command(&name, &args) {
             continue;
         }
+        // The Collections window's inspect and claim buttons.
+        if super::collections::take_command(&name, &args) {
+            continue;
+        }
         let first = args.first().and_then(|v| match v {
             Value::Number(n) => Some(*n),
             Value::String(s) => s.parse::<f64>().ok(),

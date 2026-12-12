@@ -42,6 +42,7 @@ enum Command {
     Disciplines(Vec<crate::panels::DisciplineEntry>),
     Currencies(Vec<crate::panels::CurrencyEntry>),
     AbilityTabs(Vec<crate::panels::AbilityTabEntry>),
+    Collections(Box<crate::collections::Collections>),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     TargetLevelGap(Option<i32>),
@@ -478,6 +479,11 @@ impl HudThread {
         let _ = self.commands.send(Command::AbilityTabs(tabs));
     }
 
+    /// Put the install's collection categories and items on the Collections window.
+    pub fn set_collections(&self, collections: crate::collections::Collections) {
+        let _ = self.commands.send(Command::Collections(Box::new(collections)));
+    }
+
     /// Start, restart or end (`None`) cooldown timer `id`.
     pub fn set_timer(&self, id: u32, timer: Option<crate::game::Timer>) {
         let _ = self.commands.send(Command::Timer(id, timer));
@@ -908,6 +914,9 @@ fn run(
                 }
                 Ok(Command::AbilityTabs(tabs)) => {
                     hud.set_ability_tabs(tabs);
+                }
+                Ok(Command::Collections(collections)) => {
+                    hud.set_collections(*collections);
                 }
                 Ok(Command::Timer(id, timer)) => {
                     hud.game().set_timer(id, timer);
