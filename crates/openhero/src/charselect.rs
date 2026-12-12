@@ -1520,6 +1520,24 @@ pub(crate) fn script(
             }
             *until = now + 0.5;
         }
+        // `invoke:<event>[,<text, number or true/false>...]`: a game event
+        // sent to the HUD, such as `invoke:onChangedGuiCollectionsWindowEnabled,true`.
+        "invoke" => {
+            let mut parts = arg.split(',').map(str::trim);
+            let name = parts.next().unwrap_or_default().to_string();
+            let args: Vec<Value> = parts
+                .map(|p| match p {
+                    "true" => Value::Bool(true),
+                    "false" => Value::Bool(false),
+                    _ => match p.parse::<f64>() {
+                        Ok(n) => Value::Number(n),
+                        Err(_) => Value::String(p.to_string()),
+                    },
+                })
+                .collect();
+            overlay.thread.invoke(&name, args);
+            *until = now + 0.5;
+        }
         // `key:escape` (or `enter`, `tab`): pressed and let go, to the movie.
         "key" => {
             let named = match arg {

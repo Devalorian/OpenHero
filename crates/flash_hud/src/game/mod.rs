@@ -595,7 +595,7 @@ impl GameData {
         let path = self
             .collections()
             .and_then(|c| c.plate_icon_for(&parsed.path))
-            .and_then(|icon| icon_path(&icon))
+            .map(|icon| format!("gfx/icons/{}.dds", icon.to_ascii_lowercase()))
             .unwrap_or_else(|| parsed.path.clone());
         let bytes = self.read(&format!("/resources/{path}"))?;
         let image = decode_texture_rgba(&bytes, &path)?;

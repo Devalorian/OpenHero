@@ -137,7 +137,7 @@ pub(super) fn take_command(name: &str, args: &[Value]) -> bool {
 /// the result to the HUD, and do the window's requests.
 pub(super) fn drive(
     thread: &flash_hud::HudThread,
-    inventory: &mut PlayerInventory,
+    _inventory: &mut PlayerInventory,
     install: &Arc<tor_vfs::Install>,
     catalog: &Arc<swtor_world::catalog::PrototypeCatalog>,
 ) {
@@ -191,12 +191,18 @@ pub(super) fn drive(
     let claims: Vec<u32> = CLAIM.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
     for id in claims {
         if let Some(item) = collection.item(id) {
-            claim(&collection, item, inventory, install, catalog);
+            // Claiming waits for the inventory and outfitter work to be merged.
+            eprintln!(
+                "collections: claim of {} ({} pieces) is not done yet; nothing went to the bag",
+                collection.item_name(item),
+                item.pieces.len()
+            );
         }
     }
 }
 
 /// SWTOR's claim: a copy of every piece of the item goes to the bag.
+#[allow(dead_code)] // The claim waits for the inventory merge.
 fn claim(
     collection: &Collections,
     item: &flash_hud::collections::Item,
