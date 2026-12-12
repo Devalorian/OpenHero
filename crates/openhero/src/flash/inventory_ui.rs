@@ -230,7 +230,10 @@ pub(crate) fn items_from_records(
                 owner_id: PLAYER_ID as u32,
                 equip_slot,
                 stack_count: 1,
-                is_consumable: equip_slot.is_none() && stack > 1,
+                // Grey junk stacks too but has no use (vendor trash).
+                is_consumable: equip_slot.is_none()
+                    && stack > 1
+                    && !fqn.starts_with(crate::loot::JUNK_PREFIX),
             })
         })
         .collect()

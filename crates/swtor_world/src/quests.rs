@@ -656,6 +656,25 @@ impl Missions {
         self.tick_held(log, mission)
     }
 
+    /// The player has destroyed one of a mission's items: its item
+    /// variable counts one fewer. Tasks already ticked stay ticked; while
+    /// the step that drops it is current, its foes drop another
+    /// ([`Self::loot_for`] counts what is held). False when none was held.
+    pub fn destroy_item(&self, log: &mut Log, mission: usize, item: u64) -> bool {
+        let Some(m) = self.by_index(mission) else {
+            return false;
+        };
+        let Some(qi) = m.items.iter().find(|i| i.item == item) else {
+            return false;
+        };
+        let held = log.variable(m.id, qi.variable).unwrap_or(0);
+        if held <= 0 {
+            return false;
+        }
+        log.set_variable(m.id, qi.variable, held - 1);
+        true
+    }
+
     /// Ticks each item task of a mission's current step to the count of its
     /// item held.
     fn tick_held(&self, log: &mut Log, mission: usize) -> Vec<Change> {
@@ -1992,6 +2011,21 @@ mod tests {
         );
         // No second key drops once the step has passed.
         assert!(missions.loot_for_id(&log, K).is_empty());
+    }
+
+    #[test]
+    fn a_destroyed_mission_item_drops_again_while_its_step_is_current() {
+        const KEY: u64 = 0xe000_6576_ff76_6533;
+        let missions = key_mission();
+        let mut log = Log::default();
+        log.take(Q);
+        log.set_variable(Q, 0x941a_e7d5_c4d8_00b9, 1);
+        assert!(missions.loot_for_id(&log, K).is_empty(), "held");
+        assert!(missions.destroy_item(&mut log, 0, KEY));
+        assert!(missions.held_items(&log).is_empty());
+        assert_eq!(missions.loot_for_id(&log, K).len(), 1, "drops again");
+        assert!(!missions.destroy_item(&mut log, 0, KEY), "none left");
+        assert!(!missions.destroy_item(&mut log, 0, 0x1234), "not its item");
     }
 
     #[test]

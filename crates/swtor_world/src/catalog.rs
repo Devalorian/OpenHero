@@ -316,7 +316,10 @@ impl PrototypeCatalog {
                             // A new character's gear (the inventory's
                             // starter items).
                             || node.name.starts_with("itm.gen.quest.starting_items.")
-                            || node.name.starts_with("itm.custom.vanity.origin_story.")))
+                            || node.name.starts_with("itm.custom.vanity.origin_story.")
+                            // Random gear and grey junk: estimated drops.
+                            || node.name.starts_with("itm.eq.random.")
+                            || node.name.starts_with("itm.loot.global.junk.")))
                     || !node.name.contains('.');
                 if wanted {
                     names.push((node.name.to_string(), record));

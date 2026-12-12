@@ -1401,6 +1401,16 @@ pub(crate) fn script(
     let Some(cmd) = steps.get(*step) else { return };
     *step += 1;
     let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+    // `uiat:<path text>[&<more>]` finds a clickable HUD element; `uiat` in a later
+    // step's position (`rclick:uiat`, `drag:uiat,0.1,0.5`) is its centre.
+    static UI_AT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let resolved;
+    let arg = if arg.contains("uiat") && verb != "uiat" {
+        resolved = arg.replace("uiat", &UI_AT.lock().map(|s| s.clone()).unwrap_or_default());
+        resolved.as_str()
+    } else {
+        arg
+    };
     // `node:N`: lets a conversation play (each wheel takes its first reply)
     // until it reaches node N, for a shot of that line in tests; gives up
     // after 300 s.
@@ -1591,6 +1601,45 @@ pub(crate) fn script(
         }
         // `ui:<filter>`: the HUD's visible elements whose path holds the
         // filter, with their place and size, to the log.
+        // `destroy:<CON_DRAGGER target>,<slot or id>`: as if that item were
+        // dropped outside every window (2 the bag, 14 the gear slots).
+        "destroy" => {
+            let v: Vec<u32> = arg
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if let [target, src] = v[..] {
+                crate::flash::destroy::script_drop(target, src);
+            }
+            *until = now + 0.5;
+        }
+        "uiat" => {
+            let (w, h) = (f64::from(overlay.size.0), f64::from(overlay.size.1));
+            // `a&b`: an element whose path holds every part.
+            let parts: Vec<String> = arg.split('&').map(|s| s.to_ascii_lowercase()).collect();
+            let found = overlay
+                .thread
+                .inspect_ui(parts.first().cloned())
+                .into_iter()
+                .find(|e| {
+                    let path = e.path.to_ascii_lowercase();
+                    e.clickable
+                        && e.width > 0.0
+                        && e.height > 0.0
+                        && parts.iter().all(|p| path.contains(p.as_str()))
+                });
+            eprintln!("uiat {arg}: {found:?}");
+            if let Some(e) = found
+                && let Ok(mut at) = UI_AT.lock()
+            {
+                *at = format!(
+                    "{:.4},{:.4}",
+                    (e.x + e.width / 2.0) / w,
+                    (e.y + e.height / 2.0) / h
+                );
+            }
+            *until = now + 0.3;
+        }
         "ui" => {
             for e in overlay.thread.inspect_ui(Some(arg.to_string())) {
                 eprintln!("ui {e:?}");
