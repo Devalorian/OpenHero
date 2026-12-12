@@ -220,7 +220,7 @@ pub(super) enum Claim {
 /// Whether `pieces` items fit in the bag: SWTOR gives a set whole or not
 /// at all.
 pub(super) fn claim_fits(inventory: &PlayerInventory, pieces: usize) -> Claim {
-    let free = inventory.bag.iter().filter(|s| s.is_none()).count();
+    let free = inventory.bag_free();
     if free < pieces {
         Claim::BagFull {
             needed: pieces,

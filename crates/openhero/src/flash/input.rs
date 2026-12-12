@@ -139,7 +139,15 @@ pub(super) fn pointer(
         && !game.flash_prefs_open
         && !game.menu.open
         && picker.is_none()
-        && enemy_list.is_none();
+        && enemy_list.is_none()
+        && !overlay.thread.text_focused();
+    // Keys a test script pressed while a field has the focus went to the
+    // field, as typed ones do: none waits to run later.
+    if overlay.thread.text_focused()
+        && let Ok(mut k) = SCRIPTED_KEYS.lock()
+    {
+        k.clear();
+    }
     let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
     let action_just_pressed = |action: input::Action| -> bool {
         kb_profile.binds.iter().any(|(binding, &act)| {
@@ -339,9 +347,33 @@ pub(super) fn pointer(
         if over && mouse.just_pressed(button) {
             o.thread.mouse(flash_hud::Mouse::Down { x, y, right });
             o.held = true;
+            if !right {
+                o.press_at = Some((x, y, std::time::Instant::now()));
+            }
         }
         if o.held && mouse.just_released(button) {
             o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
+            // An item carried off the HUD and let go over the world is the
+            // HUD's to answer (`endDrag(-1)`). When its drag state has gone
+            // stale and it does not, the host asks about the item itself.
+            if !right
+                && let Some((px, py, pressed_at)) = o.press_at.take()
+                && o.drag_source.is_some()
+                && o.drag_begun_at.is_some_and(|t| t >= pressed_at)
+                && !solid
+                && (x - px).hypot(y - py) > 4.0
+            {
+                o.world_drop_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+            }
+        }
+    }
+    if o.world_drop_due.is_some_and(|t| std::time::Instant::now() >= t) {
+        o.world_drop_due = None;
+        // Still carrying: nobody answered the drop.
+        if let Some((src, src_target)) = o.drag_source.take() {
+            super::destroy::request(src_target, src, &inventory);
+            o.thread.invoke("setDragger", vec![Value::Null]);
+            o.thread.invoke("onGameClick", vec![]);
         }
     }
     if over && mouse.just_pressed(MouseButton::Middle) {

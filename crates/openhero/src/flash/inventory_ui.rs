@@ -22,8 +22,12 @@ use super::PLAYER_ID;
 
 /// Number of player equipment slots in `GearPanel` (`1..=15`, `nSlotOffset = 1`).
 pub(crate) const EQUIP_SLOT_COUNT: usize = 15;
-/// Number of player inventory bag slots (`1..=80`).
-pub(crate) const BAG_SLOT_COUNT: usize = 80;
+/// Number of player inventory bag slots (`1..=50`): SWTOR's starting bag.
+pub(crate) const BAG_SLOT_COUNT: usize = 50;
+/// Room kept behind the bag for a character who already holds more (a save
+/// from when the bag had 80 slots, a whole set claimed into a near-full
+/// bag): their capacity stays above 50 until they hold few enough again.
+pub(crate) const BAG_STORAGE: usize = 200;
 
 pub(crate) use flash_hud::hsl_enums::{
     CON_DRAGGER_ABILITY_PANEL, CON_DRAGGER_DESTROY, CON_DRAGGER_INVENTORY,
@@ -62,10 +66,13 @@ pub(crate) enum UseItemOutcome {
 #[derive(Resource, Debug, Clone)]
 pub(crate) struct PlayerInventory {
     pub equipped: [Option<ItemEntry>; EQUIP_SLOT_COUNT],
-    pub bag: [Option<ItemEntry>; BAG_SLOT_COUNT],
+    pub bag: [Option<ItemEntry>; BAG_STORAGE],
+    /// Slots the bag offers (`BAG_SLOT_COUNT`, or more while the character
+    /// holds more than that).
+    pub bag_capacity: usize,
     /// Tracks which 0-based bag slots were previously populated on the HUD so
     /// we only invoke `onChangedInventorySlot` for occupied or newly-cleared slots.
-    last_occupied_bag: [bool; BAG_SLOT_COUNT],
+    last_occupied_bag: [bool; BAG_STORAGE],
     pub hide_helmet: bool,
     pub unify_colors: bool,
     pub dark_side_corruption: bool,
@@ -399,7 +406,8 @@ impl Default for PlayerInventory {
         Self {
             equipped: std::array::from_fn(|_| None),
             bag: std::array::from_fn(|_| None),
-            last_occupied_bag: [false; BAG_SLOT_COUNT],
+            bag_capacity: BAG_SLOT_COUNT,
+            last_occupied_bag: [false; BAG_STORAGE],
             hide_helmet: false,
             unify_colors: false,
             dark_side_corruption: false,
@@ -690,14 +698,41 @@ impl PlayerInventory {
             self.item_records.insert(item.id, record);
             self.equipped[at] = Some(item);
         }
+        self.bag_capacity = BAG_SLOT_COUNT;
+        let mut late = Vec::new();
         for (slot, mut item, record) in seed.bag {
-            let Some(at) = (slot as usize).checked_sub(1).filter(|i| *i < BAG_SLOT_COUNT) else {
+            let Some(at) = (slot as usize).checked_sub(1).filter(|i| *i < BAG_STORAGE) else {
                 continue;
             };
             item.id = self.next_item_id;
             self.next_item_id += 1;
             self.item_records.insert(item.id, record);
-            self.bag[at] = Some(item);
+            if at < BAG_SLOT_COUNT && self.bag[at].is_none() {
+                self.bag[at] = Some(item);
+            } else {
+                late.push(item);
+            }
+        }
+        // Items saved above the bag's end (or on a taken slot) move into a
+        // free slot; with none free the bag grows for this character, so no
+        // item is ever lost.
+        for item in late {
+            let free = match self.first_free() {
+                Some(f) => f,
+                None => {
+                    let Some(f) = self.bag.iter().position(Option::is_none) else {
+                        continue;
+                    };
+                    self.bag_capacity = f + 1;
+                    warn!(
+                        "inventory: {} items need a bag of {} slots, kept for now",
+                        self.bag_used() + 1,
+                        self.bag_capacity
+                    );
+                    f
+                }
+            };
+            self.bag[free] = Some(item);
         }
         info!(
             "inventory: {} worn and {} carried items for {}",
@@ -742,7 +777,7 @@ impl PlayerInventory {
     /// when its `id` is 0 or already taken; `record` is the `itm.*` record it
     /// came from, when there is one. Returns the 1-based bag slot.
     pub fn put_in_bag(&mut self, mut item: ItemEntry, record: Option<&str>) -> Option<u32> {
-        let free = self.bag.iter().position(Option::is_none)?;
+        let free = self.first_free()?;
         let taken = |id: u32, inv: &Self| {
             inv.bag
                 .iter()
@@ -774,13 +809,13 @@ impl PlayerInventory {
             .position(|s| s.as_ref().is_some_and(|it| it.id == id_or_slot))
             .map(|i| i as u32 + 1)
             .or_else(|| {
-                (1..=BAG_SLOT_COUNT as u32)
+                (1..=self.bag_capacity as u32)
                     .contains(&id_or_slot)
                     .then_some(id_or_slot)
             })
     }
 
-    /// Move or swap two 1-based inventory bag slots (`1..=80`).
+    /// Move or swap two 1-based inventory bag slots (`1..=50`).
     pub fn move_bag_to_bag(&mut self, src_slot: u32, dst_slot: u32) -> bool {
         let Some(src) = src_slot.checked_sub(1).map(|i| i as usize) else {
             return false;
@@ -788,7 +823,7 @@ impl PlayerInventory {
         let Some(dst) = dst_slot.checked_sub(1).map(|i| i as usize) else {
             return false;
         };
-        if src >= BAG_SLOT_COUNT || dst >= BAG_SLOT_COUNT || src == dst {
+        if src >= self.bag_capacity || dst >= self.bag_capacity || src == dst {
             return false;
         }
         if self.bag[src].is_none() && self.bag[dst].is_none() {
@@ -807,7 +842,7 @@ impl PlayerInventory {
         let Some(eq_idx) = equip_slot.checked_sub(1).map(|i| i as usize) else {
             return false;
         };
-        if bag_idx >= BAG_SLOT_COUNT || eq_idx >= EQUIP_SLOT_COUNT {
+        if bag_idx >= self.bag_capacity || eq_idx >= EQUIP_SLOT_COUNT {
             return false;
         }
         let Some(item) = &self.bag[bag_idx] else {
@@ -845,13 +880,13 @@ impl PlayerInventory {
         let wanted = bag_slot
             .checked_sub(1)
             .map(|i| i as usize)
-            .filter(|i| *i < BAG_SLOT_COUNT)
+            .filter(|i| *i < self.bag_capacity)
             .filter(|i| {
                 self.bag[*i]
                     .as_ref()
                     .is_none_or(|it| it.equip_slot == Some(equip_slot_num))
             });
-        let Some(bag_idx) = wanted.or_else(|| self.bag.iter().position(Option::is_none)) else {
+        let Some(bag_idx) = wanted.or_else(|| self.first_free()) else {
             return false;
         };
         std::mem::swap(&mut self.equipped[eq_idx], &mut self.bag[bag_idx]);
@@ -864,7 +899,7 @@ impl PlayerInventory {
         let Some(bag_idx) = bag_slot.checked_sub(1).map(|i| i as usize) else {
             return false;
         };
-        if bag_idx >= BAG_SLOT_COUNT || self.bag[bag_idx].is_none() {
+        if bag_idx >= self.bag_capacity || self.bag[bag_idx].is_none() {
             return false;
         }
         self.bag[bag_idx] = None;
@@ -917,7 +952,7 @@ impl PlayerInventory {
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|it| it.id == item_id))
         {
-            let Some(free_bag) = self.bag.iter().position(Option::is_none) else {
+            let Some(free_bag) = self.first_free() else {
                 return UseItemOutcome::BagFull;
             };
             let name = self.equipped[eq_idx].as_ref().unwrap().name.clone();
@@ -1071,8 +1106,47 @@ impl PlayerInventory {
         self.push_slots_and_vanity(thread);
     }
 
+    /// The first free slot within the bag's capacity.
+    pub fn first_free(&self) -> Option<usize> {
+        self.bag[..self.bag_capacity.min(BAG_STORAGE)]
+            .iter()
+            .position(Option::is_none)
+    }
+
+    /// Free slots within the bag's capacity.
+    pub fn bag_free(&self) -> usize {
+        self.bag[..self.bag_capacity.min(BAG_STORAGE)]
+            .iter()
+            .filter(|s| s.is_none())
+            .count()
+    }
+
+    /// A bag grown for a character who held more than 50 shrinks back once
+    /// they hold few enough: what sits above the 50th slot moves down.
+    pub fn trim_capacity(&mut self) {
+        if self.bag_capacity <= BAG_SLOT_COUNT || self.bag_used() > BAG_SLOT_COUNT {
+            return;
+        }
+        for at in BAG_SLOT_COUNT..BAG_STORAGE {
+            if self.bag[at].is_some() {
+                let Some(free) = self.bag[..BAG_SLOT_COUNT].iter().position(Option::is_none) else {
+                    return;
+                };
+                self.bag[free] = self.bag[at].take();
+            }
+        }
+        self.bag_capacity = BAG_SLOT_COUNT;
+        info!("inventory: the bag is back to {BAG_SLOT_COUNT} slots");
+    }
+
+    /// How many bag slots hold an item.
+    pub fn bag_used(&self) -> usize {
+        self.bag.iter().filter(|s| s.is_some()).count()
+    }
+
     /// Push equipped gear, occupied/changed inventory slots, and vanity flags to `HudThread`.
     pub fn push_slots_and_vanity(&mut self, thread: &HudThread) {
+        self.trim_capacity();
         thread.set_equipped_slots(self.equipped_snapshot());
 
         for (idx, maybe_item) in self.equipped.iter().enumerate() {
@@ -1090,7 +1164,7 @@ impl PlayerInventory {
                 );
             }
         }
-        for (idx, maybe_item) in self.bag.iter().enumerate() {
+        for (idx, maybe_item) in self.bag.iter().enumerate().take(self.bag_capacity.max(BAG_SLOT_COUNT)) {
             let slot_num = (idx + 1) as u8;
             if let Some(item) = maybe_item {
                 thread.set_item(item.clone());
@@ -1107,6 +1181,16 @@ impl PlayerInventory {
                 self.last_occupied_bag[idx] = false;
             }
         }
+
+        // The bag's counter reads used/total, as in SWTOR (`4/50`).
+        thread.invoke(
+            "setInventoryCapacity",
+            vec![Value::Number(self.bag_used() as f64)],
+        );
+        thread.invoke(
+            "setInventoryMaxCapacity",
+            vec![Value::Number(self.bag_capacity as f64)],
+        );
 
         // `SlotPanel.setHideHelmet(canUseHideHelmet, hideHelmet)` takes 2 booleans.
         thread.invoke("setVanityHideHelmetPaidPermission", vec![Value::Bool(true)]);
@@ -1152,6 +1236,62 @@ mod tests {
             slot.get_or_insert_with(ItemEntry::default);
         }
         assert_eq!(inv.put_in_bag(ItemEntry::default(), None), None);
+    }
+
+    #[test]
+    fn a_save_from_the_eighty_slot_bag_loses_nothing() {
+        let item = |n: u32| ItemEntry {
+            id: n,
+            name: format!("Item {n}"),
+            ..Default::default()
+        };
+        // Slots 1-3 and 70-72 held items; 50 slots hold the six easily.
+        let mut inv = PlayerInventory::default();
+        let seed = Seed {
+            key: "t".into(),
+            equipped: Vec::new(),
+            bag: [1u8, 2, 3, 70, 71, 72]
+                .iter()
+                .map(|&s| (s, item(u32::from(s)), format!("itm.t.{s}")))
+                .collect(),
+            hide_helmet: false,
+        };
+        inv.apply_seed(seed);
+        assert_eq!(inv.bag_used(), 6);
+        assert_eq!(inv.bag_capacity, BAG_SLOT_COUNT);
+        assert!(inv.bag[BAG_SLOT_COUNT..].iter().all(Option::is_none));
+        // Sixty items: the bag grows for them, then shrinks once they fit.
+        let mut inv = PlayerInventory::default();
+        let seed = Seed {
+            key: "t".into(),
+            equipped: Vec::new(),
+            bag: (1u8..=60)
+                .map(|s| (s, item(u32::from(s)), format!("itm.t.{s}")))
+                .collect(),
+            hide_helmet: false,
+        };
+        inv.apply_seed(seed);
+        assert_eq!(inv.bag_used(), 60);
+        assert!(inv.bag_capacity >= 60);
+        inv.destroy_bag_slot(1);
+        for slot in 2..=11 {
+            inv.destroy_bag_slot(slot);
+        }
+        assert_eq!(inv.bag_used(), 49);
+        inv.trim_capacity();
+        assert_eq!(inv.bag_capacity, BAG_SLOT_COUNT);
+        assert_eq!(inv.bag_used(), 49);
+        assert!(inv.bag[BAG_SLOT_COUNT..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn the_bag_counts_used_slots_out_of_swtors_fifty() {
+        assert_eq!(BAG_SLOT_COUNT, 50);
+        let mut inv = PlayerInventory::default();
+        assert_eq!(inv.bag_used(), 0);
+        inv.put_in_bag(ItemEntry::default(), None);
+        inv.put_in_bag(ItemEntry::default(), None);
+        assert_eq!(inv.bag_used(), 2);
     }
 
     #[test]

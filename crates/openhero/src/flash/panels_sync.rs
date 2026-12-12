@@ -552,10 +552,16 @@ pub(super) fn sync_panels(
     if !overlay.inventory_init_sent {
         overlay
             .thread
-            .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+            .invoke(
+                "setInventoryCapacity",
+                vec![Value::Number(inventory.bag_used() as f64)],
+            );
         overlay
             .thread
-            .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+            .invoke(
+                "setInventoryMaxCapacity",
+                vec![Value::Number(inventory.bag_capacity as f64)],
+            );
         overlay.thread.invoke(
             "setPlayerMoney",
             vec![Value::String("10,000".into()), Value::Number(10_000.0)],
@@ -1259,10 +1265,16 @@ pub(super) fn sync_panels(
             );
             overlay
                 .thread
-                .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+                .invoke(
+                "setInventoryCapacity",
+                vec![Value::Number(inventory.bag_used() as f64)],
+            );
             overlay
                 .thread
-                .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+                .invoke(
+                "setInventoryMaxCapacity",
+                vec![Value::Number(inventory.bag_capacity as f64)],
+            );
             overlay.thread.invoke(
                 "setQuestCapacity",
                 vec![Value::Number(overlay.last_missions.len() as f64)],

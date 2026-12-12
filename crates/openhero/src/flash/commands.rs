@@ -206,6 +206,7 @@ pub(super) fn drain_hud_commands(
                     .unwrap_or(0);
                 let src_id = src as u32;
                 o.drag_source = Some((src_id, target_enum));
+                o.drag_begun_at = Some(std::time::Instant::now());
                 // `Dragger.startDrag` (sprite 20646) waits for the host to invoke
                 // `setDragger(iconType, ...updateArgs)` before setting `m_isDragging = true`.
                 if target_enum == inventory_ui::CON_DRAGGER_INVENTORY {

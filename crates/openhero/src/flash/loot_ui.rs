@@ -188,7 +188,7 @@ pub(super) fn sync(
             let item = entry(&held, loot_item_id(corpse, slot), &mut info);
             if let Held::Item(record) = &held {
                 if !crate::loot::put_in_bag(&mut inventory, &install.0, &catalog.0, record) {
-                    if inventory.bag.iter().any(Option::is_none) {
+                    if inventory.first_free().is_some() {
                         warn!("loot: {record} could not be read into the bag");
                     } else {
                         // SWTOR's message for a full bag; the item stays on
