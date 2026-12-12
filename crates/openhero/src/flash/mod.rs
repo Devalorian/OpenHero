@@ -14,7 +14,7 @@
 mod alignment;
 mod bevy_char_sheet;
 mod char_stats;
-mod collections;
+pub(crate) mod collections;
 mod commands;
 mod death_window;
 pub(crate) mod destroy;

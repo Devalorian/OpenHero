@@ -111,7 +111,7 @@ pub(super) fn load(
 
 /// The commands the Collections window sends the host. `true` when `name`
 /// was one of them.
-pub(super) fn take_command(name: &str, args: &[Value]) -> bool {
+pub(crate) fn take_command(name: &str, args: &[Value]) -> bool {
     let id = || match args.first() {
         Some(Value::Number(n)) if *n >= 1.0 => Some(*n as u32),
         Some(Value::String(s)) => s.trim().parse().ok(),
